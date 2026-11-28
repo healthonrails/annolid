@@ -8,6 +8,7 @@ from typing import Dict, List, Sequence
 
 from qtpy import QtCore, QtGui, QtWidgets
 
+from annolid.annotation.negative_frames import is_negative_frame_payload
 from annolid.datasets.label_index_stats import (
     build_stats_from_label_index,
     load_label_stats_snapshot,
@@ -53,6 +54,7 @@ class LabelingProjectStats:
     activity_last_7_days: List[tuple[date, int]]
     gamification: GamificationStats
     achievements: List[Achievement]
+    negative_files: int = 0
 
 
 def _level_floor(level: int) -> int:
@@ -159,6 +161,7 @@ def analyze_labeling_project(
 
     total_annotation_files = 0
     labeled_files = 0
+    negative_files = 0
     total_shapes = 0
     created_files = 0
     edited_files = 0
@@ -197,7 +200,10 @@ def analyze_labeling_project(
             shape_type_counter[shape_type] += 1
 
         total_shapes += shape_count
-        if shape_count > 0:
+        is_neg = is_negative_frame_payload(payload)
+        if is_neg:
+            negative_files += 1
+        if shape_count > 0 or is_neg:
             labeled_files += 1
 
         try:
@@ -260,6 +266,7 @@ def analyze_labeling_project(
             streak_days=int(streak),
         ),
         achievements=achievements,
+        negative_files=int(negative_files),
     )
 
 
@@ -398,6 +405,7 @@ def _stats_from_index_payload(
         total_images = int(payload.get("total_images", 0))
         total_annotation_files = int(payload.get("total_annotation_files", 0))
         labeled_files = int(payload.get("labeled_files", 0))
+        negative_files = int(payload.get("negative_files", 0) or 0)
         total_shapes = int(payload.get("total_shapes", 0))
         created_files = int(payload.get("created_files", 0))
         edited_files = int(payload.get("edited_files", 0))
@@ -472,6 +480,7 @@ def _stats_from_index_payload(
             streak_days=streak,
         ),
         achievements=achievements,
+        negative_files=int(negative_files),
     )
 
 
@@ -753,8 +762,11 @@ class LabelingProgressDashboardWidget(QtWidgets.QWidget):
 
     def _render_stats(self, stats: LabelingProjectStats, *, source: str) -> None:
         self.files_card.value_label.setText(str(stats.labeled_files))
+        neg_suffix = (
+            f" ({stats.negative_files} negative)" if stats.negative_files > 0 else ""
+        )
         self.files_card.sub_label.setText(
-            f"{stats.total_annotation_files} annotation JSONs scanned"
+            f"{stats.total_annotation_files} annotation JSONs scanned{neg_suffix}"
         )
         self.shapes_card.value_label.setText(str(stats.total_shapes))
         self.shapes_card.sub_label.setText(f"{len(stats.top_labels)} active labels")

@@ -26,6 +26,10 @@ from annolid.annotation.keypoint_visibility import (
     KeypointVisibility,
     visibility_from_labelme_shape,
 )
+from annolid.annotation.negative_frames import (
+    has_non_zone_shapes,
+    is_negative_frame_payload,
+)
 from annolid.core.behavior.spec import DEFAULT_SCHEMA_FILENAME, load_behavior_spec
 from annolid.tracking.overlap_assignment import (
     OverlappingPointCandidate,
@@ -545,6 +549,8 @@ class Labelme2YOLO:
             if not isinstance(data, dict) or "shapes" not in data:
                 continue
             shapes = data.get("shapes") or []
+            if not has_non_zone_shapes(data):
+                continue
             polygon_labels: Set[str] = set()
             default_label = Labelme2YOLO._default_instance_label(Path(json_path), data)
             saw_non_point = False
@@ -1447,6 +1453,8 @@ class Labelme2YOLO:
         image_height = json_data["imageHeight"]
         image_width = json_data["imageWidth"]
         shapes = json_data.get("shapes") or []
+        if is_negative_frame_payload(json_data) and not has_non_zone_shapes(json_data):
+            return []
 
         json_path = Path(json_path)
         if not json_path.is_absolute():

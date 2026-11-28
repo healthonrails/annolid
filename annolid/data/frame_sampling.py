@@ -870,14 +870,20 @@ def discover_labeled_frame_indices(
     annotation_dir: Optional[str | Path],
     *,
     require_shapes: bool = True,
+    include_negative: bool = True,
 ) -> set[int]:
-    """Discover already-labeled frame indices across both per-frame JSONs and AnnotationStore."""
+    """Discover already-labeled frame indices across both per-frame JSONs and AnnotationStore.
+
+    Frames explicitly marked as negative (background) examples count as labeled
+    when ``include_negative`` is True.
+    """
     if annotation_dir is None:
         return set()
     folder = Path(annotation_dir).expanduser()
     if not folder.is_dir():
         return set()
 
+    from annolid.annotation.negative_frames import is_labeled_frame_payload
     from annolid.infrastructure import AnnotationStore, load_labelme_json
 
     labeled: set[int] = set()
@@ -897,7 +903,7 @@ def discover_labeled_frame_indices(
             continue
         try:
             payload = load_labelme_json(json_path)
-            if isinstance(payload, dict) and payload.get("shapes"):
+            if is_labeled_frame_payload(payload, include_negative=include_negative):
                 labeled.add(int(fidx))
         except Exception:
             continue
@@ -912,7 +918,7 @@ def discover_labeled_frame_indices(
                     labeled.add(int(fidx))
                     continue
                 record = store.get_frame(int(fidx))
-                if isinstance(record, dict) and record.get("shapes"):
+                if is_labeled_frame_payload(record, include_negative=include_negative):
                     labeled.add(int(fidx))
     except Exception:
         pass

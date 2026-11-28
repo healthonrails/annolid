@@ -18,6 +18,7 @@ from annolid.annotation.keypoint_visibility import (
     KeypointVisibility,
     visibility_from_labelme_shape,
 )
+from annolid.annotation.negative_frames import is_labeled_frame_payload
 from annolid.annotation.pose_schema import PoseSchema, find_pose_schema_in_dir
 from annolid.datasets.labelme_collection import resolve_image_path
 from annolid.utils.annotation_store import load_labelme_json
@@ -76,8 +77,7 @@ def _list_labelme_pairs(input_dir: Path) -> List[Tuple[Path, Path]]:
             continue
         if not isinstance(payload, dict):
             continue
-        shapes = payload.get("shapes")
-        if not isinstance(shapes, list) or not shapes:
+        if not is_labeled_frame_payload(payload, include_negative=True):
             continue
         out.append((json_path, image_path))
     return out

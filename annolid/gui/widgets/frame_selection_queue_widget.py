@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
 
+from annolid.annotation.negative_frames import discover_negative_frame_indices
 from annolid.core.media.video import CV2Video, read_capture_frame_bgr
 from annolid.data.frame_sampling import discover_labeled_frame_indices
 from annolid.gui.qt_compat import configure_compact_combo
@@ -158,6 +159,7 @@ class FrameSelectionQueueWidget(QtWidgets.QWidget):
         self._result: Optional[FrameSelectionResult] = None
         self._items_by_frame: Dict[int, SelectedFrameItem] = {}
         self._labeled_frames: set[int] = set()
+        self._negative_frames: set[int] = set()
         self._thumbnails: "OrderedDict[int, QtGui.QIcon]" = OrderedDict()
         self._thumb_worker: Optional[_ThumbnailLoaderWorker] = None
         self._export_worker: Optional[_MaterializeQueueWorker] = None
@@ -350,7 +352,11 @@ class FrameSelectionQueueWidget(QtWidgets.QWidget):
         item = self._items_by_frame.get(int(frame_index))
         if item is None:
             return ""
-        status = "Labeled" if int(frame_index) in self._labeled_frames else "Queued"
+        status = (
+            "Negative"
+            if int(frame_index) in self._negative_frames
+            else ("Labeled" if int(frame_index) in self._labeled_frames else "Queued")
+        )
         task_tag = self._result.task if self._result is not None else "labeling"
         reason = f" · {item.reason}" if item.reason else ""
         return f"Frame {int(frame_index)} ({status} for {task_tag}{reason})"
@@ -379,6 +385,7 @@ class FrameSelectionQueueWidget(QtWidgets.QWidget):
         self._result = None
         self._items_by_frame.clear()
         self._labeled_frames.clear()
+        self._negative_frames.clear()
 
         restored = False
         if autoload_queue and self._video_path is not None:
@@ -435,36 +442,55 @@ class FrameSelectionQueueWidget(QtWidgets.QWidget):
             self._start_thumbnail_worker()
 
     def refresh_labeled_status(self) -> None:
-        """Re-scan dual annotation storage to refresh labeled/pending badges."""
+        """Re-scan dual annotation storage to refresh labeled/negative/pending badges."""
         if self._annotation_dir is None:
             self._labeled_frames = {
                 idx
                 for idx, item in self._items_by_frame.items()
                 if item.already_labeled
             }
+            self._negative_frames = set()
             return
         discovered = discover_labeled_frame_indices(
-            self._annotation_dir, require_shapes=True
+            self._annotation_dir, require_shapes=True, include_negative=True
         )
+        negatives, _conflicts = discover_negative_frame_indices(self._annotation_dir)
+        self._negative_frames = {
+            idx for idx in self._items_by_frame if idx in negatives
+        }
         self._labeled_frames = {
-            idx for idx in self._items_by_frame if idx in discovered
+            idx
+            for idx in self._items_by_frame
+            if idx in discovered or idx in self._negative_frames
         }
 
-    def mark_frame_labeled(self, frame_index: int, *, labeled: bool = True) -> bool:
+    def mark_frame_labeled(
+        self,
+        frame_index: int,
+        *,
+        labeled: bool = True,
+        negative: Optional[bool] = None,
+    ) -> bool:
         """Update queue state when a frame is saved. Returns True if auto-advance should run."""
         idx = int(frame_index)
         if idx not in self._items_by_frame:
             return False
-        if labeled:
+        if negative is not None:
+            if negative:
+                self._negative_frames.add(idx)
+            else:
+                self._negative_frames.discard(idx)
+        effective_labeled = bool(labeled or (idx in self._negative_frames))
+        if effective_labeled:
             self._labeled_frames.add(idx)
         else:
             self._labeled_frames.discard(idx)
         self._rebuild_list_view()
         self._update_header_and_buttons()
-        if labeled and not self.unlabeled_frame_indices():
+        if effective_labeled and not self.unlabeled_frame_indices():
             self.statusMessage.emit("All queued frames are labeled!")
             return False
-        return bool(labeled and self.auto_advance_cb.isChecked())
+        return bool(effective_labeled and self.auto_advance_cb.isChecked())
 
     def set_current_frame(self, frame_index: Optional[int]) -> None:
         self._current_frame = int(frame_index) if frame_index is not None else None
@@ -526,6 +552,7 @@ class FrameSelectionQueueWidget(QtWidgets.QWidget):
         self._result = None
         self._items_by_frame.clear()
         self._labeled_frames.clear()
+        self._negative_frames.clear()
         if remove_manifest and self._video_path is not None:
             qpath = default_queue_manifest_path(self._video_path, self._annotation_dir)
             try:
@@ -629,19 +656,23 @@ class FrameSelectionQueueWidget(QtWidgets.QWidget):
         ordered = self._visible_frame_order()
         for fidx in ordered:
             item = self._items_by_frame[fidx]
+            is_negative = fidx in self._negative_frames
             is_labeled = fidx in self._labeled_frames
-            badge = "✓" if is_labeled else "○"
+            badge = "⊘" if is_negative else ("✓" if is_labeled else "○")
             ts_str = (
                 f" · {_format_seconds_short(item.timestamp_sec)}"
                 if item.timestamp_sec is not None
                 else ""
             )
+            neg_tag = " · negative" if is_negative else ""
             subtitle = item.reason or item.selection_role
-            text = f"{badge} Frame {fidx:06d}{ts_str}\n   {subtitle}"
+            text = f"{badge} Frame {fidx:06d}{ts_str}{neg_tag}\n   {subtitle}"
             witem = QtWidgets.QListWidgetItem(text)
             witem.setData(QtCore.Qt.UserRole, int(fidx))
             witem.setToolTip(self.tooltip_for_frame(fidx))
-            if is_labeled:
+            if is_negative:
+                witem.setForeground(QtGui.QBrush(QtGui.QColor(37, 99, 235)))
+            elif is_labeled:
                 witem.setForeground(QtGui.QBrush(QtGui.QColor(34, 139, 34)))
             icon = self._thumbnails.get(fidx)
             if icon is not None:

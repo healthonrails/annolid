@@ -1,0 +1,179 @@
+"""Helpers for explicit negative (background) frame annotations.
+
+A negative frame is an empty frame explicitly marked by a user as containing no
+target animals/objects (``flags["negative_frame"] = True``). Marking negative
+frames lets object-detection, segmentation, and pose training pipelines include
+verified background examples to reduce false positives, while keeping labeling
+progress, active-learning queues, and Label QC consistent across both per-frame
+LabelMe JSON files and NDJSON ``AnnotationStore`` records.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict, Mapping, Optional, Sequence, Set, Tuple
+
+from annolid.utils.zone_shapes import is_zone_shape_payload
+
+__all__ = [
+    "NEGATIVE_FRAME_FLAG",
+    "is_negative_frame_flags",
+    "is_negative_frame_payload",
+    "has_non_zone_shapes",
+    "is_labeled_frame_payload",
+    "set_negative_frame_flag",
+    "strip_system_frame_flags",
+    "discover_negative_frame_indices",
+]
+
+NEGATIVE_FRAME_FLAG = "negative_frame"
+
+# Frame-level metadata flags that should not be rendered as behavior pills.
+_SYSTEM_FRAME_FLAGS = frozenset({NEGATIVE_FRAME_FLAG})
+
+
+def _coerce_bool_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
+def is_negative_frame_flags(flags: Optional[Mapping[str, Any]]) -> bool:
+    """Return True when a LabelMe ``flags`` dict marks a negative/background frame."""
+    if not isinstance(flags, Mapping):
+        return False
+    return _coerce_bool_flag(flags.get(NEGATIVE_FRAME_FLAG))
+
+
+def is_negative_frame_payload(payload: Optional[Mapping[str, Any]]) -> bool:
+    """Return True when a LabelMe JSON or AnnotationStore record is a negative frame."""
+    if not isinstance(payload, Mapping):
+        return False
+    if is_negative_frame_flags(payload.get("flags")):
+        return True
+    # Also tolerate explicit top-level boolean if written by external tools.
+    return _coerce_bool_flag(payload.get(NEGATIVE_FRAME_FLAG))
+
+
+def has_non_zone_shapes(payload: Optional[Mapping[str, Any]]) -> bool:
+    """Return True when ``payload`` contains at least one non-zone annotation shape."""
+    if not isinstance(payload, Mapping):
+        return False
+    shapes = payload.get("shapes")
+    if not isinstance(shapes, Sequence) or isinstance(shapes, (str, bytes)):
+        return False
+    for shape in shapes:
+        if not isinstance(shape, Mapping):
+            continue
+        if is_zone_shape_payload(shape):
+            continue
+        return True
+    return False
+
+
+def is_labeled_frame_payload(
+    payload: Optional[Mapping[str, Any]],
+    *,
+    include_negative: bool = True,
+) -> bool:
+    """Return True when a LabelMe payload has shapes OR is marked as a negative frame."""
+    if not isinstance(payload, Mapping):
+        return False
+    shapes = payload.get("shapes")
+    if isinstance(shapes, list) and len(shapes) > 0:
+        return True
+    if include_negative and is_negative_frame_payload(payload):
+        return True
+    return False
+
+
+def set_negative_frame_flag(
+    flags: Optional[Mapping[str, Any]],
+    enabled: bool,
+) -> Dict[str, Any]:
+    """Return a copy of ``flags`` with ``negative_frame`` set or removed cleanly."""
+    updated = dict(flags or {})
+    if enabled:
+        updated[NEGATIVE_FRAME_FLAG] = True
+    else:
+        updated.pop(NEGATIVE_FRAME_FLAG, None)
+    return updated
+
+
+def strip_system_frame_flags(flags: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Return ``flags`` without system metadata keys like ``negative_frame``."""
+    if not isinstance(flags, Mapping):
+        return {}
+    return {
+        str(k): v
+        for k, v in flags.items()
+        if str(k).strip() and str(k).strip() not in _SYSTEM_FRAME_FLAGS
+    }
+
+
+def discover_negative_frame_indices(
+    annotation_dir: Optional[str | Path],
+) -> Tuple[Set[int], Set[int]]:
+    """Scan dual annotation storage for negative frames.
+
+    Returns ``(negative_frames, conflicting_negative_frames)`` where
+    ``conflicting_negative_frames`` is the subset of negative frames that still
+    contain non-zone shapes (surfaced by Label QC).
+    """
+    if annotation_dir is None:
+        return set(), set()
+    folder = Path(annotation_dir).expanduser()
+    if not folder.is_dir():
+        return set(), set()
+
+    from annolid.infrastructure import AnnotationStore, load_labelme_json
+
+    negatives: Set[int] = set()
+    conflicts: Set[int] = set()
+
+    ignored_names = {
+        "pose_schema.json",
+        "project_schema.json",
+        "frame_selection_queue.json",
+        "frame_selection_manifest.json",
+        "outlier_frames_manifest.json",
+    }
+
+    # 1. Per-frame disk LabelMe JSONs.
+    for json_path in folder.glob("*.json"):
+        name_lower = json_path.name.lower()
+        if name_lower in ignored_names or name_lower.endswith(
+            ("_tracking_stats.json", "_zones.json", "_gap_report.json")
+        ):
+            continue
+        fidx = AnnotationStore.frame_number_from_path(json_path)
+        if fidx is None:
+            continue
+        try:
+            payload = load_labelme_json(json_path)
+        except Exception:
+            continue
+        if is_negative_frame_payload(payload):
+            negatives.add(int(fidx))
+            if has_non_zone_shapes(payload):
+                conflicts.add(int(fidx))
+
+    # 2. NDJSON AnnotationStore.
+    try:
+        stub = folder / f"{folder.name}_000000000.json"
+        store = AnnotationStore.for_frame_path(stub)
+        if store.store_path.is_file():
+            for fidx in store.iter_frames():
+                record = store.get_frame(int(fidx))
+                if is_negative_frame_payload(record):
+                    negatives.add(int(fidx))
+                    if has_non_zone_shapes(record):
+                        conflicts.add(int(fidx))
+    except Exception:
+        pass
+
+    return negatives, conflicts

@@ -162,15 +162,15 @@ def is_labeled_labelme_json(
     json_path: Path,
     *,
     payload: Optional[Dict[str, object]] = None,
+    include_negative: bool = True,
 ) -> bool:
-    """Return True when the JSON contains at least one shape."""
+    """Return True when the JSON contains at least one shape or marks a negative frame."""
+    from annolid.annotation.negative_frames import is_labeled_frame_payload
+
     resolved_payload = (
         payload if isinstance(payload, dict) else _load_labelme_payload(json_path)
     )
-    if not isinstance(resolved_payload, dict):
-        return False
-    shapes = resolved_payload.get("shapes", [])
-    return bool(isinstance(shapes, list) and len(shapes) > 0)
+    return is_labeled_frame_payload(resolved_payload, include_negative=include_negative)
 
 
 def build_label_index_record(

@@ -2319,6 +2319,39 @@ class AnnotationStore:
 
         return self._remove_frames_matching(_should_remove)
 
+    def remove_frames_outside_range(
+        self,
+        start_frame: int,
+        end_frame: int,
+        protected_frames: Optional[Iterable[int]] = None,
+    ) -> int:
+        """Remove frames strictly outside ``[start_frame, end_frame]`` unless protected.
+
+        Args:
+            start_frame: Lowest frame index to retain (inclusive).
+            end_frame: Highest frame index to retain (inclusive).
+            protected_frames: Optional iterable of frame numbers that should never
+                be removed, even if outside ``[start_frame, end_frame]``.
+
+        Returns:
+            The number of store records that were removed.
+        """
+        lo = min(int(start_frame), int(end_frame))
+        hi = max(int(start_frame), int(end_frame))
+        try:
+            protected: Set[int] = {
+                int(frame) for frame in (protected_frames or []) if frame is not None
+            }
+        except Exception:
+            protected = set()
+
+        return self._remove_frames_matching(
+            lambda frame_number: (
+                (frame_number < lo or frame_number > hi)
+                and frame_number not in protected
+            )
+        )
+
     def write_stub(
         self,
         frame_file: Union[str, Path],
