@@ -95,6 +95,7 @@ async def prepare_context_tools(
     always_disabled_tools: Iterable[str],
     web_tools: Iterable[str],
     resolve_policy: Callable[..., Any] = resolve_allowed_tools,
+    default_videos_provider: Callable[[], Iterable[str]] | None = None,
 ) -> ContextToolPreparation:
     tools = FunctionToolRegistry()
     t_before_register = time.perf_counter()
@@ -122,6 +123,7 @@ async def prepare_context_tools(
             google_drive_enabled=google_drive_enabled,
             google_colab_cfg=google_colab_cfg,
             box_cfg=box_cfg,
+            default_videos_provider=default_videos_provider,
         )
         register_gui_tools(tools)
     t_after_register = time.perf_counter()

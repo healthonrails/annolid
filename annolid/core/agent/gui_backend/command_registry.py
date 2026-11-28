@@ -226,6 +226,50 @@ def _parse_behavior_command(text: str) -> Dict[str, Any]:
     return {"name": "open_behavior_dialog", "args": {}}
 
 
+def _parse_sim2real_command(text: str) -> Dict[str, Any]:
+    trimmed = str(text or "").strip()
+    if not _matches_slash_prefix(trimmed, "/sim2real"):
+        return {}
+    raw_args = trimmed[len("/sim2real") :].strip()
+    if not raw_args:
+        return {"name": "open_sim2real_studio", "args": {}}
+    try:
+        tokens = shlex.split(raw_args)
+    except ValueError:
+        tokens = raw_args.split()
+    project_dir = ""
+    example_videos: list[str] = []
+    for token in tokens:
+        if "=" in token:
+            key, val = token.split("=", 1)
+            k = str(key).strip().lower()
+            v = _strip_wrapping_quotes(val)
+            if k in {"project", "project_dir", "dir"} and v:
+                project_dir = v
+            elif k in {"video", "videos", "example_video", "example_videos"} and v:
+                example_videos.extend(
+                    part.strip() for part in v.split(",") if part.strip()
+                )
+        else:
+            cleaned = _strip_wrapping_quotes(token)
+            if not cleaned:
+                continue
+            if _looks_like_video_path_token(cleaned) and re.search(
+                r"\.(?:mp4|avi|mov|mkv|m4v|wmv|flv|webm)\b",
+                cleaned,
+                flags=re.IGNORECASE,
+            ):
+                example_videos.append(cleaned)
+            elif not project_dir:
+                project_dir = cleaned
+    args: Dict[str, Any] = {}
+    if project_dir:
+        args["project_dir"] = project_dir
+    if example_videos:
+        args["example_videos"] = example_videos
+    return {"name": "open_sim2real_studio", "args": args}
+
+
 def _parse_slash_command_action_args(raw: str, slash: str) -> Dict[str, str]:
     trimmed = str(raw or "").strip()
     if not _matches_slash_prefix(trimmed, slash):
@@ -489,6 +533,25 @@ DIRECT_SLASH_COMMAND_SPECS: Tuple[SlashCommandSpec, ...] = (
         action="open_behavior_dialog",
         examples=("'/behavior'",),
         parser=_parse_behavior_command,
+    ),
+    SlashCommandSpec(
+        name="sim2real",
+        aliases=("sim2real",),
+        display="/sim2real",
+        description="Open Sim-to-Real Studio (sample videos -> 3D mouse sim -> train pose/body parts)",
+        insert="",
+        kind="action",
+        action="open_sim2real_studio",
+        examples=(
+            "'/sim2real'",
+            "'/sim2real project=/path/to/sim2real_project'",
+        ),
+        prompt_examples=(
+            "'open sim-to-real studio'",
+            "'sample my mouse videos, generate a 3D mouse dataset, and train a pose model'",
+        ),
+        required_tools=("sim2real_workflow", "gui_open_sim2real_studio"),
+        parser=_parse_sim2real_command,
     ),
     SlashCommandSpec(
         name="dreaming",

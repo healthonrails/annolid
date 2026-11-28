@@ -1400,6 +1400,18 @@ class StreamingChatTask(
             prepared.t_after_config,
         )
 
+    def _resolve_active_gui_videos(self) -> List[str]:
+        host = getattr(self.widget, "host_window_widget", None) if self.widget else None
+        if host is None:
+            return []
+        raw = str(getattr(host, "video_file", "") or "").strip()
+        if not raw:
+            return []
+        cand = Path(raw).expanduser()
+        if cand.exists():
+            return [str(cand.resolve())]
+        return []
+
     async def _prepare_context_tools(
         self,
         *,
@@ -1420,6 +1432,7 @@ class StreamingChatTask(
             always_disabled_tools=_GUI_ALWAYS_DISABLED_TOOLS,
             web_tools=_GUI_WEB_TOOLS,
             resolve_policy=resolve_allowed_tools,
+            default_videos_provider=self._resolve_active_gui_videos,
         )
         self._last_tool_permission_context = getattr(
             prepared, "permission_context", None
@@ -1446,6 +1459,7 @@ class StreamingChatTask(
                 "open_in_browser": self._tool_gui_open_in_browser,
                 "open_threejs": self._tool_gui_open_threejs,
                 "open_threejs_example": self._tool_gui_open_threejs_example,
+                "open_sim2real_studio": self._tool_gui_open_sim2real_studio,
                 "web_get_dom_text": self._tool_gui_web_get_dom_text,
                 "web_capture_screenshot": self._tool_gui_web_capture_screenshot,
                 "web_describe_view": self._tool_gui_web_describe_view,
@@ -2031,6 +2045,55 @@ class StreamingChatTask(
             return {"ok": False, "error": "Failed to queue Three.js example action"}
         return {"ok": True, "queued": True, "example_id": resolved}
 
+    def _tool_gui_open_sim2real_studio(
+        self,
+        project_dir: str = "",
+        example_videos: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        resolved_project = ""
+        raw_project = str(project_dir or "").strip()
+        if raw_project:
+            try:
+                workspace = self._get_workspace().resolve()
+                cand = Path(raw_project).expanduser()
+                target = (cand if cand.is_absolute() else (workspace / cand)).resolve()
+                roots = [workspace]
+                for extra in getattr(self, "_allowed_read_roots", []) or []:
+                    if str(extra).strip():
+                        roots.append(Path(str(extra)).expanduser().resolve())
+                if not any(target == r or r in target.parents for r in roots):
+                    return {
+                        "ok": False,
+                        "error": f"project_dir resolves outside allowed workspace roots: {raw_project}",
+                    }
+                resolved_project = str(target)
+            except Exception as exc:
+                return {"ok": False, "error": f"Invalid project_dir: {exc}"}
+
+        resolved_videos: list[str] = []
+        for raw_video in example_videos or []:
+            text = str(raw_video or "").strip()
+            if not text:
+                continue
+            resolved_path, err = self._resolve_video_path_for_gui_tool(text)
+            if err:
+                return {"ok": False, "error": err}
+            if resolved_path:
+                resolved_videos.append(resolved_path)
+
+        if not self._invoke_widget_slot(
+            "bot_open_sim2real_studio",
+            QtCore.Q_ARG(str, resolved_project),
+            QtCore.Q_ARG(str, json.dumps(resolved_videos, ensure_ascii=False)),
+        ):
+            return {"ok": False, "error": "Failed to queue Sim-to-Real Studio action"}
+        return {
+            "ok": True,
+            "queued": True,
+            "project_dir": resolved_project,
+            "example_videos": resolved_videos,
+        }
+
     def _tool_gui_web_get_dom_text(self, max_chars: int = 8000) -> Dict[str, Any]:
         return get_chat_web_dom_text(
             invoke_widget_json_slot=self._invoke_widget_json_slot,
@@ -2443,6 +2506,7 @@ class StreamingChatTask(
             "dream_memory": self._tool_gui_dream_memory,
             "open_track_dialog": self._tool_gui_open_track_dialog,
             "open_behavior_dialog": self._tool_gui_open_behavior_dialog,
+            "open_sim2real_studio": self._tool_gui_open_sim2real_studio,
             "list_dir": self._tool_gui_list_dir,
             "read_file": self._tool_gui_read_file,
             "exec_command": self._tool_gui_exec_command,

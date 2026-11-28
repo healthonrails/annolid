@@ -940,6 +940,11 @@ class AIChatSlashMixin:
             self._clear_active_slash_token()
             self.bot_open_behavior_slash_dialog()
             return
+        if action == "open_sim2real_studio":
+            self._hide_slash_completion_ui()
+            self._clear_active_slash_token()
+            self.bot_open_sim2real_studio("", "")
+            return
         context = dict(getattr(self, "_slash_completion_context_state", {}) or {})
         token_start = int(context.get("token_start") or 0)
         token_end = int(context.get("token_end") or 0)

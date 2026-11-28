@@ -1106,16 +1106,31 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
             self.project_dir_edit.setText(chosen)
             self._on_load_project_clicked()
 
+    def load_project(
+        self,
+        project_dir: Optional[str | Path] = None,
+        *,
+        initial_video_paths: Optional[list[str]] = None,
+    ) -> None:
+        if project_dir is not None and str(project_dir).strip():
+            resolved = Path(project_dir).expanduser().resolve()
+            self.project_dir_edit.setText(str(resolved))
+            self._service = Sim2RealWorkflowService(
+                resolved, colab_service=self._colab_service
+            )
+            self.videos_list.clear()
+            self._sync_ui_from_state()
+            self.status_label.setText(self.tr(f"Loaded project: {resolved.name}"))
+        if initial_video_paths:
+            for vp in initial_video_paths:
+                if vp and Path(vp).exists():
+                    self._add_example_video_item(str(Path(vp).resolve()))
+
     def _on_load_project_clicked(self) -> None:
         raw = self.project_dir_edit.text().strip()
         if not raw:
             return
-        self._service = Sim2RealWorkflowService(
-            Path(raw), colab_service=self._colab_service
-        )
-        self.videos_list.clear()
-        self._sync_ui_from_state()
-        self.status_label.setText(self.tr(f"Loaded project: {Path(raw).name}"))
+        self.load_project(raw)
 
     def _on_add_videos_clicked(self) -> None:
         files, _ = QtWidgets.QFileDialog.getOpenFileNames(

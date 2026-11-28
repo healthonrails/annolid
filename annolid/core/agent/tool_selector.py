@@ -60,6 +60,72 @@ WEB_INTENT_TOKENS: frozenset[str] = frozenset(
         "url",
     }
 )
+_EXPLICIT_WEB_INTENT_TOKENS: frozenset[str] = WEB_INTENT_TOKENS - {
+    "3d",
+    "three",
+    "threejs",
+}
+SIM2REAL_EXPLICIT_TOKENS: frozenset[str] = frozenset(
+    {
+        "sim2real",
+        "synthetic",
+        "flybody",
+        "mouse13",
+        "calms7",
+        "topdown6",
+        "dino_kpseg",
+        "keypoint_rcnn",
+        "randomization",
+    }
+)
+SIM2REAL_SIM_TOKENS: frozenset[str] = frozenset(
+    {
+        "3d",
+        "sim",
+        "simulate",
+        "simulated",
+        "simulation",
+        "simulations",
+        "simulator",
+    }
+)
+SIM2REAL_WORKFLOW_TOKENS: frozenset[str] = frozenset(
+    {
+        "dataset",
+        "datasets",
+        "train",
+        "training",
+        "finetune",
+        "pose",
+        "keypoint",
+        "keypoints",
+        "body",
+        "part",
+        "parts",
+        "sample",
+        "samples",
+        "sampling",
+        "recording",
+        "recordings",
+        "colab",
+        "generate",
+        "matching",
+        "match",
+        "simulate",
+        "simulated",
+        "simulation",
+        "simulations",
+        "simulator",
+    }
+)
+SIM2REAL_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "sim2real_workflow",
+        "gui_open_sim2real_studio",
+        "google_colab",
+        "annolid_train_start",
+    }
+)
 VCS_INTENT_TOKENS: frozenset[str] = frozenset(
     {
         "git",
@@ -168,6 +234,8 @@ DEFAULT_TOOL_PRIORITY: tuple[str, ...] = (
     "gui_open_in_browser",
     "gui_open_threejs",
     "gui_open_threejs_example",
+    "sim2real_workflow",
+    "gui_open_sim2real_studio",
     "clawhub_search_skills",
     "clawhub_install_skill",
     "gui_web_get_dom_text",
@@ -216,7 +284,61 @@ COMPANION_TOOLS: Mapping[str, tuple[str, ...]] = {
     ),
     "web_search": ("web_fetch",),
     "memory_search": ("memory_get",),
+    "sim2real_workflow": (
+        "gui_open_sim2real_studio",
+        "google_colab",
+        "gui_context",
+        "read_file",
+    ),
 }
+
+
+def _has_sim2real_intent(query_tokens: Sequence[str]) -> bool:
+    token_set = set(query_tokens)
+    if SIM2REAL_EXPLICIT_TOKENS.intersection(token_set):
+        return True
+    if any(tok.startswith("s2r_") for tok in token_set):
+        return True
+    if SIM2REAL_SIM_TOKENS.intersection(token_set) and (
+        SIM2REAL_WORKFLOW_TOKENS.intersection(token_set)
+    ):
+        return True
+    has_pose_or_parts = bool(
+        {"pose", "keypoint", "keypoints"}.intersection(token_set)
+        or ("body" in token_set and bool({"part", "parts"}.intersection(token_set)))
+    )
+    has_train_or_data = bool(
+        {
+            "train",
+            "training",
+            "finetune",
+            "dataset",
+            "datasets",
+            "sample",
+            "samples",
+            "sampling",
+        }.intersection(token_set)
+    )
+    if (
+        has_pose_or_parts
+        and has_train_or_data
+        and bool(
+            {
+                "mouse",
+                "mice",
+                "rat",
+                "rats",
+                "fly",
+                "flies",
+                "video",
+                "videos",
+                "recording",
+                "recordings",
+            }.intersection(token_set)
+        )
+    ):
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -477,7 +599,11 @@ def select_relevant_tool_definitions(
 
     scored: List[tuple[int, Dict[str, Any]]] = []
     entries = list(tool_index) or compile_tool_index(tools)
+    sim2real_intent = _has_sim2real_intent(query_tokens)
     web_intent = bool(WEB_INTENT_TOKENS.intersection(query_tokens))
+    if sim2real_intent and not _EXPLICIT_WEB_INTENT_TOKENS.intersection(query_tokens):
+        # Do not let "3d" in a 3D mouse simulation/training request trigger web-browser priority.
+        web_intent = False
     fast_web_data_intent = has_fast_web_data_intent(query_tokens)
     weather_intent = bool(WEATHER_INTENT_TOKENS.intersection(query_tokens))
     vcs_intent = bool(VCS_INTENT_TOKENS.intersection(query_tokens))
@@ -493,6 +619,15 @@ def select_relevant_tool_definitions(
             score += 6
         elif entry.name in companion_boost_names:
             score += 4
+        if sim2real_intent:
+            if entry.name == "sim2real_workflow":
+                score += 28
+            elif entry.name == "gui_open_sim2real_studio":
+                score += 14
+            elif entry.name in SIM2REAL_TOOL_NAMES:
+                score += 8
+            elif entry.name == "gui_context":
+                score += 4
         if analytics_intent and entry.name in ANALYTICS_TOOL_NAMES:
             score += 14
         if browser_first_for_web and web_intent:
@@ -549,6 +684,22 @@ def select_relevant_tool_definitions(
             elif len(selected) < max_tools:
                 selected.append(read_file_schema)
                 selected_names.add("read_file")
+    if sim2real_intent and "sim2real_workflow" not in selected_names:
+        sim2real_schema = next(
+            (
+                schema
+                for schema in tools
+                if str((schema.get("function") or {}).get("name") or "")
+                == "sim2real_workflow"
+            ),
+            None,
+        )
+        if sim2real_schema is not None:
+            if len(selected) < max_tools:
+                selected.insert(0, sim2real_schema)
+            elif selected:
+                selected[-1] = sim2real_schema
+            selected_names.add("sim2real_workflow")
     if vcs_intent:
         tool_by_name = {
             str((schema.get("function") or {}).get("name") or ""): schema
@@ -599,6 +750,10 @@ __all__ = [
     "COMPANION_TOOLS",
     "DEFAULT_TOOL_PRIORITY",
     "DEFAULT_TOOL_SELECTION_MAX",
+    "SIM2REAL_EXPLICIT_TOKENS",
+    "SIM2REAL_SIM_TOKENS",
+    "SIM2REAL_TOOL_NAMES",
+    "SIM2REAL_WORKFLOW_TOKENS",
     "TOOL_SELECTOR_STOPWORDS",
     "ToolSchemaIndex",
     "VCS_INTENT_TOKENS",

@@ -43,7 +43,9 @@ _TOOL_PREFIXES = (
     "run_swarm",
 )
 # Parameter names in tool signatures that happen to start with a tool prefix.
-_NON_TOOL_PARAM_NAMES = frozenset({"video_folder", "video_path", "video_description"})
+_NON_TOOL_PARAM_NAMES = frozenset(
+    {"video_dir", "video_folder", "video_path", "video_description"}
+)
 
 
 def _collect_registered_tool_names() -> set[str]:

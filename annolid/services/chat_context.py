@@ -28,6 +28,7 @@ async def prepare_chat_context_tools(
     always_disabled_tools: set[str],
     web_tools: set[str],
     resolve_policy: Callable[..., Any],
+    default_videos_provider: Callable[[], Any] | None = None,
 ):
     return await prepare_gui_context_tools(
         include_tools=include_tools,
@@ -41,6 +42,7 @@ async def prepare_chat_context_tools(
         always_disabled_tools=always_disabled_tools,
         web_tools=web_tools,
         resolve_policy=resolve_policy,
+        default_videos_provider=default_videos_provider,
     )
 
 

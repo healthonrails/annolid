@@ -69,6 +69,11 @@ _WRAPPED_GUI_TOOL_SPECS: Tuple[Tuple[str, str], ...] = (
 )
 
 
+_OPTIONAL_WRAPPED_GUI_TOOL_SPECS: Tuple[Tuple[str, str], ...] = (
+    ("open_sim2real_studio_callback", "open_sim2real_studio"),
+)
+
+
 def register_chat_gui_tools(
     tools: FunctionToolRegistry,
     *,
@@ -86,4 +91,8 @@ def register_chat_gui_tools(
         if callback is None:
             raise KeyError(f"Missing GUI tool handler: {handler_key}")
         kwargs[register_kwarg] = wrap_tool_callback(handler_key, callback)
+    for register_kwarg, handler_key in _OPTIONAL_WRAPPED_GUI_TOOL_SPECS:
+        callback = handlers.get(handler_key)
+        if callback is not None:
+            kwargs[register_kwarg] = wrap_tool_callback(handler_key, callback)
     register_annolid_gui_tools(tools, **kwargs)

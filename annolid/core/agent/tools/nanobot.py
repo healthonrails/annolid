@@ -156,6 +156,7 @@ async def register_nanobot_style_tools(
     google_colab_cfg: "GoogleColabConfig | None" = None,
     box_cfg: BoxToolConfig | None = None,
     task_scheduler: "TaskScheduler | None" = None,
+    default_videos_provider: Callable[[], Sequence[str]] | None = None,
     ignored_tools: Sequence[str] = (),
 ) -> None:
     """Register a Nanobot-like default tool set.
@@ -649,6 +650,7 @@ async def register_nanobot_style_tools(
                 default_colab_backend=str(
                     getattr(google_colab_cfg, "backend", "auto") or "auto"
                 ),
+                default_videos_provider=default_videos_provider,
             )
         )
 

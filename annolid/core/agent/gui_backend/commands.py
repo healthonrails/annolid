@@ -1452,6 +1452,15 @@ def parse_direct_gui_command(prompt: str) -> Dict[str, Any]:
             "args": {"frame_index": int(frame_match.group(1))},
         }
 
+    sim2real_studio_match = re.match(
+        r"\s*(?:open|launch|show|start)\s+(?:the\s+)?(?:annolid\s+)?"
+        r"(?:sim2real|sim[\s-]+to[\s-]+real)(?:\s+studio)?\s*$",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if sim2real_studio_match:
+        return {"name": "open_sim2real_studio", "args": {}}
+
     threejs_example_match = re.match(
         r"\s*(?:open|load|show)\s+(?:the\s+)?(?:threejs|three\.js|3d)"
         r"(?:\s+viewer)?\s+(?:an?\s+)?(?:examples?)\b"
@@ -1475,7 +1484,10 @@ def parse_direct_gui_command(prompt: str) -> Dict[str, Any]:
         text,
         flags=re.IGNORECASE,
     )
-    if open_threejs_match:
+    if open_threejs_match and not re.search(
+        r"\b(?:sim2real|sim[\s-]+to[\s-]+real|simulat\w*|synthetic|dataset|train\w*|pose|keypoint|body\s+parts?)\b",
+        lower,
+    ):
         target_raw = _strip_wrapping_quotes(
             _strip_trailing_punctuation(open_threejs_match.group("target") or "")
         )
@@ -1952,6 +1964,17 @@ def prompt_may_need_tools(prompt: str) -> bool:
         "threejs",
         "three.js",
         "3d",
+        "sim2real",
+        "sim-to-real",
+        "synthetic",
+        "simulat",
+        "pose",
+        "keypoint",
+        "body part",
+        "dataset",
+        "train",
+        "fine-tune",
+        "colab",
         "download",
         "fetch",
         "extract",

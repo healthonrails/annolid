@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -558,6 +559,38 @@ class AIChatViewerCitationsMixin:
         try:
             open_example(resolved)
             self.status_label.setText(f"Opened Three.js example: {resolved}")
+        except Exception as exc:
+            self.status_label.setText(f"Bot action failed: {exc}")
+
+    @QtCore.Slot(str, str)
+    def bot_open_sim2real_studio(
+        self, project_dir: str = "", example_videos_json: str = ""
+    ) -> None:
+        host = self.host_window_widget or self.window()
+        open_studio = getattr(host, "open_sim2real_studio", None)
+        if not callable(open_studio):
+            self.status_label.setText(
+                "Bot action failed: Sim-to-Real Studio unavailable."
+            )
+            return
+        videos: list[str] = []
+        raw_videos = str(example_videos_json or "").strip()
+        if raw_videos:
+            try:
+                parsed = json.loads(raw_videos)
+                if isinstance(parsed, list):
+                    videos = [str(v).strip() for v in parsed if str(v).strip()]
+            except Exception:
+                videos = []
+        proj = str(project_dir or "").strip() or None
+        try:
+            open_studio(project_dir=proj, initial_video_paths=videos or None)
+            label = (
+                f"Opened Sim-to-Real Studio ({Path(proj).name})"
+                if proj
+                else "Opened Sim-to-Real Studio."
+            )
+            self.status_label.setText(label)
         except Exception as exc:
             self.status_label.setText(f"Bot action failed: {exc}")
 

@@ -284,14 +284,22 @@ class WorkflowActionsMixin:
         """Open Google Colab Studio (backward-compatible entry point for menu/toolbar)."""
         return self.open_colab_studio(initial_tab="train")
 
-    def open_sim2real_studio(self, *, project_dir: str | None = None):
+    def open_sim2real_studio(
+        self,
+        *,
+        project_dir: str | None = None,
+        initial_video_paths: list[str] | None = None,
+    ):
         """Open Sim-to-Real Studio for example-video matching, 3D Mouse/Fly simulation, and Colab iteration."""
         from annolid.gui.widgets.sim2real_dialog import Sim2RealStudioDialog
 
         dialog = getattr(self, "_sim2real_studio_dialog", None)
+        resolved_videos = [
+            str(v).strip() for v in (initial_video_paths or []) if str(v).strip()
+        ]
         if dialog is None:
             video_file = str(getattr(self, "video_file", "") or "").strip() or None
-            initial_videos = [video_file] if video_file else None
+            initial_videos = resolved_videos or ([video_file] if video_file else None)
             colab_dlg = getattr(self, "_colab_studio_dialog", None)
             colab_svc = (
                 getattr(colab_dlg, "_service", None) if colab_dlg is not None else None
@@ -309,6 +317,13 @@ class WorkflowActionsMixin:
                 lambda *_: setattr(self, "_sim2real_studio_dialog", None)
             )
             self._sim2real_studio_dialog = dialog
+        elif project_dir or resolved_videos:
+            load_project = getattr(dialog, "load_project", None)
+            if callable(load_project):
+                load_project(
+                    project_dir=project_dir,
+                    initial_video_paths=resolved_videos or None,
+                )
 
         dialog.show()
         dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)

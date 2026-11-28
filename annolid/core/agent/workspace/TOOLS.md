@@ -18,7 +18,7 @@ Concise routing guide for the Annolid agent tool stack (exact JSON parameter sch
 - Datasets: `annolid_dataset_inspect` (read-only) -> `annolid_dataset_prepare(allow_mutation=true)`
 - Training & Eval: `annolid_train_models`, `annolid_train_help`, `annolid_train_start(allow_mutation=true, background=true)`, `annolid_eval_start(allow_mutation=true)`, `annolid_eval_report(allow_mutation=true)`
 - Remote GPU: `google_colab` (`auth_status`, `doctor`, `list_specs`, `list_sessions`, `list_jobs`, `list_templates`, `generate_notebook`, `train`, `predict`, `pull_results`, `stop_session`)
-- Synthetic 3D: `sim2real_workflow` (`status`, `analyze`, `generate`, `iterate`, `evaluate`, `apply_recommendation`, `report`)
+- Synthetic 3D: `sim2real_workflow` (`preflight`, `run_pipeline`, `sample`, `analyze`, `generate`, `iterate`, `evaluate`, `apply_recommendation`, `report`, `status`, `job_status`, `list_jobs`, `cancel_job`; supports `goal="pose"|"body_parts"|"fine_body_parts"|"hierarchical_body_parts"`, `video_dir`, `background=true`) and GUI `gui_open_sim2real_studio`
 
 ## Tracking, Behavior Analytics & Scientific Reporting
 

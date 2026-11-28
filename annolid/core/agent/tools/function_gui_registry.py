@@ -32,6 +32,7 @@ from .function_gui_web import (
     GuiWebRunStepsTool,
 )
 from .function_gui_threejs import (
+    GuiOpenSim2RealStudioTool,
     GuiOpenThreeJsExampleTool,
     GuiOpenThreeJsTool,
 )
@@ -91,6 +92,7 @@ def register_annolid_gui_tools(
     open_in_browser_callback: Optional[ActionCallback] = None,
     open_threejs_callback: Optional[ActionCallback] = None,
     open_threejs_example_callback: Optional[ActionCallback] = None,
+    open_sim2real_studio_callback: Optional[ActionCallback] = None,
     web_get_dom_text_callback: Optional[ActionCallback] = None,
     web_capture_screenshot_callback: Optional[ActionCallback] = None,
     web_describe_view_callback: Optional[ActionCallback] = None,
@@ -159,6 +161,11 @@ def register_annolid_gui_tools(
     registry.register(
         GuiOpenThreeJsExampleTool(
             open_threejs_example_callback=open_threejs_example_callback
+        )
+    )
+    registry.register(
+        GuiOpenSim2RealStudioTool(
+            open_sim2real_studio_callback=open_sim2real_studio_callback
         )
     )
     registry.register(

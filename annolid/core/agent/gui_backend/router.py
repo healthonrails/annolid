@@ -62,6 +62,7 @@ async def execute_direct_gui_command(
     cron: Callable[..., Any],
     open_track_dialog: Callable[[], Any] | None = None,
     open_behavior_dialog: Callable[[], Any] | None = None,
+    open_sim2real_studio: Callable[..., Any] | None = None,
     open_agent_capabilities: Callable[[], Any] | None = None,
     list_dir: Callable[..., Any],
     read_file: Callable[..., Any],
@@ -1069,6 +1070,23 @@ async def execute_direct_gui_command(
         if payload:
             return f"Behavior labeling form result: {payload}."
         return "Failed to open behavior labeling form."
+
+    if name == "open_sim2real_studio":
+        if open_sim2real_studio is None:
+            return "Sim-to-Real Studio is unavailable."
+        payload = await _run(
+            open_sim2real_studio,
+            project_dir=str(args.get("project_dir") or ""),
+            example_videos=list(args.get("example_videos") or []),
+        )
+        if isinstance(payload, dict):
+            if payload.get("ok"):
+                proj = str(payload.get("project_dir") or "").strip()
+                if proj:
+                    return f"Opened Sim-to-Real Studio for project: {proj}"
+                return "Opened Sim-to-Real Studio."
+            return str(payload.get("error") or "Failed to open Sim-to-Real Studio.")
+        return "Opened Sim-to-Real Studio."
 
     if name == "open_agent_capabilities":
         payload = await _run(open_agent_capabilities) if open_agent_capabilities else {}

@@ -108,6 +108,17 @@ annolid-run sim2real status --project ./sim2real_mouse_project
 annolid-run sim2real report --project ./sim2real_mouse_project
 ```
 
+## Annolid Bot (Natural-Language & Chat Usage)
+
+You can ask **Annolid Bot** (in the Annolid GUI AI Chat dock, CLI bot, or connected chat channels) to run the entire Sim-to-Real workflow in plain language:
+
+- *"Sample my mouse videos in `./recordings`, use 3D mouse simulation to generate a matching body-parts dataset, and train a YOLO segmentation model on Colab in the background."*
+- *"Use my currently open video to generate a matching 3D mouse pose dataset (`calms7`) and train a `dino_kpseg` model locally."*
+- *"Check the progress of my Sim-to-Real background job and open Sim-to-Real Studio for that project."*
+- Type `/sim2real` (or `/sim2real project=/path/to/project`) in the GUI chat box to open **Sim-to-Real Studio** directly.
+
+Under the hood, Annolid Bot uses `sim2real_workflow` (with `preflight` readiness checks, one-shot `action="run_pipeline"`, intent presets `goal="pose"|"body_parts"|"fine_body_parts"|"hierarchical_body_parts"`, `video_dir` auto-discovery, active GUI video handoff, and persisted non-blocking `background=true` jobs monitored via `job_status` / `list_jobs` / `cancel_job`) plus `gui_open_sim2real_studio` in the desktop app.
+
 ## GUI Usage
 
 1. Open **AI & Models → Sim-to-Real Studio (3D Sim → Colab)…** (or click **Sim-to-Real Studio…** in the Google Colab Studio header bar).

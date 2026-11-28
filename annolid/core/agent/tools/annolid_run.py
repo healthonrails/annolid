@@ -88,6 +88,7 @@ class AnnolidRunTool(FunctionTool):
             "remove",
             "rollback",
             "run",
+            "sample",
             "set",
             "shadow",
             "stop",
@@ -342,6 +343,11 @@ class AnnolidRunTool(FunctionTool):
 
         idx = 0
         tokens = [str(part or "").strip() for part in argv if str(part or "").strip()]
+        subcommand = next(
+            (tok.lower() for tok in tokens if not tok.startswith("-")),
+            "",
+        )
+        _sim2real_pose_presets = frozenset({"mouse13", "calms7", "topdown6"})
         while idx < len(tokens):
             tok = tokens[idx]
             if tok.startswith("-"):
@@ -356,10 +362,21 @@ class AnnolidRunTool(FunctionTool):
                 elif flag_low in self._READ_PATH_FLAGS:
                     write_ws = flag_low == "--workspace" and allow_mutation
                     if has_eq:
-                        _check_candidate(inline_val, write_target=write_ws)
+                        val_to_check = inline_val
                     elif idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
-                        _check_candidate(tokens[idx + 1], write_target=write_ws)
+                        val_to_check = tokens[idx + 1]
                         idx += 1
+                    else:
+                        val_to_check = ""
+                    if (
+                        flag_low == "--pose-schema"
+                        and subcommand == "sim2real"
+                        and val_to_check.strip().lower() in _sim2real_pose_presets
+                    ):
+                        idx += 1
+                        continue
+                    if val_to_check:
+                        _check_candidate(val_to_check, write_target=write_ws)
                 elif has_eq and (
                     inline_val.startswith(("/", "~", "./", "../"))
                     or "/" in inline_val

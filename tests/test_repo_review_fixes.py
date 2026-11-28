@@ -770,7 +770,7 @@ def test_sim2real_export_keeps_source_groups_disjoint_across_splits(
         )
 
     yolo_dir = tmp_path / "yolo"
-    _yaml, _names, n_train, n_val = _export_yolo_dataset(
+    _yaml, _names, _kps, train_records, val_records, _sem_dir = _export_yolo_dataset(
         records,
         yolo_dir=yolo_dir,
         task="yolo_seg",
@@ -785,7 +785,7 @@ def test_sim2real_export_keeps_source_groups_disjoint_across_splits(
     real_in_train = any("real_0" in s for s in train_stems)
     real_in_val = any("real_0" in s for s in val_stems)
     assert not (real_in_train and real_in_val)
-    assert n_train > 0 and n_val > 0
+    assert len(train_records) > 0 and len(val_records) > 0
 
 
 def test_distribution_guard_rejects_any_mlpackage_and_nested_project_json() -> None:
