@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import threading
@@ -46,7 +47,12 @@ def _emit_progress(cb: ProgressCallback, pct: int, label: str) -> None:
             pass
 
 
-def _default_base_weights_for_task(task: str) -> str:
+def _default_base_weights_for_task(task: str, model: str = "yolo") -> str:
+    m = str(model or "yolo").strip().lower()
+    if m == "dino_kpseg":
+        return "facebook/dinov3-vits16-pretrain-lvd1689m"
+    if m == "keypoint_rcnn":
+        return ""
     t = str(task or "yolo_seg").strip().lower()
     if t == "yolo_pose":
         return "yolo11n-pose.pt"
@@ -55,19 +61,39 @@ def _default_base_weights_for_task(task: str) -> str:
     return "yolo11n-seg.pt"
 
 
-def _find_best_weights(search_dir: Path) -> str:
+def _find_best_weights(search_dir: Path, *, model: str = "yolo") -> str:
     if not search_dir.exists():
         return ""
-    for pattern in (
-        "**/weights/best.pt",
-        "**/best.pt",
-        "**/weights/last.pt",
-        "**/*.pt",
-    ):
+    m = str(model or "yolo").strip().lower()
+    if m == "keypoint_rcnn":
+        patterns = ("**/model_final.pth", "**/best*.pth", "**/*.pth", "**/*.pt")
+    elif m == "dino_kpseg":
+        patterns = ("**/best*.pt", "**/best*.pth", "**/*.pt", "**/*.pth")
+    else:
+        patterns = ("**/weights/best.pt", "**/best.pt", "**/weights/last.pt", "**/*.pt")
+    for pattern in patterns:
         hits = sorted(search_dir.glob(pattern), key=lambda p: p.stat().st_mtime)
         if hits:
             return str(hits[-1].resolve())
     return ""
+
+
+def _resolve_dataset_input_for_model(
+    ds_artifact: SimDatasetArtifact, *, model: str
+) -> str:
+    m = str(model or "yolo").strip().lower()
+    if m == "keypoint_rcnn":
+        if ds_artifact.coco_dataset_dir and Path(ds_artifact.coco_dataset_dir).is_dir():
+            return ds_artifact.coco_dataset_dir
+        raise ValueError(
+            "keypoint_rcnn requires a COCO keypoints dataset (`task='yolo_pose'` or `export_coco=True`)."
+        )
+    if m == "dino_kpseg":
+        if ds_artifact.data_yaml_path and Path(ds_artifact.data_yaml_path).is_file():
+            return ds_artifact.data_yaml_path
+        if ds_artifact.coco_spec_path and Path(ds_artifact.coco_spec_path).is_file():
+            return ds_artifact.coco_spec_path
+    return ds_artifact.data_yaml_path
 
 
 def _prepare_eval_clip(
@@ -189,14 +215,21 @@ class Sim2RealWorkflowService:
         species_hint: str = "auto",
         task: str = "yolo_seg",
         export_level: str = "instances",
+        pose_schema: str = "mouse13",
         frames_per_scenario: int = 24,
         max_samples_per_video: int = 24,
+        sampling_strategy: str = "diverse",
+        save_sampled_frames: bool = True,
+        export_coco: Optional[bool] = None,
+        mouse_subject_count: Optional[int] = None,
+        mouse_body_scale: Optional[float] = None,
         log_callback: LogCallback = None,
     ) -> tuple[VideoEnvironmentProfile, SimDatasetConfig]:
         paths = [Path(p).expanduser().resolve() for p in video_paths]
         _emit_log(
             log_callback,
-            f"Analyzing {len(paths)} example source(s) (species_hint={species_hint})...",
+            f"Sampling & analyzing {len(paths)} example source(s) "
+            f"(species_hint={species_hint}, strategy={sampling_strategy}, samples/video={max_samples_per_video})...",
         )
         analysis_dir = self.project_dir / "environment_analysis"
         profile = analyze_example_videos(
@@ -204,12 +237,18 @@ class Sim2RealWorkflowService:
             species_hint=species_hint,
             output_dir=analysis_dir,
             max_samples_per_video=max_samples_per_video,
+            sampling_strategy=sampling_strategy,
+            save_sampled_frames=save_sampled_frames,
         )
         sim_cfg = build_default_sim_config(
             profile,
             task=task,
             export_level=export_level,
+            pose_schema=pose_schema,
             frames_per_scenario=frames_per_scenario,
+            export_coco=export_coco,
+            mouse_subject_count=mouse_subject_count,
+            mouse_body_scale=mouse_body_scale,
         )
 
         state = self.load_state()
@@ -222,9 +261,44 @@ class Sim2RealWorkflowService:
             log_callback,
             f"Matched environment -> species={profile.species}, arena={profile.recommended_arena}, "
             f"camera={profile.recommended_camera_view}, lighting={profile.recommended_lighting}, "
-            f"coat={profile.recommended_coat_pair}, subjects~{profile.estimated_subject_count}.",
+            f"coat={profile.recommended_coat_pair}, subjects~{profile.estimated_subject_count}, "
+            f"body_scale={profile.estimated_body_scale:.2f}, activity={profile.estimated_motion_activity}, "
+            f"sampled={profile.sampled_frames} frame(s).",
         )
         return profile, sim_cfg
+
+    def sample_and_analyze_videos(
+        self,
+        video_paths: Iterable[str | Path],
+        *,
+        species_hint: str = "mouse",
+        task: str = "yolo_pose",
+        export_level: str = "instances",
+        pose_schema: str = "mouse13",
+        frames_per_scenario: int = 24,
+        samples_per_video: int = 24,
+        sampling_strategy: str = "diverse",
+        export_coco: Optional[bool] = None,
+        mouse_subject_count: Optional[int] = None,
+        mouse_body_scale: Optional[float] = None,
+        log_callback: LogCallback = None,
+    ) -> tuple[VideoEnvironmentProfile, SimDatasetConfig]:
+        """Sample diverse frames from user videos, save sampled frame manifest, and build matched 3D config."""
+        return self.analyze_videos(
+            video_paths,
+            species_hint=species_hint,
+            task=task,
+            export_level=export_level,
+            pose_schema=pose_schema,
+            frames_per_scenario=frames_per_scenario,
+            max_samples_per_video=samples_per_video,
+            sampling_strategy=sampling_strategy,
+            save_sampled_frames=True,
+            export_coco=export_coco,
+            mouse_subject_count=mouse_subject_count,
+            mouse_body_scale=mouse_body_scale,
+            log_callback=log_callback,
+        )
 
     def update_sim_config(self, sim_config: SimDatasetConfig) -> Sim2RealProjectState:
         state = self.load_state()
@@ -282,7 +356,7 @@ class Sim2RealWorkflowService:
     def _run_local_train(
         self,
         *,
-        dataset_yaml: str,
+        dataset_input: str,
         model: str,
         weights: str,
         epochs: int,
@@ -292,28 +366,71 @@ class Sim2RealWorkflowService:
         log_callback: LogCallback,
     ) -> tuple[str, str]:
         output_dir.mkdir(parents=True, exist_ok=True)
-        cmd = [
-            sys.executable,
-            "-m",
-            "annolid.engine.cli",
-            "train",
-            model,
-            "--data",
-            str(dataset_yaml),
-            "--epochs",
-            str(int(epochs)),
-            "--imgsz",
-            str(int(imgsz)),
-            "--project",
-            str(output_dir.parent),
-            "--name",
-            str(output_dir.name),
-        ]
-        if weights:
-            cmd.extend(["--weights", str(weights)])
-        if batch is not None:
-            cmd.extend(["--batch", str(int(batch))])
-        _emit_log(log_callback, f"Running local training: {' '.join(cmd)}")
+        model_norm = str(model or "yolo").strip().lower()
+        if model_norm == "dino_kpseg":
+            cmd = [
+                sys.executable,
+                "-m",
+                "annolid.engine.cli",
+                "train",
+                "dino_kpseg",
+                "--data",
+                str(dataset_input),
+                "--data-format",
+                "auto",
+                "--output",
+                str(output_dir),
+                "--epochs",
+                str(int(epochs)),
+            ]
+            if weights and Path(weights).suffix.lower() not in {".pt", ".pth"}:
+                cmd.extend(["--model-name", str(weights)])
+            if batch is not None:
+                cmd.extend(["--batch", str(int(batch))])
+        elif model_norm == "keypoint_rcnn":
+            max_iters = max(100, int(epochs) * 20)
+            cmd = [
+                sys.executable,
+                "-m",
+                "annolid.engine.cli",
+                "train",
+                "keypoint_rcnn",
+                "--dataset-dir",
+                str(dataset_input),
+                "--output-dir",
+                str(output_dir),
+                "--max-iterations",
+                str(max_iters),
+            ]
+            if weights and Path(weights).is_file():
+                cmd.extend(["--weights", str(weights)])
+            if batch is not None:
+                cmd.extend(["--batch-size", str(int(batch))])
+        else:
+            cmd = [
+                sys.executable,
+                "-m",
+                "annolid.engine.cli",
+                "train",
+                model_norm,
+                "--data",
+                str(dataset_input),
+                "--epochs",
+                str(int(epochs)),
+                "--imgsz",
+                str(int(imgsz)),
+                "--project",
+                str(output_dir.parent),
+                "--name",
+                str(output_dir.name),
+            ]
+            if weights:
+                cmd.extend(["--weights", str(weights)])
+            if batch is not None:
+                cmd.extend(["--batch", str(int(batch))])
+        _emit_log(
+            log_callback, f"Running local training ({model_norm}): {' '.join(cmd)}"
+        )
         proc = subprocess.run(
             cmd,
             capture_output=True,
@@ -325,9 +442,10 @@ class Sim2RealWorkflowService:
                 _emit_log(log_callback, line)
         if proc.returncode != 0:
             raise RuntimeError(
-                f"Local training failed (exit {proc.returncode}): {(proc.stderr or proc.stdout or '')[-500:]}"
+                f"Local training ({model_norm}) failed (exit {proc.returncode}): "
+                f"{(proc.stderr or proc.stdout or '')[-500:]}"
             )
-        return str(output_dir), _find_best_weights(output_dir)
+        return str(output_dir), _find_best_weights(output_dir, model=model_norm)
 
     def _run_local_predict(
         self,
@@ -336,9 +454,138 @@ class Sim2RealWorkflowService:
         weights_path: str,
         conf: float,
         output_dir: Path,
+        model: str = "yolo",
+        task: str = "yolo_seg",
         log_callback: LogCallback,
     ) -> str:
         output_dir.mkdir(parents=True, exist_ok=True)
+        model_norm = str(model or "yolo").strip().lower()
+        if model_norm == "keypoint_rcnn":
+            cmd = [
+                sys.executable,
+                "-m",
+                "annolid.engine.cli",
+                "predict",
+                "keypoint_rcnn",
+                "--source",
+                str(source_path),
+                "--weights",
+                str(weights_path),
+                "--score-threshold",
+                str(float(conf)),
+                "--output-dir",
+                str(output_dir),
+                "--no-display",
+            ]
+            _emit_log(
+                log_callback, f"Running local Keypoint R-CNN eval: {' '.join(cmd)}"
+            )
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"Local Keypoint R-CNN inference failed (exit {proc.returncode}): "
+                    f"{(proc.stderr or proc.stdout or '')[-500:]}"
+                )
+            return str(output_dir)
+
+        if model_norm == "dino_kpseg":
+            # Extract frames from video/folder and invoke dino_kpseg predict -> LabelMe JSONs
+            frame_paths: list[Path] = []
+            if source_path.is_dir():
+                frame_paths = sorted(
+                    p
+                    for p in source_path.iterdir()
+                    if p.suffix.lower() in {".jpg", ".jpeg", ".png"}
+                )[:24]
+            elif source_path.suffix.lower() in {".jpg", ".jpeg", ".png"}:
+                frame_paths = [source_path]
+            else:
+                cap = cv2.VideoCapture(str(source_path))
+                idx = 0
+                try:
+                    while len(frame_paths) < 24:
+                        ok, frame = cap.read()
+                        if not ok or frame is None:
+                            break
+                        fp = output_dir / f"frame_{idx:04d}.jpg"
+                        cv2.imwrite(str(fp), frame)
+                        frame_paths.append(fp)
+                        idx += 1
+                finally:
+                    cap.release()
+            for f_i, fp in enumerate(frame_paths):
+                raw_out = output_dir / f"_dino_raw_{f_i:04d}.json"
+                cmd = [
+                    sys.executable,
+                    "-m",
+                    "annolid.engine.cli",
+                    "predict",
+                    "dino_kpseg",
+                    "--weights",
+                    str(weights_path),
+                    "--image",
+                    str(fp),
+                    "--threshold",
+                    str(float(conf)),
+                    "--out",
+                    str(raw_out),
+                ]
+                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                if proc.returncode != 0 or not raw_out.is_file():
+                    continue
+                pred_data = json.loads(raw_out.read_text(encoding="utf-8"))
+                im = cv2.imread(str(fp), cv2.IMREAD_COLOR)
+                ih, iw = im.shape[:2] if im is not None else (480, 640)
+                kps_xy = pred_data.get("keypoints_xy") or []
+                kp_scores = pred_data.get("keypoint_scores") or []
+                kp_names = pred_data.get("keypoint_names") or [
+                    f"kp{k}" for k in range(len(kps_xy))
+                ]
+                shapes: list[dict[str, Any]] = []
+                for k_idx, xy in enumerate(kps_xy):
+                    if not isinstance(xy, (list, tuple)) or len(xy) < 2:
+                        continue
+                    sc = float(kp_scores[k_idx]) if k_idx < len(kp_scores) else 0.7
+                    if sc < float(conf):
+                        continue
+                    name = (
+                        str(kp_names[k_idx]) if k_idx < len(kp_names) else f"kp{k_idx}"
+                    )
+                    shapes.append(
+                        {
+                            "label": name,
+                            "display_label": name,
+                            "instance_label": "mouse_1",
+                            "group_id": 1,
+                            "shape_type": "point",
+                            "points": [[float(xy[0]), float(xy[1])]],
+                            "score": round(sc, 5),
+                            "flags": {"kp_visible": True, "predicted": True},
+                        }
+                    )
+                lm_out = output_dir / f"{fp.stem}.json"
+                lm_out.write_text(
+                    json.dumps(
+                        {
+                            "version": "5.0.1",
+                            "flags": {},
+                            "shapes": shapes,
+                            "imagePath": fp.name,
+                            "imageData": None,
+                            "imageHeight": int(ih),
+                            "imageWidth": int(iw),
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                try:
+                    raw_out.unlink()
+                except OSError:
+                    pass
+            return str(output_dir)
+
         cmd = [
             sys.executable,
             "-m",
@@ -354,6 +601,8 @@ class Sim2RealWorkflowService:
             "--output-dir",
             str(output_dir),
         ]
+        if str(task or "").strip().lower() == "yolo_pose":
+            cmd.append("--save-pose-bbox")
         _emit_log(log_callback, f"Running local evaluation inference: {' '.join(cmd)}")
         proc = subprocess.run(
             cmd,
@@ -417,12 +666,23 @@ class Sim2RealWorkflowService:
                 sim_config = SimDatasetConfig()
 
         # Default weights: fine-tune from best checkpoint if available, else task base checkpoint.
+        model_norm = str(model or "yolo").strip().lower()
+        if (
+            model_norm in {"dino_kpseg", "keypoint_rcnn"}
+            and sim_config.task != "yolo_pose"
+        ):
+            sim_config.task = "yolo_pose"
+        if model_norm == "keypoint_rcnn":
+            sim_config.export_coco = True
+
         resolved_weights = str(weights or "").strip()
         if not resolved_weights:
             if state.best_weights_path and Path(state.best_weights_path).is_file():
                 resolved_weights = state.best_weights_path
             else:
-                resolved_weights = _default_base_weights_for_task(sim_config.task)
+                resolved_weights = _default_base_weights_for_task(
+                    sim_config.task, model=model_norm
+                )
 
         record = Sim2RealIterationRecord(
             iteration=iter_num,
@@ -484,18 +744,27 @@ class Sim2RealWorkflowService:
             _emit_progress(
                 progress_callback,
                 35,
-                f"Iter {iter_num}: Training/fine-tuning on {train_backend} ({accelerator})...",
+                f"Iter {iter_num}: Training/fine-tuning ({model_norm}) on {train_backend} ({accelerator})...",
             )
             owned_session_name: Optional[str] = None
             train_out_dir = iter_dir / "train_output"
+            dataset_input = _resolve_dataset_input_for_model(
+                ds_artifact, model=model_norm
+            )
             if train_backend == "colab":
                 train_req = ColabTrainRequest(
-                    model=model,
-                    dataset_path=ds_artifact.data_yaml_path,
-                    weights=resolved_weights,
+                    model=model_norm,
+                    dataset_path=dataset_input,
+                    weights=resolved_weights or None,
                     epochs=int(epochs),
+                    max_iterations=(
+                        max(100, int(epochs) * 20)
+                        if model_norm == "keypoint_rcnn"
+                        else None
+                    ),
                     batch=batch,
                     imgsz=int(imgsz),
+                    data_format=("yolo" if model_norm == "dino_kpseg" else None),
                     plots=True,
                     accelerator=accelerator,
                     high_mem=high_mem,
@@ -532,12 +801,12 @@ class Sim2RealWorkflowService:
                     _persist()
                     return record
                 record.best_weights_path = _find_best_weights(
-                    Path(record.train_output_dir)
+                    Path(record.train_output_dir), model=model_norm
                 )
             else:
                 out_dir_str, best_pt = self._run_local_train(
-                    dataset_yaml=ds_artifact.data_yaml_path,
-                    model=model,
+                    dataset_input=dataset_input,
+                    model=model_norm,
                     weights=resolved_weights,
                     epochs=int(epochs),
                     imgsz=int(imgsz),
@@ -565,6 +834,19 @@ class Sim2RealWorkflowService:
                     f"Iter {iter_num}: Testing trained weights on {len(example_videos)} example video(s)...",
                 )
                 eval_clips_dir = self.project_dir / "eval_clips"
+                predict_model = (
+                    "keypoint_rcnn"
+                    if model_norm == "keypoint_rcnn"
+                    else (
+                        "dino_kpseg" if model_norm == "dino_kpseg" else "yolo_labelme"
+                    )
+                )
+                extra_pred_args = (
+                    ("--save-pose-bbox",)
+                    if predict_model == "yolo_labelme"
+                    and sim_config.task == "yolo_pose"
+                    else ()
+                )
                 for v_idx, raw_vid in enumerate(example_videos):
                     src_vid = Path(raw_vid)
                     clip_path = _prepare_eval_clip(
@@ -578,12 +860,13 @@ class Sim2RealWorkflowService:
                     if train_backend == "colab":
                         is_last_eval = v_idx == len(example_videos) - 1
                         pred_req = ColabPredictRequest(
-                            model="yolo_labelme",
+                            model=predict_model,
                             source_path=str(clip_path),
                             weights=record.best_weights_path,
                             conf=float(conf),
-                            save_csv=True,
+                            save_csv=(predict_model == "yolo_labelme"),
                             save_video=False,
+                            extra_args=extra_pred_args,
                             accelerator=accelerator,
                             high_mem=high_mem,
                             backend=colab_backend,
@@ -614,12 +897,14 @@ class Sim2RealWorkflowService:
                                 weights_path=record.best_weights_path,
                                 conf=float(conf),
                                 output_dir=pred_out,
+                                model=model_norm,
+                                task=sim_config.task,
                                 log_callback=log_callback,
                             )
                         )
             elif not record.best_weights_path:
                 record.notes.append(
-                    "No trained checkpoint (`best.pt`) found in training output; skipped real-video inference."
+                    "No trained checkpoint found in training output; skipped real-video inference."
                 )
 
             record.prediction_dirs = pred_dirs
@@ -638,6 +923,15 @@ class Sim2RealWorkflowService:
                 training_output_dir=record.train_output_dir,
                 ground_truth_labelme_dir=ground_truth_labelme_dir,
                 overlay_output_path=overlay_sheet,
+                expected_subject_count=(
+                    sim_config.mouse_subject_count
+                    if sim_config.species == "mouse"
+                    and sim_config.mouse_subject_count is not None
+                    else None
+                ),
+                task=sim_config.task,
+                export_level=sim_config.export_level,
+                expected_keypoints=ds_artifact.keypoint_names,
             )
             record.evaluation = evaluation.to_dict()
 
@@ -871,6 +1165,7 @@ class Sim2RealWorkflowService:
         self,
         *,
         weights_path: str | Path,
+        model: str = "yolo",
         train_backend: str = "colab",
         colab_backend: str = "auto",
         accelerator: str = "T4",
@@ -888,9 +1183,27 @@ class Sim2RealWorkflowService:
             if isinstance(state.profile, Mapping)
             else None
         )
+        cur_cfg = (
+            SimDatasetConfig.from_dict(state.current_sim_config)
+            if isinstance(state.current_sim_config, Mapping)
+            else None
+        )
         example_videos = list(state.example_videos or [])
         if not example_videos:
             raise ValueError("Project has no example videos. Run `analyze` first.")
+
+        model_norm = str(model or "yolo").strip().lower()
+        predict_model = (
+            "keypoint_rcnn"
+            if model_norm == "keypoint_rcnn"
+            else ("dino_kpseg" if model_norm == "dino_kpseg" else "yolo_labelme")
+        )
+        task_name = cur_cfg.task if cur_cfg is not None else "yolo_seg"
+        extra_pred_args = (
+            ("--save-pose-bbox",)
+            if predict_model == "yolo_labelme" and task_name == "yolo_pose"
+            else ()
+        )
 
         w_path = str(Path(weights_path).expanduser().resolve())
         eval_dir = self.project_dir / "standalone_eval"
@@ -907,12 +1220,13 @@ class Sim2RealWorkflowService:
                 if train_backend == "colab":
                     pjob = self.colab.run_predict(
                         ColabPredictRequest(
-                            model="yolo_labelme",
+                            model=predict_model,
                             source_path=str(clip_path),
                             weights=w_path,
                             conf=float(conf),
-                            save_csv=True,
+                            save_csv=(predict_model == "yolo_labelme"),
                             save_video=False,
+                            extra_args=extra_pred_args,
                             accelerator=accelerator,
                             backend=colab_backend,
                             session_name=session_name,
@@ -934,6 +1248,8 @@ class Sim2RealWorkflowService:
                             weights_path=w_path,
                             conf=float(conf),
                             output_dir=pred_out,
+                            model=model_norm,
+                            task=task_name,
                             log_callback=log_callback,
                         )
                     )
@@ -950,6 +1266,15 @@ class Sim2RealWorkflowService:
             profile=profile,
             ground_truth_labelme_dir=ground_truth_labelme_dir,
             overlay_output_path=eval_dir / "prediction_overlays.png",
+            expected_subject_count=(
+                cur_cfg.mouse_subject_count
+                if cur_cfg is not None
+                and cur_cfg.species == "mouse"
+                and cur_cfg.mouse_subject_count is not None
+                else None
+            ),
+            task=task_name,
+            export_level=(cur_cfg.export_level if cur_cfg is not None else None),
         )
 
     def write_report(self, output_dir: Optional[str | Path] = None) -> dict[str, str]:

@@ -93,7 +93,7 @@ const DATASET_TETHER_ANCHOR = datasetQuery.get('tether_anchor') || '';
 const DATASET_POSE_SCHEMA = datasetQuery.get('pose_schema') || '';
 const DATASET_SUBJECT_COUNT = THREE.MathUtils.clamp(
   Number.parseInt(datasetQuery.get('subjects') || '2', 10) || 2,
-  2,
+  1,
   6
 );
 const ANATOMY_QA_VIEWS = new Set([
@@ -7693,33 +7693,43 @@ const initialSlot1 = activeArena.legacyRect
 if (DATASET_COAT_PAIR === 'c57_pair' || DATASET_COAT_PAIR === 'black_pair') {
   applyStrainPreset('C57BL/6 (Black)');
   spawnMouse({ position: initialSlot0.position, heading: initialSlot0.heading, speed: 0.9 });
-  applyStrainPreset('C57BL/6 (Black)');
-  gui.controllersRecursive().forEach(c => c.updateDisplay());
-  spawnMouse({ position: initialSlot1.position, heading: initialSlot1.heading, speed: 0.85 });
+  if (DATASET_SUBJECT_COUNT >= 2) {
+    applyStrainPreset('C57BL/6 (Black)');
+    gui.controllersRecursive().forEach(c => c.updateDisplay());
+    spawnMouse({ position: initialSlot1.position, heading: initialSlot1.heading, speed: 0.85 });
+  }
 } else if (DATASET_COAT_PAIR === 'balbc_pair' || DATASET_COAT_PAIR === 'white_pair') {
   applyStrainPreset('BALB/c (White)');
   spawnMouse({ position: initialSlot0.position, heading: initialSlot0.heading, speed: 0.9 });
-  applyStrainPreset('BALB/c (White)');
-  gui.controllersRecursive().forEach(c => c.updateDisplay());
-  spawnMouse({ position: initialSlot1.position, heading: initialSlot1.heading, speed: 0.85 });
+  if (DATASET_SUBJECT_COUNT >= 2) {
+    applyStrainPreset('BALB/c (White)');
+    gui.controllersRecursive().forEach(c => c.updateDisplay());
+    spawnMouse({ position: initialSlot1.position, heading: initialSlot1.heading, speed: 0.85 });
+  }
 } else if (DATASET_COAT_PAIR === 'cba_pair' || DATASET_COAT_PAIR === 'brown_pair') {
   applyStrainPreset('CBA (Brown)');
   spawnMouse({ position: initialSlot0.position, heading: initialSlot0.heading, speed: 0.9 });
-  applyStrainPreset('CBA (Brown)');
-  gui.controllersRecursive().forEach(c => c.updateDisplay());
-  spawnMouse({ position: initialSlot1.position, heading: initialSlot1.heading, speed: 0.85 });
+  if (DATASET_SUBJECT_COUNT >= 2) {
+    applyStrainPreset('CBA (Brown)');
+    gui.controllersRecursive().forEach(c => c.updateDisplay());
+    spawnMouse({ position: initialSlot1.position, heading: initialSlot1.heading, speed: 0.85 });
+  }
 } else if (DATASET_COAT_PAIR === 'nude_pair' || DATASET_COAT_PAIR === 'hairless_pair') {
   applyStrainPreset('Nude/Hairless');
   spawnMouse({ position: initialSlot0.position, heading: initialSlot0.heading, speed: 0.9 });
-  applyStrainPreset('Nude/Hairless');
-  gui.controllersRecursive().forEach(c => c.updateDisplay());
-  spawnMouse({ position: initialSlot1.position, heading: initialSlot1.heading, speed: 0.85 });
+  if (DATASET_SUBJECT_COUNT >= 2) {
+    applyStrainPreset('Nude/Hairless');
+    gui.controllersRecursive().forEach(c => c.updateDisplay());
+    spawnMouse({ position: initialSlot1.position, heading: initialSlot1.heading, speed: 0.85 });
+  }
 } else {
   applyStrainPreset('C57BL/6 (Black)');
   spawnMouse({ position: initialSlot0.position, heading: initialSlot0.heading, speed: 0.9 });
-  applyStrainPreset('BALB/c (White)');
-  gui.controllersRecursive().forEach(c => c.updateDisplay());
-  spawnMouse({ position: initialSlot1.position, heading: initialSlot1.heading, speed: 0.85 });
+  if (DATASET_SUBJECT_COUNT >= 2) {
+    applyStrainPreset('BALB/c (White)');
+    gui.controllersRecursive().forEach(c => c.updateDisplay());
+    spawnMouse({ position: initialSlot1.position, heading: initialSlot1.heading, speed: 0.85 });
+  }
 }
 if (DATASET_SUBJECT_COUNT > 2) {
   const extraSpawns = activeArena.legacyRect
@@ -8504,10 +8514,11 @@ if (
     guiParams.isPaused = true;
   }
 }
-if (DATASET_CAPTURE && DATASET_SCENARIO && mice.length >= 2) {
+if (DATASET_CAPTURE && DATASET_SCENARIO && mice.length >= 1) {
   const mouseA = mice[0];
-  const mouseB = mice[1];
+  const mouseB = mice.length >= 2 ? mice[1] : null;
   const placeMouse = (mouse, px, pz, hx, hz, speed) => {
+    if (!mouse) return;
     const dir = new THREE.Vector2(hx, hz).normalize();
     mouse.mesh.position.set(px, 0, pz);
     mouse.heading.copy(dir);
@@ -8521,9 +8532,11 @@ if (DATASET_CAPTURE && DATASET_SCENARIO && mice.length >= 2) {
     placeMouse(mouseA, -3.1, -0.68, 1.0, 0.12, 1.85);
     placeMouse(mouseB, 3.1, 0.68, -1.0, -0.12, 1.85);
     mouseA.groomCooldown = 999;
-    mouseB.groomCooldown = 999;
     mouseA.rearCooldown = 999;
-    mouseB.rearCooldown = 999;
+    if (mouseB) {
+      mouseB.groomCooldown = 999;
+      mouseB.rearCooldown = 999;
+    }
   } else if (DATASET_SCENARIO === 'curled_groom') {
     placeMouse(mouseA, -1.65, 0.35, -0.45, 0.89, 0.0);
     mouseA.startGrooming('flank-groom', 999);
@@ -8534,57 +8547,69 @@ if (DATASET_CAPTURE && DATASET_SCENARIO && mice.length >= 2) {
     mouseA.grooming.activeDuration = 6.0;
     mouseA.groomAmount = mouseA.grooming.peakAmount;
     mouseA.groomVel = 0;
-    placeMouse(mouseB, 2.35, -1.35, -0.78, 0.62, 1.35);
-    mouseB.groomCooldown = 999;
-    mouseB.rearCooldown = 999;
+    if (mouseB) {
+      placeMouse(mouseB, 2.35, -1.35, -0.78, 0.62, 1.35);
+      mouseB.groomCooldown = 999;
+      mouseB.rearCooldown = 999;
+    }
   } else if (DATASET_SCENARIO === 'rearing_social') {
     placeMouse(mouseA, -1.35, 0.30, 0.68, 0.73, 0.0);
     mouseA.startRearing('unsupported', null, 999);
     mouseA.rearing.holdDuration = 1.65;
-    placeMouse(mouseB, 2.45, -0.75, -0.92, 0.38, 1.20);
-    mouseB.groomCooldown = 999;
-    mouseB.rearCooldown = 999;
+    if (mouseB) {
+      placeMouse(mouseB, 2.45, -0.75, -0.92, 0.38, 1.20);
+      mouseB.groomCooldown = 999;
+      mouseB.rearCooldown = 999;
+    }
   } else if (DATASET_SCENARIO === 'arena_explore') {
-    placeMouse(mouseA, -2.55, -1.35, 0.94, 0.34, 1.65);
+    placeMouse(mouseA, mouseB ? -2.55 : 0.0, mouseB ? -1.35 : 0.0, 0.94, 0.34, 1.65);
     placeMouse(mouseB, 2.55, 1.35, -0.94, -0.34, 1.55);
   } else if (DATASET_SCENARIO === 'ventral_gait') {
-    placeMouse(mouseA, -2.60, -0.95, 0.96, 0.28, 2.10);
+    placeMouse(mouseA, mouseB ? -2.60 : 0.0, mouseB ? -0.95 : 0.0, 0.96, 0.28, 2.10);
     placeMouse(mouseB, 2.60, 0.95, -0.96, -0.28, 2.00);
     mouseA.groomCooldown = 999;
-    mouseB.groomCooldown = 999;
     mouseA.rearCooldown = 999;
-    mouseB.rearCooldown = 999;
+    if (mouseB) {
+      mouseB.groomCooldown = 999;
+      mouseB.rearCooldown = 999;
+    }
   } else if (DATASET_SCENARIO === 'calms_resident_intruder') {
     // Resident-intruder home-cage investigation inspired by mouse083_task1_annotator1.mp4:
     // resident (black, cranial headstage) greets intruder (white) near the left nestlet, then
     // actively trails/pursues intruder as they dart and circle along the cage walls.
     placeMouse(mouseA, -8.40, -2.60, 0.88, 0.47, 7.60);
-    placeMouse(mouseB, -3.20, 1.40, 0.72, -0.69, 6.80);
     mouseA.boutState.mode = 'dart-trot';
     mouseA.boutState.timer = 1.35;
-    mouseB.boutState.mode = 'dart-trot';
-    mouseB.boutState.timer = 1.15;
     mouseA.groomCooldown = 999;
-    mouseB.groomCooldown = 999;
     mouseA.rearCooldown = 999;
-    mouseB.rearCooldown = 999;
+    if (mouseB) {
+      placeMouse(mouseB, -3.20, 1.40, 0.72, -0.69, 6.80);
+      mouseB.boutState.mode = 'dart-trot';
+      mouseB.boutState.timer = 1.15;
+      mouseB.groomCooldown = 999;
+      mouseB.rearCooldown = 999;
+    }
   } else if (DATASET_SCENARIO === 'calms_corner_huddle') {
     // Dark-corner wall-hugging & corner-rearing coverage (resident tucked into bottom-left dark corner,
     // intruder investigating along wall and top-left nestlet).
     placeMouse(mouseA, -12.4, 7.2, 0.75, -0.66, 2.20);
-    placeMouse(mouseB, -8.8, -5.8, -0.45, 0.89, 3.40);
     mouseA.boutState.mode = 'pause';
     mouseA.boutState.timer = 0.85;
-    mouseB.boutState.mode = 'dart-trot';
-    mouseB.boutState.timer = 1.20;
+    if (mouseB) {
+      placeMouse(mouseB, -8.8, -5.8, -0.45, 0.89, 3.40);
+      mouseB.boutState.mode = 'dart-trot';
+      mouseB.boutState.timer = 1.20;
+    }
   } else if (DATASET_SCENARIO === 'calms_corner_right') {
     // Right-side water-port & dark bottom-right corner interaction.
     placeMouse(mouseA, 11.8, 6.8, -0.70, -0.71, 2.80);
-    placeMouse(mouseB, 7.2, -5.4, 0.55, 0.83, 4.20);
     mouseA.boutState.mode = 'dart-trot';
     mouseA.boutState.timer = 1.05;
-    mouseB.boutState.mode = 'dart-trot';
-    mouseB.boutState.timer = 1.30;
+    if (mouseB) {
+      placeMouse(mouseB, 7.2, -5.4, 0.55, 0.83, 4.20);
+      mouseB.boutState.mode = 'dart-trot';
+      mouseB.boutState.timer = 1.30;
+    }
   }
 }
 

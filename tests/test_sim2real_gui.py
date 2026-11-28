@@ -120,7 +120,8 @@ def test_sim2real_studio_dialog_controls_and_state_sync(tmp_path: Path) -> None:
         dlg.close()
 
 
-def test_colab_dialog_has_sim2real_launcher_button(tmp_path: Path) -> None:
+def test_colab_dialog_has_sim2real_launcher_button(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     _get_qapp()
     from annolid.colab.service import ColabWorkflowService
     from annolid.gui.widgets.colab_dialog import ColabStudioDialog

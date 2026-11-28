@@ -12,14 +12,18 @@ from .models import (
     FLY_BEHAVIORS,
     MOUSE_ARENAS,
     MOUSE_COAT_PAIRS,
+    MOUSE_EXPORT_LEVELS,
     MOUSE_HEADSTAGES,
     MOUSE_LIGHTING_PRESETS,
     MOUSE_OCCLUDERS,
+    MOUSE_POSE_SCHEMAS,
     MOUSE_SCENARIOS,
     RAT_ARENAS,
     RAT_COAT_PATTERNS,
     RAT_INTERFACES,
     RAT_SCENARIOS,
+    SAMPLING_STRATEGIES,
+    SIM_TRAIN_MODELS,
     SimDatasetConfig,
 )
 from .service import Sim2RealWorkflowService
@@ -55,44 +59,93 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    def _add_video_sampling_args(
+        subparser: argparse.ArgumentParser, *, default_species: str, default_task: str
+    ) -> None:
+        subparser.add_argument(
+            "--video",
+            action="append",
+            required=True,
+            help="Example video path or image folder (repeat --video for multiple examples).",
+        )
+        subparser.add_argument(
+            "--project",
+            required=True,
+            help="Project directory to store environment profile, sampled frames, datasets, iterations, and reports.",
+        )
+        subparser.add_argument(
+            "--species",
+            choices=("auto", "mouse", "rat", "fly"),
+            default=default_species,
+            help="Target simulation species (auto infers from video cues).",
+        )
+        subparser.add_argument(
+            "--task",
+            choices=("yolo_seg", "yolo_pose", "yolo_detect"),
+            default=default_task,
+        )
+        subparser.add_argument(
+            "--export-level",
+            choices=MOUSE_EXPORT_LEVELS,
+            default="instances",
+            help="Annotation granularity: instances, parts (coarse 4), semantic_parts (5), fine_parts (11), or hierarchical_parts.",
+        )
+        subparser.add_argument(
+            "--pose-schema",
+            choices=MOUSE_POSE_SCHEMAS,
+            default="mouse13",
+            help="Mouse pose keypoint schema (mouse13, calms7, or topdown6).",
+        )
+        subparser.add_argument(
+            "--sampling-strategy",
+            choices=SAMPLING_STRATEGIES,
+            default="diverse",
+            help="Frame sampling method for user videos (diverse K-Means+Coreset or uniform).",
+        )
+        subparser.add_argument(
+            "--samples-per-video",
+            type=int,
+            default=24,
+            help="Number of frames to sample per user video.",
+        )
+        subparser.add_argument("--frames-per-scenario", type=int, default=24)
+        subparser.add_argument(
+            "--mouse-subjects",
+            type=int,
+            default=None,
+            help="Override number of simulated 3D mice (1-6).",
+        )
+        subparser.add_argument(
+            "--body-scale",
+            type=float,
+            default=None,
+            help="Override 3D mouse body scale multiplier (0.75-1.35).",
+        )
+        subparser.add_argument(
+            "--export-coco",
+            action="store_true",
+            default=None,
+            help="Export COCO Keypoints / COCO-Seg datasets alongside YOLO datasets.",
+        )
+
+    # sample (user-friendly entry point focused on sampling user videos -> matching 3D mouse sim)
+    p_samp = sub.add_parser(
+        "sample",
+        help="Sample diverse frames from user videos, save sampled frame manifest, and match 3D simulation settings.",
+    )
+    _add_video_sampling_args(p_samp, default_species="mouse", default_task="yolo_pose")
+
     # analyze
     p_an = sub.add_parser(
         "analyze",
         help="Analyze example video(s) and infer matching 3D simulation environment parameters.",
     )
-    p_an.add_argument(
-        "--video",
-        action="append",
-        required=True,
-        help="Example video path or image folder (repeat --video for multiple examples).",
-    )
-    p_an.add_argument(
-        "--project",
-        required=True,
-        help="Project directory to store environment profile, datasets, iterations, and reports.",
-    )
-    p_an.add_argument(
-        "--species",
-        choices=("auto", "mouse", "rat", "fly"),
-        default="auto",
-        help="Target simulation species (auto infers from video cues).",
-    )
-    p_an.add_argument(
-        "--task",
-        choices=("yolo_seg", "yolo_pose", "yolo_detect"),
-        default="yolo_seg",
-    )
-    p_an.add_argument(
-        "--export-level",
-        choices=("instances", "parts"),
-        default="instances",
-    )
-    p_an.add_argument("--frames-per-scenario", type=int, default=24)
+    _add_video_sampling_args(p_an, default_species="auto", default_task="yolo_seg")
 
     # generate
     p_gen = sub.add_parser(
         "generate",
-        help="Generate an environment-matched Mouse 3D or FlyBody synthetic dataset.",
+        help="Generate an environment-matched Mouse 3D, Rat 3D, or FlyBody synthetic dataset.",
     )
     p_gen.add_argument(
         "--project", required=True, help="Sim-to-Real project directory."
@@ -104,7 +157,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument(
         "--task", choices=("yolo_seg", "yolo_pose", "yolo_detect"), default=None
     )
-    p_gen.add_argument("--export-level", choices=("instances", "parts"), default=None)
+    p_gen.add_argument("--export-level", choices=MOUSE_EXPORT_LEVELS, default=None)
+    p_gen.add_argument("--pose-schema", choices=MOUSE_POSE_SCHEMAS, default=None)
     p_gen.add_argument(
         "--arena",
         choices=tuple(dict.fromkeys(MOUSE_ARENAS + RAT_ARENAS)),
@@ -113,6 +167,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--camera", default=None, help="Camera view override.")
     p_gen.add_argument("--lighting", choices=MOUSE_LIGHTING_PRESETS, default=None)
     p_gen.add_argument("--coat-pair", choices=MOUSE_COAT_PAIRS, default=None)
+    p_gen.add_argument("--mouse-subjects", type=int, default=None)
+    p_gen.add_argument("--body-scale", type=float, default=None)
     p_gen.add_argument("--rat-coat", choices=RAT_COAT_PATTERNS, default=None)
     p_gen.add_argument("--rat-interface", choices=RAT_INTERFACES, default=None)
     p_gen.add_argument("--rat-ablation", default=None)
@@ -136,6 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--photometry-strength", type=float, default=None)
     p_gen.add_argument("--domain-randomization", type=float, default=None)
     p_gen.add_argument("--composite-bg", action="store_true", default=None)
+    p_gen.add_argument("--export-coco", action="store_true", default=None)
     p_gen.add_argument("--real-labeled-dir", default=None)
     p_gen.add_argument(
         "--allow-fallback",
@@ -168,7 +225,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_it.add_argument("--session", default=None, help="Reuse or name a Colab session.")
     p_it.add_argument("--keep-runtime", action="store_true")
     p_it.add_argument("--annolid-spec", default="annolid")
-    p_it.add_argument("--model", default="yolo")
+    p_it.add_argument(
+        "--model",
+        choices=SIM_TRAIN_MODELS,
+        default="yolo",
+        help="Model family to train (yolo for body-part seg/pose/detect, dino_kpseg or keypoint_rcnn for pose).",
+    )
     p_it.add_argument(
         "--weights", default=None, help="Initial checkpoint to fine-tune from."
     )
@@ -197,8 +259,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ev.add_argument("--project", required=True)
     p_ev.add_argument(
-        "--weights", required=True, help="Path to trained .pt checkpoint."
+        "--weights", required=True, help="Path to trained .pt or .pth checkpoint."
     )
+    p_ev.add_argument("--model", choices=SIM_TRAIN_MODELS, default="yolo")
     p_ev.add_argument("--train-backend", choices=("colab", "local"), default="colab")
     p_ev.add_argument(
         "--colab-backend", choices=("auto", "cli", "api", "notebook"), default="auto"
@@ -237,6 +300,8 @@ def _apply_generate_overrides(
         cfg.task = str(args.task)
     if getattr(args, "export_level", None):
         cfg.export_level = str(args.export_level)
+    if getattr(args, "pose_schema", None):
+        cfg.pose_schema = str(args.pose_schema)
     if getattr(args, "arena", None):
         cfg.arena = str(args.arena)
     if getattr(args, "camera", None):
@@ -245,6 +310,10 @@ def _apply_generate_overrides(
         cfg.lighting = str(args.lighting)
     if getattr(args, "coat_pair", None):
         cfg.coat_pair = str(args.coat_pair)
+    if getattr(args, "mouse_subjects", None) is not None:
+        cfg.mouse_subject_count = max(1, min(6, int(args.mouse_subjects)))
+    if getattr(args, "body_scale", None) is not None:
+        cfg.mouse_body_scale = float(args.body_scale)
     if getattr(args, "rat_coat", None):
         cfg.rat_coat = str(args.rat_coat)
     if getattr(args, "rat_interface", None):
@@ -273,6 +342,8 @@ def _apply_generate_overrides(
         cfg.domain_randomization = float(args.domain_randomization)
     if getattr(args, "composite_bg", None):
         cfg.composite_on_real_background = True
+    if getattr(args, "export_coco", None):
+        cfg.export_coco = True
     if getattr(args, "real_labeled_dir", None):
         cfg.real_labeled_dir = str(args.real_labeled_dir)
     if getattr(args, "allow_fallback", False):
@@ -289,13 +360,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         svc = Sim2RealWorkflowService(Path(args.project))
 
-        if args.command == "analyze":
+        if args.command in {"analyze", "sample"}:
             profile, sim_cfg = svc.analyze_videos(
                 args.video,
                 species_hint=args.species,
                 task=args.task,
                 export_level=args.export_level,
+                pose_schema=args.pose_schema,
                 frames_per_scenario=args.frames_per_scenario,
+                max_samples_per_video=args.samples_per_video,
+                sampling_strategy=args.sampling_strategy,
+                save_sampled_frames=True,
+                export_coco=args.export_coco,
+                mouse_subject_count=args.mouse_subjects,
+                mouse_body_scale=args.body_scale,
                 log_callback=log_cb,
             )
             _print_json_or_text(
@@ -372,6 +450,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "evaluate":
             ev = svc.evaluate_existing_weights(
                 weights_path=args.weights,
+                model=args.model,
                 train_backend=args.train_backend,
                 colab_backend=args.colab_backend,
                 accelerator=args.accelerator,

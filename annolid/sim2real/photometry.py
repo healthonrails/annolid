@@ -162,3 +162,122 @@ def load_reference_background(
     if not p.is_file():
         return None
     return cv2.imread(str(p), cv2.IMREAD_COLOR)
+
+
+def load_reference_backgrounds(
+    profile: Optional[VideoEnvironmentProfile],
+) -> list[np.ndarray]:
+    """Load all per-video reference backgrounds available in ``profile``."""
+    if profile is None:
+        return []
+    candidates: list[str] = []
+    for raw in list(profile.reference_backgrounds or []):
+        if raw and raw not in candidates:
+            candidates.append(str(raw))
+    if (
+        profile.reference_background_path
+        and profile.reference_background_path not in candidates
+    ):
+        candidates.append(str(profile.reference_background_path))
+    loaded: list[np.ndarray] = []
+    for raw in candidates:
+        p = Path(raw)
+        if p.is_file():
+            img = cv2.imread(str(p), cv2.IMREAD_COLOR)
+            if img is not None:
+                loaded.append(img)
+    return loaded
+
+
+def select_video_photometry_profile(
+    profile: Optional[VideoEnvironmentProfile],
+    frame_index: int,
+) -> tuple[Optional[VideoEnvironmentProfile], Optional[np.ndarray]]:
+    """Select a per-video photometric profile & reference background for multi-video domain matching.
+
+    When multiple user videos were sampled, cycling across each video's own
+    photometric stats and clean median background avoids artificially blending
+    unrelated recordings together.
+    """
+    if profile is None:
+        return None, None
+    per_vid = list(profile.per_video_profiles or [])
+    if not per_vid:
+        return profile, load_reference_background(profile)
+
+    entry = per_vid[int(frame_index) % len(per_vid)]
+    merged = profile.to_dict()
+    for key in (
+        "is_grayscale",
+        "mean_luminance",
+        "std_luminance",
+        "mean_saturation",
+        "lab_mean",
+        "lab_std",
+        "rgb_mean",
+        "rgb_std",
+        "sharpness_laplacian_var",
+        "estimated_blur_sigma",
+        "estimated_noise_sigma",
+        "vignette_strength",
+        "reference_background_path",
+    ):
+        if key in entry and entry[key] is not None:
+            merged[key] = entry[key]
+    sub_profile = VideoEnvironmentProfile.from_dict(merged)
+    bg = load_reference_background(sub_profile)
+    if bg is None:
+        bg = load_reference_background(profile)
+    return sub_profile, bg
+
+
+def match_foreground_and_composite(
+    sim_bgr: np.ndarray,
+    foreground_mask: np.ndarray,
+    background_bgr: np.ndarray,
+    profile: Optional[VideoEnvironmentProfile],
+    *,
+    match_photometry: bool = True,
+    strength: float = 0.75,
+    domain_randomization: float = 0.25,
+    feather_radius: int = 3,
+    rng: Optional[np.random.Generator] = None,
+) -> np.ndarray:
+    """Match rendered 3D foreground to the real recording's optics before compositing onto real background.
+
+    Unlike running global photometry after compositing (which double-blurs,
+    double-noises, and double-vignettes an already-real background), this applies
+    Lab color/contrast, IR desaturation, blur, and sensor noise strictly to the
+    rendered 3D subject, composites it cleanly onto ``background_bgr`` with a soft
+    contact shadow, and applies only light global exposure randomization if requested.
+    """
+    gen = rng if rng is not None else np.random.default_rng(0)
+    fg_src = sim_bgr
+    if match_photometry and profile is not None:
+        # Match subject photometry/blur/noise without adding vignette to the foreground crop.
+        fg_profile = VideoEnvironmentProfile.from_dict(profile.to_dict())
+        fg_profile.vignette_strength = 0.0
+        fg_src = apply_environment_photometry(
+            sim_bgr,
+            fg_profile,
+            strength=strength,
+            domain_randomization=domain_randomization,
+            rng=gen,
+        )
+
+    composited = composite_foreground_onto_background(
+        fg_src,
+        foreground_mask,
+        background_bgr,
+        feather_radius=feather_radius,
+        match_fg_lighting=True,
+    )
+
+    dr = float(np.clip(domain_randomization, 0.0, 1.0))
+    if dr > 0.02:
+        gain = float(1.0 + gen.uniform(-0.08 * dr, 0.08 * dr))
+        bias = float(gen.uniform(-6.0 * dr, 6.0 * dr))
+        composited = np.clip(
+            composited.astype(np.float32) * gain + bias, 0.0, 255.0
+        ).astype(np.uint8)
+    return composited

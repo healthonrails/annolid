@@ -11,10 +11,75 @@ from typing import Any, Literal, Optional
 
 SimSpecies = Literal["mouse", "rat", "fly"]
 SimTaskKind = Literal["yolo_seg", "yolo_pose", "yolo_detect"]
-SimExportLevel = Literal["instances", "parts"]
+SimExportLevel = Literal[
+    "instances",
+    "parts",
+    "semantic_parts",
+    "fine_parts",
+    "hierarchical_parts",
+]
+SimPoseSchema = Literal["mouse13", "calms7", "topdown6"]
+SimTrainModel = Literal["yolo", "dino_kpseg", "keypoint_rcnn"]
+SimSamplingStrategy = Literal["diverse", "uniform"]
 SimTrainingBackend = Literal["colab", "local"]
 
 SCHEMA_VERSION = 1
+
+MOUSE_EXPORT_LEVELS: tuple[str, ...] = (
+    "instances",
+    "parts",
+    "semantic_parts",
+    "fine_parts",
+    "hierarchical_parts",
+)
+
+MOUSE_POSE_SCHEMAS: tuple[str, ...] = (
+    "mouse13",
+    "calms7",
+    "topdown6",
+)
+
+SIM_TRAIN_MODELS: tuple[str, ...] = (
+    "yolo",
+    "dino_kpseg",
+    "keypoint_rcnn",
+)
+
+SAMPLING_STRATEGIES: tuple[str, ...] = (
+    "diverse",
+    "uniform",
+)
+
+MOUSE_FINE_PART_NAMES: tuple[str, ...] = (
+    "head",
+    "snout",
+    "left_ear",
+    "right_ear",
+    "neck",
+    "torso",
+    "left_forelimb",
+    "right_forelimb",
+    "left_hindlimb",
+    "right_hindlimb",
+    "tail",
+)
+
+MOUSE_SEMANTIC_PART_NAMES: tuple[str, ...] = (
+    "head",
+    "snout",
+    "ear",
+    "torso",
+    "tail",
+)
+
+MOUSE_HIERARCHICAL_PART_NAMES: tuple[str, ...] = (
+    "mouse",
+    "head",
+    "snout",
+    "ear",
+    "torso",
+    "tail",
+)
 
 MOUSE_ARENAS: tuple[str, ...] = (
     "open_field",
@@ -96,21 +161,112 @@ FLY_CAMERA_VIEWS: tuple[str, ...] = (
     "top_camera",
 )
 
+# Canonical 13-keypoint Mouse 3D skeleton emitted by `two_mice_scene.js` (`POSE_KEYPOINTS`).
 MOUSE_KEYPOINT_NAMES: tuple[str, ...] = (
     "nose",
     "left_ear",
     "right_ear",
     "neck",
-    "left_shoulder",
-    "right_shoulder",
-    "mid_back",
+    "spine_1",
+    "spine_2",
+    "tail_base",
+    "left_forepaw",
+    "right_forepaw",
+    "left_hindpaw",
+    "right_hindpaw",
+    "tail_mid",
+    "tail_tip",
+)
+
+MOUSE_CALMS7_KEYPOINT_NAMES: tuple[str, ...] = (
+    "nose",
+    "left_ear",
+    "right_ear",
+    "neck",
     "left_hip",
     "right_hip",
     "tail_base",
-    "tail_mid",
-    "tail_tip",
-    "center",
 )
+
+MOUSE_TOPDOWN6_KEYPOINT_NAMES: tuple[str, ...] = (
+    "nose",
+    "left_ear",
+    "right_ear",
+    "neck",
+    "spine_1",
+    "tail_base",
+)
+
+MOUSE_POSE_SCHEMA_SPECS: dict[str, dict[str, Any]] = {
+    "mouse13": {
+        "keypoints": MOUSE_KEYPOINT_NAMES,
+        "flip_idx": [0, 2, 1, 3, 4, 5, 6, 8, 7, 10, 9, 11, 12],
+        # 1-indexed COCO skeleton edges matching two_mice_scene.js POSE_CONNECTIONS
+        "skeleton": [
+            [1, 2],
+            [1, 3],
+            [2, 4],
+            [3, 4],
+            [1, 4],
+            [4, 5],
+            [5, 6],
+            [6, 7],
+            [4, 8],
+            [4, 9],
+            [6, 10],
+            [6, 11],
+            [7, 12],
+            [12, 13],
+        ],
+    },
+    "calms7": {
+        "keypoints": MOUSE_CALMS7_KEYPOINT_NAMES,
+        "flip_idx": [0, 2, 1, 3, 5, 4, 6],
+        "skeleton": [
+            [1, 2],
+            [1, 3],
+            [2, 4],
+            [3, 4],
+            [1, 4],
+            [4, 5],
+            [4, 6],
+            [5, 7],
+            [6, 7],
+        ],
+    },
+    "topdown6": {
+        "keypoints": MOUSE_TOPDOWN6_KEYPOINT_NAMES,
+        "flip_idx": [0, 2, 1, 3, 4, 5],
+        "skeleton": [
+            [1, 2],
+            [1, 3],
+            [2, 4],
+            [3, 4],
+            [1, 4],
+            [4, 5],
+            [5, 6],
+        ],
+    },
+}
+
+
+def get_mouse_pose_schema_spec(pose_schema: Optional[str] = None) -> dict[str, Any]:
+    """Return keypoint names, flip_idx, and 1-indexed COCO skeleton for a mouse pose schema."""
+    key = str(pose_schema or "mouse13").strip().lower()
+    if key in {"13", "mouse_13", "default", "full"}:
+        key = "mouse13"
+    elif key in {"calms", "calms21", "mars", "mars7", "7"}:
+        key = "calms7"
+    elif key in {"topdown", "top6", "6"}:
+        key = "topdown6"
+    spec = MOUSE_POSE_SCHEMA_SPECS.get(key, MOUSE_POSE_SCHEMA_SPECS["mouse13"])
+    return {
+        "name": key if key in MOUSE_POSE_SCHEMA_SPECS else "mouse13",
+        "keypoints": tuple(spec["keypoints"]),
+        "flip_idx": list(spec["flip_idx"]),
+        "skeleton": [list(edge) for edge in spec["skeleton"]],
+    }
+
 
 FLY_KEYPOINT_NAMES: tuple[str, ...] = (
     "head",
@@ -255,7 +411,15 @@ class VideoEnvironmentProfile:
         default_factory=lambda: ["arena_explore", "social_huddle"]
     )
     reference_background_path: str = ""
+    reference_backgrounds: list[str] = field(default_factory=list)
     sample_montage_path: str = ""
+    sampled_frames_dir: str = ""
+    sampled_frames_manifest_path: str = ""
+    sampling_strategy: str = "diverse"
+    estimated_body_scale: float = 1.0
+    estimated_motion_activity: str = "medium"
+    subject_aspect_ratio: float = 1.6
+    per_video_profiles: list[dict[str, Any]] = field(default_factory=list)
     match_rationale: dict[str, str] = field(default_factory=dict)
     created_at: str = field(default_factory=utc_now_iso)
 
@@ -276,6 +440,7 @@ class SimDatasetConfig:
     species: str = "mouse"
     task: str = "yolo_seg"
     export_level: str = "instances"
+    pose_schema: str = "mouse13"
     arena: str = "open_field"
     camera_view: str = "top-close"
     lighting: str = "default"
@@ -283,6 +448,8 @@ class SimDatasetConfig:
     occluder: str = "none"
     headstage: str = "none"
     headstage_style: str = "winged_wide"
+    mouse_subject_count: Optional[int] = None
+    mouse_body_scale: float = 1.0
     scenarios: list[str] = field(
         default_factory=lambda: ["arena_explore", "social_huddle"]
     )
@@ -298,6 +465,7 @@ class SimDatasetConfig:
     domain_randomization: float = 0.25
     real_labeled_dir: Optional[str] = None
     real_oversample_factor: int = 2
+    export_coco: bool = False
     fly_subject_count: int = 1
     fly_brain_dynamics: str = "spiking"
     rat_coat: str = "black_hooded"
@@ -333,6 +501,11 @@ class SimDatasetArtifact:
     train_frames: int
     val_frames: int
     class_names: list[str] = field(default_factory=list)
+    keypoint_names: list[str] = field(default_factory=list)
+    coco_dataset_dir: str = ""
+    coco_spec_path: str = ""
+    pose_schema_path: str = ""
+    semantic_masks_dir: str = ""
     preview_images: list[str] = field(default_factory=list)
     preview_video: str = ""
     notes: list[str] = field(default_factory=list)
@@ -375,6 +548,15 @@ class SimIterationEvaluation:
     supervised_precision: Optional[float] = None
     supervised_recall: Optional[float] = None
     supervised_f1: Optional[float] = None
+    supervised_oks: Optional[float] = None
+    supervised_pck: Optional[float] = None
+    task: str = ""
+    export_level: str = ""
+    mean_keypoints_per_instance: Optional[float] = None
+    keypoint_completeness: Optional[float] = None
+    per_keypoint_detection_rate: dict[str, float] = field(default_factory=dict)
+    body_part_completeness: Optional[float] = None
+    per_part_coverage: dict[str, float] = field(default_factory=dict)
     sim2real_score: float = 0.0
     overlay_contact_sheet_path: str = ""
     per_video_summaries: list[dict[str, Any]] = field(default_factory=list)

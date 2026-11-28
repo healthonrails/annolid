@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Iterable, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 import cv2
 import numpy as np
 
-from .models import SimDatasetConfig, VideoEnvironmentProfile
+from .models import (
+    SimDatasetConfig,
+    VideoEnvironmentProfile,
+    _atomic_write_json,
+    get_mouse_pose_schema_spec,
+)
 
 IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
@@ -16,11 +21,193 @@ VIDEO_EXTENSIONS: frozenset[str] = frozenset(
     {".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v", ".mpg", ".mpeg"}
 )
 
+_EXPECTED_MOUSE_AREA_BY_CAMERA: dict[str, float] = {
+    "top": 0.022,
+    "top-close": 0.046,
+    "home-cage-top": 0.024,
+    "oblique": 0.024,
+    "oblique-close": 0.045,
+    "bottom-up": 0.042,
+}
 
-def _sample_frames_from_source(
-    source_path: Path, max_samples: int = 24
-) -> tuple[list[np.ndarray], dict[str, float]]:
-    """Sample evenly spaced BGR frames from a video file or directory of images."""
+
+def _compute_lightweight_frame_descriptors(
+    frames_bgr: Sequence[np.ndarray],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute zero-ML-dependency foreground+appearance+edge descriptors, sharpness, and motion scores.
+
+    Used by diverse sampling so sampled user frames span distinct animal postures,
+    arena positions, and illumination states while avoiding motion-blurred frames.
+    """
+    n = len(frames_bgr)
+    if n == 0:
+        return (
+            np.zeros((0, 1), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+        )
+
+    thumbs_bgr: list[np.ndarray] = []
+    thumbs_gray: list[np.ndarray] = []
+    sharpness = np.zeros((n,), dtype=np.float32)
+
+    for i, frame in enumerate(frames_bgr):
+        gray_full = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        sharpness[i] = float(cv2.Laplacian(gray_full, cv2.CV_64F).var())
+        small_bgr = cv2.resize(frame, (48, 36), interpolation=cv2.INTER_AREA)
+        thumbs_bgr.append(small_bgr)
+        thumbs_gray.append(cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY))
+
+    bg_gray = np.median(np.stack(thumbs_gray, axis=0), axis=0).astype(np.float32)
+    motion = np.zeros((n,), dtype=np.float32)
+    feats: list[np.ndarray] = []
+
+    for i, (tbgr, tgray) in enumerate(zip(thumbs_bgr, thumbs_gray)):
+        g_f = tgray.astype(np.float32)
+        fg_diff = np.abs(g_f - bg_gray)
+        fg_grid = cv2.resize(fg_diff, (8, 6), interpolation=cv2.INTER_AREA).ravel()
+        fg_norm = fg_grid / max(1.0, float(np.max(fg_grid)))
+
+        lab = cv2.cvtColor(tbgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        lab_grid = cv2.resize(lab, (4, 3), interpolation=cv2.INTER_AREA).ravel() / 255.0
+
+        gx = cv2.Sobel(g_f, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(g_f, cv2.CV_32F, 0, 1, ksize=3)
+        mag = np.sqrt(gx * gx + gy * gy)
+        edge_grid = cv2.resize(mag, (6, 4), interpolation=cv2.INTER_AREA).ravel()
+        edge_norm = edge_grid / max(1.0, float(np.max(edge_grid)))
+
+        if i > 0:
+            motion[i] = float(
+                np.mean(np.abs(g_f - thumbs_gray[i - 1].astype(np.float32)))
+            )
+        elif n > 1:
+            motion[i] = float(np.mean(np.abs(g_f - thumbs_gray[1].astype(np.float32))))
+
+        # Weight foreground spatial distribution higher so posture/location diversity dominates.
+        feats.append(
+            np.concatenate(
+                [fg_norm * 1.6, lab_grid * 0.8, edge_norm * 1.0], axis=0
+            ).astype(np.float32)
+        )
+
+    mat = np.stack(feats, axis=0)
+    mean = mat.mean(axis=0, keepdims=True)
+    std = np.maximum(mat.std(axis=0, keepdims=True), 1e-4)
+    mat = (mat - mean) / std
+    norms = np.maximum(np.linalg.norm(mat, axis=1, keepdims=True), 1e-6)
+    mat = mat / norms
+    return mat, sharpness, motion
+
+
+def _select_diverse_pool_indices(
+    features: np.ndarray,
+    sharpness: np.ndarray,
+    *,
+    num_select: int,
+    seed: int = 42,
+) -> tuple[list[int], dict[int, str]]:
+    """Select sharp, diverse frames via deterministic K-Means medoids + Farthest-Point Coreset."""
+    n = int(features.shape[0])
+    target = max(1, min(int(num_select), n))
+    if target >= n:
+        return list(range(n)), {i: "representative" for i in range(n)}
+
+    # Drop the blurriest 15% candidates when enough frames exist.
+    eligible = np.arange(n, dtype=int)
+    if n >= max(target + 4, int(round(target * 1.35))):
+        blur_cut = float(np.percentile(sharpness, 15.0))
+        sharp_mask = sharpness >= blur_cut
+        if int(np.count_nonzero(sharp_mask)) >= target:
+            eligible = np.nonzero(sharp_mask)[0]
+
+    sub = features[eligible]
+    m = len(eligible)
+    if m <= target:
+        chosen = sorted(eligible.tolist())
+        return chosen, {idx: "representative" for idx in chosen}
+
+    n_rep = max(1, min(target, int(round(target * 0.60))))
+    rng = np.random.default_rng(int(seed))
+
+    # Deterministic K-Means++ initialization + Lloyd iterations on cosine-normalized descriptors.
+    centers_local: list[int] = [int(np.argmax(sharpness[eligible]))]
+    min_d2 = np.sum((sub - sub[centers_local[0]]) ** 2, axis=1)
+    for _ in range(1, n_rep):
+        next_local = int(np.argmax(min_d2))
+        centers_local.append(next_local)
+        d2 = np.sum((sub - sub[next_local]) ** 2, axis=1)
+        min_d2 = np.minimum(min_d2, d2)
+
+    centroids = sub[centers_local].copy()
+    labels = np.zeros((m,), dtype=int)
+    for _ in range(8):
+        dists = np.sum((sub[:, None, :] - centroids[None, :, :]) ** 2, axis=2)
+        new_labels = np.argmin(dists, axis=1)
+        if np.array_equal(new_labels, labels):
+            break
+        labels = new_labels
+        for k in range(n_rep):
+            members = np.nonzero(labels == k)[0]
+            if len(members) > 0:
+                c = sub[members].mean(axis=0)
+                c_norm = float(np.linalg.norm(c))
+                centroids[k] = c / max(c_norm, 1e-6)
+            else:
+                centroids[k] = sub[int(rng.integers(0, m))]
+
+    selected_local: list[int] = []
+    roles: dict[int, str] = {}
+    used_local: set[int] = set()
+    for k in range(n_rep):
+        members = np.nonzero(labels == k)[0]
+        if len(members) == 0:
+            continue
+        d_c = np.sum((sub[members] - centroids[k]) ** 2, axis=1)
+        best_local = int(members[int(np.argmin(d_c))])
+        if best_local not in used_local:
+            used_local.add(best_local)
+            selected_local.append(best_local)
+            roles[int(eligible[best_local])] = "representative"
+
+    # Fill remaining budget with farthest-point coreset for rare/extreme postures (rearing, grooming, corners).
+    if selected_local:
+        min_dist = np.min(
+            np.sum((sub[:, None, :] - sub[selected_local][None, :, :]) ** 2, axis=2),
+            axis=1,
+        )
+    else:
+        min_dist = np.ones((m,), dtype=np.float32)
+
+    while len(selected_local) < target:
+        min_dist_masked = min_dist.copy()
+        for u in used_local:
+            min_dist_masked[u] = -1.0
+        far_local = int(np.argmax(min_dist_masked))
+        if far_local in used_local:
+            break
+        used_local.add(far_local)
+        selected_local.append(far_local)
+        roles[int(eligible[far_local])] = "diverse_outlier"
+        d_new = np.sum((sub - sub[far_local]) ** 2, axis=1)
+        min_dist = np.minimum(min_dist, d_new)
+
+    chosen = sorted(int(eligible[i]) for i in selected_local)
+    return chosen, roles
+
+
+def _sample_frames_with_metadata(
+    source_path: Path,
+    max_samples: int = 24,
+    *,
+    strategy: str = "diverse",
+    seed: int = 42,
+) -> tuple[list[np.ndarray], list[dict[str, Any]], dict[str, float]]:
+    """Sample frames from a video or image directory using diverse coreset or uniform sampling."""
+    sampling_mode = str(strategy or "diverse").strip().lower()
+    if sampling_mode not in {"diverse", "uniform"}:
+        sampling_mode = "diverse"
+
     if source_path.is_dir():
         img_paths = sorted(
             p
@@ -29,22 +216,54 @@ def _sample_frames_from_source(
         )
         if not img_paths:
             raise ValueError(f"No image files found in directory: {source_path}")
-        step = max(1, len(img_paths) // max(1, max_samples))
-        chosen = img_paths[::step][:max_samples]
-        frames: list[np.ndarray] = []
-        for p in chosen:
+        pool_limit = (
+            min(len(img_paths), max(max_samples * 4, 72))
+            if sampling_mode == "diverse"
+            else max_samples
+        )
+        step = max(1, len(img_paths) // max(1, pool_limit))
+        pool_paths = img_paths[::step][:pool_limit]
+        pool_frames: list[np.ndarray] = []
+        pool_indices: list[int] = []
+        for idx_i, p in enumerate(pool_paths):
             img = cv2.imread(str(p), cv2.IMREAD_COLOR)
             if img is not None:
-                frames.append(img)
-        if not frames:
+                pool_frames.append(img)
+                pool_indices.append(idx_i * step)
+        if not pool_frames:
             raise ValueError(f"Failed to decode images in directory: {source_path}")
-        h, w = frames[0].shape[:2]
-        return frames, {
-            "width": float(w),
-            "height": float(h),
-            "fps": 10.0,
-            "total_frames": float(len(img_paths)),
-        }
+        h, w = pool_frames[0].shape[:2]
+        feats, sharp, motion = _compute_lightweight_frame_descriptors(pool_frames)
+        if sampling_mode == "diverse" and len(pool_frames) > max_samples:
+            chosen_pos, roles = _select_diverse_pool_indices(
+                feats, sharp, num_select=max_samples, seed=seed
+            )
+        else:
+            chosen_pos = list(range(min(len(pool_frames), max_samples)))
+            roles = {pos: "uniform" for pos in chosen_pos}
+
+        frames = [pool_frames[pos] for pos in chosen_pos]
+        records = [
+            {
+                "source_video": str(source_path),
+                "frame_index": int(pool_indices[pos]),
+                "timestamp_sec": round(float(pool_indices[pos]) / 10.0, 3),
+                "sharpness_score": round(float(sharp[pos]), 2),
+                "motion_score": round(float(motion[pos]), 3),
+                "selection_role": roles.get(pos, sampling_mode),
+            }
+            for pos in chosen_pos
+        ]
+        return (
+            frames,
+            records,
+            {
+                "width": float(w),
+                "height": float(h),
+                "fps": 10.0,
+                "total_frames": float(len(img_paths)),
+            },
+        )
 
     if not source_path.is_file():
         raise FileNotFoundError(f"Example video/image source not found: {source_path}")
@@ -54,12 +273,27 @@ def _sample_frames_from_source(
         if img is None:
             raise ValueError(f"Unable to read image file: {source_path}")
         h, w = img.shape[:2]
-        return [img], {
-            "width": float(w),
-            "height": float(h),
-            "fps": 1.0,
-            "total_frames": 1.0,
-        }
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        sharp_val = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        return (
+            [img],
+            [
+                {
+                    "source_video": str(source_path),
+                    "frame_index": 0,
+                    "timestamp_sec": 0.0,
+                    "sharpness_score": round(sharp_val, 2),
+                    "motion_score": 0.0,
+                    "selection_role": "single_image",
+                }
+            ],
+            {
+                "width": float(w),
+                "height": float(h),
+                "fps": 1.0,
+                "total_frames": 1.0,
+            },
+        )
 
     cap = cv2.VideoCapture(str(source_path))
     if not cap.isOpened():
@@ -71,9 +305,16 @@ def _sample_frames_from_source(
             fps = 30.0
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-        frames = []
+
+        pool_target = (
+            max(max_samples * 4, 72)
+            if sampling_mode == "diverse"
+            else max(1, max_samples)
+        )
+        pool_frames = []
+        pool_indices = []
         if total > 0:
-            n_pick = min(max(1, max_samples), total)
+            n_pick = min(max(1, pool_target), total)
             indices = np.linspace(0, max(0, total - 1), num=n_pick, dtype=int)
             seen: set[int] = set()
             for idx in indices.tolist():
@@ -83,32 +324,75 @@ def _sample_frames_from_source(
                 cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
                 ok, frame = cap.read()
                 if ok and frame is not None:
-                    frames.append(frame)
-        if not frames:
+                    pool_frames.append(frame)
+                    pool_indices.append(int(idx))
+        if not pool_frames:
             # Fallback sequential read for containers with unknown frame count.
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             read_count = 0
-            while len(frames) < max_samples and read_count < max_samples * 10:
+            while len(pool_frames) < pool_target and read_count < pool_target * 10:
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     break
                 if read_count % 2 == 0:
-                    frames.append(frame)
+                    pool_frames.append(frame)
+                    pool_indices.append(int(read_count))
                 read_count += 1
             if total <= 0:
-                total = max(len(frames), read_count)
-        if not frames:
+                total = max(len(pool_frames), read_count)
+        if not pool_frames:
             raise ValueError(f"No readable frames decoded from video: {source_path}")
         if width <= 0 or height <= 0:
-            height, width = frames[0].shape[:2]
-        return frames, {
-            "width": float(width),
-            "height": float(height),
-            "fps": float(fps),
-            "total_frames": float(max(total, len(frames))),
-        }
+            height, width = pool_frames[0].shape[:2]
+
+        feats, sharp, motion = _compute_lightweight_frame_descriptors(pool_frames)
+        if sampling_mode == "diverse" and len(pool_frames) > max_samples:
+            chosen_pos, roles = _select_diverse_pool_indices(
+                feats, sharp, num_select=max_samples, seed=seed
+            )
+        else:
+            if len(pool_frames) > max_samples:
+                chosen_pos = np.linspace(
+                    0, len(pool_frames) - 1, num=max(1, max_samples), dtype=int
+                ).tolist()
+            else:
+                chosen_pos = list(range(len(pool_frames)))
+            roles = {pos: "uniform" for pos in chosen_pos}
+
+        frames = [pool_frames[pos] for pos in chosen_pos]
+        records = [
+            {
+                "source_video": str(source_path),
+                "frame_index": int(pool_indices[pos]),
+                "timestamp_sec": round(float(pool_indices[pos]) / float(fps), 3),
+                "sharpness_score": round(float(sharp[pos]), 2),
+                "motion_score": round(float(motion[pos]), 3),
+                "selection_role": roles.get(pos, sampling_mode),
+            }
+            for pos in chosen_pos
+        ]
+        return (
+            frames,
+            records,
+            {
+                "width": float(width),
+                "height": float(height),
+                "fps": float(fps),
+                "total_frames": float(max(total, len(frames))),
+            },
+        )
     finally:
         cap.release()
+
+
+def _sample_frames_from_source(
+    source_path: Path, max_samples: int = 24, *, strategy: str = "diverse"
+) -> tuple[list[np.ndarray], dict[str, float]]:
+    """Sample representative BGR frames from a video file or directory of images."""
+    frames, _records, meta = _sample_frames_with_metadata(
+        source_path, max_samples=max_samples, strategy=strategy
+    )
+    return frames, meta
 
 
 def _estimate_noise_sigma(gray: np.ndarray) -> float:
@@ -245,7 +529,7 @@ def _detect_wire_bars(bg_gray: np.ndarray) -> bool:
 def _analyze_foreground_subjects(
     frames_bgr: Sequence[np.ndarray], bg_bgr: np.ndarray
 ) -> dict[str, float]:
-    """Estimate subject count, relative footprint, and subject luminance from frame diffs."""
+    """Estimate subject count, footprint, aspect ratio, motion activity, and luminance from frame diffs."""
     h, w = bg_bgr.shape[:2]
     frame_area = float(max(1, h * w))
     bg_gray = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -253,6 +537,9 @@ def _analyze_foreground_subjects(
     blob_counts: list[int] = []
     blob_area_ratios: list[float] = []
     blob_lumas: list[float] = []
+    blob_aspects: list[float] = []
+    fg_deltas: list[float] = []
+    prev_mask_bool: Optional[np.ndarray] = None
 
     min_blob_px = max(12, int(frame_area * 0.00025))
     max_blob_px = int(frame_area * 0.45)
@@ -265,6 +552,14 @@ def _analyze_foreground_subjects(
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        mask_bool = mask > 0
+        if prev_mask_bool is not None:
+            union = int(np.count_nonzero(mask_bool | prev_mask_bool))
+            if union > 0:
+                inter = int(np.count_nonzero(mask_bool & prev_mask_bool))
+                fg_deltas.append(1.0 - (inter / float(union)))
+        prev_mask_bool = mask_bool
+
         n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
             mask, connectivity=8
         )
@@ -282,106 +577,29 @@ def _analyze_foreground_subjects(
             for area, lbl_idx in kept:
                 blob_area_ratios.append(area / frame_area)
                 blob_lumas.append(float(np.mean(gray[labels == lbl_idx])))
+                bw = float(max(1, int(stats[lbl_idx, cv2.CC_STAT_WIDTH])))
+                bh = float(max(1, int(stats[lbl_idx, cv2.CC_STAT_HEIGHT])))
+                blob_aspects.append(max(bw, bh) / max(1.0, min(bw, bh)))
 
     est_count = int(round(float(np.median(blob_counts)))) if blob_counts else 1
     est_count = max(1, min(12, est_count))
     med_area = float(np.median(blob_area_ratios)) if blob_area_ratios else 0.025
     luma_mean = float(np.mean(blob_lumas)) if blob_lumas else 85.0
     luma_spread = float(np.std(blob_lumas)) if len(blob_lumas) >= 2 else 0.0
+    med_aspect = float(np.median(blob_aspects)) if blob_aspects else 1.6
+    motion_score = float(np.median(fg_deltas)) if fg_deltas else 0.35
     return {
         "subject_count": float(est_count),
         "median_area_ratio": med_area,
         "subject_luma_mean": luma_mean,
         "subject_luma_spread": luma_spread,
+        "subject_aspect_ratio": med_aspect,
+        "motion_score": motion_score,
     }
 
 
-def _save_sample_montage(
-    frames_bgr: Sequence[np.ndarray], output_path: Path, max_tiles: int = 4
-) -> str:
-    if not frames_bgr:
-        return ""
-    indices = np.linspace(
-        0, len(frames_bgr) - 1, num=min(max_tiles, len(frames_bgr)), dtype=int
-    )
-    tiles: list[np.ndarray] = []
-    target_w, target_h = 320, 240
-    for idx in indices.tolist():
-        tile = cv2.resize(
-            frames_bgr[idx], (target_w, target_h), interpolation=cv2.INTER_AREA
-        )
-        cv2.putText(
-            tile,
-            f"Sample {len(tiles) + 1}",
-            (10, 22),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (255, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
-        tiles.append(tile)
-    if len(tiles) == 1:
-        montage = tiles[0]
-    elif len(tiles) == 2:
-        montage = np.concatenate(tiles, axis=1)
-    else:
-        while len(tiles) < 4:
-            tiles.append(np.zeros_like(tiles[0]))
-        top = np.concatenate(tiles[:2], axis=1)
-        bot = np.concatenate(tiles[2:4], axis=1)
-        montage = np.concatenate([top, bot], axis=0)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(output_path), montage)
-    return str(output_path)
-
-
-def analyze_example_videos(
-    video_paths: Iterable[str | Path],
-    *,
-    species_hint: str = "auto",
-    output_dir: Optional[str | Path] = None,
-    max_samples_per_video: int = 24,
-) -> VideoEnvironmentProfile:
-    """Inspect real example videos/image folders and infer matching 3D simulation settings."""
-    resolved_paths = [Path(p).expanduser().resolve() for p in video_paths]
-    if not resolved_paths:
-        raise ValueError("Provide at least one example video or image directory.")
-
-    all_frames: list[np.ndarray] = []
-    ref_width = 0
-    ref_height = 0
-    ref_fps = 30.0
-    total_frames_sum = 0
-
-    for idx, src in enumerate(resolved_paths):
-        frames, meta = _sample_frames_from_source(
-            src, max_samples=max_samples_per_video
-        )
-        if idx == 0:
-            ref_width = int(meta["width"])
-            ref_height = int(meta["height"])
-            ref_fps = float(meta["fps"])
-        total_frames_sum += int(meta["total_frames"])
-        for f in frames:
-            if f.shape[1] != ref_width or f.shape[0] != ref_height:
-                f = cv2.resize(f, (ref_width, ref_height), interpolation=cv2.INTER_AREA)
-            all_frames.append(f)
-
-    # Downscale analysis stack for fast, low-memory median background & stats.
-    analysis_w = min(ref_width, 480)
-    analysis_h = max(16, int(round(ref_height * (analysis_w / max(1, ref_width)))))
-    resized = [
-        cv2.resize(f, (analysis_w, analysis_h), interpolation=cv2.INTER_AREA)
-        for f in all_frames
-    ]
-    stack = np.stack(resized, axis=0)
-    bg_small = np.median(stack, axis=0).astype(np.uint8)
-    bg_full = cv2.resize(
-        bg_small, (ref_width, ref_height), interpolation=cv2.INTER_LINEAR
-    )
-
-    # Color, luminance, sharpness, noise, and vignette measurements
+def _measure_frames_photometry(resized: Sequence[np.ndarray]) -> dict[str, Any]:
+    """Compute color, luminance, grayscale/IR, sharpness, blur, noise, and vignette stats."""
     lab_means: list[np.ndarray] = []
     lab_stds: list[np.ndarray] = []
     rgb_means: list[np.ndarray] = []
@@ -441,7 +659,6 @@ def analyze_example_videos(
         or (lab_chroma_offset < 5.0 and lab_chroma_std < 3.0)
     )
 
-    # Estimate blur sigma inversely from Laplacian variance
     if mean_sharpness < 25.0:
         est_blur = 1.6
     elif mean_sharpness < 60.0:
@@ -451,14 +668,215 @@ def analyze_example_videos(
     else:
         est_blur = 0.0
 
+    return {
+        "is_grayscale": is_grayscale,
+        "mean_luminance": round(mean_luma, 2),
+        "std_luminance": round(std_luma, 2),
+        "mean_saturation": round(mean_sat, 2),
+        "lab_mean": [round(float(x), 2) for x in lab_mean_vec.tolist()],
+        "lab_std": [round(float(x), 2) for x in lab_std_vec.tolist()],
+        "rgb_mean": [round(float(x), 2) for x in rgb_mean_vec.tolist()],
+        "rgb_std": [round(float(x), 2) for x in rgb_std_vec.tolist()],
+        "sharpness_laplacian_var": round(mean_sharpness, 2),
+        "estimated_blur_sigma": round(est_blur, 3),
+        "estimated_noise_sigma": round(mean_noise, 3),
+        "vignette_strength": round(mean_vignette, 4),
+    }
+
+
+def _estimate_mouse_body_scale(median_area_ratio: float, camera_view: str) -> float:
+    """Calibrate 3D mouse `body_scale` in [0.75, 1.35] from measured footprint vs camera view."""
+    expected = _EXPECTED_MOUSE_AREA_BY_CAMERA.get(str(camera_view), 0.032)
+    if median_area_ratio <= 1e-5 or expected <= 1e-5:
+        return 1.0
+    raw = math.sqrt(float(median_area_ratio) / float(expected))
+    damped = 1.0 + 0.65 * (raw - 1.0)
+    return round(float(np.clip(damped, 0.75, 1.35)), 3)
+
+
+def _save_sample_montage(
+    frames_bgr: Sequence[np.ndarray], output_path: Path, max_tiles: int = 4
+) -> str:
+    if not frames_bgr:
+        return ""
+    indices = np.linspace(
+        0, len(frames_bgr) - 1, num=min(max_tiles, len(frames_bgr)), dtype=int
+    )
+    tiles: list[np.ndarray] = []
+    target_w, target_h = 320, 240
+    for idx in indices.tolist():
+        tile = cv2.resize(
+            frames_bgr[idx], (target_w, target_h), interpolation=cv2.INTER_AREA
+        )
+        cv2.putText(
+            tile,
+            f"Sample {len(tiles) + 1}",
+            (10, 22),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+        tiles.append(tile)
+    if len(tiles) == 1:
+        montage = tiles[0]
+    elif len(tiles) == 2:
+        montage = np.concatenate(tiles, axis=1)
+    else:
+        while len(tiles) < 4:
+            tiles.append(np.zeros_like(tiles[0]))
+        top = np.concatenate(tiles[:2], axis=1)
+        bot = np.concatenate(tiles[2:4], axis=1)
+        montage = np.concatenate([top, bot], axis=0)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(output_path), montage)
+    return str(output_path)
+
+
+def analyze_example_videos(
+    video_paths: Iterable[str | Path],
+    *,
+    species_hint: str = "auto",
+    output_dir: Optional[str | Path] = None,
+    max_samples_per_video: int = 24,
+    sampling_strategy: str = "diverse",
+    save_sampled_frames: bool = True,
+    seed: int = 42,
+) -> VideoEnvironmentProfile:
+    """Sample real user videos/image folders and infer matching 3D simulation settings."""
+    resolved_paths = [Path(p).expanduser().resolve() for p in video_paths]
+    if not resolved_paths:
+        raise ValueError("Provide at least one example video or image directory.")
+
+    sampling_mode = str(sampling_strategy or "diverse").strip().lower()
+    if sampling_mode not in {"diverse", "uniform"}:
+        sampling_mode = "diverse"
+
+    all_frames: list[np.ndarray] = []
+    all_sample_records: list[dict[str, Any]] = []
+    per_video_entries: list[dict[str, Any]] = []
+    per_video_backgrounds_full: list[np.ndarray] = []
+    per_video_fg_stats: list[dict[str, float]] = []
+    ref_width = 0
+    ref_height = 0
+    ref_fps = 30.0
+    total_frames_sum = 0
+
+    for idx, src in enumerate(resolved_paths):
+        frames, sample_recs, meta = _sample_frames_with_metadata(
+            src,
+            max_samples=max_samples_per_video,
+            strategy=sampling_mode,
+            seed=int(seed) + idx * 31,
+        )
+        vid_w = int(meta["width"])
+        vid_h = int(meta["height"])
+        vid_fps = float(meta["fps"])
+        if idx == 0:
+            ref_width = vid_w
+            ref_height = vid_h
+            ref_fps = vid_fps
+        total_frames_sum += int(meta["total_frames"])
+
+        # Compute clean per-video median background & photometry before resizing across videos.
+        vid_an_w = min(vid_w, 480)
+        vid_an_h = max(16, int(round(vid_h * (vid_an_w / max(1, vid_w)))))
+        vid_resized = [
+            cv2.resize(f, (vid_an_w, vid_an_h), interpolation=cv2.INTER_AREA)
+            for f in frames
+        ]
+        vid_bg_small = np.median(np.stack(vid_resized, axis=0), axis=0).astype(np.uint8)
+        vid_bg_full = cv2.resize(
+            vid_bg_small, (ref_width, ref_height), interpolation=cv2.INTER_LINEAR
+        )
+        per_video_backgrounds_full.append(vid_bg_full)
+
+        vid_photo = _measure_frames_photometry(vid_resized)
+        vid_fg = _analyze_foreground_subjects(vid_resized, vid_bg_small)
+        per_video_fg_stats.append(vid_fg)
+        per_video_entries.append(
+            {
+                "video_index": idx,
+                "video_path": str(src),
+                "width": vid_w,
+                "height": vid_h,
+                "fps": round(vid_fps, 2),
+                "total_frames": int(meta["total_frames"]),
+                "sampled_frames": len(frames),
+                "estimated_subject_count": int(vid_fg["subject_count"]),
+                "median_subject_area_ratio": round(
+                    float(vid_fg["median_area_ratio"]), 5
+                ),
+                **vid_photo,
+                "reference_background_path": "",
+            }
+        )
+
+        for f, srec in zip(frames, sample_recs):
+            if f.shape[1] != ref_width or f.shape[0] != ref_height:
+                f = cv2.resize(f, (ref_width, ref_height), interpolation=cv2.INTER_AREA)
+            all_frames.append(f)
+            all_sample_records.append(
+                {
+                    **srec,
+                    "video_index": idx,
+                    "sample_id": len(all_sample_records),
+                }
+            )
+
+    # Downscale analysis stack for combined photometry stats & primary background.
+    analysis_w = min(ref_width, 480)
+    analysis_h = max(16, int(round(ref_height * (analysis_w / max(1, ref_width)))))
+    resized = [
+        cv2.resize(f, (analysis_w, analysis_h), interpolation=cv2.INTER_AREA)
+        for f in all_frames
+    ]
+    # Primary reference background comes from video 0's clean per-video median so
+    # multi-video analysis never produces a ghosted cross-arena average background.
+    bg_full = per_video_backgrounds_full[0]
+    bg_small = cv2.resize(
+        bg_full, (analysis_w, analysis_h), interpolation=cv2.INTER_AREA
+    )
+
+    photo_stats = _measure_frames_photometry(resized)
+    mean_luma = float(photo_stats["mean_luminance"])
+    std_luma = float(photo_stats["std_luminance"])
+    mean_sat = float(photo_stats["mean_saturation"])
+    mean_sharpness = float(photo_stats["sharpness_laplacian_var"])
+    est_blur = float(photo_stats["estimated_blur_sigma"])
+    mean_noise = float(photo_stats["estimated_noise_sigma"])
+    mean_vignette = float(photo_stats["vignette_strength"])
+    rgb_mean_vec = np.asarray(photo_stats["rgb_mean"], dtype=np.float32)
+    rgb_std_vec = np.asarray(photo_stats["rgb_std"], dtype=np.float32)
+    lab_mean_vec = np.asarray(photo_stats["lab_mean"], dtype=np.float32)
+    lab_std_vec = np.asarray(photo_stats["lab_std"], dtype=np.float32)
+    is_grayscale = bool(photo_stats["is_grayscale"])
+
     bg_gray = cv2.cvtColor(bg_small, cv2.COLOR_BGR2GRAY)
-    fg_stats = _analyze_foreground_subjects(resized, bg_small)
-    est_count = int(fg_stats["subject_count"])
-    med_area = float(fg_stats["median_area_ratio"])
-    subj_luma = float(fg_stats["subject_luma_mean"])
-    subj_spread = float(fg_stats["subject_luma_spread"])
+    est_count = int(
+        round(float(np.median([s["subject_count"] for s in per_video_fg_stats])))
+    )
+    est_count = max(1, min(12, est_count))
+    med_area = float(np.median([s["median_area_ratio"] for s in per_video_fg_stats]))
+    subj_luma = float(np.mean([s["subject_luma_mean"] for s in per_video_fg_stats]))
+    subj_spread = float(np.max([s["subject_luma_spread"] for s in per_video_fg_stats]))
+    med_aspect = float(
+        np.median([s["subject_aspect_ratio"] for s in per_video_fg_stats])
+    )
+    motion_score = float(np.median([s["motion_score"] for s in per_video_fg_stats]))
+    if motion_score < 0.22:
+        motion_activity = "low"
+    elif motion_score > 0.52:
+        motion_activity = "high"
+    else:
+        motion_activity = "medium"
 
     rationale: dict[str, str] = {}
+    rationale["sampling"] = (
+        f"Sampled {len(all_frames)} frame(s) across {len(resolved_paths)} source(s) "
+        f"using `{sampling_mode}` strategy (motion_activity={motion_activity})."
+    )
 
     # Species classification (honoring explicit user hint)
     hint = str(species_hint or "auto").strip().lower()
@@ -548,6 +966,8 @@ def analyze_example_videos(
         )
     else:
         rationale["occluder"] = "No periodic wire-bar occluder detected -> `none`."
+
+    est_body_scale = 1.0
 
     if species == "fly":
         arena = (
@@ -671,6 +1091,9 @@ def analyze_example_videos(
         elif "barnes" in joined_names:
             arena = "barnes_maze"
             rationale["arena"] = "Barnes maze cue detected -> `barnes_maze`."
+        elif "novel" in joined_names or "object" in joined_names:
+            arena = "novel_object"
+            rationale["arena"] = "Novel-object cue detected -> `novel_object`."
         elif _detect_light_dark_box(bg_gray):
             arena = "light_dark_box"
             rationale["arena"] = (
@@ -716,6 +1139,12 @@ def analyze_example_videos(
                 f"Wider arena framing (footprint {med_area:.3f}) -> `top`."
             )
 
+        est_body_scale = _estimate_mouse_body_scale(med_area, camera_view)
+        rationale["body_scale"] = (
+            f"Calibrated 3D mouse `body_scale={est_body_scale:.2f}` from measured footprint "
+            f"({med_area:.4f}) for `{camera_view}` framing."
+        )
+
         # Mouse coat pair inference from foreground luminance distribution
         if subj_spread > 32.0:
             coat_pair = "default"
@@ -750,22 +1179,73 @@ def analyze_example_videos(
             scenarios = ["ventral_gait", "arena_explore"]
         elif lighting == "calms_gray" or arena == "home_cage":
             scenarios = ["calms_resident_intruder", "social_huddle", "curled_groom"]
+            if motion_activity == "low":
+                scenarios.append("calms_corner_huddle")
         elif camera_view.startswith("oblique"):
             scenarios = ["rearing_social", "arena_explore", "social_huddle"]
+        elif est_count == 1:
+            scenarios = ["arena_explore", "curled_groom", "rearing_social"]
+        elif motion_activity == "low":
+            scenarios = ["social_huddle", "curled_groom", "arena_explore"]
         else:
             scenarios = ["arena_explore", "social_huddle", "curled_groom"]
 
     ref_bg_path = ""
+    ref_bg_paths: list[str] = []
     montage_path = ""
+    sampled_dir_str = ""
+    sampled_manifest_str = ""
+
     if output_dir is not None:
         out = Path(output_dir).expanduser().resolve()
         out.mkdir(parents=True, exist_ok=True)
         bg_file = out / "reference_background.png"
         cv2.imwrite(str(bg_file), bg_full)
         ref_bg_path = str(bg_file)
+
+        for v_idx, v_bg in enumerate(per_video_backgrounds_full):
+            if v_idx == 0:
+                v_bg_file = bg_file
+            else:
+                v_bg_file = out / f"reference_background_v{v_idx + 1:02d}.png"
+                cv2.imwrite(str(v_bg_file), v_bg)
+            ref_bg_paths.append(str(v_bg_file))
+            per_video_entries[v_idx]["reference_background_path"] = str(v_bg_file)
+
         montage_path = _save_sample_montage(
             all_frames, out / "example_samples.png", max_tiles=4
         )
+
+        if save_sampled_frames and all_frames:
+            sampled_dir = out / "sampled_frames"
+            sampled_dir.mkdir(parents=True, exist_ok=True)
+            manifest_items: list[dict[str, Any]] = []
+            for frame_img, srec in zip(all_frames, all_sample_records):
+                v_i = int(srec["video_index"])
+                f_i = int(srec["frame_index"])
+                s_id = int(srec["sample_id"])
+                fname = f"v{v_i + 1:02d}_f{f_i:06d}_s{s_id:03d}.jpg"
+                fpath = sampled_dir / fname
+                cv2.imwrite(str(fpath), frame_img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+                manifest_items.append(
+                    {
+                        **srec,
+                        "saved_path": str(fpath),
+                    }
+                )
+            manifest_path = out / "sampled_frames_manifest.json"
+            _atomic_write_json(
+                manifest_path,
+                {
+                    "schema_version": 1,
+                    "sampling_strategy": sampling_mode,
+                    "example_videos": [str(p) for p in resolved_paths],
+                    "num_sampled": len(manifest_items),
+                    "frames": manifest_items,
+                },
+            )
+            sampled_dir_str = str(sampled_dir)
+            sampled_manifest_str = str(manifest_path)
 
     return VideoEnvironmentProfile(
         example_videos=[str(p) for p in resolved_paths],
@@ -800,7 +1280,15 @@ def analyze_example_videos(
         recommended_headstage=headstage,
         recommended_scenarios=scenarios,
         reference_background_path=ref_bg_path,
+        reference_backgrounds=ref_bg_paths,
         sample_montage_path=montage_path,
+        sampled_frames_dir=sampled_dir_str,
+        sampled_frames_manifest_path=sampled_manifest_str,
+        sampling_strategy=sampling_mode,
+        estimated_body_scale=est_body_scale,
+        estimated_motion_activity=motion_activity,
+        subject_aspect_ratio=round(med_aspect, 3),
+        per_video_profiles=per_video_entries,
         match_rationale=rationale,
     )
 
@@ -810,8 +1298,12 @@ def build_default_sim_config(
     *,
     task: str = "yolo_seg",
     export_level: str = "instances",
+    pose_schema: str = "mouse13",
     frames_per_scenario: int = 24,
     seed: int = 42,
+    export_coco: Optional[bool] = None,
+    mouse_subject_count: Optional[int] = None,
+    mouse_body_scale: Optional[float] = None,
 ) -> SimDatasetConfig:
     """Create an initial SimDatasetConfig aligned to an analyzed VideoEnvironmentProfile."""
     # Cap simulation capture size to reasonable bounds while preserving aspect ratio.
@@ -822,16 +1314,35 @@ def build_default_sim_config(
     target_w += target_w % 2
     target_h += target_h % 2
 
+    norm_task = str(task or "yolo_seg").strip().lower()
+    norm_schema = str(get_mouse_pose_schema_spec(pose_schema)["name"])
+    resolved_mouse_count = (
+        max(1, min(6, int(mouse_subject_count)))
+        if mouse_subject_count is not None
+        else max(1, min(6, int(profile.estimated_subject_count)))
+    )
+    resolved_body_scale = (
+        round(float(np.clip(float(mouse_body_scale), 0.75, 1.35)), 3)
+        if mouse_body_scale is not None
+        else round(float(np.clip(float(profile.estimated_body_scale), 0.75, 1.35)), 3)
+    )
+    should_export_coco = (
+        bool(export_coco) if export_coco is not None else bool(norm_task == "yolo_pose")
+    )
+
     return SimDatasetConfig(
         species=profile.species,
-        task=task,
+        task=norm_task,
         export_level=export_level,
+        pose_schema=norm_schema,
         arena=profile.recommended_arena,
         camera_view=profile.recommended_camera_view,
         lighting=profile.recommended_lighting,
         coat_pair=profile.recommended_coat_pair,
         occluder=profile.recommended_occluder,
         headstage=profile.recommended_headstage,
+        mouse_subject_count=resolved_mouse_count,
+        mouse_body_scale=resolved_body_scale,
         scenarios=list(profile.recommended_scenarios),
         frames_per_scenario=max(6, int(frames_per_scenario)),
         width=target_w,
@@ -844,6 +1355,7 @@ def build_default_sim_config(
             profile.species == "fly" and bool(profile.reference_background_path)
         ),
         domain_randomization=0.25,
+        export_coco=should_export_coco,
         fly_subject_count=max(1, min(6, int(profile.estimated_subject_count))),
         rat_coat=(
             profile.recommended_coat_pair

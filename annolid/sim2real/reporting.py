@@ -126,6 +126,14 @@ def _build_env_vs_sim_contact_sheet(
     return str(output_path)
 
 
+def _pick_val_map50(ev: Mapping[str, Any]) -> Any:
+    for key in ("val_mask_map50", "val_pose_map50", "val_box_map50"):
+        val = ev.get(key)
+        if val is not None:
+            return val
+    return None
+
+
 def _build_inline_svg_chart(iterations: Sequence[Sim2RealIterationRecord]) -> str:
     """Render a compact inline SVG line chart comparing Sim-to-Real score & coverage across iterations."""
     points: list[tuple[int, float, float, float]] = []
@@ -133,9 +141,7 @@ def _build_inline_svg_chart(iterations: Sequence[Sim2RealIterationRecord]) -> st
         ev = it.evaluation or {}
         score = float(ev.get("sim2real_score") or 0.0)
         cov = float(ev.get("detection_coverage") or 0.0)
-        val_m = ev.get("val_mask_map50")
-        if val_m is None:
-            val_m = ev.get("val_box_map50")
+        val_m = _pick_val_map50(ev)
         val_f = float(val_m) if val_m is not None else 0.0
         points.append((int(it.iteration), score, cov, val_f))
 
@@ -296,7 +302,8 @@ def generate_sim2real_reports(
                 f"| Illumination | `{profile.recommended_lighting}` (luma `{profile.mean_luminance:.1f}`, sat `{profile.mean_saturation:.1f}`, grayscale=`{profile.is_grayscale}`) | {profile.match_rationale.get('lighting', '')} |",
                 f"| Arena Geometry | `{profile.recommended_arena}` | {profile.match_rationale.get('arena', '')} |",
                 f"| Camera View | `{profile.recommended_camera_view}` | {profile.match_rationale.get('camera_view', '')} |",
-                f"| Subject Appearance | `{profile.recommended_coat_pair}` (est. `{profile.estimated_subject_count}` subject(s)) | {profile.match_rationale.get('coat_pair', '')} |",
+                f"| Subject Appearance | `{profile.recommended_coat_pair}` (est. `{profile.estimated_subject_count}` subject(s), body_scale `{profile.estimated_body_scale:.2f}`, activity `{profile.estimated_motion_activity}`) | {profile.match_rationale.get('coat_pair', '')} |",
+                f"| Sampling Strategy | `{profile.sampling_strategy}` (`{profile.sampled_frames}` sampled frames across `{len(profile.example_videos)}` source(s)) | {profile.match_rationale.get('sampling', '')} |",
                 f"| Occluder / Headstage | `{profile.recommended_occluder}` / `{profile.recommended_headstage}` | {profile.match_rationale.get('occluder', '')} |",
                 f"| Optics (Blur / Noise / Vignette) | blur `{profile.estimated_blur_sigma:.2f}`, noise `{profile.estimated_noise_sigma:.2f}`, vignette `{profile.vignette_strength:.2f}` | Used for photometric matching |",
                 "",
@@ -330,11 +337,7 @@ def generate_sim2real_reports(
         for it in iterations:
             ds = it.dataset or {}
             ev = it.evaluation or {}
-            val_map = (
-                ev.get("val_mask_map50")
-                if ev.get("val_mask_map50") is not None
-                else ev.get("val_box_map50")
-            )
+            val_map = _pick_val_map50(ev)
             delta = (
                 f"{float(it.score_delta_vs_prev):+.3f}"
                 if it.score_delta_vs_prev is not None
@@ -365,6 +368,21 @@ def generate_sim2real_reports(
                     f"- **Checkpoint**: `{it.best_weights_path or '—'}`",
                 ]
             )
+            if ev.get("keypoint_completeness") is not None:
+                md_lines.append(
+                    f"- **Pose landmarks**: completeness=`{_fmt_pct(ev.get('keypoint_completeness'))}`, "
+                    f"mean_keypoints/instance=`{_fmt_float(ev.get('mean_keypoints_per_instance'), 2)}`"
+                    + (
+                        f", supervised OKS=`{_fmt_float(ev.get('supervised_oks'))}`, PCK=`{_fmt_pct(ev.get('supervised_pck'))}`"
+                        if ev.get("supervised_oks") is not None
+                        else ""
+                    )
+                )
+            if ev.get("body_part_completeness") is not None:
+                md_lines.append(
+                    f"- **Body-part coverage**: completeness=`{_fmt_pct(ev.get('body_part_completeness'))}`, "
+                    f"per_part=`{ev.get('per_part_coverage', {})}`"
+                )
             if ev.get("supervised_f1") is not None:
                 md_lines.append(
                     f"- **Supervised validation**: mIoU=`{_fmt_float(ev.get('supervised_miou'))}`, "
@@ -430,11 +448,7 @@ def generate_sim2real_reports(
     for it in iterations:
         ds = it.dataset or {}
         ev = it.evaluation or {}
-        val_map = (
-            ev.get("val_mask_map50")
-            if ev.get("val_mask_map50") is not None
-            else ev.get("val_box_map50")
-        )
+        val_map = _pick_val_map50(ev)
         rows_html.append(
             "<tr>"
             f"<td>{it.iteration}</td>"

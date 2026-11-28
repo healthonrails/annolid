@@ -12,16 +12,97 @@ from annolid.colab.monitor import load_metrics_from_results_csv
 
 from .models import (
     FLY_BEHAVIORS,
+    MOUSE_FINE_PART_NAMES,
     MOUSE_SCENARIOS,
+    MOUSE_SEMANTIC_PART_NAMES,
     RAT_SCENARIOS,
     Sim2RealIterationRecord,
     SimDatasetConfig,
     SimIterationAdjustment,
     SimIterationEvaluation,
     VideoEnvironmentProfile,
+    get_mouse_pose_schema_spec,
 )
 
 _FRAME_NUM_RE = re.compile(r"(\d+)(?!.*\d)")
+
+_COARSE_PART_CLASSES: frozenset[str] = frozenset({"head", "torso", "limbs", "tail"})
+_FLY_PART_CLASSES: frozenset[str] = frozenset(
+    {"head", "thorax", "abdomen", "wings", "legs"}
+)
+_PARENT_INSTANCE_CLASSES: frozenset[str] = frozenset(
+    {"mouse", "resident", "intruder", "rat", "fly"}
+)
+
+
+def _expected_parts_for_export_level(
+    export_level: str, species: str = "mouse"
+) -> tuple[str, ...]:
+    lvl = str(export_level or "").strip().lower()
+    if lvl == "fine_parts" and species == "mouse":
+        return MOUSE_FINE_PART_NAMES
+    if lvl in {"semantic_parts", "hierarchical_parts"} and species == "mouse":
+        return MOUSE_SEMANTIC_PART_NAMES
+    if lvl == "parts":
+        return (
+            ("head", "thorax", "abdomen", "wings", "legs")
+            if species == "fly"
+            else ("head", "torso", "limbs", "tail")
+        )
+    return ()
+
+
+def _canonical_kp_name(shape: Mapping[str, Any]) -> str:
+    disp = str(shape.get("display_label") or "").strip()
+    if disp:
+        return disp
+    raw = str(shape.get("label") or "").strip()
+    inst_lbl = str(shape.get("instance_label") or "").strip()
+    if inst_lbl and raw.startswith(f"{inst_lbl}_") and len(raw) > len(inst_lbl) + 1:
+        return raw[len(inst_lbl) + 1 :]
+    for prefix in ("mouse_", "rat_", "fly_", "animal_"):
+        if raw.startswith(prefix):
+            parts = raw.split("_", 2)
+            if len(parts) == 3 and parts[1].isdigit():
+                return parts[2]
+    return raw
+
+
+def _group_pose_instances(
+    shapes: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, tuple[float, float]]]:
+    """Group point shapes into `{instance_key: {kp_name: (x, y)}}`."""
+    grouped: dict[str, dict[str, tuple[float, float]]] = {}
+    for sh in shapes:
+        if str(sh.get("shape_type") or "").lower() != "point":
+            continue
+        pts = sh.get("points") or []
+        if not pts or len(pts[0]) < 2:
+            continue
+        gid = sh.get("group_id")
+        inst_lbl = str(sh.get("instance_label") or "").strip()
+        key = str(gid) if gid is not None else (inst_lbl or "0")
+        kp_name = _canonical_kp_name(sh)
+        if not kp_name:
+            continue
+        grouped.setdefault(key, {})[kp_name] = (float(pts[0][0]), float(pts[0][1]))
+    return grouped
+
+
+def _bbox_from_keypoints(
+    kps: Mapping[str, tuple[float, float]], *, pad: float = 10.0
+) -> tuple[float, float, float, float] | None:
+    if not kps:
+        return None
+    xs = [pt[0] for pt in kps.values()]
+    ys = [pt[1] for pt in kps.values()]
+    x0 = max(0.0, min(xs) - pad)
+    y0 = max(0.0, min(ys) - pad)
+    x1 = max(xs) + pad
+    y1 = max(ys) + pad
+    if x1 <= x0 + 1.0 or y1 <= y0 + 1.0:
+        return None
+    return x0, y0, x1, y1
 
 
 def _shape_bbox(shape: Mapping[str, Any]) -> tuple[float, float, float, float] | None:
@@ -168,6 +249,35 @@ def _render_prediction_overlay_sheet(
     for bgr, shapes, caption in sample_items[:4]:
         vis = bgr.copy()
         overlay = bgr.copy()
+        pose_groups = _group_pose_instances(shapes)
+        # Draw skeleton edges between grouped keypoints when present.
+        default_edges = [
+            ("nose", "left_ear"),
+            ("nose", "right_ear"),
+            ("left_ear", "neck"),
+            ("right_ear", "neck"),
+            ("nose", "neck"),
+            ("neck", "spine_1"),
+            ("spine_1", "spine_2"),
+            ("spine_2", "tail_base"),
+            ("neck", "left_hip"),
+            ("neck", "right_hip"),
+            ("left_hip", "tail_base"),
+            ("right_hip", "tail_base"),
+            ("tail_base", "tail_mid"),
+            ("tail_mid", "tail_tip"),
+            ("neck", "left_forepaw"),
+            ("neck", "right_forepaw"),
+            ("spine_2", "left_hindpaw"),
+            ("spine_2", "right_hindpaw"),
+        ]
+        for g_idx, kmap in enumerate(pose_groups.values()):
+            edge_col = palette[g_idx % len(palette)]
+            for a, b in default_edges:
+                if a in kmap and b in kmap:
+                    pa = (int(round(kmap[a][0])), int(round(kmap[a][1])))
+                    pb = (int(round(kmap[b][0])), int(round(kmap[b][1])))
+                    cv2.line(vis, pa, pb, edge_col, 2, cv2.LINE_AA)
         for idx, sh in enumerate(shapes):
             color = palette[idx % len(palette)]
             pts = sh.get("points") or []
@@ -184,13 +294,22 @@ def _render_prediction_overlay_sheet(
                 cv2.circle(
                     vis,
                     (int(round(pts[0][0])), int(round(pts[0][1]))),
-                    3,
-                    (255, 255, 255),
+                    4,
+                    color,
                     -1,
+                    cv2.LINE_AA,
+                )
+                cv2.circle(
+                    vis,
+                    (int(round(pts[0][0])), int(round(pts[0][1]))),
+                    4,
+                    (255, 255, 255),
+                    1,
+                    cv2.LINE_AA,
                 )
             lbl = str(sh.get("label") or "")
             sc = _extract_shape_score(sh)
-            if pts and lbl:
+            if pts and lbl and stype != "point":
                 tag = f"{lbl} {sc:.2f}" if sc is not None else lbl
                 cv2.putText(
                     vis,
@@ -286,6 +405,84 @@ def _evaluate_supervised_pair(
     return round(miou, 4), round(prec, 4), round(rec, 4), round(f1, 4)
 
 
+def _evaluate_supervised_keypoints(
+    pred_shapes_by_stem: Mapping[str, list[dict[str, Any]]],
+    gt_dir: Path,
+) -> tuple[Optional[float], Optional[float]]:
+    """Compute supervised OKS and PCK@0.15-diag when GT LabelMe files contain keypoints."""
+    gt_files = _collect_labelme_jsons(gt_dir)
+    if not gt_files:
+        return None, None
+
+    oks_scores: list[float] = []
+    pck_hits = 0
+    pck_total = 0
+
+    for jf in gt_files:
+        gt_data = json.loads(jf.read_text(encoding="utf-8"))
+        gt_shapes = [
+            sh for sh in (gt_data.get("shapes") or []) if isinstance(sh, Mapping)
+        ]
+        gt_groups = _group_pose_instances(gt_shapes)
+        if not gt_groups:
+            continue
+        pred_groups = _group_pose_instances(pred_shapes_by_stem.get(jf.stem) or [])
+        pred_list = list(pred_groups.values())
+        used_pred: set[int] = set()
+
+        for gt_kps in gt_groups.values():
+            gt_box = _bbox_from_keypoints(gt_kps, pad=4.0)
+            if gt_box is None:
+                continue
+            bw = max(1.0, gt_box[2] - gt_box[0])
+            bh = max(1.0, gt_box[3] - gt_box[1])
+            box_area = max(1.0, bw * bh)
+            pck_thr = max(4.0, 0.15 * float(np.hypot(bw, bh)))
+
+            best_oks = 0.0
+            best_j = -1
+            for j, pkps in enumerate(pred_list):
+                if j in used_pred:
+                    continue
+                common = [k for k in gt_kps if k in pkps]
+                if not common:
+                    continue
+                oks_sum = 0.0
+                for k in gt_kps:
+                    if k not in pkps:
+                        continue
+                    dx = gt_kps[k][0] - pkps[k][0]
+                    dy = gt_kps[k][1] - pkps[k][1]
+                    oks_sum += float(
+                        np.exp(
+                            -(dx * dx + dy * dy) / (2.0 * box_area * (0.10**2) + 1e-9)
+                        )
+                    )
+                oks_val = oks_sum / float(max(1, len(gt_kps)))
+                if oks_val > best_oks:
+                    best_oks = oks_val
+                    best_j = j
+
+            oks_scores.append(best_oks)
+            pck_total += len(gt_kps)
+            if best_j >= 0:
+                used_pred.add(best_j)
+                matched = pred_list[best_j]
+                for k, (gx, gy) in gt_kps.items():
+                    if k in matched:
+                        px, py = matched[k]
+                        if float(np.hypot(gx - px, gy - py)) <= pck_thr:
+                            pck_hits += 1
+
+    if not oks_scores:
+        return None, None
+    mean_oks = round(float(np.mean(oks_scores)), 4)
+    pck = (
+        round(float(pck_hits) / float(max(1, pck_total)), 4) if pck_total > 0 else None
+    )
+    return mean_oks, pck
+
+
 def evaluate_iteration_outputs(
     *,
     example_videos: Sequence[str | Path],
@@ -295,15 +492,40 @@ def evaluate_iteration_outputs(
     ground_truth_labelme_dir: Optional[str | Path] = None,
     overlay_output_path: Optional[str | Path] = None,
     expected_subject_count: Optional[int] = None,
+    task: Optional[str] = None,
+    export_level: Optional[str] = None,
+    expected_keypoints: Optional[Sequence[str]] = None,
+    expected_parts: Optional[Sequence[str]] = None,
 ) -> SimIterationEvaluation:
     """Evaluate a trained iteration using training metrics + real example video predictions."""
     ev = SimIterationEvaluation()
+    task_norm = str(task or "").strip().lower()
+    level_norm = str(export_level or "").strip().lower()
+    ev.task = task_norm
+    ev.export_level = level_norm
+    species_name = (
+        str(profile.species if profile is not None else "mouse").strip().lower()
+    )
     exp_count = int(
         expected_subject_count
         if expected_subject_count is not None
         else (profile.estimated_subject_count if profile is not None else 1)
     )
     ev.expected_subject_count = max(1, exp_count)
+
+    expected_kp_list = [str(k) for k in (expected_keypoints or ())]
+    if not expected_kp_list and task_norm == "yolo_pose":
+        expected_kp_list = list(get_mouse_pose_schema_spec("mouse13")["keypoints"])
+    expected_part_list = [str(p) for p in (expected_parts or ())]
+    if not expected_part_list and level_norm in {
+        "parts",
+        "semantic_parts",
+        "fine_parts",
+        "hierarchical_parts",
+    }:
+        expected_part_list = list(
+            _expected_parts_for_export_level(level_norm, species_name)
+        )
 
     # 1. Extract training validation metrics from results.csv if available.
     results_csv = _find_results_csv(training_output_dir)
@@ -358,6 +580,13 @@ def evaluate_iteration_outputs(
     overlay_samples: list[tuple[np.ndarray, list[dict[str, Any]], str]] = []
     per_video: list[dict[str, Any]] = []
 
+    pose_kps_per_inst: list[int] = []
+    kp_present_counts: dict[str, int] = {}
+    total_pose_instances = 0
+    part_frame_hits: dict[str, int] = {p: 0 for p in expected_part_list}
+    is_part_mode = bool(expected_part_list)
+    is_pose_mode = task_norm == "yolo_pose"
+
     resolved_videos = [Path(v).expanduser().resolve() for v in example_videos]
     resolved_pred_dirs = [Path(d).expanduser().resolve() for d in prediction_dirs]
 
@@ -388,9 +617,11 @@ def evaluate_iteration_outputs(
             pred_shapes_by_stem[jf.stem] = shapes
             boxes: list[tuple[float, float, float, float]] = []
             frame_scores: list[float] = []
+            frame_labels_lower: list[str] = []
             for sh in shapes:
                 lbl = str(sh.get("label") or "object")
                 class_counts[lbl] = class_counts.get(lbl, 0) + 1
+                frame_labels_lower.append(lbl.lower())
                 box = _shape_bbox(sh)
                 if box is not None:
                     boxes.append(box)
@@ -400,19 +631,70 @@ def evaluate_iteration_outputs(
                     all_scores.append(sc)
                     vid_scores.append(sc)
 
+            pose_groups = _group_pose_instances(shapes)
+            if pose_groups:
+                is_pose_mode = True
+                for kmap in pose_groups.values():
+                    total_pose_instances += 1
+                    pose_kps_per_inst.append(len(kmap))
+                    for k_name in kmap:
+                        kp_present_counts[k_name] = kp_present_counts.get(k_name, 0) + 1
+                if not boxes:
+                    for kmap in pose_groups.values():
+                        kb = _bbox_from_keypoints(kmap)
+                        if kb is not None:
+                            boxes.append(kb)
+
             f_num = _extract_frame_index(jf, j_idx)
             vid_frames += 1
             ev.evaluated_frames += 1
-            n_det = len(boxes) if boxes else len(shapes)
+
+            # Subject counting tailored to pose, body-part, or instance mode.
+            if pose_groups:
+                n_det = len(pose_groups)
+            elif is_part_mode:
+                if level_norm == "hierarchical_parts":
+                    parent_hits = sum(
+                        1
+                        for lbl in frame_labels_lower
+                        if lbl in _PARENT_INSTANCE_CLASSES
+                        or lbl.startswith(("mouse_", "rat_", "fly_"))
+                    )
+                    if parent_hits > 0:
+                        n_det = parent_hits
+                    else:
+                        n_det = max(
+                            frame_labels_lower.count("torso"),
+                            frame_labels_lower.count("head"),
+                            1 if boxes else 0,
+                        )
+                else:
+                    anchor_count = max(
+                        frame_labels_lower.count("torso"),
+                        frame_labels_lower.count("thorax"),
+                        frame_labels_lower.count("head"),
+                    )
+                    n_det = anchor_count if anchor_count > 0 else (1 if boxes else 0)
+            else:
+                n_det = len(boxes) if boxes else len(shapes)
+
             det_counts.append(n_det)
             vid_counts.append(n_det)
 
             if n_det > 0:
                 vid_nonempty += 1
                 ev.frames_with_detections += 1
-                area_series.append(
-                    sum(_bbox_area(b) for b in boxes) / max(1, len(boxes))
-                )
+                if boxes:
+                    area_series.append(
+                        sum(_bbox_area(b) for b in boxes) / max(1, len(boxes))
+                    )
+                if is_part_mode:
+                    present_set = set(frame_labels_lower)
+                    for pname in expected_part_list:
+                        if pname in present_set or any(
+                            lbl.endswith(f"_{pname}") for lbl in present_set
+                        ):
+                            part_frame_hits[pname] = part_frame_hits.get(pname, 0) + 1
             else:
                 ev.empty_frames.append(f_num)
 
@@ -474,6 +756,38 @@ def evaluate_iteration_outputs(
         )
         ev.subject_count_match_rate = round(matches / float(len(det_counts)), 4)
 
+    if is_pose_mode and total_pose_instances > 0:
+        mean_kps = float(np.mean(pose_kps_per_inst))
+        ev.mean_keypoints_per_instance = round(mean_kps, 3)
+        exp_kp_count = max(
+            1, len(expected_kp_list) or int(round(max(pose_kps_per_inst)))
+        )
+        ev.keypoint_completeness = round(min(1.0, mean_kps / float(exp_kp_count)), 4)
+        kp_keys = list(
+            dict.fromkeys(expected_kp_list + sorted(kp_present_counts.keys()))
+        )
+        ev.per_keypoint_detection_rate = {
+            k: round(kp_present_counts.get(k, 0) / float(total_pose_instances), 4)
+            for k in kp_keys
+        }
+    elif is_pose_mode and ev.evaluated_frames > 0:
+        ev.mean_keypoints_per_instance = 0.0
+        ev.keypoint_completeness = 0.0
+
+    if is_part_mode and ev.frames_with_detections > 0:
+        ev.per_part_coverage = {
+            pname: round(
+                part_frame_hits.get(pname, 0) / float(ev.frames_with_detections), 4
+            )
+            for pname in expected_part_list
+        }
+        ev.body_part_completeness = round(
+            float(np.mean(list(ev.per_part_coverage.values()))), 4
+        )
+    elif is_part_mode and ev.evaluated_frames > 0:
+        ev.per_part_coverage = {pname: 0.0 for pname in expected_part_list}
+        ev.body_part_completeness = 0.0
+
     if all_scores:
         ev.mean_confidence = round(float(np.mean(all_scores)), 4)
         ev.p10_confidence = round(float(np.percentile(all_scores, 10)), 4)
@@ -501,6 +815,9 @@ def evaluate_iteration_outputs(
         ev.supervised_precision = prec
         ev.supervised_recall = rec
         ev.supervised_f1 = f1
+        sup_oks, sup_pck = _evaluate_supervised_keypoints(pred_shapes_by_stem, gt_path)
+        ev.supervised_oks = sup_oks
+        ev.supervised_pck = sup_pck
 
     # 4. Transparent composite Sim-to-Real score in [0, 1].
     val_metric = (
@@ -512,13 +829,39 @@ def evaluate_iteration_outputs(
             else (ev.val_box_map50 if ev.val_box_map50 is not None else 0.0)
         )
     )
-    if ev.supervised_f1 is not None and ev.supervised_miou is not None:
+    if ev.supervised_oks is not None and ev.supervised_pck is not None:
+        score = (
+            0.35 * ev.supervised_oks
+            + 0.25 * ev.supervised_pck
+            + 0.20 * ev.detection_coverage
+            + 0.10 * (ev.keypoint_completeness or 0.0)
+            + 0.10 * val_metric
+        )
+    elif ev.supervised_f1 is not None and ev.supervised_miou is not None:
         score = (
             0.35 * ev.supervised_f1
             + 0.25 * ev.supervised_miou
             + 0.20 * ev.detection_coverage
             + 0.10 * ev.temporal_iou_stability
             + 0.10 * val_metric
+        )
+    elif ev.evaluated_frames > 0 and ev.keypoint_completeness is not None:
+        score = (
+            0.25 * ev.detection_coverage
+            + 0.25 * ev.keypoint_completeness
+            + 0.20 * ev.subject_count_match_rate
+            + 0.15 * ev.mean_confidence
+            + 0.10 * ev.temporal_iou_stability
+            + 0.05 * val_metric
+        )
+    elif ev.evaluated_frames > 0 and ev.body_part_completeness is not None:
+        score = (
+            0.25 * ev.detection_coverage
+            + 0.25 * ev.body_part_completeness
+            + 0.20 * ev.subject_count_match_rate
+            + 0.15 * ev.mean_confidence
+            + 0.10 * ev.temporal_iou_stability
+            + 0.05 * val_metric
         )
     elif ev.evaluated_frames > 0:
         score = (
@@ -690,6 +1033,76 @@ def suggest_next_iteration(
         train_overrides.setdefault("epochs", min(80, int(current_epochs) + 10))
         recommendations.append(
             "Increase training diversity (new seed + more frames per scenario) and continue fine-tuning from previous weights."
+        )
+
+    # 3b. Pose keypoint completeness diagnosis
+    if (
+        evaluation.evaluated_frames > 0
+        and evaluation.keypoint_completeness is not None
+        and evaluation.keypoint_completeness < 0.72
+    ):
+        weak_kps = sorted(
+            (
+                (rate, name)
+                for name, rate in (evaluation.per_keypoint_detection_rate or {}).items()
+                if rate < 0.65
+            )
+        )[:4]
+        weak_txt = (
+            ", ".join(f"{name} ({rate:.0%})" for rate, name in weak_kps)
+            if weak_kps
+            else "multiple landmarks"
+        )
+        diagnosis.append(
+            f"Incomplete pose landmarks (completeness={evaluation.keypoint_completeness:.1%}; "
+            f"weakest: {weak_txt})."
+        )
+        if next_cfg.species == "mouse":
+            for scen in ("curled_groom", "rearing_social", "arena_explore"):
+                if scen not in next_cfg.scenarios and scen in MOUSE_SCENARIOS:
+                    next_cfg.scenarios.append(scen)
+                    break
+        next_cfg.frames_per_scenario = min(
+            140,
+            max(
+                next_cfg.frames_per_scenario + 12,
+                int(next_cfg.frames_per_scenario * 1.25),
+            ),
+        )
+        if current_imgsz < 768:
+            train_overrides["imgsz"] = 768
+        train_overrides.setdefault("epochs", min(80, int(current_epochs) + 10))
+        recommendations.append(
+            f"Expand pose posture coverage (`{next_cfg.scenarios}`) and increase resolution to improve landmark visibility."
+        )
+
+    # 3c. Body-part completeness diagnosis
+    if (
+        evaluation.evaluated_frames > 0
+        and evaluation.body_part_completeness is not None
+        and evaluation.body_part_completeness < 0.70
+    ):
+        weak_parts = [
+            f"{p} ({r:.0%})"
+            for p, r in sorted(
+                (evaluation.per_part_coverage or {}).items(), key=lambda kv: kv[1]
+            )
+            if r < 0.60
+        ][:4]
+        diagnosis.append(
+            f"Partial anatomical body-part recovery (completeness={evaluation.body_part_completeness:.1%}"
+            + (f"; under-detected: {', '.join(weak_parts)}" if weak_parts else "")
+            + ")."
+        )
+        if profile is not None and profile.reference_background_path:
+            next_cfg.composite_on_real_background = True
+        next_cfg.photometry_strength = round(
+            min(0.95, next_cfg.photometry_strength + 0.10), 2
+        )
+        if current_imgsz < 768:
+            train_overrides["imgsz"] = 768
+        recommendations.append(
+            "Raise resolution (`imgsz=768`), match real-arena photometry/background, and increase synthetic frames for small body parts (snout/ears/tail)."
         )
 
     # 4. Synthetic validation mAP itself is low -> model underfitted on synthetic dataset

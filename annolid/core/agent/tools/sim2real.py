@@ -17,6 +17,7 @@ class Sim2RealTool(FunctionTool):
     """Run Annolid's end-to-end Sim-to-Real workflow (video match -> 3D Mouse/Fly sim -> Colab train/iterate -> report)."""
 
     _ACTIONS = {
+        "sample",
         "analyze",
         "generate",
         "iterate",
@@ -78,7 +79,7 @@ class Sim2RealTool(FunctionTool):
                 },
                 "species": {
                     "type": "string",
-                    "enum": ["auto", "mouse", "fly"],
+                    "enum": ["auto", "mouse", "rat", "fly"],
                 },
                 "task": {
                     "type": "string",
@@ -86,7 +87,36 @@ class Sim2RealTool(FunctionTool):
                 },
                 "export_level": {
                     "type": "string",
-                    "enum": ["instances", "parts"],
+                    "enum": [
+                        "instances",
+                        "parts",
+                        "semantic_parts",
+                        "fine_parts",
+                        "hierarchical_parts",
+                    ],
+                },
+                "pose_schema": {
+                    "type": "string",
+                    "enum": ["mouse13", "calms7", "topdown6"],
+                },
+                "sampling_strategy": {
+                    "type": "string",
+                    "enum": ["diverse", "uniform"],
+                },
+                "samples_per_video": {
+                    "type": "integer",
+                    "minimum": 4,
+                    "maximum": 120,
+                },
+                "mouse_subject_count": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 6,
+                },
+                "mouse_body_scale": {
+                    "type": "number",
+                    "minimum": 0.75,
+                    "maximum": 1.35,
                 },
                 "arena": {"type": "string"},
                 "camera_view": {"type": "string"},
@@ -100,6 +130,12 @@ class Sim2RealTool(FunctionTool):
                     "type": "integer",
                     "minimum": 4,
                     "maximum": 200,
+                },
+                "composite_on_real_background": {"type": "boolean"},
+                "export_coco": {"type": "boolean"},
+                "model": {
+                    "type": "string",
+                    "enum": ["yolo", "dino_kpseg", "keypoint_rcnn"],
                 },
                 "iterations": {"type": "integer", "minimum": 1, "maximum": 10},
                 "train_backend": {"type": "string", "enum": ["colab", "local"]},
@@ -156,17 +192,38 @@ class Sim2RealTool(FunctionTool):
         if action_name == "status":
             return svc.load_state().to_dict()
 
-        if action_name == "analyze":
+        if action_name in {"analyze", "sample"}:
             raw_videos = kwargs.get("example_videos") or []
             if not raw_videos:
-                raise ValueError("analyze requires `example_videos`.")
+                raise ValueError(f"{action_name} requires `example_videos`.")
             videos = [self._check_read(str(v)) for v in raw_videos]
+            default_species = "mouse" if action_name == "sample" else "auto"
+            default_task = "yolo_pose" if action_name == "sample" else "yolo_seg"
             profile, sim_cfg = svc.analyze_videos(
                 videos,
-                species_hint=str(kwargs.get("species") or "auto"),
-                task=str(kwargs.get("task") or "yolo_seg"),
+                species_hint=str(kwargs.get("species") or default_species),
+                task=str(kwargs.get("task") or default_task),
                 export_level=str(kwargs.get("export_level") or "instances"),
+                pose_schema=str(kwargs.get("pose_schema") or "mouse13"),
                 frames_per_scenario=int(kwargs.get("frames_per_scenario") or 24),
+                max_samples_per_video=int(kwargs.get("samples_per_video") or 24),
+                sampling_strategy=str(kwargs.get("sampling_strategy") or "diverse"),
+                save_sampled_frames=True,
+                export_coco=(
+                    bool(kwargs["export_coco"])
+                    if "export_coco" in kwargs and kwargs["export_coco"] is not None
+                    else None
+                ),
+                mouse_subject_count=(
+                    int(kwargs["mouse_subject_count"])
+                    if kwargs.get("mouse_subject_count") is not None
+                    else None
+                ),
+                mouse_body_scale=(
+                    float(kwargs["mouse_body_scale"])
+                    if kwargs.get("mouse_body_scale") is not None
+                    else None
+                ),
             )
             return {
                 "project_dir": proj_resolved,
@@ -185,6 +242,7 @@ class Sim2RealTool(FunctionTool):
                 "species",
                 "task",
                 "export_level",
+                "pose_schema",
                 "arena",
                 "camera_view",
                 "lighting",
@@ -193,6 +251,18 @@ class Sim2RealTool(FunctionTool):
                 val = kwargs.get(field_name)
                 if val and val != "auto":
                     setattr(cfg, field_name, str(val))
+            if kwargs.get("mouse_subject_count") is not None:
+                cfg.mouse_subject_count = max(
+                    1, min(6, int(kwargs["mouse_subject_count"]))
+                )
+            if kwargs.get("mouse_body_scale") is not None:
+                cfg.mouse_body_scale = float(kwargs["mouse_body_scale"])
+            if kwargs.get("composite_on_real_background") is not None:
+                cfg.composite_on_real_background = bool(
+                    kwargs["composite_on_real_background"]
+                )
+            if kwargs.get("export_coco") is not None:
+                cfg.export_coco = bool(kwargs["export_coco"])
             if kwargs.get("scenarios"):
                 cfg.scenarios = [str(s) for s in kwargs["scenarios"]]
             if kwargs.get("frames_per_scenario"):
@@ -229,6 +299,7 @@ class Sim2RealTool(FunctionTool):
                     kwargs.get("colab_backend") or self._default_colab_backend
                 ),
                 accelerator=str(kwargs.get("accelerator") or self._default_accelerator),
+                model=str(kwargs.get("model") or "yolo"),
                 epochs=int(kwargs.get("epochs") or 20),
                 imgsz=int(kwargs.get("imgsz") or 640),
                 weights=str(weights) if weights else None,
@@ -251,6 +322,7 @@ class Sim2RealTool(FunctionTool):
             weights = self._check_read(weights)
             ev = svc.evaluate_existing_weights(
                 weights_path=weights,
+                model=str(kwargs.get("model") or "yolo"),
                 train_backend=str(kwargs.get("train_backend") or "colab"),
                 colab_backend=str(
                     kwargs.get("colab_backend") or self._default_colab_backend

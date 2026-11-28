@@ -18,22 +18,37 @@ import cv2
 import numpy as np
 import yaml
 
+from annolid.annotation.pose_schema import PoseSchema
+from annolid.data.body_part_dataset import (
+    SIM_FINE_ID_TO_NAME,
+    expand_snout_muzzle_mask,
+    fine_id_map_to_semantic_parts,
+    write_coco_seg_split,
+)
+
 from .flybody_render_worker import (
     FLY_PART_ID_TO_NAME,
     render_flybody_scenarios,
 )
 from .models import (
     FLY_KEYPOINT_NAMES,
+    MOUSE_CALMS7_KEYPOINT_NAMES,
+    MOUSE_FINE_PART_NAMES,
+    MOUSE_HIERARCHICAL_PART_NAMES,
     MOUSE_KEYPOINT_NAMES,
+    MOUSE_SEMANTIC_PART_NAMES,
     RAT_KEYPOINT_NAMES,
     SimDatasetArtifact,
     SimDatasetConfig,
     VideoEnvironmentProfile,
+    get_mouse_pose_schema_spec,
 )
 from .photometry import (
     apply_environment_photometry,
     composite_foreground_onto_background,
     load_reference_background,
+    match_foreground_and_composite,
+    select_video_photometry_profile,
 )
 
 LogCallback = Optional[Callable[[str], None]]
@@ -50,9 +65,138 @@ MOUSE_COARSE_ID_TO_NAME: dict[int, str] = {
     4: "tail",
 }
 
-MOUSE_FLIP_IDX: list[int] = [0, 2, 1, 3, 5, 4, 6, 8, 7, 9, 10, 11, 12]
+MOUSE_FLIP_IDX: list[int] = [0, 2, 1, 3, 4, 5, 6, 8, 7, 10, 9, 11, 12]
 FLY_FLIP_IDX: list[int] = [0, 1, 2, 4, 3, 6, 5, 8, 7, 10, 9]
 RAT_FLIP_IDX: list[int] = [0, 1, 3, 2, 4, 5, 6, 7, 8, 9, 10, 11, 13, 12, 15, 14]
+
+
+def _resolve_mouse_subject_count(
+    config: SimDatasetConfig, profile: Optional[VideoEnvironmentProfile]
+) -> int:
+    if config.mouse_subject_count is not None:
+        return max(1, min(6, int(config.mouse_subject_count)))
+    if profile is not None and int(profile.estimated_subject_count) >= 1:
+        return max(1, min(6, int(profile.estimated_subject_count)))
+    return 2
+
+
+def _extract_mouse_parts_from_maps(
+    inst_mask: np.ndarray,
+    fine_map: np.ndarray,
+    coarse_map: np.ndarray,
+    *,
+    export_level: str,
+) -> dict[str, list[list[list[float]]]]:
+    """Extract anatomical mouse body-part polygons matching the chosen export granularity."""
+    level = str(export_level or "parts").strip().lower()
+    parts: dict[str, list[list[list[float]]]] = {}
+
+    if level == "fine_parts":
+        head_m = inst_mask & (fine_map == 1)
+        torso_m = inst_mask & (fine_map >= 5) & (fine_map <= 10)
+        for fid, pname in SIM_FINE_ID_TO_NAME.items():
+            pm = inst_mask & (fine_map == fid)
+            if fid == 2:
+                pm = expand_snout_muzzle_mask(pm, head_m, torso_m)
+                pm = pm & inst_mask
+            part_polys = _mask_to_polygons(pm, min_area=6.0)
+            if part_polys:
+                parts[pname] = part_polys
+        return parts
+
+    if level in {"semantic_parts", "hierarchical_parts"}:
+        # Canonical 5-part pose-oriented layout: head, snout, ear (L+R), torso, tail.
+        head_union = inst_mask & (
+            (fine_map == 1) | (fine_map == 2) | (fine_map == 3) | (fine_map == 4)
+        )
+        head_polys = _mask_to_polygons(head_union, min_area=12.0, max_polygons=1)
+        if head_polys:
+            parts["head"] = head_polys
+
+        torso_m = inst_mask & (fine_map >= 5) & (fine_map <= 10)
+        snout_m = expand_snout_muzzle_mask(
+            inst_mask & (fine_map == 2), inst_mask & (fine_map == 1), torso_m
+        )
+        snout_polys = _mask_to_polygons(
+            snout_m & inst_mask, min_area=6.0, max_polygons=1
+        )
+        if snout_polys:
+            parts["snout"] = snout_polys
+
+        ear_polys: list[list[list[float]]] = []
+        for ear_fid in (3, 4):
+            ear_polys.extend(
+                _mask_to_polygons(
+                    inst_mask & (fine_map == ear_fid), min_area=5.0, max_polygons=1
+                )
+            )
+        if ear_polys:
+            parts["ear"] = ear_polys
+
+        torso_polys = _mask_to_polygons(torso_m, min_area=14.0, max_polygons=1)
+        if torso_polys:
+            parts["torso"] = torso_polys
+
+        tail_polys = _mask_to_polygons(
+            inst_mask & (fine_map == 11), min_area=6.0, max_polygons=2
+        )
+        if tail_polys:
+            parts["tail"] = tail_polys
+        return parts
+
+    # Default coarse 4 parts: head, torso, limbs, tail (backward compatible)
+    for cid, pname in MOUSE_COARSE_ID_TO_NAME.items():
+        pm = inst_mask & (coarse_map == cid)
+        part_polys = _mask_to_polygons(pm, min_area=8.0)
+        if part_polys:
+            parts[pname] = part_polys
+    return parts
+
+
+def _select_mouse_keypoints_from_payload(
+    ann: Mapping[str, Any],
+    payload_kp_names: Sequence[str],
+    *,
+    pose_schema: str,
+) -> list[dict[str, Any]]:
+    """Extract ordered keypoints for `mouse13`, `calms7`, or `topdown6` from Three.js payload."""
+    spec = get_mouse_pose_schema_spec(pose_schema)
+    schema_name = str(spec["name"])
+    target_names = tuple(spec["keypoints"])
+
+    if schema_name == "calms7":
+        calms_raw = ann.get("calms_keypoints") or []
+        if len(calms_raw) >= len(MOUSE_CALMS7_KEYPOINT_NAMES) * 3:
+            return [
+                {
+                    "name": str(k_name),
+                    "x": round(float(calms_raw[k_idx * 3]), 2),
+                    "y": round(float(calms_raw[k_idx * 3 + 1]), 2),
+                    "v": int(calms_raw[k_idx * 3 + 2]),
+                }
+                for k_idx, k_name in enumerate(MOUSE_CALMS7_KEYPOINT_NAMES)
+            ]
+
+    raw_kps = ann.get("keypoints") or []
+    by_name: dict[str, dict[str, Any]] = {}
+    for k_idx, k_name in enumerate(payload_kp_names):
+        base = k_idx * 3
+        if base + 2 < len(raw_kps):
+            by_name[str(k_name)] = {
+                "name": str(k_name),
+                "x": round(float(raw_kps[base]), 2),
+                "y": round(float(raw_kps[base + 1]), 2),
+                "v": int(raw_kps[base + 2]),
+            }
+
+    out: list[dict[str, Any]] = []
+    for k_name in target_names:
+        kp = by_name.get(str(k_name))
+        if kp is not None:
+            out.append(kp)
+        else:
+            out.append({"name": str(k_name), "x": 0.0, "y": 0.0, "v": 0})
+    return out
 
 
 def _emit(cb: LogCallback, msg: str) -> None:
@@ -236,6 +380,49 @@ def _build_labelme_json(
     }
 
 
+def _resolve_species_pose_spec(
+    species: str, pose_schema: str = "mouse13"
+) -> tuple[list[str], list[int], list[list[int]]]:
+    sp = str(species or "mouse").strip().lower()
+    if sp == "fly":
+        kps = list(FLY_KEYPOINT_NAMES)
+        edges = [
+            [1, 2],
+            [2, 3],
+            [2, 4],
+            [2, 5],
+            [2, 6],
+            [2, 7],
+            [2, 8],
+            [2, 9],
+            [2, 10],
+            [2, 11],
+        ]
+        return kps, list(FLY_FLIP_IDX), edges
+    if sp == "rat":
+        kps = list(RAT_KEYPOINT_NAMES)
+        edges = [
+            [1, 2],
+            [2, 3],
+            [2, 4],
+            [2, 5],
+            [5, 6],
+            [6, 7],
+            [7, 8],
+            [8, 9],
+            [9, 10],
+            [10, 11],
+            [11, 12],
+            [6, 13],
+            [6, 14],
+            [9, 15],
+            [9, 16],
+        ]
+        return kps, list(RAT_FLIP_IDX), edges
+    spec = get_mouse_pose_schema_spec(pose_schema)
+    return list(spec["keypoints"]), list(spec["flip_idx"]), list(spec["skeleton"])
+
+
 def _export_yolo_dataset(
     records: Sequence[dict[str, Any]],
     *,
@@ -243,9 +430,10 @@ def _export_yolo_dataset(
     task: str,
     export_level: str,
     species: str,
+    pose_schema: str = "mouse13",
     val_fraction: float,
     seed: int,
-) -> tuple[Path, list[str], int, int]:
+) -> tuple[Path, list[str], list[str], list[dict[str, Any]], list[dict[str, Any]], str]:
     """Export portable Ultralytics YOLO seg/pose/detect dataset with relative data.yaml."""
     if yolo_dir.exists():
         shutil.rmtree(yolo_dir)
@@ -258,17 +446,8 @@ def _export_yolo_dataset(
     species_cls = (
         "fly" if species == "fly" else ("rat" if species == "rat" else "mouse")
     )
-    keypoint_names = (
-        list(FLY_KEYPOINT_NAMES)
-        if species == "fly"
-        else (
-            list(RAT_KEYPOINT_NAMES) if species == "rat" else list(MOUSE_KEYPOINT_NAMES)
-        )
-    )
-    flip_idx = (
-        list(FLY_FLIP_IDX)
-        if species == "fly"
-        else (list(RAT_FLIP_IDX) if species == "rat" else list(MOUSE_FLIP_IDX))
+    keypoint_names, flip_idx, _skeleton = _resolve_species_pose_spec(
+        species, pose_schema
     )
 
     # Collect deterministic class list.
@@ -281,6 +460,15 @@ def _export_yolo_dataset(
 
     if task_norm == "yolo_pose":
         _register_class(species_cls)
+    elif level_norm == "fine_parts" and species == "mouse":
+        for p_name in MOUSE_FINE_PART_NAMES:
+            _register_class(p_name)
+    elif level_norm == "semantic_parts" and species == "mouse":
+        for p_name in MOUSE_SEMANTIC_PART_NAMES:
+            _register_class(p_name)
+    elif level_norm == "hierarchical_parts" and species == "mouse":
+        for p_name in MOUSE_HIERARCHICAL_PART_NAMES:
+            _register_class(p_name)
     elif level_norm == "parts":
         part_order = (
             list(FLY_PART_ID_TO_NAME.values())
@@ -321,17 +509,20 @@ def _export_yolo_dataset(
         val_set.add(g_indices[0])
         skipped_val_duplicates.update(g_indices[1:])
 
-    train_count = 0
-    val_count = 0
+    train_records: list[dict[str, Any]] = []
+    val_records: list[dict[str, Any]] = []
+    has_semantic_masks = False
+
+    part_levels = {"parts", "fine_parts", "semantic_parts", "hierarchical_parts"}
 
     for idx, rec in enumerate(records):
         if idx in skipped_val_duplicates:
             continue
         split = "val" if idx in val_set else "train"
         if split == "val":
-            val_count += 1
+            val_records.append(rec)
         else:
-            train_count += 1
+            train_records.append(rec)
 
         src_img = Path(rec["image_path"])
         w = int(rec["width"])
@@ -340,12 +531,36 @@ def _export_yolo_dataset(
         dst_img = yolo_dir / "images" / split / f"{stem}{src_img.suffix}"
         shutil.copy2(src_img, dst_img)
 
+        sem_src = rec.get("semantic_mask_path")
+        if sem_src and Path(str(sem_src)).is_file():
+            sem_split_dir = yolo_dir / "semantic_masks" / split
+            sem_split_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(Path(str(sem_src)), sem_split_dir / f"{stem}.png")
+            has_semantic_masks = True
+
         label_lines: list[str] = []
         for inst in rec.get("instances") or []:
             if task_norm == "yolo_pose":
                 cls_name = species_cls
                 cls_id = _register_class(cls_name)
                 bbox = _bbox_from_polygons(inst.get("polygons") or [], w, h)
+                if bbox is None:
+                    # Derive bounding box from visible keypoints if polygon is absent (e.g. real keypoint-only labels)
+                    vis_kps = [
+                        kp
+                        for kp in (inst.get("keypoints") or [])
+                        if int(kp.get("v", 0)) > 0
+                    ]
+                    if vis_kps:
+                        xs = [float(kp["x"]) for kp in vis_kps]
+                        ys = [float(kp["y"]) for kp in vis_kps]
+                        pad = max(6.0, 0.02 * min(w, h))
+                        x0 = max(0.0, min(xs) - pad)
+                        y0 = max(0.0, min(ys) - pad)
+                        x1 = min(float(w), max(xs) + pad)
+                        y1 = min(float(h), max(ys) + pad)
+                        if x1 > x0 + 1.0 and y1 > y0 + 1.0:
+                            bbox = (x0, y0, x1, y1)
                 if bbox is None:
                     continue
                 x0, y0, x1, y1 = bbox
@@ -369,7 +584,17 @@ def _export_yolo_dataset(
                     + " ".join(kp_tokens)
                 )
             elif task_norm == "yolo_detect":
-                if level_norm == "parts":
+                if level_norm in part_levels:
+                    if level_norm == "hierarchical_parts":
+                        bbox = _bbox_from_polygons(inst.get("polygons") or [], w, h)
+                        if bbox is not None:
+                            cls_name = str(inst.get("class_name") or species_cls)
+                            cls_id = _register_class(cls_name)
+                            x0, y0, x1, y1 = bbox
+                            label_lines.append(
+                                f"{cls_id} {((x0 + x1) * 0.5) / w:.6f} {((y0 + y1) * 0.5) / h:.6f} "
+                                f"{(x1 - x0) / w:.6f} {(y1 - y0) / h:.6f}"
+                            )
                     for part_name, part_polys in (inst.get("parts") or {}).items():
                         bbox = _bbox_from_polygons(part_polys, w, h)
                         if bbox is None:
@@ -392,7 +617,19 @@ def _export_yolo_dataset(
                         )
             else:
                 # Default: yolo_seg (polygon segmentation)
-                if level_norm == "parts":
+                if level_norm in part_levels:
+                    if level_norm == "hierarchical_parts":
+                        cls_name = str(inst.get("class_name") or species_cls)
+                        cls_id = _register_class(cls_name)
+                        for poly in inst.get("polygons") or []:
+                            if len(poly) < 3:
+                                continue
+                            coords = " ".join(
+                                f"{float(np.clip(pt[0] / w, 0.0, 1.0)):.6f} "
+                                f"{float(np.clip(pt[1] / h, 0.0, 1.0)):.6f}"
+                                for pt in poly
+                            )
+                            label_lines.append(f"{cls_id} {coords}")
                     for part_name, part_polys in (inst.get("parts") or {}).items():
                         cls_id = _register_class(str(part_name))
                         for poly in part_polys:
@@ -431,13 +668,284 @@ def _export_yolo_dataset(
     }
     if task_norm == "yolo_pose":
         data_yaml_payload["kpt_shape"] = [len(keypoint_names), 3]
+        data_yaml_payload["keypoint_names"] = list(keypoint_names)
         data_yaml_payload["flip_idx"] = flip_idx
 
     data_yaml_path = yolo_dir / "data.yaml"
     data_yaml_path.write_text(
         yaml.safe_dump(data_yaml_payload, sort_keys=False), encoding="utf-8"
     )
-    return data_yaml_path, class_set, train_count, val_count
+    sem_dir_str = str(yolo_dir / "semantic_masks") if has_semantic_masks else ""
+    return (
+        data_yaml_path,
+        class_set,
+        keypoint_names,
+        train_records,
+        val_records,
+        sem_dir_str,
+    )
+
+
+def _export_coco_keypoints_dataset(
+    *,
+    train_records: Sequence[dict[str, Any]],
+    val_records: Sequence[dict[str, Any]],
+    coco_dir: Path,
+    species: str,
+    pose_schema: str,
+) -> tuple[Path, Path]:
+    """Export COCO Keypoints layout compatible with both `keypoint_rcnn` and `dino_kpseg`."""
+    if coco_dir.exists():
+        shutil.rmtree(coco_dir)
+    species_cls = (
+        "fly" if species == "fly" else ("rat" if species == "rat" else "mouse")
+    )
+    keypoint_names, flip_idx, skeleton = _resolve_species_pose_spec(
+        species, pose_schema
+    )
+
+    categories = [
+        {
+            "id": 1,
+            "name": species_cls,
+            "supercategory": "animal",
+            "keypoints": list(keypoint_names),
+            "skeleton": skeleton,
+        }
+    ]
+
+    def _write_split(split_name: str, recs: Sequence[dict[str, Any]]) -> Path:
+        split_dir = coco_dir / split_name
+        split_dir.mkdir(parents=True, exist_ok=True)
+        images: list[dict[str, Any]] = []
+        annotations: list[dict[str, Any]] = []
+        ann_id = 1
+        for img_idx, rec in enumerate(recs, start=1):
+            src_img = Path(rec["image_path"])
+            w = int(rec["width"])
+            h = int(rec["height"])
+            fname = f"{rec['stem']}{src_img.suffix}"
+            shutil.copy2(src_img, split_dir / fname)
+            images.append(
+                {
+                    "id": img_idx,
+                    "file_name": fname,
+                    "width": w,
+                    "height": h,
+                }
+            )
+            for inst in rec.get("instances") or []:
+                kp_by_name = {str(k["name"]): k for k in (inst.get("keypoints") or [])}
+                flat_kps: list[float] = []
+                num_vis = 0
+                vis_xs: list[float] = []
+                vis_ys: list[float] = []
+                for kp_name in keypoint_names:
+                    kp = kp_by_name.get(kp_name)
+                    if kp is None or int(kp.get("v", 0)) <= 0:
+                        flat_kps.extend([0.0, 0.0, 0])
+                    else:
+                        kx = round(float(np.clip(float(kp["x"]), 0.0, float(w))), 2)
+                        ky = round(float(np.clip(float(kp["y"]), 0.0, float(h))), 2)
+                        kv = int(np.clip(int(kp.get("v", 2)), 0, 2))
+                        flat_kps.extend([kx, ky, kv])
+                        if kv > 0:
+                            num_vis += 1
+                            vis_xs.append(kx)
+                            vis_ys.append(ky)
+                bbox = _bbox_from_polygons(inst.get("polygons") or [], w, h)
+                if bbox is None and vis_xs:
+                    pad = max(6.0, 0.02 * min(w, h))
+                    bbox = (
+                        max(0.0, min(vis_xs) - pad),
+                        max(0.0, min(vis_ys) - pad),
+                        min(float(w), max(vis_xs) + pad),
+                        min(float(h), max(vis_ys) + pad),
+                    )
+                if bbox is None:
+                    continue
+                x0, y0, x1, y1 = bbox
+                bw = max(1.0, x1 - x0)
+                bh = max(1.0, y1 - y0)
+                segs = [
+                    [float(c) for pt in poly for c in pt]
+                    for poly in (inst.get("polygons") or [])
+                    if len(poly) >= 3
+                ]
+                annotations.append(
+                    {
+                        "id": ann_id,
+                        "image_id": img_idx,
+                        "category_id": 1,
+                        "bbox": [
+                            round(x0, 2),
+                            round(y0, 2),
+                            round(bw, 2),
+                            round(bh, 2),
+                        ],
+                        "area": round(bw * bh, 2),
+                        "iscrowd": 0,
+                        "segmentation": segs,
+                        "keypoints": flat_kps,
+                        "num_keypoints": num_vis,
+                        "track_id": int(inst.get("group_id") or 1),
+                    }
+                )
+                ann_id += 1
+        ann_path = split_dir / "annotations.json"
+        payload = {
+            "info": {
+                "description": f"Annolid Sim-to-Real {species} 3D pose keypoints ({pose_schema})",
+                "version": "1.0",
+            },
+            "licenses": [],
+            "categories": categories,
+            "images": images,
+            "annotations": annotations,
+        }
+        ann_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        return ann_path
+
+    _write_split("train", train_records)
+    _write_split("valid", val_records if val_records else train_records[:1])
+
+    spec_payload = {
+        "format": "coco",
+        "path": ".",
+        "image_root": ".",
+        "train": "train/annotations.json",
+        "val": "valid/annotations.json",
+        "kpt_shape": [len(keypoint_names), 3],
+        "keypoint_names": list(keypoint_names),
+        "flip_idx": flip_idx,
+    }
+    coco_spec_path = coco_dir / "coco_spec.yaml"
+    coco_spec_path.write_text(
+        yaml.safe_dump(spec_payload, sort_keys=False), encoding="utf-8"
+    )
+    return coco_dir, coco_spec_path
+
+
+def _export_coco_seg_dataset(
+    *,
+    train_records: Sequence[dict[str, Any]],
+    val_records: Sequence[dict[str, Any]],
+    coco_dir: Path,
+    class_names: Sequence[str],
+    export_level: str,
+    species: str,
+) -> Path:
+    """Export COCO instance / body-part segmentation JSONs matching YOLO train/val splits."""
+    if coco_dir.exists():
+        shutil.rmtree(coco_dir)
+    level_norm = str(export_level or "instances").strip().lower()
+    part_levels = {"parts", "fine_parts", "semantic_parts", "hierarchical_parts"}
+    species_cls = (
+        "fly" if species == "fly" else ("rat" if species == "rat" else "mouse")
+    )
+    name_to_cid = {str(name): idx + 1 for idx, name in enumerate(class_names)}
+
+    def _write_split(split_name: str, recs: Sequence[dict[str, Any]]) -> None:
+        img_dir = coco_dir / "images" / split_name
+        img_dir.mkdir(parents=True, exist_ok=True)
+        images: list[dict[str, Any]] = []
+        annotations: list[dict[str, Any]] = []
+        ann_id = 1
+        for img_idx, rec in enumerate(recs, start=1):
+            src_img = Path(rec["image_path"])
+            w = int(rec["width"])
+            h = int(rec["height"])
+            fname = f"{rec['stem']}{src_img.suffix}"
+            shutil.copy2(src_img, img_dir / fname)
+            images.append(
+                {
+                    "id": img_idx,
+                    "file_name": f"images/{split_name}/{fname}",
+                    "width": w,
+                    "height": h,
+                }
+            )
+            for inst in rec.get("instances") or []:
+                entries: list[tuple[str, list[list[float]]]] = []
+                if level_norm not in part_levels or level_norm == "hierarchical_parts":
+                    cname = str(inst.get("class_name") or species_cls)
+                    for poly in inst.get("polygons") or []:
+                        entries.append((cname, poly))
+                if level_norm in part_levels:
+                    for part_name, part_polys in (inst.get("parts") or {}).items():
+                        for poly in part_polys:
+                            entries.append((str(part_name), poly))
+                for cname, poly in entries:
+                    if len(poly) < 3 or cname not in name_to_cid:
+                        continue
+                    bbox = _bbox_from_polygons([poly], w, h)
+                    if bbox is None:
+                        continue
+                    x0, y0, x1, y1 = bbox
+                    pts_np = np.asarray(poly, dtype=np.float32)
+                    area = float(abs(cv2.contourArea(pts_np)))
+                    annotations.append(
+                        {
+                            "id": ann_id,
+                            "image_id": img_idx,
+                            "category_id": name_to_cid[cname],
+                            "bbox": [
+                                round(x0, 2),
+                                round(y0, 2),
+                                round(x1 - x0, 2),
+                                round(y1 - y0, 2),
+                            ],
+                            "area": round(max(1.0, area), 2),
+                            "iscrowd": 0,
+                            "segmentation": [[float(c) for pt in poly for c in pt]],
+                        }
+                    )
+                    ann_id += 1
+        write_coco_seg_split(
+            coco_dir / "annotations" / f"{split_name}.json",
+            images=images,
+            annotations=annotations,
+            class_names=class_names,
+        )
+
+    _write_split("train", train_records)
+    _write_split("val", val_records if val_records else train_records[:1])
+    return coco_dir
+
+
+def _write_pose_schema_files(
+    *,
+    species: str,
+    pose_schema: str,
+    target_dirs: Sequence[Path],
+) -> str:
+    """Write Annolid `pose_schema.json` into dataset directories for GUI/tool interoperability."""
+    kp_names, flip_idx, skeleton = _resolve_species_pose_spec(species, pose_schema)
+    edges = [
+        (kp_names[a - 1], kp_names[b - 1])
+        for a, b in skeleton
+        if 1 <= a <= len(kp_names) and 1 <= b <= len(kp_names)
+    ]
+    sym_pairs: list[tuple[str, str]] = []
+    seen_sym: set[tuple[int, int]] = set()
+    for i, j in enumerate(flip_idx):
+        if i != j and 0 <= j < len(kp_names):
+            key = (min(i, j), max(i, j))
+            if key not in seen_sym:
+                seen_sym.add(key)
+                sym_pairs.append((kp_names[key[0]], kp_names[key[1]]))
+    schema = PoseSchema(
+        keypoints=list(kp_names),
+        edges=edges,
+        symmetry_pairs=sym_pairs,
+    )
+    first_written = ""
+    for d in target_dirs:
+        if d.exists():
+            written = schema.save(d / "pose_schema.json")
+            if not first_written:
+                first_written = str(written)
+    return first_written
 
 
 def _write_preview_assets(
@@ -552,12 +1060,24 @@ def _render_procedural_mouse_frames(
     )
     img_dir = output_dir / "labelme"
     img_dir.mkdir(parents=True, exist_ok=True)
+    sem_raw_dir = output_dir / "_semantic_masks_raw"
+    save_sem = str(config.export_level or "").strip().lower() in {
+        "parts",
+        "fine_parts",
+        "semantic_parts",
+        "hierarchical_parts",
+    }
+    if save_sem:
+        sem_raw_dir.mkdir(parents=True, exist_ok=True)
+
     w, h = int(config.width), int(config.height)
     rng = np.random.default_rng(int(config.seed))
-    ref_bg = load_reference_background(profile)
     records: list[dict[str, Any]] = []
 
-    n_subjects = 2 if (profile is None or profile.estimated_subject_count >= 2) else 1
+    n_subjects = _resolve_mouse_subject_count(config, profile)
+    body_scale = float(np.clip(float(config.mouse_body_scale or 1.0), 0.75, 1.35))
+    pose_spec = get_mouse_pose_schema_spec(config.pose_schema)
+    target_kp_names = tuple(pose_spec["keypoints"])
     coat_colors = {
         "c57_pair": [(35, 35, 38), (44, 42, 46)],
         "balbc_pair": [(225, 222, 220), (212, 208, 206)],
@@ -565,103 +1085,95 @@ def _render_procedural_mouse_frames(
         "nude_pair": [(165, 175, 215), (155, 166, 208)],
     }.get(config.coat_pair, [(36, 36, 40), (222, 220, 218)])
 
+    global_frame_idx = 0
     for s_idx, scenario in enumerate(config.scenarios):
         for f_idx in range(int(config.frames_per_scenario)):
+            frame_profile, frame_bg = select_video_photometry_profile(
+                profile, global_frame_idx
+            )
+            global_frame_idx += 1
             t = float(f_idx) / float(max(1, config.frames_per_scenario))
-            if ref_bg is not None and config.composite_on_real_background:
-                canvas = cv2.resize(ref_bg, (w, h), interpolation=cv2.INTER_LINEAR)
+            bg_val = 48 if config.lighting == "ir_night" else 175
+            canvas = np.full((h, w, 3), bg_val, dtype=np.uint8)
+            if config.arena == "circular_open_field":
+                cv2.circle(
+                    canvas,
+                    (w // 2, h // 2),
+                    int(min(w, h) * 0.44),
+                    (bg_val - 28, bg_val - 28, bg_val - 28),
+                    4,
+                )
             else:
-                bg_val = 48 if config.lighting == "ir_night" else 175
-                canvas = np.full((h, w, 3), bg_val, dtype=np.uint8)
-                if config.arena == "circular_open_field":
-                    cv2.circle(
-                        canvas,
-                        (w // 2, h // 2),
-                        int(min(w, h) * 0.44),
-                        (bg_val - 28, bg_val - 28, bg_val - 28),
-                        4,
-                    )
-                else:
-                    cv2.rectangle(
-                        canvas,
-                        (int(w * 0.07), int(h * 0.07)),
-                        (int(w * 0.93), int(h * 0.93)),
-                        (bg_val - 28, bg_val - 28, bg_val - 28),
-                        3,
-                    )
+                cv2.rectangle(
+                    canvas,
+                    (int(w * 0.07), int(h * 0.07)),
+                    (int(w * 0.93), int(h * 0.93)),
+                    (bg_val - 28, bg_val - 28, bg_val - 28),
+                    3,
+                )
 
-            instances: list[dict[str, Any]] = []
+            track_map = np.zeros((h, w), dtype=np.uint8)
+            fine_map = np.zeros((h, w), dtype=np.uint8)
+            coarse_map = np.zeros((h, w), dtype=np.uint8)
+            kps_by_tid: dict[int, list[dict[str, Any]]] = {}
+
             for m_idx in range(n_subjects):
+                tid = m_idx + 1
                 phase = t * 2.0 * math.pi + m_idx * 2.2 + s_idx * 0.8
-                if scenario == "social_huddle":
-                    cx = w * (0.48 + 0.07 * (m_idx * 2 - 1) * math.cos(phase * 0.4))
-                    cy = h * (0.50 + 0.06 * math.sin(phase * 0.5))
+                if n_subjects == 1:
+                    cx = w * (0.50 + 0.16 * math.sin(phase))
+                    cy = h * (0.50 + 0.14 * math.cos(phase * 0.8))
+                elif scenario == "social_huddle":
+                    cx = w * (
+                        0.48
+                        + 0.07
+                        * ((m_idx % 2) * 2 - 1)
+                        * math.cos(phase * 0.4 + m_idx * 0.5)
+                    )
+                    cy = h * (0.50 + 0.06 * math.sin(phase * 0.5 + m_idx))
                 else:
-                    cx = w * (0.35 + 0.30 * m_idx + 0.14 * math.sin(phase))
-                    cy = h * (0.42 + 0.18 * math.cos(phase * 0.7 + m_idx))
+                    ring_r = 0.18 + 0.04 * (m_idx % 2)
+                    ang_pos = phase * 0.5 + m_idx * (2.0 * math.pi / max(2, n_subjects))
+                    cx = w * (0.50 + ring_r * math.cos(ang_pos))
+                    cy = h * (0.50 + ring_r * math.sin(ang_pos))
                 angle = float(phase + rng.uniform(-0.25, 0.25))
-                body_len = min(w, h) * 0.11
+                body_len = min(w, h) * 0.11 * body_scale
                 body_rad = body_len * 0.42
                 ca, sa = math.cos(angle), math.sin(angle)
 
                 color = coat_colors[m_idx % len(coat_colors)]
-                inst_mask = np.zeros((h, w), dtype=np.uint8)
-                part_masks: dict[str, np.ndarray] = {
-                    name: np.zeros((h, w), dtype=np.uint8)
-                    for name in MOUSE_COARSE_ID_TO_NAME.values()
-                }
+                tail_color = (165, 145, 175)
 
-                # Torso ellipse
-                torso_c = (int(round(cx)), int(round(cy)))
-                cv2.ellipse(
-                    canvas,
-                    torso_c,
-                    (int(body_len * 0.75), int(body_rad)),
-                    math.degrees(angle),
-                    0,
-                    360,
-                    color,
-                    -1,
-                    cv2.LINE_AA,
-                )
-                cv2.ellipse(
-                    part_masks["torso"],
-                    torso_c,
-                    (int(body_len * 0.75), int(body_rad)),
-                    math.degrees(angle),
-                    0,
-                    360,
-                    255,
-                    -1,
-                )
+                # Helper to stamp pixels into track, fine, coarse maps simultaneously
+                def _paint_ellipse(
+                    center: tuple[int, int],
+                    axes: tuple[int, int],
+                    ang_deg: float,
+                    bgr_col: tuple[int, int, int],
+                    fine_id: int,
+                    coarse_id: int,
+                ) -> None:
+                    ax0 = max(2, int(axes[0]))
+                    ax1 = max(2, int(axes[1]))
+                    cv2.ellipse(
+                        canvas,
+                        center,
+                        (ax0, ax1),
+                        ang_deg,
+                        0,
+                        360,
+                        bgr_col,
+                        -1,
+                        cv2.LINE_AA,
+                    )
+                    tmp = np.zeros((h, w), dtype=np.uint8)
+                    cv2.ellipse(tmp, center, (ax0, ax1), ang_deg, 0, 360, 255, -1)
+                    m = tmp > 0
+                    track_map[m] = tid
+                    fine_map[m] = fine_id
+                    coarse_map[m] = coarse_id
 
-                # Head ellipse
-                head_x = cx + ca * body_len * 0.85
-                head_y = cy + sa * body_len * 0.85
-                head_c = (int(round(head_x)), int(round(head_y)))
-                cv2.ellipse(
-                    canvas,
-                    head_c,
-                    (int(body_len * 0.38), int(body_rad * 0.75)),
-                    math.degrees(angle),
-                    0,
-                    360,
-                    color,
-                    -1,
-                    cv2.LINE_AA,
-                )
-                cv2.ellipse(
-                    part_masks["head"],
-                    head_c,
-                    (int(body_len * 0.38), int(body_rad * 0.75)),
-                    math.degrees(angle),
-                    0,
-                    360,
-                    255,
-                    -1,
-                )
-
-                # Tail curve
+                # Tail curve (fine=11, coarse=4)
                 tb_x = cx - ca * body_len * 0.75
                 tb_y = cy - sa * body_len * 0.75
                 tm_x = (
@@ -675,114 +1187,193 @@ def _render_procedural_mouse_frames(
                 tail_pts = np.asarray(
                     [[tb_x, tb_y], [tm_x, tm_y], [tt_x, tt_y]], dtype=np.int32
                 )
-                tail_color = (165, 145, 175)
                 cv2.polylines(canvas, [tail_pts], False, tail_color, 4, cv2.LINE_AA)
-                cv2.polylines(part_masks["tail"], [tail_pts], False, 255, 5)
+                tmp_tail = np.zeros((h, w), dtype=np.uint8)
+                cv2.polylines(tmp_tail, [tail_pts], False, 255, 5)
+                mt = tmp_tail > 0
+                track_map[mt] = tid
+                fine_map[mt] = 11
+                coarse_map[mt] = 4
 
-                # Fore/hind limb paws
-                for side in (-1.0, 1.0):
-                    for along in (0.35, -0.35):
-                        lx = cx + ca * body_len * along - sa * body_rad * 1.05 * side
-                        ly = cy + sa * body_len * along + ca * body_rad * 1.05 * side
-                        cv2.circle(
-                            canvas,
-                            (int(round(lx)), int(round(ly))),
-                            max(3, int(body_rad * 0.30)),
-                            tail_color,
-                            -1,
-                            cv2.LINE_AA,
-                        )
-                        cv2.circle(
-                            part_masks["limbs"],
-                            (int(round(lx)), int(round(ly))),
-                            max(3, int(body_rad * 0.30)),
-                            255,
-                            -1,
-                        )
+                # Limbs (fine=7,8,9,10, coarse=3)
+                paw_coords: dict[str, tuple[float, float]] = {}
+                for limb_name, along, side, fid in (
+                    ("left_forepaw", 0.35, -1.0, 7),
+                    ("right_forepaw", 0.35, 1.0, 8),
+                    ("left_hindpaw", -0.35, -1.0, 9),
+                    ("right_hindpaw", -0.35, 1.0, 10),
+                ):
+                    lx = cx + ca * body_len * along - sa * body_rad * 1.05 * side
+                    ly = cy + sa * body_len * along + ca * body_rad * 1.05 * side
+                    paw_coords[limb_name] = (lx, ly)
+                    rad_p = max(3, int(body_rad * 0.32))
+                    cv2.circle(
+                        canvas,
+                        (int(round(lx)), int(round(ly))),
+                        rad_p,
+                        tail_color,
+                        -1,
+                        cv2.LINE_AA,
+                    )
+                    tmp_l = np.zeros((h, w), dtype=np.uint8)
+                    cv2.circle(tmp_l, (int(round(lx)), int(round(ly))), rad_p, 255, -1)
+                    ml = tmp_l > 0
+                    track_map[ml] = tid
+                    fine_map[ml] = fid
+                    coarse_map[ml] = 3
 
-                for pm in part_masks.values():
-                    inst_mask |= pm
-
-                nose_x = head_x + ca * body_len * 0.38
-                nose_y = head_y + sa * body_len * 0.38
-                neck_x = cx + ca * body_len * 0.50
-                neck_y = cy + sa * body_len * 0.50
-                kps = [
-                    {"name": "nose", "x": nose_x, "y": nose_y, "v": 2},
-                    {
-                        "name": "left_ear",
-                        "x": head_x - sa * body_rad * 0.55,
-                        "y": head_y + ca * body_rad * 0.55,
-                        "v": 2,
-                    },
-                    {
-                        "name": "right_ear",
-                        "x": head_x + sa * body_rad * 0.55,
-                        "y": head_y - ca * body_rad * 0.55,
-                        "v": 2,
-                    },
-                    {"name": "neck", "x": neck_x, "y": neck_y, "v": 2},
-                    {
-                        "name": "left_shoulder",
-                        "x": cx + ca * body_len * 0.3 - sa * body_rad * 0.7,
-                        "y": cy + sa * body_len * 0.3 + ca * body_rad * 0.7,
-                        "v": 2,
-                    },
-                    {
-                        "name": "right_shoulder",
-                        "x": cx + ca * body_len * 0.3 + sa * body_rad * 0.7,
-                        "y": cy + sa * body_len * 0.3 - ca * body_rad * 0.7,
-                        "v": 2,
-                    },
-                    {"name": "mid_back", "x": cx, "y": cy, "v": 2},
-                    {
-                        "name": "left_hip",
-                        "x": cx - ca * body_len * 0.35 - sa * body_rad * 0.7,
-                        "y": cy - sa * body_len * 0.35 + ca * body_rad * 0.7,
-                        "v": 2,
-                    },
-                    {
-                        "name": "right_hip",
-                        "x": cx - ca * body_len * 0.35 + sa * body_rad * 0.7,
-                        "y": cy - sa * body_len * 0.35 - ca * body_rad * 0.7,
-                        "v": 2,
-                    },
-                    {"name": "tail_base", "x": tb_x, "y": tb_y, "v": 2},
-                    {"name": "tail_mid", "x": tm_x, "y": tm_y, "v": 2},
-                    {"name": "tail_tip", "x": tt_x, "y": tt_y, "v": 2},
-                    {"name": "center", "x": cx, "y": cy, "v": 2},
-                ]
-                for kp in kps:
-                    kp["x"] = round(float(np.clip(kp["x"], 1.0, w - 2.0)), 2)
-                    kp["y"] = round(float(np.clip(kp["y"], 1.0, h - 2.0)), 2)
-
-                instances.append(
-                    {
-                        "group_id": m_idx + 1,
-                        "label": f"mouse_{m_idx + 1}",
-                        "class_name": "mouse",
-                        "polygons": _mask_to_polygons(inst_mask),
-                        "parts": {
-                            pname: _mask_to_polygons(pm)
-                            for pname, pm in part_masks.items()
-                            if np.any(pm)
-                        },
-                        "keypoints": kps,
-                    }
+                # Torso (fine=6, coarse=2)
+                torso_c = (int(round(cx)), int(round(cy)))
+                _paint_ellipse(
+                    torso_c,
+                    (int(body_len * 0.75), int(body_rad)),
+                    math.degrees(angle),
+                    color,
+                    6,
+                    2,
                 )
 
-            if profile is not None and config.match_example_photometry:
+                # Neck (fine=5, coarse=2)
+                neck_x = cx + ca * body_len * 0.56
+                neck_y = cy + sa * body_len * 0.56
+                _paint_ellipse(
+                    (int(round(neck_x)), int(round(neck_y))),
+                    (int(body_len * 0.22), int(body_rad * 0.65)),
+                    math.degrees(angle),
+                    color,
+                    5,
+                    2,
+                )
+
+                # Head (fine=1, coarse=1)
+                head_x = cx + ca * body_len * 0.85
+                head_y = cy + sa * body_len * 0.85
+                _paint_ellipse(
+                    (int(round(head_x)), int(round(head_y))),
+                    (int(body_len * 0.38), int(body_rad * 0.75)),
+                    math.degrees(angle),
+                    color,
+                    1,
+                    1,
+                )
+
+                # Snout tip (fine=2, coarse=1)
+                nose_x = head_x + ca * body_len * 0.36
+                nose_y = head_y + sa * body_len * 0.36
+                _paint_ellipse(
+                    (int(round(nose_x)), int(round(nose_y))),
+                    (max(3, int(body_len * 0.14)), max(3, int(body_rad * 0.30))),
+                    math.degrees(angle),
+                    tail_color,
+                    2,
+                    1,
+                )
+
+                # Ears (fine=3 left_ear, 4 right_ear, coarse=1)
+                lear_x = head_x - ca * body_len * 0.12 - sa * body_rad * 0.62
+                lear_y = head_y - sa * body_len * 0.12 + ca * body_rad * 0.62
+                rear_x = head_x - ca * body_len * 0.12 + sa * body_rad * 0.62
+                rear_y = head_y - sa * body_len * 0.12 - ca * body_rad * 0.62
+                ear_r = max(3, int(body_rad * 0.34))
+                for ex, ey, fid in ((lear_x, lear_y, 3), (rear_x, rear_y, 4)):
+                    _paint_ellipse(
+                        (int(round(ex)), int(round(ey))),
+                        (ear_r, max(2, int(ear_r * 0.8))),
+                        math.degrees(angle),
+                        tail_color,
+                        fid,
+                        1,
+                    )
+
+                spine1_x = cx + ca * body_len * 0.22
+                spine1_y = cy + sa * body_len * 0.22
+                spine2_x = cx - ca * body_len * 0.28
+                spine2_y = cy - sa * body_len * 0.28
+                lhip_x = cx - ca * body_len * 0.35 - sa * body_rad * 0.70
+                lhip_y = cy - sa * body_len * 0.35 + ca * body_rad * 0.70
+                rhip_x = cx - ca * body_len * 0.35 + sa * body_rad * 0.70
+                rhip_y = cy - sa * body_len * 0.35 - ca * body_rad * 0.70
+
+                all_kps = {
+                    "nose": (nose_x, nose_y),
+                    "left_ear": (lear_x, lear_y),
+                    "right_ear": (rear_x, rear_y),
+                    "neck": (neck_x, neck_y),
+                    "spine_1": (spine1_x, spine1_y),
+                    "spine_2": (spine2_x, spine2_y),
+                    "tail_base": (tb_x, tb_y),
+                    "left_forepaw": paw_coords["left_forepaw"],
+                    "right_forepaw": paw_coords["right_forepaw"],
+                    "left_hindpaw": paw_coords["left_hindpaw"],
+                    "right_hindpaw": paw_coords["right_hindpaw"],
+                    "tail_mid": (tm_x, tm_y),
+                    "tail_tip": (tt_x, tt_y),
+                    "left_hip": (lhip_x, lhip_y),
+                    "right_hip": (rhip_x, rhip_y),
+                }
+                kps_by_tid[tid] = [
+                    {
+                        "name": k_name,
+                        "x": round(float(np.clip(all_kps[k_name][0], 1.0, w - 2.0)), 2),
+                        "y": round(float(np.clip(all_kps[k_name][1], 1.0, h - 2.0)), 2),
+                        "v": 2,
+                    }
+                    for k_name in target_kp_names
+                    if k_name in all_kps
+                ]
+
+            if frame_bg is not None and config.composite_on_real_background:
+                canvas = match_foreground_and_composite(
+                    canvas,
+                    track_map > 0,
+                    frame_bg,
+                    frame_profile,
+                    match_photometry=bool(config.match_example_photometry),
+                    strength=config.photometry_strength,
+                    domain_randomization=config.domain_randomization,
+                    rng=rng,
+                )
+            elif frame_profile is not None and config.match_example_photometry:
                 canvas = apply_environment_photometry(
                     canvas,
-                    profile,
+                    frame_profile,
                     strength=config.photometry_strength,
                     domain_randomization=config.domain_randomization,
                     rng=rng,
                 )
 
+            instances: list[dict[str, Any]] = []
+            for tid in sorted(int(x) for x in np.unique(track_map) if int(x) > 0):
+                inst_mask = track_map == tid
+                polys = _mask_to_polygons(inst_mask)
+                if not polys:
+                    continue
+                parts = _extract_mouse_parts_from_maps(
+                    inst_mask,
+                    fine_map,
+                    coarse_map,
+                    export_level=config.export_level,
+                )
+                instances.append(
+                    {
+                        "group_id": tid,
+                        "label": f"mouse_{tid}",
+                        "class_name": "mouse",
+                        "polygons": polys,
+                        "parts": parts,
+                        "keypoints": kps_by_tid.get(tid, []),
+                    }
+                )
+
             stem = f"mouse_{scenario}_f{f_idx:04d}"
             img_path = img_dir / f"{stem}.jpg"
             cv2.imwrite(str(img_path), canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+            sem_mask_path = ""
+            if save_sem:
+                sem_u8 = fine_id_map_to_semantic_parts(track_map, fine_map)
+                sem_file = sem_raw_dir / f"{stem}.png"
+                cv2.imwrite(str(sem_file), sem_u8)
+                sem_mask_path = str(sem_file)
             lm = _build_labelme_json(
                 image_filename=img_path.name,
                 width=w,
@@ -797,6 +1388,7 @@ def _render_procedural_mouse_frames(
                     "stem": stem,
                     "scenario": scenario,
                     "image_path": str(img_path),
+                    "semantic_mask_path": sem_mask_path,
                     "width": w,
                     "height": h,
                     "instances": instances,
@@ -826,6 +1418,15 @@ def generate_mouse_3d_dataset(
 
     playwright_ok = importlib.util.find_spec("playwright") is not None
     scene_file = REPO_ROOT / TWO_MICE_SCENE_REL
+    pose_spec = get_mouse_pose_schema_spec(config.pose_schema)
+    schema_name = str(pose_spec["name"])
+    save_sem = str(config.export_level or "").strip().lower() in {
+        "parts",
+        "fine_parts",
+        "semantic_parts",
+        "hierarchical_parts",
+    }
+    sem_raw_dir = out_dir / "_semantic_masks_raw"
 
     if not playwright_ok or not scene_file.is_file():
         if not config.allow_fallback:
@@ -846,19 +1447,21 @@ def generate_mouse_3d_dataset(
             from playwright.sync_api import sync_playwright
 
             server, base_url, _thread = _start_static_server(REPO_ROOT)
-            ref_bg = load_reference_background(profile)
             rng = np.random.default_rng(int(config.seed))
-            n_subjects = (
-                1
-                if (profile is not None and profile.estimated_subject_count == 1)
-                else 2
+            n_subjects = _resolve_mouse_subject_count(config, profile)
+            body_scale = round(
+                float(np.clip(float(config.mouse_body_scale or 1.0), 0.75, 1.35)), 3
             )
+            if save_sem:
+                sem_raw_dir.mkdir(parents=True, exist_ok=True)
             _emit(
                 log_callback,
                 f"Launching Mouse 3D Three.js renderer ({len(scenarios)} scenario(s), "
-                f"{config.frames_per_scenario} frames each, arena={config.arena}, "
-                f"camera={config.camera_view}, lighting={config.lighting}, coat={config.coat_pair})...",
+                f"{config.frames_per_scenario} frames each, subjects={n_subjects}, "
+                f"body_scale={body_scale}, arena={config.arena}, camera={config.camera_view}, "
+                f"lighting={config.lighting}, coat={config.coat_pair}, pose_schema={schema_name})...",
             )
+            global_frame_idx = 0
             try:
                 with sync_playwright() as p:
                     browser = p.chromium.launch(
@@ -884,6 +1487,10 @@ def generate_mouse_3d_dataset(
                                 "arena": config.arena,
                                 "subjects": n_subjects,
                             }
+                            if abs(body_scale - 1.0) >= 0.01:
+                                query_dict["body_scale"] = body_scale
+                            if schema_name == "calms7":
+                                query_dict["pose_schema"] = "calms7"
                             if config.lighting and config.lighting != "default":
                                 query_dict["lighting"] = config.lighting
                             if config.coat_pair and config.coat_pair != "default":
@@ -902,6 +1509,12 @@ def generate_mouse_3d_dataset(
                             )
 
                             for f_idx in range(int(config.frames_per_scenario)):
+                                frame_profile, frame_bg = (
+                                    select_video_photometry_profile(
+                                        profile, global_frame_idx
+                                    )
+                                )
+                                global_frame_idx += 1
                                 payload = page.evaluate(
                                     "idx => window.annolidPoseDataset.setFrame(idx)",
                                     f_idx,
@@ -915,29 +1528,38 @@ def generate_mouse_3d_dataset(
                                 if bgr is None:
                                     continue
 
-                                track_map, _fine_map, coarse_map = (
+                                track_map, fine_map, coarse_map = (
                                     _decode_segmentation_rle(seg_payload)
                                 )
                                 if (
-                                    ref_bg is not None
+                                    frame_bg is not None
                                     and config.composite_on_real_background
                                 ):
-                                    bgr = composite_foreground_onto_background(
-                                        bgr, track_map > 0, ref_bg
+                                    bgr = match_foreground_and_composite(
+                                        bgr,
+                                        track_map > 0,
+                                        frame_bg,
+                                        frame_profile,
+                                        match_photometry=bool(
+                                            config.match_example_photometry
+                                        ),
+                                        strength=config.photometry_strength,
+                                        domain_randomization=config.domain_randomization,
+                                        rng=rng,
                                     )
-                                if (
-                                    profile is not None
+                                elif (
+                                    frame_profile is not None
                                     and config.match_example_photometry
                                 ):
                                     bgr = apply_environment_photometry(
                                         bgr,
-                                        profile,
+                                        frame_profile,
                                         strength=config.photometry_strength,
                                         domain_randomization=config.domain_randomization,
                                         rng=rng,
                                     )
 
-                                kp_names = list(
+                                payload_kp_names = list(
                                     (payload.get("category") or {}).get("keypoints")
                                     or MOUSE_KEYPOINT_NAMES
                                 )
@@ -954,29 +1576,18 @@ def generate_mouse_3d_dataset(
                                     polys = _mask_to_polygons(inst_mask)
                                     if not polys:
                                         continue
-                                    parts: dict[str, list[list[list[float]]]] = {}
-                                    for cid, pname in MOUSE_COARSE_ID_TO_NAME.items():
-                                        pm = inst_mask & (coarse_map == cid)
-                                        part_polys = _mask_to_polygons(pm, min_area=8.0)
-                                        if part_polys:
-                                            parts[pname] = part_polys
-
-                                    kps_list: list[dict[str, Any]] = []
+                                    parts = _extract_mouse_parts_from_maps(
+                                        inst_mask,
+                                        fine_map,
+                                        coarse_map,
+                                        export_level=config.export_level,
+                                    )
                                     ann = ann_by_track.get(tid) or {}
-                                    raw_kps = ann.get("keypoints") or []
-                                    for k_idx, k_name in enumerate(kp_names):
-                                        base = k_idx * 3
-                                        if base + 2 < len(raw_kps):
-                                            kps_list.append(
-                                                {
-                                                    "name": str(k_name),
-                                                    "x": round(float(raw_kps[base]), 2),
-                                                    "y": round(
-                                                        float(raw_kps[base + 1]), 2
-                                                    ),
-                                                    "v": int(raw_kps[base + 2]),
-                                                }
-                                            )
+                                    kps_list = _select_mouse_keypoints_from_payload(
+                                        ann,
+                                        payload_kp_names,
+                                        pose_schema=schema_name,
+                                    )
                                     instances.append(
                                         {
                                             "group_id": tid,
@@ -995,6 +1606,14 @@ def generate_mouse_3d_dataset(
                                     bgr,
                                     [int(cv2.IMWRITE_JPEG_QUALITY), 92],
                                 )
+                                sem_mask_path = ""
+                                if save_sem:
+                                    sem_u8 = fine_id_map_to_semantic_parts(
+                                        track_map, fine_map
+                                    )
+                                    sem_file = sem_raw_dir / f"{stem}.png"
+                                    cv2.imwrite(str(sem_file), sem_u8)
+                                    sem_mask_path = str(sem_file)
                                 lm = _build_labelme_json(
                                     image_filename=img_path.name,
                                     width=bgr.shape[1],
@@ -1010,6 +1629,7 @@ def generate_mouse_3d_dataset(
                                         "stem": stem,
                                         "scenario": scenario,
                                         "image_path": str(img_path),
+                                        "semantic_mask_path": sem_mask_path,
                                         "width": int(bgr.shape[1]),
                                         "height": int(bgr.shape[0]),
                                         "instances": instances,
@@ -2147,13 +2767,20 @@ def generate_rat_3d_dataset(
 def _load_real_labelme_records(
     real_dir: Path, *, species: str, oversample: int = 1
 ) -> list[dict[str, Any]]:
-    """Load optional user-provided real LabelMe JSON+image frames for sim+real mixing."""
+    """Load optional user-provided real LabelMe JSON+image frames (instances, body parts, and keypoints)."""
     loaded: list[dict[str, Any]] = []
     if not real_dir.is_dir():
         return loaded
     default_cls = (
         "fly" if species == "fly" else ("rat" if species == "rat" else "mouse")
     )
+    known_parts = (
+        set(MOUSE_COARSE_ID_TO_NAME.values())
+        | set(MOUSE_FINE_PART_NAMES)
+        | set(MOUSE_SEMANTIC_PART_NAMES)
+        | set(FLY_PART_ID_TO_NAME.values())
+    )
+
     for jf in sorted(real_dir.glob("*.json")):
         try:
             payload = json.loads(jf.read_text(encoding="utf-8"))
@@ -2177,10 +2804,62 @@ def _load_real_labelme_records(
                 continue
             h, w = im.shape[:2]
 
-        instances: list[dict[str, Any]] = []
-        for idx, sh in enumerate(payload.get("shapes") or []):
+        by_group: dict[int, dict[str, Any]] = {}
+
+        def _get_inst(gid: int, label_hint: str) -> dict[str, Any]:
+            if gid not in by_group:
+                by_group[gid] = {
+                    "group_id": gid,
+                    "label": label_hint or f"{default_cls}_{gid}",
+                    "class_name": default_cls,
+                    "polygons": [],
+                    "parts": {},
+                    "keypoints": [],
+                }
+            return by_group[gid]
+
+        next_auto_gid = 1
+        for sh in payload.get("shapes") or []:
+            if not isinstance(sh, Mapping):
+                continue
             stype = str(sh.get("shape_type") or "polygon").lower()
             pts = sh.get("points") or []
+            flags = sh.get("flags") if isinstance(sh.get("flags"), Mapping) else {}
+            raw_lbl = str(sh.get("label") or default_cls).strip()
+            raw_gid = sh.get("group_id")
+            if raw_gid is not None:
+                try:
+                    gid = int(raw_gid)
+                except (TypeError, ValueError):
+                    gid = next_auto_gid
+                    next_auto_gid += 1
+            else:
+                gid = 1 if stype == "point" else next_auto_gid
+                if stype != "point":
+                    next_auto_gid += 1
+
+            if stype == "point" and len(pts) >= 1 and len(pts[0]) >= 2:
+                inst_lbl = str(sh.get("instance_label") or f"{default_cls}_{gid}")
+                inst = _get_inst(gid, inst_lbl)
+                kp_name = str(sh.get("display_label") or raw_lbl).strip()
+                # Strip leading "<instance>_" prefix if display_label wasn't set.
+                for pref in (f"{inst_lbl}_", f"{default_cls}_{gid}_"):
+                    if kp_name.startswith(pref) and len(kp_name) > len(pref):
+                        kp_name = kp_name[len(pref) :]
+                        break
+                vis = int(
+                    sh.get("kp_visibility") or (1 if flags.get("kp_occluded") else 2)
+                )
+                inst["keypoints"].append(
+                    {
+                        "name": kp_name,
+                        "x": float(pts[0][0]),
+                        "y": float(pts[0][1]),
+                        "v": vis,
+                    }
+                )
+                continue
+
             if stype == "polygon" and len(pts) >= 3:
                 poly = [[float(p[0]), float(p[1])] for p in pts]
             elif stype == "rectangle" and len(pts) >= 2:
@@ -2189,22 +2868,39 @@ def _load_real_labelme_records(
                 poly = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
             else:
                 continue
-            raw_lbl = str(sh.get("label") or default_cls).strip()
-            cls_name = (
-                default_cls
-                if raw_lbl.startswith(("mouse_", "rat_", "fly_"))
-                else raw_lbl
-            )
-            instances.append(
-                {
-                    "group_id": int(sh.get("group_id") or (idx + 1)),
-                    "label": raw_lbl,
-                    "class_name": cls_name,
-                    "polygons": [poly],
-                    "parts": {},
-                    "keypoints": [],
-                }
-            )
+
+            is_part = bool(flags.get("body_part")) or (raw_lbl.lower() in known_parts)
+            part_name = str(flags.get("part_name") or "").strip().lower()
+            if not part_name and is_part:
+                part_name = raw_lbl.lower()
+                for pref in (f"{default_cls}_{gid}_", f"{default_cls}_"):
+                    if (
+                        part_name.startswith(pref)
+                        and part_name[len(pref) :] in known_parts
+                    ):
+                        part_name = part_name[len(pref) :]
+                        break
+
+            if is_part and part_name:
+                parent_lbl = str(flags.get("parent_instance") or f"{default_cls}_{gid}")
+                inst = _get_inst(gid, parent_lbl)
+                inst["parts"].setdefault(part_name, []).append(poly)
+            else:
+                cls_name = (
+                    default_cls
+                    if raw_lbl.startswith(("mouse_", "rat_", "fly_"))
+                    else raw_lbl
+                )
+                inst = _get_inst(gid, raw_lbl)
+                inst["label"] = raw_lbl
+                inst["class_name"] = cls_name
+                inst["polygons"].append(poly)
+
+        instances = [
+            inst
+            for inst in by_group.values()
+            if inst["polygons"] or inst["parts"] or inst["keypoints"]
+        ]
         if not instances:
             continue
         for copy_i in range(max(1, int(oversample))):
@@ -2249,15 +2945,63 @@ def _finalize_generated_dataset(
         raise RuntimeError("No synthetic frames were generated.")
 
     yolo_dir = out_dir / "YOLO_dataset"
-    data_yaml_path, class_names, train_n, val_n = _export_yolo_dataset(
+    (
+        data_yaml_path,
+        class_names,
+        keypoint_names,
+        train_records,
+        val_records,
+        semantic_masks_dir,
+    ) = _export_yolo_dataset(
         records,
         yolo_dir=yolo_dir,
         task=config.task,
         export_level=config.export_level,
         species=config.species,
+        pose_schema=config.pose_schema,
         val_fraction=float(config.val_fraction),
         seed=int(config.seed),
     )
+    train_n = len(train_records)
+    val_n = len(val_records)
+
+    # Write Annolid PoseSchema at dataset root and YOLO_dataset root (keeping labelme_dir strictly per-frame JSONs).
+    pose_schema_path = _write_pose_schema_files(
+        species=config.species,
+        pose_schema=config.pose_schema,
+        target_dirs=[out_dir, yolo_dir],
+    )
+
+    coco_dataset_dir = ""
+    coco_spec_path = ""
+    task_norm = str(config.task or "yolo_seg").strip().lower()
+    if task_norm == "yolo_pose" or bool(config.export_coco):
+        if task_norm == "yolo_pose":
+            c_dir, c_spec = _export_coco_keypoints_dataset(
+                train_records=train_records,
+                val_records=val_records,
+                coco_dir=out_dir / "coco_keypoints",
+                species=config.species,
+                pose_schema=config.pose_schema,
+            )
+            coco_dataset_dir = str(c_dir)
+            coco_spec_path = str(c_spec)
+        else:
+            c_dir = _export_coco_seg_dataset(
+                train_records=train_records,
+                val_records=val_records,
+                coco_dir=out_dir / "coco_seg",
+                class_names=class_names,
+                export_level=config.export_level,
+                species=config.species,
+            )
+            coco_dataset_dir = str(c_dir)
+
+    # Clean up temporary raw semantic mask staging dir once copied into YOLO_dataset/semantic_masks.
+    raw_sem_dir = out_dir / "_semantic_masks_raw"
+    if raw_sem_dir.exists():
+        shutil.rmtree(raw_sem_dir, ignore_errors=True)
+
     preview_imgs, preview_vid = _write_preview_assets(
         records, out_dir, fps=int(config.fps)
     )
@@ -2268,13 +3012,19 @@ def _finalize_generated_dataset(
         "species": config.species,
         "task": config.task,
         "export_level": config.export_level,
+        "pose_schema": config.pose_schema,
         "config": config.to_dict(),
         "total_frames": len(records),
         "train_frames": train_n,
         "val_frames": val_n,
         "class_names": class_names,
+        "keypoint_names": keypoint_names,
         "data_yaml": str(data_yaml_path),
         "labelme_dir": str(labelme_dir),
+        "coco_dataset_dir": coco_dataset_dir,
+        "coco_spec_path": coco_spec_path,
+        "pose_schema_path": pose_schema_path,
+        "semantic_masks_dir": semantic_masks_dir,
         "preview_images": preview_imgs,
         "preview_video": preview_vid,
         "notes": notes,
@@ -2285,7 +3035,7 @@ def _finalize_generated_dataset(
     _emit(
         log_callback,
         f"Dataset ready ({renderer}): {len(records)} frames ({train_n} train / {val_n} val), "
-        f"classes={class_names} -> {data_yaml_path}",
+        f"classes={class_names}, keypoints={len(keypoint_names)} -> {data_yaml_path}",
     )
     return SimDatasetArtifact(
         dataset_dir=str(out_dir),
@@ -2300,6 +3050,11 @@ def _finalize_generated_dataset(
         train_frames=train_n,
         val_frames=val_n,
         class_names=class_names,
+        keypoint_names=keypoint_names,
+        coco_dataset_dir=coco_dataset_dir,
+        coco_spec_path=coco_spec_path,
+        pose_schema_path=pose_schema_path,
+        semantic_masks_dir=semantic_masks_dir,
         preview_images=preview_imgs,
         preview_video=preview_vid,
         notes=notes,

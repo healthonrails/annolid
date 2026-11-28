@@ -4,71 +4,101 @@ Annolid's **Sim-to-Real Studio** (`annolid-run sim2real` and **AI & Models → S
 
 ## End-to-End Workflow
 
-1. **Add real example videos (or an image folder)** and run **Analyze Environment**:
-   - Extracts resolution, FPS, median arena background (`reference_background.png`), and sample montage (`example_samples.png`).
-   - Infers species (`mouse` vs `fly`, or overrides with `--species`), illumination/IR profile (`default`, `ir_night`, `calms_gray`, `dim_warm`), arena geometry (`open_field`, `circular_open_field`, `home_cage`, `light_dark_box`, mazes), camera perspective, coat appearance, wire-bar occluders, and optical blur/noise/vignette statistics.
-2. **Generate an environment-matched 3D synthetic dataset**:
-   - **Mouse 3D (`threejs_two_mice_3d`)**: drives Annolid's bundled Three.js Two-Mice 3D scene via Playwright Chromium with 10 neuroscience arenas, 6 camera perspectives, 4 lighting presets, 5 coat pairs, wire-bar occluders, headstages, exact WebGL 3D ID-pass segmentation masks (`instances` or `head`/`torso`/`limbs`/`tail` parts), and surface-occlusion-aware 13-keypoint pose labels.
-   - **Fly 3D (`flybody_mujoco`)**: drives Annolid's FlyBody MuJoCo/dm_control simulation (automatically discovering `.venv311` or your FlyBody runtime) across `walk_imitation`, `forage_walk`, `grooming`, `backward_walk`, `escape_takeoff`, `flight_imitation`, and `template_task`, rendering pixel-exact geom-ID body-part masks (`head`, `thorax`, `abdomen`, `wings`, `legs`) and 11 projected 2D anatomical keypoints.
-   - Applies label-preserving **photometric domain matching** (Reinhard Lab color/contrast transfer, IR/grayscale matching, optical blur, sensor noise, radial vignette), optional **real arena background compositing**, configurable **domain randomization**, and optional **sim + real LabelMe frame mixing**.
-   - Exports portable Ultralytics YOLO datasets (`yolo_seg`, `yolo_pose`, `yolo_detect` with relative `data.yaml`) and LabelMe JSONs.
-3. **Train / fine-tune on Google Colab (or locally)**:
-   - Uses your signed-in personal Google Colab account (`annolid-run colab auth login --method personal`), reusing a single warm Colab GPU session across multi-iteration loops and cleanly stopping it afterward unless `--keep-runtime` is set.
-   - Automatically warm-starts Iteration 2+ from the previous iteration's `best.pt`.
-4. **Evaluate on real example videos & iterate**:
-   - Extracts compact evaluation clips from your example videos, runs `yolo_labelme` inference on Colab/locally, parses training `results.csv` (`mAP@50`, losses), and computes real-video metrics (detection coverage, mean/P10 confidence, expected subject-count accuracy, frame-to-frame temporal IoU stability, plus optional supervised mIoU/Precision/Recall/F1 if you provide labeled validation frames).
-   - Generates deterministic **Diagnosis & Next-Iteration Recommendations** that adjust scenarios, real-background compositing, photometry strength, domain randomization, frame counts, `epochs`, `imgsz`, and checkpoint warm-starting.
+1. **Sample & analyze real user videos (or an image folder)** using `annolid-run sim2real sample` / `analyze` or **1. Example Videos & Match** in the GUI:
+   - Uses **diverse foreground + motion coreset sampling** (K-Means medoids + Farthest-Point Sampling with blur filtering) or `uniform` spacing to sample representative and rare postures from one or more user videos, writing `environment_analysis/sampled_frames/` and `sampled_frames_manifest.json`.
+   - Extracts clean **per-video median arena backgrounds** (`reference_background.png`, `reference_background_v02.png`, …) and per-video photometric profiles so multi-video projects match every recording cleanly without ghosted cross-video background averages.
+   - Infers species (`mouse`, `rat`, or `fly`), illumination/IR profile (`default`, `ir_night`, `calms_gray`, `dim_warm`), arena geometry (10 neuroscience arenas), camera perspective, coat appearance, subject count (`1–6`), calibrated 3D **body scale (`0.75–1.35`)**, motion activity (`low`/`medium`/`high`), wire-bar occluders, and optical blur/noise/vignette statistics.
+2. **Generate an environment-matched 3D synthetic dataset for body parts or pose estimation**:
+   - **Mouse 3D (`threejs_two_mice_3d`)**: drives Annolid's bundled Three.js 3D mouse simulator via Playwright Chromium across 1–6 subjects, 10 neuroscience arenas, 6 camera perspectives, 4 lighting presets, 5 coat pairs, calibrated `body_scale`, wire-bar occluders, and headstages.
+     - **Body-part segmentation (`task=yolo_seg`)**: supports `instances`, coarse 4-part `parts` (`head`, `torso`, `limbs`, `tail`), pose-oriented 5-part `semantic_parts` (`head`, `snout`, `ear`, `torso`, `tail`), 11-part `fine_parts` (`head`, `snout`, `left_ear`, `right_ear`, `neck`, `torso`, `left_forelimb`, `right_forelimb`, `left_hindlimb`, `right_hindlimb`, `tail`), and `hierarchical_parts` (whole-animal + semantic parts), plus dense `semantic_masks/{train,val}/*.png` and optional COCO-Seg JSONs.
+     - **Pose estimation (`task=yolo_pose`)**: exports exact 3D-projected anatomical keypoints aligned to `two_mice_scene.js` for **`mouse13`** (13 landmarks including ears, spine, paws, and tail), **`calms7`** (7 CalMS21/MARS landmarks), or **`topdown6`** (6 dorsal landmarks), complete with `data.yaml` (`kpt_shape`, `keypoint_names`, `flip_idx`), `pose_schema.json`, and a synchronized **COCO Keypoints** dataset (`coco_keypoints/train/annotations.json`, `valid/annotations.json`, `coco_spec.yaml`).
+   - **Fly 3D (`flybody_mujoco`)** and **Rat 3D (`threejs_rat_ncap_3d`)**: also supported with matching body-part and pose exports.
+   - Applies label-preserving **foreground-first photometric matching** (matching 3D subject Lab color/contrast, IR desaturation, blur, and noise before compositing onto per-video real arena backgrounds with soft contact shadows so real backgrounds are never double-blurred), configurable **domain randomization**, and **sim + real LabelMe mixing** (preserving real polygons, body-part masks, and pose keypoints).
+3. **Train / fine-tune body-part or pose estimation models on Google Colab or locally**:
+   - **`yolo`**: Ultralytics YOLO-Seg (body-part / instance segmentation), YOLO-Pose (multi-instance keypoint pose), or YOLO-Detect.
+   - **`dino_kpseg`**: DINOv3 dense-feature keypoint pose estimation trained directly on the generated `YOLO_dataset/data.yaml` (`keypoint_names` + `flip_idx`).
+   - **`keypoint_rcnn`**: Torchvision ResNet-50 FPN Keypoint R-CNN trained directly on the generated `coco_keypoints/` dataset.
+   - Automatically warm-starts Iteration 2+ from the previous iteration's best checkpoint and reuses one warm Colab GPU session across loops.
+4. **Evaluate on real user videos & iterate**:
+   - Runs model-appropriate inference (`yolo_labelme --save-pose-bbox`, `dino_kpseg`, or `keypoint_rcnn`) on sampled clips from your recordings.
+   - Computes **task-aware metrics**: real-video detection coverage, confidence, subject-count accuracy, temporal IoU stability, **pose landmark completeness & per-keypoint detection rates** (plus supervised **OKS / PCK** when GT keypoints are supplied), and **body-part completeness & per-part coverage**.
+   - Renders skeleton + keypoint and body-part overlays and proposes automated **Diagnosis & Next-Iteration Recommendations**.
 5. **Write reproducible reports**:
-   - Produces `reports/sim2real_report.md`, `reports/sim2real_report.json`, and self-contained `reports/sim2real_report.html` with inline SVG metric trend charts and visual contact sheets comparing real example frames, matched 3D synthetic frames, and predicted overlays.
+   - Produces `reports/sim2real_report.md`, `reports/sim2real_report.json`, and self-contained `reports/sim2real_report.html` with inline SVG metric trend charts (including `val_mask_map50`, `val_pose_map50`, `val_box_map50`) and visual contact sheets.
 
 ## Quick Start (CLI)
 
-### 1. Analyze your example video(s)
+### 1. Sample user videos & match 3D Mouse simulation
 
 ```bash
-annolid-run sim2real analyze \
-  --video /path/to/lab_recording.mp4 \
-  --project ./sim2real_mouse_project \
-  --species auto \
+# For 13-keypoint Mouse Pose Estimation (supports YOLO-Pose, DINOv3 KPSEG, and Keypoint R-CNN)
+annolid-run sim2real sample \
+  --video /path/to/lab_recording_1.mp4 \
+  --video /path/to/lab_recording_2.mp4 \
+  --project ./sim2real_mouse_pose \
+  --species mouse \
+  --task yolo_pose \
+  --pose-schema mouse13 \
+  --sampling-strategy diverse \
+  --samples-per-video 24
+
+# For Mouse Anatomical Body-Part Segmentation (hierarchical whole mouse + head/snout/ear/torso/tail)
+annolid-run sim2real sample \
+  --video /path/to/lab_recording_1.mp4 \
+  --project ./sim2real_mouse_parts \
+  --species mouse \
   --task yolo_seg \
-  --export-level instances
+  --export-level hierarchical_parts \
+  --sampling-strategy diverse \
+  --export-coco
 ```
 
 ### 2. Generate an environment-matched synthetic dataset (optional standalone step)
 
 ```bash
-# Mouse 3D (Three.js + Playwright Chromium)
+# Mouse 3D Pose dataset (YOLO-Pose + COCO Keypoints + LabelMe + pose_schema.json)
 annolid-run sim2real generate \
-  --project ./sim2real_mouse_project \
+  --project ./sim2real_mouse_pose \
+  --composite-bg \
   --frames-per-scenario 24
 
-# Fly 3D (FlyBody MuJoCo via .venv311 / installed FlyBody runtime)
+# Mouse 3D Fine Body-Part Segmentation (11 anatomical parts)
 annolid-run sim2real generate \
-  --project ./sim2real_fly_project \
-  --species fly \
-  --scenarios walk_imitation forage_walk grooming \
+  --project ./sim2real_mouse_parts \
+  --export-level fine_parts \
   --composite-bg \
   --frames-per-scenario 24
 ```
 
-### 3. Run multi-iteration closed-loop training & evaluation on Google Colab
-
-Ensure you are signed in to your personal Google Colab account first:
+### 3. Train & iterate body-part or pose estimation models (Colab GPU or Local)
 
 ```bash
-annolid-run colab auth login --method personal
-```
-
-Then launch a 2-iteration closed loop on a Colab T4 GPU:
-
-```bash
+# YOLO-Pose or YOLO-Seg (body parts) on Colab T4 GPU
 annolid-run sim2real iterate \
-  --project ./sim2real_mouse_project \
+  --project ./sim2real_mouse_pose \
+  --model yolo \
   --iterations 2 \
   --train-backend colab \
   --gpu T4 \
-  --epochs 20 \
+  --epochs 30 \
   --imgsz 640
+
+# DINOv3 KPSEG pose estimation (local or Colab)
+annolid-run sim2real iterate \
+  --project ./sim2real_mouse_pose \
+  --model dino_kpseg \
+  --iterations 1 \
+  --train-backend local \
+  --epochs 30
+
+# Torchvision Keypoint R-CNN pose estimation on the exported COCO Keypoints dataset
+annolid-run sim2real iterate \
+  --project ./sim2real_mouse_pose \
+  --model keypoint_rcnn \
+  --iterations 1 \
+  --train-backend colab \
+  --gpu T4 \
+  --epochs 25
 ```
 
 ### 4. Inspect status or regenerate reports

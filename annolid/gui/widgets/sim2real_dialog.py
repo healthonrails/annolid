@@ -220,14 +220,30 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
         self.species_hint_combo.addItem(self.tr("Mouse (3D Three.js)"), "mouse")
         self.species_hint_combo.addItem(self.tr("Rat (Rat NCAP 3D Three.js)"), "rat")
         self.species_hint_combo.addItem(self.tr("Fly (FlyBody 3D MuJoCo)"), "fly")
+        analyze_row.addWidget(self.species_hint_combo, 1)
+        left_lay.addLayout(analyze_row)
+
+        sampling_row = QtWidgets.QHBoxLayout()
+        sampling_row.addWidget(QtWidgets.QLabel(self.tr("Sampling:")))
+        self.sampling_strategy_combo = QtWidgets.QComboBox()
+        self.sampling_strategy_combo.addItem(
+            self.tr("Diverse (Foreground + Motion Coreset)"), "diverse"
+        )
+        self.sampling_strategy_combo.addItem(self.tr("Uniform Even Spacing"), "uniform")
+        sampling_row.addWidget(self.sampling_strategy_combo, 1)
+        sampling_row.addWidget(QtWidgets.QLabel(self.tr("Samples / Video:")))
+        self.samples_per_video_spin = QtWidgets.QSpinBox()
+        self.samples_per_video_spin.setRange(4, 120)
+        self.samples_per_video_spin.setValue(24)
+        sampling_row.addWidget(self.samples_per_video_spin)
+        left_lay.addLayout(sampling_row)
+
         self.analyze_btn = QtWidgets.QPushButton(
-            self.tr("Analyze Environment && Match 3D Simulation")
+            self.tr("Sample Videos && Match 3D Simulation")
         )
         self.analyze_btn.clicked.connect(self._on_analyze_clicked)
         self._action_buttons.append(self.analyze_btn)
-        analyze_row.addWidget(self.species_hint_combo)
-        analyze_row.addWidget(self.analyze_btn, 1)
-        left_lay.addLayout(analyze_row)
+        left_lay.addWidget(self.analyze_btn)
 
         right_box = QtWidgets.QGroupBox(self.tr("Inferred Environment Profile"))
         right_lay = QtWidgets.QVBoxLayout(right_box)
@@ -287,8 +303,32 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
 
         self.sim_level_combo = QtWidgets.QComboBox()
         self.sim_level_combo.addItem(self.tr("Whole-Animal Instances"), "instances")
-        self.sim_level_combo.addItem(self.tr("Anatomical Body Parts"), "parts")
+        self.sim_level_combo.addItem(
+            self.tr("Coarse Body Parts (head/torso/limbs/tail)"), "parts"
+        )
+        self.sim_level_combo.addItem(
+            self.tr("Semantic Body Parts (head/snout/ear/torso/tail)"),
+            "semantic_parts",
+        )
+        self.sim_level_combo.addItem(
+            self.tr("Fine Anatomical Parts (11 mouse parts)"), "fine_parts"
+        )
+        self.sim_level_combo.addItem(
+            self.tr("Hierarchical Animal + Body Parts"), "hierarchical_parts"
+        )
         form.addRow(self.tr("Annotation Level:"), self.sim_level_combo)
+
+        self.sim_pose_schema_combo = QtWidgets.QComboBox()
+        self.sim_pose_schema_combo.addItem(
+            self.tr("Mouse 13-Keypoint Skeleton (mouse13)"), "mouse13"
+        )
+        self.sim_pose_schema_combo.addItem(
+            self.tr("CalMS21 / MARS 7-Keypoint (calms7)"), "calms7"
+        )
+        self.sim_pose_schema_combo.addItem(
+            self.tr("Top-Down 6-Keypoint (topdown6)"), "topdown6"
+        )
+        form.addRow(self.tr("Mouse Pose Schema:"), self.sim_pose_schema_combo)
 
         self.sim_arena_combo = QtWidgets.QComboBox()
         for a in MOUSE_ARENAS:
@@ -317,6 +357,17 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
         for hs in MOUSE_HEADSTAGES:
             self.sim_headstage_combo.addItem(hs, hs)
         form.addRow(self.tr("Mouse Headstage:"), self.sim_headstage_combo)
+
+        self.mouse_count_spin = QtWidgets.QSpinBox()
+        self.mouse_count_spin.setRange(1, 6)
+        self.mouse_count_spin.setValue(2)
+        form.addRow(self.tr("Mouse Subject Count:"), self.mouse_count_spin)
+
+        self.mouse_body_scale_spin = QtWidgets.QDoubleSpinBox()
+        self.mouse_body_scale_spin.setRange(0.75, 1.35)
+        self.mouse_body_scale_spin.setSingleStep(0.05)
+        self.mouse_body_scale_spin.setValue(1.0)
+        form.addRow(self.tr("Mouse Body Scale:"), self.mouse_body_scale_spin)
 
         self.fly_count_spin = QtWidgets.QSpinBox()
         self.fly_count_spin.setRange(1, 6)
@@ -355,6 +406,13 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
             self.tr("Composite simulated subjects onto extracted real arena background")
         )
         form.addRow(self.composite_bg_chk)
+
+        self.export_coco_chk = QtWidgets.QCheckBox(
+            self.tr(
+                "Export COCO Keypoints / Seg dataset (for Keypoint R-CNN && DINOv3)"
+            )
+        )
+        form.addRow(self.export_coco_chk)
 
         real_lbl_row = QtWidgets.QHBoxLayout()
         self.real_labeled_edit = QtWidgets.QLineEdit()
@@ -462,6 +520,17 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
         self.iterations_spin.setRange(1, 10)
         self.iterations_spin.setValue(2)
 
+        self.train_model_combo = QtWidgets.QComboBox()
+        self.train_model_combo.addItem(
+            self.tr("YOLO (Body-Part Seg / Pose / Detect)"), "yolo"
+        )
+        self.train_model_combo.addItem(
+            self.tr("DINOv3 KPSEG (Dense Keypoint Pose)"), "dino_kpseg"
+        )
+        self.train_model_combo.addItem(
+            self.tr("Keypoint R-CNN (COCO Pose Estimation)"), "keypoint_rcnn"
+        )
+
         self.weights_edit = QtWidgets.QLineEdit()
         self.weights_edit.setPlaceholderText(
             self.tr("Auto (task base weights on Iter 1, previous best.pt on Iter 2+)")
@@ -471,7 +540,9 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
 
         self.gt_eval_edit = QtWidgets.QLineEdit()
         self.gt_eval_edit.setPlaceholderText(
-            self.tr("Optional labeled validation LabelMe folder for supervised mIoU/F1")
+            self.tr(
+                "Optional labeled validation LabelMe folder for supervised mIoU/F1/OKS"
+            )
         )
         gt_browse = QtWidgets.QPushButton(self.tr("Browse…"))
         gt_browse.clicked.connect(self._on_browse_gt_dir)
@@ -491,29 +562,32 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
         grid.addWidget(QtWidgets.QLabel(self.tr("Accelerator:")), 0, 4)
         grid.addWidget(self.gpu_combo, 0, 5)
 
-        grid.addWidget(QtWidgets.QLabel(self.tr("Epochs:")), 1, 0)
-        grid.addWidget(self.epochs_spin, 1, 1)
-        grid.addWidget(QtWidgets.QLabel(self.tr("Image Size:")), 1, 2)
-        grid.addWidget(self.imgsz_spin, 1, 3)
-        grid.addWidget(QtWidgets.QLabel(self.tr("Eval Conf:")), 1, 4)
-        grid.addWidget(self.conf_spin, 1, 5)
+        grid.addWidget(QtWidgets.QLabel(self.tr("Model Family:")), 1, 0)
+        grid.addWidget(self.train_model_combo, 1, 1, 1, 2)
+        grid.addWidget(QtWidgets.QLabel(self.tr("Loop Iterations:")), 1, 3)
+        grid.addWidget(self.iterations_spin, 1, 4, 1, 2)
 
-        grid.addWidget(QtWidgets.QLabel(self.tr("Init / Fine-Tune Weights:")), 2, 0)
+        grid.addWidget(QtWidgets.QLabel(self.tr("Epochs:")), 2, 0)
+        grid.addWidget(self.epochs_spin, 2, 1)
+        grid.addWidget(QtWidgets.QLabel(self.tr("Image Size:")), 2, 2)
+        grid.addWidget(self.imgsz_spin, 2, 3)
+        grid.addWidget(QtWidgets.QLabel(self.tr("Eval Conf:")), 2, 4)
+        grid.addWidget(self.conf_spin, 2, 5)
+
+        grid.addWidget(QtWidgets.QLabel(self.tr("Init / Fine-Tune Weights:")), 3, 0)
         w_box = QtWidgets.QHBoxLayout()
         w_box.addWidget(self.weights_edit, 1)
         w_box.addWidget(w_browse)
-        grid.addLayout(w_box, 2, 1, 1, 3)
-        grid.addWidget(QtWidgets.QLabel(self.tr("Loop Iterations:")), 2, 4)
-        grid.addWidget(self.iterations_spin, 2, 5)
+        grid.addLayout(w_box, 3, 1, 1, 5)
 
-        grid.addWidget(QtWidgets.QLabel(self.tr("Optional GT Val Folder:")), 3, 0)
+        grid.addWidget(QtWidgets.QLabel(self.tr("Optional GT Val Folder:")), 4, 0)
         gt_box = QtWidgets.QHBoxLayout()
         gt_box.addWidget(self.gt_eval_edit, 1)
         gt_box.addWidget(gt_browse)
-        grid.addLayout(gt_box, 3, 1, 1, 5)
+        grid.addLayout(gt_box, 4, 1, 1, 5)
 
-        grid.addWidget(self.auto_adjust_chk, 4, 0, 1, 3)
-        grid.addWidget(self.keep_runtime_chk, 4, 3, 1, 3)
+        grid.addWidget(self.auto_adjust_chk, 5, 0, 1, 3)
+        grid.addWidget(self.keep_runtime_chk, 5, 3, 1, 3)
 
         run_row = QtWidgets.QHBoxLayout()
         self.run_single_btn = QtWidgets.QPushButton(
@@ -529,7 +603,7 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
         self._action_buttons.extend([self.run_single_btn, self.run_loop_btn])
         run_row.addWidget(self.run_single_btn, 1)
         run_row.addWidget(self.run_loop_btn, 1)
-        grid.addLayout(run_row, 5, 0, 1, 6)
+        grid.addLayout(run_row, 6, 0, 1, 6)
         layout.addWidget(ctrl_box)
 
         # Live monitor chart + log split
@@ -779,9 +853,13 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
         for cp in coats:
             self.sim_coat_combo.addItem(cp, cp)
 
+        is_mouse = (not is_fly) and (not is_rat)
         self.sim_coat_combo.setEnabled(not is_fly)
-        self.sim_occluder_combo.setEnabled((not is_fly) and (not is_rat))
-        self.sim_headstage_combo.setEnabled((not is_fly) and (not is_rat))
+        self.sim_occluder_combo.setEnabled(is_mouse)
+        self.sim_headstage_combo.setEnabled(is_mouse)
+        self.sim_pose_schema_combo.setEnabled(is_mouse)
+        self.mouse_count_spin.setEnabled(is_mouse)
+        self.mouse_body_scale_spin.setEnabled(is_mouse)
         self.fly_count_spin.setEnabled(is_fly)
 
         self.scenarios_list.clear()
@@ -834,6 +912,7 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
             species=species,
             task=str(self.sim_task_combo.currentData() or "yolo_seg"),
             export_level=str(self.sim_level_combo.currentData() or "instances"),
+            pose_schema=str(self.sim_pose_schema_combo.currentData() or "mouse13"),
             arena=str(
                 self.sim_arena_combo.currentData()
                 or ("treadmill" if species == "rat" else "open_field")
@@ -846,6 +925,8 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
             coat_pair=coat_val,
             occluder=str(self.sim_occluder_combo.currentData() or "none"),
             headstage=str(self.sim_headstage_combo.currentData() or "none"),
+            mouse_subject_count=int(self.mouse_count_spin.value()),
+            mouse_body_scale=float(self.mouse_body_scale_spin.value()),
             scenarios=selected_scens,
             frames_per_scenario=int(self.frames_per_scen_spin.value()),
             width=width,
@@ -856,6 +937,7 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
             composite_on_real_background=bool(self.composite_bg_chk.isChecked()),
             domain_randomization=float(self.dr_spin.value()),
             real_labeled_dir=self.real_labeled_edit.text().strip() or None,
+            export_coco=bool(self.export_coco_chk.isChecked()),
             fly_subject_count=int(self.fly_count_spin.value()),
             rat_coat=coat_val if species == "rat" else "black_hooded",
             allow_fallback=bool(self.allow_fallback_chk.isChecked()),
@@ -872,6 +954,7 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
         for combo, val in (
             (self.sim_task_combo, cfg.task),
             (self.sim_level_combo, cfg.export_level),
+            (self.sim_pose_schema_combo, cfg.pose_schema),
             (self.sim_arena_combo, cfg.arena),
             (self.sim_camera_combo, cfg.camera_view),
             (self.sim_lighting_combo, cfg.lighting),
@@ -886,12 +969,16 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
             if c_idx >= 0:
                 combo.setCurrentIndex(c_idx)
 
+        if cfg.mouse_subject_count is not None:
+            self.mouse_count_spin.setValue(max(1, min(6, int(cfg.mouse_subject_count))))
+        self.mouse_body_scale_spin.setValue(float(cfg.mouse_body_scale or 1.0))
         self.frames_per_scen_spin.setValue(int(cfg.frames_per_scenario))
         self.sim_seed_spin.setValue(int(cfg.seed))
         self.match_photo_chk.setChecked(bool(cfg.match_example_photometry))
         self.photo_strength_spin.setValue(float(cfg.photometry_strength))
         self.dr_spin.setValue(float(cfg.domain_randomization))
         self.composite_bg_chk.setChecked(bool(cfg.composite_on_real_background))
+        self.export_coco_chk.setChecked(bool(cfg.export_coco))
         self.fly_count_spin.setValue(int(cfg.fly_subject_count))
         self.real_labeled_edit.setText(str(cfg.real_labeled_dir or ""))
         self.allow_fallback_chk.setChecked(bool(cfg.allow_fallback))
@@ -906,9 +993,10 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
             lines = [
                 f"Species: {prof.species} (confidence {prof.species_confidence:.2f})",
                 f"Resolution / FPS: {prof.width}x{prof.height} @ {prof.fps:.1f} fps ({prof.total_frames} frames)",
+                f"Sampling: {prof.sampling_strategy} ({prof.sampled_frames} sampled frame(s))",
                 f"Arena: {prof.recommended_arena} | Camera: {prof.recommended_camera_view}",
                 f"Lighting: {prof.recommended_lighting} (luma={prof.mean_luminance:.1f}, grayscale={prof.is_grayscale})",
-                f"Subject Coat: {prof.recommended_coat_pair} | Est. Subjects: {prof.estimated_subject_count}",
+                f"Subject Coat: {prof.recommended_coat_pair} | Est. Subjects: {prof.estimated_subject_count} | Body Scale: {prof.estimated_body_scale:.2f} | Activity: {prof.estimated_motion_activity}",
                 f"Occluder: {prof.recommended_occluder} | Headstage: {prof.recommended_headstage}",
                 f"Scenarios: {', '.join(prof.recommended_scenarios)}",
                 "",
@@ -935,6 +1023,8 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
             ds = it.get("dataset") or {}
             ev = it.get("evaluation") or {}
             val_m = ev.get("val_mask_map50")
+            if val_m is None:
+                val_m = ev.get("val_pose_map50")
             if val_m is None:
                 val_m = ev.get("val_box_map50")
             delta = it.get("score_delta_vs_prev")
@@ -970,12 +1060,25 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
 
     def _render_advisor_for_iteration(self, it: dict[str, Any]) -> None:
         adj = it.get("adjustment") or {}
+        ev = it.get("evaluation") or {}
         lines = [
-            f"Iteration {it.get('iteration')} | Status: {it.get('status')}",
+            f"Iteration {it.get('iteration')} | Model: {it.get('train_model') or 'yolo'} | Status: {it.get('status')}",
             f"Checkpoint: {it.get('best_weights_path') or '—'}",
-            "",
-            "Diagnosis:",
         ]
+        if ev.get("keypoint_completeness") is not None:
+            kp_line = (
+                f"Pose Landmarks: completeness={float(ev['keypoint_completeness']) * 100:.1f}%, "
+                f"mean_kps/inst={float(ev.get('mean_keypoints_per_instance') or 0.0):.2f}"
+            )
+            if ev.get("supervised_oks") is not None:
+                kp_line += f", OKS={float(ev['supervised_oks']):.3f}, PCK={float(ev.get('supervised_pck') or 0.0) * 100:.1f}%"
+            lines.append(kp_line)
+        if ev.get("body_part_completeness") is not None:
+            lines.append(
+                f"Body-Part Coverage: completeness={float(ev['body_part_completeness']) * 100:.1f}% "
+                f"| parts={ev.get('per_part_coverage', {})}"
+            )
+        lines.extend(["", "Diagnosis:"])
         for d in adj.get("diagnosis") or ["(none)"]:
             lines.append(f"  - {d}")
         lines.append("")
@@ -1071,16 +1174,25 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
         hint = str(self.species_hint_combo.currentData() or "auto")
         task = str(self.sim_task_combo.currentData() or "yolo_seg")
         level = str(self.sim_level_combo.currentData() or "instances")
+        pose_schema = str(self.sim_pose_schema_combo.currentData() or "mouse13")
         frames = int(self.frames_per_scen_spin.value())
+        sampling_strategy = str(self.sampling_strategy_combo.currentData() or "diverse")
+        samples_per_video = int(self.samples_per_video_spin.value())
+        export_coco = bool(self.export_coco_chk.isChecked())
 
         def _work(log_callback, progress_callback, cancel_event):
-            progress_callback(25, "Profiling example videos…")
+            progress_callback(25, "Sampling && profiling example videos…")
             return self._service.analyze_videos(
                 videos,
                 species_hint=hint,
                 task=task,
                 export_level=level,
+                pose_schema=pose_schema,
                 frames_per_scenario=frames,
+                max_samples_per_video=samples_per_video,
+                sampling_strategy=sampling_strategy,
+                save_sampled_frames=True,
+                export_coco=export_coco or (task == "yolo_pose"),
                 log_callback=log_callback,
             )
 
@@ -1117,6 +1229,7 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
         self._service.update_sim_config(cfg)
         train_backend = str(self.train_backend_combo.currentData() or "colab")
         colab_backend = str(self.colab_backend_combo.currentData() or "auto")
+        train_model = str(self.train_model_combo.currentData() or "yolo")
         gpu = str(self.gpu_combo.currentData() or "T4")
         epochs = int(self.epochs_spin.value())
         imgsz = int(self.imgsz_spin.value())
@@ -1135,6 +1248,7 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
                 colab_backend=colab_backend,
                 accelerator=gpu,
                 keep_runtime=keep_rt,
+                model=train_model,
                 weights=weights,
                 epochs=epochs,
                 imgsz=imgsz,
