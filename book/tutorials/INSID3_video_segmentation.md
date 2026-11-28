@@ -3,8 +3,21 @@
 INSID3 Video is a training-free DINOv3 segmentation backend for videos inspired
 by [INSID3: Training-Free In-Context Segmentation with DINOv3](https://arxiv.org/abs/2603.28480).
 It uses one manually labeled polygon frame as an in-context reference, then
-segments each target frame with DINO feature matching, positional debiasing,
+segments each target frame independently with DINO feature matching, positional debiasing,
 patch clustering, and cluster aggregation.
+
+```{figure} ../images/showcase/mouse083_tracking_hero.png
+---
+name: insid3-segmentation-preview
+alt: Clean multi-animal instance segmentation polygons on a mouse home-cage frame
+width: 88%
+---
+INSID3 propagates polygon masks from a single reference frame without a segmentation decoder and writes compact predictions to `*_annotations.ndjson`.
+```
+
+```{tip}
+**When to try INSID3 vs. Cutie / SAM3:** Because INSID3 infers each frame from your reference prototype rather than relying solely on sequential frame-to-frame memory, it is especially resilient against permanent error accumulation after sudden visual glitches.
+```
 
 ## Requirements
 

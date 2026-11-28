@@ -4,59 +4,68 @@
 format: jb-book
 root: content/README
 parts:
-  - caption: Getting Started
+  - caption: Start Here
     chapters:
-    - file: content/introduction
-    - file: content/high_level_overview
-    - file: content/how_to_install
-    - file: content/video_preparation
-    - file: content/downsample_and_crop_videos
-    - file: content/extract_frames
-    - file: content/labelling_images
-    - file: content/labeling_instances_under_the_hood
-    - file: content/tracking_with_Cutie
-    - file: content/video_depth_anything
-    - file: content/model_training
-    - file: content/combining_models
-    - file: content/Annolid_on_Google_Colab
-    - file: content/Expert_mode_CLI_tools
+      - file: content/introduction
+      - file: content/high_level_overview
+      - file: content/how_to_install
+      - file: content/quick_reference_cheatsheet
 
+  - caption: Prepare Videos & Annotate
+    chapters:
+      - file: content/video_preparation
+      - file: content/downsample_and_crop_videos
+      - file: content/extract_frames
+      - file: content/labelling_images
+      - file: content/labeling_instances_under_the_hood
 
-  - caption: Tutorials
+  - caption: Tracking, Segmentation & Pose
+    chapters:
+      - file: tutorials/mouse083_resident_intruder_showcase
+      - file: content/tracking_with_Cutie
+      - file: tutorials/SAM3_video_tracking
+      - file: tutorials/DINOv3_keypoint_tracking
+      - file: tutorials/Point_tracking_tapnext_cowtracker
+      - file: tutorials/INSID3_video_segmentation
+      - file: tutorials/Pose_estimation_and_interop
+      - file: content/video_depth_anything
+
+  - caption: Behavior, Zones & Analysis
     chapters:
       - file: tutorials/Place_preference
       - file: tutorials/Behavior_classification
       - file: tutorials/Freezing_and motion_assays
-      - file: tutorials/DINOv3_keypoint_tracking
-      - file: tutorials/Downsample_video_batch_overrides
-
-    # - file: tutorials/Annolid_on_Detectron2_Tutorial_1_Introduction_to_Detectron2
-    # - file: tutorials/Annolid_on_Detectron2_Tutorial_2_Train_a_Model
-    # - file: tutorials/Annolid_on_Detectron2_Tutorial_3_Evaluate_our_model
-    # - file: tutorials/Annolid_on_Detectron2_Tutorial_4_Running_inference
-    # - file: tutorials/Annolid_on_Detectron2_Tutorial_full
-    # - file: tutorials/Annolid_post_processing_distances
-  - caption: Post hoc analysis methods
-    chapters:
       - file: tutorials/Calculate_distances_between_instances
+      - file: tutorials/Frame_search_and_identity_repair
+      - file: tutorials/Reporting_and_track_qc
 
-  - caption: Agent and CLI workflows
+  - caption: Train Models & Scale Up
+    chapters:
+      - file: content/model_training
+      - file: content/combining_models
+      - file: content/Annolid_on_Google_Colab
+      - file: tutorials/Downsample_video_batch_overrides
+      - file: tutorials/Realtime_and_multicamera
+
+  - caption: Microscopy & 3D Digital Twins
+    chapters:
+      - file: tutorials/Large_images_and_brain_3d
+      - file: tutorials/Simulation_3d_digital_twins
+
+  - caption: Automation, CLI & Annolid Bot
     chapters:
       - file: content/prediction_review_agent
+      - file: content/Expert_mode_CLI_tools
 
-  - caption: Annolid libraries
+  - caption: Resources & Community
     chapters:
-    - file: content/annolid_zoo
-
-  - caption: Annolid on Youtube
-    chapters:
-    - url: https://www.youtube.com/@annolid/videos
-
-
-  - caption: Community
-    chapters:
-    - file: content/get_in_touch
-    - file: content/cite_annolid
-    - file: content/work_based_on_annolid
-    - file: content/contributing
-    - file: content/licence
+      - file: content/annolid_zoo
+      - url: https://www.youtube.com/@annolid/videos
+        title: Annolid on YouTube
+      - url: https://annolid.com/portal/
+        title: Annolid Docs Portal
+      - file: content/get_in_touch
+      - file: content/cite_annolid
+      - file: content/work_based_on_annolid
+      - file: content/contributing
+      - file: content/licence

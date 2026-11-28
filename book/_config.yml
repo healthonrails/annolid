@@ -1,14 +1,15 @@
 # Book settings
 # Learn more at https://jupyterbook.org/customize/config.html
 
-title: Annolid Start Here
+title: The Annolid Book
 author: Chen Yang, Jeremy Forest, Matthew Einhorn, Thomas Cleland
-logo: images/cpl_logo.png
+logo: images/annolid_logo.png
+copyright: "2020–2026 Computational Physiology Laboratory · Annolid Contributors"
 
 # Force re-execution of notebooks on each build.
 # See https://jupyterbook.org/content/execute.html
 execute:
-  execute_notebooks: 'off' #force
+  execute_notebooks: 'off'
 
 # Build only pages listed in _toc.yml and ignore local artifacts.
 only_build_toc_files: true
@@ -18,24 +19,29 @@ latex:
   latex_documents:
     targetname: book.tex
 
-# Add a bibtex file so that we can create citations
-# bibtex_bibfiles:
-#   - references.bib
-
 # Information about where the book exists on the web
 repository:
-  url: https://github.com/healthonrails/annolid/  # Online location of your book
-  path_to_book: book # docs  # Optional path to your book, relative to the repository root
-  branch: main  # Which branch of the repository should be used when creating links (optional)
+  url: https://github.com/healthonrails/annolid
+  path_to_book: book
+  branch: main
 
-# Add GitHub buttons to your book
-# See https://jupyterbook.org/customize/config.html#add-a-link-to-your-repository
+# HTML presentation and GitHub buttons
 html:
+  favicon: images/annolid_logo.png
+  home_page_in_navbar: true
   use_issues_button: true
   use_repository_button: true
+  use_edit_page_button: true
+  extra_footer: |
+    <p>
+      Looking for the full reference portal? Visit
+      <a href="https://annolid.com/portal/">Annolid Docs Portal</a> or
+      <a href="https://annolid.com/">annolid.com</a>.
+    </p>
 
 sphinx:
   config:
+    html_show_copyright: true
     exclude_patterns:
       - "_build"
       - "healthonrails.github.io"

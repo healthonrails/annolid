@@ -1,50 +1,126 @@
-# Annolid: Start Here
+# The Annolid Book
 
-> Canonical docs now live in the Annolid Docs Portal:
-> <https://annolid.com/>
+:::::{container} ann-book-hero
+<span class="ann-book-kicker">Interactive Guide · Screenshots · Animations · Real Lab Walkthroughs</span>
+
+<div class="ann-hero-title">Annotate, track, and quantify animal behavior — from raw video to publication-ready figures.</div>
+
+**Annolid** combines a desktop annotation GUI (`annolid`), a reproducible CLI (`annolid-run`), foundation-model tracking (Cutie, SAM3, DINOv3, INSID3, TAPNext, CoWTracker, YOLO), automated Track QC, behavior ethograms, spatial zones, large-TIFF / Brain 3D reconstruction, and offline 3D digital animal simulations in one unified toolkit.
+
+::::{container} ann-cta-row
+[Install Annolid in 2 Minutes →](how_to_install.md)
+[Featured Walkthrough (mouse083)](../tutorials/mouse083_resident_intruder_showcase.md)
+[Track From One Frame](tracking_with_Cutie.md)
+[Quick Reference Cheat Sheet](quick_reference_cheatsheet.md)
+[Docs Reference Portal](https://annolid.com/portal/)
+::::
+:::::
 
 [![Annolid CI](https://github.com/healthonrails/annolid/actions/workflows/CI.yml/badge.svg)](https://github.com/healthonrails/annolid/actions/workflows/CI.yml)
 [![Release](https://github.com/healthonrails/annolid/actions/workflows/release.yml/badge.svg)](https://github.com/healthonrails/annolid/actions/workflows/release.yml)
 [![Publish to PyPI](https://github.com/healthonrails/annolid/actions/workflows/annolid-publish.yml/badge.svg)](https://github.com/healthonrails/annolid/actions/workflows/annolid-publish.yml)
 
-Annolid is a practical toolkit for annotation, segmentation, tracking, and behavior analysis in research videos.
-This book remains available as a compatibility layer and curated walkthrough collection.
-For the latest, unified user docs, use the Docs Portal.
+## See Annolid in Action
 
-## Start Here
+:::::{container} ann-gallery
 
-1. [Open the Docs Portal](https://annolid.com/)
-2. [Install Annolid](https://annolid.com/portal/installation/)
-3. [Run the video-first workflow](https://annolid.com/portal/workflows/)
-4. [Explore tutorials](https://annolid.com/portal/tutorials/)
-5. Use this book for legacy chapter-style walkthroughs when needed.
+::::{container} ann-card
+![Animated multi-animal polygon, 14-keypoint skeleton, and behavior tracking demo on mouse083_task1_annotator1](../images/showcase/mouse083_tracking_demo.gif)
 
-`extract_frames.md` remains available for workflows where frame sampling is preferred, but it is optional for standard video-first labeling.
+:::{container} ann-card-body
+<div class="ann-card-title">Multi-Animal Tracking &amp; 14 Keypoints</div>
 
-## Tutorials and Use Cases
+Follow instance polygons, anatomical skeletons, and live social states across 4,881 frames of real home-cage video.
 
-- Place preference analysis
-- Behavior classification
-- Freezing and motion assays
-- DINOv3 keypoint tracking
-- Post hoc distance analysis
+[Walk through the mouse083 assay →](../tutorials/mouse083_resident_intruder_showcase.md)
+:::
+::::
 
-## CLI and Agent Workflows
+::::{container} ann-card
+![Annolid desktop GUI displaying polygons, keypoints, Flags dock, and Label Instances](../images/showcase/mouse083_gui_workspace.png)
 
-- [Expert mode CLI tools](Expert_mode_CLI_tools.md)
-- [Prediction review agent workflow](prediction_review_agent.md)
+:::{container} ann-card-body
+<div class="ann-card-title">Desktop GUI for Polygons, Keypoints &amp; Flags</div>
 
-## Learn More
+Click once with SAM AI-Polygons, scrub the behavior timeline, and inspect synchronized docks in one dark-mode Qt app.
 
-- [High-level overview](high_level_overview.md)
-- [Model combinations](combining_models.md)
-- [Annolid Zoo](annolid_zoo.md)
-- [Video Depth Anything](video_depth_anything.md)
+[Learn fast GUI annotation →](labelling_images.md)
+:::
+::::
 
-## Community and Citation
+::::{container} ann-card
+![Ethogram timeline raster, inter-animal proximity curve, arena trajectories, and behavior time budget](../images/showcase/mouse083_ethogram_kinematics.png)
 
-- [Get in touch](get_in_touch.md)
-- [Contributing](contributing.md)
-- [Work based on Annolid](work_based_on_annolid.md)
-- [Cite Annolid](cite_annolid.md)
-- [License](licence.md)
+:::{container} ann-card-body
+<div class="ann-card-title">Ethograms, Zones, Track QC &amp; HTML5 Reports</div>
+
+Automatically flag occlusion gaps, compute zone occupancy and freezing bouts, and export self-contained HTML5/SVG reports.
+
+[Explore Track QC &amp; Reporting →](../tutorials/Reporting_and_track_qc.md)
+:::
+::::
+
+::::{container} ann-card
+![Offline Three.js 3D Two-Mouse simulation in Fly-Brain LIF Connectome mode](../images/showcase/sim_fly_brain_connectome.png)
+
+:::{container} ann-card-body
+<div class="ann-card-title">Offline 3D Digital Twins &amp; Sim-to-Real</div>
+
+Run 10 Two-Mouse 3D arenas, Fly-Brain LIF spiking circuits, Rat NCAP spinal locomotion, and zero-label Sim-to-Real training.
+
+[Explore 3D Simulations →](../tutorials/Simulation_3d_digital_twins.md)
+:::
+::::
+
+:::::
+
+## Choose Your Path
+
+:::::{container} ann-path-grid
+
+::::{container} ann-path-card
+**1. First-Time User (No Training Needed)**
+
+Install Annolid, open a short video directly, outline your animals on frame 0 with AI-Polygons, and track the entire clip with Cutie or SAM3.
+
+[Install](how_to_install.md) · [Label 1 Frame](labelling_images.md) · [Track with Cutie](tracking_with_Cutie.md)
+::::
+
+::::{container} ann-path-card ann-path-card--warm
+**2. Behavior, Pose & Quantitative Analysis**
+
+Score ethograms on the timeline, draw spatial zones, interoperate with DeepLabCut/SLEAP, audit with Track QC, and export HTML5 reports.
+
+[Zones](../tutorials/Place_preference.md) · [Pose &amp; DLC/SLEAP](../tutorials/Pose_estimation_and_interop.md) · [Track QC &amp; Reports](../tutorials/Reporting_and_track_qc.md)
+::::
+
+::::{container} ann-path-card
+**3. Cohort Scale, Live Cameras & 3D Twins**
+
+Fine-tune YOLO11/YOLO26 on Colab, run wireless multi-camera detection, search hours of video with EmbeddingGemma 2, or bootstrap from 3D twins.
+
+[Train YOLO](model_training.md) · [Live Cameras](../tutorials/Realtime_and_multicamera.md) · [3D Twins &amp; Sim-to-Real](../tutorials/Simulation_3d_digital_twins.md)
+::::
+
+:::::
+
+## How This Book Is Organized
+
+| Part | What You Will Learn | Recommended Starting Chapter |
+| --- | --- | --- |
+| **Start Here** | What Annolid does, how the pipeline fits together, fast installation, and a bookmarkable lab-bench cheat sheet. | [Introduction](introduction.md) · [Installation](how_to_install.md) · [Cheat Sheet](quick_reference_cheatsheet.md) |
+| **Prepare Videos & Annotate** | Batch downsample & crop folders, label polygons/keypoints with SAM clicks or text prompts, and name instances cleanly. | [Downsample & Crop](downsample_and_crop_videos.md) · [Labeling Instances](labelling_images.md) |
+| **Tracking, Segmentation & Pose** | Follow a real social assay (`mouse083`), track with Cutie, SAM3, DINOv3, TAPNext, CoWTracker, INSID3, Pose Workbench, and Video Depth Anything. | [mouse083 Walkthrough](../tutorials/mouse083_resident_intruder_showcase.md) · [Pose & DLC/SLEAP](../tutorials/Pose_estimation_and_interop.md) |
+| **Behavior, Zones & Analysis** | Run place preference, ethogram scoring, freezing/optical flow, distances, semantic frame search, Identity Governor, Track QC, IRR, and HTML5 reports. | [Track QC & Reports](../tutorials/Reporting_and_track_qc.md) · [Frame Search & Identity Repair](../tutorials/Frame_search_and_identity_repair.md) |
+| **Train Models & Scale Up** | Train YOLO11/YOLO26/YOLOE, combine models, run Google Colab GPUs, batch-downsample folders, and deploy real-time multi-camera pipelines. | [Model Training](model_training.md) · [Real-Time & Multi-Camera](../tutorials/Realtime_and_multicamera.md) |
+| **Microscopy & 3D Digital Twins** | View gigapixel TIFF + Illustrator atlas overlays, reconstruct Brain 3D coronal planes, and explore offline 3D animal twins & Sim-to-Real Studio. | [Large TIFF & Brain 3D](../tutorials/Large_images_and_brain_3d.md) · [3D Twins & Sim-to-Real](../tutorials/Simulation_3d_digital_twins.md) |
+| **Automation, CLI & Annolid Bot** | Use Annolid Bot slash commands (`/track`, `/qc`, `/stats`, `/report`, `/sim2real`), guided review loops, and `annolid-run` CLI automation. | [Annolid Bot & Guided Review](prediction_review_agent.md) · [CLI Reference](Expert_mode_CLI_tools.md) |
+| **Resources & Community** | ModelZoo datasets, YouTube tutorials, citation BibTeX, publications using Annolid, contributing, and license. | [ModelZoo](annolid_zoo.md) · [Cite Annolid](cite_annolid.md) |
+
+```{tip}
+**Quickest 60-second setup:** Install the lean GUI with `pip install "annolid[gui]"` (or run our [one-line installer](how_to_install.md)), launch `annolid`, and open a video directly — frame extraction is optional!
+```
+
+```{note}
+**Book vs. Docs Portal:** This book is designed for step-by-step, visual, chapter-style learning. For exhaustive CLI flags, API contracts, MCP/security references, and operational docs, visit the [Annolid Docs Portal](https://annolid.com/portal/).
+```

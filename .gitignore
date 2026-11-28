@@ -148,6 +148,7 @@ book/healthonrails.github.io/
 project.annolid.json
 skills.md
 *_agent.md
+!book/content/prediction_review_agent.md
 *MEDIAR
 *_plan.md
 *openvino*
