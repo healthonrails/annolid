@@ -76,11 +76,20 @@ Hierarchical body-part segmentation ground truth vs. Annolid predictions.
 
 Launch **`two_mice.html?fly_brain=1`** (or open the **Fly-Brain Connectome** example) to drive the 3D rig with a live **Leaky Integrate-and-Fire (LIF) spiking connectome** — complete with real-time spike raster, descending neuron activity bars (`DNp09` walk, `DNa02` steer, `MDN` moonwalk, `Pair1` freeze, `aDN1` groom), **Chrimson optogenetic triggers**, and **PAM/PPL1 dopaminergic Mushroom Body plasticity**:
 
+```{figure} ../images/showcase/sim_fly_brain_demo.gif
+---
+name: sim-fly-brain-gif
+alt: Animated Fly-Brain LIF Connectome mode switching live from Walk (DNp09) to Moonwalk (MDN) optogenetics
+width: 92%
+---
+Live LIF spiking connectome animation showing descending neuron bars and Chrimson optogenetic transitions (`DNp09` walk → `MDN` moonwalk) driving the 3D mouse rig.
+```
+
 :::::{container} ann-pair
 
 :::{figure} ../images/showcase/sim_fly_brain_connectome.png
 :alt: Three.js Two-Mouse simulation in Fly-Brain LIF Connectome mode with live spike raster and optogenetic controls
-Live LIF spike raster, descending neuron readout, and Chrimson optogenetic buttons.
+High-resolution view of the LIF spike raster, descending neuron readout, and Chrimson optogenetic buttons.
 :::
 
 :::{figure} ../images/showcase/sim_flybody_3d.png

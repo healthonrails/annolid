@@ -11,25 +11,98 @@ Annolid requires **Python 3.10+** (Python **3.11 or 3.12** is recommended for sh
 Looking for exhaustive installer flags, ONNX GPU troubleshooting, or air-gapped wheelhouse details? See the canonical [Installation Guide](https://annolid.com/portal/installation/), [One-Line Installer Choices](https://annolid.com/portal/one_line_install_choices/), and [uv Setup Guide](https://annolid.com/portal/install_with_uv/) on the Annolid Docs Portal.
 ```
 
-## Option 1 (Recommended): One-Line Installer
+## Quick Install (Pick Your Platform & Method)
 
-The one-line installer creates an isolated environment, validates CPU/GPU ONNX Runtime providers, and creates desktop **Launch** and **Update** shortcuts so you do not need to activate environments manually.
+::::{tab-set}
 
-### macOS & Linux
+:::{tab-item} macOS / Linux (One-Line)
+Recommended for most users — creates an isolated environment, checks GPU/ONNX acceleration, and creates desktop **Launch** and **Update** shortcuts:
 
 ```bash
+# Lean default GUI install (fastest)
 curl -sSL https://raw.githubusercontent.com/healthonrails/annolid/main/install.sh | bash
-```
 
-### Windows (PowerShell)
+# Full lab workstation profile (GUI + Cutie + SAM3 + training + 3D viewers)
+curl -sSL https://raw.githubusercontent.com/healthonrails/annolid/main/install.sh | bash -s -- --profile workstation
+
+# Non-interactive CPU baseline
+curl -sSL https://raw.githubusercontent.com/healthonrails/annolid/main/install.sh | bash -s -- --no-gpu --no-interactive
+```
+:::
+
+:::{tab-item} Windows (PowerShell)
+Run in PowerShell — creates an isolated environment plus double-click `Launch Annolid.cmd` and `Update Annolid.cmd` shortcuts:
 
 ```powershell
+# Lean default GUI install
 irm https://raw.githubusercontent.com/healthonrails/annolid/main/install.ps1 | iex
+
+# Non-interactive CPU baseline
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/healthonrails/annolid/main/install.ps1))) -NoGpu -NoInteractive
+```
+:::
+
+:::{tab-item} pip (PyPI)
+```bash
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install --upgrade pip
+pip install "annolid[gui]"
+annolid
 ```
 
-### Choose an Installer Profile
+Install optional ML runtimes anytime via `Settings → Runtime & Optional Packages…` or:
+```bash
+annolid-run runtime status
+annolid-run runtime install tracking sam3
+```
+:::
 
-By default, the installer sets up a fast, lean **`gui`** profile (optional ML/tracking packages install on demand the first time you use them). To pre-install heavier ML stacks upfront, pass `--profile`:
+:::{tab-item} uv (Developer Checkout)
+```bash
+git clone --recurse-submodules https://github.com/healthonrails/annolid.git
+cd annolid
+uv venv .venv --python 3.11
+source .venv/bin/activate
+uv pip install -e ".[gui]"
+```
+:::
+
+:::{tab-item} Conda
+```bash
+conda create -n annolid-env python=3.11
+conda activate annolid-env
+conda install -c conda-forge git ffmpeg
+git clone --recurse-submodules https://github.com/healthonrails/annolid.git
+cd annolid
+pip install -e ".[gui]"
+annolid
+```
+:::
+
+:::{tab-item} Air-Gapped / Offline
+```bash
+# 1. On an online machine matching OS/Python: export checksummed wheelhouse
+annolid-run runtime bundle --profile workstation --out ./annolid-wheelhouse
+
+# 2. On the offline lab machine: verify SHA256 manifest and install
+annolid-run runtime verify-bundle ./annolid-wheelhouse
+annolid-run runtime install --profile workstation --wheelhouse ./annolid-wheelhouse --offline
+```
+:::
+
+:::{tab-item} Docker (Linux X11)
+```bash
+cd annolid/docker
+docker build -t annolid .
+xhost +local:docker
+docker run -it -v /tmp/.X11-unix:/tmp/.X11-unix/ -e DISPLAY=$DISPLAY annolid
+```
+:::
+
+::::
+
+### Choose an Installer Profile
 
 | Profile | Included Capabilities | Best For |
 | --- | --- | --- |
@@ -37,24 +110,6 @@ By default, the installer sets up a fast, lean **`gui`** profile (optional ML/tr
 | `tracking` | GUI + `ml`, `tracking`, `cutie` | Single-frame video tracking & DINOv3 keypoints |
 | `workstation` | GUI + `ml`, `tracking`, `cutie`, `sam3`, `training`, `webengine`, `pdf` | Full lab analysis workstation + 3D viewers |
 | `full` | GUI + `all` extras | Every optional integration & Annolid Bot plugins |
-
-Example workstation install on macOS/Linux:
-
-```bash
-curl -sSL https://raw.githubusercontent.com/healthonrails/annolid/main/install.sh | bash -s -- --profile workstation
-```
-
-Non-interactive CPU baseline:
-
-```bash
-# macOS / Linux
-curl -sSL https://raw.githubusercontent.com/healthonrails/annolid/main/install.sh | bash -s -- --no-gpu --no-interactive
-```
-
-```powershell
-# Windows PowerShell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/healthonrails/annolid/main/install.ps1))) -NoGpu -NoInteractive
-```
 
 ### Launching & Updating Without the Terminal
 
@@ -65,72 +120,6 @@ After a one-line venv install, open the install folder and double-click:
 | **macOS** | `Launch Annolid.command` | `Update Annolid.command` |
 | **Windows** | `Launch Annolid.cmd` | `Update Annolid.cmd` |
 | **Linux** | `Launch Annolid.desktop` | `Update Annolid.desktop` |
-
-## Option 2: `pip` (Fastest PyPI Install)
-
-```bash
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install --upgrade pip
-pip install "annolid[gui]"
-annolid
-```
-
-Add optional capabilities anytime — either via `pip` (for example `pip install "annolid[gui,tracking,yolo,sam3]"`) or inside the GUI under **Settings → Runtime & Optional Packages…** or from the CLI:
-
-```bash
-annolid-run runtime status
-annolid-run runtime profiles
-annolid-run runtime install tracking sam3
-```
-
-## Option 3: Developer Setup with `uv`
-
-For fast, reproducible local checkouts and contributor workflows:
-
-```bash
-git clone --recurse-submodules https://github.com/healthonrails/annolid.git
-cd annolid
-uv venv .venv --python 3.11
-source .venv/bin/activate
-uv pip install -e ".[gui]"
-```
-
-## Option 4: Conda (With `conda-forge` FFmpeg)
-
-Conda is convenient when you want managed Python alongside `ffmpeg` and native codecs:
-
-```bash
-conda create -n annolid-env python=3.11
-conda activate annolid-env
-conda install -c conda-forge git ffmpeg
-git clone --recurse-submodules https://github.com/healthonrails/annolid.git
-cd annolid
-pip install -e ".[gui]"
-annolid
-```
-
-## Option 5: Air-Gapped / Offline Lab Workstations
-
-On an internet-connected machine matching your lab workstation's OS and Python version, export a SHA256-checksummed wheelhouse bundle, copy it over USB, and install offline:
-
-```bash
-# 1. Online machine
-annolid-run runtime bundle --profile workstation --out ./annolid-wheelhouse
-
-# 2. Offline lab machine
-annolid-run runtime verify-bundle ./annolid-wheelhouse
-annolid-run runtime install --profile workstation --wheelhouse ./annolid-wheelhouse --offline
-```
-
-## Option 6: Docker (Linux X11 Forwarding)
-
-```bash
-cd annolid/docker
-docker build -t annolid .
-xhost +local:docker
-docker run -it -v /tmp/.X11-unix:/tmp/.X11-unix/ -e DISPLAY=$DISPLAY annolid
-```
 
 ## Verify Your Installation (30-Second Check)
 

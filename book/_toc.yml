@@ -10,6 +10,7 @@ parts:
       - file: content/high_level_overview
       - file: content/how_to_install
       - file: content/quick_reference_cheatsheet
+      - file: content/troubleshooting_and_faq
 
   - caption: Prepare Videos & Annotate
     chapters:
@@ -18,12 +19,15 @@ parts:
       - file: content/extract_frames
       - file: content/labelling_images
       - file: content/labeling_instances_under_the_hood
+      - file: tutorials/GUI_power_tips_and_editing
 
   - caption: Tracking, Segmentation & Pose
     chapters:
       - file: tutorials/mouse083_resident_intruder_showcase
       - file: content/tracking_with_Cutie
       - file: tutorials/SAM3_video_tracking
+      - file: tutorials/Segment_based_batch_tracking
+      - file: tutorials/Body_part_segmentation
       - file: tutorials/DINOv3_keypoint_tracking
       - file: tutorials/Point_tracking_tapnext_cowtracker
       - file: tutorials/INSID3_video_segmentation
@@ -34,6 +38,7 @@ parts:
     chapters:
       - file: tutorials/Place_preference
       - file: tutorials/Behavior_classification
+      - file: tutorials/TCN_behavior_classification
       - file: tutorials/Freezing_and motion_assays
       - file: tutorials/Calculate_distances_between_instances
       - file: tutorials/Frame_search_and_identity_repair
@@ -43,6 +48,7 @@ parts:
     chapters:
       - file: content/model_training
       - file: content/combining_models
+      - file: tutorials/COCO_and_data_formats
       - file: content/Annolid_on_Google_Colab
       - file: tutorials/Downsample_video_batch_overrides
       - file: tutorials/Realtime_and_multicamera
@@ -55,6 +61,7 @@ parts:
   - caption: Automation, CLI & Annolid Bot
     chapters:
       - file: content/prediction_review_agent
+      - file: tutorials/Integrations_mcp_cloud_memory
       - file: content/Expert_mode_CLI_tools
 
   - caption: Resources & Community

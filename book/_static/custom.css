@@ -345,6 +345,42 @@ html[data-theme="dark"] .ann-book-kicker {
   color: #7ee3e0;
 }
 
+/* Harmonize sphinx-design tabs and dropdowns with Annolid teal branding */
+.sd-tab-set > input:checked + label {
+  border-color: var(--ann-teal) !important;
+  color: var(--ann-teal-dark) !important;
+  font-weight: 700;
+}
+
+.sd-tab-set > label:hover {
+  color: var(--ann-teal) !important;
+}
+
+.sd-dropdown {
+  border-radius: 12px !important;
+  border-color: var(--ann-line) !important;
+  overflow: hidden;
+  box-shadow: 0 4px 14px rgba(15, 76, 88, 0.05);
+}
+
+.sd-dropdown .sd-summary-title {
+  font-weight: 700;
+  color: var(--ann-ink);
+}
+
+html[data-theme="dark"] .sd-tab-set > input:checked + label {
+  color: #5cd6d2 !important;
+  border-color: #5cd6d2 !important;
+}
+
+html[data-theme="dark"] .sd-dropdown {
+  border-color: #294c58 !important;
+}
+
+html[data-theme="dark"] .sd-dropdown .sd-summary-title {
+  color: #e8f5f8;
+}
+
 /* Responsive breakpoints */
 @media (max-width: 960px) {
   .ann-stats {
