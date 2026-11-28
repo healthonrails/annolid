@@ -1,0 +1,238 @@
+"""Import-light `annolid-run` model plugin for Annolid FastPose."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from annolid.engine.registry import ModelPluginBase, register_model
+from annolid.utils.runs import allocate_run_dir, shared_runs_root
+
+
+@register_model
+class FastPosePlugin(ModelPluginBase):
+    name = "fast_pose"
+    description = (
+        "Annolid FastPose: single-pass sub-pixel pose estimation (SimCC/DSNT + "
+        "single-stage CenterPose) with fused PyTorch & ONNX Runtime inference."
+    )
+    required_capabilities = ("ml",)
+    train_required_capabilities = ("training",)
+
+    def add_train_args(self, parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "--data",
+            required=True,
+            help="Pose dataset path (LabelMe dir, SLEAP .slp/.h5, DLC CSV/H5, or COCO JSON).",
+        )
+        parser.add_argument(
+            "--pose-schema",
+            default=None,
+            help="Optional PoseSchema JSON/YAML (auto-discovered by default).",
+        )
+        parser.add_argument(
+            "--output",
+            "-o",
+            default=None,
+            help="Output directory for checkpoints, pose_schema.json, and ONNX export.",
+        )
+        parser.add_argument(
+            "--runs-root", default=None, help="Shared runs root directory."
+        )
+        parser.add_argument(
+            "--run-name", default=None, help="Optional run folder name."
+        )
+        parser.add_argument(
+            "--variant",
+            choices=("nano", "small", "base"),
+            default="small",
+            help="Backbone size preset (default: small).",
+        )
+        parser.add_argument(
+            "--mode",
+            choices=("auto", "single", "multi"),
+            default="auto",
+            help="Single-animal or multi-animal mode (default: auto-detected from data).",
+        )
+        parser.add_argument(
+            "--input-size",
+            type=int,
+            default=256,
+            help="Square letterbox input resolution divisible by 16 (default: 256).",
+        )
+        parser.add_argument(
+            "--epochs", type=int, default=40, help="Training epochs (default: 40)."
+        )
+        parser.add_argument(
+            "--batch", type=int, default=16, help="Batch size (default: 16)."
+        )
+        parser.add_argument(
+            "--lr", type=float, default=2.5e-3, help="Peak learning rate."
+        )
+        parser.add_argument(
+            "--device", default="auto", help="Device: auto, cpu, cuda, mps."
+        )
+        parser.add_argument(
+            "--seed", type=int, default=42, help="Deterministic random seed."
+        )
+        parser.add_argument(
+            "--no-onnx",
+            action="store_true",
+            help="Skip automatic fused ONNX export after training.",
+        )
+        parser.add_argument("--json", action="store_true", help="Emit JSON summary.")
+
+    def add_predict_args(self, parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "--weights",
+            required=True,
+            help="Path to FastPose checkpoint (.pt) or standalone ONNX model (.onnx).",
+        )
+        parser.add_argument(
+            "--input",
+            required=True,
+            help="Input image file, folder of images, or video file.",
+        )
+        parser.add_argument(
+            "--out",
+            "-o",
+            required=True,
+            help="Output directory for LabelMe JSON predictions and pose_schema.json.",
+        )
+        parser.add_argument(
+            "--backend",
+            choices=("auto", "torch", "onnx"),
+            default="auto",
+            help="Inference runtime backend (default: auto).",
+        )
+        parser.add_argument(
+            "--device", default="auto", help="Device: auto, cpu, cuda, mps."
+        )
+        parser.add_argument(
+            "--batch", type=int, default=8, help="Batch size (default: 8)."
+        )
+        parser.add_argument(
+            "--score-threshold",
+            type=float,
+            default=0.25,
+            help="Single-animal keypoint confidence threshold (default: 0.25).",
+        )
+        parser.add_argument(
+            "--center-threshold",
+            type=float,
+            default=0.35,
+            help="Multi-animal center detection threshold (default: 0.35).",
+        )
+        parser.add_argument(
+            "--max-frames",
+            type=int,
+            default=None,
+            help="Optional max video frames to process.",
+        )
+        parser.add_argument("--json", action="store_true", help="Emit JSON summary.")
+
+    def train(self, args: argparse.Namespace) -> int:
+        from annolid.pose.trainer import FastPoseTrainConfig, train_fastpose
+
+        if args.output:
+            out_dir = Path(args.output).expanduser().resolve()
+        else:
+            runs_root = (
+                Path(args.runs_root).expanduser().resolve()
+                if args.runs_root
+                else shared_runs_root()
+            )
+            out_dir = allocate_run_dir(
+                runs_root,
+                prefix=args.run_name or f"fast_pose_{args.variant}",
+            )
+
+        sz = max(64, (int(args.input_size) // 16) * 16)
+        cfg = FastPoseTrainConfig(
+            variant=str(args.variant),
+            mode=str(args.mode),
+            input_size=(sz, sz),
+            epochs=int(args.epochs),
+            batch_size=int(args.batch),
+            lr=float(args.lr),
+            device=str(args.device or "auto"),
+            seed=int(args.seed),
+            export_onnx=not bool(args.no_onnx),
+        )
+        res = train_fastpose(
+            args.data,
+            out_dir,
+            config=cfg,
+            pose_schema=args.pose_schema,
+        )
+        if bool(getattr(args, "json", False)):
+            print(json.dumps(res.to_dict(), indent=2))
+        else:
+            print(
+                f"FastPose-{res.config.variant} ({res.config.mode}) trained in "
+                f"{res.train_seconds:.1f}s ({res.num_parameters / 1e6:.2f}M params, "
+                f"best_epoch={res.best_epoch}, val_loss={res.best_val_loss:.4f}) -> {res.best_checkpoint}"
+            )
+            if res.onnx_path is not None:
+                print(f"Fused ONNX exported -> {res.onnx_path}")
+        return 0
+
+    def predict(self, args: argparse.Namespace) -> int:
+        from annolid.pose.predictor import FastPosePredictor
+
+        predictor = FastPosePredictor(
+            args.weights,
+            backend=str(args.backend or "auto"),
+            device=str(args.device or "auto"),
+            score_threshold=float(args.score_threshold),
+            center_threshold=float(args.center_threshold),
+        )
+        in_path = Path(args.input).expanduser().resolve()
+        out_dir = Path(args.out).expanduser().resolve()
+        video_exts = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v"}
+        if in_path.is_dir():
+            summary = predictor.predict_directory(
+                in_path, out_dir, batch_size=int(args.batch)
+            )
+        elif in_path.is_file() and in_path.suffix.lower() in video_exts:
+            summary = predictor.predict_video(
+                in_path,
+                out_dir,
+                batch_size=int(args.batch),
+                max_frames=args.max_frames,
+            )
+        elif in_path.is_file():
+            out_dir.mkdir(parents=True, exist_ok=True)
+            predictor.schema.save(out_dir / "pose_schema.json")
+            import cv2
+
+            bgr = cv2.imread(str(in_path), cv2.IMREAD_COLOR)
+            if bgr is None:
+                raise FileNotFoundError(f"Unable to read image: {in_path}")
+            insts = predictor.predict_image(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            predictor._write_labelme_frame(
+                out_dir / f"{in_path.stem}.json",
+                image_name=in_path.name,
+                width=int(bgr.shape[1]),
+                height=int(bgr.shape[0]),
+                instances=insts,
+            )
+            summary = {
+                "input": str(in_path),
+                "output_dir": str(out_dir),
+                "instances_detected": len(insts),
+                "backend": predictor.backend,
+            }
+        else:
+            raise FileNotFoundError(f"Input path not found: {in_path}")
+
+        if bool(getattr(args, "json", False)):
+            print(json.dumps(summary, indent=2))
+        else:
+            fps = summary.get("fps")
+            fps_str = f" ({fps:.1f} FPS)" if isinstance(fps, (int, float)) else ""
+            print(
+                f"FastPose ({summary.get('backend')}) inference complete{fps_str} -> {out_dir}"
+            )
+        return 0

@@ -1577,6 +1577,37 @@ def _cmd_pose_qc(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_benchmark_pose(args: argparse.Namespace) -> int:
+    from annolid.pose.benchmark import (
+        format_benchmark_markdown,
+        run_pose_benchmark,
+    )
+
+    sz = max(64, (int(args.input_size) // 16) * 16)
+    variants = tuple(
+        v.strip() for v in str(args.variants or "nano,small").split(",") if v.strip()
+    )
+    report = run_pose_benchmark(
+        args.output_dir,
+        preset=str(args.preset or "all"),
+        num_frames=int(args.num_frames),
+        image_size=(sz, sz),
+        epochs=int(args.epochs),
+        batch_size=int(args.batch_size),
+        variants=variants,
+        sleap_base_filters=int(getattr(args, "sleap_filters", 24)),
+        device=str(args.device or "cpu"),
+        seed=int(args.seed),
+        verbose=not bool(getattr(args, "json", False)),
+    )
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(format_benchmark_markdown(report))
+        print(f"Benchmark artifacts written to: {report.output_dir}")
+    return 0
+
+
 def _cmd_dino_kpseg_embeddings(args: argparse.Namespace) -> int:
     from annolid.segmentation.dino_kpseg.tensorboard_embeddings import main as tb_main
 
@@ -5986,6 +6017,75 @@ def _build_root_parser() -> argparse.ArgumentParser:
         help="Emit machine-readable JSON summary.",
     )
     pose_qc_p.set_defaults(_handler=_cmd_pose_qc)
+
+    bench_pose_p = sub.add_parser(
+        "benchmark-pose",
+        help="Benchmark Annolid FastPose (PyTorch & ONNX Runtime) vs SLEAP-UNet baselines on generated synthetic datasets.",
+    )
+    bench_pose_p.add_argument(
+        "--output-dir",
+        "-o",
+        required=True,
+        help="Output directory for generated datasets, trained models, and benchmark_report.{md,json,csv}.",
+    )
+    bench_pose_p.add_argument(
+        "--preset",
+        choices=("single_mouse", "multi_mouse", "all"),
+        default="all",
+        help="Benchmark scenario preset (default: all).",
+    )
+    bench_pose_p.add_argument(
+        "--num-frames",
+        type=int,
+        default=160,
+        help="Synthetic frames generated per scenario (default: 160).",
+    )
+    bench_pose_p.add_argument(
+        "--input-size",
+        type=int,
+        default=256,
+        help="Square image & model input resolution (default: 256).",
+    )
+    bench_pose_p.add_argument(
+        "--epochs",
+        type=int,
+        default=25,
+        help="Training epochs per model (default: 25).",
+    )
+    bench_pose_p.add_argument(
+        "--batch-size",
+        type=int,
+        default=16,
+        help="Training batch size (default: 16).",
+    )
+    bench_pose_p.add_argument(
+        "--variants",
+        default="nano,small",
+        help="Comma-separated FastPose variants to benchmark (default: nano,small).",
+    )
+    bench_pose_p.add_argument(
+        "--sleap-filters",
+        type=int,
+        default=24,
+        help="Base filter count for SLEAP UNet baseline (default: 24).",
+    )
+    bench_pose_p.add_argument(
+        "--device",
+        default="cpu",
+        help="Execution device: cpu, cuda, mps, or auto (default: cpu).",
+    )
+    bench_pose_p.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for reproducibility (default: 42).",
+    )
+    bench_pose_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON summary.",
+    )
+    bench_pose_p.set_defaults(_handler=_cmd_benchmark_pose)
 
     tb_p = sub.add_parser(
         "dino-kpseg-embeddings",
