@@ -218,6 +218,8 @@ class FramePlaybackMixin:
                 self._sync_boris_media_and_streams(frame_number)
             except Exception:
                 pass
+        self.filename = str(self._frame_image_path(frame_number))
+        self.current_frame_time_stamp = self._resolve_frame_timestamp_ms(frame_number)
         self._update_audio_playhead(frame_number)
         if self.isPlaying and not self._suppress_audio_seek:
             if hasattr(self, "_play_synchronized_video_audio"):
@@ -226,8 +228,8 @@ class FramePlaybackMixin:
                 audio_loader = self._active_audio_loader()
                 if audio_loader:
                     audio_loader.play(start_frame=frame_number)
-        self.filename = str(self._frame_image_path(frame_number))
-        self.current_frame_time_stamp = self._resolve_frame_timestamp_ms(frame_number)
+            if hasattr(self, "_anchor_playback_clock"):
+                self._anchor_playback_clock(frame_number)
         if self.caption_widget is not None:
             self.caption_widget.set_image_path(self.filename)
         should_refresh_embedding = True

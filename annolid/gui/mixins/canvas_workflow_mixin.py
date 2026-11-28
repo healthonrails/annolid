@@ -70,7 +70,8 @@ class CanvasWorkflowMixin:
         viewer_stack = getattr(self, "_viewer_stack", None)
         if viewer_stack is not None and viewer_stack.currentWidget() is not self.canvas:
             viewer_stack.setCurrentWidget(self.canvas)
-        self.canvas.setPatchSimilarityOverlay(None)
+        if getattr(self.canvas, "_patch_similarity_pixmap", None) is not None:
+            self.canvas.setPatchSimilarityOverlay(None)
         self._deactivate_pca_map()
         if isinstance(filename, str):
             filename = Path(filename)

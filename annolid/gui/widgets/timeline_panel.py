@@ -360,7 +360,14 @@ class TimelineGraphicsView(QtWidgets.QGraphicsView):
         self.rebuild_scene()
 
     def set_current_frame(self, frame: int) -> None:
-        self._current_frame = int(frame)
+        target = int(frame)
+        if (
+            target == self._current_frame
+            and self._playhead_line is not None
+            and self._playhead_triangle is not None
+        ):
+            return
+        self._current_frame = target
         self._update_playhead()
         self._ensure_playhead_visible()
 

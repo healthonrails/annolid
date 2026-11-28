@@ -87,6 +87,12 @@ class VideoWorkflowMixin:
         self.stepSizeWidget.setEnabled(True)
 
         if video_filename:
+            if getattr(self, "isPlaying", False):
+                stop_playing = getattr(self, "stopPlaying", None)
+                if callable(stop_playing):
+                    stop_playing()
+                else:
+                    self.isPlaying = False
             self._cleanup_audio_ui()
             _log_step("cleanup_audio_ui")
             cur_video_folder = Path(video_filename).parent

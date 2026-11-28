@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,9 +11,89 @@ import warnings
 
 import numpy as np
 
+DEFAULT_FFMPEG_AUDIO_TIMEOUT_SEC = 60.0
+_RESAMPLE_CHUNK_SAMPLES = 262_144
+
 
 class AudioLoadError(RuntimeError):
     pass
+
+
+def _resolve_ffmpeg_binary() -> Optional[str]:
+    """Resolve ffmpeg from FFMPEG_BINARY, PATH, or bundled imageio-ffmpeg."""
+    env_bin = os.getenv("FFMPEG_BINARY", "").strip()
+    if env_bin and env_bin not in {"auto-detect", "ffmpeg-imageio", "unset"}:
+        if Path(env_bin).is_file():
+            return env_bin
+        found_env = shutil.which(env_bin)
+        if found_env:
+            return found_env
+
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+
+    try:
+        import imageio_ffmpeg  # type: ignore
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).is_file():
+            return str(exe)
+    except Exception:
+        pass
+
+    try:
+        from imageio.plugins.ffmpeg import get_exe  # type: ignore
+
+        exe = get_exe()
+        if exe and Path(exe).is_file():
+            return str(exe)
+    except Exception:
+        pass
+
+    return None
+
+
+def _to_mono_float32(samples: np.ndarray) -> np.ndarray:
+    """Convert 1D or 2D multi-channel audio arrays into 1D float32 mono."""
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size == 0:
+        return np.empty(0, dtype=np.float32)
+    if arr.ndim == 2:
+        # Handle both (N, channels) and librosa-style (channels, N).
+        if arr.shape[0] <= 8 and arr.shape[1] > arr.shape[0]:
+            arr = np.mean(arr, axis=0, dtype=np.float32)
+        else:
+            arr = np.mean(arr, axis=1, dtype=np.float32)
+    elif arr.ndim > 2:
+        arr = arr.reshape(-1)
+    if not np.isfinite(arr).all():
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+    return arr
+
+
+def _resample_linear_float32(raw_seg: np.ndarray, n_out: int) -> np.ndarray:
+    """Chunked float32 linear resampling avoiding huge float64 scratch arrays."""
+    n_src = int(raw_seg.shape[0])
+    target = max(0, int(n_out))
+    if n_src == 0 or target == 0:
+        return np.empty(0, dtype=np.float32)
+    if n_src == 1:
+        return np.full(target, float(raw_seg[0]), dtype=np.float32)
+    if target == 1:
+        return np.asarray([raw_seg[0]], dtype=np.float32)
+
+    out = np.empty(target, dtype=np.float32)
+    scale = float(n_src - 1) / float(target - 1)
+    max_idx = n_src - 1
+    for start in range(0, target, _RESAMPLE_CHUNK_SAMPLES):
+        end = min(target, start + _RESAMPLE_CHUNK_SAMPLES)
+        pos = np.arange(start, end, dtype=np.float64) * scale
+        idx0 = np.floor(pos).astype(np.intp)
+        idx1 = np.minimum(idx0 + 1, max_idx)
+        frac = (pos - idx0).astype(np.float32)
+        out[start:end] = raw_seg[idx0] * (np.float32(1.0) - frac) + raw_seg[idx1] * frac
+    return out
 
 
 def _load_audio_ffmpeg(
@@ -20,9 +101,9 @@ def _load_audio_ffmpeg(
     *,
     sample_rate: int,
     channels: int = 1,
-    timeout: Optional[float] = None,
+    timeout: Optional[float] = DEFAULT_FFMPEG_AUDIO_TIMEOUT_SEC,
 ) -> tuple[np.ndarray, int]:
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = _resolve_ffmpeg_binary()
     if not ffmpeg:
         raise AudioLoadError("ffmpeg was not found on PATH.")
 
@@ -59,10 +140,13 @@ def _load_audio_ffmpeg(
         detail = (err or b"").decode("utf-8", errors="replace").strip()
         raise AudioLoadError(f"ffmpeg failed to decode audio: {detail}")
 
-    if not out:
+    usable_bytes = (len(out) // 4) * 4 if out else 0
+    if usable_bytes <= 0:
         raise AudioLoadError("No audio samples were decoded from the file.")
 
-    audio = np.frombuffer(out, dtype=np.float32)
+    audio = np.frombuffer(memoryview(out)[:usable_bytes], dtype=np.float32)
+    if not np.isfinite(audio).all():
+        audio = np.nan_to_num(audio, nan=0.0, posinf=1.0, neginf=-1.0)
     return audio, int(sample_rate)
 
 
@@ -128,9 +212,9 @@ class AudioBuffer:
                         message=r".*librosa\.core\.audio\.__audioread_load.*",
                         category=FutureWarning,
                     )
-                    data, sr = librosa.load(file_path, sr=sample_rate)
+                    data, sr = librosa.load(file_path, sr=sample_rate, mono=True)
                 return cls(
-                    audio_data=np.asarray(data),
+                    audio_data=_to_mono_float32(np.asarray(data)),
                     sample_rate=int(sr),
                     fps=float(fps) if fps and fps > 0 else 29.97,
                 )
@@ -148,9 +232,15 @@ class AudioBuffer:
             fps=float(fps) if fps and fps > 0 else 29.97,
         )
 
+    @property
+    def duration_sec(self) -> float:
+        if self.sample_rate <= 0 or self.audio_data.size == 0:
+            return 0.0
+        return float(self.audio_data.shape[0]) / float(self.sample_rate)
+
     def frame_to_sample_index(self, frame_index: int) -> int:
         frame_index = max(int(frame_index), 0)
-        if self.sample_rate <= 0:
+        if self.sample_rate <= 0 or not self.fps or float(self.fps) <= 0.0:
             return 0
         samples = int(round(frame_index / float(self.fps) * self.sample_rate))
         return max(0, min(samples, int(self.audio_data.shape[0])))
@@ -255,12 +345,12 @@ def mix_synchronized_audio_buffers(
             if s0 >= int(buf.audio_data.shape[0]):
                 continue
             lead_out = 0
-            raw_seg = np.asarray(buf.audio_data[s0:], dtype=np.float32)
+            raw_seg = _to_mono_float32(buf.audio_data[s0:])
         else:
             lead_out = int(round(((-cam_start_sec) / speed) * out_sr))
             if max_out_samples is not None and lead_out >= max_out_samples:
                 continue
-            raw_seg = np.asarray(buf.audio_data, dtype=np.float32)
+            raw_seg = _to_mono_float32(buf.audio_data)
 
         if max_out_samples is not None:
             rem_out = max(0, max_out_samples - lead_out)
@@ -275,12 +365,7 @@ def mix_synchronized_audio_buffers(
             resampled = raw_seg
         else:
             n_out = max(1, int(round((n_src / float(src_sr) / speed) * out_sr)))
-            if n_src == 1:
-                resampled = np.full(n_out, float(raw_seg[0]), dtype=np.float32)
-            else:
-                x_new = np.linspace(0.0, float(n_src - 1), n_out, dtype=np.float64)
-                x_old = np.arange(n_src, dtype=np.float64)
-                resampled = np.interp(x_new, x_old, raw_seg).astype(np.float32)
+            resampled = _resample_linear_float32(raw_seg, n_out)
 
         if max_out_samples is not None:
             resampled = resampled[: max(0, max_out_samples - lead_out)]

@@ -1003,6 +1003,7 @@ class LoadFrameThread(QtCore.QObject):
         qimage = _array_to_qimage(frame)
         return qimage, timestamp_ms
 
+    @QtCore.Slot()
     def _optimized_load(self):
         """Decode the next pending demand frame with FIFO playback ordering."""
         with self.working_lock:
@@ -1173,13 +1174,14 @@ class LoadFrameThread(QtCore.QObject):
         with self.working_lock:
             if self._shutting_down:
                 return
-            if (
-                self._last_requested_frame is not None
-                and frame_number != self._last_requested_frame
-            ):
-                delta = frame_number - self._last_requested_frame
-                if 1 <= abs(delta) <= 16:
-                    self._last_request_step = delta
+            prev_step = int(self._last_request_step or 1)
+            delta = (
+                frame_number - self._last_requested_frame
+                if self._last_requested_frame is not None
+                else None
+            )
+            if delta is not None and delta != 0 and 1 <= abs(delta) <= 16:
+                self._last_request_step = delta
             self._last_requested_frame = frame_number
             self._prefetch_queue.clear()
 
@@ -1200,12 +1202,21 @@ class LoadFrameThread(QtCore.QObject):
                     if self._active_frame_number is not None
                     else None
                 )
-                is_sequential_playback = (
+                is_unit_sequential = (
                     is_processing
                     and active_frame is not None
                     and frame_number > active_frame
-                    and frame_number - active_frame <= 2
+                    and (frame_number - active_frame) <= 2
                 )
+                is_strided_sequential = (
+                    is_processing
+                    and active_frame is not None
+                    and prev_step >= 2
+                    and delta == prev_step
+                    and frame_number > active_frame
+                    and (frame_number - active_frame) <= prev_step * 2
+                )
+                is_sequential_playback = is_unit_sequential or is_strided_sequential
 
                 # During sequential playback, keep near-future requests in FIFO order
                 # so decode stays smooth. For scrubbing/jumps, keep only the latest.

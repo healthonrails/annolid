@@ -5,9 +5,10 @@ import math
 import os
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Generator, List, Optional, Sequence
+from typing import Callable, Generator, List, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -183,6 +184,221 @@ def clamp_frame_index(index: int, total_frames: int) -> int:
     if total_frames <= 0:
         return 0
     return max(0, min(int(index), int(total_frames) - 1))
+
+
+def compute_playback_interval_ms(
+    fps: float | None,
+    speed: float = 1.0,
+    *,
+    min_ms: int = 5,
+    default_ms: int = 20,
+) -> int:
+    """Compute a bounded QTimer interval (ms) for playback at `fps * speed`."""
+    try:
+        speed_val = float(speed)
+    except (TypeError, ValueError):
+        speed_val = 1.0
+    if not math.isfinite(speed_val) or speed_val <= 0.0:
+        speed_val = 1.0
+    speed_val = max(0.05, min(16.0, speed_val))
+
+    try:
+        fps_val = float(fps) if fps is not None else 0.0
+    except (TypeError, ValueError):
+        fps_val = 0.0
+    if math.isfinite(fps_val) and fps_val > 0.0:
+        return max(int(min_ms), int(round(1000.0 / (fps_val * speed_val))))
+    return max(int(min_ms), int(round(float(default_ms) / speed_val)))
+
+
+class PlaybackClock:
+    """Monotonic wall-clock and optional container-PTS pacer for GUI playback.
+
+    Eliminates cumulative A/V drift caused by integer-millisecond QTimer
+    rounding (e.g., 29.97 fps -> 33 ms, 60 fps -> 17 ms), brief decode/UI
+    stalls, and variable-frame-rate (VFR) container timestamps.
+    """
+
+    def __init__(
+        self,
+        *,
+        time_fn: Callable[[], float] = time.perf_counter,
+        audio_elapsed_fn: Optional[Callable[[Optional[int]], Optional[float]]] = None,
+    ) -> None:
+        self._time_fn = time_fn
+        self._audio_elapsed_fn = audio_elapsed_fn
+        self._active: bool = False
+        self._anchor_frame: int = 0
+        self._anchor_wall_s: float = 0.0
+        self._fps: float = 0.0
+        self._speed: float = 1.0
+        self._audio_generation: Optional[int] = None
+        self._anchor_pts_ms: Optional[float] = None
+        self._last_pts_ms: Optional[float] = None
+        self._last_pts_frame: int = 0
+        self._pts_frozen_count: int = 0
+        self._pts_disabled: bool = False
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def anchor(
+        self,
+        frame_index: int,
+        *,
+        fps: float | None,
+        speed: float = 1.0,
+        pts_ms: float | None = None,
+        now_s: float | None = None,
+        audio_generation: Optional[int] = None,
+    ) -> None:
+        """Anchor the playback clock to `frame_index` at the current wall time."""
+        try:
+            fps_val = float(fps) if fps is not None else 0.0
+        except (TypeError, ValueError):
+            fps_val = 0.0
+        try:
+            speed_val = float(speed)
+        except (TypeError, ValueError):
+            speed_val = 1.0
+        if not math.isfinite(speed_val) or speed_val <= 0.0:
+            speed_val = 1.0
+        speed_val = max(0.05, min(16.0, speed_val))
+
+        if not math.isfinite(fps_val) or fps_val <= 0.0:
+            self.reset()
+            return
+
+        valid_pts: Optional[float] = None
+        if pts_ms is not None:
+            try:
+                pts_val = float(pts_ms)
+                if math.isfinite(pts_val) and pts_val >= 0.0:
+                    valid_pts = pts_val
+            except (TypeError, ValueError):
+                valid_pts = None
+
+        anchored_frame = max(0, int(frame_index))
+        self._active = True
+        self._anchor_frame = anchored_frame
+        self._anchor_wall_s = float(self._time_fn() if now_s is None else now_s)
+        self._fps = fps_val
+        self._speed = speed_val
+        self._audio_generation = (
+            int(audio_generation) if audio_generation is not None else None
+        )
+        self._anchor_pts_ms = valid_pts
+        self._last_pts_ms = valid_pts
+        self._last_pts_frame = anchored_frame
+        self._pts_frozen_count = 0
+        self._pts_disabled = False
+
+    def reset(self) -> None:
+        """Disarm the playback clock."""
+        self._active = False
+        self._audio_generation = None
+        self._anchor_pts_ms = None
+        self._last_pts_ms = None
+        self._pts_frozen_count = 0
+        self._pts_disabled = False
+
+    def next_frame(
+        self,
+        current_frame: int,
+        *,
+        last_frame: int,
+        current_pts_ms: float | None = None,
+        now_s: float | None = None,
+        audio_elapsed_wall_s: float | None = None,
+        max_catchup_frames: Optional[int] = None,
+    ) -> Optional[int]:
+        """Return the next target frame index, or None if playback is still ahead."""
+        cur = max(0, int(current_frame))
+        end = max(0, int(last_frame))
+        if not self._active or self._fps <= 0.0:
+            return min(end, cur + 1)
+        if cur >= end:
+            return end
+
+        resolved_audio_elapsed: Optional[float] = None
+        if audio_elapsed_wall_s is not None:
+            try:
+                val = float(audio_elapsed_wall_s)
+                if math.isfinite(val) and val >= 0.0:
+                    resolved_audio_elapsed = val
+            except (TypeError, ValueError):
+                resolved_audio_elapsed = None
+        elif (
+            self._audio_elapsed_fn is not None
+            and self._audio_generation is not None
+            and now_s is None
+        ):
+            try:
+                val = self._audio_elapsed_fn(self._audio_generation)
+                if val is not None and math.isfinite(float(val)) and float(val) >= 0.0:
+                    resolved_audio_elapsed = float(val)
+            except Exception:
+                resolved_audio_elapsed = None
+
+        if resolved_audio_elapsed is not None:
+            elapsed_wall_s = resolved_audio_elapsed
+        else:
+            now = float(self._time_fn() if now_s is None else now_s)
+            elapsed_wall_s = max(0.0, now - self._anchor_wall_s)
+        elapsed_media_s = elapsed_wall_s * self._speed
+        frame_dur_s = 1.0 / self._fps
+
+        wall_target = self._anchor_frame + int(
+            math.floor(elapsed_media_s * self._fps + 0.5 + 1e-9)
+        )
+        target = wall_target
+
+        if (
+            not self._pts_disabled
+            and self._anchor_pts_ms is not None
+            and current_pts_ms is not None
+        ):
+            try:
+                pts_val = float(current_pts_ms)
+            except (TypeError, ValueError):
+                pts_val = float("nan")
+
+            if math.isfinite(pts_val) and pts_val >= self._anchor_pts_ms:
+                if self._last_pts_ms is not None and pts_val < self._last_pts_ms - 1.0:
+                    self._pts_disabled = True
+                else:
+                    if cur != self._last_pts_frame:
+                        if (
+                            self._last_pts_ms is not None
+                            and abs(pts_val - self._last_pts_ms) < 1e-6
+                        ):
+                            self._pts_frozen_count += 1
+                            if self._pts_frozen_count >= 3:
+                                self._pts_disabled = True
+                        else:
+                            self._pts_frozen_count = 0
+                        self._last_pts_frame = cur
+                    self._last_pts_ms = pts_val
+
+                    if not self._pts_disabled:
+                        pts_elapsed_s = (pts_val - self._anchor_pts_ms) / 1000.0
+                        drift_s = elapsed_media_s - pts_elapsed_s
+                        if drift_s < 0.5 * frame_dur_s:
+                            return None
+                        pts_step = max(
+                            1, int(math.floor(drift_s * self._fps + 0.5 + 1e-9))
+                        )
+                        target = cur + pts_step
+
+        if target <= cur:
+            return None
+
+        if max_catchup_frames is not None:
+            cap = max(1, int(max_catchup_frames))
+            target = min(target, cur + cap)
+
+        return min(end, target)
 
 
 def resolve_segment_frame_bounds(
@@ -593,7 +809,12 @@ class CV2Video:
 
         self._lock = threading.RLock()
         self._released = False
-        self._frame_count = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+        raw_frame_count = self.cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        try:
+            parsed_count = int(raw_frame_count) if raw_frame_count is not None else 0
+        except (TypeError, ValueError, OverflowError):
+            parsed_count = 0
+        self._frame_count = max(0, parsed_count)
         self.frame_count = int(self._frame_count)
         self._fps: Optional[float] = None
         self.current_frame_timestamp_msec: Optional[float] = None
@@ -767,23 +988,31 @@ class CV2Video:
     def get_frames_in_batches(
         self, start_frame: int, end_frame: int, batch_size: int
     ) -> Generator[np.ndarray, None, None]:
-        if start_frame >= end_frame:
+        start_idx = int(start_frame)
+        end_idx = int(end_frame)
+        if start_idx < 0:
+            raise ValueError("Start frame must be non-negative.")
+        if start_idx >= end_idx:
             raise ValueError("Start frame must be less than end frame.")
         total_frames = self.total_frames()
-        end_frame = min(int(end_frame), int(total_frames))
+        end_idx = min(end_idx, int(total_frames))
         batch_size = max(1, int(batch_size))
-        for batch_start in range(int(start_frame), int(end_frame), int(batch_size)):
-            batch_end = min(batch_start + batch_size, int(end_frame))
+        for batch_start in range(start_idx, end_idx, batch_size):
+            batch_end = min(batch_start + batch_size, end_idx)
             for frame_number in range(batch_start, batch_end):
                 yield self.load_frame(frame_number)
 
     def get_frames_between(self, start_frame: int, end_frame: int) -> np.ndarray:
-        if start_frame >= end_frame:
+        start_idx = int(start_frame)
+        end_idx = int(end_frame)
+        if start_idx < 0:
+            raise ValueError("Start frame must be non-negative.")
+        if start_idx >= end_idx:
             raise ValueError("Start frame must be less than end frame.")
         total_frames = self.total_frames()
-        end_frame = min(int(end_frame), int(total_frames))
+        end_idx = min(end_idx, int(total_frames))
         frames: List[np.ndarray] = []
-        for frame_number in range(int(start_frame), int(end_frame)):
+        for frame_number in range(start_idx, end_idx):
             frames.append(self.load_frame(frame_number))
         return np.stack(frames) if frames else np.zeros((0, 0, 0, 0), dtype=np.uint8)
 

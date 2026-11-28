@@ -10,6 +10,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import Qt
 
 from annolid.data.audios import AudioLoader
+from annolid.gui.qt_threads import configure_worker_thread_stack
 from annolid.utils.logger import logger
 
 
@@ -63,6 +64,9 @@ class MediaWorkflowMixin:
             self._configure_audio_for_video(self.video_file, self.fps, eager=True)
 
         if self._audio_loader is None:
+            setattr(self, "_pending_audio_video_path", None)
+            setattr(self, "_pending_audio_fps", None)
+            setattr(self, "_pending_audio_request_token", None)
             QtWidgets.QMessageBox.information(
                 self,
                 self.tr("Audio"),
@@ -149,7 +153,8 @@ class MediaWorkflowMixin:
         with contextlib.suppress(Exception):
             if thread is not None:
                 thread.quit()
-                thread.wait(200)
+                if QtCore.QThread.currentThread() is not thread:
+                    thread.wait(200)
         with contextlib.suppress(Exception):
             if worker is not None:
                 worker.deleteLater()
@@ -173,34 +178,40 @@ class MediaWorkflowMixin:
             loaded = QtCore.Signal(object, str)
             failed = QtCore.Signal(str, str)
 
-            def __init__(self, path: str, fps_value: float) -> None:
+            def __init__(self, path: str, fps_value: float, token: str) -> None:
                 super().__init__()
                 self._path = path
                 self._fps = fps_value
+                self._token = token
 
             @QtCore.Slot()
             def run(self) -> None:
                 try:
                     loader = AudioLoader(self._path, fps=self._fps)
                 except Exception as exc:
-                    self.failed.emit(str(exc), request_token)
+                    self.failed.emit(str(exc), self._token)
                     return
-                self.loaded.emit(loader, request_token)
+                self.loaded.emit(loader, self._token)
 
-        thread = QtCore.QThread(self)
-        worker = _AudioLoaderWorker(pending_video, pending_fps)
+        thread = configure_worker_thread_stack(QtCore.QThread(self))
+        worker = _AudioLoaderWorker(pending_video, pending_fps, request_token)
         worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.loaded.connect(self._on_audio_loader_async_ready)
-        worker.failed.connect(self._on_audio_loader_async_failed)
-        worker.loaded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
+        thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
+        worker.loaded.connect(
+            self._on_audio_loader_async_ready, QtCore.Qt.QueuedConnection
+        )
+        worker.failed.connect(
+            self._on_audio_loader_async_failed, QtCore.Qt.QueuedConnection
+        )
+        worker.loaded.connect(thread.quit, QtCore.Qt.QueuedConnection)
+        worker.failed.connect(thread.quit, QtCore.Qt.QueuedConnection)
         thread.finished.connect(worker.deleteLater)
         thread.finished.connect(thread.deleteLater)
         setattr(self, "_audio_loader_worker", worker)
         setattr(self, "_audio_loader_thread", thread)
         thread.start()
 
+    @QtCore.Slot(object, str)
     def _on_audio_loader_async_ready(self, loader, request_token: str) -> None:
         pending_token = str(getattr(self, "_pending_audio_request_token", "") or "")
         self._cancel_audio_loader_job()
@@ -213,11 +224,18 @@ class MediaWorkflowMixin:
         setattr(self, "_pending_audio_fps", None)
         setattr(self, "_pending_audio_request_token", None)
         if bool(getattr(self, "isPlaying", False)):
-            with contextlib.suppress(Exception):
-                self._audio_loader.play(
-                    start_frame=int(getattr(self, "frame_number", 0) or 0)
-                )
+            current_frame = int(getattr(self, "frame_number", 0) or 0)
+            play_sync = getattr(self, "_play_synchronized_video_audio", None)
+            if callable(play_sync):
+                with contextlib.suppress(Exception):
+                    play_sync(current_frame)
+            else:
+                with contextlib.suppress(Exception):
+                    self._audio_loader.play(start_frame=current_frame)
+            if hasattr(self, "_anchor_playback_clock"):
+                self._anchor_playback_clock(current_frame)
 
+    @QtCore.Slot(str, str)
     def _on_audio_loader_async_failed(self, message: str, request_token: str) -> None:
         pending_token = str(getattr(self, "_pending_audio_request_token", "") or "")
         self._cancel_audio_loader_job()
@@ -228,6 +246,8 @@ class MediaWorkflowMixin:
             str(getattr(self, "_pending_audio_video_path", "") or ""),
             message,
         )
+        setattr(self, "_pending_audio_video_path", None)
+        setattr(self, "_pending_audio_fps", None)
         setattr(self, "_pending_audio_request_token", None)
 
     def _release_audio_loader(self, *, clear_pending: bool = True) -> None:

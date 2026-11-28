@@ -10,10 +10,15 @@ allow/deny logic so the rest of the codebase can simply call
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
+import threading
+import time
 from typing import Optional
 import os
 import sys
+
+import numpy as np
 
 from annolid.utils.logger import logger
 
@@ -27,6 +32,26 @@ else:
 
 _AUDIO_AVAILABLE: Optional[bool] = None
 _DISABLE_VALUES = {"1", "true", "yes", "on"}
+_STREAM_LOCK = threading.RLock()
+_CLOCK_LOCK = threading.Lock()
+_ACTIVE_STREAM = None
+_PLAYBACK_GENERATION: int = 0
+_STREAM_STATE = {
+    "active": False,
+    "has_callback": False,
+    "generation": 0,
+    "sample_rate": 0,
+    "total_frames": 0,
+    "frames_played": 0,
+    "start_wall_s": 0.0,
+    "last_callback_wall_s": 0.0,
+}
+
+
+def reset_audio_availability_cache() -> None:
+    """Clear the cached PortAudio device availability result."""
+    global _AUDIO_AVAILABLE
+    _AUDIO_AVAILABLE = None
 
 
 def _audio_disabled_by_env() -> bool:
@@ -57,15 +82,13 @@ def _linux_has_audio_device() -> bool:
     return True
 
 
-def audio_playback_available() -> bool:
+def audio_playback_available(*, refresh: bool = False) -> bool:
     """Returns True when sounddevice can play audio without crashing."""
     global _AUDIO_AVAILABLE
-    if _AUDIO_AVAILABLE is not None:
-        return _AUDIO_AVAILABLE
-
     if _audio_disabled_by_env():
-        _AUDIO_AVAILABLE = False
         return False
+    if _AUDIO_AVAILABLE is not None and not refresh:
+        return _AUDIO_AVAILABLE
 
     if not _linux_has_audio_device():
         _AUDIO_AVAILABLE = False
@@ -100,6 +123,204 @@ def audio_playback_available() -> bool:
     return _AUDIO_AVAILABLE
 
 
+def _prepare_audio_array(samples) -> Optional[np.ndarray]:
+    """Normalize arbitrary audio samples into safe C-contiguous float32."""
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size == 0:
+        return None
+    if arr.ndim == 1:
+        arr = np.ascontiguousarray(arr)
+    elif arr.ndim == 2:
+        if arr.shape[0] == 0 or arr.shape[1] == 0:
+            return None
+        arr = np.ascontiguousarray(arr)
+    else:
+        arr = np.ascontiguousarray(arr.reshape(-1))
+        if arr.size == 0:
+            return None
+    if not np.isfinite(arr).all():
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+    peak = float(np.max(np.abs(arr)))
+    if peak > 1.0:
+        arr = np.clip(arr, -1.0, 1.0)
+    return arr
+
+
+def _close_active_stream_locked() -> None:
+    global _ACTIVE_STREAM
+    stream = _ACTIVE_STREAM
+    _ACTIVE_STREAM = None
+    with _CLOCK_LOCK:
+        _STREAM_STATE["active"] = False
+        _STREAM_STATE["has_callback"] = False
+    if stream is not None:
+        try:
+            stream.stop()
+        except Exception:
+            pass
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def current_playback_generation() -> int:
+    """Return the monotonic generation token of the latest started playback."""
+    with _CLOCK_LOCK:
+        return int(_STREAM_STATE["generation"])
+
+
+def is_audio_playing(*, expected_generation: Optional[int] = None) -> bool:
+    """Return True while a non-blocking audio stream is actively playing."""
+    with _CLOCK_LOCK:
+        if not _STREAM_STATE["active"]:
+            return False
+        if expected_generation is not None and int(_STREAM_STATE["generation"]) != int(
+            expected_generation
+        ):
+            return False
+        return True
+
+
+def get_audio_playback_elapsed_sec(
+    *,
+    expected_generation: Optional[int] = None,
+    now_s: Optional[float] = None,
+) -> Optional[float]:
+    """Return hardware-clocked elapsed playback seconds for the active stream.
+
+    Interpolates smoothly between PortAudio callbacks and returns None when no
+    callback-backed non-blocking audio stream is actively advancing.
+    """
+    with _CLOCK_LOCK:
+        if not _STREAM_STATE["active"] or not _STREAM_STATE["has_callback"]:
+            return None
+        if expected_generation is not None and int(_STREAM_STATE["generation"]) != int(
+            expected_generation
+        ):
+            return None
+        sr = int(_STREAM_STATE["sample_rate"])
+        if sr <= 0:
+            return None
+        total_frames = int(_STREAM_STATE["total_frames"])
+        frames_played = int(_STREAM_STATE["frames_played"])
+        start_wall_s = float(_STREAM_STATE["start_wall_s"])
+        last_cb_wall_s = float(_STREAM_STATE["last_callback_wall_s"])
+
+    now = float(time.perf_counter() if now_s is None else now_s)
+    max_dur = float(total_frames) / float(sr) if total_frames > 0 else 0.0
+    if frames_played > 0:
+        since_cb = max(0.0, now - last_cb_wall_s)
+        if since_cb > 0.5:
+            # Audio callback stalled (e.g., driver suspended); fall back to wall clock.
+            return None
+        base_s = float(frames_played) / float(sr)
+        elapsed = base_s + min(since_cb, 0.1)
+    else:
+        since_start = max(0.0, now - start_wall_s)
+        if since_start > 0.25:
+            return None
+        elapsed = since_start
+    if not math.isfinite(elapsed):
+        return None
+    if max_dur > 0.0:
+        elapsed = min(elapsed, max_dur)
+    return max(0.0, elapsed)
+
+
+def _start_output_stream_locked(arr: np.ndarray, sample_rate: int) -> bool:
+    global _ACTIVE_STREAM, _PLAYBACK_GENERATION
+    output_stream_cls = getattr(sd, "OutputStream", None)
+    if output_stream_cls is None:
+        return False
+
+    channels = 1 if arr.ndim == 1 else int(arr.shape[1])
+    total_frames = int(arr.shape[0])
+    fade_samples = min(total_frames, max(0, int(round(sample_rate * 0.004))))
+    fade_ramp = (
+        np.linspace(0.0, 1.0, fade_samples, dtype=np.float32)
+        if fade_samples > 1
+        else None
+    )
+    cursor = [0]
+    _PLAYBACK_GENERATION += 1
+    gen = _PLAYBACK_GENERATION
+    callback_stop_cls = getattr(sd, "CallbackStop", StopIteration)
+
+    def _callback(outdata, frames, _time_info, _status) -> None:
+        pos = cursor[0]
+        remaining = total_frames - pos
+        if remaining <= 0:
+            outdata.fill(0)
+            raise callback_stop_cls()
+
+        take = min(int(frames), remaining)
+        chunk = arr[pos : pos + take]
+        if channels == 1:
+            outdata[:take, 0] = chunk
+        else:
+            outdata[:take, :channels] = chunk
+
+        if fade_ramp is not None and pos < fade_samples:
+            fade_end = min(take, fade_samples - pos)
+            ramp_slice = fade_ramp[pos : pos + fade_end]
+            if channels == 1:
+                outdata[:fade_end, 0] *= ramp_slice
+            else:
+                outdata[:fade_end, :channels] *= ramp_slice[:, np.newaxis]
+
+        if take < frames:
+            outdata[take:].fill(0)
+
+        cursor[0] = pos + take
+        now = time.perf_counter()
+        with _CLOCK_LOCK:
+            if _STREAM_STATE["generation"] == gen:
+                _STREAM_STATE["frames_played"] = cursor[0]
+                _STREAM_STATE["last_callback_wall_s"] = now
+
+        if take < frames:
+            raise callback_stop_cls()
+
+    def _finished_callback() -> None:
+        with _CLOCK_LOCK:
+            if _STREAM_STATE["generation"] == gen:
+                _STREAM_STATE["active"] = False
+
+    try:
+        stream = output_stream_cls(
+            samplerate=int(sample_rate),
+            channels=channels,
+            dtype="float32",
+            callback=_callback,
+            finished_callback=_finished_callback,
+        )
+        now = time.perf_counter()
+        with _CLOCK_LOCK:
+            _STREAM_STATE.update(
+                {
+                    "active": True,
+                    "has_callback": True,
+                    "generation": gen,
+                    "sample_rate": int(sample_rate),
+                    "total_frames": total_frames,
+                    "frames_played": 0,
+                    "start_wall_s": now,
+                    "last_callback_wall_s": now,
+                }
+            )
+        _ACTIVE_STREAM = stream
+        stream.start()
+        return True
+    except Exception as exc:
+        logger.debug(
+            "OutputStream unavailable (%s); falling back to sounddevice.play.",
+            exc,
+        )
+        _close_active_stream_locked()
+        return False
+
+
 def play_audio_buffer(samples, sample_rate: int, *, blocking: bool = False) -> bool:
     """
     Attempts to play ``samples`` using sounddevice.
@@ -107,9 +328,10 @@ def play_audio_buffer(samples, sample_rate: int, *, blocking: bool = False) -> b
     Returns True when playback started and False when audio was skipped because
     no device is available or an error occurred.
     """
+    global _PLAYBACK_GENERATION
     if samples is None or getattr(samples, "size", 0) == 0:
         return False
-    if sample_rate is None or sample_rate <= 0:
+    if sample_rate is None or int(sample_rate) <= 0:
         logger.debug("Audio playback skipped: invalid sample rate %s", sample_rate)
         return False
     if not audio_playback_available():
@@ -117,16 +339,45 @@ def play_audio_buffer(samples, sample_rate: int, *, blocking: bool = False) -> b
             "Skipping audio playback because no usable audio device was detected."
         )
         return False
-    try:
-        sd.play(samples, sample_rate, blocking=blocking)
-        return True
-    except Exception as exc:  # pragma: no cover
-        logger.warning("Audio playback failed and was skipped: %s", exc)
+
+    arr = _prepare_audio_array(samples)
+    if arr is None:
         return False
+
+    sr = int(sample_rate)
+    with _STREAM_LOCK:
+        _close_active_stream_locked()
+        if not blocking and _start_output_stream_locked(arr, sr):
+            return True
+
+        try:
+            sd.play(arr, sr, blocking=blocking)
+            if not blocking:
+                _PLAYBACK_GENERATION += 1
+                now = time.perf_counter()
+                with _CLOCK_LOCK:
+                    _STREAM_STATE.update(
+                        {
+                            "active": True,
+                            "has_callback": False,
+                            "generation": _PLAYBACK_GENERATION,
+                            "sample_rate": sr,
+                            "total_frames": int(arr.shape[0]),
+                            "frames_played": 0,
+                            "start_wall_s": now,
+                            "last_callback_wall_s": now,
+                        }
+                    )
+            return True
+        except Exception as exc:  # pragma: no cover
+            logger.warning("Audio playback failed and was skipped: %s", exc)
+            return False
 
 
 def stop_audio_playback() -> None:
     """Stops any active sounddevice playback, ignoring failures."""
+    with _STREAM_LOCK:
+        _close_active_stream_locked()
     if sd is None:
         return
     try:

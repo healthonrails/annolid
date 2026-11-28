@@ -3,6 +3,7 @@ from __future__ import annotations
 from qtpy import QtCore, QtWidgets
 import warnings
 
+from annolid.core.media.video import PlaybackClock, compute_playback_interval_ms
 from annolid.gui.large_image_modes import (
     is_tile_native_create_mode,
     large_image_draw_mode_label,
@@ -143,10 +144,73 @@ class PlaybackDrawMixin:
             viewer_stack.setCurrentWidget(canvas)
         self.canvas.resetState()
 
+    def _get_playback_clock(self) -> PlaybackClock:
+        clock = getattr(self, "_playback_clock", None)
+        if clock is None:
+            from annolid.utils.audio_playback import get_audio_playback_elapsed_sec
+
+            clock = PlaybackClock(
+                audio_elapsed_fn=lambda gen: get_audio_playback_elapsed_sec(
+                    expected_generation=gen
+                )
+            )
+            self._playback_clock = clock
+        return clock
+
+    def _anchor_playback_clock(
+        self, frame_number: int | None = None, *, speed: float | None = None
+    ) -> None:
+        from annolid.utils.audio_playback import (
+            current_playback_generation,
+            is_audio_playing,
+        )
+
+        frame = (
+            int(getattr(self, "frame_number", 0) or 0)
+            if frame_number is None
+            else int(frame_number)
+        )
+        effective_speed = (
+            float(getattr(self, "_playback_speed", 1.0) or 1.0)
+            if speed is None
+            else float(speed)
+        )
+        pts_ms = None
+        resolve_ts = getattr(self, "_resolve_frame_timestamp_ms", None)
+        if callable(resolve_ts):
+            try:
+                pts_ms = resolve_ts(frame)
+            except Exception:
+                pts_ms = None
+        if pts_ms is None:
+            frame_loader = getattr(self, "frame_loader", None)
+            get_cached_ts = getattr(frame_loader, "get_cached_timestamp", None)
+            if callable(get_cached_ts):
+                try:
+                    pts_ms = get_cached_ts(frame)
+                except Exception:
+                    pts_ms = None
+        if pts_ms is None:
+            pts_ms = getattr(self, "current_frame_time_stamp", None)
+        audio_gen = current_playback_generation() if is_audio_playing() else None
+        self._get_playback_clock().anchor(
+            frame,
+            fps=getattr(self, "fps", 0.0),
+            speed=effective_speed,
+            pts_ms=pts_ms,
+            audio_generation=audio_gen,
+        )
+
+    def _reset_playback_clock(self) -> None:
+        clock = getattr(self, "_playback_clock", None)
+        if clock is not None:
+            clock.reset()
+
     def playVideo(self, isPlaying=False):
-        self.isPlaying = isPlaying
+        self.isPlaying = bool(isPlaying)
         timer = getattr(self, "timer", None)
         if self.video_loader is None:
+            self._reset_playback_clock()
             if (
                 hasattr(self, "_has_large_image_page_navigation")
                 and self._has_large_image_page_navigation()
@@ -156,19 +220,25 @@ class PlaybackDrawMixin:
                         timer = QtCore.QTimer(self)
                         timer.timeout.connect(self.openNextImg)
                         self.timer = timer
-                    if timer.isActive():
-                        return
-                    interval_ms = 120
-                    fps = float(getattr(self, "fps", 0.0) or 0.0)
-                    if fps > 0.0:
-                        interval_ms = max(30, int(1000.0 / fps))
-                    timer.start(interval_ms)
+                    if not timer.isActive():
+                        interval_ms = compute_playback_interval_ms(
+                            getattr(self, "fps", 0.0),
+                            getattr(self, "_playback_speed", 1.0),
+                            min_ms=30,
+                            default_ms=120,
+                        )
+                        timer.start(interval_ms)
                 else:
                     if timer is not None and timer.isActive():
                         timer.stop()
+                if hasattr(self, "_set_play_button_state"):
+                    self._set_play_button_state(self.isPlaying)
                 return
             if timer is not None and timer.isActive():
                 timer.stop()
+            self.isPlaying = False
+            if hasattr(self, "_set_play_button_state"):
+                self._set_play_button_state(False)
             return
 
         if self.isPlaying:
@@ -176,30 +246,35 @@ class PlaybackDrawMixin:
                 timer = QtCore.QTimer(self)
                 timer.timeout.connect(self.openNextImg)
                 self.timer = timer
-            if timer.isActive():
-                return
-            if hasattr(self, "_play_synchronized_video_audio"):
-                self._play_synchronized_video_audio(
-                    self.frame_number, ensure_ready=True
+            if not timer.isActive():
+                if hasattr(self, "_play_synchronized_video_audio"):
+                    self._play_synchronized_video_audio(
+                        self.frame_number, ensure_ready=True
+                    )
+                else:
+                    audio_loader = self._active_audio_loader(ensure_ready=True)
+                    if audio_loader:
+                        audio_loader.play(start_frame=self.frame_number)
+                self._anchor_playback_clock(self.frame_number)
+                interval_ms = compute_playback_interval_ms(
+                    self.fps,
+                    getattr(self, "_playback_speed", 1.0),
+                    min_ms=5,
+                    default_ms=20,
                 )
-            else:
-                audio_loader = self._active_audio_loader(ensure_ready=True)
-                if audio_loader:
-                    audio_loader.play(start_frame=self.frame_number)
-            speed = max(0.05, float(getattr(self, "_playback_speed", 1.0) or 1.0))
-            if self.fps is not None and self.fps > 0:
-                timer.start(max(5, int(round(1000.0 / (float(self.fps) * speed)))))
-            else:
-                timer.start(max(5, int(round(20.0 / speed))))
+                timer.start(interval_ms)
         else:
             if timer is not None and timer.isActive():
                 timer.stop()
+            self._reset_playback_clock()
             if hasattr(self, "_stop_synchronized_video_audio"):
                 self._stop_synchronized_video_audio()
             else:
                 audio_loader = self._active_audio_loader()
                 if audio_loader:
                     audio_loader.stop()
+        if hasattr(self, "_set_play_button_state"):
+            self._set_play_button_state(self.isPlaying)
 
     def startPlaying(self):
         self.playVideo(isPlaying=True)

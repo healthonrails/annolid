@@ -30,6 +30,10 @@ class AudioLoader:
     def fps(self) -> float:
         return float(self._buffer.fps)
 
+    @property
+    def duration_sec(self) -> float:
+        return float(self._buffer.duration_sec)
+
     def load_audio_for_frame(self, frame_number: int):
         return self._buffer.samples_for_frame(frame_number)
 
@@ -39,25 +43,30 @@ class AudioLoader:
     def slice_seconds(self, start_sec: float, end_sec: float):
         return self._buffer.slice_seconds(float(start_sec), float(end_sec))
 
-    def play(self, start_frame: Optional[int] = None) -> None:
+    def play(self, start_frame: Optional[int] = None) -> bool:
         if start_frame is not None:
             self.set_playhead_frame(start_frame)
 
         audio_to_play = self._buffer.slice_from_playhead()
         if audio_to_play is None or getattr(audio_to_play, "size", 0) == 0:
-            return
+            return False
 
-        play_audio_buffer(audio_to_play, self.sample_rate, blocking=False)
+        return bool(play_audio_buffer(audio_to_play, self.sample_rate, blocking=False))
 
-    def play_selected_part(self, x_start: float, x_end: float) -> None:
+    def play_selected_part(
+        self, x_start: float, x_end: float, *, blocking: bool = True
+    ) -> bool:
         if x_end <= x_start:
-            return
+            return False
         selected_audio = self.slice_seconds(float(x_start), float(x_end))
         if selected_audio is None or getattr(selected_audio, "size", 0) == 0:
             logger.debug("Selected audio part is empty; skipping playback.")
-            return
-        play_audio_buffer(selected_audio, self.sample_rate, blocking=True)
+            return False
+        started = bool(
+            play_audio_buffer(selected_audio, self.sample_rate, blocking=blocking)
+        )
         self._buffer.playhead_sample = int(round(float(x_start) * self.sample_rate))
+        return started
 
     def stop(self) -> None:
         stop_audio_playback()

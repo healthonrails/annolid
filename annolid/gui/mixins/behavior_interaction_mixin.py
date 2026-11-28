@@ -339,17 +339,24 @@ class BehaviorInteractionMixin:
         return []
 
     def set_playback_speed(self, speed: float) -> None:
+        from annolid.core.media.video import compute_playback_interval_ms
+
         self._playback_speed = max(0.05, min(16.0, float(speed or 1.0)))
         timer = getattr(self, "timer", None)
         if getattr(self, "isPlaying", False) and timer is not None and timer.isActive():
-            fps = float(getattr(self, "fps", 0.0) or 0.0)
-            if fps > 0:
-                timer.setInterval(
-                    max(5, int(round(1000.0 / (fps * self._playback_speed))))
+            timer.setInterval(
+                compute_playback_interval_ms(
+                    getattr(self, "fps", 0.0),
+                    self._playback_speed,
+                    min_ms=5,
+                    default_ms=20,
                 )
-            else:
-                timer.setInterval(max(5, int(round(20.0 / self._playback_speed))))
+            )
             self._play_synchronized_video_audio(getattr(self, "frame_number", 0))
+            if hasattr(self, "_anchor_playback_clock"):
+                self._anchor_playback_clock(
+                    getattr(self, "frame_number", 0), speed=self._playback_speed
+                )
         self.statusBar().showMessage(
             self.tr("Playback speed: %gx") % self._playback_speed, 2500
         )
@@ -1036,6 +1043,8 @@ class BehaviorInteractionMixin:
     def _on_boris_audio_mix_changed(self) -> None:
         if bool(getattr(self, "isPlaying", False)):
             self._play_synchronized_video_audio(getattr(self, "frame_number", 0))
+            if hasattr(self, "_anchor_playback_clock"):
+                self._anchor_playback_clock(getattr(self, "frame_number", 0))
 
     def _play_synchronized_video_audio(
         self, start_frame: Optional[int] = None, *, ensure_ready: bool = False
@@ -1048,7 +1057,15 @@ class BehaviorInteractionMixin:
             else int(getattr(self, "frame_number", 0) or 0)
         )
         sync_w = getattr(self, "boris_sync_widget", None)
-        speed = max(0.05, float(getattr(self, "_playback_speed", 1.0) or 1.0))
+        base_speed = max(0.05, float(getattr(self, "_playback_speed", 1.0) or 1.0))
+        step = max(1, int(getattr(self, "step_size", 1) or 1))
+        effective_speed = base_speed * float(step)
+        if step > 1 and effective_speed > 4.0:
+            # Fast-forward frame stepping (>4x) outpaces intelligible audio; mute
+            # cleanly instead of playing wildly out-of-sync 1x sound.
+            stop_audio_playback()
+            return
+
         active_loader_fn = getattr(self, "_active_audio_loader", None)
         primary_loader = (
             active_loader_fn(ensure_ready=ensure_ready)
@@ -1057,7 +1074,7 @@ class BehaviorInteractionMixin:
         )
 
         use_mix = (sync_w is not None and sync_w.custom_audio_mix_active()) or abs(
-            speed - 1.0
+            effective_speed - 1.0
         ) > 1e-6
         if not use_mix:
             if primary_loader is not None:
@@ -1070,7 +1087,7 @@ class BehaviorInteractionMixin:
             mixed, sr = sync_w.build_mixed_audio(
                 primary_buf,
                 float(t_start),
-                playback_speed=speed,
+                playback_speed=effective_speed,
             )
         elif primary_buf is not None:
             from annolid.core.media.audio import (
@@ -1081,7 +1098,7 @@ class BehaviorInteractionMixin:
             mixed, sr = mix_synchronized_audio_buffers(
                 [AudioTrackMixSpec(buffer=primary_buf)],
                 primary_start_sec=float(t_start),
-                playback_speed=speed,
+                playback_speed=effective_speed,
             )
         else:
             return

@@ -72,6 +72,7 @@ class SecondaryVideoTile(QtWidgets.QFrame):
         self._displayed_frame: Optional[int] = None
         self._pending_time_s: Optional[float] = None
         self._current_qimage: Optional[QtGui.QImage] = None
+        self._scaled_pixmap_cache_key: Optional[Tuple[Optional[int], int, int]] = None
         self._frame_cache: "OrderedDict[int, QtGui.QImage]" = OrderedDict()
         self._frame_cache_max_entries: int = 12
         self._frame_cache_max_bytes: int = 16 * 1024 * 1024
@@ -313,12 +314,20 @@ class SecondaryVideoTile(QtWidgets.QFrame):
         avail = self.viewport_label.size()
         tw = max(64, avail.width() - 4)
         th = max(48, avail.height() - 4)
+        cache_key = (self._displayed_frame, tw, th)
+        if (
+            self._scaled_pixmap_cache_key == cache_key
+            and self.viewport_label.pixmap() is not None
+            and not self.viewport_label.pixmap().isNull()
+        ):
+            return
         pix = QtGui.QPixmap.fromImage(self._current_qimage).scaled(
             tw,
             th,
             QtCore.Qt.KeepAspectRatio,
             QtCore.Qt.SmoothTransformation,
         )
+        self._scaled_pixmap_cache_key = cache_key
         self.viewport_label.setPixmap(pix)
 
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
@@ -330,6 +339,9 @@ class SecondaryVideoTile(QtWidgets.QFrame):
         self._frame_cache.clear()
         self._frame_cache_bytes = 0
         self._current_qimage = None
+        self._scaled_pixmap_cache_key = None
+        self._audio_buffer = None
+        self._audio_load_attempted = False
         reader = self._reader
         self._reader = None
         if reader is not None and hasattr(reader, "release"):
@@ -912,20 +924,28 @@ class BorisSyncWidget(QtWidgets.QWidget):
         )
 
     def remove_secondary_video(self, tile: SecondaryVideoTile) -> None:
+        had_active_audio = not tile.is_audio_muted and tile.audio_gain > 0.0
         if tile in self._tiles:
             self._tiles.remove(tile)
         tile.close_reader()
         tile.setParent(None)
         tile.deleteLater()
         self._relayout_camera_tiles()
+        if had_active_audio:
+            self.audioMixChanged.emit()
 
     def clear_secondary_videos(self) -> None:
+        had_active_audio = any(
+            not t.is_audio_muted and t.audio_gain > 0.0 for t in self._tiles
+        )
         for tile in list(self._tiles):
             tile.close_reader()
             tile.setParent(None)
             tile.deleteLater()
         self._tiles.clear()
         self._relayout_camera_tiles()
+        if had_active_audio:
+            self.audioMixChanged.emit()
 
     def add_external_stream(
         self,

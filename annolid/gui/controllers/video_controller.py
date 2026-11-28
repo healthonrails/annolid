@@ -160,8 +160,11 @@ class VideoController(QtCore.QObject):
             return None
 
         try:
-            fps = self._video_metadata.get("fps", 30.0)
-            frame_index = int(time_seconds * fps)
+            fps = float(self._video_metadata.get("fps") or 0.0)
+            if fps <= 0.0:
+                self.video_error.emit("Invalid video FPS")
+                return None
+            frame_index = max(0, int(round(float(time_seconds) * fps)))
 
             return self.extract_frame_at_index(frame_index)
 
@@ -226,7 +229,10 @@ class VideoController(QtCore.QObject):
 
             # Add additional computed information
             if "duration" not in info and "fps" in info and "frame_count" in info:
-                info["duration"] = info["frame_count"] / info["fps"]
+                fps_val = float(info["fps"] or 0.0)
+                info["duration"] = (
+                    float(info["frame_count"]) / fps_val if fps_val > 0.0 else 0.0
+                )
 
             if "file_size" in info:
                 # Convert bytes to MB

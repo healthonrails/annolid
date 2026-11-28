@@ -1,5 +1,4 @@
 import os
-import glob
 import heapq
 import cv2
 import numpy as np
@@ -24,46 +23,55 @@ get_video_fps = _get_video_fps
 
 def get_video_files(video_folder):
     """
-    Retrieves a list of video files from the specified folder.
+    Retrieves a deterministically sorted list of video files from the specified folder.
 
     Parameters:
     video_folder (str or Path): Path to the folder containing video files.
 
     Returns:
-    list: A list of paths to video files found in the specified folder.
+    list: Sorted paths to video files found in the specified folder.
 
-    Supported video formats: .mp4, .avi, .mov, .mkv, .flv, .wmv, .mpg, .mpeg
+    Supported video formats: .mp4, .avi, .mov, .mkv, .flv, .wmv, .mpg, .mpeg, .m4v, .webm
     """
-    video_extensions = [
-        "*.mp4",
-        "*.avi",
-        "*.mov",
-        "*.mkv",
-        "*.flv",
-        "*.wmv",
-        "*.mpg",
-        "*.mpeg",
+    video_extensions = {
+        ".mp4",
+        ".avi",
+        ".mov",
+        ".mkv",
+        ".flv",
+        ".wmv",
+        ".mpg",
+        ".mpeg",
+        ".m4v",
+        ".webm",
+    }
+    folder = Path(video_folder)
+    if not folder.is_dir():
+        return []
+    video_files = [
+        str(entry.path)
+        for entry in os.scandir(folder)
+        if entry.is_file() and Path(entry.name).suffix.lower() in video_extensions
     ]
-    video_files = []
-    for ext in video_extensions:
-        video_files.extend(glob.glob(os.path.join(video_folder, ext)))
-    return video_files
+    return sorted(video_files)
 
 
-def frame_from_video(video, num_frames):
-    attempt = 0
-    for i in range(num_frames):
+def frame_from_video(video, num_frames, *, max_consecutive_failures: int = 32):
+    total_failures = 0
+    consecutive_failures = 0
+    max_consec = max(1, int(max_consecutive_failures))
+    for i in range(max(0, int(num_frames))):
         success, frame = video.read()
-        if success:
+        if success and frame is not None:
+            consecutive_failures = 0
             yield frame
         else:
-            attempt += 1
-            if attempt >= 2000:
+            total_failures += 1
+            consecutive_failures += 1
+            if consecutive_failures >= max_consec or total_failures >= 2000:
                 break
-            else:
-                video.set(cv2.CAP_PROP_POS_FRAMES, i + 1)
-                logger.warning("Cannot read frame %s; skipping.", i)
-                continue
+            video.set(cv2.CAP_PROP_POS_FRAMES, i + 1)
+            logger.warning("Cannot read frame %s; skipping.", i)
 
 
 def test_cmd(cmd):
@@ -137,7 +145,8 @@ def ffmpeg_extract_subclip(
     name, ext = os.path.splitext(filename)
     if not targetname:
         T1, T2 = [int(1000 * t) for t in [t1, t2]]
-        targetname = "%sSUB%d_%d.%s" % (name, T1, T2, ext)
+        ext_norm = ext if ext.startswith(".") else (f".{ext}" if ext else "")
+        targetname = f"{name}SUB{T1}_{T2}{ext_norm}"
 
     ffmpeg_binary = get_ffmpeg_path()
     cmd = [
@@ -455,19 +464,41 @@ class TiffStackVideo:
                 raise KeyError(f"Cannot seek to frame {frame_index}: {e}")
 
             # Convert to display-friendly RGB uint8.
-            # This handles grayscale, palette, or high bit-depth images.
+            # Normalize high-bit-depth grayscale/float pages (e.g. 16-bit microscopy
+            # TIFFs) instead of letting Pillow clip values > 255 to solid white.
             try:
-                # Convert using PIL to ensure 8-bit viewable data
+                raw_arr = np.asarray(img)
+                if raw_arr.dtype != np.uint8 and raw_arr.ndim == 2:
+                    raw_f32 = raw_arr.astype(np.float32, copy=False)
+                    finite_mask = np.isfinite(raw_f32)
+                    if not finite_mask.all():
+                        raw_f32 = np.nan_to_num(
+                            raw_f32, nan=0.0, posinf=0.0, neginf=0.0
+                        )
+                    lo = float(raw_f32.min()) if raw_f32.size else 0.0
+                    hi = float(raw_f32.max()) if raw_f32.size else 0.0
+                    if hi > lo:
+                        norm_u8 = np.empty(raw_f32.shape, dtype=np.uint8)
+                        cv2.normalize(
+                            raw_f32,
+                            norm_u8,
+                            0,
+                            255,
+                            cv2.NORM_MINMAX,
+                            dtype=cv2.CV_8U,
+                        )
+                    else:
+                        fill_val = 255 if hi > 0 else 0
+                        norm_u8 = np.full(raw_f32.shape, fill_val, dtype=np.uint8)
+                    return np.ascontiguousarray(
+                        cv2.cvtColor(norm_u8, cv2.COLOR_GRAY2RGB)
+                    )
                 if img.mode != "RGB":
-                    # For typical 16-bit grayscale ('I;16') or others, this will
-                    # map to 8-bit display. For scientific fidelity consider
-                    # adding normalization; here we prioritize display.
                     img = img.convert("RGB")
                 arr = np.array(img, copy=True)
                 if arr.dtype != np.uint8:
-                    # Defensive: ensure uint8 for GUI
                     arr = np.clip(arr, 0, 255).astype(np.uint8)
-                return arr
+                return np.ascontiguousarray(arr)
             except Exception as e:
                 raise KeyError(
                     f"Failed to convert frame {frame_index} to RGB array: {e}"

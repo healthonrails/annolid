@@ -5,6 +5,7 @@ https://github.com/murthylab/sleap/blob/1eb06f81eb8f0bc1beedd1c3dd10902f8ff9e724
 
 """
 
+import bisect
 from dataclasses import dataclass
 import itertools
 import numpy as np
@@ -13,6 +14,83 @@ from qtpy.QtGui import QPen, QBrush, QColor, QKeyEvent, QPolygonF, QPainterPath
 
 
 from typing import Callable, Dict, Iterable, List, Optional, Union
+
+_NON_DATA_MARK_TYPES = frozenset(("tick", "tick_column", "event_start", "event_end"))
+
+
+class _TrackedMarkSet(set):
+    """Set subclass that notifies its owner whenever mutated directly."""
+
+    __slots__ = ("_on_change",)
+
+    def __init__(self, iterable=(), *, on_change: Callable[[], None]):
+        super().__init__(iterable)
+        self._on_change = on_change
+
+    def _add_silent(self, elem) -> None:
+        super().add(elem)
+
+    def _remove_silent(self, elem) -> None:
+        super().remove(elem)
+
+    def add(self, elem) -> None:
+        super().add(elem)
+        self._on_change()
+
+    def remove(self, elem) -> None:
+        super().remove(elem)
+        self._on_change()
+
+    def discard(self, elem) -> None:
+        if elem in self:
+            super().discard(elem)
+            self._on_change()
+
+    def pop(self):
+        elem = super().pop()
+        self._on_change()
+        return elem
+
+    def clear(self) -> None:
+        if self:
+            super().clear()
+            self._on_change()
+
+    def update(self, *others) -> None:
+        super().update(*others)
+        self._on_change()
+
+    def intersection_update(self, *others) -> None:
+        super().intersection_update(*others)
+        self._on_change()
+
+    def difference_update(self, *others) -> None:
+        super().difference_update(*others)
+        self._on_change()
+
+    def symmetric_difference_update(self, other) -> None:
+        super().symmetric_difference_update(other)
+        self._on_change()
+
+    def __ior__(self, other):
+        res = super().__ior__(other)
+        self._on_change()
+        return res
+
+    def __iand__(self, other):
+        res = super().__iand__(other)
+        self._on_change()
+        return res
+
+    def __isub__(self, other):
+        res = super().__isub__(other)
+        self._on_change()
+        return res
+
+    def __ixor__(self, other):
+        res = super().__ixor__(other)
+        self._on_change()
+        return res
 
 
 @dataclass(frozen=True)
@@ -215,6 +293,14 @@ class VideoSlider(QtWidgets.QGraphicsView):
         self._base_font.setPixelSize(10)
 
         self._tick_marks = []
+        self._marks_storage: _TrackedMarkSet = _TrackedMarkSet(
+            on_change=self._invalidate_mark_index
+        )
+        self._mark_val_set: set = set()
+        self._data_mark_val_set: set = set()
+        self._sorted_mark_vals: Optional[List[float]] = None
+        self._mark_index_dirty: bool = False
+        self._active_drag_cleanup: Optional[Callable[[], None]] = None
 
         # Add border rect
         outline_rect = QtCore.QRectF(0, 0, 200, self._min_height - 3)
@@ -458,8 +544,10 @@ class VideoSlider(QtWidgets.QGraphicsView):
 
     def _toVal(self, x: float, center=False) -> float:
         """Converts x position to slider value."""
-        val = x
-        val /= self._slider_width
+        slider_width = float(self._slider_width)
+        if slider_width <= 0.0:
+            return int(self._val_min)
+        val = float(x) / slider_width
         val *= max(1, self._val_max - self._val_min)
         val += self._val_min
         val = round(val)
@@ -642,7 +730,9 @@ class VideoSlider(QtWidgets.QGraphicsView):
     def releaseZoomDrag(self, x, y):
         self.zoom_box.hide()
 
-        val_a = self._zoom_start_val
+        val_a = getattr(self, "_zoom_start_val", None)
+        if val_a is None:
+            return
         val_b = self._toVal(x, center=True)
 
         val_start = min(val_a, val_b)
@@ -673,6 +763,42 @@ class VideoSlider(QtWidgets.QGraphicsView):
 
     # Methods for modifying marks on slider
 
+    @property
+    def _marks(self) -> _TrackedMarkSet:
+        storage = getattr(self, "_marks_storage", None)
+        if storage is None:
+            storage = _TrackedMarkSet(on_change=self._invalidate_mark_index)
+            self._marks_storage = storage
+        return storage
+
+    @_marks.setter
+    def _marks(self, value: Iterable[VideoSliderMark]) -> None:
+        if (
+            isinstance(value, _TrackedMarkSet)
+            and value._on_change == self._invalidate_mark_index
+        ):
+            self._marks_storage = value
+        else:
+            self._marks_storage = _TrackedMarkSet(
+                value or (), on_change=self._invalidate_mark_index
+            )
+        self._invalidate_mark_index()
+
+    def _invalidate_mark_index(self) -> None:
+        self._mark_index_dirty = True
+        self._sorted_mark_vals = None
+
+    def _ensure_mark_index(self) -> None:
+        if not getattr(self, "_mark_index_dirty", False):
+            return
+        marks = self._marks
+        self._mark_val_set = {m.val for m in marks}
+        self._data_mark_val_set = {
+            m.val for m in marks if m.mark_type not in _NON_DATA_MARK_TYPES
+        }
+        self._sorted_mark_vals = None
+        self._mark_index_dirty = False
+
     def clearMarks(self):
         """Clears all marked values for slider."""
         if hasattr(self, "_mark_items"):
@@ -683,9 +809,13 @@ class VideoSlider(QtWidgets.QGraphicsView):
             for item in self._mark_labels.values():
                 self.scene.removeItem(item)
 
-        self._marks = set()  # holds mark position
+        self._marks_storage = _TrackedMarkSet(on_change=self._invalidate_mark_index)
         self._mark_items = dict()  # holds visual Qt object for plotting mark
         self._mark_labels = dict()
+        self._mark_val_set = set()
+        self._data_mark_val_set = set()
+        self._sorted_mark_vals = None
+        self._mark_index_dirty = False
 
     def setMarks(self, marks: Iterable[Union[VideoSliderMark, int]]):
         """Sets all marked values for the slider.
@@ -750,7 +880,8 @@ class VideoSlider(QtWidgets.QGraphicsView):
             self.scene.removeItem(self._mark_items[mark])
             del self._mark_items[mark]
         if mark in self._marks:
-            self._marks.remove(mark)
+            self._marks._remove_silent(mark)
+            self._invalidate_mark_index()
 
     def getMarks(self, mark_type: str = ""):
         """Returns list of marks."""
@@ -775,7 +906,12 @@ class VideoSlider(QtWidgets.QGraphicsView):
         if new_mark.val < self._val_min:
             return
 
-        self._marks.add(new_mark)
+        self._marks._add_silent(new_mark)
+        if not self._mark_index_dirty:
+            self._mark_val_set.add(new_mark.val)
+            if new_mark.mark_type not in _NON_DATA_MARK_TYPES:
+                self._data_mark_val_set.add(new_mark.val)
+        self._sorted_mark_vals = None
 
         v_top_pad = self._header_height + 1
         v_bottom_pad = 1
@@ -868,15 +1004,25 @@ class VideoSlider(QtWidgets.QGraphicsView):
 
     def _draw_header(self):
         """Draws the header graph."""
-        if len(self.headerSeries) == 0 or self._header_height == 0:
+        slider_width_i = int(self._slider_width)
+        if (
+            len(self.headerSeries) == 0
+            or self._header_height == 0
+            or slider_width_i <= 0
+        ):
             self.poly.setPath(QPainterPath())
             return
 
         series_frame_max = self._get_header_series_len()
+        if series_frame_max <= 0:
+            self.poly.setPath(QPainterPath())
+            return
 
-        step = series_frame_max // int(self._slider_width)
-        step = max(step, 1)
+        step = max(series_frame_max // slider_width_i, 1)
         count = series_frame_max // step * step
+        if count <= 0:
+            self.poly.setPath(QPainterPath())
+            return
 
         sampled = np.full((count), 0.0, dtype=float)
 
@@ -924,6 +1070,12 @@ class VideoSlider(QtWidgets.QGraphicsView):
         x = min(x, self.box_rect.width() - self.handle.rect().width())
         return x
 
+    def _get_sorted_mark_vals(self) -> List[float]:
+        self._ensure_mark_index()
+        if self._sorted_mark_vals is None:
+            self._sorted_mark_vals = sorted(self._mark_val_set)
+        return self._sorted_mark_vals
+
     def moveHandle(self, x, y):
         """Move handle in response to mouse position.
 
@@ -937,16 +1089,18 @@ class VideoSlider(QtWidgets.QGraphicsView):
 
         val = self._toVal(x)
 
-        # snap to nearby mark within handle
-        mark_vals = [mark.val for mark in self._marks]
-        handle_left = self._toVal(x - self.handle.rect().width() / 2)
-        handle_right = self._toVal(x + self.handle.rect().width() / 2)
-        marks_in_handle = [
-            mark for mark in mark_vals if handle_left < mark < handle_right
-        ]
-        if marks_in_handle:
-            marks_in_handle.sort(key=lambda m: (abs(m - val), m > val))
-            val = marks_in_handle[0]
+        # Snap to nearby mark within handle using O(log N) binary search.
+        sorted_vals = self._get_sorted_mark_vals()
+        if sorted_vals:
+            half_w = self.handle.rect().width() / 2.0
+            handle_left = self._toVal(x - half_w)
+            handle_right = self._toVal(x + half_w)
+            lo = bisect.bisect_right(sorted_vals, handle_left)
+            hi = bisect.bisect_left(sorted_vals, handle_right)
+            if lo < hi:
+                marks_in_handle = sorted_vals[lo:hi]
+                marks_in_handle.sort(key=lambda m: (abs(m - val), m > val))
+                val = marks_in_handle[0]
 
         old = self.value()
         self.setValue(val)
@@ -1026,12 +1180,14 @@ class VideoSlider(QtWidgets.QGraphicsView):
 
     def isMarkedVal(self, val: int) -> bool:
         """Returns whether value has mark."""
-        if self.getMarksAtVal(val):
-            return True
-        return False
+        if val is None:
+            return False
+        self._ensure_mark_index()
+        return val in self._data_mark_val_set
 
     def _dec_contiguous_marked_val(self, val):
         """Decrements value within contiguously marked range if possible."""
+        self._ensure_mark_index()
         dec_val = min(
             (
                 mark.val
@@ -1043,7 +1199,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
         if dec_val < val:
             return dec_val
 
-        if val - 1 in [mark.val for mark in self._marks]:
+        if val - 1 in self._data_mark_val_set:
             return val - 1
 
         # Return original value if we can't decrement it w/in contiguous range
@@ -1051,6 +1207,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
 
     def _inc_contiguous_marked_val(self, val):
         """Increments value within contiguously marked range if possible."""
+        self._ensure_mark_index()
         inc_val = max(
             (
                 int(mark.end_val) - 1
@@ -1062,7 +1219,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
         if inc_val > val:
             return inc_val
 
-        if val + 1 in [mark.val for mark in self._marks]:
+        if val + 1 in self._data_mark_val_set:
             return val + 1
 
         # Return original value if we can't decrement it w/in contiguous range
@@ -1171,18 +1328,34 @@ class VideoSlider(QtWidgets.QGraphicsView):
         else:
             event.accept()  # mouse events shouldn't be passed to video widgets
 
+        # Disconnect any orphaned drag handler (e.g., if a modal dialog interrupted
+        # a previous drag before mouseReleaseEvent could fire).
+        if self._active_drag_cleanup is not None:
+            self._active_drag_cleanup()
+
         # Connect to signals
         if move_function is not None:
             self.mouseMoved.connect(move_function)
 
-        def done(x, y):
+        def _cleanup_drag():
+            self._active_drag_cleanup = None
             self.unsetCursor()
+            if move_function is not None:
+                try:
+                    self.mouseMoved.disconnect(move_function)
+                except (RuntimeError, TypeError):
+                    pass
+            try:
+                self.mouseReleased.disconnect(done)
+            except (RuntimeError, TypeError):
+                pass
+
+        def done(x, y):
+            _cleanup_drag()
             if release_function is not None:
                 release_function(x, y)
-            if move_function is not None:
-                self.mouseMoved.disconnect(move_function)
-            self.mouseReleased.disconnect(done)
 
+        self._active_drag_cleanup = _cleanup_drag
         self.mouseReleased.connect(done)
 
         # Emit signal

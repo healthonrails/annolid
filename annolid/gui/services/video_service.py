@@ -6,8 +6,11 @@ Handles video file operations, metadata extraction, and frame processing.
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from dataclasses import dataclass
 import logging
 from pathlib import Path
+import threading
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 try:
@@ -28,6 +31,14 @@ from annolid.core.media.video import (
 logger = logging.getLogger(__name__)
 
 
+@dataclass
+class _AuxCaptureState:
+    capture: Any
+    next_frame_index: Optional[int] = 0
+    grab_skip_disabled: bool = False
+    file_signature: Optional[Tuple[int, int]] = None
+
+
 class VideoService:
     """
     Domain service for video operations.
@@ -36,7 +47,7 @@ class VideoService:
     and managing video metadata.
     """
 
-    def __init__(self):
+    def __init__(self, *, max_aux_captures: int = 2):
         """Initialize the video service."""
         self._supported_formats = {
             ".mp4",
@@ -48,8 +59,13 @@ class VideoService:
             ".webm",
             ".m4v",
         }
+        self._lock = threading.RLock()
         self._video_capture: Optional[cv2.VideoCapture] = None
         self._current_video_path: Optional[Path] = None
+        self._next_frame_index: Optional[int] = None
+        self._grab_skip_disabled: bool = False
+        self._max_aux_captures: int = max(0, int(max_aux_captures))
+        self._aux_captures: "OrderedDict[Path, _AuxCaptureState]" = OrderedDict()
 
     def load_video(self, video_path: Union[str, Path]) -> Tuple[bool, str]:
         """
@@ -75,27 +91,31 @@ class VideoService:
             if video_path.suffix.lower() not in self._supported_formats:
                 return False, f"Unsupported video format: {video_path.suffix}"
 
-            # Close any existing video
-            self._close_video()
-
-            # Open new video
-            self._video_capture = cv2.VideoCapture(str(video_path))
-
-            if not self._video_capture.isOpened():
-                return False, f"Failed to open video file: {video_path}"
-
-            self._current_video_path = video_path
-
-            # Test reading first frame
-            ret, frame = self._video_capture.read()
-            if not ret:
+            with self._lock:
+                # Close any existing video and drop any cached auxiliary capture for this path.
                 self._close_video()
-                return False, "Failed to read video frames"
+                self._release_aux_capture_locked(video_path)
 
-            # Reset to beginning
-            self._video_capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                # Open new video
+                self._video_capture = cv2.VideoCapture(str(video_path))
 
-            return True, f"Video loaded successfully: {video_path.name}"
+                if not self._video_capture.isOpened():
+                    return False, f"Failed to open video file: {video_path}"
+
+                self._current_video_path = video_path
+
+                # Test reading first frame
+                ret, _frame = self._video_capture.read()
+                if not ret:
+                    self._close_video()
+                    return False, "Failed to read video frames"
+
+                # Reset to beginning
+                self._video_capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                self._next_frame_index = 0
+                self._grab_skip_disabled = False
+
+                return True, f"Video loaded successfully: {video_path.name}"
 
         except Exception as e:
             self._close_video()
@@ -159,19 +179,48 @@ class VideoService:
             return None
 
         try:
-            # Use current capture if it's the same video
-            if (
-                self._current_video_path
-                and Path(video_path) == self._current_video_path
-                and self._video_capture
-                and self._video_capture.isOpened()
-            ):
-                return self._extract_frame_from_capture(
-                    self._video_capture, frame_index
-                )
+            resolved_path = Path(video_path)
+            with self._lock:
+                # Use current capture if it's the same video, tracking stream position
+                # so sequential/strided reads reuse fast forward grab-skip.
+                if (
+                    self._current_video_path
+                    and resolved_path == self._current_video_path
+                    and self._video_capture
+                    and self._video_capture.isOpened()
+                ):
+                    ret, frame, next_expected, grab_disabled = read_capture_frame_bgr(
+                        self._video_capture,
+                        int(frame_index),
+                        expected_next=self._next_frame_index,
+                        max_forward_grab_skip=DEFAULT_MAX_FORWARD_GRAB_SKIP,
+                        grab_skip_disabled=self._grab_skip_disabled,
+                    )
+                    self._next_frame_index = next_expected
+                    self._grab_skip_disabled = grab_disabled
+                    if ret and frame is not None:
+                        return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    return None
 
-            # Otherwise, open temporarily
-            temp_capture = cv2.VideoCapture(str(video_path))
+                if self._max_aux_captures > 0:
+                    aux = self._get_or_open_aux_capture_locked(resolved_path)
+                    if aux is None:
+                        return None
+                    ret, frame, next_expected, grab_disabled = read_capture_frame_bgr(
+                        aux.capture,
+                        int(frame_index),
+                        expected_next=aux.next_frame_index,
+                        max_forward_grab_skip=DEFAULT_MAX_FORWARD_GRAB_SKIP,
+                        grab_skip_disabled=aux.grab_skip_disabled,
+                    )
+                    aux.next_frame_index = next_expected
+                    aux.grab_skip_disabled = grab_disabled
+                    if ret and frame is not None:
+                        return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    return None
+
+            # Fallback when auxiliary capture caching is disabled (max_aux_captures=0).
+            temp_capture = cv2.VideoCapture(str(resolved_path))
             if not temp_capture.isOpened():
                 return None
 
@@ -213,16 +262,18 @@ class VideoService:
 
             # Resize to thumbnail size
             height, width = frame.shape[:2]
+            if width <= 0 or height <= 0:
+                return None
             max_size = 200
             if width > height:
                 new_width = max_size
-                new_height = int(height * max_size / width)
+                new_height = max(1, int(round(height * max_size / width)))
             else:
                 new_height = max_size
-                new_width = int(width * max_size / height)
+                new_width = max(1, int(round(width * max_size / height)))
 
             thumbnail = cv2.resize(
-                frame, (new_width, new_height), interpolation=cv2.INTER_LINEAR
+                frame, (new_width, new_height), interpolation=cv2.INTER_AREA
             )
             return thumbnail
 
@@ -403,42 +454,61 @@ class VideoService:
         if start_idx > end_idx:
             return frames
 
-        use_current_capture = (
-            self._current_video_path is not None
-            and Path(video_path) == self._current_video_path
-            and self._video_capture is not None
-            and self._video_capture.isOpened()
-        )
-        capture = (
-            self._video_capture
-            if use_current_capture
-            else cv2.VideoCapture(str(video_path))
-        )
-        if capture is None or not capture.isOpened():
-            return frames
+        with self._lock:
+            resolved_path = Path(video_path)
+            use_current_capture = (
+                self._current_video_path is not None
+                and resolved_path == self._current_video_path
+                and self._video_capture is not None
+                and self._video_capture.isOpened()
+            )
+            aux_state: Optional[_AuxCaptureState] = None
+            temp_capture = None
+            if use_current_capture:
+                capture = self._video_capture
+                next_expected: Optional[int] = self._next_frame_index
+                grab_skip_disabled = self._grab_skip_disabled
+            elif self._max_aux_captures > 0:
+                aux_state = self._get_or_open_aux_capture_locked(resolved_path)
+                if aux_state is None:
+                    return frames
+                capture = aux_state.capture
+                next_expected = aux_state.next_frame_index
+                grab_skip_disabled = aux_state.grab_skip_disabled
+            else:
+                temp_capture = cv2.VideoCapture(str(resolved_path))
+                if not temp_capture.isOpened():
+                    return frames
+                capture = temp_capture
+                next_expected = 0
+                grab_skip_disabled = False
 
-        try:
-            next_expected: Optional[int] = None
-            grab_skip_disabled = False
-            for frame_idx in range(start_idx, end_idx + 1, step_size):
-                ret, frame_bgr, next_expected, grab_skip_disabled = (
-                    read_capture_frame_bgr(
-                        capture,
-                        frame_idx,
-                        expected_next=next_expected,
-                        max_forward_grab_skip=DEFAULT_MAX_FORWARD_GRAB_SKIP,
-                        grab_skip_disabled=grab_skip_disabled,
+            try:
+                for frame_idx in range(start_idx, end_idx + 1, step_size):
+                    ret, frame_bgr, next_expected, grab_skip_disabled = (
+                        read_capture_frame_bgr(
+                            capture,
+                            frame_idx,
+                            expected_next=next_expected,
+                            max_forward_grab_skip=DEFAULT_MAX_FORWARD_GRAB_SKIP,
+                            grab_skip_disabled=grab_skip_disabled,
+                        )
                     )
-                )
-                if ret and frame_bgr is not None:
-                    frames.append(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
-                else:
-                    break  # Stop if we can't read a frame
-        except Exception as e:
-            logger.error(f"Failed to extract frame range: {e}")
-        finally:
-            if not use_current_capture:
-                capture.release()
+                    if ret and frame_bgr is not None:
+                        frames.append(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+                    else:
+                        break  # Stop if we can't read a frame
+                if use_current_capture:
+                    self._next_frame_index = next_expected
+                    self._grab_skip_disabled = grab_skip_disabled
+                elif aux_state is not None:
+                    aux_state.next_frame_index = next_expected
+                    aux_state.grab_skip_disabled = grab_skip_disabled
+            except Exception as e:
+                logger.error(f"Failed to extract frame range: {e}")
+            finally:
+                if temp_capture is not None:
+                    temp_capture.release()
 
         return frames
 
@@ -507,12 +577,97 @@ class VideoService:
         except (ValueError, OSError, OverflowError):
             return "unknown"
 
+    @staticmethod
+    def _file_signature(video_path: Path) -> Optional[Tuple[int, int]]:
+        try:
+            st = video_path.stat()
+            return (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return None
+
+    def _release_aux_capture_locked(self, video_path: Path) -> None:
+        aux = self._aux_captures.pop(video_path, None)
+        if aux is not None and aux.capture is not None:
+            try:
+                aux.capture.release()
+            except Exception:
+                pass
+
+    def _close_aux_captures_locked(self) -> None:
+        aux_map = getattr(self, "_aux_captures", None)
+        if not aux_map:
+            return
+        while aux_map:
+            _, aux = aux_map.popitem(last=False)
+            if aux.capture is not None:
+                try:
+                    aux.capture.release()
+                except Exception:
+                    pass
+
+    def _get_or_open_aux_capture_locked(
+        self, video_path: Path
+    ) -> Optional[_AuxCaptureState]:
+        sig = self._file_signature(video_path)
+        existing = self._aux_captures.get(video_path)
+        if existing is not None:
+            if (
+                existing.capture is not None
+                and existing.capture.isOpened()
+                and existing.file_signature == sig
+            ):
+                self._aux_captures.move_to_end(video_path)
+                return existing
+            self._release_aux_capture_locked(video_path)
+
+        capture = cv2.VideoCapture(str(video_path))
+        if not capture.isOpened():
+            try:
+                capture.release()
+            except Exception:
+                pass
+            return None
+
+        state = _AuxCaptureState(
+            capture=capture,
+            next_frame_index=0,
+            grab_skip_disabled=False,
+            file_signature=sig,
+        )
+        self._aux_captures[video_path] = state
+        while len(self._aux_captures) > self._max_aux_captures:
+            _, evicted = self._aux_captures.popitem(last=False)
+            if evicted.capture is not None:
+                try:
+                    evicted.capture.release()
+                except Exception:
+                    pass
+        return state
+
+    def close_all(self) -> None:
+        """Close the active capture and all cached auxiliary captures."""
+        self._close_video()
+
     def _close_video(self) -> None:
-        """Close the current video capture."""
-        if self._video_capture:
-            self._video_capture.release()
-            self._video_capture = None
-        self._current_video_path = None
+        """Close the current video capture and cached auxiliary captures."""
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                if self._video_capture:
+                    self._video_capture.release()
+                    self._video_capture = None
+                self._current_video_path = None
+                self._next_frame_index = None
+                self._grab_skip_disabled = False
+                self._close_aux_captures_locked()
+        else:
+            if self._video_capture:
+                self._video_capture.release()
+                self._video_capture = None
+            self._current_video_path = None
+            self._next_frame_index = None
+            self._grab_skip_disabled = False
+            self._close_aux_captures_locked()
 
     def __del__(self):
         """Cleanup on destruction."""

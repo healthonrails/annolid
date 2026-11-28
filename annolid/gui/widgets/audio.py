@@ -1,4 +1,7 @@
+import os
 import sys
+import tempfile
+import wave
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -20,9 +23,60 @@ except ImportError:
         Figure = None  # type: ignore[assignment]
         SpanSelector = None  # type: ignore[assignment]
 
-from annolid.utils.audio_playback import play_audio_buffer
+from annolid.utils.audio_playback import play_audio_buffer, stop_audio_playback
 
 from annolid.data.audios import AudioLoader
+
+
+def _downsample_waveform_envelope(
+    y: np.ndarray, sample_rate: float, *, max_bins: int = 4000
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Downsample long waveforms via min/max envelope binning for fast plotting."""
+    n = int(y.shape[0])
+    if n == 0 or sample_rate <= 0.0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float32)
+    if n <= max_bins * 2:
+        return np.arange(n, dtype=np.float64) / sample_rate, y
+
+    bin_size = max(1, n // max_bins)
+    num_bins = n // bin_size
+    trimmed = y[: num_bins * bin_size].reshape(num_bins, bin_size)
+    mins = np.min(trimmed, axis=1)
+    maxs = np.max(trimmed, axis=1)
+    out_y = np.empty(num_bins * 2, dtype=np.float32)
+    out_y[0::2] = mins
+    out_y[1::2] = maxs
+    centers = (np.arange(num_bins, dtype=np.float64) + 0.5) * (bin_size / sample_rate)
+    out_t = np.repeat(centers, 2)
+    return out_t, out_y
+
+
+def _write_wav_atomic(save_path: str, samples: np.ndarray, sample_rate: int) -> None:
+    """Write mono/stereo float samples to a 16-bit PCM WAV file atomically."""
+    arr = np.asarray(samples, dtype=np.float32)
+    if not np.isfinite(arr).all():
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+    pcm16 = np.clip(np.round(arr * 32767.0), -32768, 32767).astype("<i2")
+    channels = 1 if pcm16.ndim == 1 else int(pcm16.shape[1])
+    target = Path(save_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent), prefix=".tmp_audio_", suffix=".wav"
+    )
+    os.close(fd)
+    try:
+        with wave.open(tmp_name, "wb") as wf:
+            wf.setnchannels(channels)
+            wf.setsampwidth(2)
+            wf.setframerate(int(sample_rate))
+            wf.writeframes(pcm16.tobytes())
+        os.replace(tmp_name, str(target))
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 class AudioWidget(QtWidgets.QWidget):
@@ -59,10 +113,17 @@ class AudioWidget(QtWidgets.QWidget):
         """
         super().__init__(parent)
         self.audio_path = audio_path
-        self.figure_waveform = Figure()
-        self.figure_spectrum = Figure()
-        self.canvas_waveform = FigureCanvas(self.figure_waveform)
-        self.canvas_spectrum = FigureCanvas(self.figure_spectrum)
+        self._has_matplotlib = Figure is not None and FigureCanvas is not None
+        if self._has_matplotlib:
+            self.figure_waveform = Figure()
+            self.figure_spectrum = Figure()
+            self.canvas_waveform = FigureCanvas(self.figure_waveform)
+            self.canvas_spectrum = FigureCanvas(self.figure_spectrum)
+        else:
+            self.figure_waveform = None
+            self.figure_spectrum = None
+            self.canvas_waveform = None
+            self.canvas_spectrum = None
 
         self.controls_widget = QtWidgets.QWidget(self)
         self._build_controls(self.controls_widget)
@@ -72,8 +133,16 @@ class AudioWidget(QtWidgets.QWidget):
         plots_widget = QtWidgets.QWidget(self)
         plots_layout = QtWidgets.QVBoxLayout(plots_widget)
         plots_layout.setContentsMargins(0, 0, 0, 0)
-        plots_layout.addWidget(self.canvas_waveform)
-        plots_layout.addWidget(self.canvas_spectrum)
+        if self._has_matplotlib:
+            plots_layout.addWidget(self.canvas_waveform)
+            plots_layout.addWidget(self.canvas_spectrum)
+        else:
+            placeholder = QtWidgets.QLabel(
+                "Waveform and spectrogram plots require optional dependency 'matplotlib'.",
+                plots_widget,
+            )
+            placeholder.setAlignment(Qt.AlignCenter)
+            plots_layout.addWidget(placeholder)
 
         splitter = QtWidgets.QSplitter(Qt.Horizontal, self)
         splitter.addWidget(plots_widget)
@@ -100,9 +169,10 @@ class AudioWidget(QtWidgets.QWidget):
                 self.audio_loader = AudioLoader(audio_path)
             except Exception:
                 self.audio_loader = None
-        for canvas in (self.canvas_waveform, self.canvas_spectrum):
-            canvas.mpl_connect("button_press_event", self._on_canvas_press)
-            canvas.mpl_connect("button_release_event", self._on_canvas_release)
+        if self._has_matplotlib:
+            for canvas in (self.canvas_waveform, self.canvas_spectrum):
+                canvas.mpl_connect("button_press_event", self._on_canvas_press)
+                canvas.mpl_connect("button_release_event", self._on_canvas_release)
 
         self._refresh_plots()
 
@@ -168,39 +238,81 @@ class AudioWidget(QtWidgets.QWidget):
         self._update_controls_state()
 
     def plot(self):
-        """Plot the audio waveform and spectrum."""
+        """Plot the audio waveform and spectrum with bounded work for long clips."""
+        raw_y = np.asarray(self.audio_loader.audio_data, dtype=np.float32)
+        if raw_y.ndim == 2:
+            if raw_y.shape[0] <= 8 and raw_y.shape[1] > raw_y.shape[0]:
+                y = np.mean(raw_y, axis=0, dtype=np.float32)
+            else:
+                y = np.mean(raw_y, axis=1, dtype=np.float32)
+        else:
+            y = raw_y.reshape(-1)
+        sample_rate = float(getattr(self.audio_loader, "sample_rate", 0) or 0.0)
+        if sample_rate <= 0.0 or y.size == 0:
+            self.clear()
+            return
+
+        self._duration_sec = (
+            float(y.shape[0] - 1) / sample_rate if y.shape[0] > 1 else 0.0
+        )
+        self._sync_selection_limits()
+        if not self._has_matplotlib:
+            return
+
         self.figure_waveform.clear()
-        # Waveform plot
         ax_waveform = self.figure_waveform.add_subplot(111)
-        y = self.audio_loader.audio_data
-        sample_rate = float(self.audio_loader.sample_rate)
-        times = np.arange(0, len(y)) / sample_rate
-        self._duration_sec = float(times[-1]) if len(times) else 0.0
-        ax_waveform.plot(times, y)
+        plot_t, plot_y = _downsample_waveform_envelope(y, sample_rate)
+        ax_waveform.plot(plot_t, plot_y, linewidth=0.7)
         ax_waveform.set_xlabel("Time (s)")
         ax_waveform.set_ylabel("Amplitude")
         ax_waveform.set_title("Audio Waveform")
-        self._sync_selection_limits()
+        if self._duration_sec > 0.0:
+            ax_waveform.set_xlim(0.0, self._duration_sec)
         self._attach_span_selector(ax_waveform)
 
-        # Spectrum plot
+        # Adaptive spectrogram sizing to bound CPU & RAM on long recordings.
         self.figure_spectrum.clear()
         ax_spectrum = self.figure_spectrum.add_subplot(111)
-        spectrum, frequencies, times, _ = ax_spectrum.specgram(
-            y, Fs=self.audio_loader.sample_rate
-        )
+        max_spec_columns = 2000
+        min_nfft = 16
+        if y.shape[0] >= min_nfft:
+            target_nfft = 256
+            if y.shape[0] < target_nfft:
+                target_nfft = 1 << (int(y.shape[0]).bit_length() - 1)
+                target_nfft = max(min_nfft, target_nfft)
+            spec_y = y
+            spec_fs = sample_rate
+            # Decimate very long clips before STFT to avoid >200MB dense spectrograms.
+            approx_cols = spec_y.shape[0] // max(1, target_nfft // 2)
+            if approx_cols > max_spec_columns:
+                stride = max(1, approx_cols // max_spec_columns)
+                spec_y = spec_y[::stride]
+                spec_fs = sample_rate / float(stride)
+                if spec_y.shape[0] < target_nfft:
+                    target_nfft = max(
+                        min_nfft, 1 << (int(spec_y.shape[0]).bit_length() - 1)
+                    )
+            noverlap = min(target_nfft // 2, max(0, target_nfft - 1))
+            if spec_y.shape[0] >= target_nfft:
+                with np.errstate(divide="ignore"):
+                    _spectrum, _frequencies, spec_times, im = ax_spectrum.specgram(
+                        spec_y, NFFT=target_nfft, noverlap=noverlap, Fs=spec_fs
+                    )
+                if len(spec_times) > 0 and spec_times[-1] > 0:
+                    ax_spectrum.set_xlim(
+                        0.0, max(float(spec_times[-1]), self._duration_sec)
+                    )
+                colorbar = self.figure_spectrum.colorbar(im)
+                colorbar.set_label("Intensity")
         ax_spectrum.set_xlabel("Time (s)")
         ax_spectrum.set_ylabel("Frequency (Hz)")
         ax_spectrum.set_title("Audio Spectrum")
-        ax_spectrum.set_xlim(0, times[-1])  # Set xlim based on waveform times
-        colorbar = self.figure_spectrum.colorbar(_)
-        colorbar.set_label("Intensity")
 
         self.canvas_waveform.draw()
         self.canvas_spectrum.draw()
 
     def _attach_span_selector(self, ax_waveform) -> None:
-        if not self.audio_loader:
+        if not self.audio_loader or SpanSelector is None:
             self._span_selector = None
             return
 
@@ -233,10 +345,11 @@ class AudioWidget(QtWidgets.QWidget):
 
     def clear(self):
         """Clear any plotted data."""
-        self.figure_waveform.clear()
-        self.figure_spectrum.clear()
-        self.canvas_waveform.draw()
-        self.canvas_spectrum.draw()
+        if self._has_matplotlib:
+            self.figure_waveform.clear()
+            self.figure_spectrum.clear()
+            self.canvas_waveform.draw()
+            self.canvas_spectrum.draw()
         self._duration_sec = 0.0
         self._selection = None
         self._span_selector = None
@@ -463,7 +576,12 @@ class AudioWidget(QtWidgets.QWidget):
         self.stop_playback()
         play_method = getattr(self.audio_loader, "play", None)
         if callable(play_method):
-            play_method()
+            try:
+                started = play_method(start_frame=0)
+            except TypeError:
+                started = play_method()
+            if started is False:
+                self.status_label.setText("Audio playback unavailable.")
             return
         started = play_audio_buffer(
             self.audio_loader.audio_data,
@@ -474,12 +592,19 @@ class AudioWidget(QtWidgets.QWidget):
             self.status_label.setText("Audio playback unavailable.")
 
     def stop_playback(self) -> None:
-        if not self.audio_loader:
-            return
-        stop_method = getattr(self.audio_loader, "stop", None)
-        if callable(stop_method):
-            stop_method()
+        if self.audio_loader:
+            stop_method = getattr(self.audio_loader, "stop", None)
+            if callable(stop_method):
+                stop_method()
+            else:
+                stop_audio_playback()
+        else:
+            stop_audio_playback()
         self.status_label.setText("")
+
+    def closeEvent(self, event) -> None:
+        self.stop_playback()
+        super().closeEvent(event)
 
     def add_segment_from_selection(self) -> None:
         if not self._selection:
@@ -539,10 +664,27 @@ class AudioWidget(QtWidgets.QWidget):
         try:
             import soundfile as sf
         except Exception:
+            sf = None
+
+        if sf is None:
+            if Path(save_path).suffix.lower() == ".wav":
+                try:
+                    _write_wav_atomic(
+                        save_path, samples, int(self.audio_loader.sample_rate)
+                    )
+                except Exception as exc:
+                    QtWidgets.QMessageBox.warning(
+                        self,
+                        "Save Segment",
+                        f"Failed to save segment:\n{exc}",
+                    )
+                    return
+                self.status_label.setText(f"Saved: {Path(save_path).name}")
+                return
             QtWidgets.QMessageBox.warning(
                 self,
                 "Save Segment",
-                "Saving audio requires the 'soundfile' package.",
+                "Saving non-WAV audio requires the 'soundfile' package.",
             )
             return
 
@@ -558,8 +700,16 @@ class AudioWidget(QtWidgets.QWidget):
 
         self.status_label.setText(f"Saved: {Path(save_path).name}")
 
+    @staticmethod
+    def _is_left_mouse_button(button) -> bool:
+        if button is None:
+            return False
+        if button == 1 or button == Qt.LeftButton:
+            return True
+        return getattr(button, "value", None) == 1
+
     def _on_canvas_press(self, event) -> None:
-        if event.button != Qt.LeftButton:
+        if not self._is_left_mouse_button(getattr(event, "button", None)):
             return
         if not self.audio_loader:
             return
@@ -568,7 +718,7 @@ class AudioWidget(QtWidgets.QWidget):
         self._mouse_down_xdata = float(event.xdata)
 
     def _on_canvas_release(self, event) -> None:
-        if event.button != Qt.LeftButton:
+        if not self._is_left_mouse_button(getattr(event, "button", None)):
             return
         if not self.audio_loader:
             return
@@ -583,10 +733,11 @@ class AudioWidget(QtWidgets.QWidget):
         if abs(x_up - x_down) > self.CLICK_DRAG_THRESHOLD_SEC:
             return
 
-        start_sec = x_up
+        start_sec = max(0.0, x_up)
         end_sec = start_sec + 1.0
-        if self._duration_sec:
-            end_sec = max(start_sec, end_sec)
+        if self._duration_sec > 0.0:
+            start_sec = min(start_sec, self._duration_sec)
+            end_sec = min(self._duration_sec, end_sec)
         self._set_selection(start_sec, end_sec)
         self.play_selection()
 

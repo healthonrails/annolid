@@ -459,6 +459,11 @@ class CoreInteractionMixin:
     def update_step_size(self, value):
         self.step_size = value
         self.stepSizeWidget.set_value(self.step_size)
+        if bool(getattr(self, "isPlaying", False)):
+            if hasattr(self, "_play_synchronized_video_audio"):
+                self._play_synchronized_video_audio(getattr(self, "frame_number", 0))
+            if hasattr(self, "_anchor_playback_clock"):
+                self._anchor_playback_clock(getattr(self, "frame_number", 0))
 
     def set_advanced_params(self):
         sam3_defaults = self.sam3_manager.dialog_defaults(self._config)

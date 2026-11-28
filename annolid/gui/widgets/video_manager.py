@@ -184,13 +184,23 @@ class VideoManagerWidget(QWidget):
         if not folder_path:
             return
 
-        video_extensions = {".mp4", ".avi", ".mov", ".mkv", ".mpg"}
-        video_files = [
+        video_extensions = {
+            ".mp4",
+            ".avi",
+            ".mov",
+            ".mkv",
+            ".mpg",
+            ".mpeg",
+            ".m4v",
+            ".webm",
+            ".wmv",
+        }
+        video_files = sorted(
             os.path.join(root, file)
             for root, _, files in os.walk(folder_path)
             for file in files
             if os.path.splitext(file)[1].lower() in video_extensions
-        ]
+        )
 
         for video in video_files:
             if video not in self.imported_videos:
@@ -206,7 +216,7 @@ class VideoManagerWidget(QWidget):
         store = AnnotationStore.for_frame_path(
             output_folder / f"{output_folder.name}_000000000.json"
         )
-        if store.store_path.exists() and list(store.iter_frames()):
+        if store.store_path.exists() and next(store.iter_frames(), None) is not None:
             return "Yes"
 
         return "No"

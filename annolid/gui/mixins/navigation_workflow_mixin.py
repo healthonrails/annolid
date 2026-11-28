@@ -146,22 +146,36 @@ class NavigationWorkflowMixin:
 
             if self.video_loader is not None:
                 last_frame = max(0, int(self.num_frames) - 1)
-                if self.frame_number >= last_frame:
+                current_frame = int(self.frame_number or 0)
+                if current_frame >= last_frame:
                     if getattr(self, "isPlaying", False):
                         self.frame_number = last_frame
                         self.togglePlay()
-                    else:
-                        self.frame_number = 0
+                        self._update_frame_display_and_emit_update()
+                        return
+                    target_frame = 0
                 else:
                     step = max(1, int(self.step_size or 1))
-                    if self.frame_number + step <= last_frame:
-                        self.frame_number += step
+                    clock = (
+                        getattr(self, "_playback_clock", None)
+                        if (getattr(self, "isPlaying", False) and step == 1)
+                        else None
+                    )
+                    if clock is not None and getattr(clock, "active", False):
+                        target_frame = clock.next_frame(
+                            current_frame,
+                            last_frame=last_frame,
+                            current_pts_ms=getattr(
+                                self, "current_frame_time_stamp", None
+                            ),
+                        )
+                        if target_frame is None:
+                            return
                     else:
-                        self.frame_number = last_frame
+                        target_frame = min(last_frame, current_frame + step)
                 self._suppress_audio_seek = True
                 try:
-                    self.set_frame_number(self.frame_number)
-                    self._set_seekbar_value_without_signal(self.frame_number)
+                    self.set_frame_number(target_frame)
                 finally:
                     self._suppress_audio_seek = False
                 if not bool(
@@ -240,9 +254,8 @@ class NavigationWorkflowMixin:
 
             if self.video_loader is not None:
                 step = max(1, int(self.step_size or 1))
-                self.frame_number = max(0, int(self.frame_number) - step)
-                self.set_frame_number(self.frame_number)
-                self._set_seekbar_value_without_signal(self.frame_number)
+                target_frame = max(0, int(self.frame_number or 0) - step)
+                self.set_frame_number(target_frame)
 
             else:
                 visible_files = self._checked_file_paths()
