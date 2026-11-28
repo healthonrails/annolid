@@ -11,9 +11,9 @@ import io
 
 import cv2
 import imageio
+import matplotlib
 import numpy as np
 import torch
-from matplotlib import cm
 
 from annolid.core.media.video import CV2Video
 from annolid.utils.logger import logger
@@ -27,8 +27,16 @@ from .video_depth_anything.video_depth_stream import (
     VideoDepthAnything as StreamingVideoDepthAnything,
 )
 
+
+def _get_colormap(name: str):
+    colormaps = getattr(matplotlib, "colormaps", None)
+    if colormaps is not None and hasattr(colormaps, "get_cmap"):
+        return colormaps.get_cmap(name)
+    return matplotlib.cm.get_cmap(name)
+
+
 _INFERNO_PALETTE = (
-    cm.get_cmap("inferno", 256)(np.linspace(0.0, 1.0, 256))[:, :3] * 255.0
+    _get_colormap("inferno")(np.linspace(0.0, 1.0, 256))[:, :3] * 255.0
 ).astype(np.uint8)
 
 
@@ -149,6 +157,7 @@ def _save_depth_frames(
     flattened = depths.reshape(-1)
     d_min = float(flattened.min()) if flattened.size else 0.0
     d_max = float(flattened.max()) if flattened.size else 1.0
+    palette = None if grayscale else _get_colormap("inferno")
     result_paths: List[str] = []
     for idx, depth in enumerate(depths):
         normalized = (depth - d_min) / (d_max - d_min + 1e-9)
@@ -156,7 +165,6 @@ def _save_depth_frames(
             vis = (normalized * 255).astype(np.uint8)
             imageio.imwrite(str(depth_frames_dir / f"depth_{idx:05d}.png"), vis)
         else:
-            palette = cm.get_cmap("inferno")
             colored = (palette(normalized)[:, :, :3] * 255).astype(np.uint8)
             imageio.imwrite(str(depth_frames_dir / f"depth_{idx:05d}.png"), colored)
         result_paths.append(str(depth_frames_dir / f"depth_{idx:05d}.png"))

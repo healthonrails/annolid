@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image
 import torch
 import torch.nn.functional as F
-import matplotlib.cm as cm
+import matplotlib
 
 from annolid.features import Dinov3FeatureExtractor, Dinov3Config
 
@@ -41,9 +41,13 @@ class DinoPatchSimilarity:
         heat_img = Image.fromarray((heat01 * 255).astype(np.uint8)).resize(
             (W, H), resample=Image.NEAREST
         )
-        rgba = (cm.get_cmap(colormap)(np.asarray(heat_img) / 255.0) * 255).astype(
-            np.uint8
+        colormaps = getattr(matplotlib, "colormaps", None)
+        cmap = (
+            colormaps.get_cmap(colormap)
+            if colormaps is not None and hasattr(colormaps, "get_cmap")
+            else matplotlib.cm.get_cmap(colormap)
         )
+        rgba = (cmap(np.asarray(heat_img) / 255.0) * 255).astype(np.uint8)
         ov = Image.fromarray(rgba, "RGBA")
         ov.putalpha(int(alpha * 255))
         out = Image.alpha_composite(base.convert("RGBA"), ov)

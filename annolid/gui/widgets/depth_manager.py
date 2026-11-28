@@ -14,7 +14,6 @@ import imageio
 import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
 
-from annolid.depth import run_video_depth_anything as depth_run
 from annolid.gui.qt_threads import configure_worker_thread_stack
 from annolid.gui.workers import FlexibleWorker
 from annolid.gui.widgets.depth_settings_dialog import DepthSettingsDialog
@@ -102,6 +101,8 @@ class DepthManager(QtCore.QObject):
             else video_path.parent / f"{video_path.stem}"
         )
         output_dir.mkdir(parents=True, exist_ok=True)
+
+        from annolid.depth import run_video_depth_anything as depth_run
 
         worker = FlexibleWorker(
             depth_run,

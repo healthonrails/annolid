@@ -933,3 +933,31 @@ def test_depth_manager_clear_coalescing_error_restore_override_and_menu_toggle(
     assert dm._depth_record_offsets == {}
     assert dm._depth_overlay_cache == {}
     assert window.canvas.last_depth_overlay is None
+
+
+def test_depth_colormap_compat_without_legacy_cm_get_cmap(monkeypatch) -> None:
+    import ast
+    import matplotlib
+
+    # DepthManager module must keep annolid.depth lazy (no eager torch/matplotlib import).
+    dm_src = Path("annolid/gui/widgets/depth_manager.py").read_text(encoding="utf-8")
+    tree = ast.parse(dm_src)
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.startswith("annolid.depth")
+
+    # Simulate Matplotlib 3.9+ where matplotlib.cm.get_cmap was removed.
+    from annolid.depth import run as depth_run_mod
+
+    monkeypatch.delattr(matplotlib.cm, "get_cmap", raising=False)
+    cmap = depth_run_mod._get_colormap("inferno")
+    rgba = cmap(0.5)
+    assert len(rgba) == 4
+
+    colored, d_min, d_max = depth_run_mod._colorize_depth_map(
+        np.linspace(0.0, 5.0, 16, dtype=np.float32).reshape(4, 4),
+        grayscale=False,
+    )
+    assert colored.shape == (4, 4, 3)
+    assert colored.dtype == np.uint8
+    assert d_max > d_min
