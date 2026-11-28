@@ -1,13 +1,13 @@
-# This workflow will install Python dependencies, run tests and lint with a single version of Python
-# For more information see: https://help.github.com/actions/language-and-framework-guides/using-python-with-github-actions
+# Annolid CI: fast parallel lint, core + optional SAM3 tests, agent eval gate, and strict docs verification.
 
 name: Annolid CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: annolid-ci-${{ github.ref }}
@@ -16,159 +16,245 @@ concurrency:
 permissions:
   contents: read
 
-jobs:
-  build:
+env:
+  QT_QPA_PLATFORM: offscreen
+  MPLBACKEND: Agg
+  ANNOLID_DISABLE_BOT_AUTOSTART: "1"
+  PYTHONUNBUFFERED: "1"
 
+jobs:
+  lint:
+    name: Lint, lockfile, and script checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python and uv environment
+        uses: ./.github/actions/setup-uv-venv
+        with:
+          python-version: "3.11"
+          cache-suffix: ci-lint
+
+      - name: Install lint tooling
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          uv pip install flake8 "ruff==0.14.14" pyyaml
+
+      - name: Lint with ruff and flake8
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          ruff check --config pyproject.toml annolid tests scripts
+          ruff format --check --config pyproject.toml annolid tests scripts
+          FLK_EXCLUDES="annolid/segmentation/SAM,annolid/segmentation/cutie_vos,annolid/segmentation/yolact,annolid/segmentation/MEDIAR,annolid/detector/countgd,annolid/detector/yolov5,annolid/depth/video_depth_anything,annolid/tracker/cowtracker/cowtracker/thirdparty"
+          # Stop the build on Python syntax errors or undefined names.
+          flake8 annolid tests --count --select=E9,F63,F7,F82 --exclude="$FLK_EXCLUDES" --show-source --statistics
+          # Report complexity/line-length warnings without blocking.
+          flake8 annolid tests --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics --exclude="$FLK_EXCLUDES"
+
+      - name: Verify lockfile, shell scripts, and workflow YAML
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          uv lock --check
+          bash -n \
+            install.sh \
+            scripts/release.sh \
+            scripts/sync_docs_to_site_root.sh \
+            scripts/sync_book_build_to_site_root.sh \
+            scripts/sync_landing_page_to_site_root.sh \
+            scripts/write_legacy_redirects.sh
+          python - <<'PY'
+          from pathlib import Path
+          import yaml
+
+          yaml_files = sorted(Path(".github").rglob("*.yml")) + sorted(
+              Path(".github").rglob("*.yaml")
+          )
+          assert yaml_files, "Expected workflow YAML files under .github/"
+          for path in yaml_files:
+              data = yaml.safe_load(path.read_text(encoding="utf-8"))
+              assert isinstance(data, dict), f"Invalid YAML mapping: {path}"
+          print(f"Validated {len(yaml_files)} GitHub YAML files.")
+          PY
+
+  build:
+    name: Test suite (base + SAM3 + agent eval)
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
     steps:
-    - uses: actions/checkout@v6
-      with:
-        fetch-depth: 0
-        submodules: recursive
-    - name: Free disk space
-      run: |
-        df -h
-        sudo rm -rf /usr/share/dotnet || true
-        sudo rm -rf /usr/local/lib/android || true
-        sudo rm -rf /opt/ghc || true
-        sudo apt-get clean
-        sudo rm -rf /var/lib/apt/lists/*
-        df -h
-    - name: Set up Python 3.11
-      uses: actions/setup-python@v6
-      with:
-        python-version: 3.11
-    - name: Set up uv and virtual environment
-      run: |
-        python -m pip install --upgrade pip
-        python -m pip install uv
-        uv venv .venv
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          submodules: recursive
 
-    - name: Set up uv cache
-      uses: actions/cache@v5
-      with:
-        path: ~/.cache/uv
-        key: ${{ runner.os }}-uv-${{ hashFiles('pyproject.toml', 'uv.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-uv-
+      - name: Free disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+          df -h
 
-    - name: Install Linux GUI runtime dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y \
-          libegl1 \
-          libgl1 \
-          libxkbcommon-x11-0 \
-          libxcb-cursor0
+      - name: Set up Python and uv environment
+        uses: ./.github/actions/setup-uv-venv
+        with:
+          python-version: "3.11"
+          cache-suffix: ci-test
 
-    - name: Install dependencies
-      run: |
-        source .venv/bin/activate
-        uv pip install flake8 "ruff==0.14.14" pytest
-        # Avoid pulling huge CUDA runtime wheels in CI: install CPU-only PyTorch explicitly,
-        # then install Annolid (and its declared dependencies) from pyproject.toml.
-        uv pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
-        uv pip install ".[gui,test]"
-    - name: Lint with ruff and flake8
-      run: |
-        source .venv/bin/activate
-        ruff check --config pyproject.toml annolid tests scripts
-        ruff format --check --config pyproject.toml annolid tests scripts
-        FLK_EXCLUDES="annolid/segmentation/SAM,annolid/segmentation/cutie_vos,annolid/segmentation/yolact,annolid/detector/countgd,annolid/detector/yolov5,annolid/depth/video_depth_anything"
-        # stop the build if there are Python syntax errors or undefined names
-        flake8 annolid tests --count --select=E9,F63,F7,F82 --exclude="$FLK_EXCLUDES" --show-source --statistics
-        # exit-zero treats all errors as warnings. The GitHub editor is 127 chars wide
-        flake8 annolid tests --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics --exclude="$FLK_EXCLUDES"
-    - name: Test with pytest (base)
-      run: |
-        source .venv/bin/activate
-        export QT_QPA_PLATFORM=offscreen
-        export ANNOLID_DISABLE_BOT_AUTOSTART=1
-        pytest --ignore=tests/test_sam3_prompt_transaction_contract.py
-    - name: Install SAM3 optional dependencies
-      run: |
-        source .venv/bin/activate
-        uv pip install ".[sam3]"
-    - name: Test with pytest (SAM3 optional)
-      run: |
-        source .venv/bin/activate
-        export QT_QPA_PLATFORM=offscreen
-        export ANNOLID_DISABLE_BOT_AUTOSTART=1
-        if ls tests/test_sam3*.py >/dev/null 2>&1; then
-          pytest -q tests/test_sam3*.py
-        else
-          echo "No SAM3-specific tests found."
-        fi
-    - name: Agent/update integration smoke tests
-      run: |
-        source .venv/bin/activate
-        pytest -q \
-          tests/test_agent_skill_precedence.py \
-          tests/test_agent_memory_flush.py \
-          tests/test_update_manager_flow.py \
-          tests/test_update_rollback.py
-    - name: Agent eval gate (skills/routing/prompt changes)
-      run: |
-        source .venv/bin/activate
-        if [ "${{ github.event_name }}" = "pull_request" ]; then
-          git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.sha }}" > /tmp/changed_files.txt
-        else
-          git diff --name-only HEAD~1 HEAD > /tmp/changed_files.txt || true
-        fi
-        cat > /tmp/agent_eval_traces.jsonl <<'JSONL'
-        {"trace_id":"track_qc","user_message":"run track qc","expected_substring":"track_qc"}
-        {"trace_id":"kinematics","user_message":"compute kinematics","expected_substring":"kinematics"}
-        JSONL
-        cat > /tmp/agent_eval_baseline.jsonl <<'JSONL'
-        {"trace_id":"track_qc","content":"track_qc report ready"}
-        {"trace_id":"kinematics","content":"kinematics report ready"}
-        JSONL
-        cat > /tmp/agent_eval_candidate.jsonl <<'JSONL'
-        {"trace_id":"track_qc","content":"track_qc report ready"}
-        {"trace_id":"kinematics","content":"kinematics report ready"}
-        JSONL
-        annolid-run agent eval run \
-          --traces /tmp/agent_eval_traces.jsonl \
-          --baseline-responses /tmp/agent_eval_baseline.jsonl \
-          --candidate-responses /tmp/agent_eval_candidate.jsonl \
-          --out /tmp/agent_eval_report.json \
-          --max-regressions 0
-        annolid-run agent eval gate \
-          --changed-files /tmp/changed_files.txt \
-          --report /tmp/agent_eval_report.json \
-          --max-regressions 0 \
-          --min-pass-rate 1.0
-    - name: Detect docs changes
-      id: docs_changes
-      run: |
-        set -euo pipefail
-        DOCS_CHANGED=false
-        if [ "${{ github.event_name }}" = "pull_request" ]; then
-          CHANGED_FILES=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}" || true)
-        else
-          BEFORE="${{ github.event.before }}"
-          AFTER="${{ github.sha }}"
-          if [[ -z "$BEFORE" || "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
-            BEFORE="HEAD~1"
+      - name: Install Linux GUI runtime dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 \
+            libgl1 \
+            libxkbcommon-x11-0 \
+            libxcb-cursor0
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          # Avoid pulling huge CUDA runtime wheels in CI: install CPU-only PyTorch explicitly,
+          # then install Annolid (and its declared dependencies) from pyproject.toml.
+          uv pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          uv pip install ".[gui,test]"
+
+      - name: Test with pytest (base)
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          pytest -o log_cli=false --durations=25 --ignore=tests/test_sam3_prompt_transaction_contract.py
+
+      - name: Install SAM3 optional dependencies
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          uv pip install ".[sam3]"
+
+      - name: Test with pytest (SAM3 optional)
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          if ls tests/test_sam3*.py >/dev/null 2>&1; then
+            pytest -q -o log_cli=false tests/test_sam3*.py
+          else
+            echo "No SAM3-specific tests found."
           fi
-          CHANGED_FILES=$(git diff --name-only "$BEFORE" "$AFTER" || true)
-        fi
-        if echo "$CHANGED_FILES" | grep -Eq '^(docs/|mkdocs.yml|docs/requirements_mkdocs\.txt|scripts/write_legacy_redirects.sh|\.github/workflows/CI\.yml|\.github/workflows/docs-pages\.yml|\.github/workflows/docs-quality\.yml|\.github/workflows/healthonrails-site-sync\.yml)'; then
-          DOCS_CHANGED=true
-        fi
-        echo "docs_changed=$DOCS_CHANGED" >> "$GITHUB_OUTPUT"
-        echo "docs_changed=$DOCS_CHANGED"
-    - name: Install docs dependencies
-      if: steps.docs_changes.outputs.docs_changed == 'true'
-      run: |
-        source .venv/bin/activate
-        uv pip install -r docs/requirements_mkdocs.txt
-    - name: Build docs in strict mode
-      if: steps.docs_changes.outputs.docs_changed == 'true'
-      run: |
-        source .venv/bin/activate
-        export NO_MKDOCS_2_WARNING=1
-        DOCS_BUILD_DIR="$(mktemp -d /tmp/annolid-docs-html.XXXXXX)"
-        mkdocs build --strict --clean --config-file mkdocs.yml --site-dir "$DOCS_BUILD_DIR"
+
+      - name: Agent eval gate (skills/routing/prompt changes)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          EVAL_TMP="$(mktemp -d)"
+          trap 'rm -rf "${EVAL_TMP}"' EXIT
+
+          if [[ "${EVENT_NAME}" == "pull_request" && -n "${PR_BASE_SHA}" ]]; then
+            git diff --name-only "${PR_BASE_SHA}...${EVENT_SHA}" > "${EVAL_TMP}/changed_files.txt" || true
+          else
+            BEFORE="${EVENT_BEFORE}"
+            if [[ -z "${BEFORE}" || "${BEFORE}" == "0000000000000000000000000000000000000000" ]]; then
+              BEFORE="HEAD~1"
+            fi
+            git diff --name-only "${BEFORE}" "${EVENT_SHA}" > "${EVAL_TMP}/changed_files.txt" || true
+          fi
+
+          cat > "${EVAL_TMP}/agent_eval_traces.jsonl" <<'JSONL'
+          {"trace_id":"track_qc","user_message":"run track qc","expected_substring":"track_qc"}
+          {"trace_id":"kinematics","user_message":"compute kinematics","expected_substring":"kinematics"}
+          JSONL
+          cat > "${EVAL_TMP}/agent_eval_baseline.jsonl" <<'JSONL'
+          {"trace_id":"track_qc","content":"track_qc report ready"}
+          {"trace_id":"kinematics","content":"kinematics report ready"}
+          JSONL
+          cat > "${EVAL_TMP}/agent_eval_candidate.jsonl" <<'JSONL'
+          {"trace_id":"track_qc","content":"track_qc report ready"}
+          {"trace_id":"kinematics","content":"kinematics report ready"}
+          JSONL
+          annolid-run agent eval run \
+            --traces "${EVAL_TMP}/agent_eval_traces.jsonl" \
+            --baseline-responses "${EVAL_TMP}/agent_eval_baseline.jsonl" \
+            --candidate-responses "${EVAL_TMP}/agent_eval_candidate.jsonl" \
+            --out "${EVAL_TMP}/agent_eval_report.json" \
+            --max-regressions 0
+          annolid-run agent eval gate \
+            --changed-files "${EVAL_TMP}/changed_files.txt" \
+            --report "${EVAL_TMP}/agent_eval_report.json" \
+            --max-regressions 0 \
+            --min-pass-rate 1.0
+
+  docs:
+    name: Strict docs build check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Detect docs changes
+        id: docs_changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          DOCS_CHANGED=false
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            DOCS_CHANGED=true
+          else
+            if [[ "${EVENT_NAME}" == "pull_request" && -n "${PR_BASE_SHA}" ]]; then
+              CHANGED_FILES=$(git diff --name-only "${PR_BASE_SHA}" "${EVENT_SHA}" || true)
+            else
+              BEFORE="${EVENT_BEFORE}"
+              if [[ -z "${BEFORE}" || "${BEFORE}" == "0000000000000000000000000000000000000000" ]]; then
+                BEFORE="HEAD~1"
+              fi
+              CHANGED_FILES=$(git diff --name-only "${BEFORE}" "${EVENT_SHA}" || true)
+            fi
+            if echo "${CHANGED_FILES}" | grep -Eq '^(docs/|mkdocs\.yml|docs/requirements_mkdocs\.txt|scripts/write_legacy_redirects\.sh|\.github/workflows/CI\.yml|\.github/workflows/docs-pages\.yml|\.github/workflows/docs-quality\.yml|\.github/workflows/healthonrails-site-sync\.yml)'; then
+              DOCS_CHANGED=true
+            fi
+          fi
+          echo "docs_changed=${DOCS_CHANGED}" >> "$GITHUB_OUTPUT"
+          echo "docs_changed=${DOCS_CHANGED}"
+
+      - name: Set up Python and uv environment
+        if: steps.docs_changes.outputs.docs_changed == 'true'
+        uses: ./.github/actions/setup-uv-venv
+        with:
+          python-version: "3.11"
+          cache-dependency-glob: docs/requirements_mkdocs.txt
+          cache-suffix: docs
+
+      - name: Install docs dependencies
+        if: steps.docs_changes.outputs.docs_changed == 'true'
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          uv pip install -r docs/requirements_mkdocs.txt
+
+      - name: Build docs in strict mode
+        if: steps.docs_changes.outputs.docs_changed == 'true'
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          export NO_MKDOCS_2_WARNING=1
+          DOCS_BUILD_DIR="$(mktemp -d /tmp/annolid-docs-html.XXXXXX)"
+          trap 'rm -rf "${DOCS_BUILD_DIR}"' EXIT
+          mkdocs build --strict --clean --config-file mkdocs.yml --site-dir "${DOCS_BUILD_DIR}"

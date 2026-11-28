@@ -2,7 +2,9 @@ name: Docs Quality
 
 on:
   push:
+    branches: [main]
   pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -22,22 +24,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Debug changed files
-        run: |
-          echo "event=${{ github.event_name }}"
-          echo "ref=${{ github.ref }}"
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            echo "base=${{ github.event.pull_request.base.sha }}"
-            echo "head=${{ github.sha }}"
-            git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}" | sed '/^$/d' || true
-          else
-            echo "before=${{ github.event.before }}"
-            echo "after=${{ github.sha }}"
-            git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" | sed '/^$/d' || true
-          fi
-
       - name: Determine docs and website changes
         id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           RELEVANT_CHANGED=false
@@ -59,24 +52,23 @@ jobs:
             echo "$files" | sed '/^$/d' | sort -u
           }
 
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
             RELEVANT_CHANGED=true
-          elif [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            CHANGED_FILES=$(collect_changed_files "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")
+          elif [[ "${EVENT_NAME}" == "pull_request" && -n "${PR_BASE_SHA}" ]]; then
+            CHANGED_FILES=$(collect_changed_files "${PR_BASE_SHA}" "${EVENT_SHA}")
           else
-            BEFORE="${{ github.event.before }}"
-            AFTER="${{ github.sha }}"
-            if [[ -z "$BEFORE" || "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
+            BEFORE="${EVENT_BEFORE}"
+            if [[ -z "${BEFORE}" || "${BEFORE}" == "0000000000000000000000000000000000000000" ]]; then
               BEFORE="HEAD~1"
             fi
-            CHANGED_FILES=$(collect_changed_files "$BEFORE" "$AFTER")
+            CHANGED_FILES=$(collect_changed_files "${BEFORE}" "${EVENT_SHA}")
           fi
 
           echo "Changed files considered by docs-quality:"
           echo "${CHANGED_FILES}"
 
           if [[ "${RELEVANT_CHANGED}" != "true" ]]; then
-            if echo "${CHANGED_FILES}" | grep -Eq '^(website/|docs/|mkdocs.yml|docs/requirements_mkdocs\.txt|scripts/site_workflow\.py|scripts/sync_landing_page_to_site_root\.sh|scripts/sync_docs_to_site_root\.sh|scripts/write_legacy_redirects\.sh|\.markdownlint-cli2\.jsonc|\.github/workflows/docs-quality\.yml|\.github/workflows/docs-pages\.yml|\.github/workflows/healthonrails-site-sync\.yml)'; then
+            if echo "${CHANGED_FILES}" | grep -Eq '^(website/|docs/|mkdocs\.yml|docs/requirements_mkdocs\.txt|scripts/site_workflow\.py|scripts/sync_landing_page_to_site_root\.sh|scripts/sync_docs_to_site_root\.sh|scripts/write_legacy_redirects\.sh|\.markdownlint-cli2\.jsonc|\.github/workflows/docs-quality\.yml|\.github/workflows/docs-pages\.yml|\.github/workflows/healthonrails-site-sync\.yml)'; then
               RELEVANT_CHANGED=true
             fi
           fi
@@ -92,50 +84,41 @@ jobs:
       - name: Validate combined site source
         if: steps.changes.outputs.relevant_changed == 'true'
         run: |
+          set -euo pipefail
           test -f website/index.html
           test -f docs/index.md
           test -f docs/requirements_mkdocs.txt
           test -f mkdocs.yml
 
-      - name: Set up Python 3.11
+      - name: Set up Python and uv environment
         if: steps.changes.outputs.relevant_changed == 'true'
-        uses: actions/setup-python@v6
+        uses: ./.github/actions/setup-uv-venv
         with:
           python-version: "3.11"
-
-      - name: Set up uv and virtual environment
-        if: steps.changes.outputs.relevant_changed == 'true'
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install uv
-          uv venv .venv
-
-      - name: Set up uv cache
-        if: steps.changes.outputs.relevant_changed == 'true'
-        uses: actions/cache@v5
-        with:
-          path: ~/.cache/uv
-          key: ${{ runner.os }}-uv-${{ hashFiles('docs/requirements_mkdocs.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-uv-
+          cache-dependency-glob: docs/requirements_mkdocs.txt
+          cache-suffix: docs
 
       - name: Install MkDocs dependencies
         if: steps.changes.outputs.relevant_changed == 'true'
         run: |
+          set -euo pipefail
           source .venv/bin/activate
           uv pip install -r docs/requirements_mkdocs.txt
 
       - name: Build docs in strict mode
         if: steps.changes.outputs.relevant_changed == 'true'
         run: |
+          set -euo pipefail
           source .venv/bin/activate
           export NO_MKDOCS_2_WARNING=1
           DOCS_BUILD_DIR="$(mktemp -d /tmp/annolid-docs-html.XXXXXX)"
-          mkdocs build --strict --clean --config-file mkdocs.yml --site-dir "$DOCS_BUILD_DIR"
+          trap 'rm -rf "${DOCS_BUILD_DIR}"' EXIT
+          mkdocs build --strict --clean --config-file mkdocs.yml --site-dir "${DOCS_BUILD_DIR}"
 
       - name: Validate combined website and docs links and assets
         if: steps.changes.outputs.relevant_changed == 'true'
         run: |
+          set -euo pipefail
           source .venv/bin/activate
           python scripts/site_workflow.py check
 

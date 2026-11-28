@@ -2,7 +2,7 @@ name: Sync Annolid Site to healthonrails.github.io
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   workflow_dispatch:
     inputs:
       sync_website:
@@ -24,31 +24,31 @@ on:
 permissions:
   contents: read
 
-jobs:
-  trigger-check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Report trigger context
-        run: |
-          echo "event=${{ github.event_name }}"
-          echo "ref=${{ github.ref }}"
-          echo "sha=${{ github.sha }}"
+concurrency:
+  group: healthonrails-site-sync
+  cancel-in-progress: false
 
+jobs:
   deploy-site:
-    needs: trigger-check
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 35
-    concurrency:
-      group: healthonrails-site-sync
-      cancel-in-progress: false
     env:
       DOCS_BUILD_DIR: /tmp/annolid-docs-html
       SITE_REPO: healthonrails/healthonrails.github.io
       SITE_BRANCH: gh-pages
 
     steps:
+      - name: Report trigger context
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          echo "event=${EVENT_NAME}"
+          echo "ref=${EVENT_REF}"
+          echo "sha=${EVENT_SHA}"
+
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
@@ -56,6 +56,13 @@ jobs:
       - name: Determine changed surfaces
         id: changes
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_SHA: ${{ github.sha }}
+          SYNC_WEBSITE: ${{ inputs.sync_website }}
+          SYNC_BOOK: ${{ inputs.sync_book }}
+          SYNC_DOCS: ${{ inputs.sync_docs }}
         run: |
           set -euo pipefail
 
@@ -80,51 +87,59 @@ jobs:
             echo "$files" | sed '/^$/d' | sort -u
           }
 
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            if [[ "${{ inputs.sync_website }}" == "true" ]]; then WEBSITE_CHANGED=true; fi
-            if [[ "${{ inputs.sync_book }}" == "true" ]]; then BOOK_CHANGED=true; fi
-            if [[ "${{ inputs.sync_docs }}" == "true" ]]; then DOCS_CHANGED=true; fi
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ "${SYNC_WEBSITE}" == "true" ]]; then WEBSITE_CHANGED=true; fi
+            if [[ "${SYNC_BOOK}" == "true" ]]; then BOOK_CHANGED=true; fi
+            if [[ "${SYNC_DOCS}" == "true" ]]; then DOCS_CHANGED=true; fi
           else
-            BEFORE="${{ github.event.before }}"
-            AFTER="${{ github.sha }}"
-            if [[ -z "$BEFORE" || "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
+            BEFORE="${EVENT_BEFORE}"
+            AFTER="${EVENT_SHA}"
+            if [[ -z "${BEFORE}" || "${BEFORE}" == "0000000000000000000000000000000000000000" ]]; then
               BEFORE="HEAD~1"
             fi
-            CHANGED_FILES=$(collect_changed_files "$BEFORE" "$AFTER")
+            CHANGED_FILES=$(collect_changed_files "${BEFORE}" "${AFTER}")
             echo "Changed files:"
-            echo "$CHANGED_FILES"
+            echo "${CHANGED_FILES}"
 
-            if echo "$CHANGED_FILES" | grep -Eq '^(website/|scripts/sync_landing_page_to_site_root.sh|scripts/write_legacy_redirects.sh|\.github/workflows/healthonrails-site-sync\.yml)'; then
+            if echo "${CHANGED_FILES}" | grep -Eq '^(website/|scripts/sync_landing_page_to_site_root\.sh|scripts/write_legacy_redirects\.sh|\.github/workflows/healthonrails-site-sync\.yml)'; then
               WEBSITE_CHANGED=true
             fi
-            if echo "$CHANGED_FILES" | grep -Eq '^(book/|scripts/sync_book_build_to_site_root.sh|scripts/write_legacy_redirects.sh)'; then
+            if echo "${CHANGED_FILES}" | grep -Eq '^(book/|scripts/sync_book_build_to_site_root\.sh|scripts/write_legacy_redirects\.sh)'; then
               BOOK_CHANGED=true
             fi
-            if echo "$CHANGED_FILES" | grep -Eq '^(docs/|mkdocs.yml|docs/requirements_mkdocs\.txt|scripts/sync_docs_to_site_root.sh|scripts/write_legacy_redirects.sh|\.github/workflows/docs-pages\.yml|\.github/workflows/docs-quality\.yml|\.github/workflows/healthonrails-site-sync\.yml)'; then
+            if echo "${CHANGED_FILES}" | grep -Eq '^(docs/|mkdocs\.yml|docs/requirements_mkdocs\.txt|scripts/sync_docs_to_site_root\.sh|scripts/write_legacy_redirects\.sh|\.github/workflows/docs-pages\.yml|\.github/workflows/docs-quality\.yml|\.github/workflows/healthonrails-site-sync\.yml)'; then
               DOCS_CHANGED=true
             fi
           fi
 
           ANY_CHANGED=false
-          if [[ "$WEBSITE_CHANGED" == "true" || "$BOOK_CHANGED" == "true" || "$DOCS_CHANGED" == "true" ]]; then
+          NEEDS_PYTHON=false
+          if [[ "${WEBSITE_CHANGED}" == "true" || "${BOOK_CHANGED}" == "true" || "${DOCS_CHANGED}" == "true" ]]; then
             ANY_CHANGED=true
           fi
+          if [[ "${BOOK_CHANGED}" == "true" || "${DOCS_CHANGED}" == "true" ]]; then
+            NEEDS_PYTHON=true
+          fi
 
-          echo "website_changed=$WEBSITE_CHANGED" >> "$GITHUB_OUTPUT"
-          echo "book_changed=$BOOK_CHANGED" >> "$GITHUB_OUTPUT"
-          echo "docs_changed=$DOCS_CHANGED" >> "$GITHUB_OUTPUT"
-          echo "any_changed=$ANY_CHANGED" >> "$GITHUB_OUTPUT"
+          echo "website_changed=${WEBSITE_CHANGED}" >> "$GITHUB_OUTPUT"
+          echo "book_changed=${BOOK_CHANGED}" >> "$GITHUB_OUTPUT"
+          echo "docs_changed=${DOCS_CHANGED}" >> "$GITHUB_OUTPUT"
+          echo "any_changed=${ANY_CHANGED}" >> "$GITHUB_OUTPUT"
+          echo "needs_python=${NEEDS_PYTHON}" >> "$GITHUB_OUTPUT"
 
-          echo "website_changed=$WEBSITE_CHANGED"
-          echo "book_changed=$BOOK_CHANGED"
-          echo "docs_changed=$DOCS_CHANGED"
-          echo "any_changed=$ANY_CHANGED"
+          echo "website_changed=${WEBSITE_CHANGED}"
+          echo "book_changed=${BOOK_CHANGED}"
+          echo "docs_changed=${DOCS_CHANGED}"
+          echo "any_changed=${ANY_CHANGED}"
+          echo "needs_python=${NEEDS_PYTHON}"
 
       - name: Validate deploy token is configured
         id: token
         if: steps.changes.outputs.any_changed == 'true'
+        env:
+          DEPLOY_TOKEN: ${{ secrets.HEALTHONRAILS_GHIO_TOKEN }}
         run: |
-          if [[ -n "${{ secrets.HEALTHONRAILS_GHIO_TOKEN }}" ]]; then
+          if [[ -n "${DEPLOY_TOKEN}" ]]; then
             echo "has_token=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_token=false" >> "$GITHUB_OUTPUT"
@@ -138,31 +153,20 @@ jobs:
           echo "Configure the secret in the Annolid repository so pushes to main can sync ${SITE_REPO}."
           exit 1
 
-      - name: Set up Python 3.11
-        if: steps.changes.outputs.any_changed == 'true' && steps.token.outputs.has_token == 'true'
-        uses: actions/setup-python@v6
+      - name: Set up Python and uv environment
+        if: steps.changes.outputs.needs_python == 'true' && steps.token.outputs.has_token == 'true'
+        uses: ./.github/actions/setup-uv-venv
         with:
           python-version: "3.11"
-
-      - name: Set up uv and virtual environment
-        if: steps.changes.outputs.any_changed == 'true' && steps.token.outputs.has_token == 'true'
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install uv
-          uv venv .venv
-
-      - name: Set up uv cache
-        if: steps.changes.outputs.any_changed == 'true' && steps.token.outputs.has_token == 'true'
-        uses: actions/cache@v5
-        with:
-          path: ~/.cache/uv
-          key: ${{ runner.os }}-uv-${{ hashFiles('book/requirements.txt', 'docs/requirements_mkdocs.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-uv-
+          cache-dependency-glob: |
+            book/requirements.txt
+            docs/requirements_mkdocs.txt
+          cache-suffix: site-sync
 
       - name: Build Jupyter Book
         if: steps.token.outputs.has_token == 'true' && steps.changes.outputs.book_changed == 'true'
         run: |
+          set -euo pipefail
           source .venv/bin/activate
           uv pip install -r book/requirements.txt
           jupyter-book build book
@@ -170,6 +174,7 @@ jobs:
       - name: Build docs site
         if: steps.token.outputs.has_token == 'true' && steps.changes.outputs.docs_changed == 'true'
         run: |
+          set -euo pipefail
           source .venv/bin/activate
           uv pip install -r docs/requirements_mkdocs.txt
           export NO_MKDOCS_2_WARNING=1
@@ -177,14 +182,18 @@ jobs:
 
       - name: Prepare site repository checkout
         if: steps.changes.outputs.any_changed == 'true' && steps.token.outputs.has_token == 'true'
+        env:
+          DEPLOY_TOKEN: ${{ secrets.HEALTHONRAILS_GHIO_TOKEN }}
         run: |
-          SITE_URL="https://x-access-token:${{ secrets.HEALTHONRAILS_GHIO_TOKEN }}@github.com/${SITE_REPO}.git"
+          set -euo pipefail
+          AUTH_HEADER="$(printf 'x-access-token:%s' "${DEPLOY_TOKEN}" | base64 | tr -d '\n')"
+          SITE_REMOTE="https://github.com/${SITE_REPO}.git"
 
-          if git ls-remote --exit-code --heads "$SITE_URL" "${SITE_BRANCH}" >/dev/null 2>&1; then
-            git clone --depth 1 --branch "${SITE_BRANCH}" "$SITE_URL" site-repo
+          if git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" ls-remote --exit-code --heads "${SITE_REMOTE}" "${SITE_BRANCH}" >/dev/null 2>&1; then
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" clone --depth 1 --branch "${SITE_BRANCH}" "${SITE_REMOTE}" site-repo
           else
             echo "::warning::Branch ${SITE_BRANCH} does not exist in ${SITE_REPO}; bootstrapping it."
-            git clone --depth 1 "$SITE_URL" site-repo
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" clone --depth 1 "${SITE_REMOTE}" site-repo
             cd site-repo
             git checkout --orphan "${SITE_BRANCH}"
             git rm -rf . >/dev/null 2>&1 || true
@@ -203,9 +212,18 @@ jobs:
             echo "::warning::site-repo/book/index.html is missing; forcing book rebuild/sync."
           fi
 
+      - name: Set up Python and uv environment (bootstrap missing /book)
+        if: steps.changes.outputs.any_changed == 'true' && steps.token.outputs.has_token == 'true' && steps.changes.outputs.needs_python != 'true' && steps.book_surface.outputs.missing_book == 'true'
+        uses: ./.github/actions/setup-uv-venv
+        with:
+          python-version: "3.11"
+          cache-dependency-glob: book/requirements.txt
+          cache-suffix: site-sync
+
       - name: Build Jupyter Book (bootstrap missing /book)
         if: steps.changes.outputs.any_changed == 'true' && steps.token.outputs.has_token == 'true' && steps.changes.outputs.book_changed != 'true' && steps.book_surface.outputs.missing_book == 'true'
         run: |
+          set -euo pipefail
           source .venv/bin/activate
           uv pip install -r book/requirements.txt
           jupyter-book build book
@@ -213,31 +231,37 @@ jobs:
       - name: Sync book content
         if: steps.changes.outputs.any_changed == 'true' && steps.token.outputs.has_token == 'true' && (steps.changes.outputs.book_changed == 'true' || steps.book_surface.outputs.missing_book == 'true')
         run: |
+          set -euo pipefail
           ./scripts/sync_book_build_to_site_root.sh book/_build/html site-repo
 
       - name: Sync docs content to site root
         if: steps.token.outputs.has_token == 'true' && steps.changes.outputs.docs_changed == 'true'
         run: |
+          set -euo pipefail
           ./scripts/sync_docs_to_site_root.sh "$DOCS_BUILD_DIR" site-repo /
 
       - name: Sync docs compatibility path
         if: steps.token.outputs.has_token == 'true' && steps.changes.outputs.docs_changed == 'true'
         run: |
+          set -euo pipefail
           ./scripts/sync_docs_to_site_root.sh "$DOCS_BUILD_DIR" site-repo portal
 
       - name: Sync landing page to site root
         if: steps.token.outputs.has_token == 'true' && steps.changes.outputs.website_changed == 'true'
         run: |
+          set -euo pipefail
           ./scripts/sync_landing_page_to_site_root.sh website site-repo
 
       - name: Ensure legacy redirect stubs
         if: steps.changes.outputs.any_changed == 'true' && steps.token.outputs.has_token == 'true'
         run: |
+          set -euo pipefail
           ./scripts/write_legacy_redirects.sh site-repo
 
       - name: Verify landing page remains site default
         if: steps.changes.outputs.any_changed == 'true' && steps.token.outputs.has_token == 'true'
         run: |
+          set -euo pipefail
           test -f site-repo/index.html
           grep -Fq "Annolid | Research-Grade Animal Behavior AI" site-repo/index.html
           test -d site-repo/website-assets
@@ -245,7 +269,11 @@ jobs:
 
       - name: Commit and push external site update
         if: steps.changes.outputs.any_changed == 'true' && steps.token.outputs.has_token == 'true'
+        env:
+          DEPLOY_TOKEN: ${{ secrets.HEALTHONRAILS_GHIO_TOKEN }}
         run: |
+          set -euo pipefail
+          AUTH_HEADER="$(printf 'x-access-token:%s' "${DEPLOY_TOKEN}" | base64 | tr -d '\n')"
           cd site-repo
           test -d .git
           git remote get-url origin | grep -F "${SITE_REPO}.git"
@@ -254,4 +282,4 @@ jobs:
           git add -A
           git diff --cached --quiet && echo "No external site changes." && exit 0
           git commit -m "Sync Annolid site from ${GITHUB_REPOSITORY}@${GITHUB_SHA}"
-          git push origin "${SITE_BRANCH}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" push origin "${SITE_BRANCH}"

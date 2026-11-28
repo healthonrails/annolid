@@ -2,7 +2,7 @@ name: Annolid Docs Pages
 
 on:
   pull_request:
-    branches: [ main ]
+    branches: [main]
     paths:
       - "docs/**"
       - "mkdocs.yml"
@@ -31,48 +31,24 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
-      - name: Debug changed files
-        run: |
-          echo "event=${{ github.event_name }}"
-          echo "ref=${{ github.ref }}"
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            echo "base=${{ github.event.pull_request.base.sha }}"
-            echo "head=${{ github.sha }}"
-            git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}" | sed '/^$/d' || true
-          else
-            echo "before=${{ github.event.before }}"
-            echo "after=${{ github.sha }}"
-            git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" | sed '/^$/d' || true
-          fi
-
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v6
+      - name: Set up Python and uv environment
+        uses: ./.github/actions/setup-uv-venv
         with:
           python-version: "3.11"
-
-      - name: Set up uv and virtual environment
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install uv
-          uv venv .venv
-
-      - name: Set up uv cache
-        uses: actions/cache@v5
-        with:
-          path: ~/.cache/uv
-          key: ${{ runner.os }}-uv-${{ hashFiles('docs/requirements_mkdocs.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-uv-
+          cache-dependency-glob: docs/requirements_mkdocs.txt
+          cache-suffix: docs
 
       - name: Install MkDocs dependencies
         run: |
+          set -euo pipefail
           source .venv/bin/activate
           uv pip install -r docs/requirements_mkdocs.txt
 
       - name: Build docs site
         run: |
+          set -euo pipefail
           source .venv/bin/activate
           export NO_MKDOCS_2_WARNING=1
           mkdocs build --strict --clean --config-file mkdocs.yml --site-dir "$DOCS_BUILD_DIR"
