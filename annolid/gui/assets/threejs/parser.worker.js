@@ -15,14 +15,89 @@ const THREE = {
     }
 };
 
+function _splitCsvLineOffline(line) {
+    const out = [];
+    let cur = "";
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') {
+            if (inQuotes && i + 1 < line.length && line[i + 1] === '"') {
+                cur += '"';
+                i += 1;
+            } else {
+                inQuotes = !inQuotes;
+            }
+        } else if (ch === ',' && !inQuotes) {
+            out.push(cur.trim());
+            cur = "";
+        } else {
+            cur += ch;
+        }
+    }
+    out.push(cur.trim());
+    return out;
+}
+
+function _buildOfflinePapaFallback() {
+    return {
+        parse(file, opts) {
+            const reader = new FileReader();
+            reader.onerror = () => {
+                if (opts && typeof opts.error === 'function') {
+                    opts.error(reader.error || new Error('Failed to read CSV file.'));
+                }
+            };
+            reader.onload = () => {
+                try {
+                    const text = String(reader.result || '');
+                    const lines = text.split(/\r?\n/);
+                    let headers = null;
+                    for (let i = 0; i < lines.length; i++) {
+                        const raw = lines[i].trim();
+                        if (!raw) continue;
+                        const cols = _splitCsvLineOffline(raw);
+                        if (opts && opts.header && headers === null) {
+                            headers = cols;
+                            continue;
+                        }
+                        let rowData = cols;
+                        if (headers) {
+                            rowData = {};
+                            for (let c = 0; c < headers.length; c++) {
+                                const val = cols[c] !== undefined ? cols[c] : '';
+                                const num = Number(val);
+                                rowData[headers[c]] =
+                                    opts && opts.dynamicTyping && val !== '' && Number.isFinite(num)
+                                        ? num
+                                        : val;
+                            }
+                        }
+                        if (opts && typeof opts.step === 'function') {
+                            opts.step({ data: rowData, errors: [] });
+                        }
+                    }
+                    if (opts && typeof opts.complete === 'function') {
+                        opts.complete({ errors: [] });
+                    }
+                } catch (err) {
+                    if (opts && typeof opts.error === 'function') {
+                        opts.error(err);
+                    }
+                }
+            };
+            reader.readAsText(file);
+        },
+    };
+}
+
 try {
     console.log("Worker attempting to import PapaParse...");
     self.importScripts('https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.3.0/papaparse.min.js');
     console.log("Worker PapaParse imported successfully. Papa =", typeof Papa);
 } catch (e) {
-    console.error("Worker failed to import PapaParse!", e);
-    self.postMessage({ type: 'error', message: 'Worker failed to load PapaParse library. Details: ' + e });
-    throw e;
+    console.warn("Worker offline fallback: PapaParse CDN unavailable, using built-in CSV parser.", e);
+    self.Papa = _buildOfflinePapaFallback();
 }
 
 function workerLog(...args) { /* console.log(...args); */ }

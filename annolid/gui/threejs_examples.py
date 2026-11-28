@@ -11,6 +11,8 @@ import xml.etree.ElementTree as ET
 from functools import lru_cache
 
 from annolid.gui.flybody_support import resolve_local_flybody_repo
+from annolid.three_d.geometry_io import write_binary_stl
+from annolid.utils.atomic_io import atomic_write_text
 from annolid.utils.logger import logger
 
 _MAX_XML_BYTES = 50 * 1024 * 1024
@@ -34,6 +36,7 @@ THREEJS_EXAMPLE_IDS = (
     "helix_points_csv",
     "wave_surface_obj",
     "sphere_points_ply",
+    "torus_knot_stl",
     "flybody_simulation_json",
     "rat_ncap_simulation_json",
     "brain_viewer_html",
@@ -154,6 +157,7 @@ def generate_threejs_example(example_id: str, out_dir: str | Path) -> Path:
         "helix_points_csv": _build_helix_points_csv,
         "wave_surface_obj": _build_wave_surface_obj,
         "sphere_points_ply": _build_sphere_points_ply,
+        "torus_knot_stl": _build_torus_knot_stl,
         "flybody_simulation_json": _build_flybody_simulation_json,
         "rat_ncap_simulation_json": _build_rat_ncap_simulation_json,
         "brain_viewer_html": _build_brain_viewer_html,
@@ -268,6 +272,12 @@ def _build_wave_surface_obj(out: Path) -> Path:
 def _build_sphere_points_ply(out: Path) -> Path:
     path = out / "sphere_points.ply"
     _write_sphere_points_ply(path)
+    return path
+
+
+def _build_torus_knot_stl(out: Path) -> Path:
+    path = out / "torus_knot.stl"
+    _write_torus_knot_stl(path)
     return path
 
 
@@ -904,17 +914,21 @@ def _maybe_build_flybody_mesh_parts(out: Path) -> list[dict[str, str]] | None:
 
 
 def _write_helix_points_csv(path: Path) -> None:
-    lines = ["x,y,z"]
+    lines = ["x,y,z,red,green,blue"]
     turns = 8
     samples = 2400
     for i in range(samples):
-        t = (i / max(1, samples - 1)) * turns * math.tau
+        frac = i / max(1, samples - 1)
+        t = frac * turns * math.tau
         r = 0.8 + 0.22 * math.cos(6.0 * t)
         x = r * math.cos(t)
         y = r * math.sin(t)
-        z = -1.2 + (2.4 * i / max(1, samples - 1))
-        lines.append(f"{x:.6f},{y:.6f},{z:.6f}")
-    path.write_text("\n".join(lines), encoding="utf-8")
+        z = -1.2 + (2.4 * frac)
+        red = int(round(65 + 185 * frac))
+        green = int(round(190 - 95 * abs(2.0 * frac - 1.0)))
+        blue = int(round(250 - 170 * frac))
+        lines.append(f"{x:.6f},{y:.6f},{z:.6f},{red},{green},{blue}")
+    atomic_write_text(path, "\n".join(lines) + "\n", encoding="utf-8")
 
 
 def _write_wave_surface_obj(path: Path) -> None:
@@ -941,13 +955,13 @@ def _write_wave_surface_obj(path: Path) -> None:
             lines.append(f"f {a} {b} {c}")
             lines.append(f"f {a} {c} {d}")
 
-    path.write_text("\n".join(lines), encoding="utf-8")
+    atomic_write_text(path, "\n".join(lines) + "\n", encoding="utf-8")
 
 
 def _write_sphere_points_ply(path: Path) -> None:
     rings = 80
     segments = 140
-    points: list[tuple[float, float, float]] = []
+    points: list[tuple[float, float, float, int, int, int]] = []
     for r in range(rings):
         v = r / max(1, rings - 1)
         phi = (v - 0.5) * math.pi
@@ -959,7 +973,10 @@ def _write_sphere_points_ply(path: Path) -> None:
             x = radius * math.cos(theta)
             y = radius * math.sin(theta)
             jitter = 0.015 * math.sin(10.0 * theta) * math.cos(8.0 * phi)
-            points.append((x * (1.0 + jitter), y * (1.0 + jitter), z))
+            red = int(round(80 + 165 * (0.5 + 0.5 * x)))
+            green = int(round(115 + 130 * v))
+            blue = int(round(235 - 125 * v))
+            points.append((x * (1.0 + jitter), y * (1.0 + jitter), z, red, green, blue))
 
     header = [
         "ply",
@@ -969,7 +986,64 @@ def _write_sphere_points_ply(path: Path) -> None:
         "property float x",
         "property float y",
         "property float z",
+        "property uchar red",
+        "property uchar green",
+        "property uchar blue",
         "end_header",
     ]
-    body = [f"{x:.6f} {y:.6f} {z:.6f}" for x, y, z in points]
-    path.write_text("\n".join(header + body), encoding="utf-8")
+    body = [f"{x:.6f} {y:.6f} {z:.6f} {cr} {cg} {cb}" for x, y, z, cr, cg, cb in points]
+    atomic_write_text(path, "\n".join(header + body) + "\n", encoding="utf-8")
+
+
+def _write_torus_knot_stl(path: Path) -> None:
+    import numpy as np
+
+    tubular_segments = 96
+    radial_segments = 16
+    p, q = 2, 3
+    tube_radius = 0.22
+
+    ts = np.linspace(0.0, math.tau, tubular_segments, endpoint=False)
+    cos_qt = np.cos(q * ts)
+    sin_qt = np.sin(q * ts)
+    cos_pt = np.cos(p * ts)
+    sin_pt = np.sin(p * ts)
+    r_curve = 0.75 + 0.28 * cos_qt
+    center = np.stack((r_curve * cos_pt, r_curve * sin_pt, 0.35 * sin_qt), axis=-1)
+
+    tangents = np.roll(center, -1, axis=0) - np.roll(center, 1, axis=0)
+    tangents /= np.maximum(np.linalg.norm(tangents, axis=1, keepdims=True), 1e-8)
+    up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    normals = np.cross(tangents, up)
+    n_len = np.linalg.norm(normals, axis=1, keepdims=True)
+    normals = np.where(
+        n_len > 1e-6, normals / np.maximum(n_len, 1e-8), np.array([1.0, 0.0, 0.0])
+    )
+    binormals = np.cross(tangents, normals)
+
+    angles = np.linspace(0.0, math.tau, radial_segments, endpoint=False)
+    cos_a = np.cos(angles)[None, :, None]
+    sin_a = np.sin(angles)[None, :, None]
+    ring_offsets = tube_radius * (
+        cos_a * normals[:, None, :] + sin_a * binormals[:, None, :]
+    )
+    vertices = (center[:, None, :] + ring_offsets).reshape(-1, 3).astype(np.float32)
+
+    faces: list[tuple[int, int, int]] = []
+    for i in range(tubular_segments):
+        ni = (i + 1) % tubular_segments
+        for j in range(radial_segments):
+            nj = (j + 1) % radial_segments
+            a = i * radial_segments + j
+            b = ni * radial_segments + j
+            c = ni * radial_segments + nj
+            d = i * radial_segments + nj
+            faces.append((a, b, c))
+            faces.append((a, c, d))
+
+    write_binary_stl(
+        path,
+        vertices,
+        np.asarray(faces, dtype=np.int32),
+        header_text="Annolid Three.js example: torus knot STL",
+    )

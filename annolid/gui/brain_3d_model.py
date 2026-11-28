@@ -11,6 +11,8 @@ from qtpy import QtCore
 
 from annolid.gui.polygon_tools import interpolate_closed_polygon_points
 from annolid.gui.polygon_tools import polygon_identity_key
+from annolid.three_d.geometry_io import write_binary_stl
+from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
 
 
 Point2 = tuple[float, float]
@@ -1176,13 +1178,61 @@ def set_region_presence_on_plane(
     return model
 
 
+def _smooth_mesh_vertices(
+    vertices: list[Point3],
+    faces: list[tuple[int, int, int]],
+    strength: float,
+    *,
+    iterations: int = 2,
+) -> list[Point3]:
+    """Apply conservative Laplacian smoothing while preserving anatomical end-section extent."""
+    alpha = max(0.0, min(0.85, float(strength)))
+    if alpha <= 0.0 or len(vertices) < 3 or not faces:
+        return vertices
+    neighbors: list[set[int]] = [set() for _ in range(len(vertices))]
+    for a, b, c in faces:
+        neighbors[a].update((b, c))
+        neighbors[b].update((a, c))
+        neighbors[c].update((a, b))
+    min_sec = min(v[0] for v in vertices)
+    max_sec = max(v[0] for v in vertices)
+    sec_eps = 1e-6 * max(1.0, abs(max_sec - min_sec))
+    current = list(vertices)
+    for _ in range(max(1, int(iterations))):
+        updated: list[Point3] = []
+        for idx, (vx, vy, vz) in enumerate(current):
+            nbrs = neighbors[idx]
+            if not nbrs:
+                updated.append((vx, vy, vz))
+                continue
+            inv = 1.0 / float(len(nbrs))
+            avg_x = sum(current[n][0] for n in nbrs) * inv
+            avg_y = sum(current[n][1] for n in nbrs) * inv
+            avg_z = sum(current[n][2] for n in nbrs) * inv
+            is_boundary_section = (
+                abs(vx - min_sec) <= sec_eps or abs(vx - max_sec) <= sec_eps
+            )
+            next_x = vx if is_boundary_section else (vx + alpha * (avg_x - vx))
+            updated.append(
+                (
+                    next_x,
+                    vy + alpha * (avg_y - vy),
+                    vz + alpha * (avg_z - vz),
+                )
+            )
+        current = updated
+    return current
+
+
 def export_brain_model_mesh(
     model: Brain3DModel,
     smoothing: float | None = None,
     *,
     region_ids: set[str] | None = None,
 ) -> MeshPayload:
-    _ = smoothing
+    smoothing_strength = (
+        max(0.0, min(0.85, float(smoothing))) if smoothing is not None else 0.0
+    )
     for track in list(model.regions.values()):
         _ensure_region_track_contour_nodes(model, track)
     section_lookup = {
@@ -1224,6 +1274,8 @@ def export_brain_model_mesh(
                 d = index_map[(right_section, next_index)]
                 faces.append((a, c, b))
                 faces.append((b, c, d))
+        if smoothing_strength > 0.0:
+            vertices = _smooth_mesh_vertices(vertices, faces, smoothing_strength)
         regions_payload[region_id] = {
             "label": str(track.label or _region_label_from_id(region_id)),
             "vertices": [[x, y, z] for x, y, z in vertices],
@@ -1241,17 +1293,9 @@ def export_brain_model_mesh(
     return payload
 
 
-def export_brain_model_mesh_ply(
-    model: Brain3DModel,
-    output_path: str | Path,
-    *,
-    smoothing: float | None = None,
-    region_ids: set[str] | None = None,
-) -> Path:
-    mesh = export_brain_model_mesh(model, smoothing=smoothing, region_ids=region_ids)
-    path = Path(output_path).expanduser().resolve()
-    path.parent.mkdir(parents=True, exist_ok=True)
-
+def _collect_combined_mesh_geometry(
+    mesh: MeshPayload,
+) -> tuple[list[Point3], list[tuple[int, int, int]]]:
     vertices: list[Point3] = []
     faces: list[tuple[int, int, int]] = []
     vertex_offset = 0
@@ -1273,6 +1317,20 @@ def export_brain_model_mesh_ply(
                 )
             )
         vertex_offset += len(region_vertices)
+    return vertices, faces
+
+
+def export_brain_model_mesh_ply(
+    model: Brain3DModel,
+    output_path: str | Path,
+    *,
+    smoothing: float | None = None,
+    region_ids: set[str] | None = None,
+) -> Path:
+    mesh = export_brain_model_mesh(model, smoothing=smoothing, region_ids=region_ids)
+    path = Path(output_path).expanduser().resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    vertices, faces = _collect_combined_mesh_geometry(mesh)
 
     lines = [
         "ply",
@@ -1287,10 +1345,38 @@ def export_brain_model_mesh_ply(
     ]
     lines.extend(f"{x:.6f} {y:.6f} {z:.6f}" for x, y, z in vertices)
     lines.extend(f"3 {a} {b} {c}" for a, b, c in faces)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_write_text(path, "\n".join(lines) + "\n", encoding="utf-8")
     model.mesh_cache_metadata = {
         **dict(model.mesh_cache_metadata or {}),
         "format": "ply",
+        "path": str(path),
+        "vertex_count": int(len(vertices)),
+        "face_count": int(len(faces)),
+        "generated_at_epoch_s": float(time.time()),
+    }
+    return path
+
+
+def export_brain_model_mesh_stl(
+    model: Brain3DModel,
+    output_path: str | Path,
+    *,
+    smoothing: float | None = None,
+    region_ids: set[str] | None = None,
+) -> Path:
+    """Export the reconstructed Brain3D mesh to an atomic binary STL file."""
+    mesh = export_brain_model_mesh(model, smoothing=smoothing, region_ids=region_ids)
+    path = Path(output_path).expanduser().resolve()
+    vertices, faces = _collect_combined_mesh_geometry(mesh)
+    write_binary_stl(
+        path,
+        vertices,
+        faces,
+        header_text="Annolid Brain3D binary STL",
+    )
+    model.mesh_cache_metadata = {
+        **dict(model.mesh_cache_metadata or {}),
+        "format": "stl",
         "path": str(path),
         "vertex_count": int(len(vertices)),
         "face_count": int(len(faces)),
@@ -1338,7 +1424,7 @@ def export_brain_model_mesh_obj(
             )
         vertex_offset += len(region_vertices)
 
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_write_text(path, "\n".join(lines) + "\n", encoding="utf-8")
     model.mesh_cache_metadata = {
         **dict(model.mesh_cache_metadata or {}),
         "format": "obj",
@@ -1373,7 +1459,7 @@ def store_brain_model_in_other_data(
 def save_brain_model_sidecar(model: Brain3DModel, sidecar_path: str | Path) -> Path:
     path = Path(sidecar_path).expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(model.to_dict(), indent=2), encoding="utf-8")
+    atomic_write_json(path, model.to_dict(), indent=2)
     return path
 
 

@@ -34,6 +34,7 @@ from annolid.simulation import (
     build_default_output_path,
     run_simulation_workflow,
 )
+from annolid.utils.atomic_io import atomic_write_text
 from annolid.utils.logger import logger
 
 _LIVE_FLYBODY_EXAMPLE_STEPS = 96
@@ -172,7 +173,8 @@ def _prepare_live_flybody_view_payload(
         "loop": True,
         "interval_ms": 42,
     }
-    payload_file.write_text(
+    atomic_write_text(
+        payload_file,
         json.dumps(payload, separators=(",", ":")),
         encoding="utf-8",
     )

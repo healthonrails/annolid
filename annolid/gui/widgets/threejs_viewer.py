@@ -301,6 +301,9 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
       <button class="tool-btn" id="btnToggleAutoRotate" title="Auto Rotate">
         <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0020 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 004 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/></svg>
       </button>
+      <button class="tool-btn" id="btnToggleWireframe" title="Toggle Mesh Wireframe (W)" hidden>WF</button>
+      <button class="tool-btn" id="btnPointSizeDown" title="Decrease Point Size ([)" hidden>P-</button>
+      <button class="tool-btn" id="btnPointSizeUp" title="Increase Point Size (])" hidden>P+</button>
     </div>
     <div class="tool-sep"></div>
     <button class="tool-btn" id="btnToggleRealtime" title="Toggle Real-time Updates">
@@ -460,9 +463,10 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
             )
 
         js_code = (
-            f"if (window.updateRealtimeData) {{ "
-            f"window.updateRealtimeData('{base64_data}', {json.dumps(minimal_detections)}, {frame_width}, {frame_height});"
-            f"}}"
+            "if (window.updateRealtimeData) { "
+            f"window.updateRealtimeData({self._js_literal(base64_data)}, "
+            f"{self._js_literal(minimal_detections)}, {frame_width}, {frame_height});"
+            "}"
         )
         self._web_view.page().runJavaScript(js_code)
 
@@ -593,12 +597,12 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
             if ready is True:
                 js_code = (
                     "window.__annolidLoadSimulationPayloadFromUrl && "
-                    f"window.__annolidLoadSimulationPayloadFromUrl({json.dumps(model_url)}, {json.dumps(title)});"
+                    f"window.__annolidLoadSimulationPayloadFromUrl({self._js_literal(model_url)}, {self._js_literal(title)});"
                 )
                 page.runJavaScript(js_code)
                 self.status_changed.emit(f"Updated simulation: {title}")
                 return
-            self.load_simulation_payload(path, title=title)
+            self.load_simulation_payload(path, title=title, asset_roots=asset_roots)
 
         page.runJavaScript(
             "typeof window.__annolidLoadSimulationPayloadFromUrl === 'function';",

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import hashlib
 import json
 import math
 import re
@@ -18,6 +19,7 @@ from annolid.gui.widgets.threejs_viewer import (
     _ensure_webengine_loaded,
 )
 from annolid.simulation import export_simulation_view_payload
+from annolid.utils.atomic_io import atomic_write_text
 from annolid.utils.logger import logger
 
 if TYPE_CHECKING:
@@ -138,6 +140,10 @@ class ThreeJsManager(QtCore.QObject):
             )
         return True
 
+    @staticmethod
+    def _cache_filename_hash(cache_key: str) -> str:
+        return hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:12]
+
     def _resolve_zarr_simulation_payload(self, path: Path) -> Path:
         cache_key = str(path.resolve())
         mtime_ns = int(path.stat().st_mtime_ns)
@@ -147,8 +153,10 @@ class ThreeJsManager(QtCore.QObject):
         payload = self._build_zarr_simulation_payload(path)
         out_dir = Path(tempfile.gettempdir()) / "annolid_threejs_zarr"
         out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = out_dir / f"{path.stem}_threejs_payload.json"
-        out_path.write_text(
+        cache_hash = self._cache_filename_hash(cache_key)
+        out_path = out_dir / f"{path.stem}_{cache_hash}_threejs_payload.json"
+        atomic_write_text(
+            out_path,
             json.dumps(payload, separators=(",", ":")),
             encoding="utf-8",
         )
@@ -185,10 +193,12 @@ class ThreeJsManager(QtCore.QObject):
             output_stem = path.stem
         out_dir = Path(tempfile.gettempdir()) / "annolid_threejs_tiff"
         out_dir.mkdir(parents=True, exist_ok=True)
+        cache_hash = self._cache_filename_hash(cache_key)
         out_path = out_dir / (
-            f"{output_stem}_{self._TIFF_PAYLOAD_CACHE_VERSION}_threejs_payload.json"
+            f"{output_stem}_{self._TIFF_PAYLOAD_CACHE_VERSION}_{cache_hash}_threejs_payload.json"
         )
-        out_path.write_text(
+        atomic_write_text(
+            out_path,
             json.dumps(payload, separators=(",", ":")),
             encoding="utf-8",
         )

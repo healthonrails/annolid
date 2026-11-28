@@ -35,33 +35,67 @@ async function boot() {
   }
 
   try {
-    const THREE = await import("https://esm.sh/three@0.182.0");
-    const { OrbitControls } = await import(
-      "https://esm.sh/three@0.182.0/examples/jsm/controls/OrbitControls.js"
-    );
-    const { STLLoader } = await import(
-      "https://esm.sh/three@0.182.0/examples/jsm/loaders/STLLoader.js"
-    );
-    const { PLYLoader } = await import(
-      "https://esm.sh/three@0.182.0/examples/jsm/loaders/PLYLoader.js"
-    );
-    const { OBJLoader } = await import(
-      "https://esm.sh/three@0.182.0/examples/jsm/loaders/OBJLoader.js"
-    );
-    const { MTLLoader } = await import(
-      "https://esm.sh/three@0.182.0/examples/jsm/loaders/MTLLoader.js"
-    );
-    const { GLTFLoader } = await import(
-      "https://esm.sh/three@0.182.0/examples/jsm/loaders/GLTFLoader.js"
-    );
+    const importWithTimeout = (specifier, timeoutMs = 2500) => {
+      let timerId = null;
+      const timeoutPromise = new Promise((_, reject) => {
+        timerId = window.setTimeout(() => {
+          reject(new Error(`Timed out importing ${specifier}`));
+        }, timeoutMs);
+      });
+      return Promise.race([import(specifier), timeoutPromise]).finally(() => {
+        if (timerId !== null) window.clearTimeout(timerId);
+      });
+    };
+
+    const loadThreeRuntime = async () => {
+      try {
+        const localThree = await import("./three.module.min.js");
+        const { OrbitControls: LocalOrbitControls } = await import(
+          "./three_orbit_controls.min.js"
+        );
+        return { THREE: localThree, OrbitControls: LocalOrbitControls, source: "local" };
+      } catch (_localErr) {
+        const cdnThree = await importWithTimeout("https://esm.sh/three@0.182.0", 5000);
+        const { OrbitControls: CdnOrbitControls } = await importWithTimeout(
+          "https://esm.sh/three@0.182.0/examples/jsm/controls/OrbitControls.js",
+          5000
+        );
+        return { THREE: cdnThree, OrbitControls: CdnOrbitControls, source: "cdn" };
+      }
+    };
+
+    const { THREE, OrbitControls } = await loadThreeRuntime();
+    const {
+      createSTLLoaderClass,
+      createPLYLoaderClass,
+      createOBJLoaderClass,
+      createMTLLoaderClass,
+      parseGLBBuffer,
+    } = await import("./annolid_3d_loaders.js");
+    const STLLoader = createSTLLoaderClass(THREE);
+    const PLYLoader = createPLYLoaderClass(THREE);
+    const OBJLoader = createOBJLoaderClass(THREE);
+    const MTLLoader = createMTLLoaderClass(THREE);
+
+    let cachedGLTFLoaderCtor = null;
+    const resolveGLTFLoader = async () => {
+      if (cachedGLTFLoaderCtor) return cachedGLTFLoaderCtor;
+      const mod = await importWithTimeout(
+        "https://esm.sh/three@0.182.0/examples/jsm/loaders/GLTFLoader.js",
+        3000
+      );
+      cachedGLTFLoaderCtor = mod.GLTFLoader || mod.default || null;
+      return cachedGLTFLoaderCtor;
+    };
 
     let rendererBackend = "webgl";
     const createRenderer = async () => {
       const maxPixelRatio = Math.min(Math.max(1, window.devicePixelRatio || 1), 2);
       if (typeof navigator !== "undefined" && navigator.gpu) {
         try {
-          const webgpuModule = await import(
-            "https://esm.sh/three@0.182.0/examples/jsm/renderers/webgpu/WebGPURenderer.js"
+          const webgpuModule = await importWithTimeout(
+            "https://esm.sh/three@0.182.0/examples/jsm/renderers/webgpu/WebGPURenderer.js",
+            1500
           );
           const WebGPURenderer = webgpuModule.WebGPURenderer || webgpuModule.default;
           if (WebGPURenderer) {
@@ -125,6 +159,11 @@ async function boot() {
     controls.target.set(0, 0, 0);
     controls.update();
 
+    const ext = (modelExtHint || "").replace(/^\./, "");
+    const root = new THREE.Group();
+    scene.add(root);
+    let simulationRatModel = null;
+
     window.annolidZoomView = (factor = 1.0) => {
       const zoomFactor = Math.min(10.0, Math.max(0.1, Number(factor) || 1.0));
       const target = controls && controls.target ? controls.target : new THREE.Vector3(0, 0, 0);
@@ -138,6 +177,10 @@ async function boot() {
     };
 
     window.annolidResetView = () => {
+      if (simulationRatModel || (root && root.children && root.children.length > 0)) {
+        resetCamera();
+        return;
+      }
       camera.position.set(0, 0, 3);
       if (controls) {
         controls.target.set(0, 0, 0);
@@ -154,9 +197,48 @@ async function boot() {
     const btnToggleMoveMode = document.getElementById("btnToggleMoveMode");
     const btnCenterObject = document.getElementById("btnCenterObject");
     const btnResetObjectMove = document.getElementById("btnResetObjectMove");
+    const btnToggleWireframe = document.getElementById("btnToggleWireframe");
+    const btnPointSizeDown = document.getElementById("btnPointSizeDown");
+    const btnPointSizeUp = document.getElementById("btnPointSizeUp");
     let moveModeEnabled = false;
     let moveDragState = null;
     let rootBaselinePosition = null;
+    let meshWireframeEnabled = false;
+    let pointSizeMultiplier = 1.0;
+
+    const computeContentBounds = (targetObj) => {
+      const target = targetObj || root;
+      const box = new THREE.Box3();
+      if (!target) return box;
+      target.updateWorldMatrix(true, true);
+      const childBox = new THREE.Box3();
+      target.traverse((node) => {
+        if (!node || !node.visible) return;
+        if (node.userData && node.userData.annolidHelper) return;
+        if (!node.geometry) return;
+        if (!node.geometry.boundingBox) {
+          node.geometry.computeBoundingBox();
+        }
+        const geomBox = node.geometry.boundingBox;
+        if (!geomBox || geomBox.isEmpty()) return;
+        if (
+          !Number.isFinite(geomBox.min.x) ||
+          !Number.isFinite(geomBox.min.y) ||
+          !Number.isFinite(geomBox.min.z) ||
+          !Number.isFinite(geomBox.max.x) ||
+          !Number.isFinite(geomBox.max.y) ||
+          !Number.isFinite(geomBox.max.z)
+        ) {
+          return;
+        }
+        childBox.copy(geomBox).applyMatrix4(node.matrixWorld);
+        box.union(childBox);
+      });
+      if (box.isEmpty()) {
+        box.setFromObject(target);
+      }
+      return box;
+    };
 
     const setMoveModeEnabled = (enabled) => {
       moveModeEnabled = Boolean(enabled);
@@ -167,7 +249,7 @@ async function boot() {
 
     const centerLoadedContent = ({ fit = false } = {}) => {
       if (!root) return;
-      const box = new THREE.Box3().setFromObject(root);
+      const box = computeContentBounds(root);
       if (box.isEmpty()) return;
       const center = new THREE.Vector3();
       box.getCenter(center);
@@ -193,7 +275,7 @@ async function boot() {
     };
 
     const getDepthForMove = () => {
-      const box = new THREE.Box3().setFromObject(root || scene);
+      const box = computeContentBounds(root || scene);
       const center = new THREE.Vector3();
       if (!box.isEmpty()) {
         box.getCenter(center);
@@ -251,7 +333,7 @@ async function boot() {
         return;
       }
       if (!root) return;
-      const box = new THREE.Box3().setFromObject(root);
+      const box = computeContentBounds(root);
       if (box.isEmpty()) return;
 
       const size = new THREE.Vector3();
@@ -259,16 +341,97 @@ async function boot() {
       box.getSize(size);
       box.getCenter(center);
 
-      const maxDim = Math.max(size.x, size.y, size.z, 0.1);
+      const maxDim = Math.max(size.x, size.y, size.z, 0.001);
       const distance = maxDim * 1.8;
 
-      camera.position.set(distance, distance * 0.65, distance);
-      controls.target.set(0, 0, 0);
-      camera.lookAt(0, 0, 0);
+      camera.position.set(
+        center.x + distance,
+        center.y + distance * 0.65,
+        center.z + distance
+      );
+      camera.near = Math.max(0.0005, maxDim / 1000);
+      camera.far = Math.max(1000, maxDim * 25);
+      camera.updateProjectionMatrix();
+      controls.target.copy(center);
+      camera.lookAt(center);
       controls.update();
     };
 
+    const syncInspectionToolbarControls = () => {
+      let hasMesh = false;
+      let hasPoints = false;
+      if (root) {
+        root.traverse((node) => {
+          if (!node || (node.userData && node.userData.annolidHelper)) return;
+          if (node.isMesh) hasMesh = true;
+          if (node.isPoints) hasPoints = true;
+        });
+      }
+      if (btnToggleWireframe) {
+        btnToggleWireframe.hidden = !hasMesh;
+        btnToggleWireframe.classList.toggle("active", hasMesh && meshWireframeEnabled);
+      }
+      if (btnPointSizeDown) btnPointSizeDown.hidden = !hasPoints;
+      if (btnPointSizeUp) btnPointSizeUp.hidden = !hasPoints;
+    };
+
+    const applyWireframeState = (enabled) => {
+      meshWireframeEnabled = Boolean(enabled);
+      if (!root) return;
+      let affected = 0;
+      root.traverse((node) => {
+        if (!node || !node.isMesh || (node.userData && node.userData.annolidHelper)) return;
+        const mats = Array.isArray(node.material) ? node.material : [node.material];
+        mats.forEach((mat) => {
+          if (mat && "wireframe" in mat) {
+            mat.wireframe = meshWireframeEnabled;
+            mat.needsUpdate = true;
+            affected += 1;
+          }
+        });
+      });
+      if (btnToggleWireframe) {
+        btnToggleWireframe.classList.toggle("active", meshWireframeEnabled);
+        btnToggleWireframe.style.color = meshWireframeEnabled ? "#7bc6ff" : "#fff";
+      }
+      if (affected > 0) {
+        setStatus(meshWireframeEnabled ? "Mesh wireframe enabled." : "Mesh wireframe disabled.");
+      }
+    };
+
+    const adjustPointCloudSize = (scaleFactor) => {
+      if (!root) return;
+      pointSizeMultiplier = Math.max(0.15, Math.min(12.0, pointSizeMultiplier * scaleFactor));
+      let updated = 0;
+      root.traverse((node) => {
+        if (!node || !node.isPoints || !node.material) return;
+        const mats = Array.isArray(node.material) ? node.material : [node.material];
+        mats.forEach((mat) => {
+          if (mat && typeof mat.size === "number") {
+            if (typeof mat.userData.basePointSize !== "number") {
+              mat.userData.basePointSize = mat.size;
+            }
+            mat.size = Math.max(1e-5, mat.userData.basePointSize * pointSizeMultiplier);
+            mat.needsUpdate = true;
+            updated += 1;
+          }
+        });
+      });
+      if (updated > 0) {
+        setStatus(`Point size: ${(pointSizeMultiplier * 100).toFixed(0)}%`);
+      }
+    };
+
     if (btnHome) btnHome.onclick = resetCamera;
+    if (btnToggleWireframe) {
+      btnToggleWireframe.onclick = () => applyWireframeState(!meshWireframeEnabled);
+    }
+    if (btnPointSizeDown) {
+      btnPointSizeDown.onclick = () => adjustPointCloudSize(0.78);
+    }
+    if (btnPointSizeUp) {
+      btnPointSizeUp.onclick = () => adjustPointCloudSize(1.28);
+    }
     if (btnToggleMoveMode) {
       btnToggleMoveMode.onclick = () => {
         setMoveModeEnabled(!moveModeEnabled);
@@ -295,17 +458,24 @@ async function boot() {
     const btnViewZ = document.getElementById("btnViewZ");
 
     const setView = (axis) => {
-      const box = new THREE.Box3().setFromObject(root);
+      if (!root) return;
+      const box = computeContentBounds(root);
+      if (box.isEmpty()) return;
       const size = new THREE.Vector3();
+      const center = new THREE.Vector3();
       box.getSize(size);
-      const maxDim = Math.max(size.x, size.y, size.z, 0.1);
+      box.getCenter(center);
+      const maxDim = Math.max(size.x, size.y, size.z, 0.001);
       const dist = maxDim * 2.2;
 
-      if (axis === "x") camera.position.set(dist, 0, 0);
-      else if (axis === "y") camera.position.set(0, dist, 0);
-      else if (axis === "z") camera.position.set(0, 0, dist);
+      if (axis === "x") camera.position.set(center.x + dist, center.y, center.z);
+      else if (axis === "y") {
+        // Small Z epsilon avoids OrbitControls polar gimbal lock at exact +Y axis.
+        camera.position.set(center.x, center.y + dist, center.z + Math.max(1e-4, dist * 1e-4));
+      } else if (axis === "z") camera.position.set(center.x, center.y, center.z + dist);
 
-      controls.target.set(0, 0, 0);
+      controls.target.copy(center);
+      camera.lookAt(center);
       controls.update();
     };
 
@@ -321,11 +491,12 @@ async function boot() {
     const btnRotateY = document.getElementById("btnRotateY");
     const btnRotateZ = document.getElementById("btnRotateZ");
 
-    if (btnFlipX) btnFlipX.onclick = () => { root.scale.x *= -1; };
-    if (btnFlipY) btnFlipY.onclick = () => { root.scale.y *= -1; };
-    if (btnFlipZ) btnFlipZ.onclick = () => { root.scale.z *= -1; };
+    if (btnFlipX) btnFlipX.onclick = () => { if (root) root.scale.x *= -1; };
+    if (btnFlipY) btnFlipY.onclick = () => { if (root) root.scale.y *= -1; };
+    if (btnFlipZ) btnFlipZ.onclick = () => { if (root) root.scale.z *= -1; };
 
     const rotate90 = (axis) => {
+      if (!root) return;
       const angle = Math.PI / 2;
       if (axis === "x") root.rotateX(angle);
       else if (axis === "y") root.rotateY(angle);
@@ -344,11 +515,12 @@ async function boot() {
     if (btnToggleAxes) {
       btnToggleAxes.onclick = () => {
         if (!axesHelper) {
-          const box = new THREE.Box3().setFromObject(root);
+          const box = computeContentBounds(root);
           const size = new THREE.Vector3();
           box.getSize(size);
           const maxDim = Math.max(size.x, size.y, size.z, 0.1);
           axesHelper = new THREE.AxesHelper(maxDim * 0.5);
+          axesHelper.userData = { annolidHelper: true };
           root.add(axesHelper);
         } else {
           axesHelper.visible = !axesHelper.visible;
@@ -415,16 +587,126 @@ async function boot() {
     rimLight.position.set(-4, 2, -6);
     scene.add(rimLight);
 
-    const ext = (modelExtHint || "").replace(/^\./, "");
-    const root = new THREE.Group();
-    scene.add(root);
     const isPanoramaImageExt = (value) => {
       const lower = String(value || "").toLowerCase();
       return ["jpg", "jpeg", "png", "webp", "bmp", "gif"].includes(lower);
     };
 
+    const sanitizeGeometryPositions = (geometry) => {
+      if (!geometry || typeof geometry.getAttribute !== "function") return 0;
+      const posAttr = geometry.getAttribute("position");
+      if (!posAttr || !posAttr.array || posAttr.count <= 0) return 0;
+      const arr = posAttr.array;
+      let finiteCount = 0;
+      let sumX = 0;
+      let sumY = 0;
+      let sumZ = 0;
+      let badCount = 0;
+      for (let i = 0; i < posAttr.count; i++) {
+        const base = i * 3;
+        const x = arr[base];
+        const y = arr[base + 1];
+        const z = arr[base + 2];
+        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+          sumX += x;
+          sumY += y;
+          sumZ += z;
+          finiteCount += 1;
+        } else {
+          badCount += 1;
+        }
+      }
+      if (badCount > 0) {
+        const cx = finiteCount > 0 ? sumX / finiteCount : 0;
+        const cy = finiteCount > 0 ? sumY / finiteCount : 0;
+        const cz = finiteCount > 0 ? sumZ / finiteCount : 0;
+        for (let i = 0; i < posAttr.count; i++) {
+          const base = i * 3;
+          if (
+            !Number.isFinite(arr[base]) ||
+            !Number.isFinite(arr[base + 1]) ||
+            !Number.isFinite(arr[base + 2])
+          ) {
+            arr[base] = cx;
+            arr[base + 1] = cy;
+            arr[base + 2] = cz;
+          }
+        }
+        posAttr.needsUpdate = true;
+      }
+      geometry.computeBoundingBox();
+      geometry.computeBoundingSphere();
+      return badCount;
+    };
+
+    const normalizeVertexColors = (geometry) => {
+      if (!geometry || typeof geometry.getAttribute !== "function") return false;
+      const colorAttr = geometry.getAttribute("color");
+      if (!colorAttr || !colorAttr.array || colorAttr.count <= 0) return false;
+      const arr = colorAttr.array;
+      const isUint8 = arr instanceof Uint8Array || arr instanceof Uint8ClampedArray;
+      if (isUint8 && colorAttr.normalized) {
+        return true;
+      }
+      let maxVal = 0;
+      let hasBad = false;
+      for (let i = 0; i < arr.length; i++) {
+        const v = arr[i];
+        if (!Number.isFinite(v)) {
+          hasBad = true;
+        } else if (v > maxVal) {
+          maxVal = v;
+        }
+      }
+      const needsScale = !isUint8 && maxVal > 1.001;
+      if (needsScale || hasBad) {
+        const scale = needsScale ? 1 / 255 : 1;
+        for (let i = 0; i < arr.length; i++) {
+          const v = arr[i];
+          arr[i] = Number.isFinite(v) ? Math.max(0, Math.min(1, v * scale)) : 0;
+        }
+        colorAttr.needsUpdate = true;
+      }
+      return true;
+    };
+
+    const computeAdaptivePointSize = (geometry, pointCount = 0) => {
+      if (!geometry) return 0.015;
+      if (!geometry.boundingBox) geometry.computeBoundingBox();
+      const box = geometry.boundingBox;
+      if (!box || box.isEmpty()) return 0.015;
+      const size = new THREE.Vector3();
+      box.getSize(size);
+      const maxDim = Math.max(size.x, size.y, size.z, 0.001);
+      const n = Math.max(1, Number(pointCount) || (geometry.getAttribute("position")?.count || 1));
+      const densityScale = maxDim / Math.max(140, Math.cbrt(n) * 16);
+      return Math.max(maxDim * 0.002, Math.min(maxDim * 0.025, densityScale));
+    };
+
+    const describeGeometryStats = (obj) => {
+      let triangles = 0;
+      let points = 0;
+      if (obj) {
+        obj.traverse((node) => {
+          if (!node || !node.geometry || (node.userData && node.userData.annolidHelper)) return;
+          const pos = node.geometry.getAttribute("position");
+          if (node.isMesh) {
+            const idx = node.geometry.getIndex();
+            if (idx && idx.count > 0) triangles += Math.floor(idx.count / 3);
+            else if (pos && pos.count > 0) triangles += Math.floor(pos.count / 3);
+          } else if (node.isPoints && pos && pos.count > 0) {
+            points += pos.count;
+          }
+        });
+      }
+      const parts = [];
+      if (triangles > 0) parts.push(`${triangles.toLocaleString()} tris`);
+      if (points > 0) parts.push(`${points.toLocaleString()} pts`);
+      return parts.join(", ");
+    };
+
     const fitCameraToObject = (obj, options = {}) => {
-      const box = new THREE.Box3().setFromObject(obj || root);
+      const box = computeContentBounds(obj || root);
       if (box.isEmpty()) {
         setStatus(`Loaded ${title} but geometry bounds are empty.`, "error");
         return;
@@ -442,34 +724,32 @@ async function boot() {
       const maxDim = Math.max(size.x, size.y, size.z, 0.001);
       const distance = maxDim * 1.8;
       camera.position.set(center.x + distance, center.y + distance * 0.65, center.z + distance);
-      camera.near = Math.max(0.001, maxDim / 1000);
-      camera.far = Math.max(1000, maxDim * 20);
+      camera.near = Math.max(0.0005, maxDim / 1000);
+      camera.far = Math.max(1000, maxDim * 25);
       camera.updateProjectionMatrix();
     };
 
     const addLoadedObject = (obj) => {
       hideVolumePanel();
+      pointSizeMultiplier = 1.0;
+      meshWireframeEnabled = false;
       root.add(obj);
-      const box = new THREE.Box3().setFromObject(root);
+      const box = computeContentBounds(root);
       if (box.isEmpty()) {
         setStatus(`Loaded ${title} but geometry bounds are empty.`, "error");
         return;
       }
-      const size = new THREE.Vector3();
       const center = new THREE.Vector3();
-      box.getSize(size);
       box.getCenter(center);
       root.position.sub(center);
       rootBaselinePosition = root.position.clone();
       controls.target.set(0, 0, 0);
       fitCameraToObject(root, { centerControls: false });
+      syncInspectionToolbarControls();
 
-      const maxDim = Math.max(size.x, size.y, size.z, 0.001);
-      const axes = new THREE.AxesHelper(maxDim * 0.35);
-      axes.visible = false;
-      root.add(axes);
-
-      setStatus(`Loaded ${title} (${ext.toUpperCase()}).`);
+      const stats = describeGeometryStats(obj);
+      const suffix = stats ? ` — ${stats}` : "";
+      setStatus(`Loaded ${title} (${ext.toUpperCase()})${suffix}.`);
       document.body.setAttribute("data-threejs-ready", "1");
     };
 
@@ -506,112 +786,431 @@ async function boot() {
       });
     }
 
+    const PLY_SCALAR_BYTES = {
+      char: 1,
+      int8: 1,
+      uchar: 1,
+      uint8: 1,
+      short: 2,
+      int16: 2,
+      ushort: 2,
+      uint16: 2,
+      int: 4,
+      int32: 4,
+      uint: 4,
+      uint32: 4,
+      float: 4,
+      float32: 4,
+      double: 8,
+      float64: 8,
+    };
+
+    const readPlyScalar = (dataView, byteOffset, propType, littleEndian) => {
+      switch (propType) {
+        case "char":
+        case "int8":
+          return dataView.getInt8(byteOffset);
+        case "uchar":
+        case "uint8":
+          return dataView.getUint8(byteOffset);
+        case "short":
+        case "int16":
+          return dataView.getInt16(byteOffset, littleEndian);
+        case "ushort":
+        case "uint16":
+          return dataView.getUint16(byteOffset, littleEndian);
+        case "int":
+        case "int32":
+          return dataView.getInt32(byteOffset, littleEndian);
+        case "uint":
+        case "uint32":
+          return dataView.getUint32(byteOffset, littleEndian);
+        case "double":
+        case "float64":
+          return dataView.getFloat64(byteOffset, littleEndian);
+        case "float":
+        case "float32":
+        default:
+          return dataView.getFloat32(byteOffset, littleEndian);
+      }
+    };
+
+    const parsePlyHeaderMetadata = (buffer) => {
+      const scanLimit = Math.min(buffer.byteLength, 65536);
+      const bytes = new Uint8Array(buffer, 0, scanLimit);
+      let lineStart = 0;
+      let bodyOffset = -1;
+      const lines = [];
+      const decoder = new TextDecoder("ascii");
+      for (let i = 0; i < bytes.length; i++) {
+        if (bytes[i] === 0x0a) {
+          let lineEnd = i;
+          if (lineEnd > lineStart && bytes[lineEnd - 1] === 0x0d) {
+            lineEnd -= 1;
+          }
+          const line = decoder.decode(bytes.subarray(lineStart, lineEnd)).trim();
+          if (line === "end_header") {
+            bodyOffset = i + 1;
+            break;
+          }
+          if (line) lines.push(line);
+          lineStart = i + 1;
+        }
+      }
+      if (bodyOffset === -1) {
+        return null;
+      }
+
+      let format = "";
+      let vertexCount = 0;
+      let currentElement = "";
+      let stride = 0;
+      const vertexProps = {};
+      for (const line of lines) {
+        const parts = line.split(/\s+/);
+        const keyword = (parts[0] || "").toLowerCase();
+        if (keyword === "format" && parts.length >= 2) {
+          format = parts[1].toLowerCase();
+        } else if (keyword === "element" && parts.length >= 3) {
+          currentElement = parts[1].toLowerCase();
+          if (currentElement === "vertex") {
+            vertexCount = parseInt(parts[2], 10) || 0;
+          }
+        } else if (keyword === "property" && currentElement === "vertex" && parts.length >= 3) {
+          if (parts[1].toLowerCase() === "list") {
+            return null;
+          }
+          const propType = parts[1].toLowerCase();
+          const propName = parts[2];
+          const byteSize = PLY_SCALAR_BYTES[propType];
+          if (!byteSize) return null;
+          vertexProps[propName] = { offset: stride, type: propType, size: byteSize };
+          stride += byteSize;
+        }
+      }
+      return { format, vertexCount, stride, bodyOffset, vertexProps };
+    };
+
     // Gaussian Splats PLY detection and loading functions
     const detectGaussianSplatsPLY = (buffer) => {
-      const headerText = new TextDecoder().decode(buffer.slice(0, 4000));
-      return headerText.includes('f_dc_0') &&
-        headerText.includes('opacity') &&
-        headerText.includes('scale_0');
+      const header = parsePlyHeaderMetadata(buffer);
+      if (!header) return false;
+      const isBinary =
+        header.format === "binary_little_endian" ||
+        header.format === "binary_big_endian";
+      if (!isBinary || header.stride <= 0 || header.vertexCount <= 0) return false;
+      const props = header.vertexProps;
+      return Boolean(props.f_dc_0 && props.opacity && props.scale_0);
     };
 
     const loadGaussianSplatsPLY = (buffer, addLoadedObject, setStatus) => {
       try {
-        const headerText = new TextDecoder().decode(buffer.slice(0, 10000));
-        const headerEnd = 'end_header\n';
-        const headerEndIndex = headerText.indexOf(headerEnd);
-        if (headerEndIndex === -1) throw new Error("Invalid PLY header");
+        const header = parsePlyHeaderMetadata(buffer);
+        if (!header || header.stride <= 0) throw new Error("Invalid PLY header");
+        const littleEndian = header.format === "binary_little_endian";
+        const props = header.vertexProps;
+        const propX = props.x;
+        const propY = props.y;
+        const propZ = props.z;
+        if (!propX || !propY || !propZ) {
+          throw new Error("PLY vertex header missing x/y/z coordinates");
+        }
+        const propDc0 = props.f_dc_0;
+        const propDc1 = props.f_dc_1;
+        const propDc2 = props.f_dc_2;
 
-        const headerPart = headerText.slice(0, headerEndIndex);
-        const vertexCountMatch = headerPart.match(/element vertex (\d+)/);
-        const vertexCount = vertexCountMatch ? parseInt(vertexCountMatch[1]) : 0;
-
-        // Find property definitions to calculate stride
-        const properties = headerPart.match(/property float \w+/g) || [];
-        const stride = properties.length * 4;
-        const offset = headerEndIndex + headerEnd.length;
-
-        console.log(`Loading Gaussian Splats: ${vertexCount} points, stride ${stride} bytes.`);
-
-        const limit = 3500000;
-        const count = Math.min(vertexCount, limit);
-
-        const geometry = new THREE.BufferGeometry();
-        const positions = new Float32Array(count * 3);
-        const colors = new Float32Array(count * 3);
-
-        const dataView = new DataView(buffer, offset);
-
-        // Map common property names to their indices in the stride
-        const propIndices = {};
-        properties.forEach((prop, i) => {
-          const name = prop.split(' ').pop();
-          propIndices[name] = i;
-        });
-
-        for (let i = 0; i < count; i++) {
-          const base = i * stride;
-
-          // Position
-          positions[i * 3 + 0] = dataView.getFloat32(base + (propIndices['x'] || 0) * 4, true);
-          positions[i * 3 + 1] = dataView.getFloat32(base + (propIndices['y'] || 1) * 4, true);
-          positions[i * 3 + 2] = dataView.getFloat32(base + (propIndices['z'] || 2) * 4, true);
-
-          // SH DC to RGB (approximate)
-          const r_dc = dataView.getFloat32(base + (propIndices['f_dc_0'] || 6) * 4, true);
-          const g_dc = dataView.getFloat32(base + (propIndices['f_dc_1'] || 7) * 4, true);
-          const b_dc = dataView.getFloat32(base + (propIndices['f_dc_2'] || 8) * 4, true);
-
-          // SH coefficient to sRGB: 0.5 + 0.28209 * DC
-          // Simpler approx: 0.5 + 0.5 * dc
-          colors[i * 3 + 0] = Math.max(0, Math.min(1, 0.5 + 0.28209 * r_dc));
-          colors[i * 3 + 1] = Math.max(0, Math.min(1, 0.5 + 0.28209 * g_dc));
-          colors[i * 3 + 2] = Math.max(0, Math.min(1, 0.5 + 0.28209 * b_dc));
+        const maxReadable = Math.floor(
+          Math.max(0, buffer.byteLength - header.bodyOffset) / header.stride
+        );
+        const availableCount = Math.min(header.vertexCount, maxReadable);
+        if (availableCount <= 0) {
+          throw new Error("No readable Gaussian splat vertices in PLY payload");
         }
 
-        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-        geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+        const limit = 3500000;
+        const step = availableCount > limit ? Math.ceil(availableCount / limit) : 1;
+        const targetCount = Math.ceil(availableCount / step);
 
+        const positions = new Float32Array(targetCount * 3);
+        const colors = new Float32Array(targetCount * 3);
+        const dataView = new DataView(buffer, header.bodyOffset);
+        const SH_C0 = 0.28209479177387814;
+
+        let kept = 0;
+        for (let srcIdx = 0; srcIdx < availableCount; srcIdx += step) {
+          const base = srcIdx * header.stride;
+          const x = readPlyScalar(dataView, base + propX.offset, propX.type, littleEndian);
+          const y = readPlyScalar(dataView, base + propY.offset, propY.type, littleEndian);
+          const z = readPlyScalar(dataView, base + propZ.offset, propZ.type, littleEndian);
+          if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+            continue;
+          }
+          const outBase = kept * 3;
+          positions[outBase + 0] = x;
+          positions[outBase + 1] = y;
+          positions[outBase + 2] = z;
+
+          const rDc = propDc0
+            ? readPlyScalar(dataView, base + propDc0.offset, propDc0.type, littleEndian)
+            : 0;
+          const gDc = propDc1
+            ? readPlyScalar(dataView, base + propDc1.offset, propDc1.type, littleEndian)
+            : 0;
+          const bDc = propDc2
+            ? readPlyScalar(dataView, base + propDc2.offset, propDc2.type, littleEndian)
+            : 0;
+
+          colors[outBase + 0] = Number.isFinite(rDc)
+            ? Math.max(0, Math.min(1, 0.5 + SH_C0 * rDc))
+            : 0.5;
+          colors[outBase + 1] = Number.isFinite(gDc)
+            ? Math.max(0, Math.min(1, 0.5 + SH_C0 * gDc))
+            : 0.5;
+          colors[outBase + 2] = Number.isFinite(bDc)
+            ? Math.max(0, Math.min(1, 0.5 + SH_C0 * bDc))
+            : 0.5;
+          kept += 1;
+        }
+
+        if (kept <= 0) {
+          throw new Error("No finite Gaussian splat coordinates found");
+        }
+
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute(
+          "position",
+          new THREE.BufferAttribute(
+            kept === targetCount ? positions : positions.subarray(0, kept * 3),
+            3
+          )
+        );
+        geometry.setAttribute(
+          "color",
+          new THREE.BufferAttribute(
+            kept === targetCount ? colors : colors.subarray(0, kept * 3),
+            3
+          )
+        );
+        geometry.computeBoundingBox();
+        geometry.computeBoundingSphere();
+
+        const pointSize = computeAdaptivePointSize(geometry, kept);
         const material = new THREE.PointsMaterial({
           vertexColors: true,
-          size: 0.015,
+          size: pointSize,
           sizeAttenuation: true,
           transparent: true,
           opacity: 0.95,
-          alphaTest: 0.05
+          alphaTest: 0.05,
         });
+        material.userData = { basePointSize: pointSize };
 
         const points = new THREE.Points(geometry, material);
         addLoadedObject(points);
-        setStatus(`Loaded Gaussian Splats with ${count.toLocaleString()} points.`);
+        const strideNote = step > 1 ? ` (subsampled from ${availableCount.toLocaleString()})` : "";
+        setStatus(`Loaded Gaussian Splats with ${kept.toLocaleString()} points${strideNote}.`);
       } catch (err) {
         console.error(err);
         setStatus(`Failed to parse GS-PLY: ${err.message}`, "error");
       }
     };
 
-    const buildPointCloudFromRows = (rows) => {
-      const points = [];
-      for (const row of rows) {
-        if (!row || row.length < 3) continue;
-        const x = Number(row[0]);
-        const y = Number(row[1]);
-        const z = Number(row[2]);
-        if (
-          Number.isFinite(x) &&
-          Number.isFinite(y) &&
-          Number.isFinite(z)
-        ) {
-          points.push(x, y, z);
+    const sampleScalarRampRgb = (tRaw) => {
+      const t = Math.max(0, Math.min(1, Number(tRaw) || 0));
+      // Smooth cyan-blue -> emerald -> amber scientific gradient
+      if (t < 0.5) {
+        const u = t * 2.0;
+        return [
+          0.16 + 0.14 * u,
+          0.42 + 0.44 * u,
+          0.88 - 0.18 * u,
+        ];
+      }
+      const u = (t - 0.5) * 2.0;
+      return [
+        0.30 + 0.68 * u,
+        0.86 - 0.24 * u,
+        0.70 - 0.56 * u,
+      ];
+    };
+
+    const splitDelimitedLine = (line, isCsv) => {
+      if (!isCsv) {
+        return line.trim().split(/\s+/).filter(Boolean);
+      }
+      const cells = [];
+      let current = "";
+      let inQuotes = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') {
+          if (inQuotes && i + 1 < line.length && line[i + 1] === '"') {
+            current += '"';
+            i += 1;
+          } else {
+            inQuotes = !inQuotes;
+          }
+        } else if (ch === "," && !inQuotes) {
+          cells.push(current.trim());
+          current = "";
+        } else {
+          current += ch;
         }
       }
-      if (!points.length) return null;
+      cells.push(current.trim());
+      return cells;
+    };
+
+    const buildPointCloudFromRows = (rows) => {
+      if (!Array.isArray(rows) || !rows.length) return null;
+
+      let colX = 0;
+      let colY = 1;
+      let colZ = 2;
+      let colR = -1;
+      let colG = -1;
+      let colB = -1;
+      let colIntensity = -1;
+      let startIndex = 0;
+
+      const first = rows[0];
+      const firstIsHeader =
+        first &&
+        first.length >= 3 &&
+        !Number.isFinite(Number(first[0])) &&
+        !Number.isFinite(Number(first[1])) &&
+        !Number.isFinite(Number(first[2]));
+
+      if (firstIsHeader) {
+        startIndex = 1;
+        const map = {};
+        first.forEach((name, idx) => {
+          map[String(name || "").trim().toLowerCase()] = idx;
+        });
+        if (map.x !== undefined) colX = map.x;
+        if (map.y !== undefined) colY = map.y;
+        if (map.z !== undefined) colZ = map.z;
+        if (map.red !== undefined) colR = map.red;
+        else if (map.r !== undefined) colR = map.r;
+        if (map.green !== undefined) colG = map.green;
+        else if (map.g !== undefined) colG = map.g;
+        if (map.blue !== undefined) colB = map.blue;
+        else if (map.b !== undefined) colB = map.b;
+        if (map.intensity !== undefined) colIntensity = map.intensity;
+        else if (map.scalar !== undefined) colIntensity = map.scalar;
+        else if (map.confidence !== undefined) colIntensity = map.confidence;
+      } else if (first && first.length >= 6) {
+        const allNum = [0, 1, 2, 3, 4, 5].every((i) => Number.isFinite(Number(first[i])));
+        if (allNum) {
+          colR = 3;
+          colG = 4;
+          colB = 5;
+        }
+      } else if (first && first.length === 4 && Number.isFinite(Number(first[3]))) {
+        colIntensity = 3;
+      }
+
+      const hasRgb = colR >= 0 && colG >= 0 && colB >= 0;
+      const maxXyzCol = Math.max(colX, colY, colZ);
+      const dataCount = Math.max(0, rows.length - startIndex);
+      if (dataCount <= 0) return null;
+
+      const MAX_DELIMITED_POINTS = 2000000;
+      const step = dataCount > MAX_DELIMITED_POINTS ? Math.ceil(dataCount / MAX_DELIMITED_POINTS) : 1;
+      const allocCount = Math.ceil(dataCount / step);
+
+      const positions = new Float32Array(allocCount * 3);
+      const colors = new Float32Array(allocCount * 3);
+      const scalars = !hasRgb ? new Float32Array(allocCount) : null;
+
+      let kept = 0;
+      let maxRgbSeen = 0;
+      let scalarMin = Infinity;
+      let scalarMax = -Infinity;
+
+      for (let i = startIndex; i < rows.length; i += step) {
+        const row = rows[i];
+        if (!row || row.length <= maxXyzCol) continue;
+        const x = Number(row[colX]);
+        const y = Number(row[colY]);
+        const z = Number(row[colZ]);
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+
+        const outBase = kept * 3;
+        positions[outBase + 0] = x;
+        positions[outBase + 1] = y;
+        positions[outBase + 2] = z;
+
+        if (hasRgb) {
+          const r = colR < row.length ? Number(row[colR]) : 0;
+          const g = colG < row.length ? Number(row[colG]) : 0;
+          const b = colB < row.length ? Number(row[colB]) : 0;
+          const rr = Number.isFinite(r) ? r : 0;
+          const gg = Number.isFinite(g) ? g : 0;
+          const bb = Number.isFinite(b) ? b : 0;
+          colors[outBase + 0] = rr;
+          colors[outBase + 1] = gg;
+          colors[outBase + 2] = bb;
+          if (rr > maxRgbSeen) maxRgbSeen = rr;
+          if (gg > maxRgbSeen) maxRgbSeen = gg;
+          if (bb > maxRgbSeen) maxRgbSeen = bb;
+        } else if (scalars) {
+          const rawScalar =
+            colIntensity >= 0 && colIntensity < row.length ? Number(row[colIntensity]) : z;
+          const s = Number.isFinite(rawScalar) ? rawScalar : z;
+          scalars[kept] = s;
+          if (s < scalarMin) scalarMin = s;
+          if (s > scalarMax) scalarMax = s;
+        }
+        kept += 1;
+      }
+
+      if (kept <= 0) return null;
+
+      if (hasRgb) {
+        const invScale = maxRgbSeen > 1.001 ? 1 / 255 : 1;
+        const limit = kept * 3;
+        for (let i = 0; i < limit; i++) {
+          colors[i] = Math.max(0, Math.min(1, colors[i] * invScale));
+        }
+      } else if (scalars) {
+        const span = scalarMax - scalarMin;
+        for (let i = 0; i < kept; i++) {
+          const t = span > 1e-8 ? (scalars[i] - scalarMin) / span : 0.5;
+          const [r, g, b] = sampleScalarRampRgb(t);
+          const outBase = i * 3;
+          colors[outBase + 0] = r;
+          colors[outBase + 1] = g;
+          colors[outBase + 2] = b;
+        }
+      }
+
       const geo = new THREE.BufferGeometry();
-      geo.setAttribute("position", new THREE.Float32BufferAttribute(points, 3));
+      geo.setAttribute(
+        "position",
+        new THREE.BufferAttribute(
+          kept === allocCount ? positions : positions.subarray(0, kept * 3),
+          3
+        )
+      );
+      geo.setAttribute(
+        "color",
+        new THREE.BufferAttribute(
+          kept === allocCount ? colors : colors.subarray(0, kept * 3),
+          3
+        )
+      );
+      geo.computeBoundingBox();
+      geo.computeBoundingSphere();
+
+      const pointSize = computeAdaptivePointSize(geo, kept);
       const mat = new THREE.PointsMaterial({
-        color: 0x7bc6ff,
-        size: 0.02,
+        color: 0xffffff,
+        vertexColors: true,
+        size: pointSize,
         sizeAttenuation: true,
       });
+      mat.userData = { basePointSize: pointSize };
       return new THREE.Points(geo, mat);
     };
 
@@ -622,15 +1221,18 @@ async function boot() {
       }
       const text = await resp.text();
       const lines = text.split(/\r?\n/);
+      let isCsv = null;
       const rows = [];
       for (const line of lines) {
         const clean = line.trim();
         if (!clean || clean.startsWith("#")) continue;
-        const cols = clean
-          .split(/[,\s]+/)
-          .map((s) => s.trim())
-          .filter(Boolean);
-        rows.push(cols);
+        if (isCsv === null) {
+          isCsv = clean.includes(",");
+        }
+        const cols = splitDelimitedLine(clean, isCsv);
+        if (cols.length >= 3) {
+          rows.push(cols);
+        }
       }
       return buildPointCloudFromRows(rows);
     };
@@ -669,7 +1271,6 @@ async function boot() {
     let simulationPayload = null;
     let simulationBodyPartMap = new Map();
     let simulationCategoryState = new Map();
-    let simulationRatModel = null;
     let simulationRatLoadSeq = 0;
     let simulationRatCoat = "black_hooded";
     let simulationRatFollow = true;
@@ -5144,10 +5745,37 @@ async function boot() {
       }
     };
 
-    window.addEventListener("resize", () => {
+    const onLayoutResize = () => {
       positionFlybodyControls();
       refreshVolumePanelLayout();
-    });
+    };
+    window.addEventListener("resize", onLayoutResize, { passive: true });
+
+    const disposeMaterialResources = (mat) => {
+      if (!mat) return;
+      const textureKeys = [
+        "map",
+        "normalMap",
+        "roughnessMap",
+        "metalnessMap",
+        "emissiveMap",
+        "aoMap",
+        "bumpMap",
+        "displacementMap",
+        "alphaMap",
+        "lightMap",
+        "envMap",
+      ];
+      for (const key of textureKeys) {
+        const tex = mat[key];
+        if (tex && typeof tex.dispose === "function") {
+          tex.dispose();
+        }
+      }
+      if (typeof mat.dispose === "function") {
+        mat.dispose();
+      }
+    };
 
     if (modelUrl) {
       if (isPanoramaImageExt(ext)) {
@@ -5195,11 +5823,18 @@ async function boot() {
         loader.load(
           modelUrl,
           (geometry) => {
-            geometry.computeVertexNormals();
+            sanitizeGeometryPositions(geometry);
+            if (!geometry.getAttribute("normal")) {
+              geometry.computeVertexNormals();
+            }
+            const hasVertexColors =
+              Boolean(geometry.hasColors) || normalizeVertexColors(geometry);
             const mat = new THREE.MeshStandardMaterial({
-              color: 0x8cc6ff,
+              color: hasVertexColors ? 0xffffff : 0x8cc6ff,
+              vertexColors: hasVertexColors,
               roughness: 0.55,
               metalness: 0.1,
+              side: THREE.DoubleSide,
             });
             addLoadedObject(new THREE.Mesh(geometry, mat));
           },
@@ -5210,9 +5845,14 @@ async function boot() {
         );
       } else if (ext === "ply") {
         // Check if this is a Gaussian Splats PLY file
-        fetch(modelUrl)
-          .then(response => response.arrayBuffer())
-          .then(buffer => {
+        fetch(modelUrl, { cache: "no-store" })
+          .then((response) => {
+            if (!response.ok) {
+              throw new Error(`HTTP ${response.status}`);
+            }
+            return response.arrayBuffer();
+          })
+          .then((buffer) => {
             const isGaussianSplats = detectGaussianSplatsPLY(buffer);
             if (isGaussianSplats) {
               loadGaussianSplatsPLY(buffer, addLoadedObject, setStatus);
@@ -5221,22 +5861,33 @@ async function boot() {
               const loader = new PLYLoader();
               try {
                 const geometry = loader.parse(buffer);
-                geometry.computeVertexNormals();
-                const hasIndex =
-                  geometry.getIndex() && geometry.getAttribute("normal") !== undefined;
-                if (hasIndex) {
+                sanitizeGeometryPositions(geometry);
+                const hasVertexColors = normalizeVertexColors(geometry);
+                const idxAttr = geometry.getIndex();
+                const isMesh = Boolean(idxAttr && idxAttr.count > 0);
+                if (isMesh) {
+                  if (!geometry.getAttribute("normal")) {
+                    geometry.computeVertexNormals();
+                  }
                   const mat = new THREE.MeshStandardMaterial({
-                    color: 0x84d6bf,
+                    color: hasVertexColors ? 0xffffff : 0x84d6bf,
+                    vertexColors: hasVertexColors,
                     roughness: 0.5,
                     metalness: 0.12,
+                    side: THREE.DoubleSide,
                   });
                   addLoadedObject(new THREE.Mesh(geometry, mat));
                 } else {
+                  const posAttr = geometry.getAttribute("position");
+                  const pointCount = posAttr ? posAttr.count : 0;
+                  const pointSize = computeAdaptivePointSize(geometry, pointCount);
                   const mat = new THREE.PointsMaterial({
-                    color: 0x84d6bf,
-                    size: 0.01,
+                    color: hasVertexColors ? 0xffffff : 0x84d6bf,
+                    vertexColors: hasVertexColors,
+                    size: pointSize,
                     sizeAttenuation: true,
                   });
+                  mat.userData = { basePointSize: pointSize };
                   addLoadedObject(new THREE.Points(geometry, mat));
                 }
               } catch (err) {
@@ -5244,15 +5895,23 @@ async function boot() {
               }
             }
           })
-          .catch(err => {
+          .catch((err) => {
             setStatus(`Failed to load PLY: ${err}`, "error");
           });
       } else if (ext === "obj") {
-        // Try to load MTL file first
-        const title = window.__annolidThreeTitle || "";
-        const baseName = title.replace(/\.obj$/i, '');
-        const mtlFilename = baseName + '.mtl';
-        const mtlUrl = modelUrl.substring(0, modelUrl.lastIndexOf('/') + 1) + mtlFilename;
+        // Derive MTL sibling URL cleanly from modelUrl basename
+        const lastSlash = modelUrl.lastIndexOf("/");
+        const mtlDir = lastSlash >= 0 ? modelUrl.substring(0, lastSlash + 1) : "";
+        const rawUrlName = lastSlash >= 0 ? modelUrl.substring(lastSlash + 1) : modelUrl;
+        let decodedName = rawUrlName;
+        try {
+          decodedName = decodeURIComponent(rawUrlName);
+        } catch (_err) {
+          decodedName = rawUrlName;
+        }
+        const fallbackName = String(window.__annolidThreeTitle || decodedName || "");
+        const baseName = (decodedName || fallbackName).replace(/\.obj$/i, "");
+        const mtlFile = encodeURIComponent(`${baseName}.mtl`);
 
         const loadOBJ = (materials = null) => {
           const loader = new OBJLoader();
@@ -5262,29 +5921,26 @@ async function boot() {
           loader.load(
             modelUrl,
             (obj) => {
-              if (!materials) {
-                obj.traverse((child) => {
-                  if (child && child.isMesh && child.material) {
-                    // Clear all texture maps to prevent GL errors
-                    if (child.material.map) child.material.map = null;
-                    if (child.material.normalMap) child.material.normalMap = null;
-                    if (child.material.roughnessMap) child.material.roughnessMap = null;
-                    if (child.material.metalnessMap) child.material.metalnessMap = null;
-                    if (child.material.emissiveMap) child.material.emissiveMap = null;
-                    if (child.material.aoMap) child.material.aoMap = null;
-                    if (child.material.bumpMap) child.material.bumpMap = null;
-                    if (child.material.displacementMap) child.material.displacementMap = null;
-                    // Then set a simple material
-                    child.material = new THREE.MeshStandardMaterial({
-                      color: 0xb7b9ff,
-                      roughness: 0.58,
-                      metalness: 0.1,
-                    });
-                  }
-                });
-              }
               obj.traverse((child) => {
                 if (!child || !child.isMesh) return;
+                if (child.geometry) {
+                  sanitizeGeometryPositions(child.geometry);
+                  if (!child.geometry.getAttribute("normal")) {
+                    child.geometry.computeVertexNormals();
+                  }
+                }
+                if (!materials && child.material) {
+                  const oldMaterials = Array.isArray(child.material)
+                    ? child.material
+                    : [child.material];
+                  oldMaterials.forEach(disposeMaterialResources);
+                  child.material = new THREE.MeshStandardMaterial({
+                    color: 0xb7b9ff,
+                    roughness: 0.58,
+                    metalness: 0.1,
+                    side: THREE.DoubleSide,
+                  });
+                }
                 const meshName = String(child.name || "");
                 const parentName = String((child.parent && child.parent.name) || "");
                 const regionId = String(
@@ -5305,9 +5961,6 @@ async function boot() {
         };
 
         const mtlLoader = new MTLLoader();
-        const mtlDir = mtlUrl.substring(0, mtlUrl.lastIndexOf('/') + 1);
-        const mtlFile = mtlUrl.substring(mtlUrl.lastIndexOf('/') + 1);
-
         mtlLoader.setPath(mtlDir);
         mtlLoader.load(
           mtlFile,
@@ -5322,17 +5975,61 @@ async function boot() {
           }
         );
       } else if (ext === "glb" || ext === "gltf") {
-        const loader = new GLTFLoader();
-        loader.load(
-          modelUrl,
-          (gltf) => {
-            addLoadedObject(gltf.scene || new THREE.Group());
-          },
-          undefined,
-          (err) => {
-            setStatus(`Failed to load ${ext.toUpperCase()}: ${err}`, "error");
-          }
-        );
+        const loadGlbOfflineFallback = () =>
+          fetch(modelUrl, { cache: "no-store" })
+            .then((resp) => {
+              if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+              return resp.arrayBuffer();
+            })
+            .then((buffer) => {
+              const loadedScene = parseGLBBuffer(buffer, THREE);
+              loadedScene.traverse((child) => {
+                if (child && (child.isMesh || child.isPoints) && child.geometry) {
+                  sanitizeGeometryPositions(child.geometry);
+                }
+              });
+              addLoadedObject(loadedScene);
+            });
+
+        resolveGLTFLoader()
+          .then((GLTFLoader) => {
+            if (!GLTFLoader) throw new Error("GLTFLoader unavailable");
+            const loader = new GLTFLoader();
+            loader.load(
+              modelUrl,
+              (gltf) => {
+                const loadedScene = gltf.scene || new THREE.Group();
+                loadedScene.traverse((child) => {
+                  if (child && (child.isMesh || child.isPoints) && child.geometry) {
+                    sanitizeGeometryPositions(child.geometry);
+                  }
+                });
+                addLoadedObject(loadedScene);
+              },
+              undefined,
+              (err) => {
+                if (ext === "glb") {
+                  loadGlbOfflineFallback().catch((fbErr) => {
+                    setStatus(`Failed to load GLB: ${fbErr.message || err}`, "error");
+                  });
+                } else {
+                  setStatus(`Failed to load ${ext.toUpperCase()}: ${err}`, "error");
+                }
+              }
+            );
+          })
+          .catch((cdnErr) => {
+            if (ext === "glb") {
+              loadGlbOfflineFallback().catch((fbErr) => {
+                setStatus(`Failed to load GLB offline: ${fbErr.message || cdnErr}`, "error");
+              });
+            } else {
+              setStatus(
+                "Offline GLTF requires network access for external JSM loader; convert to binary .glb for offline viewing.",
+                "error"
+              );
+            }
+          });
       } else if (ext === "csv" || ext === "xyz") {
         parseDelimitedPointCloud()
           .then((cloud) => {
@@ -5464,25 +6161,28 @@ async function boot() {
 
     const clearGroupAndDispose = (group) => {
       if (!group) return;
+      const disposedGeometries = new Set();
+      const disposedMaterials = new Set();
       const nodes = [...group.children];
-      nodes.forEach((node) => {
-        if (node.geometry && typeof node.geometry.dispose === "function") {
-          node.geometry.dispose();
-        }
-        const disposeMaterial = (mat) => {
-          if (!mat) return;
-          if (mat.map && typeof mat.map.dispose === "function") {
-            mat.map.dispose();
+      nodes.forEach((rootNode) => {
+        if (!rootNode || typeof rootNode.traverse !== "function") return;
+        rootNode.traverse((node) => {
+          if (
+            node.geometry &&
+            typeof node.geometry.dispose === "function" &&
+            !disposedGeometries.has(node.geometry)
+          ) {
+            disposedGeometries.add(node.geometry);
+            node.geometry.dispose();
           }
-          if (typeof mat.dispose === "function") {
-            mat.dispose();
-          }
-        };
-        if (Array.isArray(node.material)) {
-          node.material.forEach(disposeMaterial);
-        } else {
-          disposeMaterial(node.material);
-        }
+          const mats = Array.isArray(node.material) ? node.material : [node.material];
+          mats.forEach((mat) => {
+            if (mat && !disposedMaterials.has(mat)) {
+              disposedMaterials.add(mat);
+              disposeMaterialResources(mat);
+            }
+          });
+        });
       });
       group.clear();
     };
@@ -5838,6 +6538,44 @@ async function boot() {
       }
     };
     window.addEventListener("resize", onResize, { passive: true });
+    let canvasResizeObserver = null;
+    if (typeof ResizeObserver === "function") {
+      canvasResizeObserver = new ResizeObserver(() => {
+        onResize();
+      });
+      canvasResizeObserver.observe(canvas);
+    }
+
+    const onViewerKeyDown = (event) => {
+      if (!event || event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const key = String(event.key || "");
+      if (key === "w" || key === "W") {
+        if (btnToggleWireframe && !btnToggleWireframe.hidden) {
+          applyWireframeState(!meshWireframeEnabled);
+        }
+      } else if (key === "[" || key === "-") {
+        if (btnPointSizeDown && !btnPointSizeDown.hidden) {
+          adjustPointCloudSize(0.78);
+        }
+      } else if (key === "]" || key === "+" || key === "=") {
+        if (btnPointSizeUp && !btnPointSizeUp.hidden) {
+          adjustPointCloudSize(1.28);
+        }
+      } else if (key === "r" || key === "R") {
+        resetCamera();
+      }
+    };
+    window.addEventListener("keydown", onViewerKeyDown);
 
     const updateAdaptiveRaymarchQuality = () => {
       if (
@@ -5900,6 +6638,12 @@ async function boot() {
       window.removeEventListener("pointerup", stopMoveDrag);
       window.removeEventListener("pointercancel", stopMoveDrag);
       window.removeEventListener("resize", onResize);
+      window.removeEventListener("resize", onLayoutResize);
+      window.removeEventListener("keydown", onViewerKeyDown);
+      if (canvasResizeObserver) {
+        canvasResizeObserver.disconnect();
+        canvasResizeObserver = null;
+      }
       if (animationFrameId) {
         window.cancelAnimationFrame(animationFrameId);
       }

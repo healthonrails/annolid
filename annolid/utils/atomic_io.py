@@ -77,6 +77,59 @@ def atomic_write_text(
                 pass
 
 
+def atomic_write_bytes(
+    path: Union[str, Path],
+    data: Union[bytes, bytearray, memoryview],
+    *,
+    mode: Optional[int] = None,
+) -> None:
+    """Atomically write binary bytes to ``path`` via a synced sibling temporary file."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    existing_mode: Optional[int] = None
+    if mode is None:
+        try:
+            if target.exists():
+                existing_mode = target.stat().st_mode & 0o777
+        except OSError:
+            existing_mode = None
+
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                # Some virtual or network filesystems do not support fsync.
+                pass
+
+        target_mode = mode if mode is not None else existing_mode
+        if target_mode is not None:
+            try:
+                os.chmod(tmp_path, target_mode)
+            except OSError:
+                pass
+
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def atomic_write_json(
     path: Union[str, Path],
     payload: Any,
@@ -102,6 +155,7 @@ def atomic_write_json(
 
 
 __all__ = [
+    "atomic_write_bytes",
     "atomic_write_json",
     "atomic_write_text",
 ]

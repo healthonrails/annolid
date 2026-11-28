@@ -53,6 +53,10 @@ _THREEJS_EXAMPLE_ALIASES = {
     "wave_surface_obj": "wave_surface_obj",
     "sphere": "sphere_points_ply",
     "sphere_points_ply": "sphere_points_ply",
+    "torus": "torus_knot_stl",
+    "torus_knot": "torus_knot_stl",
+    "torus_knot_stl": "torus_knot_stl",
+    "stl": "torus_knot_stl",
     "brain": "brain_viewer_html",
     "brain_viewer": "brain_viewer_html",
     "brain_viewer_html": "brain_viewer_html",
@@ -514,6 +518,8 @@ def _normalize_threejs_example_id(value: str) -> str:
         return "wave_surface_obj"
     if "sphere" in raw:
         return "sphere_points_ply"
+    if "torus" in raw or "stl" in raw:
+        return "torus_knot_stl"
     return ""
 
 

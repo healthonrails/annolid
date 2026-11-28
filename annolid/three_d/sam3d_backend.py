@@ -7,7 +7,7 @@ Annolid process or by a separate runner CLI.
 
 from __future__ import annotations
 
-import json
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -16,7 +16,16 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 
+from annolid.utils.atomic_io import atomic_write_json
 from annolid.utils.logger import logger
+
+_UNSAFE_BASENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _sanitize_sam3d_basename(basename: str) -> str:
+    raw = str(basename or "").replace("\\", "/").split("/")[-1]
+    cleaned = _UNSAFE_BASENAME_RE.sub("_", raw).strip("._-")
+    return cleaned or "sam3d_object"
 
 
 @dataclass
@@ -74,8 +83,9 @@ class Sam3DBackend:
         """Run SAM 3D on a single mask and save a PLY + sidecar JSON."""
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
-        ply_path = output_dir / f"{basename}.ply"
-        sidecar_path = output_dir / f"{basename}.json"
+        safe_basename = _sanitize_sam3d_basename(basename)
+        ply_path = output_dir / f"{safe_basename}.ply"
+        sidecar_path = output_dir / f"{safe_basename}.json"
 
         image_rgb = np.asarray(image_rgb, dtype=np.uint8)
         if image_rgb.ndim != 3 or image_rgb.shape[2] != 3:
@@ -110,7 +120,7 @@ class Sam3DBackend:
         if extra_metadata:
             sidecar.update(extra_metadata)
         try:
-            sidecar_path.write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
+            atomic_write_json(sidecar_path, sidecar, indent=2)
         except Exception as exc:  # pragma: no cover - filesystem
             logger.warning("Unable to write SAM3D sidecar: %s", exc)
 

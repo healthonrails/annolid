@@ -82,7 +82,10 @@ body.white-theme {
 #annolidThreeLegend[hidden],
 #annolidThreeCategoryPanel[hidden],
 #annolidThreeVolumePanel[hidden],
-#btnToggleVolumePanel[hidden] {
+#btnToggleVolumePanel[hidden],
+#btnToggleWireframe[hidden],
+#btnPointSizeDown[hidden],
+#btnPointSizeUp[hidden] {
   display: none;
 }
 

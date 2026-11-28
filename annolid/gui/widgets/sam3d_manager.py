@@ -4,6 +4,7 @@ import functools
 import json
 import contextlib
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Optional
@@ -18,6 +19,14 @@ from annolid.three_d.sam3d_backend import Sam3DBackendError
 from annolid.utils.logger import logger
 from annolid.utils.qt2cv import convert_qt_image_to_rgb_cv_image
 from annolid.gui.window_base import utils
+
+_SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _sanitize_filename_token(value: object, *, fallback: str = "instance") -> str:
+    text = str(value or "").replace("\\", "_").replace("/", "_")
+    cleaned = _SAFE_TOKEN_RE.sub("_", text).strip("._-")
+    return cleaned or fallback
 
 
 class Sam3DManager(QtCore.QObject):
@@ -86,6 +95,19 @@ class Sam3DManager(QtCore.QObject):
     def run_sam3d_reconstruction(self) -> None:
         """Run SAM 3D on the current frame and selected instance mask."""
         w = self.window
+        if (
+            self._sam3d_worker_thread is not None
+            and self._sam3d_worker_thread.isRunning()
+        ):
+            QtWidgets.QMessageBox.information(
+                w,
+                w.tr("SAM 3D busy"),
+                w.tr(
+                    "A SAM 3D reconstruction job is already running. "
+                    "Please wait for it to finish."
+                ),
+            )
+            return
         if not w.video_file:
             QtWidgets.QMessageBox.warning(
                 w,
@@ -151,9 +173,11 @@ class Sam3DManager(QtCore.QObject):
             else video_path.parent / f"{video_path.stem}_sam3d"
         )
         output_dir.mkdir(parents=True, exist_ok=True)
-        basename = (
-            f"{video_path.stem}_f{w.frame_number:06d}_{shape.label or 'instance'}"
+        safe_stem = _sanitize_filename_token(video_path.stem, fallback="video")
+        safe_label = _sanitize_filename_token(
+            getattr(shape, "label", ""), fallback="instance"
         )
+        basename = f"{safe_stem}_f{int(w.frame_number):06d}_{safe_label}"
         metadata = {
             "video": str(video_path),
             "frame_index": int(w.frame_number),
@@ -175,9 +199,12 @@ class Sam3DManager(QtCore.QObject):
         worker_thread = configure_worker_thread_stack(QtCore.QThread(w))
         worker.moveToThread(worker_thread)
         worker.finished_signal.connect(
-            functools.partial(self._handle_sam3d_finished, worker_thread=worker_thread)
+            functools.partial(self._handle_sam3d_finished, worker_thread=worker_thread),
+            QtCore.Qt.QueuedConnection,
         )
         worker.finished_signal.connect(worker_thread.quit)
+        worker_thread.finished.connect(worker.deleteLater)
+        worker_thread.finished.connect(worker_thread.deleteLater)
         worker_thread.started.connect(worker.run)
         worker_thread.start()
         self._sam3d_worker = worker
@@ -198,9 +225,11 @@ class Sam3DManager(QtCore.QObject):
     def _handle_sam3d_finished(self, result, *, worker_thread: QtCore.QThread):
         with contextlib.suppress(Exception):
             worker_thread.quit()
-            worker_thread.wait()
-        self._sam3d_worker = None
-        self._sam3d_worker_thread = None
+            if QtCore.QThread.currentThread() is not worker_thread:
+                worker_thread.wait(5000)
+        if self._sam3d_worker_thread is worker_thread:
+            self._sam3d_worker = None
+            self._sam3d_worker_thread = None
 
         if isinstance(result, Sam3DBackendError):
             msg = str(result)

@@ -24,6 +24,7 @@ _THREEJS_HTTP_TOKEN_CREATED_AT: dict[str, float] = {}
 _THREEJS_HTTP_MAX_TOKENS = 512
 _THREEJS_HTTP_TOKEN_TTL_SECONDS = 6 * 60 * 60
 _THREEJS_ALLOWED_ASSETS = {
+    "annolid_3d_loaders.js",
     "annolid_threejs_viewer.js",
     "annolid_threejs_viewer.css",
     "annolid_threejs_runtime.js",
@@ -187,6 +188,49 @@ class _ThreeJsHttpServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+def _parse_byte_range(
+    range_header: str | None, file_size: int
+) -> tuple[int, int] | None | str:
+    """Parse a single HTTP ``Range: bytes=...`` header.
+
+    Returns:
+      - ``None`` when no Range header is present (serve full 200 OK).
+      - ``(start, end)`` inclusive byte range for a valid 206 Partial Content response.
+      - ``"invalid"`` when the range cannot be satisfied (416).
+    """
+    if not range_header:
+        return None
+    spec = str(range_header).strip()
+    if not spec.lower().startswith("bytes="):
+        return None
+    range_spec = spec[len("bytes=") :].strip()
+    if not range_spec or "," in range_spec:
+        # Multi-range responses are uncommon for binary 3D assets; fall back to full response.
+        return None
+    if "-" not in range_spec or file_size <= 0:
+        return "invalid"
+    start_str, end_str = range_spec.split("-", 1)
+    start_str = start_str.strip()
+    end_str = end_str.strip()
+    try:
+        if not start_str:
+            # Suffix range: bytes=-N
+            suffix_len = int(end_str)
+            if suffix_len <= 0:
+                return "invalid"
+            start = max(0, file_size - suffix_len)
+            end = file_size - 1
+        else:
+            start = int(start_str)
+            end = int(end_str) if end_str else (file_size - 1)
+            if start < 0 or start >= file_size or end < start:
+                return "invalid"
+            end = min(end, file_size - 1)
+    except ValueError:
+        return "invalid"
+    return (start, end)
+
+
 class _ThreeJsRequestHandler(BaseHTTPRequestHandler):
     server_version = "AnnolidThreeJsServer/1.0"
     protocol_version = "HTTP/1.1"
@@ -320,7 +364,7 @@ class _ThreeJsRequestHandler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
 
-        logger.info(
+        logger.debug(
             "Model request: token=%s, base_file=%s, parts=%s",
             token,
             base_file_path,
@@ -349,7 +393,7 @@ class _ThreeJsRequestHandler(BaseHTTPRequestHandler):
                 file_path = model_dir / requested_filename
                 allowed_root = model_dir
 
-            logger.info(
+            logger.debug(
                 "Related file request: %s, full_path=%s, exists=%s",
                 requested_filename,
                 file_path,
@@ -409,8 +453,48 @@ class _ThreeJsRequestHandler(BaseHTTPRequestHandler):
             else:
                 content_type = "application/octet-stream"
 
+        headers = getattr(self, "headers", None)
+        range_header = headers.get("Range") if headers is not None else None
+        byte_range = _parse_byte_range(range_header, file_size)
+        if byte_range == "invalid":
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{file_size}")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if isinstance(byte_range, tuple):
+            start, end = byte_range
+            content_length = end - start + 1
+            self.send_response(206)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.send_header("Content-Length", str(content_length))
+            self.end_headers()
+            if send_body:
+                try:
+                    remaining = content_length
+                    with file_path.open("rb") as f:
+                        f.seek(start)
+                        while remaining > 0:
+                            chunk = f.read(min(65536, remaining))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            remaining -= len(chunk)
+                except Exception:
+                    return
+            return
+
         self.send_response(200)
         self.send_header("Content-Type", content_type)
+        self.send_header("Accept-Ranges", "bytes")
         self.send_header("Cache-Control", "no-store")
         self._send_security_headers()
         self.send_header("Content-Length", str(file_size))

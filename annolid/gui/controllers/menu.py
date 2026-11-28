@@ -1169,6 +1169,11 @@ class MenuController:
             lambda: w.open_threejs_example("sphere_points_ply"),
             tip=w.tr("Open a generated sphere point cloud example in Three.js"),
         )
+        w.threejs_example_torus_stl_action = self._action_factory(
+            w.tr("Torus Knot Mesh (STL)"),
+            lambda: w.open_threejs_example("torus_knot_stl"),
+            tip=w.tr("Open a generated binary STL torus knot example in Three.js"),
+        )
         w.threejs_example_flybody_action = self._action_factory(
             w.tr("FlyBody 3D Example"),
             lambda: w.open_threejs_example("flybody_simulation_json"),
@@ -1245,6 +1250,7 @@ class MenuController:
         w.threejs_examples_menu.addAction(w.threejs_example_helix_action)
         w.threejs_examples_menu.addAction(w.threejs_example_wave_action)
         w.threejs_examples_menu.addAction(w.threejs_example_sphere_action)
+        w.threejs_examples_menu.addAction(w.threejs_example_torus_stl_action)
         w.threejs_examples_menu.addAction(w.threejs_example_flybody_action)
         w.threejs_examples_menu.addAction(w.threejs_example_rat_ncap_payload_action)
         w.threejs_examples_menu.addSeparator()

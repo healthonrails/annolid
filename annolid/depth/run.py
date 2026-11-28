@@ -16,6 +16,10 @@ import numpy as np
 import torch
 
 from annolid.core.media.video import CV2Video
+from annolid.three_d.geometry_io import (
+    write_ply_point_cloud,
+    write_point_cloud_csv,
+)
 from annolid.utils.logger import logger
 from annolid.utils.annotation_store import AnnotationStore
 from annolid.utils.safe_torch_load import safe_torch_load
@@ -312,52 +316,27 @@ def _write_point_cloud_csv(
     colors: Optional[np.ndarray] = None,
     region_labels: Optional[np.ndarray] = None,
 ) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    flattened = intensity.reshape(-1)
-    with path.open("w", encoding="utf-8") as fh:
-        header_parts = ["x", "y", "z", "intensity"]
-        color_arr = None
-        if colors is not None:
-            color_arr = np.asarray(colors, dtype=np.float32).reshape(-1, 3)
-            if color_arr.size and color_arr.max() <= 1.0:
-                color_arr = color_arr * 255.0
-            color_arr = np.clip(color_arr, 0.0, 255.0).astype(np.uint8)
-        include_region_column = False
-        region_arr = None
-        if region_labels is not None:
-            region_arr = np.asarray(region_labels).reshape(-1)
-            if region_arr.shape[0] != points.shape[0]:
-                logger.warning(
-                    "Region labels count %d differs from point count %d for %s",
-                    region_arr.shape[0],
-                    points.shape[0],
-                    path,
-                )
-                region_arr = None
-            else:
-                include_region_column = True
-                header_parts.append("region")
-        if color_arr is not None:
-            header_parts.extend(["red", "green", "blue"])
-        fh.write(",".join(header_parts) + "\n")
-        for idx, ((x, y, z), val) in enumerate(zip(points, flattened)):
-            row_items = [
-                f"{x:.6f}",
-                f"{y:.6f}",
-                f"{z:.6f}",
-                f"{float(val):.6f}",
-            ]
-            if include_region_column and region_arr is not None:
-                raw_label = region_arr[idx]
-                region_text = ""
-                if raw_label not in (None, ""):
-                    escaped = str(raw_label).replace('"', '""')
-                    region_text = f'"{escaped}"'
-                row_items.append(region_text)
-            if color_arr is not None:
-                r, g, b = color_arr[idx]
-                row_items.extend([str(int(r)), str(int(g)), str(int(b))])
-            fh.write(",".join(row_items) + "\n")
+    pts = np.asarray(points, dtype=np.float32).reshape(-1, 3)
+    region_seq = None
+    if region_labels is not None:
+        region_arr = np.asarray(region_labels).reshape(-1)
+        if region_arr.shape[0] != pts.shape[0]:
+            logger.warning(
+                "Region labels count %d differs from point count %d for %s",
+                region_arr.shape[0],
+                pts.shape[0],
+                path,
+            )
+        else:
+            region_seq = region_arr.tolist()
+    write_point_cloud_csv(
+        path,
+        pts,
+        intensity=intensity,
+        colors=colors,
+        region_labels=region_seq,
+        drop_non_finite=True,
+    )
 
 
 def _create_depth_preview_overlay(
@@ -477,6 +456,7 @@ def run_video_depth_anything(
     save_depth_video: bool = False,
     save_depth_frames: bool = False,
     save_point_clouds: bool = False,
+    save_point_cloud_ply: bool = False,
     include_region_labels: bool = False,
 ) -> Dict[str, Optional[List[str]]]:
     """Run depth estimation on ``input_video`` and save the outputs."""
@@ -640,29 +620,40 @@ def run_video_depth_anything(
             exr_file.close()
         result["exr"] = [str(depth_exr_dir)]
 
-    # always write point cloud csv files alongside depth results
-    if depths is not None and len(depths):
+    if (
+        (save_point_clouds or save_point_cloud_ply)
+        and depths is not None
+        and len(depths)
+    ):
+        fx = float(focal_length_x)
+        fy = float(focal_length_y)
+        if not np.isfinite(fx) or fx <= 0.0 or not np.isfinite(fy) or fy <= 0.0:
+            raise ValueError(
+                f"focal_length_x ({focal_length_x}) and focal_length_y ({focal_length_y}) "
+                "must be finite positive numbers."
+            )
         width, height = depths[0].shape[-1], depths[0].shape[-2]
-        x, y = np.meshgrid(np.arange(width), np.arange(height))
-    if save_point_clouds:
-        if depths is not None and len(depths):
-            width, height = depths[0].shape[-1], depths[0].shape[-2]
-            x, y = np.meshgrid(np.arange(width), np.arange(height))
-            x = (x - width / 2) / focal_length_x
-            y = (y - height / 2) / focal_length_y
-            point_csv_paths: List[str] = []
-            ply_dir = output_dir_path / "point_clouds"
-            for idx, (color_image, depth_map) in enumerate(zip(frames, depths)):
-                z = depth_map.astype(np.float32)
-                points = np.stack(
-                    (
-                        np.multiply(x, z),
-                        np.multiply(y, z),
-                        z,
-                    ),
-                    axis=-1,
-                ).reshape(-1, 3)
-                colors = np.array(color_image).reshape(-1, 3)
+        x, y = np.meshgrid(
+            np.arange(width, dtype=np.float32),
+            np.arange(height, dtype=np.float32),
+        )
+        x = (x - width / 2.0) / fx
+        y = (y - height / 2.0) / fy
+        point_csv_paths: List[str] = []
+        point_ply_paths: List[str] = []
+        ply_dir = output_dir_path / "point_clouds"
+        for idx, (color_image, depth_map) in enumerate(zip(frames, depths)):
+            z = np.asarray(depth_map, dtype=np.float32)
+            points = np.stack(
+                (
+                    np.multiply(x, z),
+                    np.multiply(y, z),
+                    z,
+                ),
+                axis=-1,
+            ).reshape(-1, 3)
+            colors = np.asarray(color_image).reshape(-1, 3)
+            if save_point_clouds:
                 csv_path = ply_dir / f"point_{idx:04d}.csv"
                 frame_index = (
                     int(frame_indices[idx]) if idx < len(frame_indices) else idx
@@ -684,8 +675,21 @@ def run_video_depth_anything(
                     region_labels=region_labels,
                 )
                 point_csv_paths.append(str(csv_path))
-            if point_csv_paths:
-                result["point_cloud_csv"] = point_csv_paths
+            if save_point_cloud_ply:
+                ply_path = ply_dir / f"point_{idx:04d}.ply"
+                write_ply_point_cloud(
+                    ply_path,
+                    points,
+                    colors=colors,
+                    intensity=z.reshape(-1),
+                    binary=True,
+                    comment=f"Annolid depth point cloud frame {idx}",
+                )
+                point_ply_paths.append(str(ply_path))
+        if point_csv_paths:
+            result["point_cloud_csv"] = point_csv_paths
+        if point_ply_paths:
+            result["point_cloud_ply"] = point_ply_paths
 
     if fp32 and device.type == "cuda":
         torch.cuda.empty_cache()
