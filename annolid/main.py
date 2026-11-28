@@ -235,7 +235,17 @@ def main():
             print(f"Converting {content} as {pct_val:.2f} % of the labeled images.")
 
     if args["tracks2glitter"] is not None:
-        from annolid.postprocessing.glitter import tracks2nix
+        from annolid.services.export import (
+            default_glitter2_nix_csv_path,
+            export_glitter2_nix,
+        )
+
+        if not args["video"]:
+            raise ValueError("--tracks2glitter requires --video <path/to/video>.")
+
+        video_path = Path(args["video"])
+        if not video_path.is_file():
+            raise FileNotFoundError(f"Video file not found: {video_path}")
 
         tracks_csv = Path(args["tracks2glitter"])
         if not tracks_csv.is_file():
@@ -243,13 +253,16 @@ def main():
                 f"Tracking results CSV file not found: {tracks_csv}"
             )
 
-        out_name = f"{tracks_csv.stem}_nix.csv"
-        if args["to"] is not None:
-            dest_file = str(Path(args["to"]) / out_name)
-        else:
-            dest_file = str(tracks_csv.with_name(out_name))
-
-        tracks2nix(args["video"], str(tracks_csv), dest_file)
+        dest_file = default_glitter2_nix_csv_path(
+            tracks_csv,
+            output_dir=args["to"],
+        )
+        export_glitter2_nix(
+            video_file=video_path,
+            tracking_results=tracks_csv,
+            out_nix_csv_file=dest_file,
+            show_window=bool(args["vis"]),
+        )
 
     if args["keypoints2labelme"] is not None:
         if args["keypoints"] is None:

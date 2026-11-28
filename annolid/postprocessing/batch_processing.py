@@ -1,10 +1,10 @@
 import argparse
-import os
-import sys
 import glob
+import os
+from pathlib import Path
+import sys
+
 import pandas as pd
-from annolid.postprocessing.glitter import tracks2nix
-from annolid.inference.predict import Segmentor
 
 
 def get_videos(videos_dir="/data/videos/", video_file_pattern="*/*.mp4"):
@@ -39,6 +39,8 @@ def get_segmentor(
     Returns:
         model : Detectron2 model
     """
+    from annolid.inference.predict import Segmentor
+
     segmentor = Segmentor(dataset_dir, model_path, score_threshold)
 
     return segmentor
@@ -118,7 +120,9 @@ def fill_missing_predictions(
     return df
 
 
-def parse_arges(args=sys.argv[1:]):
+def parse_args(args=None):
+    if args is None:
+        args = sys.argv[1:]
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--video_folder", help="folder contains all the video files", required=True
@@ -145,14 +149,31 @@ def parse_arges(args=sys.argv[1:]):
         default="/data/coco_dataset",
     )
     parser.add_argument(
-        "--motion_threshold", help="motion threshold between 0 to 1", default=0.01
+        "--motion_threshold",
+        type=float,
+        help="motion threshold between 0 to 1",
+        default=0.01,
     )
-    parser.add_argument("--score_threshold", help="class score threshold", default=0.1)
+    parser.add_argument(
+        "--score_threshold",
+        type=float,
+        help="class score threshold",
+        default=0.1,
+    )
     return parser.parse_args(args)
 
 
+# Backward-compatible alias for legacy callers.
+parse_arges = parse_args
+
+
 def main():
-    args = parse_arges()
+    from annolid.services.export import (
+        default_glitter2_nix_csv_path,
+        export_glitter2_nix,
+    )
+
+    args = parse_args()
     segmentor = None
     videos = get_videos(args.video_folder, args.video_pattern)
     csvs = get_tracking_csvs(args.csv_folder, args.csv_pattern)
@@ -163,15 +184,17 @@ def main():
     for v in videos:
         if segmentor:
             segmentor.on_video(v)
-        video_name = os.path.basename(v).split(".")[0]
+        video_name = Path(v).stem
         try:
             csv_file = csvs[video_name]
         except KeyError:
             print("No tracking csv for video: ", video_name)
             continue
-        tracks2nix(
-            v,
-            csv_file,
+        out_nix_csv = default_glitter2_nix_csv_path(csv_file)
+        export_glitter2_nix(
+            video_file=v,
+            tracking_results=csv_file,
+            out_nix_csv_file=out_nix_csv,
             score_threshold=args.score_threshold,
             motion_threshold=args.motion_threshold,
         )

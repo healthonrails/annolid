@@ -82,9 +82,144 @@ def export_behavior_time_budget(
     )
 
 
+def default_glitter2_nix_csv_path(
+    tracking_results: str | Path,
+    *,
+    output_dir: Optional[str | Path] = None,
+) -> Path:
+    """Return the default ``<stem>_nix.csv`` destination for a tracking CSV."""
+    tracks_csv = Path(tracking_results)
+    out_name = f"{tracks_csv.stem}_nix.csv"
+    if output_dir is not None:
+        return Path(output_dir) / out_name
+    return tracks_csv.with_name(out_name)
+
+
+def export_glitter2_nix(
+    video_file: str | Path,
+    tracking_results: str | Path,
+    out_nix_csv_file: Optional[str | Path] = None,
+    *,
+    zone_info: Optional[str | Path] = None,
+    overlay_mask: bool = True,
+    score_threshold: Optional[float] = None,
+    motion_threshold: Optional[float] = None,
+    deep: bool = False,
+    pretrained_model: Optional[str | Path] = None,
+    subject_names: Any = None,
+    behavior_names: Any = None,
+    overlap_threshold: float = 0.00001,
+    out_video_file: Optional[str | Path] = None,
+    write_video: bool = True,
+    show_window: bool = False,
+    swap_left_right: bool = True,
+    pixels_per_meter: float | int = 0,
+    device: Optional[str] = None,
+    progress_callback: Any = None,
+    cancel_check: Any = None,
+):
+    """Export Annolid tracking results and video into Glitter2 NIX CSV format."""
+    from annolid.postprocessing.glitter import tracks2nix
+
+    resolved_nix_csv = (
+        Path(out_nix_csv_file)
+        if out_nix_csv_file is not None and str(out_nix_csv_file).strip()
+        else default_glitter2_nix_csv_path(tracking_results)
+    )
+    return tracks2nix(
+        video_file=str(video_file),
+        tracking_results=str(tracking_results),
+        out_nix_csv_file=str(resolved_nix_csv),
+        zone_info=zone_info,
+        overlay_mask=overlay_mask,
+        score_threshold=score_threshold,
+        motion_threshold=motion_threshold,
+        deep=deep,
+        pretrained_model=pretrained_model,
+        subject_names=subject_names,
+        behavior_names=behavior_names,
+        overlap_threshold=overlap_threshold,
+        out_video_file=str(out_video_file) if out_video_file is not None else None,
+        write_video=write_video,
+        show_window=show_window,
+        swap_left_right=swap_left_right,
+        pixels_per_meter=pixels_per_meter,
+        device=device,
+        progress_callback=progress_callback,
+        cancel_check=cancel_check,
+    )
+
+
+def run_glitter2_export_cli(
+    *,
+    video_file: str | Path,
+    tracking_results: str | Path,
+    output_csv: Optional[str | Path] = None,
+    out_video_file: Optional[str | Path] = None,
+    zone_info: Optional[str | Path] = None,
+    overlay_mask: bool = True,
+    score_threshold: float = 0.15,
+    motion_threshold: float = 0.0,
+    deep: bool = False,
+    pretrained_model: Optional[str | Path] = None,
+    subject_names: Optional[str] = None,
+    behavior_names: Optional[str] = None,
+    overlap_threshold: float = 0.00001,
+    write_video: bool = True,
+    swap_left_right: bool = True,
+    json_stdout: bool = False,
+) -> int:
+    """CLI handler for ``annolid-run glitter2-export``."""
+    import json
+
+    result = export_glitter2_nix(
+        video_file=video_file,
+        tracking_results=tracking_results,
+        out_nix_csv_file=output_csv,
+        zone_info=zone_info,
+        overlay_mask=overlay_mask,
+        score_threshold=score_threshold,
+        motion_threshold=motion_threshold,
+        deep=deep,
+        pretrained_model=pretrained_model,
+        subject_names=subject_names,
+        behavior_names=behavior_names,
+        overlap_threshold=overlap_threshold,
+        out_video_file=out_video_file,
+        write_video=write_video,
+        show_window=False,
+        swap_left_right=swap_left_right,
+    )
+    payload = {
+        "nix_csv": str(result.nix_csv_path) if result.nix_csv_path else None,
+        "tracked_video": (
+            str(result.tracked_video_path) if result.tracked_video_path else None
+        ),
+        "motion_csv": str(result.motion_csv_path) if result.motion_csv_path else None,
+        "frames_processed": int(result.frames_processed),
+        "total_frames": int(result.total_frames),
+        "cancelled": bool(result.cancelled),
+        "warnings": list(result.warnings),
+    }
+    if json_stdout:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Glitter2 NIX CSV: {payload['nix_csv']}")
+        if payload["tracked_video"]:
+            print(f"Tracked video: {payload['tracked_video']}")
+        if payload["motion_csv"]:
+            print(f"Motion CSV: {payload['motion_csv']}")
+        print(f"Frames processed: {payload['frames_processed']}")
+        for warning in payload["warnings"]:
+            print(f"Warning: {warning}")
+    return 0
+
+
 __all__ = [
     "build_yolo_dataset_from_index",
+    "default_glitter2_nix_csv_path",
     "export_behavior_time_budget",
+    "export_glitter2_nix",
     "export_labelme_json_to_csv",
     "export_pose_dataset",
     "find_deeplabcut_analysis_file",
@@ -92,4 +227,5 @@ __all__ = [
     "import_deeplabcut_dataset",
     "import_pose_dataset",
     "import_sleap_dataset",
+    "run_glitter2_export_cli",
 ]

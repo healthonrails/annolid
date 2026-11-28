@@ -34,11 +34,12 @@ def test_finalize_tracked_video_preserves_source_sar_with_ffmpeg(tmp_path, monke
     final_video = tmp_path / "tracked.mp4"
     temp_video.write_bytes(b"video")
 
-    def fake_run(cmd, check, capture_output, text):
+    def fake_run(cmd, check, capture_output, text, timeout=None):
         assert cmd[0] == "ffmpeg"
         assert "-vf" in cmd
         vf_index = cmd.index("-vf") + 1
         assert cmd[vf_index] == "scale=trunc(iw*29/18/2)*2:ih,setsar=1"
+        assert timeout is not None and timeout > 0
         output_path = Path(cmd[-1])
         output_path.write_bytes(b"remuxed")
         return None

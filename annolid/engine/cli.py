@@ -50,6 +50,7 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "behavior-search",
             "boris-import",
             "boris-export",
+            "glitter2-export",
             "report",
         ),
     ),
@@ -132,7 +133,7 @@ def _root_help_epilog() -> str:
         "Common areas:\n"
         "  Models: train, predict, list-models, dinov3-models\n"
         "  Tracking: track-qc, repair-tracks, gap-report, tracking-stats, kinematics, zone-analysis, segment-body-parts, body-part-ethogram\n"
-        "  Behavior: time-budget, behavior-qc, behavior-irr, behavior-cohort, behavior-search, boris-import, boris-export, report\n"
+        "  Behavior: time-budget, behavior-qc, behavior-irr, behavior-cohort, behavior-search, boris-import, boris-export, glitter2-export, report\n"
         "  Agent: agent, agent-behavior, agent-status, agent-capabilities, agent-security-*, agent-cron-*\n"
         "  Data: collect-labels, index-to-yolo, import-deeplabcut-training-data, import-pose, export-pose\n"
         "  Utilities: citations-*, validate-agent-output, validate-agent-tools"
@@ -739,6 +740,31 @@ def _cmd_boris_export(args: argparse.Namespace) -> int:
                 getattr(args, "project_name", "Annolid Behavioral Project")
                 or "Annolid Behavioral Project"
             ),
+            json_stdout=bool(getattr(args, "json", False)),
+        )
+    )
+
+
+def _cmd_glitter2_export(args: argparse.Namespace) -> int:
+    from annolid.services.export import run_glitter2_export_cli
+
+    return int(
+        run_glitter2_export_cli(
+            video_file=args.video,
+            tracking_results=args.tracking_csv,
+            output_csv=getattr(args, "output", None),
+            out_video_file=getattr(args, "output_video", None),
+            zone_info=getattr(args, "zone_info", None),
+            overlay_mask=not bool(getattr(args, "no_overlay_mask", False)),
+            score_threshold=float(getattr(args, "score_threshold", 0.15)),
+            motion_threshold=float(getattr(args, "motion_threshold", 0.0)),
+            deep=bool(getattr(args, "deep", False)),
+            pretrained_model=getattr(args, "pretrained_model", None),
+            subject_names=getattr(args, "subject_names", None),
+            behavior_names=getattr(args, "behavior_names", None),
+            overlap_threshold=float(getattr(args, "overlap_threshold", 0.00001)),
+            write_video=not bool(getattr(args, "no_video", False)),
+            swap_left_right=not bool(getattr(args, "no_swap_left_right", False)),
             json_stdout=bool(getattr(args, "json", False)),
         )
     )
@@ -3970,6 +3996,96 @@ def _build_root_parser() -> argparse.ArgumentParser:
         help="Print structured JSON export summary to stdout.",
     )
     boris_export_p.set_defaults(_handler=_cmd_boris_export)
+
+    glitter2_export_p = sub.add_parser(
+        "glitter2-export",
+        help="Export Annolid tracking CSV and video to Glitter2 NIX CSV (and optional annotated video).",
+    )
+    glitter2_export_p.add_argument(
+        "tracking_csv",
+        help="Path to the Annolid tracking results CSV file.",
+    )
+    glitter2_export_p.add_argument(
+        "-v",
+        "--video",
+        required=True,
+        help="Path to the corresponding source video file.",
+    )
+    glitter2_export_p.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Output Glitter2 NIX CSV path (defaults to <tracking_stem>_nix.csv).",
+    )
+    glitter2_export_p.add_argument(
+        "--output-video",
+        default=None,
+        help="Optional output path for the annotated tracked video (defaults to <video_stem>_tracked.mp4).",
+    )
+    glitter2_export_p.add_argument(
+        "--zone-info",
+        default=None,
+        help="Optional LabelMe zone JSON file path or background polygon coordinates string.",
+    )
+    glitter2_export_p.add_argument(
+        "--score-threshold",
+        type=float,
+        default=0.15,
+        help="Minimum detection score threshold in [0.0, 1.0] (default: 0.15).",
+    )
+    glitter2_export_p.add_argument(
+        "--motion-threshold",
+        type=float,
+        default=0.0,
+        help="Optical-flow motion threshold for freezing analysis (default: 0.0 disables).",
+    )
+    glitter2_export_p.add_argument(
+        "--deep",
+        action="store_true",
+        help="Use deep deformation flow model when computing motion/freezing.",
+    )
+    glitter2_export_p.add_argument(
+        "--pretrained-model",
+        default=None,
+        help="Optional pretrained motion model checkpoint (.pt/.pth) for deep flow.",
+    )
+    glitter2_export_p.add_argument(
+        "--subject-names",
+        default=None,
+        help="Optional comma-separated list of subject names (e.g. mouse_01,mouse_02).",
+    )
+    glitter2_export_p.add_argument(
+        "--behavior-names",
+        default=None,
+        help="Optional comma-separated list of behavior names (e.g. grooming,rearing).",
+    )
+    glitter2_export_p.add_argument(
+        "--overlap-threshold",
+        type=float,
+        default=0.00001,
+        help="Minimum mask IoU overlap threshold for animal-in-zone events.",
+    )
+    glitter2_export_p.add_argument(
+        "--no-overlay-mask",
+        action="store_true",
+        help="Disable segmentation mask overlays on the rendered video.",
+    )
+    glitter2_export_p.add_argument(
+        "--no-video",
+        action="store_true",
+        help="Skip rendering the annotated *_tracked.mp4 video and export NIX CSV only.",
+    )
+    glitter2_export_p.add_argument(
+        "--no-swap-left-right",
+        action="store_true",
+        help="Disable automatic Left/Right label swapping across the horizontal video midpoint.",
+    )
+    glitter2_export_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON export summary to stdout.",
+    )
+    glitter2_export_p.set_defaults(_handler=_cmd_glitter2_export)
 
     kinematics_p = sub.add_parser(
         "kinematics",

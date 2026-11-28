@@ -113,18 +113,23 @@ class Unet(nn.Module):
             x = layer(x)
             x = self.upsample(x)
             _x = x_enc.pop()
-            try:
-                x = torch.cat([x, _x], dim=1)
-            except RuntimeError:
-                x3d = list(x.shape)[2]
-                _x3d = list(_x.shape)[2]
-                if x3d > _x3d:
-                    pd = (0, 0, x3d - _x3d, 0)
-                    _x = F.pad(_x, pd, mode="constant", value=0)
-                elif x3d < _x3d:
-                    pd = (0, 0, _x3d - x3d, 0)
-                    x = F.pad(x, pd, mode="constant", value=0)
-                x = torch.cat([x, _x], dim=1)
+            if x.shape[2:] != _x.shape[2:]:
+                # Align spatial dimensions (H, W[, D]) to the encoder skip tensor
+                # so arbitrary non-power-of-two video sizes run without shape errors.
+                slices = [slice(None), slice(None)]
+                pad_pairs = []
+                for dim_idx in range(len(x.shape) - 1, 1, -1):
+                    diff = _x.shape[dim_idx] - x.shape[dim_idx]
+                    if diff > 0:
+                        pad_pairs.extend([0, diff])
+                    else:
+                        pad_pairs.extend([0, 0])
+                if any(pad_pairs):
+                    x = F.pad(x, tuple(pad_pairs), mode="constant", value=0)
+                for dim_idx in range(2, len(x.shape)):
+                    slices.append(slice(0, _x.shape[dim_idx]))
+                x = x[tuple(slices)]
+            x = torch.cat([x, _x], dim=1)
         # extra convs at full resolution
         for layer in self.extras:
             x = layer(x)
@@ -149,7 +154,7 @@ class SpatialTransformer(nn.Module):
 
         # Create sampling grid
         vectors = [torch.arange(0, s) for s in size]
-        grids = torch.meshgrid(vectors)
+        grids = torch.meshgrid(vectors, indexing="ij")
         grid = torch.stack(grids)  # y, x, z
         grid = torch.unsqueeze(grid, 0)  # add batch
         grid = grid.type(torch.FloatTensor)
@@ -163,15 +168,22 @@ class SpatialTransformer(nn.Module):
             :param src: the original moving image
             :param flow: the output from the U-Net
         """
-        try:
-            new_locs = self.grid + flow
-        except RuntimeError:
-            new_locs = self.grid[:, :, : list(flow.shape)[2], :]
         shape = flow.shape[2:]
+        if tuple(self.grid.shape[2:]) == tuple(shape):
+            base_grid = self.grid.to(device=flow.device, dtype=flow.dtype)
+        else:
+            vectors = [
+                torch.arange(0, s, device=flow.device, dtype=flow.dtype) for s in shape
+            ]
+            grids = torch.meshgrid(vectors, indexing="ij")
+            base_grid = torch.stack(grids).unsqueeze(0)
+
+        new_locs = base_grid + flow
 
         # Need to normalize grid values to [-1, 1] for resampler
         for i in range(len(shape)):
-            new_locs[:, i, ...] = 2 * (new_locs[:, i, ...] / (shape[i] - 1) - 0.5)
+            denom = max(shape[i] - 1, 1)
+            new_locs[:, i, ...] = 2 * (new_locs[:, i, ...] / denom - 0.5)
 
         if len(shape) == 2:
             new_locs = new_locs.permute(0, 2, 3, 1)
@@ -223,25 +235,67 @@ class FramePredNet(nn.Module):
         return y, flow
 
 
+def _extract_state_dict(payload):
+    if isinstance(payload, dict):
+        for key in ("state_dict", "model_state_dict", "model"):
+            candidate = payload.get(key)
+            if isinstance(candidate, dict):
+                return candidate
+    return payload
+
+
 def build_model(
-    vol_shape=None, pretrained_model=None, nb_enc_features=None, nb_dec_features=None
+    vol_shape=None,
+    pretrained_model=None,
+    nb_enc_features=None,
+    nb_dec_features=None,
+    *,
+    device=None,
 ):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    resolved_device = (
+        torch.device(device)
+        if device is not None
+        else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    )
     if vol_shape is None:
         # pretrained model with input volume shape
         vol_shape = (672, 1280)
-    if pretrained_model is None and vol_shape == (672, 1280):
-        pretrained_model = str(
-            Path(__file__).parent / "weights" / "deformation_latest.pt"
-        )
+    if pretrained_model is None:
+        default_ckpt = Path(__file__).parent / "weights" / "deformation_latest.pt"
+        if default_ckpt.is_file():
+            pretrained_model = str(default_ckpt)
     if nb_enc_features is None:
         nb_enc_features = [32, 32, 32, 32]
     if nb_dec_features is None:
         nb_dec_features = [32, 32, 32, 32, 32, 16]
-    fpnet = FramePredNet(vol_shape, nb_enc_features, nb_dec_features)
-    fpnet.to(device)
-    if pretrained_model is not None and os.path.exists(pretrained_model):
-        fpnet.load_state_dict(safe_torch_load(pretrained_model, map_location=device))
-        return fpnet
-    else:
+    if pretrained_model is None or not os.path.exists(pretrained_model):
         return None
+
+    fpnet = FramePredNet(vol_shape, nb_enc_features, nb_dec_features)
+    raw_checkpoint = safe_torch_load(pretrained_model, map_location=resolved_device)
+    state_dict = dict(_extract_state_dict(raw_checkpoint))
+
+    # The spatial_transform.grid buffer is purely deterministic from vol_shape;
+    # drop it if the checkpoint was trained at a different frame resolution so
+    # the convolutional UNet + flow head can run on any video size.
+    grid_key = "spatial_transform.grid"
+    dropped_grid = False
+    if grid_key in state_dict and tuple(state_dict[grid_key].shape) != tuple(
+        fpnet.spatial_transform.grid.shape
+    ):
+        state_dict.pop(grid_key)
+        dropped_grid = True
+
+    incompatible = fpnet.load_state_dict(state_dict, strict=not dropped_grid)
+    if dropped_grid:
+        unexpected = list(incompatible.unexpected_keys)
+        missing = [k for k in incompatible.missing_keys if k != grid_key]
+        if missing or unexpected:
+            raise RuntimeError(
+                f"Incompatible deformation checkpoint {pretrained_model}: "
+                f"missing={missing}, unexpected={unexpected}"
+            )
+
+    fpnet.to(resolved_device)
+    fpnet.eval()
+    return fpnet

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import threading
 from pathlib import Path
 
 from qtpy import QtCore, QtWidgets
@@ -13,6 +14,61 @@ from annolid.gui.widgets.convert_coco_dialog import ConvertCOODialog
 from annolid.gui.widgets.convert_coco2labelme_dialog import ConvertCOCO2LabelMeDialog
 from annolid.gui.widgets.glitter2_dialog import Glitter2Dialog
 from annolid.utils.logger import logger
+
+
+class _Glitter2ExportWorker(QtCore.QObject):
+    """Background worker executing Glitter2 NIX export without blocking the UI thread."""
+
+    progress = QtCore.Signal(int, int, str)
+    finished = QtCore.Signal(object, str)
+
+    def __init__(self, export_kwargs: dict[str, object]) -> None:
+        super().__init__()
+        self._export_kwargs = dict(export_kwargs)
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    @QtCore.Slot()
+    def run(self) -> None:
+        from annolid.services.export import export_glitter2_nix
+
+        result = None
+        error_message = ""
+        try:
+            result = export_glitter2_nix(
+                **self._export_kwargs,
+                progress_callback=lambda done, total, msg: self.progress.emit(
+                    int(done), int(total), str(msg)
+                ),
+                cancel_check=self._cancel_event.is_set,
+            )
+        except Exception as exc:
+            logger.exception("Glitter2 NIX export failed")
+            error_message = str(exc) or exc.__class__.__name__
+        finally:
+            self.finished.emit(result, error_message)
+
+
+class _Glitter2ExportBridge(QtCore.QObject):
+    """Main-thread QObject receiver ensuring Qt widgets are only touched on the UI thread."""
+
+    def __init__(self, on_progress, on_finished, parent=None) -> None:
+        super().__init__(parent)
+        self._on_progress = on_progress
+        self._on_finished = on_finished
+
+    @QtCore.Slot(int, int, str)
+    def handle_progress(self, done: int, total: int, label: str) -> None:
+        self._on_progress(done, total, label)
+
+    @QtCore.Slot(object, str)
+    def handle_finished(self, result: object, error_message: str) -> None:
+        self._on_finished(result, error_message)
 
 
 class WorkflowActionsMixin:
@@ -380,34 +436,58 @@ class WorkflowActionsMixin:
         finally:
             self.importDirImages(str(out_dir))
 
-    def glitter2(self):
+    def glitter2(self, *, async_export: bool = True):
         """
-        overlay the predicted masks and bboxes on the inference video
-        and convert the nix format for editing with glitter2 package
+        Overlay predicted masks and bboxes on the inference video
+        and convert to Glitter2 NIX CSV format:
         https://github.com/matham/glitter2
         """
-        video_file = None
-        tracking_results = None
-        out_nix_csv_file = None
-        zone_info_json = None
-        score_threshold = None
-        motion_threshold = None
-        pretrained_model = None
-        subject_names = None
+        existing_thread = getattr(self, "_glitter2_export_thread", None)
+        if existing_thread is not None:
+            try:
+                if existing_thread.isRunning():
+                    QtWidgets.QMessageBox.information(
+                        self,
+                        "Glitter2 Export",
+                        "A Glitter2 export is already in progress.",
+                    )
+                    return False
+            except RuntimeError:
+                self._glitter2_export_thread = None
 
-        g_dialog = Glitter2Dialog()
-        if g_dialog.exec_():
-            video_file = g_dialog.video_file
-            tracking_results = g_dialog.tracking_results
-            out_nix_csv_file = g_dialog.out_nix_csv_file
-            zone_info_json = g_dialog.zone_info_json
-            score_threshold = g_dialog.score_threshold
-            motion_threshold = g_dialog.motion_threshold
-            pretrained_model = g_dialog.pretrained_model
-            subject_names = g_dialog.subject_names
-            behavior_names = g_dialog.behaviors
-        else:
-            return
+        initial_video = None
+        raw_video = str(getattr(self, "video_file", "") or "").strip()
+        if raw_video and Path(raw_video).is_file():
+            initial_video = raw_video
+
+        try:
+            g_dialog = Glitter2Dialog(parent=self, initial_video_file=initial_video)
+        except TypeError:
+            g_dialog = Glitter2Dialog()
+
+        if not g_dialog.exec_():
+            return False
+
+        video_file = str(getattr(g_dialog, "video_file", "") or "").strip() or None
+        tracking_results = (
+            str(getattr(g_dialog, "tracking_results", "") or "").strip() or None
+        )
+        out_nix_csv_file = (
+            str(getattr(g_dialog, "out_nix_csv_file", "") or "").strip() or None
+        )
+        zone_info_json = (
+            str(getattr(g_dialog, "zone_info_json", "") or "").strip() or None
+        )
+        score_threshold = getattr(g_dialog, "score_threshold", None)
+        motion_threshold = getattr(g_dialog, "motion_threshold", None)
+        pretrained_model = (
+            str(getattr(g_dialog, "pretrained_model", "") or "").strip() or None
+        )
+        subject_names = getattr(g_dialog, "subject_names", None)
+        behavior_names = getattr(g_dialog, "behaviors", None)
+        overlay_mask = bool(getattr(g_dialog, "overlay_mask", True))
+        write_video = bool(getattr(g_dialog, "write_video", True))
+        swap_left_right = bool(getattr(g_dialog, "swap_left_right", True))
 
         if video_file is None or tracking_results is None:
             QtWidgets.QMessageBox.about(
@@ -415,23 +495,183 @@ class WorkflowActionsMixin:
                 "No input video or tracking results",
                 "Please select both a video file and tracking results first.",
             )
-            return
+            return False
+
+        from annolid.services.export import (
+            default_glitter2_nix_csv_path,
+            export_glitter2_nix,
+        )
 
         if out_nix_csv_file is None:
-            out_nix_csv_file = tracking_results.replace(".csv", "_nix.csv")
+            out_nix_csv_file = str(default_glitter2_nix_csv_path(tracking_results))
 
-        from annolid.postprocessing.glitter import tracks2nix
+        export_kwargs: dict[str, object] = {
+            "video_file": video_file,
+            "tracking_results": tracking_results,
+            "out_nix_csv_file": out_nix_csv_file,
+            "zone_info": zone_info_json,
+            "overlay_mask": overlay_mask,
+            "score_threshold": score_threshold,
+            "motion_threshold": motion_threshold,
+            "pretrained_model": pretrained_model,
+            "subject_names": subject_names,
+            "behavior_names": behavior_names,
+            "write_video": write_video,
+            "show_window": False,
+            "swap_left_right": swap_left_right,
+        }
 
-        tracks2nix(
-            video_file,
-            tracking_results,
-            out_nix_csv_file,
-            zone_info=zone_info_json,
-            score_threshold=score_threshold,
-            motion_threshold=motion_threshold,
-            pretrained_model=pretrained_model,
-            subject_names=subject_names,
-            behavior_names=behavior_names,
+        if not async_export:
+            try:
+                result = export_glitter2_nix(**export_kwargs)
+            except Exception as exc:
+                logger.exception("Glitter2 NIX export failed")
+                QtWidgets.QMessageBox.critical(
+                    self,
+                    "Glitter2 Export Failed",
+                    f"Glitter2 export failed:\n{exc}",
+                )
+                return False
+            self._handle_glitter2_export_result(result, error_message="")
+            return not bool(getattr(result, "cancelled", False))
+
+        worker = _Glitter2ExportWorker(export_kwargs)
+        thread = QtCore.QThread(self)
+        worker.moveToThread(thread)
+
+        progress = QtWidgets.QProgressDialog(
+            "Preparing Glitter2 NIX export…",
+            "Cancel",
+            0,
+            0,
+            self,
+        )
+        progress.setWindowTitle("Glitter2 Export")
+        progress.setWindowModality(QtCore.Qt.WindowModal)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setMinimumDuration(0)
+        progress.canceled.connect(worker.cancel, QtCore.Qt.DirectConnection)
+
+        def _on_progress(done: int, total: int, label: str) -> None:
+            if getattr(self, "_glitter2_export_progress", None) is not progress:
+                return
+            try:
+                if total > 0:
+                    if progress.maximum() != total:
+                        progress.setRange(0, total)
+                    progress.setValue(min(done, total))
+                if label:
+                    progress.setLabelText(label)
+            except RuntimeError:
+                pass
+
+        def _on_finished(result: object, error_message: str) -> None:
+            cancelled = worker.is_cancelled() or bool(
+                getattr(result, "cancelled", False)
+            )
+            if getattr(self, "_glitter2_export_progress", None) is progress:
+                self._glitter2_export_progress = None
+            try:
+                progress.canceled.disconnect()
+            except Exception:
+                pass
+            try:
+                progress.close()
+                progress.deleteLater()
+            except RuntimeError:
+                pass
+
+            if getattr(self, "_glitter2_export_thread", None) is thread:
+                self._glitter2_export_thread = None
+            if getattr(self, "_glitter2_export_worker", None) is worker:
+                self._glitter2_export_worker = None
+            if getattr(self, "_glitter2_export_bridge", None) is bridge:
+                self._glitter2_export_bridge = None
+            try:
+                thread.quit()
+                thread.wait(2000)
+                thread.deleteLater()
+            except RuntimeError:
+                pass
+            try:
+                worker.deleteLater()
+            except RuntimeError:
+                pass
+            try:
+                bridge.deleteLater()
+            except RuntimeError:
+                pass
+
+            self._handle_glitter2_export_result(
+                result,
+                error_message=error_message,
+                cancelled=cancelled,
+            )
+
+        bridge = _Glitter2ExportBridge(_on_progress, _on_finished, parent=self)
+        worker.progress.connect(bridge.handle_progress, QtCore.Qt.QueuedConnection)
+        worker.finished.connect(bridge.handle_finished, QtCore.Qt.QueuedConnection)
+        thread.started.connect(worker.run)
+
+        self._glitter2_export_worker = worker
+        self._glitter2_export_thread = thread
+        self._glitter2_export_bridge = bridge
+        self._glitter2_export_progress = progress
+        progress.show()
+        thread.start()
+        return True
+
+    def _handle_glitter2_export_result(
+        self,
+        result: object,
+        *,
+        error_message: str = "",
+        cancelled: bool = False,
+    ) -> None:
+        status_bar = self.statusBar() if hasattr(self, "statusBar") else None
+        if cancelled or bool(getattr(result, "cancelled", False)):
+            if status_bar is not None:
+                status_bar.showMessage("Glitter2 export cancelled.", 4000)
+            return
+
+        if error_message:
+            if status_bar is not None:
+                status_bar.showMessage("Glitter2 export failed.", 4000)
+            QtWidgets.QMessageBox.critical(
+                self,
+                "Glitter2 Export Failed",
+                f"Glitter2 export failed:\n{error_message}",
+            )
+            return
+
+        lines = ["Glitter2 export finished."]
+        nix_csv = getattr(result, "nix_csv_path", None)
+        tracked_video = getattr(result, "tracked_video_path", None)
+        motion_csv = getattr(result, "motion_csv_path", None)
+        frames_processed = getattr(result, "frames_processed", None)
+        warnings = list(getattr(result, "warnings", None) or ())
+
+        if nix_csv is not None:
+            lines.append(f"NIX CSV: {nix_csv}")
+        if tracked_video is not None:
+            lines.append(f"Tracked video: {tracked_video}")
+        if motion_csv is not None:
+            lines.append(f"Motion CSV: {motion_csv}")
+        if frames_processed is not None:
+            lines.append(f"Frames processed: {frames_processed}")
+        if warnings:
+            lines.append("")
+            lines.append("Warnings:")
+            for warning in warnings:
+                lines.append(f"- {warning}")
+
+        if status_bar is not None:
+            status_bar.showMessage("Glitter2 export completed.", 4000)
+        QtWidgets.QMessageBox.information(
+            self,
+            "Glitter2 Export Finished",
+            "\n".join(lines),
         )
 
     def run_sam3d_reconstruction(self):

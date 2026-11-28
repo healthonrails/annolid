@@ -6,6 +6,7 @@ https://github.com/ZQPei/deep_sort_pytorch/blob/master/utils/draw.py
 
 import logging
 import math
+import re
 import numpy as np
 import cv2
 from pathlib import Path
@@ -27,6 +28,21 @@ SKELETON_INSTANCE_COLORS_BGR: Tuple[Tuple[int, int, int], ...] = (
 )
 
 
+def _parse_rule_names(raw_value) -> list[str]:
+    """Parse NAME/EVENTS/ZONES config entries from either YAML lists or whitespace strings."""
+    if raw_value is None:
+        return []
+    if isinstance(raw_value, str):
+        return [token for token in re.split(r"[,\s]+", raw_value) if token]
+    if isinstance(raw_value, (list, tuple, set)):
+        parsed: list[str] = []
+        for item in raw_value:
+            parsed.extend(_parse_rule_names(item))
+        return parsed
+    text = str(raw_value).strip()
+    return [text] if text else []
+
+
 def get_keypoint_connection_rules(keypoint_cfg_file=None):
     """Keypoint connection rules defined in the config file.
 
@@ -38,6 +54,8 @@ def get_keypoint_connection_rules(keypoint_cfg_file=None):
     """
     if keypoint_cfg_file is None:
         keypoint_cfg_file = Path(__file__).parent.parent / "configs" / "keypoints.yaml"
+    else:
+        keypoint_cfg_file = Path(keypoint_cfg_file)
 
     keypoints_connection_rules = []
     head_rules = {}
@@ -52,9 +70,9 @@ def get_keypoint_connection_rules(keypoint_cfg_file=None):
             if isinstance(loaded_rules, dict):
                 head_rules = dict(loaded_rules.get("HEAD", {}))
                 body_rules = dict(loaded_rules.get("BODY", {}))
-                name_rules = list(loaded_rules.get("NAME", []))
-                event_rules = list(loaded_rules.get("EVENTS", []))
-                zone_rules = list(loaded_rules.get("ZONES", []))
+                name_rules = _parse_rule_names(loaded_rules.get("NAME", []))
+                event_rules = _parse_rule_names(loaded_rules.get("EVENTS", []))
+                zone_rules = _parse_rule_names(loaded_rules.get("ZONES", []))
         except Exception as exc:
             logger.debug(
                 "Failed to load keypoint config from %s: %s",

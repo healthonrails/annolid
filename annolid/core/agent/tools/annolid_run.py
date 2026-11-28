@@ -51,6 +51,7 @@ class AnnolidRunTool(FunctionTool):
             "dino-kpseg-precompute",
             "dino-kpseg-split",
             "export-pose",
+            "glitter2-export",
             "import-deeplabcut-training-data",
             "import-pose",
             "index-to-yolo",
@@ -116,6 +117,7 @@ class AnnolidRunTool(FunctionTool):
             "--output-dir",
             "--output-prefix",
             "--output-root",
+            "--output-video",
             "--overwrite",
             "--persist",
             "--persist-json",
@@ -143,6 +145,7 @@ class AnnolidRunTool(FunctionTool):
             "--output-dir",
             "--output-prefix",
             "--output-root",
+            "--output-video",
             "--project",
             "--report-out",
             "--review-csv",
@@ -171,6 +174,7 @@ class AnnolidRunTool(FunctionTool):
             "--metadata-csv",
             "--ndjson",
             "--pose-schema",
+            "--pretrained-model",
             "--real-labeled-dir",
             "--run-config",
             "--schema",
@@ -378,7 +382,10 @@ class AnnolidRunTool(FunctionTool):
                     elif idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
                         _check_candidate(tokens[idx + 1], write_target=True)
                         idx += 1
-                elif flag_low in self._READ_PATH_FLAGS:
+                elif flag_low in self._READ_PATH_FLAGS or (
+                    subcommand == "glitter2-export"
+                    and flag_low in {"-v", "--zone-info"}
+                ):
                     write_ws = flag_low == "--workspace" and allow_mutation
                     if has_eq:
                         val_to_check = inline_val
@@ -394,6 +401,18 @@ class AnnolidRunTool(FunctionTool):
                     ):
                         idx += 1
                         continue
+                    if flag_low == "--zone-info" and val_to_check:
+                        # Allow raw comma-separated polygon coordinate strings while
+                        # still enforcing read-root boundaries for JSON/path inputs.
+                        is_path_like = (
+                            val_to_check.lower().endswith(".json")
+                            or val_to_check.startswith(("/", "~", "./", "../"))
+                            or "/" in val_to_check
+                            or "\\" in val_to_check
+                        )
+                        if not is_path_like:
+                            idx += 1
+                            continue
                     if val_to_check:
                         _check_candidate(val_to_check, write_target=write_ws)
                 elif has_eq and (

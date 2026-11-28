@@ -35,6 +35,8 @@ Annolid now defines four top-level layers with explicit intent:
   - Used by both GUI (`AgentAnalysisMixin`) and CLI (`annolid-run agent`).
 - Shared service in place: `annolid.services.time_budget.compute_behavior_time_budget_report`
   - Used by GUI behavior time-budget dialog/export path.
+- Shared service in place: `annolid.services.export.export_glitter2_nix`
+  - Used by GUI (`WorkflowActionsMixin.glitter2`), CLI (`annolid-run glitter2-export`, `annolid/main.py --tracks2glitter`), and batch postprocessing (`annolid/postprocessing/batch_processing.py`) instead of direct GUI/CLI calls into `annolid.postprocessing.glitter`.
 - Shared service in place: `annolid.services.embedding_search.run_embedding_search`
   - Used by GUI frame-similarity/embedding search worker.
 - Shared service in place: `annolid.services.tracking.*`

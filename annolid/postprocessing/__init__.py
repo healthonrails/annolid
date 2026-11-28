@@ -10,7 +10,11 @@ from typing import Any
 
 
 _EXPORTS = {
+    "BehaviorAnalyzer": ("annolid.postprocessing.glitter", "BehaviorAnalyzer"),
+    "CompiledZone": ("annolid.postprocessing.glitter", "CompiledZone"),
     "EvidenceRule": ("annolid.postprocessing.identity_governor", "EvidenceRule"),
+    "GlitterExportResult": ("annolid.postprocessing.glitter", "GlitterExportResult"),
+    "GlitterNixExporter": ("annolid.postprocessing.glitter", "GlitterNixExporter"),
     "GovernorPolicy": ("annolid.postprocessing.identity_governor", "GovernorPolicy"),
     "IdentityCorrection": (
         "annolid.postprocessing.identity_governor",
@@ -64,6 +68,8 @@ _EXPORTS = {
         "annolid.postprocessing.zone_occupancy_policy",
         "load_zone_occupancy_policy",
     ),
+    "tracks2nix": ("annolid.postprocessing.glitter", "tracks2nix"),
+    "validate_nix_csv": ("annolid.postprocessing.glitter", "validate_nix_csv"),
 }
 
 __all__ = list(_EXPORTS)
