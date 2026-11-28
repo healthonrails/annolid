@@ -257,3 +257,34 @@ def test_book_check_catches_escaping_links_broken_images_and_missing_headings(
     assert "/blob/" in joined
     assert "raw HTML <img" in joined
     assert "does_not_exist.md" in joined
+
+
+def test_site_sync_workflow_avoids_checkout_extraheader_collision_and_silent_orphan():
+    """Guard against duplicate GitHub extraheader causing ls-remote to fail and orphan gh-pages."""
+    import yaml
+
+    workflow_path = REPO_ROOT / ".github" / "workflows" / "healthonrails-site-sync.yml"
+    data = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    steps = data["jobs"]["deploy-site"]["steps"]
+
+    checkout_steps = [
+        step
+        for step in steps
+        if str(step.get("uses", "")).startswith("actions/checkout@")
+    ]
+    assert checkout_steps, "Expected actions/checkout step in deploy-site"
+    assert checkout_steps[0].get("with", {}).get("persist-credentials") is False
+
+    by_name = {step.get("name"): step for step in steps if step.get("name")}
+    prepare_run = by_name["Prepare site repository checkout"]["run"]
+    push_run = by_name["Commit and push external site update"]["run"]
+
+    assert "::add-mask::${AUTH_HEADER}" in prepare_run
+    assert 'git -C "${RUNNER_TEMP:-/tmp}"' in prepare_run
+    assert "http.https://github.com/.extraheader=" in prepare_run
+    assert "refs/heads/${SITE_BRANCH}" in prepare_run
+    assert '"${LS_REMOTE_RC}" -eq 2' in prepare_run
+    assert 'exit "${LS_REMOTE_RC}"' in prepare_run
+
+    assert "::add-mask::${AUTH_HEADER}" in push_run
+    assert "http.https://github.com/.extraheader=" in push_run

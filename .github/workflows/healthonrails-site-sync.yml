@@ -52,6 +52,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Determine changed surfaces
         id: changes
@@ -187,18 +188,36 @@ jobs:
         run: |
           set -euo pipefail
           AUTH_HEADER="$(printf 'x-access-token:%s' "${DEPLOY_TOKEN}" | base64 | tr -d '\n')"
+          echo "::add-mask::${AUTH_HEADER}"
           SITE_REMOTE="https://github.com/${SITE_REPO}.git"
 
-          if git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" ls-remote --exit-code --heads "${SITE_REMOTE}" "${SITE_BRANCH}" >/dev/null 2>&1; then
-            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" clone --depth 1 --branch "${SITE_BRANCH}" "${SITE_REMOTE}" site-repo
-          else
+          set +e
+          git -C "${RUNNER_TEMP:-/tmp}" \
+            -c "http.https://github.com/.extraheader=" \
+            -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+            ls-remote --exit-code --heads "${SITE_REMOTE}" "refs/heads/${SITE_BRANCH}" >/dev/null
+          LS_REMOTE_RC=$?
+          set -e
+
+          if [[ "${LS_REMOTE_RC}" -eq 0 ]]; then
+            git \
+              -c "http.https://github.com/.extraheader=" \
+              -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+              clone --depth 1 --branch "${SITE_BRANCH}" "${SITE_REMOTE}" site-repo
+          elif [[ "${LS_REMOTE_RC}" -eq 2 ]]; then
             echo "::warning::Branch ${SITE_BRANCH} does not exist in ${SITE_REPO}; bootstrapping it."
-            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" clone --depth 1 "${SITE_REMOTE}" site-repo
+            git \
+              -c "http.https://github.com/.extraheader=" \
+              -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+              clone --depth 1 "${SITE_REMOTE}" site-repo
             cd site-repo
             git checkout --orphan "${SITE_BRANCH}"
             git rm -rf . >/dev/null 2>&1 || true
             find . -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
             cd ..
+          else
+            echo "::error::Failed to query ${SITE_REPO} branch ${SITE_BRANCH} (git ls-remote exit code ${LS_REMOTE_RC})."
+            exit "${LS_REMOTE_RC}"
           fi
 
       - name: Detect missing /book surface in site repo
@@ -274,6 +293,7 @@ jobs:
         run: |
           set -euo pipefail
           AUTH_HEADER="$(printf 'x-access-token:%s' "${DEPLOY_TOKEN}" | base64 | tr -d '\n')"
+          echo "::add-mask::${AUTH_HEADER}"
           cd site-repo
           test -d .git
           git remote get-url origin | grep -F "${SITE_REPO}.git"
@@ -282,4 +302,7 @@ jobs:
           git add -A
           git diff --cached --quiet && echo "No external site changes." && exit 0
           git commit -m "Sync Annolid site from ${GITHUB_REPOSITORY}@${GITHUB_SHA}"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" push origin "${SITE_BRANCH}"
+          git \
+            -c "http.https://github.com/.extraheader=" \
+            -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+            push origin "${SITE_BRANCH}"
