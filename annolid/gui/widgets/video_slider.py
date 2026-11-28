@@ -111,6 +111,7 @@ class VideoSliderMark:
             * "event_start"
             * "event_end"
             * "manual_seed"
+            * "negative_frame"
         val: Beginning of mark range
         color: Color of mark, can be string or (r, g, b) tuple.
         filled: Whether the mark is shown filled (solid color).
@@ -140,6 +141,7 @@ class VideoSliderMark:
             event_end="red",
             manual_seed=(255, 179, 0),  # amber
             label_queue=(0, 188, 212),  # vibrant cyan/teal
+            negative_frame=(37, 99, 235),  # royal blue
         )
 
         if self.mark_type in colors:
@@ -202,6 +204,7 @@ class VideoSliderMark:
             "event_start",
             "event_end",
             "label_queue",
+            "negative_frame",
         ):
             return 2
         if self.mark_type in (
@@ -1376,7 +1379,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
         if self._get_val_tooltip:
             hover_frame_idx = self._toVal(self.mapMouseXToHandleX(scenePos.x()))
             tooltip = self._get_val_tooltip(hover_frame_idx)
-            QtWidgets.QToolTip.showText(event.globalPos(), tooltip)
+            QtWidgets.QToolTip.showText(event.globalPos(), tooltip, self)
 
         self.mouseMoved.emit(scenePos.x(), scenePos.y())
 

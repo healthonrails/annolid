@@ -142,6 +142,7 @@ class AnnolidLabelListWidget(ReorderableListWidget):
     shapesCopyRequested = QtCore.Signal(object)
     shapesDuplicateRequested = QtCore.Signal(object)
     shapesMergeRequested = QtCore.Signal(object)
+    shapesViewOnlyRequested = QtCore.Signal(object)
     labelColorChangeRequested = QtCore.Signal(str)
     labelColorResetRequested = QtCore.Signal(str)
 
@@ -286,6 +287,11 @@ class AnnolidLabelListWidget(ReorderableListWidget):
             else self.tr("Lock shape")
         )
         fit_action = menu.addAction(self.tr("Fit to selection"))
+        view_only_action = menu.addAction(
+            self.tr("View only selected shapes")
+            if len(selected_shapes) > 1
+            else self.tr("View only this shape")
+        )
         copy_action = menu.addAction(self.tr("Copy"))
         duplicate_action = menu.addAction(self.tr("Duplicate"))
         merge_action = None
@@ -338,6 +344,8 @@ class AnnolidLabelListWidget(ReorderableListWidget):
             self.shapesLockToggleRequested.emit(selected_shapes)
         elif chosen is fit_action:
             self.shapesFitRequested.emit(selected_shapes)
+        elif chosen is view_only_action:
+            self.shapesViewOnlyRequested.emit(selected_shapes)
         elif chosen is copy_action:
             self.shapesCopyRequested.emit(selected_shapes)
         elif chosen is duplicate_action:

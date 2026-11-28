@@ -564,9 +564,43 @@ class MenuController:
                 "slot": w.open_pose_workbench,
                 "shortcut": "Ctrl+Shift+P",
                 "tip": w.tr(
-                    "Evaluate pose predictions (RMSE/PCK/OKS), filter & interpolate tracks, extract active-learning outliers, compute pose kinematics, render labeled videos, and swap identities"
+                    "Evaluate pose predictions (RMSE/PCK/OKS), filter & interpolate tracks, extract active-learning outliers, compute pose kinematics, render labeled videos, swap identities, and run Label QC"
                 ),
                 "icon_name": "visualization",
+            },
+            {
+                "name": "pose_label_qc",
+                "text": w.tr("Pose Label &QC…"),
+                "slot": lambda: w.open_pose_workbench(initial_tab="qc"),
+                "tip": w.tr(
+                    "Run automated pose label quality checks (L/R swaps, chimeras, duplicate/split instances, bone & extent outliers, chain order, negative conflicts)"
+                ),
+            },
+            {
+                "name": "next_labeled_frame",
+                "text": w.tr("Next &Labeled Frame"),
+                "slot": w.jumpToNextLabeledFrame,
+                "shortcut": "Ctrl+Alt+Right",
+                "tip": w.tr(
+                    "Jump forward to the next labeled frame (including negative frames)"
+                ),
+            },
+            {
+                "name": "prev_labeled_frame",
+                "text": w.tr("Previous La&beled Frame"),
+                "slot": w.jumpToPrevLabeledFrame,
+                "shortcut": "Ctrl+Alt+Left",
+                "tip": w.tr(
+                    "Jump backward to the previous labeled frame (including negative frames)"
+                ),
+            },
+            {
+                "name": "delete_predictions_outside_range",
+                "text": w.tr("Delete Predictions &Outside Frame Range…"),
+                "slot": w.promptDeletePredictionsOutsideRange,
+                "tip": w.tr(
+                    "Delete predicted annotations before Start Frame and after End Frame while protecting manual seeds and negative frames"
+                ),
             },
             {
                 "name": "tracking_stats_dashboard",
@@ -1342,6 +1376,88 @@ class MenuController:
             shortcut="Ctrl+Alt+O",
             tip=w.tr("Mark selected keypoint(s) as occluded (v=1)"),
         )
+        w.toggle_negative_frame_action = self._action_factory(
+            w.tr("Toggle Negative (Background) Frame"),
+            w.toggleNegativeFrame,
+            shortcut="Ctrl+Shift+B",
+            tip=w.tr(
+                "Mark or unmark the current frame as an explicit negative (empty background) training frame"
+            ),
+        )
+        w.merge_pose_instances_action = self._action_factory(
+            w.tr("Merge Pose Instances…"),
+            w.mergePoseInstances,
+            tip=w.tr(
+                "Merge two partial pose instances on the current frame into one complete instance"
+            ),
+        )
+
+        # View pose display helpers (occluded toggle, transient focus mode, live trails)
+        def _toggle_show_occluded(checked: bool) -> None:
+            canvas_obj = getattr(w, "canvas", None)
+            if canvas_obj is not None and hasattr(
+                canvas_obj, "setShowOccludedKeypoints"
+            ):
+                canvas_obj.setShowOccludedKeypoints(bool(checked))
+
+        w.toggle_show_occluded_keypoints_action = self._action_factory(
+            w.tr("Show &Occluded Keypoints"),
+            _toggle_show_occluded,
+            shortcut="Shift+V",
+            tip=w.tr("Show or hide occluded pose keypoints on the canvas"),
+            checkable=True,
+            checked=True,
+        )
+
+        def _toggle_live_pose_trails(checked: bool) -> None:
+            canvas_obj = getattr(w, "canvas", None)
+            if canvas_obj is not None and hasattr(canvas_obj, "setShowPoseTrails"):
+                canvas_obj.setShowPoseTrails(bool(checked))
+
+        w.toggle_pose_trails_action = self._action_factory(
+            w.tr("Show Live Pose &Trails"),
+            _toggle_live_pose_trails,
+            tip=w.tr("Show fading recent pose motion trails on the canvas"),
+            checkable=True,
+            checked=False,
+        )
+
+        w.instance_focus_menu = QtWidgets.QMenu(w.tr("Instance &Focus Mode"), w)
+        w.instance_focus_group = QtWidgets.QActionGroup(w)
+        w.instance_focus_group.setExclusive(True)
+        w.instance_focus_actions = {}
+        for mode_key, mode_label, mode_tip in (
+            (
+                "manual",
+                "Manual Visibility (Default)",
+                "Respect individual shape visibility checkboxes",
+            ),
+            (
+                "selected_only",
+                "Only Selected Pose Instance",
+                "Temporarily isolate only the currently selected pose instance on the canvas",
+            ),
+            (
+                "all_visible_selected_occluded",
+                "All Visible + Selected Occluded",
+                "Show visible keypoints for all instances, and occluded keypoints only for the selected instance",
+            ),
+        ):
+            act = self._action_factory(
+                w.tr(mode_label),
+                lambda _checked=False, mk=mode_key: (
+                    w.canvas.setInstanceFocusMode(mk)
+                    if getattr(w, "canvas", None) is not None
+                    and hasattr(w.canvas, "setInstanceFocusMode")
+                    else None
+                ),
+                tip=w.tr(mode_tip),
+                checkable=True,
+                checked=(mode_key == "manual"),
+            )
+            w.instance_focus_group.addAction(act)
+            w.instance_focus_menu.addAction(act)
+            w.instance_focus_actions[mode_key] = act
 
         try:
             w.actions.editMenu = tuple(getattr(w.actions, "editMenu", ())) + (
@@ -1349,7 +1465,18 @@ class MenuController:
                 w.toggle_keypoint_visibility_action,
                 w.mark_keypoint_visible_action,
                 w.mark_keypoint_occluded_action,
+                None,
+                w.merge_pose_instances_action,
+                w.toggle_negative_frame_action,
             )
+        except Exception:
+            pass
+        try:
+            edit_menu = getattr(w.menus, "edit", None)
+            if self._is_menu_alive(edit_menu):
+                edit_menu.addSeparator()
+                edit_menu.addAction(w.merge_pose_instances_action)
+                edit_menu.addAction(w.toggle_negative_frame_action)
         except Exception:
             pass
 
@@ -1613,6 +1740,11 @@ class MenuController:
         # ============================================================
         video_sections = [
             (
+                actions["prev_labeled_frame"],
+                actions["next_labeled_frame"],
+                actions["delete_predictions_outside_range"],
+            ),
+            (
                 w.open_segment_editor_action,
                 actions["frames"],
                 actions["downsample_video"],
@@ -1674,6 +1806,7 @@ class MenuController:
             (
                 actions["analysis_studio"],
                 actions["pose_workbench"],
+                actions["pose_label_qc"],
                 actions["labeling_progress_dashboard"],
                 actions["tracking_stats_dashboard"],
                 actions["tracking_reports"],
@@ -1728,6 +1861,9 @@ class MenuController:
                 w.toggle_web_view_action,
                 actions["toggle_pose_edges"],
                 actions["toggle_pose_bbox_display"],
+                w.toggle_show_occluded_keypoints_action,
+                w.instance_focus_menu.menuAction(),
+                w.toggle_pose_trails_action,
                 actions["toggle_agent_mode"],
                 actions["toggle_toolbar"],
                 w.patch_similarity_action,
@@ -2181,6 +2317,29 @@ class MenuController:
             self._set_checked_safely(
                 "toggle_threejs_view_action", self._is_threejs_view_active()
             )
+            canvas_obj = getattr(self._window, "canvas", None)
+            if canvas_obj is not None:
+                if hasattr(canvas_obj, "showOccludedKeypoints"):
+                    self._set_checked_safely(
+                        "toggle_show_occluded_keypoints_action",
+                        bool(canvas_obj.showOccludedKeypoints()),
+                    )
+                if hasattr(canvas_obj, "showPoseTrails"):
+                    self._set_checked_safely(
+                        "toggle_pose_trails_action",
+                        bool(canvas_obj.showPoseTrails()),
+                    )
+                focus_actions = getattr(self._window, "instance_focus_actions", None)
+                if isinstance(focus_actions, dict) and hasattr(
+                    canvas_obj, "instanceFocusMode"
+                ):
+                    cur_mode = canvas_obj.instanceFocusMode()
+                    for mk, act in focus_actions.items():
+                        act.blockSignals(True)
+                        try:
+                            act.setChecked(mk == cur_mode)
+                        finally:
+                            act.blockSignals(False)
             keep_prev_action = getattr(self._window.actions, "keepPrevMode", None)
             if isinstance(keep_prev_action, QtWidgets.QAction):
                 keep_prev_action.blockSignals(True)

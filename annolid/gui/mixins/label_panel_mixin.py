@@ -422,6 +422,13 @@ class LabelPanelMixin:
                 return
 
             visible_flag = bool(visible)
+            canvas_obj = getattr(self, "canvas", None)
+            if (
+                canvas_obj is not None
+                and hasattr(canvas_obj, "instanceFocusMode")
+                and canvas_obj.instanceFocusMode() != "manual"
+            ):
+                canvas_obj.setInstanceFocusMode("manual")
 
             if visible_flag and is_collapsed_polygon(shape):
                 try:
@@ -500,6 +507,10 @@ class LabelPanelMixin:
             if hasattr(self, "mergeSelectedShapes"):
                 _select_shapes_and_run(shapes, self.mergeSelectedShapes)
 
+        def on_shapes_view_only_requested(shapes: list[Shape]) -> None:
+            if hasattr(self, "viewOnlyShapes"):
+                self.viewOnlyShapes(shapes)
+
         with warnings.catch_warnings():
             warnings.filterwarnings(
                 "ignore",
@@ -517,6 +528,7 @@ class LabelPanelMixin:
                 "shapesCopyRequested",
                 "shapesDuplicateRequested",
                 "shapesMergeRequested",
+                "shapesViewOnlyRequested",
                 "labelColorChangeRequested",
                 "labelColorResetRequested",
             ):
@@ -553,6 +565,7 @@ class LabelPanelMixin:
                 on_shapes_duplicate_requested,
             ),
             (self.labelList, "shapesMergeRequested", on_shapes_merge_requested),
+            (self.labelList, "shapesViewOnlyRequested", on_shapes_view_only_requested),
             (self.labelList, "labelColorChangeRequested", self._choose_label_color),
             (self.labelList, "labelColorResetRequested", self._reset_label_color),
             (

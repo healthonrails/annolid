@@ -292,3 +292,140 @@ class NavigationWorkflowMixin:
             self.live_annolid_frame_updated.emit(
                 self.frame_number, self._time_stamp or ""
             )
+
+    def _collect_sorted_labeled_frames(self) -> list[int]:
+        """Return sorted labeled frame indices (including negative frames) for video mode."""
+        from pathlib import Path
+
+        from annolid.data.frame_sampling import discover_labeled_frame_indices
+
+        folder = getattr(self, "video_results_folder", None)
+        if not folder:
+            return []
+        folder_path = Path(folder)
+        if not folder_path.exists():
+            return []
+        labeled: set[int] = set()
+        try:
+            labeled.update(
+                discover_labeled_frame_indices(folder_path, include_negative=True)
+            )
+        except Exception:
+            pass
+        discover_seeds = getattr(self, "_discover_manual_seed_frames", None)
+        if callable(discover_seeds):
+            try:
+                labeled.update(int(f) for f in discover_seeds(folder_path))
+            except Exception:
+                pass
+        num_frames = getattr(self, "num_frames", None)
+        if num_frames is not None and int(num_frames) > 0:
+            labeled = {f for f in labeled if 0 <= f < int(num_frames)}
+        return sorted(labeled)
+
+    def _jump_labeled_frame(self, direction: int) -> bool:
+        """Jump to the next (``+1``) or previous (``-1``) labeled frame or image."""
+        import bisect
+        from pathlib import Path
+
+        if hasattr(self, "mayContinue") and not self.mayContinue():
+            return False
+
+        if getattr(self, "video_loader", None) is not None:
+            labeled = self._collect_sorted_labeled_frames()
+            if not labeled:
+                try:
+                    self.statusBar().showMessage(
+                        self.tr("No labeled frames found in this video."), 3000
+                    )
+                except Exception:
+                    pass
+                return False
+            cur = int(getattr(self, "frame_number", 0) or 0)
+            if direction > 0:
+                pos = bisect.bisect_right(labeled, cur)
+                if pos >= len(labeled):
+                    try:
+                        self.statusBar().showMessage(
+                            self.tr("Already at the last labeled frame (%d).")
+                            % labeled[-1],
+                            2500,
+                        )
+                    except Exception:
+                        pass
+                    return False
+                target = labeled[pos]
+            else:
+                pos = bisect.bisect_left(labeled, cur) - 1
+                if pos < 0:
+                    try:
+                        self.statusBar().showMessage(
+                            self.tr("Already at the first labeled frame (%d).")
+                            % labeled[0],
+                            2500,
+                        )
+                    except Exception:
+                        pass
+                    return False
+                target = labeled[pos]
+            self.set_frame_number(int(target))
+            if hasattr(self, "_update_frame_display_and_emit_update"):
+                self._update_frame_display_and_emit_update()
+            try:
+                idx_1 = labeled.index(target) + 1
+                self.statusBar().showMessage(
+                    self.tr("Jumped to labeled frame %d (%d / %d).")
+                    % (target, idx_1, len(labeled)),
+                    2500,
+                )
+            except Exception:
+                pass
+            return True
+
+        # Image-folder mode: scan sibling LabelMe JSONs.
+        visible_files = (
+            self._checked_file_paths() if hasattr(self, "_checked_file_paths") else []
+        )
+        if not visible_files:
+            return False
+
+        from annolid.datasets.labelme_collection import is_labeled_labelme_json
+
+        curr_idx = (
+            visible_files.index(self.filename)
+            if getattr(self, "filename", None) in visible_files
+            else (-1 if direction > 0 else len(visible_files))
+        )
+        step = 1 if direction > 0 else -1
+        idx = curr_idx + step
+        while 0 <= idx < len(visible_files):
+            img_path = Path(visible_files[idx])
+            json_path = img_path.with_suffix(".json")
+            if json_path.is_file() and is_labeled_labelme_json(
+                json_path, include_negative=True
+            ):
+                self.filename = visible_files[idx]
+                self.loadFile(self.filename)
+                if hasattr(self, "_set_current_file_item"):
+                    self._set_current_file_item(self.filename)
+                if hasattr(self, "_update_frame_display_and_emit_update"):
+                    self._update_frame_display_and_emit_update()
+                return True
+            idx += step
+
+        try:
+            edge = "next" if direction > 0 else "previous"
+            self.statusBar().showMessage(
+                self.tr("No %s labeled image found.") % edge, 2500
+            )
+        except Exception:
+            pass
+        return False
+
+    def jumpToNextLabeledFrame(self, _value=False) -> bool:
+        """Jump forward to the next labeled frame (or negative frame)."""
+        return self._jump_labeled_frame(+1)
+
+    def jumpToPrevLabeledFrame(self, _value=False) -> bool:
+        """Jump backward to the previous labeled frame (or negative frame)."""
+        return self._jump_labeled_frame(-1)

@@ -165,6 +165,14 @@ class ShapeEditingMixin:
             for s in selected
         ):
             return True
+        if all(str(getattr(s, "shape_type", "")).lower() == "point" for s in selected):
+            from annolid.gui.pose_instance_merge import group_pose_instance_shapes
+
+            groups = group_pose_instance_shapes(
+                selected,
+                pose_schema=getattr(canvas, "_pose_schema", None),
+            )
+            return len(groups) >= 2
         return all(
             s.shape_type in {"polygon", "rectangle", "oriented_rectangle"}
             and getattr(s, "mask", None) is None
@@ -180,6 +188,10 @@ class ShapeEditingMixin:
             return False
         selected_ids = {id(s) for s in self.canvas.selectedShapes}
         selected = [s for s in self.canvas.shapes if id(s) in selected_ids]
+        if selected and all(
+            str(getattr(s, "shape_type", "")).lower() == "point" for s in selected
+        ):
+            return self.mergePoseInstances(interactive=False)
         try:
             merged = merge_shapes(selected)
         except (ValueError, ShapelyError) as exc:
@@ -198,6 +210,214 @@ class ShapeEditingMixin:
         self.canvas.selectShapes([merged])
         self.setDirty()
         return True
+
+    def mergePoseInstances(
+        self,
+        survivor_key=None,
+        donor_key=None,
+        *,
+        interactive: bool = True,
+    ) -> bool:
+        """Merge two partial pose instances on the current frame into one."""
+        from annolid.gui.pose_instance_merge import (
+            group_pose_instance_shapes,
+            merge_pose_instance_shapes,
+        )
+
+        canvas = getattr(self, "canvas", None)
+        if canvas is None:
+            return False
+        pose_schema = getattr(canvas, "_pose_schema", None)
+        all_shapes = list(getattr(canvas, "shapes", ()) or ())
+        groups = group_pose_instance_shapes(all_shapes, pose_schema=pose_schema)
+        if len(groups) < 2:
+            if interactive:
+                QtWidgets.QMessageBox.information(
+                    self,
+                    self.tr("Merge Pose Instances"),
+                    self.tr(
+                        "At least two pose instances (groups of point keypoints) are "
+                        "required on the current frame to merge."
+                    ),
+                )
+            return False
+
+        by_key = {g.bucket_key: g for g in groups}
+        survivor_group = by_key.get(survivor_key) if survivor_key is not None else None
+        donor_group = by_key.get(donor_key) if donor_key is not None else None
+
+        if survivor_group is None or donor_group is None:
+            selected = list(getattr(canvas, "selectedShapes", ()) or ())
+            selected_ids = {id(s) for s in selected}
+            selected_groups = [
+                g for g in groups if any(id(s) in selected_ids for s in g.shapes)
+            ]
+            if len(selected_groups) >= 2 and not interactive:
+                survivor_group = survivor_group or selected_groups[0]
+                donor_group = donor_group or selected_groups[1]
+            elif len(groups) == 2 and not interactive:
+                survivor_group = survivor_group or groups[0]
+                donor_group = donor_group or groups[1]
+            elif interactive:
+                dialog = QtWidgets.QDialog(self)
+                dialog.setWindowTitle(self.tr("Merge Partial Pose Instances"))
+                dlg_layout = QtWidgets.QVBoxLayout(dialog)
+                dlg_layout.addWidget(
+                    QtWidgets.QLabel(
+                        self.tr(
+                            "Keep keypoints from the Survivor instance and adopt missing "
+                            "or occluded keypoints from the Donor instance:"
+                        )
+                    )
+                )
+                form = QtWidgets.QFormLayout()
+                surv_combo = QtWidgets.QComboBox(dialog)
+                donor_combo = QtWidgets.QComboBox(dialog)
+                for g in groups:
+                    surv_combo.addItem(g.display_name, g.bucket_key)
+                    donor_combo.addItem(g.display_name, g.bucket_key)
+                if survivor_group is not None:
+                    idx = surv_combo.findData(survivor_group.bucket_key)
+                    if idx >= 0:
+                        surv_combo.setCurrentIndex(idx)
+                elif selected_groups:
+                    idx = surv_combo.findData(selected_groups[0].bucket_key)
+                    if idx >= 0:
+                        surv_combo.setCurrentIndex(idx)
+                default_donor = donor_group or (
+                    selected_groups[1]
+                    if len(selected_groups) >= 2
+                    else next(
+                        (g for g in groups if g.bucket_key != surv_combo.currentData()),
+                        groups[-1],
+                    )
+                )
+                d_idx = donor_combo.findData(default_donor.bucket_key)
+                if d_idx >= 0:
+                    donor_combo.setCurrentIndex(d_idx)
+                form.addRow(self.tr("Keep (Survivor):"), surv_combo)
+                form.addRow(self.tr("Merge & remove (Donor):"), donor_combo)
+                dlg_layout.addLayout(form)
+                buttons = QtWidgets.QDialogButtonBox(
+                    QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel,
+                    parent=dialog,
+                )
+                buttons.accepted.connect(dialog.accept)
+                buttons.rejected.connect(dialog.reject)
+                dlg_layout.addWidget(buttons)
+                if dialog.exec_() != QtWidgets.QDialog.Accepted:
+                    return False
+                survivor_group = by_key.get(surv_combo.currentData())
+                donor_group = by_key.get(donor_combo.currentData())
+
+        if (
+            survivor_group is None
+            or donor_group is None
+            or survivor_group.bucket_key == donor_group.bucket_key
+        ):
+            if interactive:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    self.tr("Merge Pose Instances"),
+                    self.tr("Please select two distinct pose instances to merge."),
+                )
+            return False
+
+        if any(
+            getattr(s, "is_locked", lambda: False)()
+            for s in list(survivor_group.shapes) + list(donor_group.shapes)
+        ):
+            if interactive:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    self.tr("Merge Pose Instances"),
+                    self.tr("Unlock both pose instances before merging."),
+                )
+            return False
+
+        try:
+            result = merge_pose_instance_shapes(
+                all_shapes,
+                survivor_group.shapes,
+                donor_group.shapes,
+                pose_schema=pose_schema,
+            )
+        except ValueError as exc:
+            if interactive:
+                QtWidgets.QMessageBox.warning(
+                    self, self.tr("Cannot Merge Pose Instances"), str(exc)
+                )
+            return False
+
+        if not getattr(canvas, "shapesBackups", None):
+            canvas.storeShapes()
+        canvas.deSelectShape()
+        if hasattr(self, "loadShapes"):
+            self.loadShapes(result.shapes, replace=True)
+        else:
+            canvas.loadShapes(result.shapes, replace=True)
+
+        # Select the merged survivor instance keypoints.
+        merged_groups = group_pose_instance_shapes(
+            list(getattr(canvas, "shapes", ()) or ()),
+            pose_schema=pose_schema,
+        )
+        merged_survivor = next(
+            (g for g in merged_groups if g.bucket_key == survivor_group.bucket_key),
+            None,
+        )
+        if merged_survivor is not None and hasattr(canvas, "selectShapes"):
+            canvas.selectShapes(list(merged_survivor.shapes))
+        if hasattr(self, "setDirty"):
+            self.setDirty()
+        try:
+            self.statusBar().showMessage(
+                self.tr(
+                    "Merged '%s' into '%s' (+%d keypoint(s) adopted, %d duplicate(s) removed)."
+                )
+                % (
+                    result.donor_label,
+                    result.survivor_label,
+                    len(result.adopted_keypoints),
+                    result.removed_donor_count,
+                ),
+                4000,
+            )
+        except Exception:
+            pass
+        return True
+
+    def viewOnlyShapes(self, shapes) -> int:
+        """Show only ``shapes`` on the canvas and hide all other shapes."""
+        canvas = getattr(self, "canvas", None)
+        if canvas is None:
+            return 0
+        target_ids = {id(s) for s in (shapes or ()) if s is not None}
+        if not target_ids:
+            return 0
+        if hasattr(canvas, "setInstanceFocusMode"):
+            canvas.setInstanceFocusMode("manual")
+        all_shapes = list(getattr(canvas, "shapes", ()) or ())
+        changed = 0
+        for shape in all_shapes:
+            want = id(shape) in target_ids
+            if want and is_collapsed_polygon(shape):
+                try:
+                    restore_polygon_shape(shape)
+                except Exception:
+                    pass
+            if bool(getattr(shape, "visible", True)) != want:
+                changed += 1
+            self._sync_shape_visibility_without_signal(shape, want)
+        if hasattr(canvas, "selectShapes"):
+            canvas.selectShapes([s for s in all_shapes if id(s) in target_ids])
+        if hasattr(self, "_refresh_shape_views"):
+            self._refresh_shape_views()
+        else:
+            canvas.update()
+        if changed and hasattr(self, "setDirty"):
+            self.setDirty()
+        return changed
 
     def duplicateSelectedShapes(self, _value=False) -> None:
         duplicated = self.canvas.duplicateSelectedShapes() or []

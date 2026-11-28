@@ -299,6 +299,63 @@ class PredictionProgressMixin:
         self.seekbar.addMark(VideoSliderMark(mark_type="manual_seed", val=frame))
         self.seekbar.update()
 
+    def _refresh_negative_frame_slider_marks(self, folder_path: str | Path) -> None:
+        """Synchronize `negative_frame` marks on the seekbar with saved negative frames."""
+        if not self.seekbar or self.num_frames is None:
+            return
+        try:
+            from annolid.annotation.negative_frames import (
+                discover_negative_frame_indices,
+            )
+
+            neg_frames, _conflicts = discover_negative_frame_indices(Path(folder_path))
+        except Exception:
+            neg_frames = set()
+        valid_frames = {
+            int(frame) for frame in neg_frames if 0 <= int(frame) < int(self.num_frames)
+        }
+        existing_marks = self.seekbar.getMarks(mark_type="negative_frame")
+        existing_vals = {int(mark.val) for mark in existing_marks}
+        if existing_vals == valid_frames:
+            return
+        self.seekbar.blockSignals(True)
+        self.seekbar.removeMarksByType("negative_frame")
+        for frame in sorted(valid_frames):
+            self.seekbar.addMark(
+                VideoSliderMark(mark_type="negative_frame", val=frame), update=False
+            )
+        self.seekbar.blockSignals(False)
+        self.seekbar.update()
+
+    def _set_negative_frame_slider_mark(self, frame_number: int, enabled: bool) -> None:
+        """Add or remove a single `negative_frame` mark on the seekbar."""
+        if not self.seekbar or self.num_frames is None:
+            return
+        try:
+            frame = int(frame_number)
+            total_frames = int(self.num_frames)
+        except (TypeError, ValueError):
+            return
+        if frame < 0 or frame >= total_frames:
+            return
+        existing_marks = [
+            m
+            for m in self.seekbar.getMarks(mark_type="negative_frame")
+            if int(m.val) == frame
+        ]
+        if enabled:
+            if not existing_marks:
+                self.seekbar.addMark(
+                    VideoSliderMark(mark_type="negative_frame", val=frame)
+                )
+                self.seekbar.update()
+        elif existing_marks:
+            self.seekbar.blockSignals(True)
+            for mark in existing_marks:
+                self.seekbar.removeMark(mark)
+            self.seekbar.blockSignals(False)
+            self.seekbar.update()
+
     def stop_prediction(self):
         worker = getattr(self, "pred_worker", None)
         thread = getattr(self, "seg_pred_thread", None)
@@ -676,6 +733,7 @@ class PredictionProgressMixin:
             self._clear_prediction_progress_mark()
             return
         self._refresh_manual_seed_slider_marks(folder_path)
+        self._refresh_negative_frame_slider_marks(folder_path)
         self._refresh_missing_instance_slider_marks_from_tracking_stats(folder_path)
 
         try:

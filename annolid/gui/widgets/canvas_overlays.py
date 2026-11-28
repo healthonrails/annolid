@@ -14,16 +14,15 @@ from annolid.annotation.keypoint_visibility import (
     keypoint_visibility_from_shape_object,
 )
 from annolid.annotation.pose_schema import PoseSchema
+from annolid.utils.palette import (
+    get_instance_color_rgb,
+    get_instance_palette_rgb,
+)
 
-_POSE_INSTANCE_PALETTE: tuple[tuple[int, int, int], ...] = (
-    (0, 229, 255),  # cyan
-    (255, 179, 0),  # amber
-    (255, 64, 129),  # magenta
-    (105, 240, 174),  # emerald
-    (179, 136, 255),  # violet
-    (255, 110, 64),  # coral
-    (64, 196, 255),  # sky
-    (255, 238, 88),  # yellow
+_POSE_INSTANCE_PALETTE: tuple[tuple[int, int, int], ...] = get_instance_palette_rgb(28)
+
+_VALID_INSTANCE_FOCUS_MODES = frozenset(
+    {"manual", "selected_only", "all_visible_selected_occluded"}
 )
 
 _CURSOR_POINT = QtCore.Qt.PointingHandCursor
@@ -693,6 +692,324 @@ class CanvasOverlayMixin(BehaviorOverlayMixin):
     def showPoseLabels(self) -> bool:
         return bool(getattr(self, "_show_pose_labels", False))
 
+    # ------------------------------------------------------------------
+    # Occluded visibility, transient instance focus, negative frames,
+    # and live pose motion trails
+    # ------------------------------------------------------------------
+    def setShowOccludedKeypoints(self, enabled: bool) -> None:
+        self._show_occluded_keypoints = bool(enabled)
+        self.update()
+
+    def showOccludedKeypoints(self) -> bool:
+        return bool(getattr(self, "_show_occluded_keypoints", True))
+
+    def setInstanceFocusMode(self, mode: str) -> None:
+        normalized = str(mode or "manual").strip().lower()
+        if normalized not in _VALID_INSTANCE_FOCUS_MODES:
+            normalized = "manual"
+        self._instance_focus_mode = normalized
+        self.update()
+
+    def instanceFocusMode(self) -> str:
+        return str(getattr(self, "_instance_focus_mode", "manual") or "manual")
+
+    def setNegativeFrame(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if bool(getattr(self, "_is_negative_frame", False)) == flag:
+            return
+        self._is_negative_frame = flag
+        self.update()
+
+    def isNegativeFrame(self) -> bool:
+        return bool(getattr(self, "_is_negative_frame", False))
+
+    def setShowPoseTrails(self, enabled: bool) -> None:
+        self._show_pose_trails = bool(enabled)
+        self.update()
+
+    def showPoseTrails(self) -> bool:
+        return bool(getattr(self, "_show_pose_trails", False))
+
+    def setPoseTrailLength(self, length: int) -> None:
+        self._pose_trail_length = max(0, min(120, int(length)))
+        self.update()
+
+    def poseTrailLength(self) -> int:
+        return int(getattr(self, "_pose_trail_length", 15) or 0)
+
+    def setPoseTrailNode(self, node: str) -> None:
+        self._pose_trail_node = str(node or "centroid").strip() or "centroid"
+        self.update()
+
+    def poseTrailNode(self) -> str:
+        return str(getattr(self, "_pose_trail_node", "centroid") or "centroid")
+
+    def setPoseTrailAlpha(self, alpha: float) -> None:
+        self._pose_trail_alpha = max(0.05, min(1.0, float(alpha)))
+        self.update()
+
+    def poseTrailAlpha(self) -> float:
+        return float(getattr(self, "_pose_trail_alpha", 0.75) or 0.75)
+
+    def clearPoseTrails(self) -> None:
+        history = getattr(self, "_pose_trail_history", None)
+        if isinstance(history, dict):
+            history.clear()
+        else:
+            self._pose_trail_history = {}
+        self._pose_trail_current_frame = None
+        self.update()
+
+    def recordPoseTrailFrame(self, frame_index: int | None) -> None:
+        """Record current frame's visible pose keypoint positions into the trail buffer."""
+        if frame_index is None:
+            return
+        try:
+            f_idx = int(frame_index)
+        except (TypeError, ValueError):
+            return
+        history = getattr(self, "_pose_trail_history", None)
+        if not isinstance(history, dict):
+            history = {}
+            self._pose_trail_history = history
+        self._pose_trail_current_frame = f_idx
+
+        candidate_labels = {
+            str(getattr(s, "label", "") or "").strip()
+            for s in getattr(self, "shapes", ())
+            if str(getattr(s, "shape_type", "") or "").lower() != "point"
+        }
+        candidate_labels.discard("")
+        known_kps_lower = self._known_pose_keypoints_lower()
+
+        frame_buckets: dict[tuple[str, str | None], dict[str, tuple[float, float]]] = {}
+        for shape in getattr(self, "shapes", ()):
+            res = self._resolve_pose_point_shape(
+                shape, candidate_labels, known_kps_lower, check_visible=False
+            )
+            if res is None:
+                continue
+            bkey, _inst_label, kp_label, _vis, _hl = res
+            pt = shape.points[0]
+            frame_buckets.setdefault(bkey, {})[kp_label] = (
+                float(pt.x()),
+                float(pt.y()),
+            )
+
+        for bkey, kp_coords in frame_buckets.items():
+            if kp_coords:
+                cx = sum(xy[0] for xy in kp_coords.values()) / float(len(kp_coords))
+                cy = sum(xy[1] for xy in kp_coords.values()) / float(len(kp_coords))
+                kp_coords["__centroid__"] = (cx, cy)
+
+        history[f_idx] = frame_buckets
+        # Bound cache size while keeping frames closest to current frame.
+        max_keep = max(64, self.poseTrailLength() * 3)
+        if len(history) > max_keep:
+            drop_keys = sorted(history.keys(), key=lambda k: abs(k - f_idx))[max_keep:]
+            for dk in drop_keys:
+                history.pop(dk, None)
+
+    def _focused_pose_bucket_key(
+        self,
+        candidate_labels: set[str] | None = None,
+        known_kps_lower: dict[str, str] | None = None,
+    ) -> tuple[str, str | None] | None:
+        """Return the focused pose instance bucket (selected, or first instance fallback)."""
+        if candidate_labels is None:
+            candidate_labels = {
+                str(getattr(s, "label", "") or "").strip()
+                for s in getattr(self, "shapes", ())
+                if str(getattr(s, "shape_type", "") or "").lower() != "point"
+            }
+            candidate_labels.discard("")
+        if known_kps_lower is None:
+            known_kps_lower = self._known_pose_keypoints_lower()
+
+        for s in list(getattr(self, "selectedShapes", ()) or ()):
+            res = self._resolve_pose_point_shape(
+                s, candidate_labels, known_kps_lower, check_visible=False
+            )
+            if res is not None:
+                return res[0]
+        for s in list(getattr(self, "shapes", ()) or ()):
+            res = self._resolve_pose_point_shape(
+                s, candidate_labels, known_kps_lower, check_visible=False
+            )
+            if res is not None:
+                return res[0]
+        return None
+
+    def _draw_pose_trails(self, painter: QtGui.QPainter) -> None:
+        """Render live fading pose motion trails underneath skeleton edges."""
+        if not bool(getattr(self, "_show_pose_trails", False)):
+            return
+        trail_len = int(getattr(self, "_pose_trail_length", 15) or 0)
+        cur_f = getattr(self, "_pose_trail_current_frame", None)
+        history = getattr(self, "_pose_trail_history", None)
+        if (
+            trail_len < 2
+            or cur_f is None
+            or not isinstance(history, dict)
+            or not history
+        ):
+            return
+
+        lo_f = int(cur_f) - trail_len + 1
+        hi_f = int(cur_f)
+        frame_keys = sorted(k for k in history.keys() if lo_f <= k <= hi_f)
+        if len(frame_keys) < 2:
+            return
+
+        node_cfg = str(
+            getattr(self, "_pose_trail_node", "centroid") or "centroid"
+        ).strip()
+        node_low = node_cfg.lower()
+        base_alpha = max(
+            0.05, min(1.0, float(getattr(self, "_pose_trail_alpha", 0.75) or 0.75))
+        )
+        scale = max(float(getattr(self, "scale", 1.0) or 1.0), 1e-3)
+        base_width = max(1.0, 2.2 / scale)
+
+        # Collect ordered instance buckets across the window for consistent palette colors.
+        ordered_buckets: list[tuple[str, str | None]] = []
+        seen_buckets: set[tuple[str, str | None]] = set()
+        for fk in frame_keys:
+            for bkey in history.get(fk, ()):
+                if bkey not in seen_buckets:
+                    seen_buckets.add(bkey)
+                    ordered_buckets.append(bkey)
+        if not ordered_buckets:
+            return
+
+        focus_mode = self.instanceFocusMode()
+        focus_bucket = (
+            getattr(self, "_paint_focus_bucket", None)
+            if focus_mode == "selected_only"
+            else None
+        )
+        total_instances = len(ordered_buckets)
+
+        painter.save()
+        try:
+            for inst_idx, bkey in enumerate(ordered_buckets):
+                if (
+                    focus_mode == "selected_only"
+                    and focus_bucket is not None
+                    and bkey != focus_bucket
+                ):
+                    continue
+                inst_color = self._pose_instance_color(inst_idx, total_instances)
+
+                # Gather trajectories keyed by node name.
+                series: dict[str, list[tuple[float, float]]] = {}
+                for fk in frame_keys:
+                    kp_map = history.get(fk, {}).get(bkey)
+                    if not kp_map:
+                        continue
+                    if node_low == "centroid":
+                        xy = kp_map.get("__centroid__")
+                        if xy is not None:
+                            series.setdefault("__centroid__", []).append(xy)
+                    elif node_low in ("", "all"):
+                        for kp_name, xy in kp_map.items():
+                            if kp_name == "__centroid__":
+                                continue
+                            series.setdefault(kp_name, []).append(xy)
+                    else:
+                        matched = kp_map.get(node_cfg)
+                        if matched is None:
+                            for kp_name, xy in kp_map.items():
+                                if kp_name.lower() == node_low:
+                                    matched = xy
+                                    break
+                        if matched is not None:
+                            series.setdefault(node_cfg, []).append(matched)
+
+                for pts in series.values():
+                    if len(pts) < 2:
+                        continue
+                    n_seg = len(pts) - 1
+                    for s_i in range(n_seg):
+                        frac = float(s_i + 1) / float(n_seg)
+                        seg_col = QtGui.QColor(inst_color)
+                        seg_col.setAlpha(
+                            max(
+                                12,
+                                min(
+                                    255,
+                                    int(
+                                        round(255.0 * base_alpha * (0.15 + 0.85 * frac))
+                                    ),
+                                ),
+                            )
+                        )
+                        pen = QtGui.QPen(seg_col)
+                        pen.setWidthF(max(0.75, base_width * (0.45 + 0.55 * frac)))
+                        pen.setCapStyle(QtCore.Qt.RoundCap)
+                        painter.setPen(pen)
+                        painter.drawLine(
+                            QtCore.QPointF(pts[s_i][0], pts[s_i][1]),
+                            QtCore.QPointF(pts[s_i + 1][0], pts[s_i + 1][1]),
+                        )
+        finally:
+            painter.restore()
+
+    def _draw_negative_frame_overlay(self, painter: QtGui.QPainter) -> None:
+        """Draw a clear blue border + pill badge when the current frame is a Negative Frame."""
+        if not bool(getattr(self, "_is_negative_frame", False)):
+            return
+        pixmap = getattr(self, "pixmap", None)
+        if pixmap is None or pixmap.isNull():
+            return
+
+        w = float(pixmap.width())
+        h = float(pixmap.height())
+        scale = max(float(getattr(self, "scale", 1.0) or 1.0), 1e-3)
+
+        painter.save()
+        try:
+            # 1. Crisp royal-blue border in image coordinates.
+            border_w = max(2.0, 4.0 / scale)
+            border_pen = QtGui.QPen(QtGui.QColor(37, 99, 235, 225))
+            border_pen.setWidthF(border_w)
+            border_pen.setJoinStyle(QtCore.Qt.MiterJoin)
+            painter.setPen(border_pen)
+            painter.setBrush(QtCore.Qt.NoBrush)
+            inset = border_w * 0.5
+            painter.drawRect(
+                QtCore.QRectF(
+                    inset, inset, max(1.0, w - border_w), max(1.0, h - border_w)
+                )
+            )
+
+            # 2. Zoom-independent pill badge in bottom-left of viewport.
+            painter.resetTransform()
+            font = QtGui.QFont(painter.font())
+            font.setPointSize(10)
+            font.setBold(True)
+            painter.setFont(font)
+            text = "NEGATIVE FRAME · Background"
+            metrics = QtGui.QFontMetricsF(font)
+            tw = float(metrics.horizontalAdvance(text))
+            th = float(metrics.height())
+            pad_x = 12.0
+            pad_y = 6.0
+            pill_w = tw + 2.0 * pad_x
+            pill_h = th + 2.0 * pad_y
+            margin = 14.0
+            pill_x = margin
+            pill_y = max(margin, float(self.height()) - pill_h - margin)
+            pill_rect = QtCore.QRectF(pill_x, pill_y, pill_w, pill_h)
+
+            painter.setPen(QtGui.QPen(QtGui.QColor(147, 197, 253, 235), 1.25))
+            painter.setBrush(QtGui.QBrush(QtGui.QColor(30, 64, 175, 220)))
+            painter.drawRoundedRect(pill_rect, pill_h * 0.5, pill_h * 0.5)
+            painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 250)))
+            painter.drawText(pill_rect, QtCore.Qt.AlignCenter, text)
+        finally:
+            painter.restore()
+
     def poseInstanceShapesFor(self, seed_shape) -> list:
         """Return all visible point shapes belonging to the same pose instance as ``seed_shape``."""
         if str(getattr(seed_shape, "shape_type", "") or "").lower() != "point":
@@ -934,11 +1251,13 @@ class CanvasOverlayMixin(BehaviorOverlayMixin):
         shape,
         candidate_labels: set[str],
         known_kps_lower: dict[str, str],
+        *,
+        check_visible: bool = True,
     ) -> tuple[tuple[str, str | None], str, str, int, bool] | None:
         """Resolve a visible point shape to ``(bucket_key, inst_label, kp_label, vis, highlighted)``."""
         if str(getattr(shape, "shape_type", "") or "").lower() != "point":
             return None
-        if not self.isVisible(shape):
+        if check_visible and not self.isVisible(shape):
             return None
         points = getattr(shape, "points", None) or []
         if not points:
@@ -1024,7 +1343,7 @@ class CanvasOverlayMixin(BehaviorOverlayMixin):
         if total_instances <= 1 and isinstance(base_color, QtGui.QColor):
             color = QtGui.QColor(base_color)
         else:
-            r, g, b = _POSE_INSTANCE_PALETTE[inst_index % len(_POSE_INSTANCE_PALETTE)]
+            r, g, b = get_instance_color_rgb(inst_index)
             color = QtGui.QColor(r, g, b, 210)
         if highlighted:
             color = color.lighter(115)

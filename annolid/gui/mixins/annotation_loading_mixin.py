@@ -1764,9 +1764,19 @@ class AnnotationLoadingMixin:
 
         try:
             if isinstance(label_file.flags, dict):
+                from annolid.annotation.negative_frames import (
+                    is_negative_frame_flags,
+                    strip_system_frame_flags,
+                )
+
+                is_negative = is_negative_frame_flags(label_file.flags)
+                if hasattr(self.canvas, "setNegativeFrame"):
+                    self.canvas.setNegativeFrame(is_negative)
+
+                cleaned_flags = strip_system_frame_flags(label_file.flags)
                 new_flags = {
                     str(key).strip(): bool(val)
-                    for key, val in label_file.flags.items()
+                    for key, val in cleaned_flags.items()
                     if str(key).strip()
                 }
                 active_flags = sorted(
@@ -2697,6 +2707,12 @@ class AnnotationLoadingMixin:
             break
 
         if label_loaded:
+            canvas_obj = getattr(self, "canvas", None)
+            if canvas_obj is not None and hasattr(canvas_obj, "recordPoseTrailFrame"):
+                try:
+                    canvas_obj.recordPoseTrailFrame(frame_number)
+                except Exception:
+                    pass
             self._enqueue_neighbor_label_prefetch(frame_number, frame_path)
             return True
 
@@ -2709,9 +2725,16 @@ class AnnotationLoadingMixin:
                 persistent_zone_shapes=persistent_zone_shapes,
             )
         canvas = getattr(self, "canvas", None)
+        if canvas is not None and hasattr(canvas, "setNegativeFrame"):
+            canvas.setNegativeFrame(False)
         if canvas is not None and hasattr(canvas, "shapesBackups"):
             canvas.shapesBackups = []
         self.loadShapes(fallback_shapes)
+        if canvas is not None and hasattr(canvas, "recordPoseTrailFrame"):
+            try:
+                canvas.recordPoseTrailFrame(frame_number)
+            except Exception:
+                pass
         if self.caption_widget is not None:
             try:
                 applied = self._apply_timeline_caption_if_available(

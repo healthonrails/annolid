@@ -1115,7 +1115,7 @@ def test_gui_canvas_pose_modes_context_menu_and_workbench(tmp_path: Path) -> Non
         )
         wb_dlg = PoseWorkbenchDialog(owner_window=owner)
         try:
-            assert wb_dlg.workbench.tabs.count() == 5
+            assert wb_dlg.workbench.tabs.count() == 6
             assert wb_dlg.workbench.swap_start_spin.value() == 12
             wb_dlg.workbench.canvas_color_combo.setCurrentIndex(
                 wb_dlg.workbench.canvas_color_combo.findData("confidence")

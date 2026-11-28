@@ -13,6 +13,7 @@ from qtpy.QtWidgets import QLabel
 
 from annolid.annotation.keypoint_visibility import (
     KeypointVisibility,
+    keypoint_visibility_from_shape_object,
     set_keypoint_visibility_on_shape_object,
 )
 from annolid.annotation.polygon_constraints import (
@@ -272,6 +273,18 @@ class Canvas(
         self._pose_color_mode: str = "instance"
         self._pose_confidence_threshold: float = 0.0
         self._show_pose_labels: bool = False
+        self._show_occluded_keypoints: bool = True
+        self._instance_focus_mode: str = "manual"
+        self._is_negative_frame: bool = False
+        self._show_pose_trails: bool = False
+        self._pose_trail_length: int = 15
+        self._pose_trail_node: str = "centroid"
+        self._pose_trail_alpha: float = 0.75
+        self._pose_trail_history: dict = {}
+        self._pose_trail_current_frame: int | None = None
+        self._paint_candidate_labels: set[str] | None = None
+        self._paint_known_kps_lower: dict[str, str] | None = None
+        self._paint_focus_bucket: tuple[str, str | None] | None = None
         self._pose_edge_color = QtGui.QColor(0, 255, 255, 190)
         self._pose_edge_shadow = QtGui.QColor(0, 0, 0, 160)
         self._selected_overlay_landmark_pair_id = None
@@ -704,8 +717,9 @@ class Canvas(
     def isVisible(self, shape):
         if not self._show_pose_bboxes and self._is_pose_bbox_shape(shape):
             return False
+        is_point = str(getattr(shape, "shape_type", "")).lower() == "point"
         conf_thr = float(getattr(self, "_pose_confidence_threshold", 0.0) or 0.0)
-        if conf_thr > 0.0 and str(getattr(shape, "shape_type", "")).lower() == "point":
+        if conf_thr > 0.0 and is_point:
             other = getattr(shape, "other_data", None)
             if isinstance(other, dict):
                 raw_score = other.get("score")
@@ -718,7 +732,48 @@ class Canvas(
                         pass
         if not bool(getattr(shape, "visible", True)):
             return False
-        return self.visible.get(id(shape), True)
+        if not self.visible.get(id(shape), True):
+            return False
+        if is_point:
+            vis = keypoint_visibility_from_shape_object(shape)
+            is_occluded = int(vis) == int(KeypointVisibility.OCCLUDED)
+            if is_occluded and not bool(
+                getattr(self, "_show_occluded_keypoints", True)
+            ):
+                return False
+            focus_mode = str(
+                getattr(self, "_instance_focus_mode", "manual") or "manual"
+            )
+            if focus_mode != "manual":
+                cand = getattr(self, "_paint_candidate_labels", None)
+                known = getattr(self, "_paint_known_kps_lower", None)
+                if cand is None:
+                    cand = {
+                        str(getattr(s, "label", "") or "").strip()
+                        for s in self.shapes
+                        if str(getattr(s, "shape_type", "") or "").lower() != "point"
+                    }
+                    cand.discard("")
+                if known is None:
+                    known = self._known_pose_keypoints_lower()
+                focus_bucket = (
+                    self._paint_focus_bucket
+                    if getattr(self, "_paint_candidate_labels", None) is not None
+                    else self._focused_pose_bucket_key(cand, known)
+                )
+                if focus_bucket is not None:
+                    resolved = self._resolve_pose_point_shape(
+                        shape, cand, known, check_visible=False
+                    )
+                    if resolved is not None and resolved[0] != focus_bucket:
+                        if focus_mode == "selected_only":
+                            return False
+                        if (
+                            focus_mode == "all_visible_selected_occluded"
+                            and is_occluded
+                        ):
+                            return False
+        return True
 
     def drawing(self):
         return self.mode == self.CREATE
@@ -2018,6 +2073,28 @@ class Canvas(
             image_width = self.pixmap.width() if has_pixmap else None
             image_height = self.pixmap.height() if has_pixmap else None
 
+            if (
+                str(getattr(self, "_instance_focus_mode", "manual") or "manual")
+                != "manual"
+            ):
+                cand_labels = {
+                    str(getattr(s, "label", "") or "").strip()
+                    for s in self.shapes
+                    if str(getattr(s, "shape_type", "") or "").lower() != "point"
+                }
+                cand_labels.discard("")
+                known_kps = self._known_pose_keypoints_lower()
+                self._paint_candidate_labels = cand_labels
+                self._paint_known_kps_lower = known_kps
+                self._paint_focus_bucket = self._focused_pose_bucket_key(
+                    cand_labels, known_kps
+                )
+            else:
+                self._paint_candidate_labels = None
+                self._paint_known_kps_lower = None
+                self._paint_focus_bucket = None
+
+            self._draw_pose_trails(p)
             self._draw_pose_edges(p)
             self._draw_explicit_landmark_pairs(p)
 
@@ -2057,7 +2134,11 @@ class Canvas(
                 self.current.paint(p)
             self._paint_live_preview(p)
             self._draw_behavior_text_banner(p)
+            self._draw_negative_frame_overlay(p)
         finally:
+            self._paint_candidate_labels = None
+            self._paint_known_kps_lower = None
+            self._paint_focus_bucket = None
             if p.isActive():
                 p.end()
 
@@ -2684,5 +2765,8 @@ class Canvas(
         self._pca_map_pixmap = None
         self._depth_preview_pixmap = None
         self._flow_preview_pixmap = None
+        self._is_negative_frame = False
+        self._pose_trail_history = {}
+        self._pose_trail_current_frame = None
         self.sam_mask = MaskShape()
         self.update()

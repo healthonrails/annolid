@@ -354,6 +354,41 @@ def build_canvas_context_menu(canvas, main_window) -> QtWidgets.QMenu:
                     getattr(main_window, "mark_keypoint_occluded_action", None),
                     fallback_standard=QtWidgets.QStyle.SP_DialogNoButton,
                 )
+                if hasattr(main_window, "mergePoseInstances"):
+                    from annolid.gui.pose_instance_merge import (
+                        group_pose_instance_shapes,
+                    )
+
+                    pose_groups = group_pose_instance_shapes(
+                        list(getattr(canvas, "shapes", ()) or ()),
+                        pose_schema=getattr(canvas, "_pose_schema", None),
+                    )
+                    first_pt_id = id(first_pt)
+                    survivor_group = next(
+                        (
+                            g
+                            for g in pose_groups
+                            if any(id(s) == first_pt_id for s in g.shapes)
+                        ),
+                        None,
+                    )
+                    if survivor_group is not None and len(pose_groups) >= 2:
+                        merge_sub = QtWidgets.QMenu("Merge Pose Instance With", menu)
+                        for other_group in pose_groups:
+                            if other_group.bucket_key == survivor_group.bucket_key:
+                                continue
+                            act = QtWidgets.QAction(other_group.display_name, merge_sub)
+                            act.triggered.connect(
+                                lambda _checked=False,
+                                sk=survivor_group.bucket_key,
+                                dk=other_group.bucket_key: main_window.mergePoseInstances(
+                                    survivor_key=sk,
+                                    donor_key=dk,
+                                    interactive=False,
+                                )
+                            )
+                            merge_sub.addAction(act)
+                        menu.addMenu(merge_sub)
                 if hasattr(main_window, "open_pose_workbench"):
                     swap_pose_action = QtWidgets.QAction(
                         "Swap Pose Instances Forward…",
@@ -465,4 +500,19 @@ def build_canvas_context_menu(canvas, main_window) -> QtWidgets.QMenu:
                 lambda: main_window.run_sam3d_reconstruction()
             )
             menu.addAction(sam3d_action)
+
+    if hasattr(main_window, "toggleNegativeFrame"):
+        menu.addSeparator()
+        is_neg = bool(getattr(canvas, "isNegativeFrame", lambda: False)())
+        neg_action = QtWidgets.QAction(
+            "Unmark Negative (Background) Frame"
+            if is_neg
+            else "Mark as Negative (Background) Frame",
+            menu,
+        )
+        canvas._ensure_action_icon(
+            neg_action, fallback_standard=QtWidgets.QStyle.SP_DialogCancelButton
+        )
+        neg_action.triggered.connect(lambda: main_window.toggleNegativeFrame())
+        menu.addAction(neg_action)
     return menu

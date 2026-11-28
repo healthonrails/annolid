@@ -25,6 +25,12 @@ from annolid.infrastructure.filesystem import (
     get_frame_number_from_json,
 )
 from annolid.utils.logger import logger
+from annolid.annotation.negative_frames import (
+    NEGATIVE_FRAME_FLAG,
+    discover_negative_frame_indices,
+    is_negative_frame_payload,
+    set_negative_frame_flag,
+)
 from annolid.utils.zone_shapes import is_zone_shape_payload
 
 
@@ -245,8 +251,17 @@ class PersistenceLifecycleMixin:
             behaviors = self.canvas.current_behavior_text.split(",")
             for behavior in behaviors:
                 cleaned_behavior = behavior.strip()
-                if cleaned_behavior and cleaned_behavior not in skipped_overlay_labels:
+                if (
+                    cleaned_behavior
+                    and cleaned_behavior != NEGATIVE_FRAME_FLAG
+                    and cleaned_behavior not in skipped_overlay_labels
+                ):
                     flags[cleaned_behavior] = True
+
+        is_negative_frame = bool(
+            getattr(self.canvas, "isNegativeFrame", lambda: False)()
+        )
+        flags = set_negative_frame_flag(flags, is_negative_frame)
         try:
             raw_image_source = str(
                 getattr(self, "imagePath", "") or getattr(self, "filename", "") or ""
@@ -349,7 +364,7 @@ class PersistenceLifecycleMixin:
                 items[0].setCheckState(Qt.Checked)
                 items[0].setData(Qt.UserRole, True)
                 items[0].setForeground(QtGui.QBrush())
-            if shapes and self.video_file:
+            if (shapes or is_negative_frame) and self.video_file:
                 self.video_manager_widget.json_saved.emit(self.video_file, filename)
                 logger.debug(
                     f"Emitted VideoManagerWidget.json_saved for video: {self.video_file}, JSON: {filename}"
@@ -420,6 +435,20 @@ class PersistenceLifecycleMixin:
                     )
                     if frame_number is not None and callable(add_seed_mark):
                         add_seed_mark(frame_number)
+                    is_negative = bool(
+                        getattr(
+                            getattr(self, "canvas", None),
+                            "isNegativeFrame",
+                            lambda: False,
+                        )()
+                    )
+                    set_neg_mark = getattr(
+                        self,
+                        "_set_negative_frame_slider_mark",
+                        None,
+                    )
+                    if frame_number is not None and callable(set_neg_mark):
+                        set_neg_mark(frame_number, is_negative)
                     queue_widget = getattr(self, "frame_selection_queue_widget", None)
                     if frame_number is not None and queue_widget is not None:
                         canvas_shapes = getattr(
@@ -428,7 +457,9 @@ class PersistenceLifecycleMixin:
                         has_shapes = bool(canvas_shapes)
                         auto_advance_queue = bool(
                             queue_widget.mark_frame_labeled(
-                                int(frame_number), labeled=has_shapes
+                                int(frame_number),
+                                labeled=bool(has_shapes or is_negative),
+                                negative=is_negative,
                             )
                         )
                 except Exception:
@@ -557,6 +588,8 @@ class PersistenceLifecycleMixin:
             payload = json.loads(json_path.read_text(encoding="utf-8"))
         except Exception:
             return False
+        if is_negative_frame_payload(payload):
+            return True
         shapes = payload.get("shapes", [])
         if not isinstance(shapes, list) or not shapes:
             return False
@@ -725,7 +758,100 @@ class PersistenceLifecycleMixin:
                 title = "{} - {}".format(title, _filename)
             else:
                 title = "{} - {}*".format(title, _filename)
+        canvas = getattr(self, "canvas", None)
+        if canvas is not None and bool(
+            getattr(canvas, "isNegativeFrame", lambda: False)()
+        ):
+            title = f"{title} [NEGATIVE FRAME]"
         return title
+
+    def toggleNegativeFrame(
+        self,
+        _value=False,
+        *,
+        confirm_clear_shapes: bool = True,
+    ) -> bool:
+        """Toggle the explicit Negative (Background) Frame marker on the current frame."""
+        canvas = getattr(self, "canvas", None)
+        if canvas is None or not hasattr(canvas, "setNegativeFrame"):
+            return False
+        target = not bool(canvas.isNegativeFrame())
+
+        if target:
+            current_shapes = list(getattr(canvas, "shapes", ()) or ())
+            non_zone_shapes = []
+            zone_shapes = []
+            for shape in current_shapes:
+                payload = {
+                    "label": getattr(shape, "label", ""),
+                    "flags": getattr(shape, "flags", {}) or {},
+                    "other_data": getattr(shape, "other_data", {}) or {},
+                    "description": getattr(shape, "description", ""),
+                }
+                if is_zone_shape_payload(payload):
+                    zone_shapes.append(shape)
+                else:
+                    non_zone_shapes.append(shape)
+
+            if non_zone_shapes:
+                if confirm_clear_shapes:
+                    reply = QtWidgets.QMessageBox.question(
+                        self,
+                        self.tr("Mark as Negative (Background) Frame"),
+                        self.tr(
+                            "This frame currently has %d annotation shape(s).\n\n"
+                            "Marking it as a Negative (Background) Frame will remove those "
+                            "shapes (zone shapes are preserved). Continue?"
+                        )
+                        % len(non_zone_shapes),
+                        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                        QtWidgets.QMessageBox.No,
+                    )
+                    if reply != QtWidgets.QMessageBox.Yes:
+                        return False
+                if hasattr(self, "loadShapes"):
+                    self.loadShapes(zone_shapes, replace=True)
+                else:
+                    canvas.loadShapes(zone_shapes, replace=True)
+
+        canvas.setNegativeFrame(target)
+        frame_num = getattr(self, "frame_number", None)
+        if frame_num is not None:
+            set_neg_mark = getattr(self, "_set_negative_frame_slider_mark", None)
+            if callable(set_neg_mark):
+                try:
+                    set_neg_mark(int(frame_num), target)
+                except Exception:
+                    pass
+            queue_widget = getattr(self, "frame_selection_queue_widget", None)
+            if queue_widget is not None:
+                try:
+                    has_shapes = bool(getattr(canvas, "shapes", None))
+                    queue_widget.mark_frame_labeled(
+                        int(frame_num),
+                        labeled=bool(has_shapes or target),
+                        negative=target,
+                    )
+                except Exception:
+                    pass
+
+        if hasattr(self, "setDirty"):
+            self.setDirty()
+        else:
+            try:
+                self.setWindowTitle(self.getTitle(clean=False))
+            except Exception:
+                pass
+        try:
+            msg = (
+                self.tr("Marked current frame as Negative (Background) Frame.")
+                if target
+                else self.tr("Cleared Negative (Background) Frame marker.")
+            )
+            self.statusBar().showMessage(msg, 3500)
+        except Exception:
+            pass
+        return target
 
     def deleteAllFuturePredictions(self):
         if not self.video_loader or not self.video_results_folder:
@@ -1078,6 +1204,172 @@ class PersistenceLifecycleMixin:
             )
 
         return bool(deleted_files or store_removed), current_seed, next_seed
+
+    def deletePredictionsOutsideRange(
+        self,
+        start_frame: int,
+        end_frame: int,
+    ) -> tuple[int, int]:
+        """Delete predicted frames outside ``[start_frame, end_frame]`` while protecting seeds & negative frames."""
+        if not self.video_results_folder:
+            return 0, 0
+        prediction_folder = Path(self.video_results_folder)
+        if not prediction_folder.exists():
+            return 0, 0
+
+        lo = min(int(start_frame), int(end_frame))
+        hi = max(int(start_frame), int(end_frame))
+
+        prediction_artifacts, discovered_seed_frames = (
+            self._scan_prediction_json_artifacts(prediction_folder)
+        )
+        try:
+            neg_frames, _conflicts = discover_negative_frame_indices(prediction_folder)
+        except Exception:
+            neg_frames = set()
+        protected_frames: Set[int] = set(discovered_seed_frames) | set(neg_frames)
+
+        deleted_files = 0
+        for prediction_path, frame_number in prediction_artifacts:
+            if lo <= frame_number <= hi:
+                continue
+            if frame_number in protected_frames:
+                continue
+            try:
+                prediction_path.unlink()
+                deleted_files += 1
+            except OSError as exc:
+                logger.error("Failed to delete file %s: %s", prediction_path, exc)
+
+        store_removed = 0
+        try:
+            store = AnnotationStore.for_frame_path(
+                prediction_folder / f"{prediction_folder.name}_000000000.json"
+            )
+            store_removed = store.remove_frames_outside_range(
+                lo,
+                hi,
+                protected_frames=protected_frames,
+            )
+        except Exception as exc:
+            logger.error(
+                "Failed to prune annotation store outside [%s, %s] in %s: %s",
+                lo,
+                hi,
+                prediction_folder,
+                exc,
+            )
+
+        if deleted_files or store_removed:
+            if getattr(self, "seekbar", None) is not None:
+                self.seekbar.removeMarksByType("predicted")
+                self.seekbar.removeMarksByType("predicted_existing")
+                self.seekbar.removeMarksByType("prediction_progress")
+            self.last_known_predicted_frame = -1
+            self.prediction_start_timestamp = 0.0
+            try:
+                if hasattr(self, "_scan_prediction_folder"):
+                    self._scan_prediction_folder(str(prediction_folder))
+            except Exception:
+                logger.debug(
+                    "Failed to rescan prediction folder after outside-range deletion.",
+                    exc_info=True,
+                )
+            try:
+                if lo > 0:
+                    self._prune_tracking_stats_frames(
+                        prediction_folder,
+                        start_frame=0,
+                        end_frame=lo - 1,
+                        protected_frames=protected_frames,
+                    )
+                self._prune_tracking_stats_frames(
+                    prediction_folder,
+                    start_frame=hi + 1,
+                    end_frame=None,
+                    protected_frames=protected_frames,
+                )
+            except Exception:
+                logger.debug(
+                    "Failed to prune tracking stats outside [%s, %s].",
+                    lo,
+                    hi,
+                    exc_info=True,
+                )
+            try:
+                refresh_missing = getattr(
+                    self,
+                    "_refresh_missing_instance_slider_marks_from_tracking_stats",
+                    None,
+                )
+                if callable(refresh_missing):
+                    refresh_missing(prediction_folder)
+            except Exception:
+                pass
+        return deleted_files, store_removed
+
+    def promptDeletePredictionsOutsideRange(self, _value=False) -> bool:
+        """Show a dialog asking for a frame range to keep, deleting predictions outside it."""
+        if not self.video_loader or not self.video_results_folder:
+            QtWidgets.QMessageBox.information(
+                self,
+                self.tr("Delete Predictions Outside Frame Range"),
+                self.tr("Open a video with predictions first."),
+            )
+            return False
+
+        max_frame = max(0, int(getattr(self, "num_frames", 1) or 1) - 1)
+        cur_frame = max(0, min(max_frame, int(getattr(self, "frame_number", 0) or 0)))
+
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle(self.tr("Delete Predictions Outside Frame Range"))
+        layout = QtWidgets.QVBoxLayout(dialog)
+        info = QtWidgets.QLabel(
+            self.tr(
+                "Keep predictions only within the inclusive frame range below.\n"
+                "Predictions before Start Frame or after End Frame will be removed.\n"
+                "Manual seed frames and Negative (Background) frames are always protected."
+            )
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        form = QtWidgets.QFormLayout()
+        start_spin = QtWidgets.QSpinBox(dialog)
+        start_spin.setRange(0, max_frame)
+        start_spin.setValue(cur_frame)
+        end_spin = QtWidgets.QSpinBox(dialog)
+        end_spin.setRange(0, max_frame)
+        end_spin.setValue(max_frame)
+        form.addRow(self.tr("Keep from frame (inclusive):"), start_spin)
+        form.addRow(self.tr("Keep to frame (inclusive):"), end_spin)
+        layout.addLayout(form)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel,
+            parent=dialog,
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        if dialog.exec_() != QtWidgets.QDialog.Accepted:
+            return False
+
+        lo = min(int(start_spin.value()), int(end_spin.value()))
+        hi = max(int(start_spin.value()), int(end_spin.value()))
+        deleted_files, store_removed = self.deletePredictionsOutsideRange(lo, hi)
+        try:
+            self.statusBar().showMessage(
+                self.tr(
+                    "Deleted %d prediction file(s) and %d store record(s) outside frames [%d, %d]."
+                )
+                % (deleted_files, store_removed, lo, hi),
+                5000,
+            )
+        except Exception:
+            pass
+        return bool(deleted_files or store_removed)
 
     @staticmethod
     def _frame_in_prune_window(

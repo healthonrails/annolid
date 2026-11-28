@@ -8,6 +8,7 @@ canvas (including live canvas pose rendering controls and double-click frame see
 3. Active Learning Outliers (extract diverse high-risk frames + editable LabelMe JSONs)
 4. Pose Kinematics (per-keypoint speeds, bone lengths, joint angles, egocentric pose, dyadic pairs)
 5. Labeled Video & Swap IDs (offline skeleton video renderer + swap identities from frame t forward)
+6. Label QC (automated checks for L/R flips, chimeras, duplicate/split instances, bone/extent outliers, chain order, negative conflicts)
 """
 
 from __future__ import annotations
@@ -52,7 +53,7 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
     openDirectoryRequested = QtCore.Signal(str)
     queueFramesRequested = QtCore.Signal(list, str, dict)
 
-    _TAB_KEYS = ("eval", "filter", "outliers", "kinematics", "video")
+    _TAB_KEYS = ("eval", "filter", "outliers", "kinematics", "video", "qc")
 
     def __init__(
         self,
@@ -66,6 +67,10 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         self._active_worker: Optional[_PoseWorkbenchWorker] = None
         self._last_eval_report = None
         self._last_kinematics_report = None
+        self._last_qc_report = None
+        self._qc_reviewed_keys: set[tuple[int, str, str]] = set()
+        self._qc_visible_flags: list[Any] = []
+        self._qc_table_populating: bool = False
         self._last_outlier_output_dir: Optional[str] = None
         self._build_ui()
         self.apply_owner_context()
@@ -81,7 +86,9 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
 
         # Shared Canvas Display Controls bar (live SLEAP/DLC canvas visualization settings).
         canvas_box = QtWidgets.QGroupBox("Canvas Pose Display Controls")
-        canvas_row = QtWidgets.QHBoxLayout(canvas_box)
+        canvas_vbox = QtWidgets.QVBoxLayout(canvas_box)
+        canvas_vbox.setSpacing(6)
+        canvas_row = QtWidgets.QHBoxLayout()
         canvas_row.setSpacing(8)
         canvas_row.addWidget(QtWidgets.QLabel("Color mode:"))
         self.canvas_color_combo = QtWidgets.QComboBox()
@@ -114,6 +121,59 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         self.canvas_show_labels_cb.toggled.connect(self._apply_canvas_display_settings)
         canvas_row.addWidget(self.canvas_show_labels_cb)
         canvas_row.addStretch(1)
+        canvas_vbox.addLayout(canvas_row)
+
+        canvas_row2 = QtWidgets.QHBoxLayout()
+        canvas_row2.setSpacing(8)
+        self.canvas_show_occluded_cb = QtWidgets.QCheckBox("Show occluded (Shift+V)")
+        self.canvas_show_occluded_cb.setChecked(True)
+        self.canvas_show_occluded_cb.setToolTip(
+            "Show or hide occluded pose keypoints on the canvas"
+        )
+        self.canvas_show_occluded_cb.toggled.connect(
+            self._apply_canvas_display_settings
+        )
+        canvas_row2.addWidget(self.canvas_show_occluded_cb)
+
+        canvas_row2.addWidget(QtWidgets.QLabel("Focus:"))
+        self.canvas_focus_combo = QtWidgets.QComboBox()
+        self.canvas_focus_combo.addItem("Manual", "manual")
+        self.canvas_focus_combo.addItem("Only selected instance", "selected_only")
+        self.canvas_focus_combo.addItem(
+            "All visible + selected occluded", "all_visible_selected_occluded"
+        )
+        self.canvas_focus_combo.setToolTip(
+            "Transient instance focus mode (resets to Manual on launch)"
+        )
+        self.canvas_focus_combo.currentIndexChanged.connect(
+            self._apply_canvas_display_settings
+        )
+        canvas_row2.addWidget(self.canvas_focus_combo)
+
+        self.canvas_trails_cb = QtWidgets.QCheckBox("Live trails")
+        self.canvas_trails_cb.setChecked(False)
+        self.canvas_trails_cb.toggled.connect(self._apply_canvas_display_settings)
+        canvas_row2.addWidget(self.canvas_trails_cb)
+
+        self.canvas_trail_len_spin = QtWidgets.QSpinBox()
+        self.canvas_trail_len_spin.setRange(2, 120)
+        self.canvas_trail_len_spin.setValue(15)
+        self.canvas_trail_len_spin.setSuffix(" f")
+        self.canvas_trail_len_spin.setToolTip("Live motion trail window (frames)")
+        self.canvas_trail_len_spin.valueChanged.connect(
+            self._apply_canvas_display_settings
+        )
+        canvas_row2.addWidget(self.canvas_trail_len_spin)
+
+        self.canvas_trail_node_combo = QtWidgets.QComboBox()
+        self.canvas_trail_node_combo.addItem("Centroid", "centroid")
+        self.canvas_trail_node_combo.addItem("All keypoints", "all")
+        self.canvas_trail_node_combo.currentIndexChanged.connect(
+            self._apply_canvas_display_settings
+        )
+        canvas_row2.addWidget(self.canvas_trail_node_combo)
+        canvas_row2.addStretch(1)
+        canvas_vbox.addLayout(canvas_row2)
         root.addWidget(canvas_box)
 
         # Shared PoseSchema selector
@@ -143,6 +203,7 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         self.tabs.addTab(
             self._build_video_and_swap_tab(), "5. Labeled Video && Swap IDs"
         )
+        self.tabs.addTab(self._build_qc_tab(), "6. Label QC")
         root.addWidget(self.tabs, 1)
 
         status_row = QtWidgets.QHBoxLayout()
@@ -583,6 +644,47 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         vopts.addStretch(1)
         vopts.addWidget(self.ren_run_btn)
         vl.addLayout(vopts)
+
+        vopts2 = QtWidgets.QHBoxLayout()
+        vopts2.addWidget(QtWidgets.QLabel("Trail node:"))
+        self.ren_trail_node_combo = QtWidgets.QComboBox()
+        self.ren_trail_node_combo.setEditable(True)
+        self.ren_trail_node_combo.addItem("All keypoints", "all")
+        self.ren_trail_node_combo.addItem("Centroid", "centroid")
+        self.ren_trail_node_combo.setToolTip(
+            "Select 'All keypoints', 'Centroid', or type a specific keypoint name"
+        )
+        vopts2.addWidget(self.ren_trail_node_combo)
+
+        vopts2.addWidget(QtWidgets.QLabel("Trail opacity:"))
+        self.ren_trail_alpha_spin = QtWidgets.QDoubleSpinBox()
+        self.ren_trail_alpha_spin.setRange(0.05, 1.0)
+        self.ren_trail_alpha_spin.setSingleStep(0.05)
+        self.ren_trail_alpha_spin.setDecimals(2)
+        self.ren_trail_alpha_spin.setValue(0.75)
+        vopts2.addWidget(self.ren_trail_alpha_spin)
+
+        self.ren_trail_fade_cb = QtWidgets.QCheckBox("Fade trail")
+        self.ren_trail_fade_cb.setChecked(True)
+        vopts2.addWidget(self.ren_trail_fade_cb)
+
+        vopts2.addWidget(QtWidgets.QLabel("Start:"))
+        self.ren_start_spin = QtWidgets.QSpinBox()
+        self.ren_start_spin.setRange(0, 10_000_000)
+        self.ren_start_spin.setValue(0)
+        vopts2.addWidget(self.ren_start_spin)
+
+        vopts2.addWidget(QtWidgets.QLabel("End (-1=end):"))
+        self.ren_end_spin = QtWidgets.QSpinBox()
+        self.ren_end_spin.setRange(-1, 10_000_000)
+        self.ren_end_spin.setValue(-1)
+        vopts2.addWidget(self.ren_end_spin)
+
+        self.ren_include_unlabeled_cb = QtWidgets.QCheckBox("Include unlabeled frames")
+        self.ren_include_unlabeled_cb.setChecked(True)
+        vopts2.addWidget(self.ren_include_unlabeled_cb)
+        vopts2.addStretch(1)
+        vl.addLayout(vopts2)
         layout.addWidget(vid_box)
 
         # Section 2: Swap Pose Identities From Frame t Forward
@@ -635,6 +737,128 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         layout.addWidget(self.video_swap_log, 1)
         return page
 
+    def _build_qc_tab(self) -> QtWidgets.QWidget:
+        from annolid.postprocessing.pose_label_qc import DETECTOR_HELP, ISSUE_LABELS
+
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.setSpacing(6)
+
+        r_src, self.qc_src_edit = self._build_path_row(
+            "Pose Source:",
+            "LabelMe folder, SLEAP .slp/.h5, DLC CSV/H5, COCO JSON, or tracking CSV",
+        )
+        layout.addLayout(r_src)
+
+        cfg_box = QtWidgets.QGroupBox("Detector Settings")
+        cfg_v = QtWidgets.QVBoxLayout(cfg_box)
+        cfg_v.setSpacing(4)
+
+        scope_row = QtWidgets.QHBoxLayout()
+        self.qc_user_only_cb = QtWidgets.QCheckBox("User-labeled instances only")
+        self.qc_user_only_cb.setChecked(True)
+        self.qc_user_only_cb.setToolTip(
+            "Inspect only manual user-labeled instances by default; uncheck to also check predictions"
+        )
+        scope_row.addWidget(self.qc_user_only_cb)
+
+        self.qc_exclude_occluded_cb = QtWidgets.QCheckBox(
+            "Exclude occluded keypoints from geometry"
+        )
+        self.qc_exclude_occluded_cb.setChecked(True)
+        self.qc_exclude_occluded_cb.setToolTip(
+            "Ignore occluded keypoint coordinates in bone, extent, flip, and chain checks"
+        )
+        scope_row.addWidget(self.qc_exclude_occluded_cb)
+        scope_row.addStretch(1)
+
+        self.qc_defaults_btn = QtWidgets.QPushButton("Restore Defaults")
+        self.qc_defaults_btn.clicked.connect(self._reset_qc_defaults)
+        scope_row.addWidget(self.qc_defaults_btn)
+        cfg_v.addLayout(scope_row)
+
+        det_grid = QtWidgets.QGridLayout()
+        self.qc_detector_cbs: dict[str, QtWidgets.QCheckBox] = {}
+        detector_specs = (
+            ("lr_flip", True),
+            ("chimera", True),
+            ("duplicate_split", True),
+            ("bone_outlier", True),
+            ("pose_extent", True),
+            ("chain_order", False),
+            ("negative_conflict", True),
+        )
+        for idx, (key, default_on) in enumerate(detector_specs):
+            cb = QtWidgets.QCheckBox(ISSUE_LABELS.get(key, key))
+            cb.setChecked(default_on)
+            cb.setToolTip(DETECTOR_HELP.get(key, ""))
+            self.qc_detector_cbs[key] = cb
+            det_grid.addWidget(cb, idx // 4, idx % 4)
+        cfg_v.addLayout(det_grid)
+
+        chain_row = QtWidgets.QHBoxLayout()
+        chain_row.addWidget(QtWidgets.QLabel("Ordered chains (optional):"))
+        self.qc_chains_edit = QtWidgets.QLineEdit()
+        self.qc_chains_edit.setPlaceholderText(
+            "e.g. nose,neck,spine,tail_base,tail_tip ; tail_base,tail_mid,tail_tip"
+        )
+        chain_row.addWidget(self.qc_chains_edit, 1)
+        cfg_v.addLayout(chain_row)
+        layout.addWidget(cfg_box)
+
+        ctrl_row = QtWidgets.QHBoxLayout()
+        self.qc_run_btn = QtWidgets.QPushButton("Run Label QC")
+        self.qc_run_btn.clicked.connect(self._run_qc)
+        ctrl_row.addWidget(self.qc_run_btn)
+
+        ctrl_row.addWidget(QtWidgets.QLabel("Filter issue:"))
+        self.qc_filter_combo = QtWidgets.QComboBox()
+        self.qc_filter_combo.addItem("All Issues", "all")
+        self.qc_filter_combo.currentIndexChanged.connect(self._render_qc_table)
+        ctrl_row.addWidget(self.qc_filter_combo)
+
+        self.qc_hide_reviewed_cb = QtWidgets.QCheckBox("Hide reviewed")
+        self.qc_hide_reviewed_cb.setChecked(False)
+        self.qc_hide_reviewed_cb.toggled.connect(self._render_qc_table)
+        ctrl_row.addWidget(self.qc_hide_reviewed_cb)
+
+        self.qc_reviewed_label = QtWidgets.QLabel("0 / 0 reviewed")
+        ctrl_row.addWidget(self.qc_reviewed_label)
+        ctrl_row.addStretch(1)
+
+        self.qc_queue_btn = QtWidgets.QPushButton("Send Flagged to Queue")
+        self.qc_queue_btn.setEnabled(False)
+        self.qc_queue_btn.clicked.connect(self._send_qc_to_queue)
+        ctrl_row.addWidget(self.qc_queue_btn)
+
+        self.qc_export_btn = QtWidgets.QPushButton("Export JSON/CSV…")
+        self.qc_export_btn.setEnabled(False)
+        self.qc_export_btn.clicked.connect(self._export_qc_report)
+        ctrl_row.addWidget(self.qc_export_btn)
+        layout.addLayout(ctrl_row)
+
+        self.qc_summary_label = QtWidgets.QLabel(
+            "Run Label QC to detect left/right flips, mixed animal parts, duplicate/split instances, "
+            "bone or animal-size outliers, chain reversals, and negative-frame conflicts."
+        )
+        self.qc_summary_label.setWordWrap(True)
+        layout.addWidget(self.qc_summary_label)
+
+        self.qc_table = QtWidgets.QTableWidget(0, 6)
+        self.qc_table.setHorizontalHeaderLabels(
+            ["Reviewed", "Frame", "Instance", "Score", "Issue", "Details"]
+        )
+        self.qc_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.qc_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.qc_table.horizontalHeader().setStretchLastSection(True)
+        self.qc_table.setToolTip(
+            "Double-click any row to jump the canvas to that frame and mark it reviewed"
+        )
+        self.qc_table.itemChanged.connect(self._on_qc_table_item_changed)
+        self.qc_table.cellDoubleClicked.connect(self._on_qc_table_double_clicked)
+        layout.addWidget(self.qc_table, 1)
+        return page
+
     # ------------------------------------------------------------------
     # Owner Context & Canvas Integration
     # ------------------------------------------------------------------
@@ -664,6 +888,7 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
                     self.kin_src_edit,
                     self.ren_pose_edit,
                     self.swap_dir_edit,
+                    self.qc_src_edit,
                 ):
                     if not edit.text().strip():
                         edit.setText(c_str)
@@ -705,6 +930,35 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
             self.canvas_show_labels_cb.setChecked(show_lbl)
             self.canvas_show_labels_cb.blockSignals(False)
 
+            show_occ = bool(getattr(canvas, "showOccludedKeypoints", lambda: True)())
+            self.canvas_show_occluded_cb.blockSignals(True)
+            self.canvas_show_occluded_cb.setChecked(show_occ)
+            self.canvas_show_occluded_cb.blockSignals(False)
+
+            focus_mode = str(getattr(canvas, "instanceFocusMode", lambda: "manual")())
+            f_idx = self.canvas_focus_combo.findData(focus_mode)
+            if f_idx >= 0:
+                self.canvas_focus_combo.blockSignals(True)
+                self.canvas_focus_combo.setCurrentIndex(f_idx)
+                self.canvas_focus_combo.blockSignals(False)
+
+            show_trails = bool(getattr(canvas, "showPoseTrails", lambda: False)())
+            self.canvas_trails_cb.blockSignals(True)
+            self.canvas_trails_cb.setChecked(show_trails)
+            self.canvas_trails_cb.blockSignals(False)
+
+            trail_len = int(getattr(canvas, "poseTrailLength", lambda: 15)())
+            self.canvas_trail_len_spin.blockSignals(True)
+            self.canvas_trail_len_spin.setValue(max(2, min(120, trail_len)))
+            self.canvas_trail_len_spin.blockSignals(False)
+
+            trail_node = str(getattr(canvas, "poseTrailNode", lambda: "centroid")())
+            t_idx = self.canvas_trail_node_combo.findData(trail_node)
+            if t_idx >= 0:
+                self.canvas_trail_node_combo.blockSignals(True)
+                self.canvas_trail_node_combo.setCurrentIndex(t_idx)
+                self.canvas_trail_node_combo.blockSignals(False)
+
     def _apply_canvas_display_settings(self) -> None:
         owner = self._owner_window
         canvas = getattr(owner, "canvas", None) if owner is not None else None
@@ -717,6 +971,22 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
             canvas.setPoseConfidenceThreshold(float(self.canvas_pcutoff_spin.value()))
         if hasattr(canvas, "setShowPoseLabels"):
             canvas.setShowPoseLabels(bool(self.canvas_show_labels_cb.isChecked()))
+        if hasattr(canvas, "setShowOccludedKeypoints"):
+            canvas.setShowOccludedKeypoints(
+                bool(self.canvas_show_occluded_cb.isChecked())
+            )
+        if hasattr(canvas, "setInstanceFocusMode"):
+            canvas.setInstanceFocusMode(
+                str(self.canvas_focus_combo.currentData() or "manual")
+            )
+        if hasattr(canvas, "setShowPoseTrails"):
+            canvas.setShowPoseTrails(bool(self.canvas_trails_cb.isChecked()))
+        if hasattr(canvas, "setPoseTrailLength"):
+            canvas.setPoseTrailLength(int(self.canvas_trail_len_spin.value()))
+        if hasattr(canvas, "setPoseTrailNode"):
+            canvas.setPoseTrailNode(
+                str(self.canvas_trail_node_combo.currentData() or "centroid")
+            )
 
     # ------------------------------------------------------------------
     # File Browsers & Helpers
@@ -813,6 +1083,8 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
             self.status_label.setText(
                 f"Swap {tag.lower()} complete ({result.frames_modified} frames)."
             )
+        elif task_name == "qc":
+            self._populate_qc_result(result)
 
     # ------------------------------------------------------------------
     # Tab Job Launchers & Result Populators
@@ -1153,6 +1425,19 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         min_conf = float(self.ren_conf_spin.value())
         trail = int(self.ren_trail_spin.value())
         draw_lbl = bool(self.ren_labels_cb.isChecked())
+        raw_node_text = self.ren_trail_node_combo.currentText().strip()
+        raw_node_idx = self.ren_trail_node_combo.findText(raw_node_text)
+        trail_node = (
+            str(self.ren_trail_node_combo.itemData(raw_node_idx) or "all")
+            if raw_node_idx >= 0
+            else (raw_node_text or "all")
+        )
+        trail_alpha = float(self.ren_trail_alpha_spin.value())
+        trail_fade = bool(self.ren_trail_fade_cb.isChecked())
+        start_f = int(self.ren_start_spin.value())
+        end_raw = int(self.ren_end_spin.value())
+        end_f = end_raw if end_raw >= 0 else None
+        include_unlabeled = bool(self.ren_include_unlabeled_cb.isChecked())
 
         def _job():
             from annolid.postprocessing.pose_video_renderer import (
@@ -1164,11 +1449,233 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
                 color_mode=color_mode,
                 min_confidence=min_conf if min_conf > 0.0 else None,
                 trail_length=trail,
+                trail_node=trail_node,
+                trail_alpha=trail_alpha,
+                trail_alpha_fade=trail_fade,
                 draw_labels=draw_lbl,
+                include_unlabeled=include_unlabeled,
+                start_frame=start_f,
+                end_frame=end_f,
             )
             return render_pose_video(vid, pose, out, pose_schema=ps, config=cfg)
 
         self._start_job("render_video", _job)
+
+    def _reset_qc_defaults(self) -> None:
+        self.qc_user_only_cb.setChecked(True)
+        self.qc_exclude_occluded_cb.setChecked(True)
+        for key, cb in self.qc_detector_cbs.items():
+            cb.setChecked(key != "chain_order")
+        self.qc_chains_edit.clear()
+
+    def _build_qc_config(self):
+        from annolid.postprocessing.pose_label_qc import PoseLabelQCConfig
+
+        chains: list[tuple[str, ...]] = []
+        raw_chains = self.qc_chains_edit.text().strip()
+        if raw_chains:
+            for chunk in raw_chains.split(";"):
+                parts = tuple(p.strip() for p in chunk.split(",") if p.strip())
+                if len(parts) >= 3:
+                    chains.append(parts)
+        return PoseLabelQCConfig(
+            user_instances_only=bool(self.qc_user_only_cb.isChecked()),
+            exclude_occluded_geometry=bool(self.qc_exclude_occluded_cb.isChecked()),
+            detect_lr_flip=bool(self.qc_detector_cbs["lr_flip"].isChecked()),
+            detect_chimera=bool(self.qc_detector_cbs["chimera"].isChecked()),
+            detect_duplicate_split=bool(
+                self.qc_detector_cbs["duplicate_split"].isChecked()
+            ),
+            detect_bone_outliers=bool(self.qc_detector_cbs["bone_outlier"].isChecked()),
+            detect_pose_extent=bool(self.qc_detector_cbs["pose_extent"].isChecked()),
+            detect_chain_order=bool(
+                self.qc_detector_cbs["chain_order"].isChecked() or chains
+            ),
+            ordered_chains=tuple(chains),
+            detect_negative_conflicts=bool(
+                self.qc_detector_cbs["negative_conflict"].isChecked()
+            ),
+        )
+
+    def _run_qc(self) -> None:
+        src = self.qc_src_edit.text().strip()
+        if not src:
+            QtWidgets.QMessageBox.warning(
+                self, "Missing Input", "Please specify a Pose Source to check."
+            )
+            return
+        ps = self._pose_schema_arg()
+        cfg = self._build_qc_config()
+
+        def _job():
+            from annolid.postprocessing.pose_label_qc import run_pose_label_qc
+
+            return run_pose_label_qc(src, pose_schema=ps, config=cfg)
+
+        self._start_job("qc", _job)
+
+    def _populate_qc_result(self, report) -> None:
+        from annolid.postprocessing.pose_label_qc import ISSUE_LABELS
+
+        self._last_qc_report = report
+        # Keep only reviewed keys that still exist in the new scan.
+        valid_keys = {fl.review_key for fl in report.flags}
+        self._qc_reviewed_keys &= valid_keys
+
+        self.qc_export_btn.setEnabled(True)
+        self.qc_queue_btn.setEnabled(bool(report.flags))
+
+        self.qc_filter_combo.blockSignals(True)
+        self.qc_filter_combo.clear()
+        self.qc_filter_combo.addItem(f"All Issues ({len(report.flags)})", "all")
+        for issue_type, count in sorted(report.issue_counts.items()):
+            label = ISSUE_LABELS.get(issue_type, issue_type)
+            self.qc_filter_combo.addItem(f"{label} ({count})", issue_type)
+        self.qc_filter_combo.blockSignals(False)
+
+        warn_suffix = f" | Note: {report.warnings[0]}" if report.warnings else ""
+        self.qc_summary_label.setText(
+            f"Scanned {report.frames_scanned} frame(s), {report.instances_scanned} instance(s) "
+            f"-> {len(report.flags)} issue(s) across {len(report.flagged_frames)} frame(s)"
+            f"{warn_suffix}"
+        )
+        self._render_qc_table()
+        self.status_label.setText(
+            f"Pose Label QC found {len(report.flags)} issue(s) across {len(report.flagged_frames)} frame(s)."
+        )
+
+    def _render_qc_table(self) -> None:
+        report = self._last_qc_report
+        if report is None:
+            self.qc_table.setRowCount(0)
+            self._qc_visible_flags = []
+            self.qc_reviewed_label.setText("0 / 0 reviewed")
+            return
+
+        selected_type = str(self.qc_filter_combo.currentData() or "all")
+        hide_reviewed = bool(self.qc_hide_reviewed_cb.isChecked())
+
+        visible_flags = []
+        for fl in report.flags:
+            if selected_type != "all" and fl.issue_type != selected_type:
+                continue
+            if hide_reviewed and fl.review_key in self._qc_reviewed_keys:
+                continue
+            visible_flags.append(fl)
+
+        self._qc_visible_flags = visible_flags
+        self._qc_table_populating = True
+        try:
+            self.qc_table.setRowCount(len(visible_flags))
+            for r_i, fl in enumerate(visible_flags):
+                rev_item = QtWidgets.QTableWidgetItem()
+                rev_item.setFlags(
+                    QtCore.Qt.ItemIsEnabled
+                    | QtCore.Qt.ItemIsSelectable
+                    | QtCore.Qt.ItemIsUserCheckable
+                )
+                rev_item.setCheckState(
+                    QtCore.Qt.Checked
+                    if fl.review_key in self._qc_reviewed_keys
+                    else QtCore.Qt.Unchecked
+                )
+                rev_item.setData(QtCore.Qt.UserRole, fl.review_key)
+                self.qc_table.setItem(r_i, 0, rev_item)
+
+                vals = (
+                    str(fl.frame_index),
+                    fl.instance_name,
+                    f"{fl.score:.2f}",
+                    fl.issue_label,
+                    fl.details,
+                )
+                for c_offset, txt in enumerate(vals, start=1):
+                    self.qc_table.setItem(
+                        r_i, c_offset, QtWidgets.QTableWidgetItem(txt)
+                    )
+        finally:
+            self._qc_table_populating = False
+        self._update_qc_reviewed_counter()
+
+    def _update_qc_reviewed_counter(self) -> None:
+        report = self._last_qc_report
+        total = len(report.flags) if report is not None else 0
+        reviewed = len(self._qc_reviewed_keys)
+        self.qc_reviewed_label.setText(f"{reviewed} / {total} reviewed")
+
+    def _on_qc_table_item_changed(self, item: QtWidgets.QTableWidgetItem) -> None:
+        if self._qc_table_populating or item.column() != 0:
+            return
+        key = item.data(QtCore.Qt.UserRole)
+        if not isinstance(key, tuple):
+            return
+        if item.checkState() == QtCore.Qt.Checked:
+            self._qc_reviewed_keys.add(key)
+        else:
+            self._qc_reviewed_keys.discard(key)
+        self._update_qc_reviewed_counter()
+        if self.qc_hide_reviewed_cb.isChecked():
+            QtCore.QTimer.singleShot(0, self._render_qc_table)
+
+    def _on_qc_table_double_clicked(self, row: int, _col: int) -> None:
+        if 0 <= row < len(self._qc_visible_flags):
+            fl = self._qc_visible_flags[row]
+            self._qc_reviewed_keys.add(fl.review_key)
+            rev_item = self.qc_table.item(row, 0)
+            if rev_item is not None:
+                self._qc_table_populating = True
+                try:
+                    rev_item.setCheckState(QtCore.Qt.Checked)
+                finally:
+                    self._qc_table_populating = False
+            self._update_qc_reviewed_counter()
+            self.jumpToFrameRequested.emit(max(0, int(fl.frame_index)))
+            if self.qc_hide_reviewed_cb.isChecked():
+                QtCore.QTimer.singleShot(0, self._render_qc_table)
+
+    def _send_qc_to_queue(self) -> None:
+        flags = list(self._qc_visible_flags)
+        if not flags and self._last_qc_report is not None:
+            flags = list(self._last_qc_report.flags)
+        if not flags:
+            return
+        reasons_map: dict[int, str] = {}
+        ordered_frames: list[int] = []
+        seen: set[int] = set()
+        for fl in flags:
+            f_idx = int(fl.frame_index)
+            entry = f"{fl.issue_label}: {fl.details}"
+            if f_idx in reasons_map:
+                reasons_map[f_idx] = f"{reasons_map[f_idx]} | {entry}"
+            else:
+                reasons_map[f_idx] = entry
+            if f_idx not in seen:
+                seen.add(f_idx)
+                ordered_frames.append(f_idx)
+        video_path = ""
+        if self._owner_window is not None:
+            video_path = str(getattr(self._owner_window, "video_file", "") or "")
+        if not video_path:
+            video_path = (
+                self.ren_vid_edit.text().strip() or self.out_vid_edit.text().strip()
+            )
+        self.queueFramesRequested.emit(ordered_frames, video_path, reasons_map)
+        self.status_label.setText(
+            f"Queued {len(ordered_frames)} QC-flagged frame(s) in Frame Selection Queue."
+        )
+
+    def _export_qc_report(self) -> None:
+        if self._last_qc_report is None:
+            return
+        out_dir = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Select Output Folder for Pose Label QC Report", str(Path.home())
+        )
+        if not out_dir:
+            return
+        from annolid.postprocessing.pose_label_qc import write_pose_label_qc_report
+
+        artifacts = write_pose_label_qc_report(self._last_qc_report, out_dir)
+        self.status_label.setText(f"QC report exported to {artifacts['json']}")
 
     def _run_swap(self, *, dry_run: bool) -> None:
         folder = self.swap_dir_edit.text().strip()
