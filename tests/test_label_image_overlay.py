@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 import numpy as np
-import tifffile
+import pytest
 from qtpy import QtWidgets, QtCore
 
 from annolid.gui.mixins.annotation_loading_mixin import AnnotationLoadingMixin
@@ -18,6 +18,8 @@ from annolid.gui.mixins.label_image_overlay_mixin import LabelImageOverlayMixin
 from annolid.gui.window_base import AnnolidWindowBase
 from annolid.gui.widgets.tiled_image_view import TiledImageView
 from annolid.io.large_image.tifffile_backend import TiffFileBackend
+
+tifffile = pytest.importorskip("tifffile")
 
 
 os.environ.setdefault("QT_QPA_PLATFORM", "minimal")

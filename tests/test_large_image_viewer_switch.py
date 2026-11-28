@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 import numpy as np
-import tifffile
+import pytest
 from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.gui.mixins.annotation_loading_mixin import AnnotationLoadingMixin
@@ -25,6 +25,8 @@ from annolid.gui.window_base import (
 )
 import annolid.gui.window_base as window_base_module
 from annolid.io.large_image.base import LargeImageBackendCapabilities
+
+tifffile = pytest.importorskip("tifffile")
 
 
 os.environ.setdefault("QT_QPA_PLATFORM", "minimal")

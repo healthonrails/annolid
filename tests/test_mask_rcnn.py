@@ -1,8 +1,10 @@
 from PIL import Image
-import torch
-from torchvision.transforms import functional as F
+import pytest
 
-from annolid.segmentation.maskrcnn.model import get_maskrcnn_model
+torch = pytest.importorskip("torch")
+F = pytest.importorskip("torchvision.transforms.functional")
+
+from annolid.segmentation.maskrcnn.model import get_maskrcnn_model  # noqa: E402
 
 
 def test_load_pretrained_maskrcnn_model():

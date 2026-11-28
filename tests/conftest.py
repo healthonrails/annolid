@@ -2,6 +2,8 @@ import contextlib
 import gc
 import os
 import sys
+import tempfile
+from pathlib import Path
 
 # Select PySide6 as the default Qt backend for tests to avoid collection errors
 # when PyQt5 is missing or mis-detected.
@@ -13,6 +15,21 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("MPLBACKEND", "Agg")
 # Prevent background Annolid Bot auto-start during test runs.
 os.environ.setdefault("ANNOLID_DISABLE_BOT_AUTOSTART", "1")
+# Ensure matplotlib has a writable config/cache directory in read-only sandboxes/CI.
+if not os.environ.get("MPLCONFIGDIR"):
+    _default_mpl_dir = Path.home() / ".matplotlib"
+    _mpl_writable = False
+    try:
+        if _default_mpl_dir.exists():
+            _mpl_writable = os.access(_default_mpl_dir, os.W_OK)
+        else:
+            _mpl_writable = os.access(_default_mpl_dir.parent, os.W_OK)
+    except OSError:
+        _mpl_writable = False
+    if not _mpl_writable:
+        _tmp_mpl_dir = Path(tempfile.gettempdir()) / f"annolid_mpl_cache_{os.getpid()}"
+        _tmp_mpl_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["MPLCONFIGDIR"] = str(_tmp_mpl_dir)
 
 import importlib.util  # noqa: E402
 
@@ -195,14 +212,49 @@ def _drain_qt_widgets(
         with contextlib.suppress(Exception):
             widget.deleteLater()
 
-    for _ in range(3):
+    passes = 3 if force_gc else 2
+    for _ in range(passes):
         with contextlib.suppress(Exception):
             app.sendPostedEvents(None, deferred_delete)
             app.processEvents()
-    gc.collect()
+    # Gen-0 collection reclaims local per-test widget cycles quickly without
+    # scanning the entire PyTorch/NumPy/Qt module graph after every GUI test.
+    if force_gc:
+        gc.collect()
+    else:
+        gc.collect(0)
     with contextlib.suppress(Exception):
         app.sendPostedEvents(None, deferred_delete)
         app.processEvents()
+
+
+@pytest.fixture
+def qapp():
+    """Return the shared headless Qt QApplication instance for GUI tests."""
+    global _QAPP_REF
+    qt_widgets = pytest.importorskip("qtpy.QtWidgets")
+    app = qt_widgets.QApplication.instance()
+    if app is None:
+        app = qt_widgets.QApplication([])
+    _QAPP_REF = app
+    return app
+
+
+@pytest.fixture
+def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Isolate HOME/XDG config and cache directories inside ``tmp_path``."""
+    home = tmp_path / "home"
+    config_dir = home / ".config"
+    cache_dir = home / ".cache"
+    home.mkdir(parents=True, exist_ok=True)
+    config_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_dir))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_dir))
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    return home
 
 
 @pytest.fixture(autouse=True)

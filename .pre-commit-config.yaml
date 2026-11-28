@@ -28,7 +28,7 @@ repos:
     hooks:
       - id: codespell
         args:
-          - --skip=*.ipynb,*.svg,*.json,*.min.js,annolid/detector/countgd/**,annolid/segmentation/SAM/**,annolid/segmentation/cutie_vos/**,annolid/depth/video_depth_anything/**,annolid/gui/assets/pdfjs/**,annolid/hardware/**,annolid/tracker/cotracker/**
+          - --skip=*.ipynb,*.svg,*.json,*.min.js,annolid/detector/countgd/**,annolid/segmentation/SAM/**,annolid/segmentation/cutie_vos/**,annolid/segmentation/yolact/**,annolid/segmentation/MEDIAR/**,annolid/depth/video_depth_anything/**,annolid/gui/assets/pdfjs/**,annolid/hardware/**,annolid/tracker/cotracker/**,annolid/tracker/cowtracker/cowtracker/thirdparty/**
           - --ignore-words=.codespell-ignore-words.txt
 
   # Optional: prevent committing secrets

@@ -4,8 +4,8 @@ import math
 import os
 from pathlib import Path
 
-import tifffile
 import numpy as np
+import pytest
 from qtpy import QtCore, QtGui, QtTest, QtWidgets
 
 from annolid.gui.mixins.label_image_overlay_mixin import LabelImageOverlayMixin
@@ -30,6 +30,8 @@ from annolid.gui.window_base import AnnolidLabelListItem
 from annolid.gui.window_base import AnnolidLabelListWidget
 from annolid.gui.window_base import AnnolidWindowBase
 from annolid.io.large_image.tifffile_backend import TiffFileBackend
+
+tifffile = pytest.importorskip("tifffile")
 
 
 os.environ.setdefault("QT_QPA_PLATFORM", "minimal")

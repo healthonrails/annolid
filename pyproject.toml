@@ -465,7 +465,9 @@ extend-exclude = [
     "annolid/segmentation/cutie_vos/**",
     "annolid/segmentation/SAM/**",
     "annolid/segmentation/yolact/**",
+    "annolid/segmentation/MEDIAR/**",
     "annolid/depth/video_depth_anything/**",
+    "annolid/tracker/cowtracker/cowtracker/thirdparty/**",
 ]
 
 [tool.ruff.lint]

@@ -1,0 +1,164 @@
+from __future__ import annotations
+
+import configparser
+import os
+import re
+from pathlib import Path
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
+ACTIONS_DIR = REPO_ROOT / ".github" / "actions"
+
+
+def _workflow_files() -> list[Path]:
+    return sorted(WORKFLOWS_DIR.glob("*.yml")) + sorted(WORKFLOWS_DIR.glob("*.yaml"))
+
+
+def _load_yaml(path: Path) -> dict:
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert isinstance(data, dict), f"Expected YAML mapping in {path}"
+    return data
+
+
+def test_all_github_workflows_and_actions_are_valid_yaml_with_security_and_timeouts() -> (
+    None
+):
+    workflows = _workflow_files()
+    assert len(workflows) >= 7
+
+    for path in workflows:
+        text = path.read_text(encoding="utf-8")
+        data = _load_yaml(path)
+
+        # Least-privilege permissions and concurrency guards on every workflow.
+        assert "permissions" in data, f"{path.name} missing top-level permissions"
+        assert "concurrency" in data, f"{path.name} missing concurrency control"
+
+        jobs = data.get("jobs") or {}
+        assert jobs, f"{path.name} has no jobs"
+        for job_id, job in jobs.items():
+            assert isinstance(job, dict)
+            timeout = job.get("timeout-minutes")
+            assert isinstance(timeout, int) and 1 <= timeout <= 120, (
+                f"{path.name}:{job_id} must define a bounded timeout-minutes"
+            )
+            for step in job.get("steps") or []:
+                run_cmd = str(step.get("run") or "")
+                if not run_cmd:
+                    continue
+                if "apt-get install" in run_cmd:
+                    assert "--no-install-recommends" in run_cmd, (
+                        f"{path.name}:{job_id} apt-get install should pass --no-install-recommends"
+                    )
+                # Avoid leaking secret tokens in clone URLs written into .git/config.
+                assert "x-access-token:${{ secrets." not in run_cmd, (
+                    f"{path.name}:{job_id} embeds secret token directly in clone URL"
+                )
+                # Guard against unsafe expression interpolation of untrusted PR/dispatch inputs in shell.
+                assert not re.search(
+                    r"\$\{\{\s*(github\.event\.pull_request\.|github\.event\.before|inputs\.)",
+                    run_cmd,
+                ), (
+                    f"{path.name}:{job_id} interpolates untrusted GitHub expression directly in run: "
+                    "pass it through env: instead"
+                )
+
+        # Avoid slow legacy `pip install uv` boilerplate when composite action exists.
+        assert "python -m pip install uv" not in text, (
+            f"{path.name} should use ./.github/actions/setup-uv-venv instead of pip install uv"
+        )
+
+
+def test_shared_setup_uv_venv_composite_action_contract() -> None:
+    action_path = ACTIONS_DIR / "setup-uv-venv" / "action.yml"
+    assert action_path.is_file()
+    data = _load_yaml(action_path)
+    assert data["runs"]["using"] == "composite"
+    steps = data["runs"]["steps"]
+    uses_list = [str(step.get("uses") or "") for step in steps]
+    assert any(u.startswith("actions/setup-python@") for u in uses_list)
+    assert any(u.startswith("astral-sh/setup-uv@") for u in uses_list)
+    assert "python-version" in (data.get("inputs") or {})
+    assert "cache-dependency-glob" in (data.get("inputs") or {})
+
+
+def test_ci_workflow_runs_parallel_lint_build_and_docs_jobs() -> None:
+    data = _load_yaml(WORKFLOWS_DIR / "CI.yml")
+    triggers = data.get(True) or data.get("on") or {}
+    assert "workflow_dispatch" in triggers
+
+    jobs = data["jobs"]
+    # Keep `build` job ID intact for branch-protection compatibility while
+    # splitting fast `lint` and `docs` checks into parallel jobs.
+    assert {"lint", "build", "docs"}.issubset(jobs.keys())
+    assert "needs" not in jobs["lint"]
+    assert "needs" not in jobs["build"]
+    assert "needs" not in jobs["docs"]
+
+    lint_runs = "\n".join(str(s.get("run") or "") for s in jobs["lint"]["steps"])
+    assert "ruff check --config pyproject.toml annolid tests scripts" in lint_runs
+    assert (
+        "ruff format --check --config pyproject.toml annolid tests scripts" in lint_runs
+    )
+    assert "uv lock --check" in lint_runs
+    assert "bash -n" in lint_runs
+
+    build_runs = "\n".join(str(s.get("run") or "") for s in jobs["build"]["steps"])
+    assert "pytest -o log_cli=false --durations=25" in build_runs
+    assert 'uv pip install ".[sam3]"' in build_runs
+    # Duplicate smoke rerun removed since those tests already run in base pytest.
+    assert "tests/test_agent_skill_precedence.py" not in build_runs
+
+
+def test_docs_quality_avoids_duplicate_feature_branch_runs() -> None:
+    data = _load_yaml(WORKFLOWS_DIR / "docs-quality.yml")
+    triggers = data.get(True) or data.get("on") or {}
+    assert triggers["push"]["branches"] == ["main"]
+    assert triggers["pull_request"]["branches"] == ["main"]
+
+
+def test_site_sync_workflow_uses_single_job_and_conditional_python_setup() -> None:
+    data = _load_yaml(WORKFLOWS_DIR / "healthonrails-site-sync.yml")
+    jobs = data["jobs"]
+    assert list(jobs.keys()) == ["deploy-site"]
+    steps = jobs["deploy-site"]["steps"]
+    setup_steps = [
+        s for s in steps if s.get("uses") == "./.github/actions/setup-uv-venv"
+    ]
+    assert len(setup_steps) >= 1
+    assert "needs_python == 'true'" in str(setup_steps[0].get("if") or "")
+
+
+def test_pytest_ini_and_conftest_fixtures_contract(qapp, isolated_home: Path) -> None:
+    parser = configparser.ConfigParser()
+    parser.read(REPO_ROOT / "pytest.ini", encoding="utf-8")
+    section = parser["pytest"]
+    addopts = section["addopts"]
+    assert "--strict-markers" in addopts
+    assert "--strict-config" in addopts
+    assert section["log_cli"].strip().lower() == "false"
+    assert "sam3:" in section["markers"]
+    assert "docs:" in section["markers"]
+
+    assert qapp is not None
+    assert isolated_home.is_dir()
+    assert Path.home() == isolated_home
+    assert os.environ["HOME"] == str(isolated_home)
+
+
+def test_optional_dependency_tests_guard_collection_with_importorskip() -> None:
+    guarded_files = [
+        ("tests/test_sam3_prompt_transaction_contract.py", "iopath"),
+        ("tests/test_label_image_overlay.py", "tifffile"),
+        ("tests/test_large_image_backend.py", "tifffile"),
+        ("tests/test_large_image_viewer_switch.py", "tifffile"),
+        ("tests/test_viewer_layer_models.py", "tifffile"),
+        ("tests/test_mask_rcnn.py", "torchvision"),
+    ]
+    for rel_path, module_name in guarded_files:
+        text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        assert f'importorskip("{module_name}' in text, (
+            f"{rel_path} should guard optional dependency '{module_name}' with pytest.importorskip"
+        )

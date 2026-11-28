@@ -6,25 +6,27 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import torch
 
-from annolid.gui.widgets.sam3_manager import Sam3Manager
-from annolid.segmentation.SAM.sam3.session import Sam3SessionManager
-from annolid.segmentation.SAM.sam3.sam3.model.sam3_base_predictor import (
+torch = pytest.importorskip("torch")
+pytest.importorskip("iopath")
+
+from annolid.gui.widgets.sam3_manager import Sam3Manager  # noqa: E402
+from annolid.segmentation.SAM.sam3.session import Sam3SessionManager  # noqa: E402
+from annolid.segmentation.SAM.sam3.sam3.model.sam3_base_predictor import (  # noqa: E402
     Sam3BasePredictor,
 )
-from annolid.segmentation.SAM.sam3.sam3.model.multiplex_mask_decoder import (
+from annolid.segmentation.SAM.sam3.sam3.model.multiplex_mask_decoder import (  # noqa: E402
     MultiplexMaskDecoder,
 )
-from annolid.segmentation.SAM.sam3.sam3.model.video_tracking_multiplex_demo import (
+from annolid.segmentation.SAM.sam3.sam3.model.video_tracking_multiplex_demo import (  # noqa: E402
     VideoTrackingMultiplexDemo,
     _safe_slice_first_dim,
 )
-from annolid.segmentation.SAM.sam3.sam3.model.sam3_multiplex_base import (
+from annolid.segmentation.SAM.sam3.sam3.model.sam3_multiplex_base import (  # noqa: E402
     _ensure_object_masks,
     _select_positive_detections,
 )
-from annolid.segmentation.SAM.sam_v2 import (
+from annolid.segmentation.SAM.sam_v2 import (  # noqa: E402
     load_manual_seed_annotations_from_video,
 )
 

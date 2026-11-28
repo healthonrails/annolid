@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 import numpy as np
-import tifffile
+import pytest
 
 from annolid.gui.large_image import (
     TIFF_SUFFIXES,
@@ -26,6 +26,8 @@ from annolid.gui.large_image import (
     sniff_large_image,
 )
 from annolid.io.large_image.base import LargeImageBackendCapabilities
+
+tifffile = pytest.importorskip("tifffile")
 
 
 def test_large_tiff_suffix_detection() -> None:
