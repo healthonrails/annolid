@@ -712,18 +712,19 @@ class InferenceProcessor:
             visual_prompts = None
 
         if self.model_type == "dinokpseg":
-            return self._run_dino_kpseg_inference(
-                source,
-                output_directory=output_directory,
-                pred_worker=pred_worker,
-                stop_event=stop_event,
-                visual_prompts=visual_prompts,
-                start_frame=start_frame,
-                end_frame=end_frame,
-                step=step,
-                skip_existing=skip_existing,
-                progress_callback=progress_callback,
-            )
+            with AnnotationStore.write_session(output_directory):
+                return self._run_dino_kpseg_inference(
+                    source,
+                    output_directory=output_directory,
+                    pred_worker=pred_worker,
+                    stop_event=stop_event,
+                    visual_prompts=visual_prompts,
+                    start_frame=start_frame,
+                    end_frame=end_frame,
+                    step=step,
+                    skip_existing=skip_existing,
+                    progress_callback=progress_callback,
+                )
 
         # For GUI-driven video inference we need stable, correct frame indices for:
         # - progress watcher (expects <folder>_000000123.json)
@@ -747,29 +748,30 @@ class InferenceProcessor:
             )
         )
         if use_cv2_loop:
-            return self._run_yolo_video_inference_cv2(
-                source,
-                output_directory=output_directory,
-                pred_worker=pred_worker,
-                stop_event=stop_event,
-                visual_prompts=visual_prompts,
-                start_frame=start_frame,
-                end_frame=end_frame,
-                step=step,
-                skip_existing=skip_existing,
-                progress_callback=progress_callback,
-                enable_tracking=enable_tracking,
-                tracker=tracker,
-                save_pose_bbox=save_pose_bbox,
-                conf=conf,
-                iou=iou,
-                imgsz=imgsz,
-                max_det=max_det,
-                device=device,
-                half=half,
-                batch_size=batch_size,
-                save_video_path=save_video_path,
-            )
+            with AnnotationStore.write_session(output_directory):
+                return self._run_yolo_video_inference_cv2(
+                    source,
+                    output_directory=output_directory,
+                    pred_worker=pred_worker,
+                    stop_event=stop_event,
+                    visual_prompts=visual_prompts,
+                    start_frame=start_frame,
+                    end_frame=end_frame,
+                    step=step,
+                    skip_existing=skip_existing,
+                    progress_callback=progress_callback,
+                    enable_tracking=enable_tracking,
+                    tracker=tracker,
+                    save_pose_bbox=save_pose_bbox,
+                    conf=conf,
+                    iou=iou,
+                    imgsz=imgsz,
+                    max_det=max_det,
+                    device=device,
+                    half=half,
+                    batch_size=batch_size,
+                    save_video_path=save_video_path,
+                )
 
         infer_kwargs = self._build_ultralytics_infer_kwargs(
             conf=conf,
@@ -813,22 +815,25 @@ class InferenceProcessor:
 
         stopped = False
         try:
-            for result in results:
-                if should_stop():
-                    stopped = True
-                    break
-                frame_shape = (result.orig_shape[0], result.orig_shape[1], 3)
-                annotations = self.extract_yolo_results(
-                    result,
-                    save_bbox=self._should_save_yolo_bbox(result, save_pose_bbox),
-                )
-                self.save_yolo_to_labelme(annotations, frame_shape, output_directory)
-                self.frame_count += 1
-                if progress_callback and total_frames:
-                    try:
-                        progress_callback(self.frame_count, total_frames)
-                    except Exception:
-                        pass
+            with AnnotationStore.write_session(output_directory):
+                for result in results:
+                    if should_stop():
+                        stopped = True
+                        break
+                    frame_shape = (result.orig_shape[0], result.orig_shape[1], 3)
+                    annotations = self.extract_yolo_results(
+                        result,
+                        save_bbox=self._should_save_yolo_bbox(result, save_pose_bbox),
+                    )
+                    self.save_yolo_to_labelme(
+                        annotations, frame_shape, output_directory
+                    )
+                    self.frame_count += 1
+                    if progress_callback and total_frames:
+                        try:
+                            progress_callback(self.frame_count, total_frames)
+                        except Exception:
+                            pass
         finally:
             try:
                 close = getattr(results, "close", None)
@@ -1299,7 +1304,7 @@ class InferenceProcessor:
             self._labelme_json_path(output_dir, frame_index=int(frame_index))
         )
         try:
-            return store.get_frame(int(frame_index)) is not None
+            return store.has_frame_fast(int(frame_index))
         except Exception:
             return False
 

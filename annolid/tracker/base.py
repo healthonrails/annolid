@@ -15,7 +15,7 @@ from annolid.annotation.keypoint_visibility import (
     set_visibility_flags,
     visibility_from_labelme_shape,
 )
-from annolid.annotation.keypoints import save_labels
+from annolid.annotation.keypoints import save_labels, save_labels_batch
 from annolid.data.videos import CV2Video
 from annolid.gui.shape import Shape
 from annolid.utils.annotation_compat import shape_to_mask
@@ -452,16 +452,11 @@ class BasePointTracker(ABC):
             resolved.append(PointQuerySpec(label=lbl, query_index=q_idx))
         return resolved
 
-    def save_frame_json(
+    def _build_point_shapes_for_frame(
         self,
-        frame_number: int,
         points: list[tuple[np.ndarray, bool]],
         description: str = "",
-    ):
-        """Save tracked points for a single frame to AnnotationStore / JSON."""
-        json_file_path = self.video_result_folder / (
-            self.video_result_folder.name + f"_{frame_number:0>{9}}.json"
-        )
+    ) -> list[Shape]:
         specs = self._resolved_specs_for_save(len(points))
         label_list: list[Shape] = []
         for spec, (coord, visible) in zip(specs, points):
@@ -496,6 +491,19 @@ class BasePointTracker(ABC):
             )
             cur_shape.points = [[float(coord_arr[0]), float(coord_arr[1])]]
             label_list.append(cur_shape)
+        return label_list
+
+    def save_frame_json(
+        self,
+        frame_number: int,
+        points: list[tuple[np.ndarray, bool]],
+        description: str = "",
+    ):
+        """Save tracked points for a single frame to AnnotationStore / JSON."""
+        json_file_path = self.video_result_folder / (
+            self.video_result_folder.name + f"_{frame_number:0>{9}}.json"
+        )
+        label_list = self._build_point_shapes_for_frame(points, description)
 
         save_labels(
             json_file_path,
@@ -515,14 +523,22 @@ class BasePointTracker(ABC):
         local_frame_indices: Optional[Iterable[int]] = None,
         description: str = "",
     ) -> str:
-        """Standardized method to persist tracks to JSON files."""
+        """Standardized method to persist tracks to AnnotationStore / JSON files."""
         # tracks: [B, T, N, 2] -> we assume B=1
         tracks_np = tracks[0].float().detach().cpu().numpy()
         num_local_frames = tracks_np.shape[0]
+        vis_np = (
+            visibility[0].detach().cpu().numpy() if visibility is not None else None
+        )
 
         if local_frame_indices is None:
             local_frame_indices = range(num_local_frames)
 
+        uses_default_save = (
+            "save_frame_json" not in getattr(self, "__dict__", {})
+            and type(self).save_frame_json is BasePointTracker.save_frame_json
+        )
+        batch_entries: list[tuple[Path, list[Shape]]] = []
         last_saved_frame = None
         for local_t in local_frame_indices:
             global_frame = chunk_start_frame + int(local_t)
@@ -535,12 +551,32 @@ class BasePointTracker(ABC):
             for point_idx in range(tracks_np.shape[1]):
                 coord = tracks_np[local_t, point_idx]
                 visible = True
-                if visibility is not None:
-                    visible = bool(visibility[0, local_t, point_idx].item())
+                if vis_np is not None:
+                    visible = bool(vis_np[local_t, point_idx])
                 points.append((coord, visible))
 
-            self.save_frame_json(global_frame, points, description)
+            if uses_default_save:
+                json_file_path = self.video_result_folder / (
+                    self.video_result_folder.name + f"_{global_frame:0>{9}}.json"
+                )
+                batch_entries.append(
+                    (
+                        json_file_path,
+                        self._build_point_shapes_for_frame(points, description),
+                    )
+                )
+            else:
+                self.save_frame_json(global_frame, points, description)
             last_saved_frame = global_frame
+
+        if batch_entries:
+            save_labels_batch(
+                batch_entries,
+                height=self.video_height,
+                width=self.video_width,
+                imagePath="",
+                persist_json=bool(getattr(self, "persist_json", False)),
+            )
 
         msg = (
             f"Saved tracks up to frame #{last_saved_frame}"

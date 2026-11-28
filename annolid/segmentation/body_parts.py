@@ -4760,7 +4760,7 @@ class InstanceBodyPartVideoProcessor:
             self.results_folder / f"{stem}_000000000.json"
         )
         if store.store_path.exists():
-            for fnum in store.iter_frames():
+            for fnum in store.iter_frame_numbers_fast():
                 idx = int(fnum)
                 if 0 <= idx < max(1, self.num_frames):
                     frames.setdefault(
@@ -4808,6 +4808,10 @@ class InstanceBodyPartVideoProcessor:
         return self.process_video_frames(*args, **kwargs)
 
     def process_video_frames(self, *args: Any, **kwargs: Any) -> str:
+        with AnnotationStore.write_session(self.results_folder):
+            return self._process_video_frames_impl(*args, **kwargs)
+
+    def _process_video_frames_impl(self, *args: Any, **kwargs: Any) -> str:
         _ = args
         if kwargs.get("stop_event") is not None:
             self._stop_event = kwargs["stop_event"]

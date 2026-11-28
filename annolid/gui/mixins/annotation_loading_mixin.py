@@ -2028,7 +2028,7 @@ class AnnotationLoadingMixin:
             return [int(frame) for frame in cached]
 
         try:
-            frames = sorted(int(frame) for frame in store.iter_frames())
+            frames = sorted(int(frame) for frame in store.iter_frame_numbers_fast())
         except Exception:
             logger.debug(
                 "Failed to index annotation store frames for %s.",

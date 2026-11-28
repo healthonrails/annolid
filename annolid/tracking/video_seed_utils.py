@@ -87,7 +87,7 @@ def find_latest_tracked_frame_before(
 ) -> Optional[Tuple[int, Path]]:
     """Find the most recent persisted frame strictly between ``min_frame`` and ``target_frame``.
 
-    Checks both the SQLite ``AnnotationStore`` sidecar (when ``persist_json=False``)
+    Checks both the NDJSON ``AnnotationStore`` sidecar (when ``persist_json=False``)
     and per-frame LabelMe JSON files on disk so resuming tracking at ``target_frame``
     maintains frame-to-frame optical flow, Cutie memory, and motion continuity instead
     of jumping directly from an old manual seed at ``min_frame``.
@@ -102,7 +102,7 @@ def find_latest_tracked_frame_before(
     try:
         store = AnnotationStore.for_frame_path(probe_json)
         if store.store_path.exists():
-            for frame_idx in store.iter_frames():
+            for frame_idx in store.iter_frame_numbers_fast():
                 idx = int(frame_idx)
                 if lower < idx < upper and (best_frame is None or idx > best_frame):
                     best_frame = idx

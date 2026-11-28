@@ -1290,9 +1290,15 @@ class FlexibleWorker(QtCore.QObject):
         self._running = False
         self._stop_pending_before_run = False
         self._stop_event = ObservableStopEvent()
+        self._annotation_store_session_dir: Optional[Path] = None
 
         # Connect the stop signal to the stop method
         self.stop_signal.connect(self._stop)
+
+    def set_annotation_store_session_dir(
+        self, session_dir: Optional[str | Path]
+    ) -> None:
+        self._annotation_store_session_dir = Path(session_dir) if session_dir else None
 
     @property
     def stop_event(self) -> threading.Event:
@@ -1317,7 +1323,14 @@ class FlexibleWorker(QtCore.QObject):
                 self._stop_event.clear()
                 kwargs = dict(self._kwargs)
                 kwargs = self._inject_cancellation_kwargs(kwargs)
-                result = self._task_function(*self._args, **kwargs)
+                session_dir = getattr(self, "_annotation_store_session_dir", None)
+                if session_dir is not None:
+                    from annolid.infrastructure import AnnotationStore
+
+                    with AnnotationStore.write_session(session_dir):
+                        result = self._task_function(*self._args, **kwargs)
+                else:
+                    result = self._task_function(*self._args, **kwargs)
         except Exception as exc:
             error = exc
         finally:

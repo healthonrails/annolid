@@ -2,9 +2,11 @@ import json
 from pathlib import Path
 from typing import Iterable, Optional
 
-from annolid.annotation.keypoints import save_labels, format_shape
-from annolid.utils.logger import logger
 import numpy as np
+
+from annolid.annotation.keypoints import format_shape, save_labels
+from annolid.utils.annotation_store import AnnotationStore, AnnotationStoreWriteSession
+from annolid.utils.logger import logger
 
 
 def _json_safe(value):
@@ -29,6 +31,8 @@ class DetectionsWriter:
 
     This utility consolidates the persistence logic used by both offline YOLO
     batch processing and realtime pipelines that need to materialize detections.
+    Supports use as a context manager to enable bounded write-behind buffering
+    and guaranteed flushing on exit.
     """
 
     def __init__(
@@ -42,14 +46,21 @@ class DetectionsWriter:
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         self.enable_annotation_store = enable_annotation_store
+        self._store: Optional[AnnotationStore] = (
+            AnnotationStore.for_frame_path(self.output_dir / "000000000.json")
+            if enable_annotation_store
+            else None
+        )
+        self._session: Optional[AnnotationStoreWriteSession] = None
         self.ndjson_path: Optional[Path] = None
+        self._ndjson_fh = None
 
         if ndjson_filename:
             self.ndjson_path = self.output_dir / ndjson_filename
             try:
                 if self.ndjson_path.exists():
                     self.ndjson_path.unlink()
-                self.ndjson_path.touch()
+                self._ndjson_fh = self.ndjson_path.open("a", encoding="utf-8")
             except OSError as exc:
                 logger.error(
                     "Unable to initialise NDJSON output at %s: %s",
@@ -57,6 +68,50 @@ class DetectionsWriter:
                     exc,
                 )
                 self.ndjson_path = None
+                self._ndjson_fh = None
+
+    def __enter__(self) -> "DetectionsWriter":
+        if self.enable_annotation_store and self._store is not None:
+            self._session = self._store.buffered_writer()
+            self._session.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        try:
+            if self._session is not None:
+                self._session.__exit__(exc_type, exc_val, exc_tb)
+                self._session = None
+        finally:
+            self.close()
+
+    def flush(self) -> None:
+        if self._session is not None:
+            self._session.flush()
+        if self._ndjson_fh is not None and not self._ndjson_fh.closed:
+            try:
+                self._ndjson_fh.flush()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        if self._session is not None:
+            try:
+                self._session.close()
+            finally:
+                self._session = None
+        if self._ndjson_fh is not None and not self._ndjson_fh.closed:
+            try:
+                self._ndjson_fh.flush()
+                self._ndjson_fh.close()
+            except OSError:
+                pass
+            self._ndjson_fh = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def write(
         self,
@@ -81,6 +136,7 @@ class DetectionsWriter:
                 width=width,
                 save_image_to_json=False,
                 persist_json=False,
+                store=self._store,
             )
 
         if self.ndjson_path is not None:
@@ -94,9 +150,14 @@ class DetectionsWriter:
                 record["frame_other_data"] = frame_other_data
             try:
                 record = _json_safe(record)
-                with self.ndjson_path.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(record, ensure_ascii=False))
-                    fh.write("\n")
+                line = (
+                    json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+                )
+                if self._ndjson_fh is None or self._ndjson_fh.closed:
+                    self._ndjson_fh = self.ndjson_path.open("a", encoding="utf-8")
+                self._ndjson_fh.write(line)
+                if self._session is None:
+                    self._ndjson_fh.flush()
             except OSError as exc:
                 logger.error(
                     "Failed to append frame %d to NDJSON file %s: %s",

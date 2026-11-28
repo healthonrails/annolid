@@ -46,6 +46,7 @@ from annolid.tracking.video_seed_utils import (
     normalize_tracking_frame_range,
     report_processor_progress,
 )
+from annolid.utils.annotation_store import AnnotationStore
 from annolid.utils.files import (
     find_manual_labeled_json_files,
     get_frame_number_from_json,
@@ -278,11 +279,12 @@ class DinoKPSEGVideoProcessor:
         if pred_worker is not None:
             self.set_pred_worker(pred_worker)
         try:
-            return self._process_video_impl(
-                start_frame=start_frame,
-                end_frame=end_frame,
-                step=step,
-            )
+            with AnnotationStore.write_session(self.video_result_folder):
+                return self._process_video_impl(
+                    start_frame=start_frame,
+                    end_frame=end_frame,
+                    step=step,
+                )
         except Exception as exc:  # pragma: no cover - top-level guard
             logger.exception("DinoKPSEG tracking failed")
             if self.config.error_hook:

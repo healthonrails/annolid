@@ -9,6 +9,7 @@ _EXPORTS = {
     "get_agent_workspace_path": "annolid.infrastructure.agent_workspace",
     "AnnotationStore": "annolid.infrastructure.persistence",
     "AnnotationStoreError": "annolid.infrastructure.persistence",
+    "AnnotationStoreWriteSession": "annolid.infrastructure.persistence",
     "atomic_write_json": "annolid.infrastructure.persistence",
     "atomic_write_text": "annolid.infrastructure.persistence",
     "EmbeddingGemma2OnnxAdapter": "annolid.infrastructure.external_apis",

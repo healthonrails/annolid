@@ -638,31 +638,34 @@ class PredictionProgressMixin:
             current_size = int(path.stat().st_size)
         except OSError:
             return existing
-        if current_size <= baseline_size:
-            return existing
-        if baseline_size < 0 or baseline_size > current_size:
+        if current_size < baseline_size or baseline_size < 0:
+            # Store was pruned, compacted, or rewritten smaller: rescan from start.
             baseline_size = 0
+            existing.clear()
+        elif current_size == baseline_size:
+            return existing
 
+        new_offset = baseline_size
         try:
-            with path.open("r", encoding="utf-8") as fh:
+            with path.open("rb") as fh:
                 fh.seek(baseline_size)
-                for raw_line in fh:
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    try:
-                        payload = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    frame = payload.get("frame")
-                    try:
-                        existing.add(int(frame))
-                    except (TypeError, ValueError):
-                        continue
+                while True:
+                    line_start = int(fh.tell())
+                    raw_line = fh.readline()
+                    if not raw_line:
+                        break
+                    if not raw_line.endswith(b"\n"):
+                        # Avoid advancing past a mid-write partial line.
+                        new_offset = line_start
+                        break
+                    new_offset = int(fh.tell())
+                    frame_num = AnnotationStore._frame_number_from_raw_bytes(raw_line)
+                    if frame_num is not None:
+                        existing.add(int(frame_num))
         except OSError:
             return existing
 
-        self._prediction_store_baseline_size = int(current_size)
+        self._prediction_store_baseline_size = int(new_offset)
         self._prediction_appended_frames = set(existing)
         return existing
 

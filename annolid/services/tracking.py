@@ -82,6 +82,14 @@ def create_segmented_cutie_executor(
     )
 
 
+def _infer_processor_store_target(processor: object) -> Optional[Path]:
+    for attr in ("video_result_folder", "results_folder", "output_folder"):
+        candidate = getattr(processor, attr, None)
+        if candidate:
+            return Path(candidate)
+    return None
+
+
 def run_tracking_video_frames(
     *,
     processor: object,
@@ -90,18 +98,22 @@ def run_tracking_video_frames(
     config: Mapping[str, Any],
 ) -> str:
     """Run tracking over a frame range via a shared service API."""
-    return processor.process_video_frames(
-        start_frame=int(start_frame),
-        end_frame=int(end_frame),
-        step=1,
-        is_cutie=True,
-        mem_every=int(config.get("mem_every", 5)),
-        point_tracking=False,
-        has_occlusion=bool(config.get("has_occlusion", True)),
-        save_video_with_color_mask=bool(
-            config.get("save_video_with_color_mask", False)
-        ),
-    )
+    from annolid.infrastructure import AnnotationStore
+
+    target = _infer_processor_store_target(processor)
+    with AnnotationStore.write_session(target):
+        return processor.process_video_frames(
+            start_frame=int(start_frame),
+            end_frame=int(end_frame),
+            step=1,
+            is_cutie=True,
+            mem_every=int(config.get("mem_every", 5)),
+            point_tracking=False,
+            has_occlusion=bool(config.get("has_occlusion", True)),
+            save_video_with_color_mask=bool(
+                config.get("save_video_with_color_mask", False)
+            ),
+        )
 
 
 def run_video_processor_frames(
@@ -113,18 +125,22 @@ def run_video_processor_frames(
     is_new_segment: bool = False,
     extra_kwargs: Optional[Mapping[str, Any]] = None,
 ) -> str:
+    from annolid.infrastructure import AnnotationStore
+
     kwargs = {
         k: v
         for k, v in dict(extra_kwargs or {}).items()
         if k not in {"start_frame", "end_frame", "is_cutie", "is_new_segment"}
     }
-    return processor.process_video_frames(
-        start_frame=int(start_frame),
-        end_frame=int(end_frame),
-        is_cutie=bool(is_cutie),
-        is_new_segment=bool(is_new_segment),
-        **kwargs,
-    )
+    target = _infer_processor_store_target(processor)
+    with AnnotationStore.write_session(target):
+        return processor.process_video_frames(
+            start_frame=int(start_frame),
+            end_frame=int(end_frame),
+            is_cutie=bool(is_cutie),
+            is_new_segment=bool(is_new_segment),
+            **kwargs,
+        )
 
 
 def has_tracking_completion_artifacts(
@@ -142,8 +158,20 @@ def has_tracking_completion_artifacts(
     if glob.glob(csv_pattern):
         return True
     last_frame = int(total_frames) - 1
+    if last_frame < 0:
+        return False
     json_filename = output_path / f"{video_name}_{last_frame:09d}.json"
-    return json_filename.exists()
+    if json_filename.exists():
+        return True
+    try:
+        from annolid.infrastructure import AnnotationStore
+
+        store = AnnotationStore.for_frame_path(json_filename)
+        if store.store_path.exists() and store.has_frame_fast(last_frame):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 __all__ = [

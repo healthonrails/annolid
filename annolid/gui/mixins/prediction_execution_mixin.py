@@ -1283,6 +1283,10 @@ class PredictionExecutionMixin:
                 watch_start_frame = int(inference_start_frame)
 
             if self.video_results_folder:
+                if hasattr(self.pred_worker, "set_annotation_store_session_dir"):
+                    self.pred_worker.set_annotation_store_session_dir(
+                        self.video_results_folder
+                    )
                 try:
                     self._setup_prediction_folder_watcher(
                         str(self.video_results_folder),

@@ -158,7 +158,7 @@ def find_tracking_gaps(video_path: str) -> dict:
                 json_directory / f"{json_directory.name}_000000000.json"
             )
             if store.store_path.is_file():
-                frame_candidates.extend(int(f) for f in store.iter_frames())
+                frame_candidates.extend(int(f) for f in store.iter_frame_numbers_fast())
         except Exception:
             pass
         if not frame_candidates:
@@ -229,9 +229,8 @@ def find_tracking_gaps(video_path: str) -> dict:
                 json_directory / f"{json_directory.name}_000000000.json"
             )
             if store.store_path.is_file():
-                for fno in store.iter_frames():
+                for fno, rec in store.iter_records().items():
                     frame_number = int(fno)
-                    rec = store.get_frame(frame_number)
                     if not isinstance(rec, dict):
                         continue
                     labels_in_frame = _extract_shape_names(rec.get("shapes", []))
@@ -336,10 +335,9 @@ def summarize_tracking_gaps(
                 from annolid.utils.annotation_store import AnnotationStore
 
                 store = AnnotationStore(store_path)
-                for fno in store.iter_frames():
+                for fno, payload in store.iter_records().items():
                     frame_idx = int(fno)
                     max_f = max(max_f, frame_idx)
-                    payload = store.get_frame(frame_idx)
                     if isinstance(payload, dict):
                         for sh in payload.get("shapes", []) or []:
                             if isinstance(sh, dict) and sh.get("label"):

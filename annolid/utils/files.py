@@ -136,7 +136,7 @@ def find_manual_labeled_json_files(folder_path):
         directory / f"{directory.name}_000000000.json"
     )
     if store.store_path.exists():
-        store_frames = sorted(store.iter_frames())
+        store_frames = sorted(store.iter_frame_numbers_fast())
         return [f"{directory.name}_{frame:09d}.json" for frame in store_frames]
 
     return manually_labeled_files
@@ -222,7 +222,7 @@ def has_frame_annotation(folder_path, frame_number: int) -> bool:
 
     try:
         store = AnnotationStore.for_frame_path(primary)
-        if store.store_path.exists() and store.get_frame(idx) is not None:
+        if store.store_path.exists() and store.has_frame_fast(idx):
             return True
     except Exception:
         return False
@@ -284,7 +284,7 @@ def count_json_files(folder_path):
     )
     if not store.store_path.exists():
         return 0
-    return len(list(store.iter_frames()))
+    return len(list(store.iter_frame_numbers_fast()))
 
 
 def find_most_recent_file(folder_path, file_ext=".json"):
@@ -312,13 +312,11 @@ def find_most_recent_file(folder_path, file_ext=".json"):
     )
     if not store.store_path.exists():
         return None
-    frames = list(store.iter_frames())
+    frames = list(store.iter_frame_numbers_fast())
     if not frames:
         return None
     latest_frame = max(frames)
     return str(directory / f"{directory.name}_{latest_frame:09d}{file_ext}")
-
-    return None
 
 
 def is_duplicate(row, ref_row, tol_coord=3, tol_motion=0.1):

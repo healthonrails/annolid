@@ -3,6 +3,7 @@
 from annolid.utils.annotation_store import (
     AnnotationStore,
     AnnotationStoreError,
+    AnnotationStoreWriteSession,
     load_labelme_json,
 )
 from annolid.utils.atomic_io import (
@@ -13,6 +14,7 @@ from annolid.utils.atomic_io import (
 __all__ = [
     "AnnotationStore",
     "AnnotationStoreError",
+    "AnnotationStoreWriteSession",
     "atomic_write_json",
     "atomic_write_text",
     "load_labelme_json",

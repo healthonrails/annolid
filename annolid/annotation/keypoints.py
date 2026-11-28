@@ -191,6 +191,149 @@ def merge_shapes(new_shapes_list, existing_shapes_list):
     return list(merged_shapes_dict.values())
 
 
+def _build_frame_store_record(
+    *,
+    frame_path: Path,
+    frame_number: int,
+    imagePath: str,
+    shapes: list,
+    height: int,
+    width: int,
+    imageData=None,
+    otherData=None,
+    save_image_to_json: bool = False,
+    flags=None,
+    caption=None,
+    merge_existing: bool = True,
+    existing_record=None,
+    store_mtime_ns: int = -1,
+):
+    existing_json = None
+    if merge_existing:
+        if existing_record is None:
+            existing_json = load_existing_json(str(frame_path)) or None
+        else:
+            # If a manual PNG+JSON pair on disk was edited after the store was
+            # last written, preserve those newer manual shapes too.
+            try:
+                if frame_path.exists() and frame_path.with_suffix(".png").exists():
+                    disk_mtime_ns = int(frame_path.stat().st_mtime_ns)
+                    if store_mtime_ns < 0 or disk_mtime_ns > store_mtime_ns:
+                        existing_json = load_existing_json(str(frame_path)) or None
+            except OSError:
+                existing_json = None
+
+    existing_shapes: list = []
+    if existing_record:
+        existing_shapes = [dict(shape) for shape in existing_record.get("shapes", [])]
+    if isinstance(existing_json, dict):
+        disk_shapes = [dict(shape) for shape in existing_json.get("shapes", [])]
+        if existing_shapes and disk_shapes:
+            existing_shapes = merge_shapes(disk_shapes, existing_shapes)
+        elif disk_shapes:
+            existing_shapes = disk_shapes
+
+    resolved_flags_source = (
+        flags
+        if flags is not None
+        else (
+            existing_record.get("flags", {})
+            if existing_record
+            else (
+                existing_json.get("flags", {})
+                if isinstance(existing_json, dict)
+                else {}
+            )
+        )
+    )
+    resolved_flags = dict(resolved_flags_source)
+    safe_flags, flags_meta = sanitize_labelme_flags_with_meta(resolved_flags)
+    resolved_flags = safe_flags
+    resolved_caption = (
+        caption
+        if caption is not None
+        else (
+            existing_record.get("caption")
+            if existing_record
+            else (
+                existing_json.get("caption")
+                if isinstance(existing_json, dict)
+                else None
+            )
+        )
+    )
+
+    merged_shapes = (
+        merge_shapes(shapes, existing_shapes) if existing_shapes else list(shapes)
+    )
+    merged_shapes = [sanitize_labelme_shape_dict(s) for s in merged_shapes]
+
+    if imageData is None and save_image_to_json:
+        imageData = LabelFile.load_image_file(imagePath)
+
+    encoded_image = None
+    if imageData is not None:
+        if isinstance(imageData, bytes):
+            encoded_image = base64.b64encode(imageData).decode("utf-8")
+        else:
+            encoded_image = imageData
+
+    base_other = dict(existing_record.get("otherData", {})) if existing_record else {}
+    if otherData:
+        base_other.update(otherData)
+    if flags_meta:
+        existing_meta = base_other.get("annolid_flags_meta")
+        if isinstance(existing_meta, dict):
+            merged_meta = dict(existing_meta)
+            merged_meta.update(flags_meta)
+            base_other["annolid_flags_meta"] = merged_meta
+        else:
+            base_other["annolid_flags_meta"] = dict(flags_meta)
+
+    record = {
+        "frame": frame_number,
+        "version": existing_record.get("version", LABELME_VERSION)
+        if existing_record
+        else LABELME_VERSION,
+        "imagePath": imagePath,
+        "imageHeight": height,
+        "imageWidth": width,
+        "shapes": merged_shapes,
+        "flags": resolved_flags,
+        "caption": resolved_caption,
+        "otherData": base_other,
+    }
+    if encoded_image is not None:
+        record["imageData"] = encoded_image
+    elif existing_record and existing_record.get("imageData") is not None:
+        record["imageData"] = existing_record.get("imageData")
+    return record
+
+
+def _write_persisted_frame_json(frame_path: Path, record: dict) -> None:
+    payload = {
+        "version": record.get("version") or LABELME_VERSION,
+        "flags": record.get("flags", {}),
+        "shapes": record.get("shapes", []),
+        "imagePath": record.get("imagePath"),
+        "imageHeight": record.get("imageHeight"),
+        "imageWidth": record.get("imageWidth"),
+    }
+    if record.get("caption") is not None:
+        payload["caption"] = record["caption"]
+    if "imageData" in record and record["imageData"] is not None:
+        payload["imageData"] = record["imageData"]
+    for key, value in (record.get("otherData") or {}).items():
+        payload[key] = value
+    atomic_write_json(
+        frame_path,
+        payload,
+        indent=None,
+        ensure_ascii=True,
+        separators=(",", ":"),
+    )
+
+
 def save_labels(
     filename,
     imagePath,
@@ -204,6 +347,7 @@ def save_labels(
     caption=None,
     persist_json=True,
     merge_existing=True,
+    store=None,
 ):
     """Save a list of labeled shapes to a JSON file.
 
@@ -220,6 +364,10 @@ def save_labels(
         persist_json (bool, optional):
         Whether to write per-frame JSON files alongside the annotation store.
         Defaults to True.
+        merge_existing (bool, optional):
+        Whether to merge with existing frame annotations. Defaults to True.
+        store (AnnotationStore, optional):
+        Optional pre-resolved AnnotationStore instance to reuse across calls.
     """
     # Check if a PNG file exists with the same name
     png_filename = os.path.splitext(filename)[0] + ".png"
@@ -276,126 +424,150 @@ def save_labels(
         )
         return
 
-    store = AnnotationStore.for_frame_path(frame_path)
-    existing_record = store.get_frame_fast(frame_number) if merge_existing else None
-    existing_json = None
-    if merge_existing and existing_record is None:
-        existing_json = load_existing_json(str(frame_path)) or None
-    existing_shapes = (
-        [dict(shape) for shape in existing_record.get("shapes", [])]
-        if existing_record
-        else (
-            [
-                dict(shape)
-                for shape in (
-                    existing_json.get("shapes", [])
-                    if isinstance(existing_json, dict)
-                    else []
-                )
-            ]
-        )
+    active_store = (
+        store if store is not None else AnnotationStore.for_frame_path(frame_path)
     )
-    resolved_flags_source = (
-        flags
-        if flags is not None
-        else (
-            existing_record.get("flags", {})
-            if existing_record
-            else (
-                existing_json.get("flags", {})
-                if isinstance(existing_json, dict)
-                else {}
-            )
-        )
+    store_mtime_ns = -1
+    if merge_existing:
+        if active_store.store_path.exists():
+            try:
+                store_mtime_ns = int(active_store.store_path.stat().st_mtime_ns)
+            except OSError:
+                store_mtime_ns = -1
+        store_mtime_ns = max(store_mtime_ns, active_store.buffered_mtime_ns())
+    existing_record = (
+        active_store.get_frame_fast(frame_number) if merge_existing else None
     )
-    resolved_flags = dict(resolved_flags_source)
-    safe_flags, flags_meta = sanitize_labelme_flags_with_meta(resolved_flags)
-    resolved_flags = safe_flags
-    resolved_caption = (
-        caption
-        if caption is not None
-        else (
-            existing_record.get("caption")
-            if existing_record
-            else (
-                existing_json.get("caption")
-                if isinstance(existing_json, dict)
-                else None
-            )
-        )
+    record = _build_frame_store_record(
+        frame_path=frame_path,
+        frame_number=frame_number,
+        imagePath=imagePath,
+        shapes=shapes,
+        height=height,
+        width=width,
+        imageData=imageData,
+        otherData=otherData,
+        save_image_to_json=save_image_to_json,
+        flags=flags,
+        caption=caption,
+        merge_existing=merge_existing,
+        existing_record=existing_record,
+        store_mtime_ns=store_mtime_ns,
     )
 
-    shapes = merge_shapes(shapes, existing_shapes)
-    shapes = [sanitize_labelme_shape_dict(s) for s in shapes]
-
-    # Load existing shapes from the JSON file and merge with new shapes
-    if imageData is None and save_image_to_json:
-        imageData = LabelFile.load_image_file(imagePath)
-
-    encoded_image = None
-    if imageData is not None:
-        if isinstance(imageData, bytes):
-            encoded_image = base64.b64encode(imageData).decode("utf-8")
-        else:
-            encoded_image = imageData
-
-    base_other = dict(existing_record.get("otherData", {})) if existing_record else {}
-    if otherData:
-        base_other.update(otherData)
-    if flags_meta:
-        existing_meta = base_other.get("annolid_flags_meta")
-        if isinstance(existing_meta, dict):
-            merged_meta = dict(existing_meta)
-            merged_meta.update(flags_meta)
-            base_other["annolid_flags_meta"] = merged_meta
-        else:
-            base_other["annolid_flags_meta"] = dict(flags_meta)
-
-    record = {
-        "frame": frame_number,
-        "version": existing_record.get("version", LABELME_VERSION)
-        if existing_record
-        else LABELME_VERSION,
-        "imagePath": imagePath,
-        "imageHeight": height,
-        "imageWidth": width,
-        "shapes": shapes,
-        "flags": resolved_flags,
-        "caption": resolved_caption,
-        "otherData": base_other,
-    }
-    if encoded_image is not None:
-        record["imageData"] = encoded_image
-    elif existing_record and existing_record.get("imageData") is not None:
-        record["imageData"] = existing_record.get("imageData")
-
-    store.append_frame(record)
+    active_store.append_frame(record)
     # Persist a full JSON payload alongside the store entry so downstream
     # consumers that load files directly continue to operate.
     if not persist_json:
         return
 
-    payload = {
-        "version": record.get("version") or LABELME_VERSION,
-        "flags": record.get("flags", {}),
-        "shapes": record.get("shapes", []),
-        "imagePath": record.get("imagePath"),
-        "imageHeight": record.get("imageHeight"),
-        "imageWidth": record.get("imageWidth"),
-    }
-    if record.get("caption") is not None:
-        payload["caption"] = record["caption"]
-    if "imageData" in record and record["imageData"] is not None:
-        payload["imageData"] = record["imageData"]
-    for key, value in (record.get("otherData") or {}).items():
-        payload[key] = value
-    atomic_write_json(
-        frame_path,
-        payload,
-        indent=None,
-        ensure_ascii=True,
-        separators=(",", ":"),
-    )
+    _write_persisted_frame_json(frame_path, record)
+
+
+def save_labels_batch(
+    frame_entries,
+    *,
+    height: int | None = None,
+    width: int | None = None,
+    imagePath: str = "",
+    save_image_to_json: bool = False,
+    persist_json: bool = False,
+    merge_existing: bool = True,
+) -> int:
+    """Persist a batch of tracked frames into AnnotationStore with one bulk append.
+
+    Each item in ``frame_entries`` is a tuple ``(filename, label_list)`` or a
+    dict containing ``filename`` and ``label_list`` (plus optional ``imagePath``,
+    ``height``, ``width``, ``flags``, ``caption``, ``otherData``).
+    """
+    normalized: list[tuple[Path, int, dict]] = []
+    fallback_items: list[dict] = []
+    for entry in frame_entries:
+        if isinstance(entry, dict):
+            item = dict(entry)
+        else:
+            fname, labels = entry
+            item = {"filename": fname, "label_list": labels}
+        frame_path = Path(item["filename"])
+        png_path = frame_path.with_suffix(".png")
+        if persist_json and png_path.exists() and frame_path.exists():
+            continue
+        frame_number = AnnotationStore.frame_number_from_path(frame_path)
+        if frame_number is None:
+            fallback_items.append(item)
+            continue
+        normalized.append((frame_path, int(frame_number), item))
+
+    saved_count = 0
+    for item in fallback_items:
+        save_labels(
+            filename=str(item["filename"]),
+            imagePath=item.get("imagePath", imagePath),
+            label_list=item["label_list"],
+            height=item.get("height", height),
+            width=item.get("width", width),
+            otherData=item.get("otherData"),
+            save_image_to_json=save_image_to_json,
+            flags=item.get("flags"),
+            caption=item.get("caption"),
+            persist_json=persist_json,
+            merge_existing=merge_existing,
+        )
+        saved_count += 1
+
+    if not normalized:
+        return saved_count
+
+    grouped: dict[Path, list[tuple[Path, int, dict]]] = {}
+    for frame_path, frame_number, item in normalized:
+        store_path = AnnotationStore._derive_store_path(frame_path)
+        grouped.setdefault(store_path, []).append((frame_path, frame_number, item))
+
+    for store_path, group in grouped.items():
+        store = AnnotationStore(store_path)
+        store_mtime_ns = -1
+        existing_map: dict[int, dict] = {}
+        if merge_existing:
+            if store.store_path.exists():
+                try:
+                    store_mtime_ns = int(store.store_path.stat().st_mtime_ns)
+                except OSError:
+                    store_mtime_ns = -1
+            store_mtime_ns = max(store_mtime_ns, store.buffered_mtime_ns())
+            if store.store_path.exists() or store_mtime_ns >= 0:
+                existing_map = store.get_frames_fast(
+                    frame_num for _, frame_num, _ in group
+                )
+
+        records_to_append: list[dict] = []
+        json_writes: list[tuple[Path, dict]] = []
+        for frame_path, frame_number, item in group:
+            shapes = [format_shape(shape) for shape in item["label_list"]]
+            record = _build_frame_store_record(
+                frame_path=frame_path,
+                frame_number=frame_number,
+                imagePath=item.get("imagePath", imagePath),
+                shapes=shapes,
+                height=item.get("height", height),
+                width=item.get("width", width),
+                otherData=item.get("otherData"),
+                save_image_to_json=save_image_to_json,
+                flags=item.get("flags"),
+                caption=item.get("caption"),
+                merge_existing=merge_existing,
+                existing_record=existing_map.get(frame_number),
+                store_mtime_ns=store_mtime_ns,
+            )
+            existing_map[frame_number] = record
+            records_to_append.append(record)
+            if persist_json:
+                json_writes.append((frame_path, record))
+
+        saved_count += store.append_frames(records_to_append)
+        for frame_path, record in json_writes:
+            _write_persisted_frame_json(frame_path, record)
+
+    return saved_count
 
 
 def to_labelme(img_folder, anno_file, multiple_animals=True):

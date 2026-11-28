@@ -24,6 +24,7 @@ from annolid.utils.zone_shapes import is_zone_shape_payload
 from annolid.utils.annotation_store import (
     AnnotationStore,
     AnnotationStoreError,
+    _record_to_labelme_payload,
     load_labelme_json,
 )
 from annolid.utils.logger import logger
@@ -114,7 +115,7 @@ def _collect_annotation_files(
     if store.store_path.exists():
         store_files = [
             f"{json_folder_path.name}_{frame:09d}.json"
-            for frame in sorted(store.iter_frames())
+            for frame in sorted(store.iter_frame_numbers_fast())
         ]
         json_files = sorted(set(json_files) | set(store_files))
     if max_valid_frame is not None:
@@ -463,6 +464,18 @@ def convert_json_to_csv(
             csv_writer = csv.writer(csv_output)
             csv_writer.writerow(csv_header)
 
+        # Preload deduplicated AnnotationStore records once to avoid O(N)
+        # per-frame FileNotFoundError + file seek cycles on persist_json=False runs.
+        store_records: dict[int, dict] = {}
+        try:
+            active_store = AnnotationStore.for_frame_path(
+                json_folder_path / f"{json_folder_path.name}_000000000.json"
+            )
+            if active_store.store_path.exists():
+                store_records = active_store.iter_records()
+        except Exception:
+            store_records = {}
+
         total_files = len(json_files)
         num_processed_files = 0
         for json_file in tqdm(json_files, desc="Converting JSON files", unit="files"):
@@ -470,7 +483,19 @@ def convert_json_to_csv(
                 stopped = True
                 break
             json_path = os.path.join(json_folder, json_file)
-            data = read_json_file(json_path)
+            if os.path.exists(json_path):
+                data = read_json_file(json_path)
+            else:
+                inferred_frame = _extract_frame_number_from_json_name(json_file)
+                cached_rec = (
+                    store_records.get(inferred_frame)
+                    if inferred_frame is not None
+                    else None
+                )
+                if isinstance(cached_rec, dict):
+                    data = _record_to_labelme_payload(cached_rec)
+                else:
+                    data = read_json_file(json_path)
             if not data:
                 num_processed_files += 1
                 progress = int((num_processed_files / total_files) * 100)
