@@ -223,6 +223,7 @@ def describe_agent_tool_pool(
             google_drive_enabled=bool(cfg.tools.google_drive_enabled),
             google_colab_cfg=getattr(cfg.tools, "google_colab", None),
             box_cfg=cfg.tools.box,
+            external_agents_cfg=getattr(cfg.tools, "external_agents", None),
             mcp_servers=cfg.tools.mcp_servers,
             stack=None,
         )

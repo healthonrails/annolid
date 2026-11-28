@@ -126,6 +126,67 @@ SIM2REAL_TOOL_NAMES: frozenset[str] = frozenset(
         "annolid_train_start",
     }
 )
+DELEGATION_EXPLICIT_TOKENS: frozenset[str] = frozenset(
+    {
+        "codex",
+        "codex_cli",
+        "antigravity",
+        "agy",
+        "claude_code",
+        "gemini_cli",
+        "opencode",
+        "delegate",
+        "delegated",
+        "delegating",
+        "delegation",
+        "handoff",
+        "coding_session",
+        "delegate_to_agent",
+    }
+)
+DELEGATION_AGENT_NAME_TOKENS: frozenset[str] = frozenset(
+    {
+        "claude",
+        "gemini",
+    }
+)
+DELEGATION_ACTION_TOKENS: frozenset[str] = frozenset(
+    {
+        "agent",
+        "agents",
+        "ask",
+        "assign",
+        "cli",
+        "code",
+        "coding",
+        "debug",
+        "edit",
+        "external",
+        "fix",
+        "implement",
+        "patch",
+        "refactor",
+        "review",
+        "run",
+        "send",
+        "session",
+        "spawn",
+        "task",
+        "write",
+    }
+)
+DELEGATION_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "delegate_to_agent",
+        "coding_session_start",
+        "coding_session_send",
+        "coding_session_poll",
+        "coding_session_list",
+        "coding_session_abort",
+        "coding_session_close",
+        "spawn",
+    }
+)
 VCS_INTENT_TOKENS: frozenset[str] = frozenset(
     {
         "git",
@@ -254,6 +315,7 @@ DEFAULT_TOOL_PRIORITY: tuple[str, ...] = (
     "gui_run_ai_text_segmentation",
     "gui_track_next_frames",
     "gui_context",
+    "delegate_to_agent",
     "run_swarm",
     "read_file",
     "list_dir",
@@ -290,7 +352,37 @@ COMPANION_TOOLS: Mapping[str, tuple[str, ...]] = {
         "gui_context",
         "read_file",
     ),
+    "delegate_to_agent": (
+        "read_file",
+        "git_status",
+        "git_diff",
+        "coding_session_poll",
+    ),
+    "coding_session_start": (
+        "coding_session_poll",
+        "coding_session_send",
+        "coding_session_close",
+        "read_file",
+    ),
+    "coding_session_poll": (
+        "coding_session_send",
+        "coding_session_abort",
+        "coding_session_close",
+    ),
 }
+
+
+def _has_delegation_intent(query_tokens: Sequence[str]) -> bool:
+    token_set = set(query_tokens)
+    if DELEGATION_EXPLICIT_TOKENS.intersection(token_set):
+        return True
+    if any(tok.startswith("code_") for tok in token_set):
+        return True
+    if DELEGATION_AGENT_NAME_TOKENS.intersection(
+        token_set
+    ) and DELEGATION_ACTION_TOKENS.intersection(token_set):
+        return True
+    return False
 
 
 def _has_sim2real_intent(query_tokens: Sequence[str]) -> bool:
@@ -600,9 +692,18 @@ def select_relevant_tool_definitions(
     scored: List[tuple[int, Dict[str, Any]]] = []
     entries = list(tool_index) or compile_tool_index(tools)
     sim2real_intent = _has_sim2real_intent(query_tokens)
+    delegation_intent = _has_delegation_intent(query_tokens)
     web_intent = bool(WEB_INTENT_TOKENS.intersection(query_tokens))
     if sim2real_intent and not _EXPLICIT_WEB_INTENT_TOKENS.intersection(query_tokens):
         # Do not let "3d" in a 3D mouse simulation/training request trigger web-browser priority.
+        web_intent = False
+    if delegation_intent and not (
+        set(LIVE_WEB_INTENT_TOKENS).intersection(query_tokens)
+        or {"web", "website", "url", "browser", "online", "internet"}.intersection(
+            query_tokens
+        )
+    ):
+        # Do not let generic "search" in a delegation prompt pull browser tools ahead of delegate_to_agent.
         web_intent = False
     fast_web_data_intent = has_fast_web_data_intent(query_tokens)
     weather_intent = bool(WEATHER_INTENT_TOKENS.intersection(query_tokens))
@@ -619,6 +720,13 @@ def select_relevant_tool_definitions(
             score += 6
         elif entry.name in companion_boost_names:
             score += 4
+        if delegation_intent:
+            if entry.name == "delegate_to_agent":
+                score += 32
+            elif entry.name.startswith("coding_session_"):
+                score += 14
+            elif entry.name in DELEGATION_TOOL_NAMES:
+                score += 8
         if sim2real_intent:
             if entry.name == "sim2real_workflow":
                 score += 28
@@ -684,6 +792,22 @@ def select_relevant_tool_definitions(
             elif len(selected) < max_tools:
                 selected.append(read_file_schema)
                 selected_names.add("read_file")
+    if delegation_intent and "delegate_to_agent" not in selected_names:
+        delegate_schema = next(
+            (
+                schema
+                for schema in tools
+                if str((schema.get("function") or {}).get("name") or "")
+                == "delegate_to_agent"
+            ),
+            None,
+        )
+        if delegate_schema is not None:
+            if len(selected) < max_tools:
+                selected.insert(0, delegate_schema)
+            elif selected:
+                selected[-1] = delegate_schema
+            selected_names.add("delegate_to_agent")
     if sim2real_intent and "sim2real_workflow" not in selected_names:
         sim2real_schema = next(
             (
@@ -750,6 +874,10 @@ __all__ = [
     "COMPANION_TOOLS",
     "DEFAULT_TOOL_PRIORITY",
     "DEFAULT_TOOL_SELECTION_MAX",
+    "DELEGATION_ACTION_TOKENS",
+    "DELEGATION_AGENT_NAME_TOKENS",
+    "DELEGATION_EXPLICIT_TOKENS",
+    "DELEGATION_TOOL_NAMES",
     "SIM2REAL_EXPLICIT_TOKENS",
     "SIM2REAL_SIM_TOKENS",
     "SIM2REAL_TOOL_NAMES",

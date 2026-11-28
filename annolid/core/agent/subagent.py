@@ -8,6 +8,10 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Optional, Sequence
 
 from .acp import ACPRuntimeManager
+from .external_agents import (
+    canonicalize_external_agent_name,
+    default_model_for_external_agent,
+)
 from .loop import AgentLoop
 from .workspace_paths import WorkspacePathError, resolve_workspace_dir
 from annolid.services.behavior_agent.subagents import (
@@ -383,8 +387,12 @@ class RuntimeSessionRouter:
                 )
             except WorkspacePathError as exc:
                 return f"Error: {exc}"
-            resolved_provider = str(provider or "codex_cli").strip().lower()
-            resolved_model = str(model or "codex-cli/gpt-5.1-codex").strip()
+            resolved_provider = canonicalize_external_agent_name(
+                provider or "codex_cli"
+            )
+            resolved_model = str(
+                model or ""
+            ).strip() or default_model_for_external_agent(resolved_provider)
             return await self._acp_manager.start(
                 task=task,
                 label=label,
@@ -472,6 +480,7 @@ async def build_subagent_tools_registry(
         "draft_paper_swarm",
         "message",
         "cron",
+        "delegate_to_agent",
         "coding_session_start",
         "coding_session_send",
         "coding_session_poll",

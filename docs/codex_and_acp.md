@@ -126,10 +126,62 @@ What that means in practice:
 - keep it open across prompts,
 - queue follow-up requests into the same session,
 - cancel the active turn without destroying the whole session,
-- run in either `read-only` or `workspace-write` Codex CLI sandbox mode,
+- run in either `read-only` or `workspace-write` sandbox mode,
 - expose the session over stdio for IDE integrations.
 
 This is different from one-shot provider chat. ACP is for ongoing coding work.
+
+## Delegating Tasks from Annolid Bot (`delegate_to_agent`)
+
+Annolid Bot can delegate coding, review, debugging, and research tasks to external coding agents installed on your machine via the unified `delegate_to_agent` tool (and the compatible `coding_session_*` tools).
+
+### Supported External Agents
+
+| Canonical Name | Aliases | Runtime Transport | Resume Support |
+| --- | --- | --- | --- |
+| `codex_cli` | `codex`, `codex-cli` | Local `codex exec` / `codex exec resume` | Yes (persisted thread IDs) |
+| `antigravity` | `agy`, `google_antigravity` | Headless `agy -p --output-format json --add-dir <workspace>` (or local loopback `ConversationService` `CreateConversation` + `GetConversation` run-state polling when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are set) | Per-session history context |
+| `claude_code` | `claude`, `claude-code` | Headless `claude -p --output-format json --resume <id>` | Yes (persisted session IDs) |
+| `gemini_cli` | `gemini`, `gemini-cli` | Headless `gemini -p --output-format json` (`--sandbox` for `read-only`, `--approval-mode auto_edit` for `workspace-write`) | Per-session history context |
+| `opencode` | `open-code`, `opencode_cli` | Headless `opencode run --format json` | Per-session history context |
+| Custom CLI | Configured under `tools.external_agents.<name>` | User-defined `cli_path` and `args_template` (`shell=False`) | Optional |
+
+### Typical Bot Usage
+
+- **Discover available agents:** ask Annolid Bot *"Which external coding agents are available?"* → calls `delegate_to_agent(action="list_agents")`.
+- **Inline delegation (wait for result):** ask *"Delegate a read-only code review of `parser.py` to Antigravity"* → calls `delegate_to_agent(action="run", agent="antigravity", task=..., files=["parser.py"], sandbox="read-only", wait=true)`.
+- **Background multi-turn delegation:** ask *"Ask Codex to refactor the dataset loader and keep the session open"* → calls `delegate_to_agent(action="run", agent="codex", sandbox="workspace-write", wait=false)` followed by `poll`, `send`, `abort`, or `close`.
+- **Auto-select agent:** pass `agent="auto"` to select the first installed external agent automatically.
+
+### Configuring Custom External Agents
+
+You can override executable paths, default models, extra flags, or register custom CLI delegates in `~/.annolid/agent_config.json` under `tools.external_agents`:
+
+```json
+{
+  "tools": {
+    "external_agents": {
+      "antigravity": {
+        "cli_path": "/usr/local/bin/agy",
+        "default_model": "gemini-3-pro",
+        "extra_args": []
+      },
+      "my_cli_agent": {
+        "cli_path": "/usr/local/bin/my-agent",
+        "args_template": ["--prompt", "{prompt}", "--cwd", "{workspace}", "--mode", "{sandbox}"],
+        "enabled": true
+      }
+    }
+  }
+}
+```
+
+### Security & Sandbox Boundaries
+
+- **Strict agent allowlist:** only built-in external agents (`antigravity`, `codex_cli`, `claude_code`, `gemini_cli`, `opencode`) or custom agents explicitly declared under `tools.external_agents` can be invoked. Unconfigured arbitrary binary names are rejected.
+- **Read-only by default (fail-closed):** `delegate_to_agent` and `coding_session_start` accept only `read-only` (default) or `workspace-write`, rejecting other sandbox values. Any non-`read-only` sandbox is classified as a mutating action requiring explicit approval when operator confirmation is active.
+- **Workspace isolation:** delegated workspaces and attached `files` (capped at 32 per turn) are validated against the bot's workspace / `allowed_read_roots`, and every `poll`/`send`/`list`/`abort`/`close` call is scoped to sessions within those roots.
+- **No shell interpolation & version-drift resilience:** external CLIs are invoked directly via resolved argv (`shell=False`), output is byte-capped, unrecognized cosmetic formatting flags are retried cleanly without weakening sandbox flags, and Antigravity's `ConversationService` fallback accepts loopback addresses only (`127.0.0.1`, `localhost`, `::1`) without proxying.
 
 ### What Annolid Stores for ACP Sessions
 

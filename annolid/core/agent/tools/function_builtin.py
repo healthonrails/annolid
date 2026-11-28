@@ -62,6 +62,7 @@ from .coding_harness import (
     CodingSessionPollTool,
     CodingSessionSendTool,
     CodingSessionStartTool,
+    DelegateToAgentTool,
 )
 from .filesystem import (
     EditFileTool,
@@ -194,6 +195,7 @@ __all__ = [
     "CodingSessionListTool",
     "CodingSessionAbortTool",
     "CodingSessionCloseTool",
+    "DelegateToAgentTool",
     "AdminSkillsRefreshTool",
     "AdminMemoryFlushTool",
     "AdminEvalRunTool",

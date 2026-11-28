@@ -76,6 +76,7 @@ from .coding_harness import (
     CodingSessionPollTool,
     CodingSessionSendTool,
     CodingSessionStartTool,
+    DelegateToAgentTool,
 )
 from .automation_scheduler import AutomationSchedulerTool
 from .analytics_reporting import (
@@ -155,6 +156,7 @@ async def register_nanobot_style_tools(
     google_drive_enabled: bool = False,
     google_colab_cfg: "GoogleColabConfig | None" = None,
     box_cfg: BoxToolConfig | None = None,
+    external_agents_cfg: dict[str, Any] | None = None,
     task_scheduler: "TaskScheduler | None" = None,
     default_videos_provider: Callable[[], Sequence[str]] | None = None,
     ignored_tools: Sequence[str] = (),
@@ -316,12 +318,45 @@ async def register_nanobot_style_tools(
         )
     )
     register_tool(CameraSnapshotTool(allowed_dir=allowed_dir))
-    register_tool(CodingSessionStartTool(workspace=allowed_dir))
-    register_tool(CodingSessionSendTool())
-    register_tool(CodingSessionPollTool())
-    register_tool(CodingSessionListTool())
-    register_tool(CodingSessionAbortTool())
-    register_tool(CodingSessionCloseTool())
+    register_tool(
+        DelegateToAgentTool(
+            workspace=allowed_dir,
+            allowed_read_roots=allowed_read_roots,
+            external_agents_cfg=external_agents_cfg,
+        )
+    )
+    register_tool(
+        CodingSessionStartTool(
+            workspace=allowed_dir,
+            allowed_read_roots=allowed_read_roots,
+            external_agents_cfg=external_agents_cfg,
+        )
+    )
+    register_tool(
+        CodingSessionSendTool(
+            workspace=allowed_dir, allowed_read_roots=allowed_read_roots
+        )
+    )
+    register_tool(
+        CodingSessionPollTool(
+            workspace=allowed_dir, allowed_read_roots=allowed_read_roots
+        )
+    )
+    register_tool(
+        CodingSessionListTool(
+            workspace=allowed_dir, allowed_read_roots=allowed_read_roots
+        )
+    )
+    register_tool(
+        CodingSessionAbortTool(
+            workspace=allowed_dir, allowed_read_roots=allowed_read_roots
+        )
+    )
+    register_tool(
+        CodingSessionCloseTool(
+            workspace=allowed_dir, allowed_read_roots=allowed_read_roots
+        )
+    )
     register_tool(
         AnnolidRunTool(
             allowed_dir=allowed_dir,

@@ -302,8 +302,7 @@ class ACPStdioBridge:
                 label=self._optional_text(normalized_params.get("label")),
                 provider=self._optional_text(normalized_params.get("provider"))
                 or "codex_cli",
-                model=self._optional_text(normalized_params.get("model"))
-                or "codex-cli/gpt-5.1-codex",
+                model=self._optional_text(normalized_params.get("model")) or None,
                 workspace=workspace,
                 sandbox=self._optional_text(normalized_params.get("sandbox"))
                 or "read-only",
@@ -527,7 +526,7 @@ class ACPStdioBridge:
         harness = await self._manager.create_session(
             label=label,
             provider=self._optional_text(params.get("provider")) or "codex_cli",
-            model=self._optional_text(params.get("model")) or "codex-cli/gpt-5.1-codex",
+            model=self._optional_text(params.get("model")) or None,
             workspace=cwd,
             sandbox=self._optional_text(params.get("sandbox")) or "read-only",
             origin_channel="acp-stdio",

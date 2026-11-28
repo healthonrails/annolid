@@ -171,6 +171,13 @@ TOOL_PROFILE_BASE: Mapping[str, Set[str] | None] = {
         "clawhub_install_skill",
         "sim2real_workflow",
         "google_colab",
+        "delegate_to_agent",
+        "coding_session_start",
+        "coding_session_send",
+        "coding_session_poll",
+        "coding_session_list",
+        "coding_session_abort",
+        "coding_session_close",
         *_CAPABILITY_GUI,
         *_CAPABILITY_REALTIME,
         *_CAPABILITY_EMAIL,
@@ -353,6 +360,20 @@ TOOL_GROUPS: Mapping[str, Set[str]] = {
         "gui_save_citation",
         "gui_verify_citations",
     },
+    "group:delegation": {
+        "delegate_to_agent",
+        "coding_session_start",
+        "coding_session_send",
+        "coding_session_poll",
+        "coding_session_list",
+        "coding_session_abort",
+        "coding_session_close",
+        "spawn",
+        "spawn_behavior_subagent",
+        "list_tasks",
+        "cancel_task",
+        "run_swarm",
+    },
     "group:coding": {
         *_CAPABILITY_FILESYSTEM,
         "git_status",
@@ -365,6 +386,13 @@ TOOL_GROUPS: Mapping[str, Set[str]] = {
         "exec",
         "exec_start",
         "exec_process",
+        "delegate_to_agent",
+        "coding_session_start",
+        "coding_session_send",
+        "coding_session_poll",
+        "coding_session_list",
+        "coding_session_abort",
+        "coding_session_close",
     },
 }
 
@@ -418,6 +446,22 @@ def classify_destructive_tool_call(
     if canonical in {"annolid_run", "annolid_dataset_prepare", "annolid_train_start"}:
         if bool(args.get("allow_mutation", False)):
             return "Run a mutating Annolid workflow command"
+        return None
+    if canonical == "delegate_to_agent":
+        action = str(args.get("action") or "run").strip().lower()
+        sandbox = str(args.get("sandbox") or "read-only").strip().lower()
+        if action in {"", "run"} and sandbox not in {
+            "",
+            "read-only",
+            "read_only",
+            "readonly",
+        }:
+            return "Delegate a task to an external coding agent with workspace write access"
+        return None
+    if canonical == "coding_session_start":
+        sandbox = str(args.get("sandbox") or "read-only").strip().lower()
+        if sandbox not in {"", "read-only", "read_only", "readonly"}:
+            return "Start an external coding agent session with workspace write access"
         return None
     return None
 

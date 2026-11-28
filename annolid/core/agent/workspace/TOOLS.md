@@ -51,5 +51,5 @@ Concise routing guide for the Annolid agent tool stack (exact JSON parameter sch
 
 ## Delegation, Swarms, Coding & Scheduling
 
-- Delegation: `message`, `spawn`, `spawn_behavior_subagent`, `list_tasks`, `cancel_task`, `run_swarm`, `coding_session_*` (`start`, `send`, `poll`, `list`, `abort`, `close`)
+- Delegation: `delegate_to_agent` (`list_agents`, `run`, `send`, `poll`, `list_sessions`, `abort`, `close` — Codex, Antigravity/`agy`, Claude Code, Gemini CLI, OpenCode), `coding_session_*` (`start`, `send`, `poll`, `list`, `abort`, `close`), `message`, `spawn`, `spawn_behavior_subagent`, `list_tasks`, `cancel_task`, `run_swarm`
 - Scheduling: `cron` (`add`, `list`, `remove`, `enable`, `disable`, `run`, `status`, `check`, `cancel`; supports direct scheduled emails via `email_to`/`email_subject`/`email_content`) and `automation_schedule` (repeating automations such as `camera_check`).

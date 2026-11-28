@@ -9,7 +9,12 @@ from pathlib import Path
 from threading import Event as ThreadEvent
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
-from annolid.core.agent.providers.background_chat import run_codex_cli_chat
+from annolid.core.agent.external_agents import (
+    canonicalize_external_agent_name,
+    default_model_for_external_agent,
+    pick_default_external_agent,
+    run_external_agent_turn,
+)
 from annolid.core.agent.providers.codex_cli_provider import DEFAULT_CODEX_CLI_SANDBOX
 from annolid.core.agent.session_manager import AgentSessionManager
 from annolid.utils.llm_settings import default_settings
@@ -42,10 +47,12 @@ class CodingHarnessSession:
     worker_task: Optional[asyncio.Task[None]] = None
     close_requested: bool = False
     active_cancel_event: Optional[ThreadEvent] = None
+    external_agents: Dict[str, Any] = field(default_factory=dict)
+    turn_timeout_s: float = 600.0
 
 
 class CodingHarnessManager:
-    """ACP-style long-lived coding sessions backed by resumable Codex CLI turns."""
+    """ACP-style long-lived coding sessions backed by external CLI agents (Codex, Antigravity, Claude Code, Gemini CLI, OpenCode)."""
 
     def __init__(
         self,
@@ -57,7 +64,7 @@ class CodingHarnessManager:
     ) -> None:
         self._session_manager = session_manager or AgentSessionManager()
         self._announce_callback = announce_callback
-        self._invoke_turn = invoke_turn or run_codex_cli_chat
+        self._invoke_turn = invoke_turn or run_external_agent_turn
         self._settings = settings or default_settings()
         self._sessions: Dict[str, CodingHarnessSession] = {}
         self._lock = asyncio.Lock()
@@ -69,17 +76,47 @@ class CodingHarnessManager:
         self._announce_callback = callback
         return previous
 
+    def _custom_external_configs(self) -> Dict[str, Any]:
+        raw = self._settings.get("external_agents")
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def _resolve_provider_and_model(
+        self,
+        provider: str,
+        model: Optional[str],
+        *,
+        external_agents_override: Optional[Dict[str, Any]] = None,
+    ) -> tuple[str, str]:
+        custom_configs = dict(self._custom_external_configs())
+        if external_agents_override:
+            custom_configs.update(external_agents_override)
+        canonical = canonicalize_external_agent_name(
+            provider or "codex_cli", custom_configs=custom_configs
+        )
+        if canonical == "auto":
+            picked = pick_default_external_agent(custom_configs=custom_configs)
+            if picked is not None:
+                canonical = str(picked["name"])
+        resolved_model = str(model or "").strip()
+        if not resolved_model:
+            resolved_model = default_model_for_external_agent(
+                canonical, custom_configs=custom_configs
+            )
+        return canonical, resolved_model
+
     async def start_session(
         self,
         *,
         task: str,
         label: Optional[str] = None,
         provider: str = "codex_cli",
-        model: str = "codex-cli/gpt-5.1-codex",
+        model: Optional[str] = None,
         workspace: str = "",
         sandbox: str = DEFAULT_CODEX_CLI_SANDBOX,
         origin_channel: str = "cli",
         origin_chat_id: str = "direct",
+        external_agents: Optional[Dict[str, Any]] = None,
+        turn_timeout_s: Optional[float] = None,
     ) -> CodingHarnessSession:
         prompt = str(task or "").strip()
         if not prompt:
@@ -93,6 +130,8 @@ class CodingHarnessManager:
             sandbox=sandbox,
             origin_channel=origin_channel,
             origin_chat_id=origin_chat_id,
+            external_agents=external_agents,
+            turn_timeout_s=turn_timeout_s,
         )
         meta.pending_messages += 1
         meta.updated_at = _now_iso()
@@ -105,26 +144,40 @@ class CodingHarnessManager:
         *,
         label: Optional[str] = None,
         provider: str = "codex_cli",
-        model: str = "codex-cli/gpt-5.1-codex",
+        model: Optional[str] = None,
         workspace: str = "",
         sandbox: str = DEFAULT_CODEX_CLI_SANDBOX,
         origin_channel: str = "cli",
         origin_chat_id: str = "direct",
+        external_agents: Optional[Dict[str, Any]] = None,
+        turn_timeout_s: Optional[float] = None,
     ) -> CodingHarnessSession:
         workspace_path = str(Path(workspace or ".").expanduser().resolve())
         session_id = f"code_{uuid.uuid4().hex[:8]}"
         display_label = str(label or "ACP Session").strip() or "ACP Session"
+        resolved_provider, resolved_model = self._resolve_provider_and_model(
+            provider,
+            model,
+            external_agents_override=external_agents,
+        )
+        resolved_timeout = (
+            max(10.0, min(3600.0, float(turn_timeout_s)))
+            if turn_timeout_s is not None and float(turn_timeout_s) > 0
+            else 600.0
+        )
         meta = CodingHarnessSession(
             session_id=session_id,
             label=display_label,
-            provider=str(provider or "codex_cli").strip().lower(),
-            model=str(model or "codex-cli/gpt-5.1-codex").strip(),
+            provider=resolved_provider,
+            model=resolved_model,
             workspace=workspace_path,
             sandbox=_normalize_coding_sandbox(sandbox),
             origin_channel=origin_channel,
             origin_chat_id=origin_chat_id,
             status="idle",
             pending_messages=0,
+            external_agents=dict(external_agents or {}),
+            turn_timeout_s=resolved_timeout,
         )
         meta.worker_task = asyncio.create_task(self._run_session(meta))
         async with self._lock:
@@ -138,11 +191,12 @@ class CodingHarnessManager:
         task: str,
         label: Optional[str] = None,
         provider: str = "codex_cli",
-        model: str = "codex-cli/gpt-5.1-codex",
+        model: Optional[str] = None,
         workspace: str = "",
         sandbox: str = DEFAULT_CODEX_CLI_SANDBOX,
         origin_channel: str = "cli",
         origin_chat_id: str = "direct",
+        external_agents: Optional[Dict[str, Any]] = None,
     ) -> str:
         try:
             meta = await self.start_session(
@@ -154,6 +208,7 @@ class CodingHarnessManager:
                 sandbox=sandbox,
                 origin_channel=origin_channel,
                 origin_chat_id=origin_chat_id,
+                external_agents=external_agents,
             )
         except ValueError as exc:
             return f"Error: {exc}"
@@ -161,6 +216,37 @@ class CodingHarnessManager:
             f"Coding harness [{meta.label}] started (id: {meta.session_id}, "
             f"provider: {meta.provider}, sandbox: {meta.sandbox})."
         )
+
+    async def wait_for_turn(
+        self,
+        session_id: str,
+        *,
+        min_turns: int = 1,
+        timeout_s: float = 300.0,
+    ) -> Dict[str, Any]:
+        """Wait until a coding harness session finishes the active turn or hits timeout."""
+        deadline = asyncio.get_running_loop().time() + max(0.5, float(timeout_s))
+        while True:
+            meta = self.get_session(session_id)
+            if meta is None:
+                return {
+                    "ok": False,
+                    "error": "session_not_found",
+                    "session_id": session_id,
+                }
+            if meta.status == "error" and meta.pending_messages == 0:
+                return await self.poll(session_id, tail_messages=6)
+            if (
+                meta.status in {"idle", "closed"}
+                and meta.pending_messages == 0
+                and meta.turn_count >= int(min_turns)
+            ):
+                return await self.poll(session_id, tail_messages=6)
+            if asyncio.get_running_loop().time() >= deadline:
+                payload = await self.poll(session_id, tail_messages=6)
+                payload["timed_out"] = True
+                return payload
+            await asyncio.sleep(0.05)
 
     async def send_message(self, session_id: str, message: str) -> bool:
         msg = str(message or "").strip()
@@ -254,9 +340,15 @@ class CodingHarnessManager:
 
             try:
                 turn_settings = dict(self._settings)
+                merged_external_agents = dict(self._custom_external_configs())
+                if meta.external_agents:
+                    merged_external_agents.update(meta.external_agents)
+                if merged_external_agents:
+                    turn_settings["external_agents"] = merged_external_agents
                 provider_block = dict(turn_settings.get(meta.provider, {}) or {})
                 if isinstance(provider_block, dict):
                     provider_block["sandbox"] = meta.sandbox
+                    provider_block["workdir"] = meta.workspace
                     turn_settings[meta.provider] = provider_block
                 invoke_kwargs = {
                     "prompt": message,
@@ -269,7 +361,7 @@ class CodingHarnessManager:
                     ),
                     "session_id": self._provider_session_id(meta.session_id),
                     "runtime": "acp",
-                    "timeout_s": 600.0,
+                    "timeout_s": float(meta.turn_timeout_s or 600.0),
                     "max_tokens": 4096,
                 }
                 try:
@@ -283,6 +375,12 @@ class CodingHarnessManager:
                         for param in signature.parameters.values()
                     )
                 )
+                if (
+                    signature is None
+                    or "workdir" in signature.parameters
+                    or accepts_kwargs
+                ):
+                    invoke_kwargs["workdir"] = meta.workspace
                 if (
                     signature is None
                     or "cancel_event" in signature.parameters

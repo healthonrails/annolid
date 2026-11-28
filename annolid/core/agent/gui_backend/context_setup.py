@@ -108,6 +108,7 @@ async def prepare_context_tools(
             getattr(agent_cfg.tools, "google_drive_enabled", False)
         )
         google_colab_cfg = getattr(agent_cfg.tools, "google_colab", None)
+        external_agents_cfg = getattr(agent_cfg.tools, "external_agents", None)
         await register_nanobot_style_tools(
             tools,
             allowed_dir=workspace,
@@ -123,6 +124,7 @@ async def prepare_context_tools(
             google_drive_enabled=google_drive_enabled,
             google_colab_cfg=google_colab_cfg,
             box_cfg=box_cfg,
+            external_agents_cfg=external_agents_cfg,
             default_videos_provider=default_videos_provider,
         )
         register_gui_tools(tools)

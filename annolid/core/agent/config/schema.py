@@ -830,6 +830,57 @@ class GoogleColabConfig:
 
 
 @dataclass
+class ExternalAgentConfig:
+    enabled: bool = True
+    cli_path: str = ""
+    default_model: str = ""
+    args_template: list[str] = field(default_factory=list)
+    extra_args: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "ExternalAgentConfig":
+        if isinstance(data, bool):
+            return cls(enabled=data)
+        payload = data or {}
+        args_raw = payload.get("args_template", payload.get("argsTemplate", []))
+        extra_raw = payload.get("extra_args", payload.get("extraArgs", []))
+        return cls(
+            enabled=bool(payload.get("enabled", True)),
+            cli_path=str(
+                payload.get("cli_path")
+                or payload.get("cliPath")
+                or payload.get("command")
+                or ""
+            ).strip(),
+            default_model=str(
+                payload.get("default_model")
+                or payload.get("defaultModel")
+                or payload.get("model")
+                or ""
+            ).strip(),
+            args_template=(
+                [str(item) for item in args_raw if str(item).strip()]
+                if isinstance(args_raw, (list, tuple))
+                else []
+            ),
+            extra_args=(
+                [str(item).strip() for item in extra_raw if str(item).strip()]
+                if isinstance(extra_raw, (list, tuple))
+                else []
+            ),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "cli_path": self.cli_path,
+            "default_model": self.default_model,
+            "args_template": list(self.args_template),
+            "extra_args": list(self.extra_args),
+        }
+
+
+@dataclass
 class ToolsConfig:
     exec: ExecToolConfig = field(default_factory=ExecToolConfig)
     restrict_to_workspace: bool = True
@@ -846,6 +897,7 @@ class ToolsConfig:
     google_drive_enabled: bool = False
     google_colab: GoogleColabConfig = field(default_factory=GoogleColabConfig)
     box: BoxToolConfig = field(default_factory=BoxToolConfig)
+    external_agents: Dict[str, ExternalAgentConfig] = field(default_factory=dict)
     by_provider: Dict[str, ToolPolicyConfig] = field(default_factory=dict)
 
     @classmethod
@@ -906,6 +958,15 @@ class ToolsConfig:
         google_colab_cfg = GoogleColabConfig.from_dict(
             payload.get("google_colab", payload.get("googleColab"))
         )
+        ext_raw = payload.get("external_agents", payload.get("externalAgents", {}))
+        external_agents: Dict[str, ExternalAgentConfig] = {}
+        if isinstance(ext_raw, dict):
+            for key, value in ext_raw.items():
+                norm_key = str(key or "").strip().lower()
+                if norm_key:
+                    external_agents[norm_key] = ExternalAgentConfig.from_dict(
+                        value if isinstance(value, (dict, bool)) else None
+                    )
         return cls(
             exec=exec_cfg,
             restrict_to_workspace=bool(restrict_value),
@@ -922,6 +983,7 @@ class ToolsConfig:
             google_drive_enabled=drive_enabled,
             google_colab=google_colab_cfg,
             box=box_cfg,
+            external_agents=external_agents,
             by_provider=by_provider,
         )
 
@@ -941,6 +1003,9 @@ class ToolsConfig:
             "google_drive": {"enabled": self.google_drive_enabled},
             "google_colab": self.google_colab.to_dict(),
             "box": self.box.to_dict(),
+            "external_agents": {
+                key: value.to_dict() for key, value in self.external_agents.items()
+            },
             "mcp_servers": {
                 name: cfg.to_dict() for name, cfg in self.mcp_servers.items()
             },

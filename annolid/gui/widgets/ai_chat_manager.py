@@ -424,6 +424,9 @@ class AIChatManager(QtCore.QObject):
                             email_cfg=config.tools.email,
                             calendar_cfg=calendar_cfg,
                             box_cfg=box_cfg,
+                            external_agents_cfg=getattr(
+                                config.tools, "external_agents", None
+                            ),
                             task_scheduler=self._task_scheduler,
                         )
                         # Enforce configured tool policy on background channels as well.
