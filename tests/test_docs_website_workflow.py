@@ -288,3 +288,24 @@ def test_site_sync_workflow_avoids_checkout_extraheader_collision_and_silent_orp
 
     assert "::add-mask::${AUTH_HEADER}" in push_run
     assert "http.https://github.com/.extraheader=" in push_run
+
+    changes_run = by_name["Determine changed surfaces"]["run"]
+    assert (
+        r"^(book/|scripts/sync_book_build_to_site_root\.sh|scripts/write_legacy_redirects\.sh|\.github/workflows/book-pages\.yml|\.github/workflows/healthonrails-site-sync\.yml)"
+        in changes_run
+    )
+
+    verify_run = by_name["Verify landing page remains site default"]["run"]
+    assert "test -f site-repo/book/index.html" in verify_run
+
+    docs_quality_path = REPO_ROOT / ".github" / "workflows" / "docs-quality.yml"
+    docs_quality = yaml.safe_load(docs_quality_path.read_text(encoding="utf-8"))
+    dq_steps = {
+        step.get("name"): step
+        for step in docs_quality["jobs"]["quality"]["steps"]
+        if step.get("name")
+    }
+    dq_changes = dq_steps["Determine docs and website changes"]["run"]
+    assert "book/" in dq_changes
+    assert r"scripts/sync_book_build_to_site_root\.sh" in dq_changes
+    assert r"\.github/workflows/book-pages\.yml" in dq_changes

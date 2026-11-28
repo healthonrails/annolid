@@ -105,7 +105,7 @@ jobs:
             if echo "${CHANGED_FILES}" | grep -Eq '^(website/|scripts/sync_landing_page_to_site_root\.sh|scripts/write_legacy_redirects\.sh|\.github/workflows/healthonrails-site-sync\.yml)'; then
               WEBSITE_CHANGED=true
             fi
-            if echo "${CHANGED_FILES}" | grep -Eq '^(book/|scripts/sync_book_build_to_site_root\.sh|scripts/write_legacy_redirects\.sh)'; then
+            if echo "${CHANGED_FILES}" | grep -Eq '^(book/|scripts/sync_book_build_to_site_root\.sh|scripts/write_legacy_redirects\.sh|\.github/workflows/book-pages\.yml|\.github/workflows/healthonrails-site-sync\.yml)'; then
               BOOK_CHANGED=true
             fi
             if echo "${CHANGED_FILES}" | grep -Eq '^(docs/|mkdocs\.yml|docs/requirements_mkdocs\.txt|scripts/sync_docs_to_site_root\.sh|scripts/write_legacy_redirects\.sh|\.github/workflows/docs-pages\.yml|\.github/workflows/docs-quality\.yml|\.github/workflows/healthonrails-site-sync\.yml)'; then
@@ -285,6 +285,7 @@ jobs:
           grep -Fq "Annolid | Research-Grade Animal Behavior AI" site-repo/index.html
           test -d site-repo/website-assets
           test -f site-repo/portal/index.html
+          test -f site-repo/book/index.html
 
       - name: Commit and push external site update
         if: steps.changes.outputs.any_changed == 'true' && steps.token.outputs.has_token == 'true'
