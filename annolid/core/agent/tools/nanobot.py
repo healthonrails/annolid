@@ -253,7 +253,7 @@ async def register_nanobot_style_tools(
     if not restrict_runtime_to_workspace:
         # Managed shell sessions run directly on the host and cannot provide a
         # real filesystem sandbox. Do not expose them under workspace-only mode.
-        register_tool(ExecStartTool())
+        register_tool(ExecStartTool(allowed_dir=allowed_dir))
         register_tool(ExecProcessTool())
     register_tool(WebSearchTool())
     register_tool(WebFetchTool())

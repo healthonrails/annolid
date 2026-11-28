@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
 
 from annolid.utils.logger import logger
+from annolid.utils.safe_http import is_loopback_host
 
 
 class _PlaywrightWhatsAppProvider:
@@ -49,7 +51,13 @@ class _PlaywrightWhatsAppProvider:
         logger.info("WhatsApp Playwright provider starting")
         await self._on_event({"type": "status", "status": "starting"})
         self._playwright = await async_playwright().start()
-        user_data_dir = str(Path(self._session_dir).expanduser())
+        user_data_path = Path(self._session_dir).expanduser()
+        user_data_path.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(user_data_path, 0o700)
+        except OSError:
+            pass
+        user_data_dir = str(user_data_path)
         self._context = await self._playwright.chromium.launch_persistent_context(
             user_data_dir=user_data_dir,
             headless=self._headless,
@@ -617,14 +625,22 @@ class WhatsAppPythonBridge:
 
     def _validate_media_paths(self, media_paths: list[str]) -> list[str]:
         roots = self._allowed_media_roots
+        if not roots:
+            raise PermissionError(
+                "WhatsApp bridge refused media delivery: no allowed_media_roots configured."
+            )
         validated: list[str] = []
         for raw in media_paths:
             resolved = Path(str(raw)).expanduser().resolve()
-            if roots and not any(
+            if not any(
                 resolved == root or resolved.is_relative_to(root) for root in roots
             ):
                 raise PermissionError(
                     f"WhatsApp bridge refused media path outside allowed roots: {resolved}"
+                )
+            if not resolved.is_file():
+                raise FileNotFoundError(
+                    f"WhatsApp bridge media path is not an existing file: {resolved}"
                 )
             validated.append(str(resolved))
         return validated
@@ -645,6 +661,11 @@ class WhatsAppPythonBridge:
         return None
 
     async def start(self) -> str:
+        if not is_loopback_host(self.host) and not self.token.strip():
+            raise RuntimeError(
+                f"Refusing to bind WhatsApp Python bridge on non-loopback host {self.host!r} "
+                "without an authentication token (set tools.whatsapp.bridge_token)."
+            )
         try:
             import websockets
         except Exception as exc:
@@ -657,8 +678,10 @@ class WhatsAppPythonBridge:
                 self.port,
                 process_request=self._reject_browser_origin,
             )
-        except TypeError:
-            self._server = await websockets.serve(self._on_client, self.host, self.port)
+        except TypeError as exc:
+            raise RuntimeError(
+                "websockets.serve must support process_request for browser Origin CSRF protection."
+            ) from exc
         logger.info("Embedded WhatsApp Python bridge started on %s", self.bridge_url)
         return self.bridge_url
 

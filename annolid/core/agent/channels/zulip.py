@@ -5,9 +5,11 @@ import base64
 from collections import deque
 import contextlib
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import socket
 import tempfile
 import time
 import urllib.error
@@ -56,6 +58,7 @@ class ZulipChannel(BaseChannel):
         self._unread_backfill_cooldown_s = max(
             0, int(self._cfg("unread_backfill_cooldown_s", 300) or 300)
         )
+        self._allow_private_network = bool(self._cfg("allow_private_network", False))
         self._last_unread_backfill_at = 0.0
         self._cursor_state_path = self._resolve_cursor_state_path()
         self._cursor_state_loaded = False
@@ -129,6 +132,7 @@ class ZulipChannel(BaseChannel):
             "unread_backfill_on_empty_only": ("unreadBackfillOnEmptyOnly",),
             "unread_backfill_limit": ("unreadBackfillLimit",),
             "unread_backfill_cooldown_s": ("unreadBackfillCooldownS",),
+            "allow_private_network": ("allowPrivateNetwork",),
         }
         if isinstance(self.config, dict):
             if key in self.config:
@@ -559,6 +563,71 @@ class ZulipChannel(BaseChannel):
             if state_changed:
                 self._save_cursor_state()
 
+    _ALWAYS_BLOCKED_NETWORKS = tuple(
+        ipaddress.ip_network(cidr)
+        for cidr in (
+            "0.0.0.0/8",
+            "169.254.0.0/16",
+            "100.100.100.200/32",
+            "::/128",
+            "fe80::/10",
+        )
+    )
+    _ALWAYS_BLOCKED_HOSTS = frozenset(
+        {"metadata", "metadata.google.internal", "instance-data"}
+    )
+
+    @classmethod
+    def _is_always_blocked_ip(
+        cls, address: ipaddress.IPv4Address | ipaddress.IPv6Address
+    ) -> bool:
+        if (
+            isinstance(address, ipaddress.IPv6Address)
+            and address.ipv4_mapped is not None
+        ):
+            address = address.ipv4_mapped
+        return any(address in net for net in cls._ALWAYS_BLOCKED_NETWORKS)
+
+    @classmethod
+    def _validate_always_blocked_target(
+        cls,
+        hostname: str,
+        *,
+        resolve_dns: bool,
+    ) -> str:
+        host = str(hostname or "").strip().lower().rstrip(".")
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+        if not host:
+            return "Missing Zulip hostname"
+        if host in cls._ALWAYS_BLOCKED_HOSTS:
+            return f"Blocked cloud metadata hostname: {host}"
+        try:
+            literal_ip = ipaddress.ip_address(host)
+        except ValueError:
+            literal_ip = None
+        if literal_ip is not None:
+            if cls._is_always_blocked_ip(literal_ip):
+                return f"Blocked cloud metadata or link-local address: {literal_ip}"
+            return ""
+        if resolve_dns:
+            try:
+                infos = socket.getaddrinfo(
+                    host, None, socket.AF_UNSPEC, socket.SOCK_STREAM
+                )
+            except OSError:
+                return ""
+            for info in infos:
+                try:
+                    addr = ipaddress.ip_address(info[4][0])
+                except (IndexError, ValueError):
+                    continue
+                if cls._is_always_blocked_ip(addr):
+                    return (
+                        f"Blocked cloud metadata or link-local resolved address: {addr}"
+                    )
+        return ""
+
     def _request_json(
         self,
         *,
@@ -581,6 +650,15 @@ class ZulipChannel(BaseChannel):
                 "result": "error",
                 "msg": f"Unsupported Zulip URL scheme or host: {url!r}",
             }
+        from annolid.utils.safe_http import _ORIGINAL_URLOPEN, safe_urlopen
+
+        is_mocked_urlopen = urllib.request.urlopen is not _ORIGINAL_URLOPEN
+        metadata_error = self._validate_always_blocked_target(
+            str(parsed_url.hostname or ""),
+            resolve_dns=not is_mocked_urlopen,
+        )
+        if metadata_error:
+            return {"result": "error", "msg": metadata_error}
         if params:
             query = urllib.parse.urlencode(
                 {
@@ -603,7 +681,15 @@ class ZulipChannel(BaseChannel):
         max_response_bytes = 16 * 1024 * 1024
         max_error_bytes = 1 * 1024 * 1024
         try:
-            with urllib.request.urlopen(req, timeout=30) as response:  # noqa: S310
+            with safe_urlopen(
+                req,
+                timeout=30,
+                allowed_schemes=("http", "https"),
+                allow_private=self._allow_private_network,
+                allow_loopback=True,
+                allow_redirects=False,
+                urlopen_func=urllib.request.urlopen,
+            ) as response:
                 try:
                     raw_bytes = response.read(max_response_bytes + 1)
                 except TypeError:

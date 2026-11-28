@@ -146,9 +146,15 @@ class WhatsAppChannel(BaseChannel):
         )
 
     def is_allowed(self, sender_id: str) -> bool:
-        """Permit explicit self-label senders even when allow_from is configured."""
+        """Permit explicit self-label senders only in local bridge DM mode.
+
+        In Cloud API webhook mode (no ``bridge_url``), never allow display-name
+        labels to bypass a configured ``allow_from`` allowlist. Avoid matching
+        arbitrary substrings like ``"(you)"`` which an external contact can
+        spoof in their profile or group name.
+        """
         sender = str(sender_id or "").strip().lower()
-        if sender in self.SELF_LABELS or "(you)" in sender:
+        if self._bridge_url and sender in self.SELF_LABELS:
             return True
         return super().is_allowed(sender_id)
 
@@ -207,12 +213,20 @@ class WhatsAppChannel(BaseChannel):
         media: Optional[list[str]] = None,
         metadata: Optional[dict[str, Any]] = None,
     ) -> bool:
+        meta = dict(metadata or {})
+        # Group chats must never leverage the local DM self-chat label exemption.
+        if bool(meta.get("is_group")) and not super().is_allowed(sender_id):
+            logger.warning(
+                "Access denied for WhatsApp group sender %s (not in allow_from).",
+                sender_id,
+            )
+            return False
         return await self._handle_message(
             sender_id=sender_id,
             chat_id=chat_id,
             content=content,
             media=media,
-            metadata=metadata,
+            metadata=meta,
         )
 
     async def ingest_webhook_payload(self, payload: dict[str, Any]) -> int:

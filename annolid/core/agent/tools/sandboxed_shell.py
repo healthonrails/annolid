@@ -37,6 +37,10 @@ class SandboxedExecTool(ExecTool):
         docker_pids_limit: int = 256,
         docker_tmpfs_tmp: bool = True,
         docker_host_mount_read_only: bool = True,
+        docker_read_only_rootfs: bool = True,
+        docker_memory_limit: str = "512m",
+        docker_cpus_limit: str = "1.0",
+        docker_ipc_none: bool = True,
         allow_host_fallback: bool = False,
     ):
         super().__init__(
@@ -54,6 +58,10 @@ class SandboxedExecTool(ExecTool):
         self.docker_pids_limit = docker_pids_limit
         self.docker_tmpfs_tmp = docker_tmpfs_tmp
         self.docker_host_mount_read_only = docker_host_mount_read_only
+        self.docker_read_only_rootfs = docker_read_only_rootfs
+        self.docker_memory_limit = str(docker_memory_limit or "").strip()
+        self.docker_cpus_limit = str(docker_cpus_limit or "").strip()
+        self.docker_ipc_none = docker_ipc_none
         self.allow_host_fallback = allow_host_fallback
         self._has_docker: bool | None = None
 
@@ -84,7 +92,7 @@ class SandboxedExecTool(ExecTool):
     async def execute(
         self, command: str, working_dir: str | None = None, **kwargs: Any
     ) -> str:
-        cwd = working_dir or self.working_dir or os.getcwd()
+        cwd = self._resolve_effective_cwd(working_dir)
         guard_error = self._guard_command(command, cwd)
         if guard_error:
             return guard_error
@@ -185,11 +193,21 @@ class SandboxedExecTool(ExecTool):
             docker_cmd.extend(["--security-opt", "no-new-privileges"])
         if self.docker_pids_limit > 0:
             docker_cmd.extend(["--pids-limit", str(self.docker_pids_limit)])
+        if self.docker_read_only_rootfs:
+            docker_cmd.append("--read-only")
+        if self.docker_memory_limit:
+            docker_cmd.extend(["--memory", self.docker_memory_limit])
+        if self.docker_cpus_limit:
+            docker_cmd.extend(["--cpus", self.docker_cpus_limit])
+        if self.docker_ipc_none:
+            docker_cmd.extend(["--ipc", "none"])
         if self.docker_tmpfs_tmp:
             docker_cmd.extend(
                 [
                     "--tmpfs",
                     "/tmp:rw,noexec,nosuid,nodev,size=128m",  # noqa: S108
+                    "-e",
+                    "HOME=/tmp",
                 ]
             )
         if (

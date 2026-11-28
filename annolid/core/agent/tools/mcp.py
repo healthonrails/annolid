@@ -9,6 +9,7 @@ from typing import Any, Dict
 from urllib.parse import urlsplit
 
 from annolid.utils.logger import logger
+from annolid.utils.safe_http import validate_http_url
 
 from .function_base import FunctionTool
 from .function_registry import FunctionToolRegistry
@@ -28,6 +29,16 @@ def _validate_mcp_server_url(url: str) -> str:
         return f"unsupported URL scheme {scheme or '(none)'!r}"
     if not str(parsed.netloc or "").strip():
         return "URL must include a hostname"
+    try:
+        validate_http_url(
+            value,
+            allowed_schemes=tuple(_MCP_ALLOWED_URL_SCHEMES),
+            allow_private=False,
+            allow_loopback=True,
+            resolve_dns=False,
+        )
+    except ValueError as exc:
+        return str(exc)
     return ""
 
 

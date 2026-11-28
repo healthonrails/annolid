@@ -42,6 +42,10 @@ _MAX_SANDBOX_STDOUT_BYTES = 4 * 1024 * 1024
 
 _CHILD_RUNNER = r"""
 import ast, json, sys
+sys.setrecursionlimit(200)
+if hasattr(sys, "set_int_max_str_digits"):
+    sys.set_int_max_str_digits(4300)
+max_stdout_bytes = int(sys.argv[2]) if len(sys.argv) > 2 else 4 * 1024 * 1024
 try:
     import resource
     cpu_limit = max(1, int(float(sys.argv[1]))) if len(sys.argv) > 1 else 5
@@ -83,7 +87,10 @@ if not callable(run_callable):
 result = run_callable(dict(inputs))
 if not isinstance(result, dict):
     result = {"result": result}
-sys.stdout.write(json.dumps(result))
+encoded = json.dumps(result)
+if len(encoded.encode("utf-8", errors="replace")) > max_stdout_bytes:
+    raise RuntimeError("Sandboxed analysis output exceeded size limit.")
+sys.stdout.write(encoded)
 """
 
 
@@ -187,6 +194,7 @@ def execute_generated_analysis(
                     "-c",
                     _CHILD_RUNNER,
                     str(int(effective_timeout + 1)),
+                    str(int(_MAX_SANDBOX_STDOUT_BYTES)),
                 ],
                 input=encoded_payload,
                 capture_output=True,
@@ -205,6 +213,10 @@ def execute_generated_analysis(
         err_msg = (proc.stderr or proc.stdout or "").strip()
         if "Generated analysis must define run(inputs)." in err_msg:
             raise SandboxExecutionError("Generated analysis must define run(inputs).")
+        if "Sandboxed analysis output exceeded size limit." in err_msg:
+            raise SandboxExecutionError(
+                "Sandboxed analysis output exceeded size limit."
+            )
         raise SandboxExecutionError(
             f"Sandboxed analysis failed (exit {proc.returncode}): {err_msg[-500:]}"
         )

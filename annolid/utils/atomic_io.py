@@ -27,17 +27,19 @@ def atomic_write_text(
     text: str,
     *,
     encoding: str = "utf-8",
+    mode: Optional[int] = None,
 ) -> None:
     """Atomically write text to ``path`` via a synced sibling temporary file."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
 
     existing_mode: Optional[int] = None
-    try:
-        if target.exists():
-            existing_mode = target.stat().st_mode & 0o777
-    except OSError:
-        existing_mode = None
+    if mode is None:
+        try:
+            if target.exists():
+                existing_mode = target.stat().st_mode & 0o777
+        except OSError:
+            existing_mode = None
 
     tmp_path: Optional[Path] = None
     try:
@@ -58,9 +60,10 @@ def atomic_write_text(
                 # Some virtual or network filesystems do not support fsync.
                 pass
 
-        if existing_mode is not None:
+        target_mode = mode if mode is not None else existing_mode
+        if target_mode is not None:
             try:
-                os.chmod(tmp_path, existing_mode)
+                os.chmod(tmp_path, target_mode)
             except OSError:
                 pass
 
@@ -84,6 +87,7 @@ def atomic_write_json(
     separators: Optional[Tuple[str, str]] = None,
     default: Optional[Callable[[Any], Any]] = None,
     encoding: str = "utf-8",
+    mode: Optional[int] = None,
 ) -> None:
     """Serialize ``payload`` to JSON first, then atomically replace ``path``."""
     serialized = json.dumps(
@@ -94,7 +98,7 @@ def atomic_write_json(
         separators=separators,
         default=_json_scalar_default if default is None else default,
     )
-    atomic_write_text(path, serialized, encoding=encoding)
+    atomic_write_text(path, serialized, encoding=encoding, mode=mode)
 
 
 __all__ = [

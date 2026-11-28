@@ -110,10 +110,12 @@ class AnnolidRunTool(FunctionTool):
             "--issues-csv",
             "--json-out",
             "--out",
+            "--out-dir",
             "--out-json",
             "--output",
             "--output-dir",
             "--output-prefix",
+            "--output-root",
             "--overwrite",
             "--persist",
             "--persist-json",
@@ -140,9 +142,11 @@ class AnnolidRunTool(FunctionTool):
             "--output",
             "--output-dir",
             "--output-prefix",
+            "--output-root",
             "--project",
             "--report-out",
             "--review-csv",
+            "--store-path",
             "--subjects-csv",
             "--summary-csv",
             "--transitions-csv",
@@ -150,6 +154,7 @@ class AnnolidRunTool(FunctionTool):
     )
     _READ_PATH_FLAGS = frozenset(
         {
+            "--base-weights",
             "--bib-file",
             "--calibration",
             "--checkpoint",
@@ -158,6 +163,7 @@ class AnnolidRunTool(FunctionTool):
             "--credentials",
             "--data",
             "--dataset-dir",
+            "--env-file",
             "--events-csv",
             "--gt-labelme-dir",
             "--input",
@@ -168,9 +174,12 @@ class AnnolidRunTool(FunctionTool):
             "--real-labeled-dir",
             "--run-config",
             "--schema",
+            "--secret-file",
             "--source",
+            "--source-dir",
             "--token",
             "--video",
+            "--video-dir",
             "--weights",
             "--workspace",
             "--zone-file",
@@ -301,15 +310,27 @@ class AnnolidRunTool(FunctionTool):
             allowed_read_roots=self._allowed_read_roots,
         )
 
-    @staticmethod
-    def _has_help_flag(argv: Sequence[str]) -> bool:
+    @classmethod
+    def _has_help_flag(cls, argv: Sequence[str]) -> bool:
+        """Return True only for pure help invocations without extra option flags.
+
+        Prevent callers from bypassing mutation guards by embedding ``-h`` or
+        ``--help`` alongside mutating/path flags or as an option argument value
+        (for example ``--name -h`` or ``--out-dir /tmp/x --help``).
+        """
+        found_help = False
         for tok in argv:
             token = str(tok or "").strip().lower()
+            if not token:
+                continue
             if token == "--":
                 break
             if token in {"-h", "--help", "--help-model"}:
-                return True
-        return False
+                found_help = True
+                continue
+            if token.startswith("-"):
+                return False
+        return found_help
 
     def _validate_argv_paths(
         self,
@@ -319,8 +340,6 @@ class AnnolidRunTool(FunctionTool):
         allow_mutation: bool,
     ) -> None:
         if self._allowed_dir is None:
-            return
-        if self._has_help_flag(argv):
             return
         base_dir = (working_dir or self._allowed_dir).resolve()
 

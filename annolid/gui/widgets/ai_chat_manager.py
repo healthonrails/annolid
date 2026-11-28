@@ -355,6 +355,7 @@ class AIChatManager(QtCore.QObject):
                             )
 
                         self._background_bus = MessageBus()
+                        workspace = get_agent_workspace_path()
                         whatsapp_cfg = config.tools.whatsapp.to_dict()
                         whatsapp_cfg["enabled"] = bool(whatsapp_start_runtime)
                         bridge_mode = (
@@ -373,6 +374,10 @@ class AIChatManager(QtCore.QObject):
                                     ", ".join(missing_deps),
                                 )
                             else:
+                                whatsapp_media_roots = [str(workspace)]
+                                for root in config.tools.allowed_read_roots or []:
+                                    if str(root).strip():
+                                        whatsapp_media_roots.append(str(root).strip())
                                 bridge = WhatsAppPythonBridge(
                                     host=config.tools.whatsapp.bridge_host,
                                     port=int(config.tools.whatsapp.bridge_port),
@@ -381,6 +386,7 @@ class AIChatManager(QtCore.QObject):
                                     headless=bool(
                                         config.tools.whatsapp.bridge_headless
                                     ),
+                                    allowed_media_roots=whatsapp_media_roots,
                                 )
                                 try:
                                     await bridge.start()
@@ -409,7 +415,6 @@ class AIChatManager(QtCore.QObject):
                             tick_seconds=0.25,
                         )
                         await self._task_scheduler.start()
-                        workspace = get_agent_workspace_path()
                         cron_store_path = default_cron_store_path()
                         await register_nanobot_style_tools(
                             tools,

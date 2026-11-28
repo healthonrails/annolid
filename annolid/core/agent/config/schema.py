@@ -225,6 +225,7 @@ class ZulipChannelConfig:
     unread_backfill_on_empty_only: bool = True
     unread_backfill_limit: int = 50
     unread_backfill_cooldown_s: int = 300
+    allow_private_network: bool = False
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "ZulipChannelConfig":
@@ -291,6 +292,11 @@ class ZulipChannelConfig:
                     or 300
                 ),
             ),
+            allow_private_network=bool(
+                payload.get("allow_private_network")
+                if "allow_private_network" in payload
+                else payload.get("allowPrivateNetwork", False)
+            ),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -311,6 +317,7 @@ class ZulipChannelConfig:
             "unread_backfill_on_empty_only": self.unread_backfill_on_empty_only,
             "unread_backfill_limit": self.unread_backfill_limit,
             "unread_backfill_cooldown_s": self.unread_backfill_cooldown_s,
+            "allow_private_network": self.allow_private_network,
         }
 
 

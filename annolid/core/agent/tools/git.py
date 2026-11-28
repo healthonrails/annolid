@@ -6,6 +6,8 @@ import shlex
 from pathlib import Path
 from typing import Any, Sequence
 
+from annolid.utils.safe_http import validate_http_url
+
 from .function_base import FunctionTool
 from .common import _resolve_read_path
 
@@ -196,6 +198,7 @@ class GitCliTool(_RepoCliTool):
     }
     _BLOCKED_OPTION_PREFIXES: tuple[str, ...] = (
         "-c",
+        "--config",
         "--config-env",
         "--exec",
         "--exec-path",
@@ -209,6 +212,13 @@ class GitCliTool(_RepoCliTool):
         "--paginate",
         "--output",
         "--no-index",
+        "--file",
+        "--orderfile",
+        "--exclude-from",
+        "--exclude-per-directory",
+        "--mailmap",
+        "--pathspec-from-file",
+        "--batch-command",
     )
 
     @classmethod
@@ -218,6 +228,8 @@ class GitCliTool(_RepoCliTool):
             token = str(raw or "").strip()
             if not token:
                 continue
+            if token == "--":
+                break
             if not subcommand and not token.startswith("-"):
                 subcommand = token.lower()
             lowered = token.lower()
@@ -227,8 +239,21 @@ class GitCliTool(_RepoCliTool):
             # Also catch attached short -c / -C forms like -ccore.pager=... or -C/outside/repo
             if lowered.startswith("-c") and len(token) > 2:
                 return True
-            # Block `git grep -O<pager>` (short form of --open-files-in-pager).
-            if subcommand == "grep" and (token == "-O" or token.startswith("-O")):
+            # Block `git grep -O<pager>` (short --open-files-in-pager) and `-f<file>` (short --file).
+            if (
+                subcommand == "grep"
+                and token.startswith("-")
+                and not token.startswith("--")
+            ):
+                if token == "-O" or token.startswith("-O") or "f" in token[1:]:
+                    return True
+            # Block `git diff/show/log -O<orderfile>` (reads arbitrary local files).
+            if subcommand in {"diff", "show", "log"} and (
+                token == "-O" or token.startswith("-O")
+            ):
+                return True
+            # Block `git ls-files -X<file>` (short --exclude-from).
+            if subcommand == "ls-files" and (token == "-X" or token.startswith("-X")):
                 return True
         return False
 
@@ -380,10 +405,70 @@ class GitHubCliTool(_RepoCliTool):
             parsed = parsed[1:]
         return parsed
 
+    _BLOCKED_HOST_SUFFIXES: tuple[str, ...] = (
+        ".localhost",
+        ".local",
+        ".internal",
+        ".localdomain",
+    )
+
+    @classmethod
+    def _dangerous_option_error(
+        cls,
+        args: Sequence[str],
+        *,
+        allow_mutation: bool,
+    ) -> str | None:
+        tokens = [str(a or "").strip() for a in args if str(a or "").strip()]
+        idx = 0
+        while idx < len(tokens):
+            token = tokens[idx]
+            if token == "--":
+                break
+            lowered = token.lower()
+            if not allow_mutation and lowered in {"--web", "-w"}:
+                return (
+                    "Blocked unsafe gh option (--web/-w launches a browser and is "
+                    "not permitted in read-only mode)."
+                )
+            if lowered == "--hostname" or lowered.startswith("--hostname="):
+                host_val = (
+                    token.split("=", 1)[1].strip()
+                    if "=" in token
+                    else (tokens[idx + 1].strip() if idx + 1 < len(tokens) else "")
+                )
+                if not host_val:
+                    return "Blocked unsafe gh option: --hostname requires a public hostname."
+                host_low = host_val.lower().rstrip(".")
+                if host_low in {
+                    "localhost",
+                    "metadata",
+                    "metadata.google.internal",
+                } or any(
+                    host_low.endswith(suffix) for suffix in cls._BLOCKED_HOST_SUFFIXES
+                ):
+                    return f"Blocked unsafe gh --hostname target: {host_val!r}"
+                try:
+                    validate_http_url(
+                        f"https://{host_val}",
+                        allowed_schemes=("https",),
+                        allow_private=False,
+                        allow_loopback=False,
+                        resolve_dns=False,
+                    )
+                except ValueError as exc:
+                    return f"Blocked unsafe gh --hostname target: {exc}"
+                if "=" not in token:
+                    idx += 1
+            idx += 1
+        return None
+
     @classmethod
     def _is_read_only(cls, args: Sequence[str]) -> bool:
         norm = tuple(str(a or "").strip() for a in args if str(a or "").strip())
         if not norm:
+            return False
+        if cls._dangerous_option_error(norm, allow_mutation=False):
             return False
         for prefix in cls._READ_ONLY_PREFIXES:
             if len(norm) >= len(prefix) and norm[: len(prefix)] == prefix:
@@ -421,6 +506,17 @@ class GitHubCliTool(_RepoCliTool):
                 {
                     "error": "Provide non-empty gh args or command.",
                     "repo_path": str(repo),
+                }
+            )
+        option_error = self._dangerous_option_error(
+            normalized, allow_mutation=bool(allow_mutation)
+        )
+        if option_error:
+            return json.dumps(
+                {
+                    "error": option_error,
+                    "repo_path": str(repo),
+                    "command": ["gh", *normalized],
                 }
             )
         if not self._is_read_only(normalized) and not bool(allow_mutation):

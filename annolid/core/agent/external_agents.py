@@ -422,7 +422,7 @@ def _save_external_session_id(
             data = {}
         data[_session_key(agent, session_id, workdir)] = str(remote_id).strip()
         try:
-            atomic_write_json(session_file, data)
+            atomic_write_json(session_file, data, mode=0o600)
         except Exception:
             logger.debug("Failed to persist external agent session mapping.")
 
@@ -441,7 +441,7 @@ def _delete_external_session_id(*, agent: str, session_id: str, workdir: str) ->
             return
         if data.pop(_session_key(agent, session_id, workdir), None) is not None:
             try:
-                atomic_write_json(session_file, data)
+                atomic_write_json(session_file, data, mode=0o600)
             except Exception:
                 pass
 

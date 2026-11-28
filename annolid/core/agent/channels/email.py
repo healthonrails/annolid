@@ -14,6 +14,19 @@ from annolid.utils.logger import logger
 from .base import BaseChannel
 
 _EMAIL_NETWORK_TIMEOUT_SECONDS = 30.0
+_MAX_INGEST_EMAIL_BODY_CHARS = 32_000
+_MAX_INGEST_EMAIL_HEADER_CHARS = 512
+_MAX_POLL_BATCH_SIZE = 50
+
+
+def _sanitize_email_header(
+    value: Any, *, max_chars: int = _MAX_INGEST_EMAIL_HEADER_CHARS
+) -> str:
+    text = str(value or "").replace("\r", " ").replace("\n", " ").strip()
+    if len(text) > max_chars:
+        text = text[:max_chars] + "..."
+    return text
+
 
 SendCallback = Callable[[OutboundMessage], Awaitable[None] | None]
 
@@ -113,7 +126,11 @@ class EmailChannel(BaseChannel):
                 if status != "OK":
                     return []
 
-                for num in response[0].split():
+                message_nums = response[0].split()
+                if len(message_nums) > _MAX_POLL_BATCH_SIZE:
+                    message_nums = message_nums[-_MAX_POLL_BATCH_SIZE:]
+
+                for num in message_nums:
                     status, msg_data = mail.fetch(num, "(RFC822)")
                     if (
                         status != "OK"
@@ -125,8 +142,8 @@ class EmailChannel(BaseChannel):
                     raw_email = msg_data[0][1]
                     msg = email.message_from_bytes(raw_email)
 
-                    sender = msg.get("From")
-                    subject = msg.get("Subject")
+                    sender = _sanitize_email_header(msg.get("From"))
+                    subject = _sanitize_email_header(msg.get("Subject"))
                     body = ""
                     if msg.is_multipart():
                         for part in msg.walk():
@@ -141,6 +158,11 @@ class EmailChannel(BaseChannel):
                             decoded.decode(errors="replace")
                             if decoded is not None
                             else ""
+                        )
+                    if len(body) > _MAX_INGEST_EMAIL_BODY_CHARS:
+                        body = (
+                            body[:_MAX_INGEST_EMAIL_BODY_CHARS]
+                            + "\n... [email body truncated]"
                         )
 
                     messages.append(
@@ -231,11 +253,18 @@ class EmailChannel(BaseChannel):
         body: str,
         metadata: Optional[dict[str, Any]] = None,
     ) -> bool:
-        raw_from = str(sender_email or "").strip()
+        raw_from = _sanitize_email_header(sender_email)
+        clean_subject = _sanitize_email_header(subject)
+        clean_body = str(body or "")
+        if len(clean_body) > _MAX_INGEST_EMAIL_BODY_CHARS:
+            clean_body = (
+                clean_body[:_MAX_INGEST_EMAIL_BODY_CHARS]
+                + "\n... [email body truncated]"
+            )
         normalized_sender = self._normalize_sender_email(raw_from)
-        content = f"Email received.\nFrom: {raw_from}\nSubject: {subject}\n\n{body}"
+        content = f"Email received.\nFrom: {raw_from}\nSubject: {clean_subject}\n\n{clean_body}"
         merged = dict(metadata or {})
-        merged.setdefault("subject", subject)
+        merged.setdefault("subject", clean_subject)
         merged.setdefault("sender_email", normalized_sender)
         merged.setdefault("raw_from", raw_from)
         return await self._handle_message(

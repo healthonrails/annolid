@@ -18,6 +18,7 @@ from annolid.core.agent.security_policy import (
     require_signed_updates,
 )
 from annolid.core.agent.tools.policy import TOOL_GROUPS, resolve_allowed_tools
+from annolid.utils.safe_http import is_loopback_host
 
 
 _RUNTIME_EXEC_TOOLS = frozenset({"exec", "exec_start", "exec_process"})
@@ -224,6 +225,83 @@ def run_agent_security_audit(
             )
         )
 
+    private_state_candidates: list[tuple[str, str, Path]] = []
+    state_root = config_dir.parent if config_dir.name == "agent" else config_dir
+    for check_id, label, candidate in (
+        (
+            "external-agent-sessions-permissions",
+            "External agent session mapping file",
+            state_root / "external_agent_sessions.json",
+        ),
+        (
+            "codex-cli-sessions-permissions",
+            "Codex CLI session mapping file",
+            state_root / "codex_cli_sessions.json",
+        ),
+    ):
+        private_state_candidates.append((check_id, label, candidate))
+
+    raw_tools = raw_payload.get("tools") if isinstance(raw_payload, dict) else None
+    raw_tools_dict = raw_tools if isinstance(raw_tools, dict) else {}
+    oauth_paths_seen: set[Path] = set()
+    for section_key in ("google_auth", "googleAuth", "calendar"):
+        section = raw_tools_dict.get(section_key)
+        if not isinstance(section, dict):
+            continue
+        for field_key in (
+            "credentials_file",
+            "credentialsFile",
+            "token_file",
+            "tokenFile",
+        ):
+            raw_file = str(section.get(field_key) or "").strip()
+            if not raw_file:
+                continue
+            resolved_oauth = Path(raw_file).expanduser()
+            if resolved_oauth in oauth_paths_seen:
+                continue
+            oauth_paths_seen.add(resolved_oauth)
+            private_state_candidates.append(
+                (
+                    "google-oauth-file-permissions",
+                    "Google OAuth credentials/token file",
+                    resolved_oauth,
+                )
+            )
+    for default_oauth_name in (
+        "google_oauth_credentials.json",
+        "google_oauth_token.json",
+    ):
+        default_oauth_path = config_dir / default_oauth_name
+        if default_oauth_path not in oauth_paths_seen:
+            oauth_paths_seen.add(default_oauth_path)
+            private_state_candidates.append(
+                (
+                    "google-oauth-file-permissions",
+                    "Google OAuth credentials/token file",
+                    default_oauth_path,
+                )
+            )
+
+    for check_id, label, file_path in private_state_candidates:
+        if (
+            file_path.exists()
+            and file_path.is_file()
+            and not _is_private_file_mode(file_path)
+        ):
+            if fix and _chmod_if_exists(file_path, 0o600):
+                fixes_applied.append(f"chmod 600 {file_path}")
+            findings.append(
+                SecurityFinding(
+                    check_id=check_id,
+                    severity="medium",
+                    summary=f"{label} is not private.",
+                    details=f"{file_path} mode={_mode_octal(file_path)}",
+                    recommendation="Restrict the file to mode 600.",
+                    fixable=True,
+                )
+            )
+
     enabled_channels = _enabled_external_channels(agent_cfg)
     dm_scope = str(
         getattr(getattr(agent_cfg.agents.defaults, "session", None), "dm_scope", "main")
@@ -269,6 +347,30 @@ def run_agent_security_audit(
     if (
         whatsapp_cfg is not None
         and bool(getattr(whatsapp_cfg, "enabled", False))
+        and whatsapp_bridge_mode == "python"
+        and not is_loopback_host(
+            str(getattr(whatsapp_cfg, "bridge_host", "127.0.0.1") or "127.0.0.1")
+        )
+        and not str(getattr(whatsapp_cfg, "bridge_token", "") or "").strip()
+    ):
+        findings.append(
+            SecurityFinding(
+                check_id="unauthenticated-whatsapp-bridge",
+                severity="high",
+                summary="Embedded WhatsApp Python bridge binds a non-loopback host without an auth token.",
+                details=(
+                    f"tools.whatsapp.bridge_host={getattr(whatsapp_cfg, 'bridge_host', '')!r}, "
+                    "tools.whatsapp.bridge_token is empty."
+                ),
+                recommendation=(
+                    "Bind tools.whatsapp.bridge_host to 127.0.0.1 or configure a "
+                    "strong tools.whatsapp.bridge_token via secret refs."
+                ),
+            )
+        )
+    if (
+        whatsapp_cfg is not None
+        and bool(getattr(whatsapp_cfg, "enabled", False))
         and bool(getattr(whatsapp_cfg, "webhook_enabled", False))
         and whatsapp_bridge_mode != "python"
         and not whatsapp_bridge_url
@@ -286,6 +388,30 @@ def run_agent_security_audit(
                 ),
             )
         )
+
+    zulip_cfg = getattr(agent_cfg.tools, "zulip", None)
+    zulip_server_url = str(getattr(zulip_cfg, "server_url", "") or "").strip()
+    if (
+        zulip_cfg is not None
+        and bool(getattr(zulip_cfg, "enabled", False))
+        and zulip_server_url.lower().startswith("http://")
+    ):
+        from urllib.parse import urlparse
+
+        zulip_host = str(urlparse(zulip_server_url).hostname or "").strip().lower()
+        if zulip_host and not is_loopback_host(zulip_host):
+            findings.append(
+                SecurityFinding(
+                    check_id="zulip-plaintext-http",
+                    severity="medium",
+                    summary="Zulip channel is configured with plaintext HTTP on a non-loopback host.",
+                    details=f"tools.zulip.server_url={zulip_server_url}",
+                    recommendation=(
+                        "Use https:// for Zulip server URLs so Basic Auth API keys "
+                        "are encrypted in transit."
+                    ),
+                )
+            )
 
     if not bool(agent_cfg.agents.defaults.strict_runtime_tool_guard):
         findings.append(

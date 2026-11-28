@@ -43,7 +43,7 @@ class ShellSessionManager:
         self._sessions: Dict[str, _ShellSession] = {}
         self._lock = asyncio.Lock()
         self._deny_patterns: List[str] = [
-            r"\brm\s+-[rf]{1,2}\b",
+            r"(?:^|[\s;&|(`])rm\s+(?:[^\n;&|]*\s)?(?:-[a-z]*[rf][a-z]*|--recursive|--force)\b",
             r"\bdel\s+/[fq]\b",
             r"\brmdir\s+/s\b",
             r"\b(format|mkfs|diskpart)\b",
@@ -391,6 +391,19 @@ def get_shell_session_manager() -> ShellSessionManager:
 
 
 class ExecStartTool(FunctionTool):
+    def __init__(
+        self,
+        *,
+        allowed_dir: Path | str | None = None,
+        restrict_to_workspace: bool = False,
+    ) -> None:
+        self._allowed_dir = (
+            Path(allowed_dir).expanduser().resolve()
+            if allowed_dir is not None
+            else None
+        )
+        self._restrict_to_workspace = bool(restrict_to_workspace)
+
     @property
     def name(self) -> str:
         return "exec_start"
@@ -431,8 +444,40 @@ class ExecStartTool(FunctionTool):
                 {"ok": False, "error": "empty_command"},
                 ensure_ascii=False,
             )
-        cwd = str(working_dir or "").strip() or str(Path.cwd())
-        cwd_path = Path(cwd).expanduser().resolve()
+        raw_cwd = str(working_dir or "").strip()
+        if raw_cwd:
+            cand = Path(raw_cwd).expanduser()
+            if not cand.is_absolute() and self._allowed_dir is not None:
+                cwd_path = (self._allowed_dir / cand).resolve()
+            else:
+                cwd_path = cand.resolve()
+        elif self._allowed_dir is not None:
+            cwd_path = self._allowed_dir
+        else:
+            cwd_path = Path.cwd().resolve()
+        if self._restrict_to_workspace and self._allowed_dir is not None:
+            if cwd_path != self._allowed_dir and not cwd_path.is_relative_to(
+                self._allowed_dir
+            ):
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": "working_dir_outside_workspace",
+                        "working_dir": str(cwd_path),
+                    },
+                    ensure_ascii=False,
+                )
+            from .shell import ExecTool
+
+            workspace_guard = ExecTool(
+                working_dir=str(self._allowed_dir),
+                restrict_to_workspace=True,
+            )._guard_command(cmd, str(cwd_path))
+            if workspace_guard:
+                return json.dumps(
+                    {"ok": False, "error": workspace_guard},
+                    ensure_ascii=False,
+                )
         if not cwd_path.exists() or not cwd_path.is_dir():
             return json.dumps(
                 {

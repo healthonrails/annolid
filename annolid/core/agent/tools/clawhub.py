@@ -14,9 +14,43 @@ from pathlib import Path
 from typing import Any
 
 from annolid.core.agent.observability import emit_governance_event
+from annolid.core.agent.security_policy import require_signed_skills
+from annolid.core.agent.skill_registry.schema import validate_skill_manifest
 from annolid.utils.safe_http import build_http_request, read_bounded, safe_urlopen
 
 from .function_base import FunctionTool
+
+try:  # pragma: no cover - optional dependency
+    import yaml as _yaml  # type: ignore
+except Exception:  # pragma: no cover
+    _yaml = None
+
+
+def _read_skill_frontmatter(skill_md: Path) -> dict[str, Any]:
+    try:
+        content = skill_md.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    if not content.startswith("---"):
+        return {}
+    match = re.match(r"^---\n(.*?)\n---(?:\n|$)", content, re.DOTALL)
+    if not match:
+        return {}
+    raw = match.group(1)
+    if _yaml is not None:
+        try:
+            parsed = _yaml.safe_load(raw) or {}
+            if isinstance(parsed, dict):
+                return dict(parsed)
+        except Exception:
+            pass
+    meta: dict[str, Any] = {}
+    for line in raw.split("\n"):
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        meta[key.strip()] = value.strip().strip("\"'")
+    return meta
 
 
 def _resolve_workspace(workspace: Path | str | None) -> Path:
@@ -353,6 +387,40 @@ async def clawhub_install_skill(
                 return {
                     "ok": False,
                     "error": "Downloaded package did not contain SKILL.md.",
+                    "slug": slug_text,
+                    "workspace": str(ws),
+                    "source": "clawhub",
+                }
+            skill_md = source_root / "SKILL.md"
+            frontmatter = _read_skill_frontmatter(skill_md)
+            signed_required = bool(require_signed_skills())
+            manifest = validate_skill_manifest(
+                frontmatter,
+                skill_path=skill_md,
+                require_signature=signed_required,
+            )
+            if not manifest.valid:
+                emit_governance_event(
+                    event_type="skills",
+                    action="install",
+                    outcome="blocked",
+                    actor="operator",
+                    details={
+                        "workspace": str(ws),
+                        "slug": slug_text,
+                        "reason": "manifest_validation_failed",
+                        "errors": list(manifest.errors),
+                        "require_signed_skills": signed_required,
+                        "source": "clawhub",
+                    },
+                )
+                return {
+                    "ok": False,
+                    "error": (
+                        "Skill package failed manifest/signature validation: "
+                        + "; ".join(manifest.errors)
+                    ),
+                    "errors": list(manifest.errors),
                     "slug": slug_text,
                     "workspace": str(ws),
                     "source": "clawhub",
