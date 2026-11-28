@@ -1495,9 +1495,14 @@ def _cmd_render_pose_video(args: argparse.Namespace) -> int:
         thickness=int(args.thickness),
         point_radius=int(args.point_radius),
         trail_length=int(args.trail_length),
+        trail_node=str(getattr(args, "trail_node", "all") or "all"),
+        trail_alpha=float(getattr(args, "trail_alpha", 0.75)),
+        trail_alpha_fade=not bool(getattr(args, "no_trail_fade", False)),
+        trail_width=getattr(args, "trail_width", None),
         draw_labels=bool(args.draw_labels),
         draw_instance_names=not bool(args.no_instance_names),
         draw_frame_index=not bool(args.no_frame_index),
+        include_unlabeled=not bool(getattr(args, "labeled_only", False)),
         max_bone_dist=args.max_bone_dist,
         start_frame=int(args.start_frame),
         end_frame=args.end_frame,
@@ -1519,6 +1524,56 @@ def _cmd_render_pose_video(args: argparse.Namespace) -> int:
             f"Rendered {res.frames_rendered} frame(s) ({res.frames_with_pose} with pose, "
             f"mode={res.color_mode}) -> {res.output_video_path}"
         )
+    return 0
+
+
+def _cmd_pose_qc(args: argparse.Namespace) -> int:
+    from annolid.postprocessing.pose_label_qc import (
+        PoseLabelQCConfig,
+        format_pose_label_qc_table,
+        run_pose_label_qc,
+        write_pose_label_qc_report,
+    )
+
+    ordered_chains: list[tuple[str, ...]] = []
+    for raw in getattr(args, "chains", None) or []:
+        parts = tuple(p.strip() for p in str(raw).split(",") if p.strip())
+        if len(parts) >= 3:
+            ordered_chains.append(parts)
+
+    cfg = PoseLabelQCConfig(
+        user_instances_only=not bool(getattr(args, "include_predicted", False)),
+        exclude_occluded_geometry=not bool(getattr(args, "include_occluded", False)),
+        detect_lr_flip=not bool(getattr(args, "no_lr_flip", False)),
+        detect_chimera=not bool(getattr(args, "no_chimera", False)),
+        detect_duplicate_split=not bool(getattr(args, "no_duplicate_split", False)),
+        detect_bone_outliers=not bool(getattr(args, "no_bone_outliers", False)),
+        detect_pose_extent=not bool(getattr(args, "no_pose_extent", False)),
+        detect_chain_order=bool(getattr(args, "chain_order", False) or ordered_chains),
+        ordered_chains=tuple(ordered_chains),
+        detect_negative_conflicts=not bool(
+            getattr(args, "no_negative_conflicts", False)
+        ),
+    )
+    report = run_pose_label_qc(
+        args.source,
+        source_format=str(args.source_format or "auto"),
+        pose_schema=args.pose_schema,
+        config=cfg,
+    )
+    artifacts: dict[str, str] = {}
+    if args.output_dir:
+        artifacts = write_pose_label_qc_report(report, args.output_dir)
+
+    if bool(getattr(args, "json", False)):
+        payload = report.to_dict()
+        if artifacts:
+            payload["artifacts"] = artifacts
+        print(json.dumps(payload, indent=2))
+    else:
+        print(format_pose_label_qc_table(report))
+        if artifacts:
+            print(f"\nQC report written to: {artifacts.get('json') or args.output_dir}")
     return 0
 
 
@@ -5766,6 +5821,33 @@ def _build_root_parser() -> argparse.ArgumentParser:
         help="Number of recent frames for fading motion trails (default: 0 = disabled).",
     )
     render_pose_p.add_argument(
+        "--trail-node",
+        default="all",
+        help="Which node to trace for motion trails: 'all', 'centroid', or a keypoint name (default: all).",
+    )
+    render_pose_p.add_argument(
+        "--trail-alpha",
+        type=float,
+        default=0.75,
+        help="Base opacity for motion trails in (0, 1] (default: 0.75).",
+    )
+    render_pose_p.add_argument(
+        "--trail-width",
+        type=int,
+        default=None,
+        help="Optional motion trail stroke width in pixels (defaults to --thickness).",
+    )
+    render_pose_p.add_argument(
+        "--no-trail-fade",
+        action="store_true",
+        help="Keep constant trail opacity/width instead of fading older segments.",
+    )
+    render_pose_p.add_argument(
+        "--labeled-only",
+        action="store_true",
+        help="Only export frames that contain at least one pose instance.",
+    )
+    render_pose_p.add_argument(
         "--draw-labels",
         action="store_true",
         help="Draw keypoint names next to markers.",
@@ -5822,6 +5904,88 @@ def _build_root_parser() -> argparse.ArgumentParser:
         help="Emit machine-readable JSON summary.",
     )
     render_pose_p.set_defaults(_handler=_cmd_render_pose_video)
+
+    pose_qc_p = sub.add_parser(
+        "pose-qc",
+        help="Run Pose Label Quality Control checks (L/R flips, chimeras, duplicate/split instances, bone/extent outliers, chain order, negative conflicts).",
+    )
+    pose_qc_p.add_argument(
+        "source",
+        help="Input pose source (LabelMe dir, SLEAP .slp/.h5, DLC CSV/H5, COCO JSON, Tracking CSV).",
+    )
+    pose_qc_p.add_argument(
+        "--source-format",
+        default="auto",
+        help="Input format hint (default: auto).",
+    )
+    pose_qc_p.add_argument(
+        "--pose-schema",
+        default=None,
+        help="Optional PoseSchema JSON/YAML for skeleton edges and symmetry pairs.",
+    )
+    pose_qc_p.add_argument(
+        "--include-predicted",
+        action="store_true",
+        help="Include predicted instances in QC checks (default inspects user-labeled instances only).",
+    )
+    pose_qc_p.add_argument(
+        "--include-occluded",
+        action="store_true",
+        help="Include occluded keypoint coordinates in geometric QC checks (excluded by default).",
+    )
+    pose_qc_p.add_argument(
+        "--no-lr-flip",
+        action="store_true",
+        help="Disable left/right bilateral flip detection.",
+    )
+    pose_qc_p.add_argument(
+        "--no-chimera",
+        action="store_true",
+        help="Disable chimera (mixed animal parts) detection.",
+    )
+    pose_qc_p.add_argument(
+        "--no-duplicate-split",
+        action="store_true",
+        help="Disable duplicate / complementary split instance detection.",
+    )
+    pose_qc_p.add_argument(
+        "--no-bone-outliers",
+        action="store_true",
+        help="Disable stretched/collapsed bone length outlier detection.",
+    )
+    pose_qc_p.add_argument(
+        "--no-pose-extent",
+        action="store_true",
+        help="Disable unusually large/small animal extent outlier detection.",
+    )
+    pose_qc_p.add_argument(
+        "--chain-order",
+        action="store_true",
+        help="Enable ordered keypoint chain reversal / self-intersection checks.",
+    )
+    pose_qc_p.add_argument(
+        "--chains",
+        action="append",
+        default=None,
+        help="Comma-separated ordered keypoint chain (e.g. 'nose,neck,spine,tail_base,tail_tip'); may be repeated.",
+    )
+    pose_qc_p.add_argument(
+        "--no-negative-conflicts",
+        action="store_true",
+        help="Disable negative-frame shape conflict check for LabelMe directories.",
+    )
+    pose_qc_p.add_argument(
+        "--output-dir",
+        "-o",
+        default=None,
+        help="Optional output directory for pose_label_qc.json and pose_label_qc.csv.",
+    )
+    pose_qc_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON summary.",
+    )
+    pose_qc_p.set_defaults(_handler=_cmd_pose_qc)
 
     tb_p = sub.add_parser(
         "dino-kpseg-embeddings",
