@@ -681,6 +681,7 @@ def test_sim2real_job_workspace_isolation_concurrency_and_disk_persistence(
 
     # Finish job A and verify disk persistence across a fresh manager (simulating restart).
     gate.set()
+    snap = None
     deadline = time.time() + 3.0
     while time.time() < deadline:
         snap = json.loads(
@@ -689,6 +690,7 @@ def test_sim2real_job_workspace_isolation_concurrency_and_disk_persistence(
         if snap["job"]["status"] == "completed":
             break
         time.sleep(0.02)
+    assert snap is not None and snap["job"]["status"] == "completed"
 
     persisted_file = proj_a / "sim2real_jobs" / f"{job_a}.json"
     assert persisted_file.is_file()
@@ -942,3 +944,43 @@ def test_sim2real_job_id_selector_and_tool_timeout_boost() -> None:
         prompt="sample my videos and use 3d mouse simulation to train pose estimation",
     )
     assert boosted >= 900.0
+
+
+def test_sim2real_job_terminal_status_is_persisted_before_visible(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Observing status='completed' from get() must guarantee disk state is already completed."""
+    from annolid.core.agent.tools import sim2real as sim2real_tool_mod
+
+    proj = tmp_path / "proj"
+    proj.mkdir(parents=True)
+    orig_write = sim2real_tool_mod.atomic_write_json
+
+    def _slow_write(path: Path, payload: dict[str, Any], *args: Any, **kwargs: Any):
+        if payload.get("status") == "completed":
+            time.sleep(0.08)
+        return orig_write(path, payload, *args, **kwargs)
+
+    monkeypatch.setattr(sim2real_tool_mod, "atomic_write_json", _slow_write)
+
+    mgr = Sim2RealJobManager()
+    started = mgr.start(
+        action="iterate",
+        project_dir=str(proj),
+        runner=lambda _log, _prog, _cancel: {"ok": True},
+    )
+    job_id = started["job_id"]
+
+    deadline = time.time() + 3.0
+    snap = None
+    while time.time() < deadline:
+        snap = mgr.get(job_id)
+        if snap is not None and snap["status"] == "completed":
+            break
+        time.sleep(0.005)
+
+    assert snap is not None and snap["status"] == "completed"
+    # Immediately after observing 'completed', a fresh manager reading disk MUST see 'completed'.
+    recovered = Sim2RealJobManager().get(job_id, project_dir=str(proj))
+    assert recovered is not None
+    assert recovered["status"] == "completed"

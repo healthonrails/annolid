@@ -223,8 +223,7 @@ class Sim2RealJobManager:
             self._prune_locked()
             self._jobs[job_id] = job
             initial_snap = job.snapshot(tail_lines=40)
-
-        self._persist_snapshot(initial_snap)
+            self._persist_snapshot(initial_snap)
 
         def _log_cb(line: str) -> None:
             text = str(line or "").strip()
@@ -236,7 +235,6 @@ class Sim2RealJobManager:
                     del job.logs[: len(job.logs) - self._max_log_lines]
 
         def _progress_cb(pct: int, label: str) -> None:
-            snap: dict[str, Any] | None = None
             with self._lock:
                 new_pct = max(0, min(100, int(pct)))
                 new_stage = str(label or "").strip()
@@ -247,9 +245,9 @@ class Sim2RealJobManager:
                 if new_stage:
                     job.stage = new_stage
                 if changed:
-                    snap = job.snapshot(tail_lines=60)
-            if snap is not None:
-                self._persist_snapshot(snap)
+                    # Persist inside lock so disk writes remain strictly ordered
+                    # and cannot overwrite a later terminal snapshot.
+                    self._persist_snapshot(job.snapshot(tail_lines=60))
 
         def _worker() -> None:
             try:
@@ -264,22 +262,23 @@ class Sim2RealJobManager:
                         job.stage = "Completed"
                     job.result = res
                     job.ended_at = time.time()
-                    final_snap = job.snapshot(tail_lines=100)
+                    # Persist before releasing lock so any caller observing the
+                    # terminal status also sees the terminal record on disk.
+                    self._persist_snapshot(job.snapshot(tail_lines=100))
             except InterruptedError as exc:
                 with self._lock:
                     job.status = "cancelled"
                     job.stage = "Cancelled"
                     job.error = str(exc)
                     job.ended_at = time.time()
-                    final_snap = job.snapshot(tail_lines=100)
+                    self._persist_snapshot(job.snapshot(tail_lines=100))
             except Exception as exc:
                 with self._lock:
                     job.status = "cancelled" if job.cancel_event.is_set() else "failed"
                     job.stage = "Cancelled" if job.cancel_event.is_set() else "Failed"
                     job.error = str(exc)
                     job.ended_at = time.time()
-                    final_snap = job.snapshot(tail_lines=100)
-            self._persist_snapshot(final_snap)
+                    self._persist_snapshot(job.snapshot(tail_lines=100))
 
         thread = threading.Thread(
             target=_worker,
@@ -390,7 +389,6 @@ class Sim2RealJobManager:
 
     def cancel(self, job_id: str, *, allowed_dir: Path | None = None) -> dict[str, Any]:
         jid = str(job_id or "").strip()
-        snap_to_persist: dict[str, Any] | None = None
         with self._lock:
             job = self._jobs.get(jid)
             if job is None:
@@ -411,16 +409,13 @@ class Sim2RealJobManager:
             job.cancel_event.set()
             job.status = "cancelling"
             job.stage = "Cancelling…"
-            snap_to_persist = job.snapshot(tail_lines=60)
-            result = {
+            self._persist_snapshot(job.snapshot(tail_lines=60))
+            return {
                 "ok": True,
                 "job_id": jid,
                 "project_dir": job.project_dir,
                 "status": "cancelling",
             }
-        if snap_to_persist is not None:
-            self._persist_snapshot(snap_to_persist)
-        return result
 
 
 _DEFAULT_SIM2REAL_JOB_MANAGER = Sim2RealJobManager()
