@@ -376,6 +376,16 @@ class WindowLifecycleMixin:
                 except Exception:
                     pass
         try:
+            recording_widget = getattr(self, "recording_widget", None)
+            if recording_widget is not None and (
+                getattr(recording_widget, "is_recording", False)
+                or getattr(recording_widget, "_async_writer", None) is not None
+                or getattr(recording_widget, "video_writer", None) is not None
+            ):
+                recording_widget.stop_recording(show_message=False)
+        except Exception as exc:
+            logger.debug("Failed stopping active recording on close: %s", exc)
+        try:
             self.clean_up()
         except Exception as exc:
             logger.debug("Failed during window cleanup on close: %s", exc)

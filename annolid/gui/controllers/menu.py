@@ -1050,7 +1050,62 @@ class MenuController:
         w.aiRectangle = AiRectangleWidget()
         w.aiRectangle.runRequested.connect(w._grounding_sam_interactive)
         w.aiRectangle.stopRequested.connect(w._cancel_grounding_sam)
-        w.recording_widget = RecordingWidget(lambda: w.canvas)
+
+        def _active_recording_view():
+            stack = getattr(w, "_viewer_stack", None) or getattr(
+                w, "viewer_stack", None
+            )
+            if stack is not None and hasattr(stack, "currentWidget"):
+                current = stack.currentWidget()
+                if current is not None:
+                    # Prefer raw canvas widget when a scroll area wrapping canvas is active.
+                    for scroll_attr in ("_main_scroll_area", "scrollArea"):
+                        scroll = getattr(w, scroll_attr, None)
+                        if scroll is not None and current is scroll:
+                            return getattr(w, "canvas", current)
+                    return current
+            return getattr(w, "canvas", None)
+
+        def _recording_source_fps():
+            loader = getattr(w, "video_loader", None)
+            return getattr(loader, "fps", None) if loader is not None else None
+
+        def _recording_default_dir():
+            for attr in ("video_file", "imagePath", "filename"):
+                raw = getattr(w, attr, None)
+                if raw:
+                    parent = Path(str(raw)).parent
+                    if parent.is_dir():
+                        return str(parent)
+            last_dir = getattr(w, "lastOpenDir", None)
+            if last_dir and Path(str(last_dir)).is_dir():
+                return str(last_dir)
+            return None
+
+        def _recording_source_stem():
+            for attr in ("video_file", "imagePath", "filename"):
+                raw = getattr(w, attr, None)
+                if raw:
+                    return Path(str(raw)).stem
+            return "canvas"
+
+        def _show_recording_status(msg: str) -> None:
+            bar = w.statusBar() if hasattr(w, "statusBar") else None
+            if bar is not None:
+                bar.showMessage(msg, 4000)
+
+        w.recording_widget = RecordingWidget(
+            lambda: w.canvas,
+            parent=w,
+            active_view_getter=_active_recording_view,
+            window_getter=lambda: w,
+            source_fps_getter=_recording_source_fps,
+            default_dir_getter=_recording_default_dir,
+            source_stem_getter=_recording_source_stem,
+            settings_getter=lambda: getattr(w, "settings", None),
+        )
+        w.recording_widget.recording_status_changed.connect(_show_recording_status)
+        w.recording_menu = w.recording_widget.build_menu(w)
 
         w.patch_similarity_action = self._action_factory(
             w.tr("Patch Similarity"),
@@ -1473,13 +1528,17 @@ class MenuController:
                     item.setIconText(formatted)
                 except Exception:
                     pass
-                w.tools.add_stacked_action(
+                widget_action = w.tools.add_stacked_action(
                     item,
                     formatted,
                     width=58,
                     min_height=68,
                     icon_size=QtCore.QSize(32, 32),
                 )
+                if item is w.recording_widget.record_action:
+                    btn = w.tools.widgetForAction(widget_action)
+                    if btn is not None:
+                        w.recording_widget.attach_toolbar_button(btn, w.recording_menu)
                 continue
 
             # Fallback: keep existing behavior.
@@ -1675,6 +1734,7 @@ class MenuController:
                 w.pca_map_action,
             ),
             (view_3d_menu.menuAction(),),
+            (w.recording_menu.menuAction(),),
             (actions["glitter2"],),
         ]
         self._add_menu_sections(w.menus.view, view_sections)
@@ -1738,6 +1798,7 @@ class MenuController:
                 actions["optical_flow_settings"],
                 actions["depth_settings"],
                 actions["sam3d_settings"],
+                w.recording_widget.settings_action,
             ),
             (
                 w.patch_similarity_settings_action,

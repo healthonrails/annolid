@@ -46,6 +46,9 @@ class PlaybackDrawMixin:
 
     def populateModeActions(self):
         tool, menu = self.actions.tool, self.actions.menu
+        rec_widget = getattr(self, "recording_widget", None)
+        rec_action = getattr(rec_widget, "record_action", None)
+        rec_menu = getattr(self, "recording_menu", None)
         self.tools.clear()
         self.tools.setToolButtonStyle(QtCore.Qt.ToolButtonTextUnderIcon)
         self.tools.setIconSize(QtCore.QSize(32, 32))
@@ -60,18 +63,25 @@ class PlaybackDrawMixin:
                 self.tools.addAction(item.menuAction())
                 continue
             if isinstance(item, QtWidgets.QAction):
-                stacked = format_tool_button_text(item.text())
+                if item is rec_action and getattr(rec_widget, "is_recording", False):
+                    stacked = item.iconText() or format_tool_button_text(item.text())
+                else:
+                    stacked = format_tool_button_text(item.text())
                 try:
                     item.setIconText(stacked)
                 except Exception:
                     pass
-                self.tools.add_stacked_action(
+                widget_action = self.tools.add_stacked_action(
                     item,
                     stacked,
                     width=58,
                     min_height=68,
                     icon_size=QtCore.QSize(32, 32),
                 )
+                if item is rec_action and rec_widget is not None:
+                    btn = self.tools.widgetForAction(widget_action)
+                    if btn is not None:
+                        rec_widget.attach_toolbar_button(btn, rec_menu)
                 continue
             self.tools.addAction(item)
         kp_action = getattr(self, "toggle_keypoint_sequence_action", None)
