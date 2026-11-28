@@ -29,9 +29,9 @@ from annolid.annotation.pose_interop.converters import read_pose_dataset
 from annolid.annotation.pose_interop.model import PoseDataset, PoseFrame
 from annolid.annotation.pose_schema import PoseSchema, find_pose_schema_in_dir
 from annolid.utils.draw import (
-    SKELETON_INSTANCE_COLORS_BGR,
     _draw_dashed_line_cv2,
 )
+from annolid.utils.palette import get_instance_color_bgr
 
 __all__ = [
     "PoseVideoRenderConfig",
@@ -73,9 +73,14 @@ class PoseVideoRenderConfig:
     thickness: int = 2
     point_radius: int = 4
     trail_length: int = 0
+    trail_node: str = "all"  # "all" | "centroid" | <keypoint_name>
+    trail_alpha: float = 0.75
+    trail_alpha_fade: bool = True
+    trail_width: Optional[int] = None
     draw_labels: bool = False
     draw_instance_names: bool = True
     draw_frame_index: bool = True
+    include_unlabeled: bool = True
     max_bone_dist: Optional[float] = None
     start_frame: int = 0
     end_frame: Optional[int] = None
@@ -135,6 +140,44 @@ def color_for_confidence(score: Optional[float]) -> Tuple[int, int, int]:
     return (b, g, r)
 
 
+def _draw_alpha_line_cv2(
+    canvas: np.ndarray,
+    p0: Tuple[int, int],
+    p1: Tuple[int, int],
+    color_bgr: Tuple[int, int, int],
+    thickness: int,
+    alpha: float,
+) -> None:
+    """Alpha-blend an antialiased line onto ``canvas`` in-place via tight ROI."""
+    a = max(0.0, min(1.0, float(alpha)))
+    if a <= 0.01:
+        return
+    if a >= 0.99:
+        cv2.line(
+            canvas, p0, p1, color_bgr, max(1, int(thickness)), lineType=cv2.LINE_AA
+        )
+        return
+    h, w = canvas.shape[:2]
+    pad = max(2, int(thickness) + 2)
+    x0 = max(0, min(p0[0], p1[0]) - pad)
+    y0 = max(0, min(p0[1], p1[1]) - pad)
+    x1 = min(w, max(p0[0], p1[0]) + pad + 1)
+    y1 = min(h, max(p0[1], p1[1]) + pad + 1)
+    if x1 <= x0 or y1 <= y0:
+        return
+    roi = canvas[y0:y1, x0:x1]
+    overlay = roi.copy()
+    cv2.line(
+        overlay,
+        (p0[0] - x0, p0[1] - y0),
+        (p1[0] - x0, p1[1] - y0),
+        color_bgr,
+        max(1, int(thickness)),
+        lineType=cv2.LINE_AA,
+    )
+    cv2.addWeighted(overlay, a, roi, 1.0 - a, 0.0, dst=roi)
+
+
 def draw_pose_frame_overlay(
     frame_bgr: np.ndarray,
     frame_pose: Optional[PoseFrame],
@@ -177,12 +220,19 @@ def draw_pose_frame_overlay(
                 )
 
     if frame_pose is not None:
+        trail_node_cfg = str(config.trail_node or "all").strip()
+        trail_node_low = trail_node_cfg.lower()
+        base_trail_alpha = max(0.05, min(1.0, float(config.trail_alpha)))
+        base_trail_width = (
+            max(1, int(config.trail_width))
+            if config.trail_width is not None
+            else max(1, int(config.thickness))
+        )
+
         for i_fallback, inst in enumerate(frame_pose.instances):
             inst_name = str(inst.instance_name or f"instance_{i_fallback}")
             inst_idx = instance_index.get(inst_name, i_fallback)
-            inst_color = SKELETON_INSTANCE_COLORS_BGR[
-                inst_idx % len(SKELETON_INSTANCE_COLORS_BGR)
-            ]
+            inst_color = get_instance_color_bgr(inst_idx)
 
             parsed: Dict[str, Tuple[int, int, int, Optional[float]]] = {}
             for kp_name, pt in inst.keypoints.items():
@@ -203,36 +253,74 @@ def draw_pose_frame_overlay(
                 )
                 parsed[kp_name] = (px, py, vis, pt.score)
 
-                if trails is not None and config.trail_length > 1:
+            # 1. Update & draw fading motion trails underneath skeleton.
+            if trails is not None and config.trail_length > 1 and parsed:
+                trail_keys: list[str] = []
+                if trail_node_low == "centroid":
+                    cx = int(round(sum(p[0] for p in parsed.values()) / len(parsed)))
+                    cy = int(round(sum(p[1] for p in parsed.values()) / len(parsed)))
                     buf = trails.setdefault(
-                        (inst_name, kp_name),
+                        (inst_name, "__centroid__"),
                         deque(maxlen=int(config.trail_length)),
                     )
-                    buf.append((px, py))
+                    buf.append((cx, cy))
+                    trail_keys = ["__centroid__"]
+                elif trail_node_low in ("", "all"):
+                    for kp_name, (px, py, _vis, _sc) in parsed.items():
+                        buf = trails.setdefault(
+                            (inst_name, kp_name),
+                            deque(maxlen=int(config.trail_length)),
+                        )
+                        buf.append((px, py))
+                    trail_keys = list(parsed.keys())
+                else:
+                    matched_kp = None
+                    if trail_node_cfg in parsed:
+                        matched_kp = trail_node_cfg
+                    else:
+                        for kp_name in parsed:
+                            if kp_name.lower() == trail_node_low:
+                                matched_kp = kp_name
+                                break
+                    if matched_kp is not None:
+                        px, py = parsed[matched_kp][0], parsed[matched_kp][1]
+                        buf = trails.setdefault(
+                            (inst_name, matched_kp),
+                            deque(maxlen=int(config.trail_length)),
+                        )
+                        buf.append((px, py))
+                        trail_keys = [matched_kp]
 
-            # 1. Draw fading motion trails underneath skeleton.
-            if trails is not None and config.trail_length > 1:
-                for kp_name in parsed:
-                    buf = trails.get((inst_name, kp_name))
+                for t_key in trail_keys:
+                    buf = trails.get((inst_name, t_key))
                     if not buf or len(buf) < 2:
                         continue
                     base_col = (
-                        color_for_bodypart(keypoint_index.get(kp_name, 0))
-                        if mode == "bodypart"
+                        color_for_bodypart(keypoint_index.get(t_key, 0))
+                        if (mode == "bodypart" and t_key != "__centroid__")
                         else inst_color
                     )
                     pts_list = list(buf)
                     n_seg = len(pts_list) - 1
                     for s_i in range(n_seg):
                         frac = float(s_i + 1) / float(n_seg)
-                        seg_col = tuple(int(c * (0.25 + 0.75 * frac)) for c in base_col)
-                        cv2.line(
+                        seg_alpha = (
+                            base_trail_alpha * (0.15 + 0.85 * frac)
+                            if config.trail_alpha_fade
+                            else base_trail_alpha
+                        )
+                        seg_width = (
+                            max(1, int(round(base_trail_width * (0.45 + 0.55 * frac))))
+                            if config.trail_alpha_fade
+                            else base_trail_width
+                        )
+                        _draw_alpha_line_cv2(
                             canvas,
                             pts_list[s_i],
                             pts_list[s_i + 1],
-                            seg_col,
-                            max(1, int(round(config.thickness * frac))),
-                            lineType=cv2.LINE_AA,
+                            base_col,
+                            seg_width,
+                            seg_alpha,
                         )
 
             # 2. Draw skeleton bones.
@@ -519,7 +607,11 @@ def render_pose_video(
             if not ret or frame is None:
                 break
             fp = pose_by_frame.get(cur_f)
-            if fp is not None and fp.instances:
+            has_pose = bool(fp is not None and fp.instances)
+            if not cfg.include_unlabeled and not has_pose:
+                cur_f += 1
+                continue
+            if has_pose:
                 frames_with_pose += 1
             rendered = draw_pose_frame_overlay(
                 frame,

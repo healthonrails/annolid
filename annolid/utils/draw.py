@@ -13,19 +13,18 @@ import cv2
 from pathlib import Path
 from typing import Mapping, Optional, Sequence, Tuple
 from annolid.utils.config import get_config
+from annolid.utils.palette import (
+    get_instance_color_bgr as get_instance_color_bgr,
+    get_instance_palette_bgr,
+)
 
 logger = logging.getLogger(__name__)
 
 # High-contrast BGR palette for OpenCV skeleton rendering across multiple instances.
+# First 8 entries match Annolid's historical palette; extended to 28 perceptually
+# distinct colors via CIEDE2000 (use get_instance_color_bgr for arbitrary indices).
 SKELETON_INSTANCE_COLORS_BGR: Tuple[Tuple[int, int, int], ...] = (
-    (255, 229, 0),  # cyan
-    (0, 179, 255),  # amber
-    (129, 64, 255),  # magenta
-    (174, 240, 105),  # emerald
-    (255, 136, 179),  # violet
-    (64, 110, 255),  # coral
-    (255, 196, 64),  # sky
-    (88, 238, 255),  # yellow
+    get_instance_palette_bgr(28)
 )
 
 
