@@ -488,9 +488,15 @@ class CoreInteractionMixin:
             advanced_params_dialog.is_auto_recovery_missing_instances_enabled()
         )
         if of_manager is not None:
-            of_manager.set_compute_optical_flow(
-                advanced_params_dialog.is_compute_optiocal_flow_enabled()
+            compute_flow_fn = getattr(
+                advanced_params_dialog,
+                "is_compute_optical_flow_enabled",
+                None,
+            ) or getattr(
+                advanced_params_dialog,
+                "is_compute_optiocal_flow_enabled",
             )
+            of_manager.set_compute_optical_flow(compute_flow_fn())
             of_manager.set_backend(advanced_params_dialog.get_optical_flow_backend())
         self._follow_prediction_progress = (
             advanced_params_dialog.is_follow_prediction_progress_enabled()

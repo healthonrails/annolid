@@ -424,15 +424,29 @@ class Shape(object):
         x2, y2 = pt2.x(), pt2.y()
         return QtCore.QRectF(x1, y1, x2 - x1, y2 - y1)
 
-    def _get_cached_mask_render(self, fill_rgba: tuple[int, int, int, int]):
-        """Build or reuse cached (QImage, contour_arrays) for a mask shape."""
+    @staticmethod
+    def _build_local_contour_path(contours):
+        """Build a mask-local QPainterPath once for reuse across repaints."""
+        if not contours or not _QT_AVAILABLE:
+            return None
+        path = QtGui.QPainterPath()
+        for contour in contours:
+            if len(contour) < 2:
+                continue
+            path.moveTo(float(contour[0, 1]), float(contour[0, 0]))
+            for point in contour[1:]:
+                path.lineTo(float(point[1]), float(point[0]))
+        return path
+
+    def _get_cached_mask_render_bundle(self, fill_rgba: tuple[int, int, int, int]):
+        """Build or reuse cached mask QImage/QPixmap and contour QPainterPath."""
         mask_arr = np.asarray(self.mask)
         if mask_arr.ndim > 2:
             mask_arr = mask_arr[..., 0]
         mask_bool = mask_arr.astype(bool, copy=False)
         h, w = mask_bool.shape[:2]
         if h <= 0 or w <= 0:
-            return None, []
+            return None
         cache = getattr(self, "_mask_paint_cache", None)
         if (
             cache is not None
@@ -440,7 +454,7 @@ class Shape(object):
             and cache.get("shape") == (h, w)
             and cache.get("fill_rgba") == fill_rgba
         ):
-            return cache["qimage"], cache["contours"]
+            return cache
 
         rgba = np.zeros((h, w, 4), dtype=np.uint8)
         rgba[mask_bool] = fill_rgba
@@ -452,25 +466,43 @@ class Shape(object):
             w * 4,
             QtGui.QImage.Format_RGBA8888,
         ).copy()
+        qpixmap = (
+            QtGui.QPixmap.fromImage(qimage)
+            if QtGui.QGuiApplication.instance() is not None
+            else None
+        )
 
-        # Reuse cached contours if only fill_rgba (hover/selection) changed.
+        # Reuse cached contours & QPainterPath if only fill_rgba (hover/selection) changed.
         if (
             cache is not None
             and cache.get("mask_ref") is self.mask
             and cache.get("shape") == (h, w)
         ):
             contours = cache["contours"]
+            contour_path = cache.get("contour_path")
+            if contour_path is None and contours:
+                contour_path = self._build_local_contour_path(contours)
         else:
             contours = _find_mask_contours(mask_bool)
+            contour_path = self._build_local_contour_path(contours)
 
         self._mask_paint_cache = {
             "mask_ref": self.mask,
             "shape": (h, w),
             "fill_rgba": fill_rgba,
             "qimage": qimage,
+            "qpixmap": qpixmap,
             "contours": contours,
+            "contour_path": contour_path,
         }
-        return qimage, contours
+        return self._mask_paint_cache
+
+    def _get_cached_mask_render(self, fill_rgba: tuple[int, int, int, int]):
+        """Build or reuse cached (QImage, contour_arrays) for a mask shape."""
+        bundle = self._get_cached_mask_render_bundle(fill_rgba)
+        if bundle is None:
+            return None, []
+        return bundle["qimage"], bundle["contours"]
 
     def paint(self, painter, image_width=None, image_height=None):
         if not _QT_AVAILABLE:
@@ -495,26 +527,25 @@ class Shape(object):
                 if fill_qcolor is not None
                 else (0, 255, 0, 128)
             )
-            qimage, contours = self._get_cached_mask_render(fill_rgba)
+            bundle = self._get_cached_mask_render_bundle(fill_rgba)
             origin_x = float(self.points[0].x())
             origin_y = float(self.points[0].y())
-            if qimage is not None and not qimage.isNull():
-                painter.drawImage(
-                    int(round(origin_x)),
-                    int(round(origin_y)),
-                    qimage,
-                )
+            if bundle is not None:
+                qpixmap = bundle.get("qpixmap")
+                qimage = bundle.get("qimage")
+                draw_x = int(round(origin_x))
+                draw_y = int(round(origin_y))
+                if qpixmap is not None and not qpixmap.isNull():
+                    painter.drawPixmap(draw_x, draw_y, qpixmap)
+                elif qimage is not None and not qimage.isNull():
+                    painter.drawImage(draw_x, draw_y, qimage)
 
-            if contours:
-                line_path = QtGui.QPainterPath()
-                for contour in contours:
-                    if len(contour) < 2:
-                        continue
-                    shifted = contour + [origin_y, origin_x]
-                    line_path.moveTo(float(shifted[0, 1]), float(shifted[0, 0]))
-                    for point in shifted[1:]:
-                        line_path.lineTo(float(point[1]), float(point[0]))
-                painter.drawPath(line_path)
+                contour_path = bundle.get("contour_path")
+                if contour_path is not None and not contour_path.isEmpty():
+                    painter.save()
+                    painter.translate(origin_x, origin_y)
+                    painter.drawPath(contour_path)
+                    painter.restore()
 
         if self.points and self.shape_type != "mask":
             # reset the queue used to render per-vertex styling in this paint pass
@@ -1250,7 +1281,7 @@ class Shape(object):
         result = cls.__new__(cls)
         memo[id(self)] = result
         for k, v in self.__dict__.items():
-            if k == "_mask_paint_cache":
+            if k in ("_mask_paint_cache", "_sam_mask_paint_cache"):
                 setattr(result, k, None)
             else:
                 setattr(result, k, copy.deepcopy(v, memo))
@@ -1449,6 +1480,7 @@ class MaskShape(MultipoinstShape):
 
     mask_color = np.array([0, 0, 255, 64], np.uint8)
     boundary_color = np.array([0, 0, 255, 128], np.uint8)
+    _boundary_kernel = np.ones((5, 5), dtype=np.uint8)
 
     def __init__(self, label=None, group_id=None, flags=None, description=None):
         super().__init__()
@@ -1465,51 +1497,125 @@ class MaskShape(MultipoinstShape):
         self.scale = 1
         self.points = []
         self.shape_type = "mask"
+        self._sam_mask_paint_cache = None
 
     def setScaleMask(self, scale, mask):
         self.scale = scale
         self.mask = mask
+        self._sam_mask_paint_cache = None
+
+    def _get_cached_sam_mask_render(self):
+        """Build or reuse cached (QImage, QPixmap) for a SAM preview mask."""
+        if self.mask is None or not _QT_AVAILABLE:
+            return None
+        mask_arr = np.asarray(self.mask)
+        if mask_arr.ndim > 2:
+            mask_arr = mask_arr[..., 0]
+        if mask_arr.ndim != 2 or mask_arr.size == 0:
+            return None
+
+        try:
+            scale_val = float(self.scale)
+        except (TypeError, ValueError):
+            scale_val = 1.0
+        if not np.isfinite(scale_val) or scale_val <= 0.0:
+            scale_val = 1.0
+
+        mask_color_arr = np.asarray(self.mask_color, dtype=np.uint8).ravel()[:4]
+        boundary_color_arr = np.asarray(self.boundary_color, dtype=np.uint8).ravel()[:4]
+        mask_color_key = tuple(int(v) for v in mask_color_arr)
+        boundary_color_key = tuple(int(v) for v in boundary_color_arr)
+
+        cache = getattr(self, "_sam_mask_paint_cache", None)
+        if (
+            cache is not None
+            and cache.get("mask_ref") is self.mask
+            and cache.get("shape") == mask_arr.shape
+            and cache.get("scale") == scale_val
+            and cache.get("mask_color") == mask_color_key
+            and cache.get("boundary_color") == boundary_color_key
+        ):
+            return cache
+
+        mask_u8 = np.where(mask_arr > 0, np.uint8(255), np.uint8(0))
+        if abs(scale_val - 1.0) > 1e-6:
+            inv_scale = 1.0 / scale_val
+            mask_u8 = cv2.resize(
+                mask_u8,
+                None,
+                fx=inv_scale,
+                fy=inv_scale,
+                interpolation=cv2.INTER_NEAREST,
+            )
+
+        h, w = mask_u8.shape[:2]
+        if (
+            self.rgba_mask is not None
+            and self.rgba_mask.shape == (h, w, 4)
+            and self.rgba_mask.dtype == np.uint8
+        ):
+            self.rgba_mask.fill(0)
+        else:
+            self.rgba_mask = np.zeros((h, w, 4), dtype=np.uint8)
+
+        x, y, bw, bh = cv2.boundingRect(mask_u8)
+        if bw > 0 and bh > 0:
+            # Pad by the 5x5 kernel radius so ROI erosion matches full-frame erosion exactly.
+            x0 = max(0, x - 2)
+            y0 = max(0, y - 2)
+            x1 = min(w, x + bw + 2)
+            y1 = min(h, y + bh + 2)
+            roi_mask = mask_u8[y0:y1, x0:x1]
+            roi_rgba = self.rgba_mask[y0:y1, x0:x1]
+            fg = roi_mask > 128
+            roi_rgba[fg] = mask_color_arr
+            eroded = cv2.erode(roi_mask, self._boundary_kernel, iterations=1)
+            roi_rgba[fg & (eroded <= 128)] = boundary_color_arr
+
+        self.rgba_mask = np.ascontiguousarray(self.rgba_mask)
+        qimage = QtGui.QImage(
+            self.rgba_mask.data,
+            w,
+            h,
+            w * 4,
+            QtGui.QImage.Format_RGBA8888,
+        ).copy()
+        qpixmap = (
+            QtGui.QPixmap.fromImage(qimage)
+            if QtGui.QGuiApplication.instance() is not None
+            else None
+        )
+        self._sam_mask_paint_cache = {
+            "mask_ref": self.mask,
+            "shape": mask_arr.shape,
+            "scale": scale_val,
+            "mask_color": mask_color_key,
+            "boundary_color": boundary_color_key,
+            "qimage": qimage,
+            "qpixmap": qpixmap,
+        }
+        return self._sam_mask_paint_cache
 
     def getQImageMask(
         self,
     ):
-        if self.mask is None:
+        bundle = self._get_cached_sam_mask_render()
+        if bundle is None:
             return None
-        mask = (self.mask * 255).astype(np.uint8)
-        mask = cv2.resize(
-            mask,
-            None,
-            fx=1 / self.scale,
-            fy=1 / self.scale,
-            interpolation=cv2.INTER_NEAREST,
-        )
-        if (
-            self.rgba_mask is not None
-            and mask.shape[0] == self.rgba_mask.shape[0]
-            and mask.shape[1] == self.rgba_mask.shape[1]
-        ):
-            self.rgba_mask[:] = 0
-        else:
-            self.rgba_mask = np.zeros([mask.shape[0], mask.shape[1], 4], dtype=np.uint8)
-        self.rgba_mask[mask > 128] = self.mask_color
-        kernel = np.ones([5, 5], dtype=np.uint8)
-        bound = mask - cv2.erode(mask, kernel, iterations=1)
-        self.rgba_mask[bound > 128] = self.boundary_color
-        self.rgba_mask = np.ascontiguousarray(self.rgba_mask)
-        qimage = QtGui.QImage(
-            self.rgba_mask.data,
-            self.rgba_mask.shape[1],
-            self.rgba_mask.shape[0],
-            self.rgba_mask.shape[1] * 4,
-            QtGui.QImage.Format_RGBA8888,
-        ).copy()
-        return qimage
+        return bundle["qimage"]
 
     def paint(self, painter, image_width=None, image_height=None):
-        if not self.visible:
+        if not self.visible or not _QT_AVAILABLE:
             return
-        qimage = self.getQImageMask()
-        if qimage is not None:
+        bundle = self._get_cached_sam_mask_render()
+        if bundle is None:
+            return
+        qpixmap = bundle.get("qpixmap")
+        if qpixmap is not None and not qpixmap.isNull():
+            painter.drawPixmap(QtCore.QPoint(0, 0), qpixmap)
+            return
+        qimage = bundle.get("qimage")
+        if qimage is not None and not qimage.isNull():
             painter.drawImage(QtCore.QPoint(0, 0), qimage)
 
     def toPolygons(

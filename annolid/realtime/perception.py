@@ -2434,8 +2434,10 @@ class PerceptionProcess:
                 masks = result.masks.data.cpu().numpy()
                 boxes = result.boxes
 
-                # Create colored mask overlay
+                # Blend colored masks only on masked target pixels so unmasked
+                # background is never darkened.
                 mask_overlay = np.zeros_like(frame)
+                combined_mask = np.zeros(frame.shape[:2], dtype=bool)
                 colors = [
                     (255, 0, 0),
                     (0, 255, 0),
@@ -2448,21 +2450,34 @@ class PerceptionProcess:
                     if i < len(boxes):
                         class_id = int(boxes.cls[i])
                         # class_names is a dict: {id: name}
-                        class_name = self.class_names[class_id]
+                        class_name = (
+                            self.class_names.get(class_id, str(class_id))
+                            if isinstance(self.class_names, dict)
+                            else self.class_names[class_id]
+                        )
 
                         if class_name in self.config.target_behaviors:
                             color = colors[i % len(colors)]
                             mask_resized = cv2.resize(
-                                mask, (frame.shape[1], frame.shape[0])
+                                mask,
+                                (frame.shape[1], frame.shape[0]),
+                                interpolation=cv2.INTER_NEAREST,
                             )
                             mask_bool = mask_resized > 0.5
-                            mask_overlay[mask_bool] = color
+                            if np.any(mask_bool):
+                                mask_overlay[mask_bool] = color
+                                combined_mask |= mask_bool
 
-                # Blend with original frame
-                alpha = 0.3
-                annotated_frame = cv2.addWeighted(
-                    annotated_frame, 1 - alpha, mask_overlay, alpha, 0
-                )
+                if np.any(combined_mask):
+                    alpha = 0.3
+                    blended = (
+                        annotated_frame[combined_mask].astype(np.float32)
+                        * (1.0 - alpha)
+                        + mask_overlay[combined_mask].astype(np.float32) * alpha
+                    )
+                    annotated_frame[combined_mask] = np.clip(
+                        np.rint(blended), 0, 255
+                    ).astype(annotated_frame.dtype)
 
             # Add performance info (existing code)
             fps_text = (

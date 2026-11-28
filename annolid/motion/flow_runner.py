@@ -30,6 +30,7 @@ from typing import Any, Callable, List, Mapping, Optional, Tuple
 import cv2
 import numpy as np
 
+from annolid.motion import flow_viz
 from annolid.motion.optical_flow import (
     DEFAULT_FARNEBACK_ITERATIONS,
     DEFAULT_FARNEBACK_LEVELS,
@@ -43,6 +44,28 @@ from annolid.motion.optical_flow import (
 from annolid.utils import draw
 
 DEFAULT_FLOW_GZIP_COMPRESSLEVEL = 3
+_PERCENTILE_MAX_SAMPLES = 65536
+
+
+def _fast_percentile(
+    arr: np.ndarray,
+    q: float,
+    *,
+    max_samples: int = _PERCENTILE_MAX_SAMPLES,
+    default: float = 1.0,
+) -> float:
+    """Compute exact percentile on small arrays and strided percentile on large frames."""
+    if arr.size == 0:
+        return float(default)
+    flat = arr.ravel()
+    if flat.size > max_samples:
+        stride = max(1, flat.size // max_samples)
+        flat = flat[::stride]
+    if not np.isfinite(flat).all():
+        flat = flat[np.isfinite(flat)]
+        if flat.size == 0:
+            return float(default)
+    return float(np.percentile(flat, q))
 
 
 def flow_to_color(
@@ -50,6 +73,7 @@ def flow_to_color(
     max_mag: Optional[float] = None,
     *,
     mag: Optional[np.ndarray] = None,
+    ang_deg: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
     Convert flow (H, W, 2) to an RGB visualization similar to classic flow color wheels.
@@ -60,23 +84,28 @@ def flow_to_color(
     dy = flow_f32[..., 1]
     h, w = dx.shape[:2]
 
-    computed_mag, ang_deg = cv2.cartToPolar(dx, dy, angleInDegrees=True)
-    mag_arr = computed_mag if mag is None else np.asarray(mag, dtype=np.float32)
+    if mag is not None and ang_deg is not None:
+        mag_arr = np.asarray(mag, dtype=np.float32)
+        ang_work = np.array(ang_deg, dtype=np.float32, copy=True)
+    else:
+        computed_mag, computed_ang = cv2.cartToPolar(dx, dy, angleInDegrees=True)
+        mag_arr = computed_mag if mag is None else np.asarray(mag, dtype=np.float32)
+        ang_work = (
+            computed_ang
+            if ang_deg is None
+            else np.array(ang_deg, dtype=np.float32, copy=True)
+        )
 
     if max_mag is None:
-        if np.isfinite(mag_arr).all():
-            max_mag = float(np.percentile(mag_arr, 95)) if mag_arr.size else 1.0
-        else:
-            finite = mag_arr[np.isfinite(mag_arr)]
-            max_mag = float(np.percentile(finite, 95)) if finite.size else 1.0
+        max_mag = _fast_percentile(mag_arr, 95.0, default=1.0)
     max_mag = max(float(max_mag), 1e-6)
 
     hsv = np.empty((h, w, 3), dtype=np.uint8)
-    if not np.isfinite(ang_deg).all():
-        ang_deg = np.nan_to_num(ang_deg, nan=0.0, posinf=0.0, neginf=0.0)
-    np.multiply(ang_deg, 0.5, out=ang_deg)
-    np.clip(ang_deg, 0.0, 179.0, out=ang_deg)
-    hsv[..., 0] = ang_deg
+    if not np.isfinite(ang_work).all():
+        ang_work = np.nan_to_num(ang_work, nan=0.0, posinf=0.0, neginf=0.0)
+    np.multiply(ang_work, 0.5, out=ang_work)
+    np.clip(ang_work, 0.0, 179.0, out=ang_work)
+    hsv[..., 0] = ang_work
 
     sat = (
         mag_arr.copy()
@@ -90,32 +119,92 @@ def flow_to_color(
     return cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
 
 
+def flow_to_colorwheel(
+    flow: np.ndarray,
+    max_mag: Optional[float] = None,
+    *,
+    mag: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Convert flow (H, W, 2) to a Middlebury colorwheel RGB visualization."""
+    flow_f32 = np.asarray(flow, dtype=np.float32)
+    dx = flow_f32[..., 0]
+    dy = flow_f32[..., 1]
+    if max_mag is None:
+        mag_arr = (
+            np.hypot(dx, dy).astype(np.float32, copy=False)
+            if mag is None
+            else np.asarray(mag, dtype=np.float32)
+        )
+        max_mag = _fast_percentile(mag_arr, 95.0, default=1.0)
+    inv_scale = 1.0 / max(float(max_mag), 1e-6)
+    return flow_viz.flow_uv_to_colors(
+        dx * inv_scale, dy * inv_scale, convert_to_bgr=False
+    )
+
+
+def _rgb_to_rgba_overlay(
+    rgb: np.ndarray,
+    *,
+    opacity: int = 70,
+    mag: Optional[np.ndarray] = None,
+    max_mag: Optional[float] = None,
+    fade_static: bool = False,
+) -> np.ndarray:
+    """Pack an RGB overlay into a contiguous RGBA buffer without intermediate copies."""
+    h, w = rgb.shape[:2]
+    alpha_max = int(np.clip(float(opacity), 0.0, 100.0) / 100.0 * 255.0)
+    rgba = np.empty((h, w, 4), dtype=np.uint8)
+    rgba[..., :3] = rgb
+    if fade_static and mag is not None and alpha_max > 0 and mag.size > 0:
+        scale_ref = (
+            max(float(max_mag), 1e-6)
+            if max_mag is not None
+            else max(_fast_percentile(mag, 95.0, default=1.0), 1e-6)
+        )
+        # Smoothly attenuate near-zero static pixels so the white neutral background
+        # of HSV/colorwheel maps does not haze over stationary video regions.
+        ramp = np.clip(
+            np.nan_to_num(mag, nan=0.0, posinf=scale_ref, neginf=0.0)
+            * (4.0 / scale_ref),
+            0.0,
+            1.0,
+        )
+        rgba[..., 3] = np.clip(np.rint(ramp * alpha_max), 0.0, 255.0).astype(np.uint8)
+    else:
+        rgba[..., 3] = alpha_max
+    return rgba
+
+
 def flow_to_quiver_rgba(
     flow: np.ndarray,
     *,
     opacity: int = 70,
     step: int = 16,
     gain: float = 1.0,
+    arrowheads: bool = True,
 ) -> np.ndarray:
-    """Render flow vectors onto a transparent RGBA overlay."""
+    """Render flow vectors directly onto a single transparent RGBA overlay."""
     flow_f32 = np.asarray(flow, dtype=np.float32)
     h, w = flow_f32.shape[:2]
+    rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    alpha_val = int(np.clip(float(opacity), 0.0, 100.0) / 100.0 * 255.0)
+    if h <= 0 or w <= 0 or alpha_val == 0:
+        return rgba
+
     gain_f = float(gain)
     flow_scaled = flow_f32 if gain_f == 1.0 else (flow_f32 * gain_f)
-    blank = np.zeros((h, w, 3), dtype=np.uint8)
-    arrows_bgr = draw.draw_flow(blank, flow_scaled, step=max(1, int(step)))
-    arrows_rgb = cv2.cvtColor(arrows_bgr, cv2.COLOR_BGR2RGB)
-    mask = (
-        (arrows_bgr[..., 0] != 0)
-        | (arrows_bgr[..., 1] != 0)
-        | (arrows_bgr[..., 2] != 0)
+    # Pure green has identical channel values in RGB and BGR, so OpenCV polylines can
+    # write directly into the 4-channel RGBA buffer in a single pass with zero copies.
+    draw.draw_flow(
+        rgba,
+        flow_scaled,
+        step=max(1, int(step)),
+        quiver=(0, 100, 0, alpha_val),
+        in_place=True,
+        draw_arrowheads=bool(arrowheads),
+        dot_color=(0, 255, 0, alpha_val),
     )
-    alpha_val = int(np.clip(float(opacity), 0.0, 100.0) / 100.0 * 255.0)
-    rgba = np.empty((h, w, 4), dtype=np.uint8)
-    rgba[..., :3] = arrows_rgb
-    rgba[..., 3] = 0
-    rgba[mask, 3] = alpha_val
-    return np.ascontiguousarray(rgba)
+    return rgba
 
 
 def render_flow_overlay(
@@ -127,15 +216,51 @@ def render_flow_overlay(
     quiver_gain: float = 1.0,
     max_mag: Optional[float] = None,
     mag: Optional[np.ndarray] = None,
+    ang_deg: Optional[np.ndarray] = None,
+    as_rgba: bool = False,
+    fade_static: bool = False,
+    arrowheads: bool = True,
 ) -> np.ndarray:
-    """Render either an HSV RGB overlay or a quiver RGBA overlay for `flow`."""
-    if str(visualization or "").strip().lower() == "hsv":
-        return flow_to_color(flow, max_mag=max_mag, mag=mag)
+    """Render a quiver, HSV, or Middlebury colorwheel overlay for `flow`."""
+    viz = str(visualization or "").strip().lower()
+    if viz == "hsv":
+        rgb = flow_to_color(flow, max_mag=max_mag, mag=mag, ang_deg=ang_deg)
+        if not as_rgba:
+            return rgb
+        mag_for_alpha = (
+            mag
+            if mag is not None or not fade_static
+            else np.hypot(flow[..., 0], flow[..., 1]).astype(np.float32, copy=False)
+        )
+        return _rgb_to_rgba_overlay(
+            rgb,
+            opacity=opacity,
+            mag=mag_for_alpha,
+            max_mag=max_mag,
+            fade_static=fade_static,
+        )
+    if viz == "colorwheel":
+        rgb = flow_to_colorwheel(flow, max_mag=max_mag, mag=mag)
+        if not as_rgba:
+            return rgb
+        mag_for_alpha = (
+            mag
+            if mag is not None or not fade_static
+            else np.hypot(flow[..., 0], flow[..., 1]).astype(np.float32, copy=False)
+        )
+        return _rgb_to_rgba_overlay(
+            rgb,
+            opacity=opacity,
+            mag=mag_for_alpha,
+            max_mag=max_mag,
+            fade_static=fade_static,
+        )
     return flow_to_quiver_rgba(
         flow,
         opacity=opacity,
         step=quiver_step,
         gain=quiver_gain,
+        arrowheads=arrowheads,
     )
 
 
@@ -359,6 +484,8 @@ def process_video_flow(
     progress_callback: Optional[Callable[[int], None]] = None,
     preview_callback: Optional[Callable[[dict], None]] = None,
     stop_event: Optional[threading.Event] = None,
+    preview_as_rgba: bool = False,
+    fade_static: bool = False,
 ) -> None:
     """
     Compute optical flow for a video and optionally stream overlays/metrics.
@@ -462,29 +589,31 @@ def process_video_flow(
                 flow[..., 0] = cv2.GaussianBlur(flow[..., 0], (smooth_k, smooth_k), 0)
                 flow[..., 1] = cv2.GaussianBlur(flow[..., 1], (smooth_k, smooth_k), 0)
 
-            # Compute magnitude once and reuse across stats, HSV scaling, and NDJSON export.
-            mag = np.hypot(flow[..., 0], flow[..., 1]).astype(np.float32, copy=False)
+            # Compute polar magnitude/angle once and reuse across stats, preview, and NDJSON export.
+            ang_deg: Optional[np.ndarray] = None
+            if preview_callback is not None and viz_mode == "hsv":
+                mag, ang_deg = cv2.cartToPolar(
+                    flow[..., 0], flow[..., 1], angleInDegrees=True
+                )
+            else:
+                mag = np.hypot(flow[..., 0], flow[..., 1]).astype(
+                    np.float32, copy=False
+                )
             mean_dx, mean_dy, mean_mag = _compute_mean_flow(flow, mag=mag)
             stats.append((frame_idx, mean_dx, mean_dy, mean_mag))
             processed += 1
 
             if preview_callback is not None:
-                hsv_max_mag: Optional[float] = None
-                if viz_mode == "hsv" and stable_hsv and mag.size:
-                    if np.isfinite(mag).all():
-                        current_p95 = float(np.percentile(mag, 95))
-                    else:
-                        finite = mag[np.isfinite(mag)]
-                        current_p95 = (
-                            float(np.percentile(finite, 95)) if finite.size else 1.0
-                        )
+                color_max_mag: Optional[float] = None
+                if viz_mode in {"hsv", "colorwheel"} and stable_hsv and mag.size:
+                    current_p95 = _fast_percentile(mag, 95.0, default=1.0)
                     if mag_scale is None:
                         mag_scale = max(current_p95, 1e-6)
                     else:
                         mag_scale = (
                             ema_alpha * mag_scale + (1.0 - ema_alpha) * current_p95
                         )
-                    hsv_max_mag = mag_scale
+                    color_max_mag = mag_scale
 
                 overlay_out = render_flow_overlay(
                     flow,
@@ -492,8 +621,11 @@ def process_video_flow(
                     opacity=opacity,
                     quiver_step=quiver_step,
                     quiver_gain=quiver_gain,
-                    max_mag=hsv_max_mag,
+                    max_mag=color_max_mag,
                     mag=mag,
+                    ang_deg=ang_deg,
+                    as_rgba=bool(preview_as_rgba),
+                    fade_static=bool(fade_static),
                 )
                 preview_callback(
                     {
@@ -543,10 +675,19 @@ def process_video_flow(
     if completed_cleanly and save_csv and stats:
         csv_path = Path(save_csv)
         csv_path.parent.mkdir(parents=True, exist_ok=True)
-        with csv_path.open("w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(["frame", "mean_dx", "mean_dy", "mean_magnitude"])
-            writer.writerows(stats)
+        csv_tmp_path = csv_path.with_name(f".{csv_path.name}.{os.getpid()}.tmp")
+        try:
+            with csv_tmp_path.open("w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(["frame", "mean_dx", "mean_dy", "mean_magnitude"])
+                writer.writerows(stats)
+            os.replace(csv_tmp_path, csv_path)
+        except Exception:
+            try:
+                csv_tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     if completed_cleanly and progress_callback and processed > 0:
         progress_callback(100)
 
@@ -574,7 +715,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--viz",
         default="quiver",
-        choices=["quiver", "hsv"],
+        choices=["quiver", "hsv", "colorwheel"],
         help="Overlay visualization style",
     )
     p.add_argument(

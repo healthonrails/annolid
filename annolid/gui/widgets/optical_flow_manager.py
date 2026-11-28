@@ -56,6 +56,12 @@ class OpticalFlowManager(QtCore.QObject):
     def is_live_running(self) -> bool:
         return self.optical_flow_tool.is_live_running()
 
+    def is_overlay_visible(self) -> bool:
+        return self.optical_flow_tool.is_overlay_visible()
+
+    def set_overlay_visible(self, visible: bool) -> None:
+        self.optical_flow_tool.set_overlay_visible(visible)
+
     # ------------------------------------------------------------------ settings
     def preferences(self) -> OpticalFlowPreferences:
         """Return a snapshot of the current optical-flow preferences."""

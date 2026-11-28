@@ -33,6 +33,7 @@ OPTICAL_FLOW_BACKEND_LABELS: tuple[str, ...] = (
     "farneback (torch)",
     "raft (torchvision)",
 )
+OPTICAL_FLOW_VISUALIZATIONS: tuple[str, ...] = ("quiver", "hsv", "colorwheel")
 
 
 def coerce_bool(value: Any, default: bool = False) -> bool:
@@ -202,7 +203,7 @@ class OpticalFlowPreferences:
             .strip()
             .lower()
         )
-        if viz not in {"hsv", "quiver"}:
+        if viz not in OPTICAL_FLOW_VISUALIZATIONS:
             viz = base.visualization
 
         opacity = max(
@@ -314,6 +315,8 @@ class OpticalFlowPreferences:
                 base.farneback_poly_n,
             ),
         )
+        if poly_n % 2 == 0:
+            poly_n += 1
         poly_sigma = _coerce_float(
             _get(
                 "flow_farneback_poly_sigma",

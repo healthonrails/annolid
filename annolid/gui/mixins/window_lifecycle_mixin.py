@@ -178,11 +178,16 @@ class WindowLifecycleMixin:
         self.changed_json_stats = {}
         self._pred_res_folder_suffix = "_tracking_results_labelme"
         self._depth_ndjson_records = {}
-        try:
-            if self.canvas:
-                self.canvas.setDepthPreviewOverlay(None)
-        except (AttributeError, RuntimeError, TypeError) as exc:
-            logger.debug("Failed clearing depth preview overlay: %s", exc)
+        if getattr(self, "depth_manager", None) is not None and callable(
+            getattr(self.depth_manager, "clear", None)
+        ):
+            self.depth_manager.clear()
+        else:
+            try:
+                if self.canvas:
+                    self.canvas.setDepthPreviewOverlay(None)
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug("Failed clearing depth preview overlay: %s", exc)
         if getattr(self, "optical_flow_manager", None) is not None:
             self.optical_flow_manager.clear()
         self.frame_number = 0

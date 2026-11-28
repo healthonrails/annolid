@@ -7,6 +7,7 @@ https://github.com/ZQPei/deep_sort_pytorch/blob/master/utils/draw.py
 import logging
 import math
 import re
+import zlib
 import numpy as np
 import cv2
 from pathlib import Path
@@ -118,45 +119,156 @@ def compute_color_for_labels(label):
     return tuple(color)
 
 
+def _stable_label_bucket(label_text: str, modulo: int = 100) -> int:
+    """Map an arbitrary string label deterministically to `[0, modulo)`."""
+    return int(zlib.crc32(str(label_text).encode("utf-8")) % max(1, int(modulo)))
+
+
 def get_label_color(label_id):
     if label_id in KEYPOINT_COLORS:
         return label_id, KEYPOINT_COLORS[label_id]
-    else:
-        try:
-            _id = int(label_id) if label_id is not None else 0
-            color = compute_color_for_labels(_id)
-            label = "{}{:d}".format("", _id)
-        except (TypeError, ValueError):
-            if ":" in label_id:
-                _label_id = label_id.split(":")[0]
+    try:
+        _id = int(label_id) if label_id is not None else 0
+        color = compute_color_for_labels(_id)
+        label = "{}{:d}".format("", _id)
+    except (TypeError, ValueError):
+        label_text = str(label_id)
+        _label_id = label_text.split(":")[0] if ":" in label_text else label_text
+        color = compute_color_for_labels(_stable_label_bucket(_label_id, 100))
+        label = label_text
+    return label, color
+
+
+def blend_mask_overlay(
+    img: np.ndarray,
+    mask: np.ndarray,
+    color: Sequence[int],
+    *,
+    alpha: float = 0.4,
+    draw_contour: bool = False,
+    contour_thickness: int = 1,
+    in_place: bool = True,
+) -> np.ndarray:
+    """Alpha-blend a single binary mask onto `img` restricted to its non-zero ROI."""
+    out = img if in_place else img.copy()
+    if mask is None or out.ndim < 2 or out.size == 0:
+        return out
+
+    mask_arr = np.asarray(mask)
+    if mask_arr.ndim == 3:
+        mask_arr = mask_arr[..., 0]
+    if mask_arr.ndim != 2 or mask_arr.size == 0:
+        return out
+
+    h, w = out.shape[:2]
+    mask_u8 = np.ascontiguousarray(mask_arr > 0, dtype=np.uint8)
+    if mask_u8.shape != (h, w):
+        mask_u8 = cv2.resize(mask_u8, (w, h), interpolation=cv2.INTER_NEAREST)
+
+    x, y, bw, bh = cv2.boundingRect(mask_u8)
+    if bw <= 0 or bh <= 0:
+        return out
+
+    roi_u8 = mask_u8[y : y + bh, x : x + bw]
+    roi_bool = roi_u8.astype(bool, copy=False)
+    roi_out = out[y : y + bh, x : x + bw]
+    alpha_f = float(np.clip(alpha, 0.0, 1.0))
+
+    if alpha_f > 0.0:
+        if out.ndim == 2:
+            c_val = float(color[0]) if isinstance(color, Sequence) else float(color)
+            blended = (
+                roi_out[roi_bool].astype(np.float32) * (1.0 - alpha_f) + c_val * alpha_f
+            )
+            if np.issubdtype(out.dtype, np.integer):
+                info = np.iinfo(out.dtype)
+                roi_out[roi_bool] = np.clip(
+                    np.rint(blended), info.min, info.max
+                ).astype(out.dtype)
             else:
-                _label_id = label_id
-            color = compute_color_for_labels(hash(_label_id) % 100)
-            label = f"{label_id}"
-        return label, color
+                roi_out[roi_bool] = blended.astype(out.dtype)
+        else:
+            channels = min(3, out.shape[2])
+            c_vec = np.asarray(color[:channels], dtype=np.float32)
+            blended = (
+                roi_out[roi_bool, :channels].astype(np.float32) * (1.0 - alpha_f)
+                + c_vec * alpha_f
+            )
+            if np.issubdtype(out.dtype, np.integer):
+                info = np.iinfo(out.dtype)
+                roi_out[roi_bool, :channels] = np.clip(
+                    np.rint(blended), info.min, info.max
+                ).astype(out.dtype)
+            else:
+                roi_out[roi_bool, :channels] = blended.astype(out.dtype)
+
+    if draw_contour:
+        contours, _ = cv2.findContours(
+            roi_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        if contours:
+            contour_color = (
+                int(color[0])
+                if out.ndim == 2
+                else tuple(int(v) for v in color[: min(3, out.shape[2])])
+            )
+            cv2.drawContours(
+                roi_out,
+                contours,
+                -1,
+                contour_color,
+                max(1, int(contour_thickness)),
+            )
+
+    return out
 
 
-def draw_binary_masks(img, masks, identities=None):
-    img_alpha = np.zeros(img.shape, img.dtype)
+def draw_binary_masks(
+    img,
+    masks,
+    identities=None,
+    *,
+    alpha: float = 0.4,
+    draw_contour: bool = False,
+    contour_thickness: int = 1,
+    colors: Optional[Sequence[Sequence[int]]] = None,
+    in_place: bool = True,
+):
+    """Render binary masks onto `img` using ROI-cropped true alpha blending."""
+    out = img if in_place else img.copy()
+    if masks is None:
+        return out
     for i, _mask in enumerate(masks):
-        label, color = get_label_color(identities[i])
-        img_alpha[:, :] = color
-        img_alpha = cv2.bitwise_and(img_alpha, img_alpha, mask=_mask)
-        img = cv2.addWeighted(img_alpha, 0.4, img, 1, 0, img)
-    return img
+        if colors is not None and i < len(colors):
+            color = colors[i]
+        else:
+            ident = (
+                identities[i] if (identities is not None and i < len(identities)) else i
+            )
+            _, color = get_label_color(ident)
+        blend_mask_overlay(
+            out,
+            _mask,
+            color,
+            alpha=alpha,
+            draw_contour=draw_contour,
+            contour_thickness=contour_thickness,
+            in_place=True,
+        )
+    return out
 
 
 def draw_boxes(
     img, bbox, identities=None, offset=(0, 0), draw_track=False, points=None
 ):
     for i, box in enumerate(bbox):
-        x1, y1, x2, y2 = [int(i) for i in box]
+        x1, y1, x2, y2 = [int(coord) for coord in box]
         x1 += offset[0]
         x2 += offset[0]
         y1 += offset[1]
         y2 += offset[1]
 
-        _id = identities[i]
+        _id = identities[i] if (identities is not None and i < len(identities)) else i
 
         label, color = get_label_color(_id)
 
@@ -175,44 +287,63 @@ def draw_boxes(
             2,
         )
 
-        if draw_track:
-            if isinstance(_id, str):
-                _id = hash(_id) % 100
+        if draw_track and points is not None:
+            track_key = _stable_label_bucket(_id, 100) if isinstance(_id, str) else _id
             center = (int((x2 + x1) / 2), int((y2 + y1) / 2))
-            points[_id].append(center)
+            points[track_key].append(center)
+            track = points[track_key]
             thickness = 2
-            for j in range(len(points[_id])):
-                if points[_id][j - 1] is None or points[_id] is None:
-                    continue
-                cv2.line(img, points[_id][j - 1], points[_id][j], color, thickness)
+            if track is not None:
+                for j in range(1, len(track)):
+                    if track[j - 1] is None or track[j] is None:
+                        continue
+                    cv2.line(img, track[j - 1], track[j], color, thickness)
 
     return img
 
 
-def draw_flow(img, flow, step=16, quiver=(0, 100, 0)):
+def draw_flow(
+    img,
+    flow,
+    step=16,
+    quiver=(0, 100, 0),
+    *,
+    in_place: bool = False,
+    draw_arrowheads: bool = False,
+    dot_color=None,
+    line_thickness: int = 3,
+):
     """
-    Draw optical-flow quiver vectors onto a copy of `img`.
+    Draw optical-flow quiver vectors onto `img` (or a copy when `in_place=False`).
 
     Modified from:
     https://gist.github.com/RodolfoFerro/11d39fad57e21b5e85fe4d4a906cf098
     """
     step_i = max(1, int(step))
     h, w = img.shape[:2]
-    vis = img.copy()
-    if h <= 0 or w <= 0:
+    vis = img if in_place else img.copy()
+    if h <= 0 or w <= 0 or flow is None:
+        return vis
+
+    flow_arr = np.asarray(flow)
+    if flow_arr.ndim != 3 or flow_arr.shape[2] < 2:
+        return vis
+    h_lim = min(h, int(flow_arr.shape[0]))
+    w_lim = min(w, int(flow_arr.shape[1]))
+    if h_lim <= 0 or w_lim <= 0:
         return vis
 
     start = step_i / 2.0
-    ys = np.arange(start, h, step_i, dtype=np.float64).astype(np.int32)
-    xs = np.arange(start, w, step_i, dtype=np.float64).astype(np.int32)
+    ys = np.arange(start, h_lim, step_i, dtype=np.float64).astype(np.int32)
+    xs = np.arange(start, w_lim, step_i, dtype=np.float64).astype(np.int32)
     if ys.size == 0 or xs.size == 0:
         return vis
 
     y_grid, x_grid = np.meshgrid(ys, xs, indexing="ij")
     y = y_grid.ravel()
     x = x_grid.ravel()
-    fx = flow[y, x, 0]
-    fy = flow[y, x, 1]
+    fx = flow_arr[y, x, 0]
+    fy = flow_arr[y, x, 1]
 
     # Filter out zero and non-finite flow vectors so cv2.polylines never overflows.
     keep = np.isfinite(fx) & np.isfinite(fy) & ((fx != 0) | (fy != 0))
@@ -221,22 +352,78 @@ def draw_flow(img, flow, step=16, quiver=(0, 100, 0)):
 
     x = x[keep]
     y = y[keep]
-    fx = fx[keep]
-    fy = fy[keep]
+    fx = fx[keep].astype(np.float64, copy=False)
+    fy = fy[keep].astype(np.float64, copy=False)
 
-    x2 = np.clip(x + fx + 0.5, -1_000_000.0, 1_000_000.0).astype(np.int32)
-    y2 = np.clip(y + fy + 0.5, -1_000_000.0, 1_000_000.0).astype(np.int32)
+    x2_f = np.clip(x + fx + 0.5, -1_000_000.0, 1_000_000.0)
+    y2_f = np.clip(y + fy + 0.5, -1_000_000.0, 1_000_000.0)
+    x2 = x2_f.astype(np.int32)
+    y2 = y2_f.astype(np.int32)
     lines = np.empty((x.size, 2, 2), dtype=np.int32)
     lines[:, 0, 0] = x
     lines[:, 0, 1] = y
     lines[:, 1, 0] = x2
     lines[:, 1, 1] = y2
 
-    cv2.polylines(vis, lines, False, quiver, 3)
+    thickness_i = max(1, int(line_thickness))
+    cv2.polylines(vis, lines, False, quiver, thickness_i)
+
+    if draw_arrowheads:
+        lengths = np.hypot(fx, fy)
+        head_mask = lengths >= 3.0
+        if np.any(head_mask):
+            hx = x2_f[head_mask]
+            hy = y2_f[head_mask]
+            ux = fx[head_mask] / lengths[head_mask]
+            uy = fy[head_mask] / lengths[head_mask]
+            tip_len = np.minimum(
+                lengths[head_mask] * 0.65,
+                np.maximum(4.5, float(step_i) * 0.35),
+            )
+            # Rotate unit vector backwards by +/- 35 degrees so wings extend cleanly
+            # beyond the shaft thickness for crisp vector arrowheads.
+            cos_a = 0.8191520442889918
+            sin_a = 0.573576436351046
+            lx = np.clip(
+                np.rint(hx - tip_len * (ux * cos_a - uy * sin_a)),
+                -1_000_000.0,
+                1_000_000.0,
+            ).astype(np.int32)
+            ly = np.clip(
+                np.rint(hy - tip_len * (ux * sin_a + uy * cos_a)),
+                -1_000_000.0,
+                1_000_000.0,
+            ).astype(np.int32)
+            rx = np.clip(
+                np.rint(hx - tip_len * (ux * cos_a + uy * sin_a)),
+                -1_000_000.0,
+                1_000_000.0,
+            ).astype(np.int32)
+            ry = np.clip(
+                np.rint(hy - tip_len * (-ux * sin_a + uy * cos_a)),
+                -1_000_000.0,
+                1_000_000.0,
+            ).astype(np.int32)
+            hx_i = np.rint(hx).astype(np.int32)
+            hy_i = np.rint(hy).astype(np.int32)
+            head_polys = np.empty((hx_i.size, 3, 2), dtype=np.int32)
+            head_polys[:, 0, 0] = lx
+            head_polys[:, 0, 1] = ly
+            head_polys[:, 1, 0] = hx_i
+            head_polys[:, 1, 1] = hy_i
+            head_polys[:, 2, 0] = rx
+            head_polys[:, 2, 1] = ry
+            cv2.polylines(vis, head_polys, False, quiver, max(1, thickness_i - 1))
 
     # Stamp the exact 5-pixel footprint of cv2.circle(vis, (x1, y1), 1, color, -1)
     # in vectorized NumPy instead of thousands of per-point Python OpenCV calls.
-    dot_color = (0, 255, 0) if vis.ndim == 3 else 255
+    if dot_color is None:
+        if vis.ndim == 3 and vis.shape[2] == 4:
+            dot_color = (0, 255, 0, 255)
+        elif vis.ndim == 3:
+            dot_color = (0, 255, 0)
+        else:
+            dot_color = 255
     vis[y, x] = dot_color
     valid_l = x > 0
     if np.any(valid_l):

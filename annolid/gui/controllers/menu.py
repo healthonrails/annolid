@@ -344,6 +344,22 @@ class MenuController:
                 "checked": False,
             },
             {
+                "name": "toggle_optical_flow_overlay_visible",
+                "text": w.tr("Show Optical &Flow Overlay"),
+                "slot": w.toggleOpticalFlowOverlayVisible,
+                "tip": w.tr("Show or hide the optical flow canvas overlay"),
+                "checkable": True,
+                "checked": True,
+            },
+            {
+                "name": "toggle_depth_overlay_visible",
+                "text": w.tr("Show &Depth Overlay"),
+                "slot": w.toggleDepthOverlayVisible,
+                "tip": w.tr("Show or hide the depth preview canvas overlay"),
+                "checkable": True,
+                "checked": True,
+            },
+            {
                 "name": "set_label_image_overlay_opacity",
                 "text": w.tr("Set Label Overlay &Opacity…"),
                 "slot": w.setLabelImageOverlayOpacity,
@@ -1021,7 +1037,13 @@ class MenuController:
 
         for spec in simple_specs:
             action = self._create_action_from_spec(spec)
-            registry[spec["name"]] = action
+            name = spec["name"]
+            registry[name] = action
+            if hasattr(w, "actions") and not hasattr(w.actions, name):
+                try:
+                    setattr(w.actions, name, action)
+                except Exception:
+                    pass
 
         w.shortcuts = w._config["shortcuts"]
 
@@ -1469,6 +1491,8 @@ class MenuController:
                 actions["import_label_image_mapping"],
                 actions["toggle_vector_overlays_visible"],
                 actions["toggle_label_image_overlay_visible"],
+                actions["toggle_optical_flow_overlay_visible"],
+                actions["toggle_depth_overlay_visible"],
                 actions["set_label_image_overlay_opacity"],
                 actions["clear_label_image_overlay"],
                 actions["export_vector_overlay"],

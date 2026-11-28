@@ -260,6 +260,15 @@ class ToolingDialogsMixin:
         if getattr(self, "optical_flow_manager", None) is not None:
             self.optical_flow_manager.configure_tool()
 
+    def toggleOpticalFlowOverlayVisible(self, checked=None):
+        manager = getattr(self, "optical_flow_manager", None)
+        if manager is None:
+            return
+        target = (
+            (not manager.is_overlay_visible()) if checked is None else bool(checked)
+        )
+        manager.set_overlay_visible(target)
+
     def trigger_gap_analysis(self):
         default_dir = str(getattr(self, "video_file", "") or "").strip() or str(
             getattr(self, "lastOpenDir", "") or ""

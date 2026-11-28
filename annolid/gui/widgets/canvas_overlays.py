@@ -1283,15 +1283,27 @@ class CanvasOverlayMixin(BehaviorOverlayMixin):
             setattr(self, attr_name, None)
         else:
             arr = np.ascontiguousarray(overlay_rgba, dtype=np.uint8)
-            h, w, _ = arr.shape
-            image = QtGui.QImage(
-                arr.data,
-                w,
-                h,
-                arr.strides[0],
-                QtGui.QImage.Format_RGBA8888,
+            if (
+                arr.ndim != 3
+                or arr.shape[0] <= 0
+                or arr.shape[1] <= 0
+                or arr.shape[2] not in (3, 4)
+            ):
+                setattr(self, attr_name, None)
+                self.update()
+                return
+            h, w, channels = arr.shape
+            fmt = (
+                QtGui.QImage.Format_RGBA8888
+                if channels == 4
+                else QtGui.QImage.Format_RGB888
             )
-            setattr(self, attr_name, QtGui.QPixmap.fromImage(image.copy()))
+            # QPixmap.fromImage copies pixel data into the pixmap; avoid an extra
+            # intermediate QImage.copy() allocation per preview frame.
+            image = QtGui.QImage(arr.data, w, h, arr.strides[0], fmt)
+            pixmap = QtGui.QPixmap.fromImage(image)
+            pixmap.setDevicePixelRatio(1.0)
+            setattr(self, attr_name, pixmap)
         self.update()
 
     def enablePatchSimilarityMode(self, callback):
@@ -1324,6 +1336,16 @@ class CanvasOverlayMixin(BehaviorOverlayMixin):
         self._set_rgba_overlay("_flow_preview_pixmap", overlay_rgba)
 
     def _draw_raster_overlays(self, painter: QtGui.QPainter) -> None:
+        base_pixmap = getattr(self, "pixmap", None)
+        target_rect = None
+        if base_pixmap is not None and not base_pixmap.isNull():
+            base_dpr = max(float(base_pixmap.devicePixelRatio() or 1.0), 1e-6)
+            target_rect = QtCore.QRectF(
+                0.0,
+                0.0,
+                float(base_pixmap.width()) / base_dpr,
+                float(base_pixmap.height()) / base_dpr,
+            )
         for attr in (
             "_patch_similarity_pixmap",
             "_pca_map_pixmap",
@@ -1331,8 +1353,23 @@ class CanvasOverlayMixin(BehaviorOverlayMixin):
             "_flow_preview_pixmap",
         ):
             pixmap = getattr(self, attr, None)
-            if pixmap is not None:
-                painter.drawPixmap(0, 0, pixmap)
+            if pixmap is None or pixmap.isNull():
+                continue
+            if target_rect is not None:
+                pix_dpr = max(float(pixmap.devicePixelRatio() or 1.0), 1e-6)
+                pix_w = float(pixmap.width()) / pix_dpr
+                pix_h = float(pixmap.height()) / pix_dpr
+                if (
+                    abs(pix_w - target_rect.width()) > 1e-3
+                    or abs(pix_h - target_rect.height()) > 1e-3
+                ):
+                    painter.drawPixmap(
+                        target_rect,
+                        pixmap,
+                        QtCore.QRectF(pixmap.rect()),
+                    )
+                    continue
+            painter.drawPixmap(0, 0, pixmap)
 
     # ------------------------------------------------------------------
     # Explicit vector-overlay landmark pairs

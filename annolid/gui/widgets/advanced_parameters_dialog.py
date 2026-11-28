@@ -1765,8 +1765,12 @@ class AdvancedParametersDialog(QDialog):
     def is_auto_recovery_missing_instances_enabled(self) -> bool:
         return self.auto_recovery_missing_instances
 
-    def is_compute_optiocal_flow_enabled(self) -> bool:
+    def is_compute_optical_flow_enabled(self) -> bool:
         return self.compute_optical_flow
+
+    def is_compute_optiocal_flow_enabled(self) -> bool:
+        """Backward-compatible alias for `is_compute_optical_flow_enabled`."""
+        return self.is_compute_optical_flow_enabled()
 
     def is_follow_prediction_progress_enabled(self) -> bool:
         return self.follow_prediction_progress

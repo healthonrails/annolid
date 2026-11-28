@@ -12,6 +12,7 @@ from annolid.motion.optical_flow import (
     DEFAULT_FARNEBACK_PYR_SCALE,
     DEFAULT_FARNEBACK_WINSIZE,
     OPTICAL_FLOW_BACKEND_LABELS,
+    OPTICAL_FLOW_VISUALIZATIONS,
     OpticalFlowPreferences,
     normalize_optical_flow_backend,
     optical_flow_backend_combo_index,
@@ -61,9 +62,13 @@ class FlowOptionsDialog(QtWidgets.QDialog):
 
         viz_label = QtWidgets.QLabel("Overlay visualization:")
         self.viz_combo = QtWidgets.QComboBox()
-        self.viz_combo.addItems(["quiver", "hsv"])
+        self.viz_combo.addItems(list(OPTICAL_FLOW_VISUALIZATIONS))
         viz_val = str(default_viz).lower() if default_viz is not None else "quiver"
-        viz_idx = 1 if viz_val == "hsv" else 0
+        viz_idx = (
+            list(OPTICAL_FLOW_VISUALIZATIONS).index(viz_val)
+            if viz_val in OPTICAL_FLOW_VISUALIZATIONS
+            else 0
+        )
         self.viz_combo.setCurrentIndex(viz_idx)
 
         opacity_label = QtWidgets.QLabel("Overlay opacity:")
@@ -100,11 +105,12 @@ class FlowOptionsDialog(QtWidgets.QDialog):
         self.levels_spin.setValue(int(default_levels or DEFAULT_FARNEBACK_LEVELS))
 
         self.winsize_spin = QtWidgets.QSpinBox()
-        self.winsize_spin.setRange(1, 128)
+        self.winsize_spin.setRange(1, 127)
         self.winsize_spin.setSingleStep(2)  # prefer odd sizes
-        self.winsize_spin.setValue(
-            max(1, int(default_winsize or DEFAULT_FARNEBACK_WINSIZE))
-        )
+        winsize_default = max(1, int(default_winsize or DEFAULT_FARNEBACK_WINSIZE))
+        if winsize_default % 2 == 0:
+            winsize_default = min(127, winsize_default + 1)
+        self.winsize_spin.setValue(winsize_default)
 
         self.iterations_spin = QtWidgets.QSpinBox()
         self.iterations_spin.setRange(1, 50)
@@ -114,10 +120,11 @@ class FlowOptionsDialog(QtWidgets.QDialog):
 
         self.poly_n_spin = QtWidgets.QSpinBox()
         self.poly_n_spin.setRange(3, 15)
-        self.poly_n_spin.setSingleStep(2)  # prefer odd sizes
-        self.poly_n_spin.setValue(
-            max(3, int(default_poly_n or DEFAULT_FARNEBACK_POLY_N))
-        )
+        self.poly_n_spin.setSingleStep(2)  # enforce odd sizes
+        poly_n_default = max(3, int(default_poly_n or DEFAULT_FARNEBACK_POLY_N))
+        if poly_n_default % 2 == 0:
+            poly_n_default = min(15, poly_n_default + 1)
+        self.poly_n_spin.setValue(poly_n_default)
 
         self.poly_sigma_spin = QtWidgets.QDoubleSpinBox()
         self.poly_sigma_spin.setRange(0.5, 5.0)
@@ -189,6 +196,12 @@ class FlowOptionsDialog(QtWidgets.QDialog):
     def preferences(self) -> Optional[OpticalFlowPreferences]:
         if self.result() != QtWidgets.QDialog.Accepted:
             return None
+        winsize = max(1, int(self.winsize_spin.value()))
+        if winsize % 2 == 0:
+            winsize = min(127, winsize + 1)
+        poly_n = max(3, int(self.poly_n_spin.value()))
+        if poly_n % 2 == 0:
+            poly_n = min(15, poly_n + 1)
         return OpticalFlowPreferences(
             backend=self._backend_value(),
             raft_model=self.raft_combo.currentText().strip().lower(),
@@ -199,9 +212,9 @@ class FlowOptionsDialog(QtWidgets.QDialog):
             stable_hsv=bool(self.stable_hsv_checkbox.isChecked()),
             farneback_pyr_scale=float(self.pyr_scale_spin.value()),
             farneback_levels=int(self.levels_spin.value()),
-            farneback_winsize=int(self.winsize_spin.value()),
+            farneback_winsize=winsize,
             farneback_iterations=int(self.iterations_spin.value()),
-            farneback_poly_n=int(self.poly_n_spin.value()),
+            farneback_poly_n=poly_n,
             farneback_poly_sigma=float(self.poly_sigma_spin.value()),
         )
 

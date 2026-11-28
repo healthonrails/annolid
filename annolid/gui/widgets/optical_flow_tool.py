@@ -4,7 +4,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import json
 from pathlib import Path
-from typing import Dict, Optional
+import threading
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 from qtpy import QtCore, QtWidgets
@@ -26,6 +27,7 @@ from annolid.utils.logger import logger
 
 FlowPreferences = OpticalFlowPreferences
 _MAX_DECODED_FLOW_CACHE = 16
+_MAX_RENDERED_OVERLAY_CACHE = 16
 
 
 @dataclass
@@ -46,12 +48,21 @@ class OpticalFlowTool(QtCore.QObject):
         self._active_ndjson_path: Optional[Path] = None
         self._live_running: bool = False
         self._stop_requested: bool = False
+        self._overlay_visible: bool = True
         # Optional in-memory records override + lightweight byte-offset index for disk files.
         self._records: Dict[int, Dict[str, object]] = {}
         self._record_offsets: Dict[int, int] = {}
         self._indexed_ndjson_path: Optional[Path] = None
-        self._decoded_flow_cache: OrderedDict[int, np.ndarray] = OrderedDict()
+        self._decoded_flow_cache: OrderedDict[int, Tuple[Optional[int], np.ndarray]] = (
+            OrderedDict()
+        )
+        self._rendered_overlay_cache: OrderedDict[
+            Tuple[int, Tuple[object, ...]], np.ndarray
+        ] = OrderedDict()
         self._global_mag_max: Optional[float] = None
+        self._preview_lock = threading.Lock()
+        self._pending_live_preview: Optional[dict] = None
+        self._live_preview_queued: bool = False
 
     # ------------------------------------------------------------------ #
     # Public API
@@ -83,6 +94,39 @@ class OpticalFlowTool(QtCore.QObject):
 
     def is_live_running(self) -> bool:
         return bool(self._live_running)
+
+    def is_overlay_visible(self) -> bool:
+        return bool(self._overlay_visible)
+
+    def _sync_overlay_visibility_action(self) -> None:
+        actions = getattr(self._window, "actions", None)
+        action = getattr(actions, "toggle_optical_flow_overlay_visible", None)
+        if action is None:
+            return
+        if isinstance(action, QtCore.QObject):
+            with QtCore.QSignalBlocker(action):
+                action.setChecked(bool(self._overlay_visible))
+            return
+        if callable(getattr(action, "setChecked", None)):
+            action.setChecked(bool(self._overlay_visible))
+
+    def set_overlay_visible(self, visible: bool) -> None:
+        """Show or hide the optical-flow overlay without discarding indexed records."""
+        flag = bool(visible)
+        if flag == self._overlay_visible:
+            self._sync_overlay_visibility_action()
+            return
+        self._overlay_visible = flag
+        self._sync_overlay_visibility_action()
+        if not flag:
+            w = self._window
+            try:
+                if getattr(w, "canvas", None):
+                    w.canvas.setFlowPreviewOverlay(None)
+            except Exception:
+                pass
+            return
+        self.refresh_current_frame_overlay()
 
     def configure(self) -> None:
         """Open a dialog to set optical-flow defaults without starting a run."""
@@ -139,9 +183,13 @@ class OpticalFlowTool(QtCore.QObject):
         self._record_offsets = {}
         self._indexed_ndjson_path = None
         self._decoded_flow_cache.clear()
+        self._rendered_overlay_cache.clear()
         self._global_mag_max = None
         self._live_running = False
         self._stop_requested = False
+        with self._preview_lock:
+            self._pending_live_preview = None
+            self._live_preview_queued = False
         w = self._window
         try:
             if getattr(w, "canvas", None):
@@ -156,6 +204,7 @@ class OpticalFlowTool(QtCore.QObject):
             self._record_offsets = {}
             self._indexed_ndjson_path = None
             self._decoded_flow_cache.clear()
+            self._rendered_overlay_cache.clear()
             self._global_mag_max = None
             return
         self._load_records_from_path(path)
@@ -167,6 +216,7 @@ class OpticalFlowTool(QtCore.QObject):
         bad_lines = 0
         self._records = {}
         self._decoded_flow_cache.clear()
+        self._rendered_overlay_cache.clear()
         if not path.exists():
             self._record_offsets = offsets
             self._indexed_ndjson_path = None
@@ -262,21 +312,46 @@ class OpticalFlowTool(QtCore.QObject):
             return None
 
     def _decoded_flow_for_frame(self, frame_number: int) -> Optional[np.ndarray]:
+        record_override = self._records.get(frame_number)
+        record_token = id(record_override) if record_override is not None else None
         cached = self._decoded_flow_cache.get(frame_number)
         if cached is not None:
-            self._decoded_flow_cache.move_to_end(frame_number)
-            return cached
-        record = self._read_indexed_record(frame_number)
+            cached_token, cached_flow = cached
+            if cached_token == record_token:
+                self._decoded_flow_cache.move_to_end(frame_number)
+                return cached_flow
+        record = (
+            record_override
+            if record_override is not None
+            else self._read_indexed_record(frame_number)
+        )
         if record is None:
             return None
         flow = decode_flow_record(record)
         if flow is None:
             return None
-        self._decoded_flow_cache[frame_number] = flow
+        self._decoded_flow_cache[frame_number] = (record_token, flow)
         self._decoded_flow_cache.move_to_end(frame_number)
         while len(self._decoded_flow_cache) > _MAX_DECODED_FLOW_CACHE:
             self._decoded_flow_cache.popitem(last=False)
         return flow
+
+    def _overlay_cache_signature(
+        self,
+        prefs: OpticalFlowPreferences,
+        frame_idx: int,
+    ) -> Tuple[object, ...]:
+        global_max = self._global_mag_max if prefs.stable_hsv else None
+        record_override = self._records.get(frame_idx)
+        return (
+            prefs.visualization,
+            int(prefs.opacity),
+            int(prefs.quiver_step),
+            float(prefs.quiver_gain),
+            bool(prefs.stable_hsv),
+            global_max,
+            id(record_override) if record_override is not None else None,
+        )
 
     def update_overlay_for_frame(
         self, frame_number: int, frame_rgb: Optional[np.ndarray] = None
@@ -284,6 +359,10 @@ class OpticalFlowTool(QtCore.QObject):
         _ = frame_rgb
         w = self._window
         if not getattr(w, "canvas", None):
+            return
+        if not self._overlay_visible:
+            if not self._live_running:
+                w.canvas.setFlowPreviewOverlay(None)
             return
         frame_idx = int(frame_number)
         if not self.has_overlay_for_frame(frame_idx):
@@ -294,21 +373,35 @@ class OpticalFlowTool(QtCore.QObject):
             w.canvas.setFlowPreviewOverlay(None)
             return
 
+        prefs = self._current_preferences()
+        cache_key = (frame_idx, self._overlay_cache_signature(prefs, frame_idx))
+        cached_overlay = self._rendered_overlay_cache.get(cache_key)
+        if cached_overlay is not None:
+            self._rendered_overlay_cache.move_to_end(cache_key)
+            w.canvas.setFlowPreviewOverlay(cached_overlay)
+            return
+
         flow = self._decoded_flow_for_frame(frame_idx)
         if flow is None:
             w.canvas.setFlowPreviewOverlay(None)
             return
-        overlay = self._overlay_from_flow(flow)
+        overlay = self._overlay_from_flow(flow, prefs=prefs)
         if overlay is None:
             w.canvas.setFlowPreviewOverlay(None)
             return
         if overlay.shape[2] == 3:
-            alpha_val = self._opacity_alpha()
-            alpha = np.full(
-                (overlay.shape[0], overlay.shape[1], 1), alpha_val, dtype=np.uint8
-            )
-            overlay = np.concatenate([overlay, alpha], axis=2)
-        w.canvas.setFlowPreviewOverlay(np.ascontiguousarray(overlay))
+            alpha_val = int(np.clip(float(prefs.opacity), 0.0, 100.0) / 100.0 * 255.0)
+            rgba = np.empty((overlay.shape[0], overlay.shape[1], 4), dtype=np.uint8)
+            rgba[..., :3] = overlay
+            rgba[..., 3] = alpha_val
+            overlay = rgba
+        else:
+            overlay = np.ascontiguousarray(overlay, dtype=np.uint8)
+        self._rendered_overlay_cache[cache_key] = overlay
+        self._rendered_overlay_cache.move_to_end(cache_key)
+        while len(self._rendered_overlay_cache) > _MAX_RENDERED_OVERLAY_CACHE:
+            self._rendered_overlay_cache.popitem(last=False)
+        w.canvas.setFlowPreviewOverlay(overlay)
 
     def has_overlay_for_frame(self, frame_number: int) -> bool:
         try:
@@ -416,13 +509,27 @@ class OpticalFlowTool(QtCore.QObject):
             farneback_poly_sigma=settings.farneback_poly_sigma,
             progress_callback=None,
             preview_callback=None,
+            preview_as_rgba=True,
+            fade_static=True,
         )
+        with self._preview_lock:
+            self._pending_live_preview = None
+            self._live_preview_queued = False
+
+        def _enqueue_live_preview(payload: dict) -> None:
+            should_emit = False
+            with self._preview_lock:
+                self._pending_live_preview = payload
+                if not self._live_preview_queued:
+                    self._live_preview_queued = True
+                    should_emit = True
+            if should_emit:
+                worker.preview_signal.emit(None)
+
         worker._kwargs["progress_callback"] = (
             lambda percent: worker.progress_signal.emit(percent)
         )
-        worker._kwargs["preview_callback"] = lambda payload: worker.preview_signal.emit(
-            payload
-        )
+        worker._kwargs["preview_callback"] = _enqueue_live_preview
 
         worker.progress_signal.connect(self._on_progress, QtCore.Qt.QueuedConnection)
         worker.preview_signal.connect(self._on_preview, QtCore.Qt.QueuedConnection)
@@ -469,17 +576,24 @@ class OpticalFlowTool(QtCore.QObject):
     ) -> Optional[np.ndarray]:
         return decode_flow_component(comp, height, width)
 
-    def _overlay_from_flow(self, flow: np.ndarray) -> Optional[np.ndarray]:
-        prefs = self._current_preferences()
+    def _overlay_from_flow(
+        self,
+        flow: np.ndarray,
+        *,
+        prefs: Optional[OpticalFlowPreferences] = None,
+    ) -> Optional[np.ndarray]:
+        active_prefs = prefs or self._current_preferences()
         try:
-            global_max = self._global_mag_max if prefs.stable_hsv else None
+            global_max = self._global_mag_max if active_prefs.stable_hsv else None
             return render_flow_overlay(
                 flow,
-                visualization=prefs.visualization,
-                opacity=prefs.opacity,
-                quiver_step=prefs.quiver_step,
-                quiver_gain=prefs.quiver_gain,
+                visualization=active_prefs.visualization,
+                opacity=active_prefs.opacity,
+                quiver_step=active_prefs.quiver_step,
+                quiver_gain=active_prefs.quiver_gain,
                 max_mag=global_max,
+                as_rgba=True,
+                fade_static=True,
             )
         except Exception:
             return None
@@ -490,6 +604,7 @@ class OpticalFlowTool(QtCore.QObject):
             return None
         return self._overlay_from_flow(flow)
 
+    @QtCore.Slot(int)
     def _on_progress(self, percent: int) -> None:
         w = self._window
         try:
@@ -497,7 +612,15 @@ class OpticalFlowTool(QtCore.QObject):
         except Exception:
             pass
 
+    @QtCore.Slot(object)
     def _on_preview(self, payload: object) -> None:
+        if payload is None:
+            with self._preview_lock:
+                payload = self._pending_live_preview
+                self._pending_live_preview = None
+                self._live_preview_queued = False
+        if not self._overlay_visible:
+            return
         w = self._window
         try:
             overlay = None
@@ -507,23 +630,23 @@ class OpticalFlowTool(QtCore.QObject):
                 frame_index = payload.get("frame_index")
             if overlay is None:
                 return
-            overlay = np.asarray(overlay)
+            overlay = np.asarray(overlay, dtype=np.uint8)
             if overlay.ndim != 3 or overlay.shape[2] < 3:
                 return
             if overlay.shape[2] == 3:
-                alpha = np.full(
-                    (overlay.shape[0], overlay.shape[1], 1),
-                    self._opacity_alpha(),
-                    dtype=np.uint8,
-                )
-                overlay = np.concatenate([overlay, alpha], axis=2)
+                rgba = np.empty((overlay.shape[0], overlay.shape[1], 4), dtype=np.uint8)
+                rgba[..., :3] = overlay
+                rgba[..., 3] = self._opacity_alpha()
+                overlay = rgba
+            else:
+                overlay = np.ascontiguousarray(overlay, dtype=np.uint8)
             if frame_index is not None:
                 try:
                     w.set_frame_number(int(frame_index))
                 except Exception:
                     pass
             if getattr(w, "canvas", None):
-                w.canvas.setFlowPreviewOverlay(np.ascontiguousarray(overlay))
+                w.canvas.setFlowPreviewOverlay(overlay)
             if frame_index is not None:
                 try:
                     w._set_depth_preview_frame(int(frame_index))
@@ -536,6 +659,9 @@ class OpticalFlowTool(QtCore.QObject):
     def _on_worker_finished(self, result: object) -> None:
         w = self._window
         self._live_running = False
+        with self._preview_lock:
+            self._pending_live_preview = None
+            self._live_preview_queued = False
         was_stopped = self._stop_requested or (
             self._worker is not None
             and bool(getattr(self._worker, "is_stopped", lambda: False)())
@@ -562,6 +688,15 @@ class OpticalFlowTool(QtCore.QObject):
             return
 
         if was_stopped or result == "Stopped":
+            frame_num = getattr(w, "frame_number", None)
+            if frame_num is not None and self.has_overlay_for_frame(int(frame_num)):
+                self.refresh_current_frame_overlay()
+            else:
+                try:
+                    if getattr(w, "canvas", None):
+                        w.canvas.setFlowPreviewOverlay(None)
+                except Exception:
+                    pass
             try:
                 w.statusBar().showMessage(w.tr("Optical flow stopped."), 2500)
             except Exception:
@@ -571,6 +706,7 @@ class OpticalFlowTool(QtCore.QObject):
         if ndjson_path is None:
             return
         self._load_records_from_path(ndjson_path)
+        self.refresh_current_frame_overlay()
         try:
             w.statusBar().showMessage(w.tr("Optical flow complete."), 3000)
         except Exception:

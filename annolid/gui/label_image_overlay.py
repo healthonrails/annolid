@@ -123,18 +123,28 @@ def colorize_label_image(
     if arr.ndim != 2:
         raise ValueError(f"Expected a 2D label image, got shape {arr.shape}")
     label_values = arr.astype(np.int64, copy=False)
-    indices = np.mod(label_values, len(_LABEL_COLOR_TABLE)).astype(np.intp, copy=False)
-    rgb = _LABEL_COLOR_TABLE[indices].copy()
-    alpha = np.zeros(label_values.shape, dtype=np.uint8)
+    rgba = np.zeros((*label_values.shape, 4), dtype=np.uint8)
     foreground = label_values > 0
+    if not np.any(foreground):
+        return rgba
+
+    # Reserve color table index 0 for background so multiples of 256 (e.g. 256, 512)
+    # never wrap to black in 16-bit atlas or instance label images.
+    fg_table_len = max(1, len(_LABEL_COLOR_TABLE) - 1)
+    fg_indices = (
+        1 + np.mod(label_values[foreground] - 1, fg_table_len)
+        if len(_LABEL_COLOR_TABLE) > 1
+        else np.zeros(int(np.count_nonzero(foreground)), dtype=np.intp)
+    ).astype(np.intp, copy=False)
+    rgba[foreground, :3] = _LABEL_COLOR_TABLE[fg_indices]
+
     base_alpha = int(max(0.0, min(1.0, float(opacity))) * 255.0)
-    alpha[foreground] = base_alpha
     selected = int(selected_label) if selected_label is not None else None
     if selected is not None and selected > 0:
         selected_mask = label_values == selected
-        dimmed = foreground & ~selected_mask
-        alpha[dimmed] = np.minimum(alpha[dimmed], max(18, base_alpha // 4))
-        alpha[selected_mask] = max(base_alpha, 210)
-    rgba = np.concatenate([rgb, alpha[..., None]], axis=2)
-    rgba[~foreground] = np.array([0, 0, 0, 0], dtype=np.uint8)
+        dimmed_alpha = min(base_alpha, max(18, base_alpha // 4))
+        rgba[foreground, 3] = dimmed_alpha
+        rgba[selected_mask, 3] = max(base_alpha, 210)
+    else:
+        rgba[foreground, 3] = base_alpha
     return rgba

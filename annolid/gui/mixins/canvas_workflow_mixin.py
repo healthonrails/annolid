@@ -281,13 +281,23 @@ class CanvasWorkflowMixin:
         ):
             large_image_view.clear()
         frame_rgb = None
-        if needs_depth_overlay:
+        if needs_depth_overlay and bool(
+            getattr(depth_manager, "requires_frame_rgb", True)
+        ):
             try:
                 frame_rgb = convert_qt_image_to_rgb_cv_image(qimage).copy()
             except Exception:
                 frame_rgb = None
         if needs_depth_overlay and depth_manager is not None:
             depth_manager.update_overlay_for_frame(frame_number, frame_rgb)
+        elif (
+            depth_manager is not None
+            and getattr(self, "canvas", None) is not None
+            and getattr(self.canvas, "_depth_preview_pixmap", None) is not None
+        ):
+            is_depth_live_fn = getattr(depth_manager, "is_live_running", None)
+            if not (callable(is_depth_live_fn) and bool(is_depth_live_fn())):
+                self.canvas.setDepthPreviewOverlay(None)
         if needs_flow_overlay and optical_flow_manager is not None:
             optical_flow_manager.update_overlay_for_frame(frame_number, frame_rgb)
         elif (
