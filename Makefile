@@ -1,4 +1,4 @@
-.PHONY: release release-patch release-minor release-major book-build book-preview portal-build portal-preview site-build site-preview site-watch site-check showcase-sims showcase-video
+.PHONY: release release-patch release-minor release-major book-build book-check book-preview portal-build portal-preview site-build site-preview site-watch site-check showcase-sims showcase-video
 
 release:
 	@if [ -z "$(VERSION)" ]; then \
@@ -30,6 +30,9 @@ release-major:
 
 book-build:
 	@.venv/bin/jupyter-book build book
+
+book-check:
+	@.venv/bin/python scripts/site_workflow.py check-book
 
 book-preview: book-build
 	@open book/_build/html/index.html

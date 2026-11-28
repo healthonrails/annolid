@@ -38,10 +38,13 @@ You can also invoke the underlying Python tool directly with custom options:
 
 ### 2. Validate Before Committing
 
-Run one command to validate both `website/` and `docs/` locally:
+Run one command to validate `website/`, `docs/`, and `book/` locally:
 
 ```bash
 make site-check
+
+# Or validate only the Jupyter Book (`book/`) surface:
+make book-check
 ```
 
 `scripts/site_workflow.py check` verifies:
@@ -52,8 +55,9 @@ make site-check
 4. every `/portal/...` link in `website/index.html` resolves inside the built MkDocs output,
 5. every local image reference across published Markdown docs exists on disk,
 6. `mkdocs build --strict --clean` succeeds with zero warnings/errors,
-7. no machine-local absolute paths leaked into `docs/`, `website/`, or generated HTML examples, and
-8. showcase and website assets stay within size budgets (below the pre-commit 6 MB limit).
+7. no machine-local absolute paths leaked into `docs/`, `website/`, `book/`, or generated HTML examples,
+8. Jupyter Book (`book/`) `_config.yml`, `_toc.yml`, chapter headings, local relative links, and self-contained images resolve inside `book/`, and
+9. showcase, website, and book assets stay within size budgets (below the pre-commit 6 MB limit).
 
 ### 3. Regenerate Showcase Screenshots, Animations & Simulation Captures
 

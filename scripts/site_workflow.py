@@ -63,7 +63,13 @@ _HTML_ATTR_RE = re.compile(
 )
 _CSS_URL_RE = re.compile(r"""url\(\s*["']?([^"')]+)["']?\s*\)""", re.IGNORECASE)
 _MD_IMAGE_RE = re.compile(r"""!\[[^\]]*\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)""")
+_MD_LINK_RE = re.compile(r"""(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)""")
 _HTML_IMG_SRC_RE = re.compile(r"""<img[^>]+src\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+_HTML_A_HREF_RE = re.compile(r"""<a[^>]+href\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+_MYST_FIGURE_RE = re.compile(
+    r"""^(?:`{3,}|:{3,})\{(?:figure|image)\}\s+([^\s]+)\s*$""", re.MULTILINE
+)
+_TOP_HEADING_RE = re.compile(r"""^#\s+\S""", re.MULTILINE)
 
 
 @dataclass
@@ -468,6 +474,270 @@ def check_site(
                     )
             result.stats["portal_links_verified"] = len(portal_refs)
 
+    # 8. Validate Jupyter Book (`book/`) integrity when present
+    if (repo_root / "book" / "_toc.yml").is_file():
+        book_res = check_book(repo_root=repo_root, max_asset_kb=max_asset_kb)
+        result.errors.extend(book_res.errors)
+        result.warnings.extend(book_res.warnings)
+        result.stats.update(book_res.stats)
+
+    return result
+
+
+def _collect_toc_files(node: object, out: list[str]) -> None:
+    """Recursively collect `root` and `file` docnames from a parsed `_toc.yml`."""
+    if isinstance(node, dict):
+        root = node.get("root")
+        if isinstance(root, str) and root.strip():
+            out.append(root.strip())
+        file_entry = node.get("file")
+        if isinstance(file_entry, str) and file_entry.strip():
+            out.append(file_entry.strip())
+        for key in ("parts", "chapters", "sections"):
+            child = node.get(key)
+            if child is not None:
+                _collect_toc_files(child, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_toc_files(item, out)
+
+
+def _resolve_book_doc(book_dir: Path, docname: str) -> Path | None:
+    """Resolve a Jupyter Book TOC docname to an existing `.md` or `.ipynb` file."""
+    base = book_dir / docname
+    if base.is_file():
+        return base
+    for ext in (".md", ".ipynb"):
+        cand = book_dir / f"{docname}{ext}"
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_book_relative_link(md_path: Path, ref_path: str) -> Path | None:
+    """Resolve a relative chapter/asset link inside `book/` (supports `.md`, `.html`, docnames)."""
+    raw = (md_path.parent / ref_path).resolve()
+    if raw.is_file():
+        return raw
+    if raw.suffix == ".html":
+        for ext in (".md", ".ipynb"):
+            alt = raw.with_suffix(ext)
+            if alt.is_file():
+                return alt
+    if not raw.suffix:
+        for ext in (".md", ".ipynb"):
+            alt = Path(f"{raw}{ext}")
+            if alt.is_file():
+                return alt
+    return None
+
+
+def check_book(
+    *,
+    repo_root: Path = REPO_ROOT,
+    max_asset_kb: int = DEFAULT_MAX_ASSET_KB,
+) -> CheckResult:
+    """Validate Jupyter Book (`book/`) config, TOC, links, images, headings, and assets."""
+    import yaml
+
+    result = CheckResult()
+    book_dir = (repo_root / "book").resolve()
+    config_path = book_dir / "_config.yml"
+    toc_path = book_dir / "_toc.yml"
+
+    for req in (config_path, toc_path):
+        if not req.is_file():
+            result.errors.append(
+                f"Missing required book file: {req.relative_to(repo_root)}"
+            )
+    if not result.ok:
+        return result
+
+    try:
+        config_data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except Exception as exc:
+        result.errors.append(f"book/_config.yml: YAML parse error: {exc}")
+        return result
+
+    try:
+        toc_data = yaml.safe_load(toc_path.read_text(encoding="utf-8")) or {}
+    except Exception as exc:
+        result.errors.append(f"book/_toc.yml: YAML parse error: {exc}")
+        return result
+
+    # 1. Verify logo and favicon inside book/
+    for label, rel_val in (
+        ("logo", config_data.get("logo")),
+        ("html.favicon", (config_data.get("html") or {}).get("favicon")),
+    ):
+        if isinstance(rel_val, str) and rel_val.strip():
+            target = (book_dir / rel_val.strip()).resolve()
+            if not _is_within(target, book_dir) or not target.is_file():
+                result.errors.append(
+                    f"book/_config.yml: {label} '{rel_val}' does not exist inside book/"
+                )
+
+    # 2. Verify all TOC entries resolve to files under book/
+    toc_entries: list[str] = []
+    _collect_toc_files(toc_data, toc_entries)
+    resolved_md_chapters: list[Path] = []
+    seen_chapters: set[Path] = set()
+    for entry in toc_entries:
+        target = _resolve_book_doc(book_dir, entry)
+        if target is None or not _is_within(target, book_dir):
+            result.errors.append(
+                f"book/_toc.yml: missing chapter target '{entry}' under book/"
+            )
+            continue
+        resolved = target.resolve()
+        if resolved.suffix == ".md" and resolved not in seen_chapters:
+            seen_chapters.add(resolved)
+            resolved_md_chapters.append(resolved)
+
+    result.stats["book_chapters_checked"] = len(resolved_md_chapters)
+
+    # 3. Validate images, relative links, headings, and path hygiene across TOC Markdown chapters
+    checked_images = 0
+    checked_links = 0
+    for md_path in resolved_md_chapters:
+        raw_text = md_path.read_text(encoding="utf-8")
+        cleaned = _strip_fenced_code(raw_text)
+        rel_md = md_path.relative_to(repo_root)
+
+        if not _TOP_HEADING_RE.search(cleaned):
+            result.errors.append(
+                f"{rel_md}: missing top-level '# ' heading required by Jupyter Book"
+            )
+
+        # Images: Markdown and MyST ```{figure}/:::{figure} (raw local HTML <img> is rejected
+        # because Sphinx does not rewrite or copy raw HTML <img> src paths into _images/)
+        for match in _HTML_IMG_SRC_RE.finditer(cleaned):
+            raw_src = match.group(1).strip().strip("<>")
+            if raw_src and not raw_src.startswith(
+                ("http://", "https://", "data:", "#")
+            ):
+                result.errors.append(
+                    f"{rel_md}: raw HTML <img src='{raw_src}'> is not rewritten by Sphinx/Jupyter Book "
+                    "(use Markdown '![alt](...)' or MyST ':::{figure}' instead)"
+                )
+
+        image_refs: list[str] = [
+            m.group(1).strip().strip("<>") for m in _MD_IMAGE_RE.finditer(cleaned)
+        ]
+        image_refs.extend(
+            m.group(1).strip() for m in _MYST_FIGURE_RE.finditer(raw_text)
+        )
+
+        for ref in image_refs:
+            if not ref or ref.startswith(("data:", "#")):
+                continue
+            if ref.startswith(("http://", "https://")):
+                if "github.com/" in ref and "/blob/" in ref:
+                    result.errors.append(
+                        f"{rel_md}: GitHub /blob/ URL used as image src '{ref}' (renders broken; use a local file under book/images/)"
+                    )
+                continue
+            checked_images += 1
+            ref_path = unquote(urlparse(ref).path)
+            target = (md_path.parent / ref_path).resolve()
+            if not _is_within(target, book_dir):
+                result.errors.append(
+                    f"{rel_md}: image '{ref}' escapes book/ root (copy asset under book/images/)"
+                )
+            elif not target.is_file():
+                result.errors.append(
+                    f"{rel_md}: missing book image '{ref}' (resolved to {target})"
+                )
+
+        # Relative chapter/file links: Markdown links and HTML <a href="...">
+        link_refs: list[str] = []
+        for pattern in (_MD_LINK_RE, _HTML_A_HREF_RE):
+            link_refs.extend(
+                m.group(1).strip().strip("<>") for m in pattern.finditer(cleaned)
+            )
+        for ref in link_refs:
+            if not ref or ref.startswith(
+                ("#", "http://", "https://", "mailto:", "javascript:")
+            ):
+                continue
+            checked_links += 1
+            ref_path = unquote(urlparse(ref).path)
+            if not ref_path or ref_path.startswith("/"):
+                continue
+            target = _resolve_book_relative_link(md_path, ref_path)
+            if target is None:
+                result.errors.append(f"{rel_md}: broken relative book link '{ref}'")
+            elif not _is_within(target, book_dir):
+                result.errors.append(
+                    f"{rel_md}: relative link '{ref}' escapes book/ root (use canonical https://annolid.com/portal/... URL instead)"
+                )
+
+        for leaked in _find_non_placeholder_machine_paths(raw_text):
+            result.errors.append(
+                f"{rel_md}: machine-local absolute path detected: '{leaked}'"
+            )
+
+    result.stats["book_images_checked"] = checked_images
+    result.stats["book_links_checked"] = checked_links
+
+    # 4. Path hygiene on book config, TOC, and custom CSS
+    book_hygiene_files = [config_path, toc_path]
+    if (book_dir / "_static").is_dir():
+        book_hygiene_files.extend(sorted((book_dir / "_static").rglob("*.css")))
+    for extra_file in book_hygiene_files:
+        text = extra_file.read_text(encoding="utf-8", errors="ignore")
+        for leaked in _find_non_placeholder_machine_paths(text):
+            result.errors.append(
+                f"{extra_file.relative_to(repo_root)}: machine-local absolute path detected: '{leaked}'"
+            )
+
+    # 5. Book asset size budgets (strict for showcase/diagrams, advisory for legacy book/images)
+    strict_book_roots = [
+        book_dir / "images" / "showcase",
+        book_dir / "images" / "diagrams",
+    ]
+    seen_book_assets: set[Path] = set()
+    book_assets = 0
+    for root in strict_book_roots:
+        if not root.is_dir():
+            continue
+        for asset in sorted(root.rglob("*")):
+            if not asset.is_file() or asset.name.startswith("."):
+                continue
+            seen_book_assets.add(asset.resolve())
+            book_assets += 1
+            size_kb = asset.stat().st_size / 1024.0
+            rel_asset = asset.relative_to(repo_root)
+            if size_kb > max_asset_kb:
+                result.errors.append(
+                    f"{rel_asset}: {size_kb:.0f} KB exceeds max allowed {max_asset_kb} KB"
+                )
+            elif size_kb > WARN_ASSET_KB:
+                result.warnings.append(
+                    f"{rel_asset}: {size_kb:.0f} KB (consider optimizing under {WARN_ASSET_KB} KB)"
+                )
+    if (book_dir / "images").is_dir():
+        for asset in sorted((book_dir / "images").rglob("*")):
+            if not asset.is_file() or asset.name.startswith("."):
+                continue
+            if asset.resolve() in seen_book_assets:
+                continue
+            book_assets += 1
+            size_kb = asset.stat().st_size / 1024.0
+            rel_asset = asset.relative_to(repo_root)
+            if size_kb > max_asset_kb:
+                result.warnings.append(
+                    f"{rel_asset}: legacy book asset is {size_kb:.0f} KB (above {max_asset_kb} KB target)"
+                )
+    result.stats["book_assets_checked"] = book_assets
     return result
 
 
@@ -638,7 +908,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
     p_check = sub.add_parser(
         "check",
-        help="Validate website + docs contracts, links, sizes, and MkDocs strict build.",
+        help="Validate website + docs + book contracts, links, sizes, and MkDocs strict build.",
     )
     p_check.add_argument(
         "--max-asset-kb",
@@ -650,6 +920,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--skip-mkdocs",
         action="store_true",
         help="Skip MkDocs build (fast static checks only).",
+    )
+
+    p_check_book = sub.add_parser(
+        "check-book",
+        help="Validate Jupyter Book (book/) TOC, images, links, headings, and asset budgets.",
+    )
+    p_check_book.add_argument(
+        "--max-asset-kb",
+        type=int,
+        default=DEFAULT_MAX_ASSET_KB,
+        help=f"Maximum allowed single asset size in KB (default: {DEFAULT_MAX_ASSET_KB}).",
     )
 
     return parser.parse_args(argv)
@@ -692,6 +973,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         print(
             f"Site & docs check FAILED with {len(res.errors)} error(s).",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.command == "check-book":
+        res = check_book(max_asset_kb=args.max_asset_kb)
+        for warning in res.warnings:
+            print(f"WARNING: {warning}")
+        for error in res.errors:
+            print(f"ERROR: {error}", file=sys.stderr)
+        stats_text = ", ".join(f"{k}={v}" for k, v in sorted(res.stats.items()))
+        if res.ok:
+            print(f"Annolid Book check PASSED ({stats_text}).")
+            return 0
+        print(
+            f"Annolid Book check FAILED with {len(res.errors)} error(s).",
             file=sys.stderr,
         )
         return 1

@@ -205,3 +205,55 @@ def test_showcase_helpers_sanitize_and_render(tmp_path: Path):
     )
     assert rendered.shape == frame.shape
     assert rendered.sum() > 0
+
+
+def test_book_check_passes_on_repository():
+    """Verify Annolid Book TOC, chapters, local images/animations, links, and headings."""
+    site_workflow = _load_script_module("site_workflow.py")
+    res = site_workflow.check_book(repo_root=REPO_ROOT)
+    assert res.ok, "site_workflow.check_book failed:\n" + "\n".join(res.errors)
+    assert res.stats["book_chapters_checked"] >= 25
+    assert res.stats["book_images_checked"] >= 25
+    assert res.stats["book_assets_checked"] >= 30
+
+
+def test_book_check_catches_escaping_links_broken_images_and_missing_headings(
+    tmp_path: Path,
+):
+    site_workflow = _load_script_module("site_workflow.py")
+    book = tmp_path / "book"
+    (book / "content").mkdir(parents=True)
+    (book / "images").mkdir(parents=True)
+    (tmp_path / "docs" / "imgs").mkdir(parents=True)
+    (tmp_path / "docs" / "imgs" / "outside.png").write_bytes(b"png")
+    (book / "images" / "logo.png").write_bytes(b"png")
+
+    (book / "_config.yml").write_text(
+        "title: Test Book\nlogo: images/logo.png\n", encoding="utf-8"
+    )
+    (book / "_toc.yml").write_text(
+        "format: jb-book\nroot: content/README\nparts:\n"
+        "  - caption: Start\n    chapters:\n"
+        "      - file: content/bad_page\n"
+        "      - file: content/missing_page\n",
+        encoding="utf-8",
+    )
+    (book / "content" / "README.md").write_text("# Home\n", encoding="utf-8")
+    (book / "content" / "bad_page.md").write_text(
+        "No top heading here.\n\n"
+        "![outside](../../docs/imgs/outside.png)\n"
+        "![blob](https://github.com/org/repo/blob/main/img.gif)\n"
+        '<img src="../images/logo.png" alt="raw html img" />\n'
+        "[broken](does_not_exist.md)\n",
+        encoding="utf-8",
+    )
+
+    res = site_workflow.check_book(repo_root=tmp_path)
+    assert not res.ok
+    joined = "\n".join(res.errors)
+    assert "missing_page" in joined
+    assert "missing top-level '# ' heading" in joined
+    assert "escapes book/ root" in joined
+    assert "/blob/" in joined
+    assert "raw HTML <img" in joined
+    assert "does_not_exist.md" in joined
