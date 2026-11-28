@@ -95,6 +95,7 @@ def test_audio_playback_output_stream_hardware_clock_fade_in_and_generation(
         ),
         stop=lambda: None,
     )
+    monkeypatch.setattr(audio_playback, "_linux_has_audio_device", lambda: True)
     monkeypatch.setattr(audio_playback, "sd", fake_sd)
 
     # Include NaN, Inf, and >1.0 peak to verify sanitization and clipping.
@@ -162,6 +163,7 @@ def test_audio_playback_fallback_without_output_stream_and_dynamic_env_disable(
         ),
         stop=lambda: None,
     )
+    monkeypatch.setattr(audio_playback, "_linux_has_audio_device", lambda: True)
     monkeypatch.setattr(audio_playback, "sd", fake_sd)
 
     samples = np.ones(100, dtype=np.float32)
@@ -174,6 +176,12 @@ def test_audio_playback_fallback_without_output_stream_and_dynamic_env_disable(
     monkeypatch.setenv("ANNOLID_DISABLE_AUDIO", "1")
     assert audio_playback.audio_playback_available() is False
     assert audio_playback.play_audio_buffer(samples, 1000, blocking=False) is False
+
+    # Missing Linux /dev/snd cleanly disables playback when availability is checked.
+    monkeypatch.delenv("ANNOLID_DISABLE_AUDIO", raising=False)
+    monkeypatch.setattr(audio_playback, "_linux_has_audio_device", lambda: False)
+    audio_playback.reset_audio_availability_cache()
+    assert audio_playback.audio_playback_available() is False
 
 
 def test_playback_clock_slaves_to_hardware_audio_dac_clock_and_falls_back_on_end():
