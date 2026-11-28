@@ -350,6 +350,14 @@ class WindowLifecycleMixin:
         except Exception as exc:
             logger.debug("Failed stopping Florence-2 dock on close: %s", exc)
         try:
+            image_editing_dock = getattr(self, "image_editing_dock", None)
+            if image_editing_dock is not None:
+                shutdown_editor = getattr(image_editing_dock, "shutdown", None)
+                if callable(shutdown_editor):
+                    shutdown_editor(wait_ms=2000)
+        except Exception as exc:
+            logger.debug("Failed stopping Image Editing dock on close: %s", exc)
+        try:
             cancel_export = getattr(self, "_cancel_active_project_export", None)
             if callable(cancel_export):
                 cancel_export(wait_ms=2000)

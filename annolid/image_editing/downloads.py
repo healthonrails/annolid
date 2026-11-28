@@ -14,7 +14,13 @@ def _split_hf_path(path: str) -> Tuple[Optional[str], str]:
     return "/".join(parts[:-1]), parts[-1]
 
 
-def hf_download(repo_id: str, *, filename: str, revision: Optional[str] = None) -> Path:
+def hf_download(
+    repo_id: str,
+    *,
+    filename: str,
+    revision: Optional[str] = None,
+    local_files_only: bool = False,
+) -> Path:
     """Download a file from Hugging Face Hub (returns absolute on-disk path)."""
     try:
         from huggingface_hub import hf_hub_download
@@ -30,42 +36,96 @@ def hf_download(repo_id: str, *, filename: str, revision: Optional[str] = None) 
         filename=base,
         subfolder=subfolder,
         revision=revision,
+        local_files_only=bool(local_files_only),
     )
     return Path(downloaded).expanduser().resolve()
 
 
 @dataclass(frozen=True)
 class StableDiffusionCppWeights:
-    diffusion_model: Path
-    vae: Path
-    llm: Path
+    """Resolved on-disk weights for either monolithic or split stable-diffusion.cpp models."""
+
+    model: Optional[Path] = None
+    diffusion_model: Optional[Path] = None
+    vae: Optional[Path] = None
+    clip_l: Optional[Path] = None
+    clip_g: Optional[Path] = None
+    t5xxl: Optional[Path] = None
+    llm: Optional[Path] = None
     llm_vision: Optional[Path] = None
+
+
+def _maybe_download(
+    repo_id: Optional[str],
+    filename: Optional[str],
+    *,
+    revision: Optional[str],
+    local_files_only: bool,
+) -> Optional[Path]:
+    if not repo_id or not filename:
+        return None
+    return hf_download(
+        repo_id,
+        filename=filename,
+        revision=revision,
+        local_files_only=local_files_only,
+    )
 
 
 def download_stable_diffusion_cpp_preset(
     preset: StableDiffusionCppPreset,
     *,
     revision: Optional[str] = None,
+    local_files_only: bool = False,
 ) -> StableDiffusionCppWeights:
-    diffusion = hf_download(
-        preset.diffusion_repo_id, filename=preset.diffusion_filename, revision=revision
-    )
-    vae = hf_download(
-        preset.vae_repo_id, filename=preset.vae_filename, revision=revision
-    )
-    llm = hf_download(
-        preset.llm_repo_id, filename=preset.llm_filename, revision=revision
-    )
-    llm_vision = None
-    if preset.llm_vision_repo_id and preset.llm_vision_filename:
-        llm_vision = hf_download(
-            preset.llm_vision_repo_id,
-            filename=preset.llm_vision_filename,
-            revision=revision,
-        )
+    """Download all weight components declared by ``preset``."""
     return StableDiffusionCppWeights(
-        diffusion_model=diffusion,
-        vae=vae,
-        llm=llm,
-        llm_vision=llm_vision,
+        model=_maybe_download(
+            preset.model_repo_id,
+            preset.model_filename,
+            revision=revision,
+            local_files_only=local_files_only,
+        ),
+        diffusion_model=_maybe_download(
+            preset.diffusion_repo_id,
+            preset.diffusion_filename,
+            revision=revision,
+            local_files_only=local_files_only,
+        ),
+        vae=_maybe_download(
+            preset.vae_repo_id,
+            preset.vae_filename,
+            revision=revision,
+            local_files_only=local_files_only,
+        ),
+        clip_l=_maybe_download(
+            preset.clip_l_repo_id,
+            preset.clip_l_filename,
+            revision=revision,
+            local_files_only=local_files_only,
+        ),
+        clip_g=_maybe_download(
+            preset.clip_g_repo_id,
+            preset.clip_g_filename,
+            revision=revision,
+            local_files_only=local_files_only,
+        ),
+        t5xxl=_maybe_download(
+            preset.t5xxl_repo_id,
+            preset.t5xxl_filename,
+            revision=revision,
+            local_files_only=local_files_only,
+        ),
+        llm=_maybe_download(
+            preset.llm_repo_id,
+            preset.llm_filename,
+            revision=revision,
+            local_files_only=local_files_only,
+        ),
+        llm_vision=_maybe_download(
+            preset.llm_vision_repo_id,
+            preset.llm_vision_filename,
+            revision=revision,
+            local_files_only=local_files_only,
+        ),
     )

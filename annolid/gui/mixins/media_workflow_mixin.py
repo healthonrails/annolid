@@ -549,6 +549,9 @@ class MediaWorkflowMixin:
 
     @QtCore.Slot(str)
     def display_generated_image(self, image_path: str) -> None:
+        if getattr(self, "dirty", False) and hasattr(self, "mayContinue"):
+            if not self.mayContinue():
+                return
         pixmap = QtGui.QPixmap(image_path)
         if pixmap.isNull():
             QtWidgets.QMessageBox.warning(
@@ -566,4 +569,6 @@ class MediaWorkflowMixin:
 
         self.imagePath = image_path
         self.filename = os.path.basename(image_path)
-        self.statusBar().showMessage(self.tr("Generated image loaded: %s") % image_path)
+        bar = self.statusBar() if hasattr(self, "statusBar") else None
+        if bar is not None:
+            bar.showMessage(self.tr("Generated image loaded: %s") % image_path)

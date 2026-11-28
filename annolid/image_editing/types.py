@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Any, Dict, List, Literal, Optional
 
 from PIL import Image
@@ -14,9 +15,18 @@ ImageEditMode = Literal[
     "ref_image_edit",
 ]
 
+VALID_IMAGE_EDIT_MODES = (
+    "text_to_image",
+    "image_to_image",
+    "inpaint",
+    "ref_image_edit",
+)
+
 
 @dataclass(frozen=True)
 class ImageEditRequest:
+    """Model-agnostic image generation and editing request."""
+
     mode: ImageEditMode
     prompt: str
     negative_prompt: str = ""
@@ -33,6 +43,9 @@ class ImageEditRequest:
     ref_images: Optional[List[Image.Image]] = None
 
     num_images: int = 1
+    mask_dilate: int = 0
+    mask_feather: int = 0
+    preserve_unmasked: bool = False
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -43,10 +56,18 @@ class ImageEditRequest:
             raise InvalidRequestError("width and height must be positive")
         if int(self.steps) <= 0:
             raise InvalidRequestError("steps must be positive")
-        if float(self.cfg_scale) <= 0:
-            raise InvalidRequestError("cfg_scale must be positive")
+        cfg = float(self.cfg_scale)
+        if not math.isfinite(cfg) or cfg < 0.0:
+            raise InvalidRequestError("cfg_scale must be finite and >= 0")
+        strength = float(self.strength)
+        if not math.isfinite(strength) or not (0.0 <= strength <= 1.0):
+            raise InvalidRequestError("strength must be between 0.0 and 1.0")
         if int(self.num_images) <= 0:
             raise InvalidRequestError("num_images must be positive")
+        if int(self.mask_dilate) < 0:
+            raise InvalidRequestError("mask_dilate must be >= 0")
+        if int(self.mask_feather) < 0:
+            raise InvalidRequestError("mask_feather must be >= 0")
 
         if self.mode == "text_to_image":
             return
@@ -77,5 +98,7 @@ class ImageEditRequest:
 
 @dataclass(frozen=True)
 class ImageEditResult:
+    """Output images and execution metadata from an image-editing backend."""
+
     images: List[Image.Image]
     meta: Dict[str, Any] = field(default_factory=dict)
