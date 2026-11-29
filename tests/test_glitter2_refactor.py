@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import json
 import os
 from pathlib import Path
@@ -298,6 +299,8 @@ def test_tracks2nix_end_to_end_nix_schema_and_bugfixes(
     assert out_df.loc[2, "event:Object_investigation"] == 1
 
     # Dynamic object zone includes both :property and :value columns with positive radius.
+    # Circle center is emitted in top-left image coordinates (70, 35) so Glitter2's
+    # _parse_zone flip (height - cy = 80 - 35 = 45) aligns with bottom-left pos channels.
     assert "zone:novel_object:property" in out_df.columns
     assert "zone:novel_object:value" in out_df.columns
     assert list(out_df["zone:novel_object:property"].dropna()) == [
@@ -305,7 +308,7 @@ def test_tracks2nix_end_to_end_nix_schema_and_bugfixes(
         "center",
         "radius",
     ]
-    assert out_df.loc[1, "zone:novel_object:value"] == "70, 45"
+    assert out_df.loc[1, "zone:novel_object:value"] == "70, 35"
     assert int(float(out_df.loc[2, "zone:novel_object:value"])) == 10
 
     # Strict Glitter2 NIX CSV contract validation (including static LabelMe zones + zero NaN event holes).
@@ -322,8 +325,11 @@ def test_tracks2nix_end_to_end_nix_schema_and_bugfixes(
         "novel_object",
     }
     assert validated["zones"]["novel_object"]["type"] == "circle"
-    assert validated["zones"]["novel_object"]["center"] == "70, 45"
+    assert validated["zones"]["novel_object"]["center"] == "70, 35"
     assert validated["zones"]["LeftZone"]["type"] == "polygon"
+    parsed_g2 = _parse_with_upstream_glitter2_csv_reader(out_nix_csv)
+    assert parsed_g2["zones"]["novel_object"]["imported_center"] == [70.0, 45.0]
+    assert parsed_g2["zones"]["novel_object"]["imported_radius"] == 10.0
     # Dynamic event column must be 0 (not NaN) on frames where it did not occur.
     assert out_df.loc[1, "event:Mouse_in_LeftZone"] == 0
     assert out_df.loc[2, "event:Mouse_in_LeftZone"] == 0
@@ -1179,3 +1185,674 @@ def test_annolid_run_tool_guards_glitter2_export(tmp_path: Path) -> None:
     assert out_csv.is_file()
     validated = glitter.validate_nix_csv(out_csv)
     assert validated["zones"]["background"]["type"] == "polygon"
+
+
+def _parse_with_upstream_glitter2_csv_reader(csv_path: Path) -> dict[str, Any]:
+    """Faithfully mirror ``glitter2.storage.imports.csv.read_csv`` validation."""
+    with open(csv_path, encoding="utf-8-sig", newline="") as fh:
+        rows = list(csv.reader(fh))
+
+    header = rows[0]
+    done = [False] * len(header)
+    data: list[list[str]] = [[] for _ in header]
+    for row in rows[1:]:
+        for col, value in enumerate(row):
+            if done[col]:
+                if value:
+                    raise ValueError(
+                        f"Got {value} for column {header[col]} after column was done"
+                    )
+                continue
+            if not value:
+                done[col] = True
+                continue
+            data[col].append(value)
+
+    first_cols = ["metadata", "value", "timestamps"]
+    if header[:3] != first_cols:
+        raise ValueError(f"Expected the first three columns to be labeled {first_cols}")
+
+    metadata = dict(zip(data[0], data[1]))
+    for key in ("filename", "video_width", "video_height"):
+        if key not in metadata:
+            raise ValueError(f"Could not find {key} in the metadata")
+    metadata["video_width"] = float(metadata["video_width"])
+    metadata["video_height"] = float(metadata["video_height"])
+    metadata["pixels_per_meter"] = float(metadata["pixels_per_meter"])
+    if "saw_all_timestamps" in metadata:
+        metadata["saw_all_timestamps"] = metadata["saw_all_timestamps"] in (
+            "true",
+            "TRUE",
+            "True",
+        )
+
+    timestamps = np.array(data[2], dtype=np.float64)
+    events: dict[str, np.ndarray] = {}
+    pos: dict[str, np.ndarray] = {}
+    zones: dict[str, dict[str, Any]] = {}
+
+    i = 3
+    while i < len(header):
+        if header[i].startswith("event:"):
+            state = np.array(data[i], dtype=np.uint8)
+            assert len(state) == len(timestamps)
+            events[header[i][6:]] = state
+            i += 1
+        elif header[i].startswith("pos:"):
+            name = header[i][4:-2]
+            if (
+                not header[i].endswith(":x")
+                or len(header) - 1 == i
+                or header[i + 1] != f"pos:{name}:y"
+            ):
+                raise ValueError(
+                    f'Expected two columns named "pos:{name}:x" and '
+                    f'"pos:{name}:y" at columns ({i}, {i + 1})'
+                )
+            state = np.array([data[i], data[i + 1]], dtype=np.float64).T
+            assert state.shape == (len(timestamps), 2)
+            pos[name] = state
+            i += 2
+        elif header[i].startswith("zone:"):
+            name = header[i][5:-9]
+            if (
+                not header[i].endswith(":property")
+                or len(header) - 1 == i
+                or header[i + 1] != f"zone:{name}:value"
+            ):
+                raise ValueError(
+                    f'Expected two columns named "zone:{name}:property" and '
+                    f'"zone:{name}:value" at columns ({i}, {i + 1})'
+                )
+            zone_meta = dict(zip(data[i], data[i + 1]))
+            assert zone_meta["type"] in {"polygon", "circle"}
+            height = metadata["video_height"]
+            if zone_meta["type"] == "polygon":
+                pts = [float(p.strip()) for p in zone_meta["points"].split(",")]
+                assert len(pts) >= 6 and len(pts) % 2 == 0
+                zone_meta["imported_points_y_flipped"] = [
+                    (height - val if k % 2 == 1 else val) for k, val in enumerate(pts)
+                ]
+            else:
+                center = [float(p.strip()) for p in zone_meta["center"].split(",")]
+                assert len(center) == 2
+                radius = float(zone_meta["radius"])
+                # Mirrors upstream glitter2/storage/imports/csv.py line 72: center[1] = height - center[1]
+                zone_meta["imported_center"] = [center[0], height - center[1]]
+                zone_meta["imported_radius"] = radius
+            zones[name] = zone_meta
+            i += 2
+        elif not header[i]:
+            i += 1
+        else:
+            raise ValueError(f"Unrecognized column type with name {header[i]}")
+
+    return {
+        "metadata": metadata,
+        "timestamps": timestamps,
+        "events": events,
+        "pos": pos,
+        "zones": zones,
+    }
+
+
+def test_tracks2nix_glitter2_csv_compatibility_and_custom_mouse_pos_channels(
+    tmp_path: Path,
+) -> None:
+    """Regression test for issue #51: remove illegal frame_number and export pos channels for custom mouse names."""
+    video_path = _make_video(
+        tmp_path / "issue51.mp4", num_frames=3, width=100, height=80
+    )
+    tracking_csv = tmp_path / "issue51_tracked.csv"
+    pd.DataFrame(
+        [
+            # Frame 0: mouse_1 in Zone1 (with true cx/cy distinct from bbox midpoint) + low-score noise + higher-score duplicate
+            {
+                "frame_number": 0,
+                "x1": 10,
+                "y1": 10,
+                "x2": 30,
+                "y2": 30,
+                "cx": 18,
+                "cy": 14,
+                "instance_name": "mouse_1",
+                "class_score": 0.95,
+                "segmentation": "",
+                "tracking_id": 1,
+            },
+            {
+                "frame_number": 0,
+                "x1": 1,
+                "y1": 1,
+                "x2": 5,
+                "y2": 5,
+                "cx": 2,
+                "cy": 2,
+                "instance_name": "mouse_1",
+                "class_score": 0.05,
+                "segmentation": "",
+                "tracking_id": 1,
+            },
+            {
+                "frame_number": 0,
+                "x1": 65,
+                "y1": 20,
+                "x2": 95,
+                "y2": 50,
+                "cx": 82,
+                "cy": 33,
+                "instance_name": "mouse_2",
+                "class_score": 0.91,
+                "segmentation": "",
+                "tracking_id": 2,
+            },
+            # Frame 1: only mouse_1 moves to Zone2; mouse_2 missing -> (-1, -1)
+            {
+                "frame_number": 1,
+                "x1": 35,
+                "y1": 20,
+                "x2": 65,
+                "y2": 50,
+                "cx": 48,
+                "cy": 36,
+                "instance_name": "mouse_1",
+                "class_score": 0.93,
+                "segmentation": "",
+                "tracking_id": 1,
+            },
+        ]
+    ).to_csv(tracking_csv, index=False)
+
+    zone_json = tmp_path / "three_zones.json"
+    zone_json.write_text(
+        json.dumps(
+            {
+                "shapes": [
+                    {
+                        "label": "Zone1",
+                        "shape_type": "rectangle",
+                        "points": [[0, 0], [33, 79]],
+                    },
+                    {
+                        "label": "Zone2",
+                        "shape_type": "rectangle",
+                        "points": [[34, 0], [66, 79]],
+                    },
+                    {
+                        "label": "Zone3",
+                        "shape_type": "rectangle",
+                        "points": [[67, 0], [99, 79]],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Auto-discovery (subject_names=None, as in batch inference)
+    out_auto = tmp_path / "issue51_auto_nix.csv"
+    glitter.tracks2nix(
+        video_file=video_path,
+        tracking_results=tracking_csv,
+        out_nix_csv_file=out_auto,
+        zone_info=zone_json,
+        write_video=False,
+    )
+    out_df = pd.read_csv(out_auto)
+    assert "frame_number" not in out_df.columns
+    assert list(out_df.columns[:3]) == ["metadata", "value", "timestamps"]
+
+    glitter.validate_nix_csv(out_auto)
+    parsed = _parse_with_upstream_glitter2_csv_reader(out_auto)
+    assert set(parsed["pos"]) >= {"animal_center", "mouse_1", "mouse_2"}
+    assert set(parsed["zones"]) >= {"Zone1", "Zone2", "Zone3"}
+
+    # True cx/cy converted to Glitter2 bottom-left space (height=80)
+    assert parsed["pos"]["mouse_1"].tolist() == [
+        [18.0, 66.0],
+        [48.0, 44.0],
+        [-1.0, -1.0],
+    ]
+    assert parsed["pos"]["mouse_2"].tolist() == [
+        [82.0, 47.0],
+        [-1.0, -1.0],
+        [-1.0, -1.0],
+    ]
+    assert parsed["pos"]["animal_center"].tolist() == [
+        [18.0, 66.0],
+        [48.0, 44.0],
+        [-1.0, -1.0],
+    ]
+    # Centroid-in-zone fallback works even without RLE masks.
+    assert parsed["events"]["mouse_1_in_Zone1"].tolist() == [1, 0, 0]
+    assert parsed["events"]["mouse_1_in_Zone2"].tolist() == [0, 1, 0]
+    assert parsed["events"]["mouse_2_in_Zone3"].tolist() == [1, 0, 0]
+
+    # 2. Explicit subject_names prioritizes the first listed subject for pos:animal_center.
+    out_explicit = tmp_path / "issue51_explicit_nix.csv"
+    glitter.tracks2nix(
+        video_file=video_path,
+        tracking_results=tracking_csv,
+        out_nix_csv_file=out_explicit,
+        subject_names="mouse_2,mouse_1",
+        write_video=False,
+    )
+    parsed_explicit = _parse_with_upstream_glitter2_csv_reader(out_explicit)
+    assert parsed_explicit["pos"]["animal_center"].tolist() == [
+        [82.0, 47.0],
+        [-1.0, -1.0],
+        [-1.0, -1.0],
+    ]
+    assert parsed_explicit["pos"]["mouse_1"].tolist() == [
+        [18.0, 66.0],
+        [48.0, 44.0],
+        [-1.0, -1.0],
+    ]
+
+
+def test_tracks2nix_multi_animal_same_class_tracking_ids_and_single_id_switch(
+    tmp_path: Path,
+) -> None:
+    video_path = _make_video(tmp_path / "multi.mp4", num_frames=2, width=100, height=80)
+
+    # A. Two mice sharing class "mouse" on the same frame with distinct tracking_ids.
+    multi_csv = tmp_path / "multi_tracked.csv"
+    pd.DataFrame(
+        [
+            {
+                "frame_number": 0,
+                "x1": 10,
+                "y1": 10,
+                "x2": 30,
+                "y2": 30,
+                "cx": 20,
+                "cy": 20,
+                "instance_name": "mouse",
+                "class_score": 0.95,
+                "tracking_id": 1,
+            },
+            {
+                "frame_number": 0,
+                "x1": 60,
+                "y1": 30,
+                "x2": 80,
+                "y2": 50,
+                "cx": 70,
+                "cy": 40,
+                "instance_name": "mouse",
+                "class_score": 0.90,
+                "tracking_id": 2,
+            },
+            {
+                "frame_number": 1,
+                "x1": 15,
+                "y1": 15,
+                "x2": 35,
+                "y2": 35,
+                "cx": 25,
+                "cy": 25,
+                "instance_name": "mouse",
+                "class_score": 0.92,
+                "tracking_id": 1,
+            },
+            {
+                "frame_number": 1,
+                "x1": 65,
+                "y1": 35,
+                "x2": 85,
+                "y2": 55,
+                "cx": 75,
+                "cy": 45,
+                "instance_name": "mouse",
+                "class_score": 0.88,
+                "tracking_id": 2,
+            },
+        ]
+    ).to_csv(multi_csv, index=False)
+
+    out_multi = tmp_path / "multi_nix.csv"
+    glitter.tracks2nix(
+        video_file=video_path,
+        tracking_results=multi_csv,
+        out_nix_csv_file=out_multi,
+        write_video=False,
+    )
+    glitter.validate_nix_csv(out_multi)
+    parsed_multi = _parse_with_upstream_glitter2_csv_reader(out_multi)
+    assert parsed_multi["pos"]["mouse_1"].tolist() == [[20.0, 60.0], [25.0, 55.0]]
+    assert parsed_multi["pos"]["mouse_2"].tolist() == [[70.0, 40.0], [75.0, 35.0]]
+    assert parsed_multi["pos"]["animal_center"].tolist() == [[20.0, 60.0], [25.0, 55.0]]
+
+    # B. Single animal whose tracking_id switches between frames must NOT fragment into mice_1/mice_2.
+    switch_csv = tmp_path / "switch_tracked.csv"
+    pd.DataFrame(
+        [
+            {
+                "frame_number": 0,
+                "x1": 10,
+                "y1": 10,
+                "x2": 30,
+                "y2": 30,
+                "cx": 20,
+                "cy": 20,
+                "instance_name": "mice",
+                "class_score": 0.95,
+                "tracking_id": 1,
+            },
+            {
+                "frame_number": 1,
+                "x1": 20,
+                "y1": 15,
+                "x2": 40,
+                "y2": 35,
+                "cx": 30,
+                "cy": 25,
+                "instance_name": "mice",
+                "class_score": 0.95,
+                "tracking_id": 2,
+            },
+        ]
+    ).to_csv(switch_csv, index=False)
+
+    out_switch = tmp_path / "switch_nix.csv"
+    glitter.tracks2nix(
+        video_file=video_path,
+        tracking_results=switch_csv,
+        out_nix_csv_file=out_switch,
+        write_video=False,
+    )
+    glitter.validate_nix_csv(out_switch)
+    parsed_switch = _parse_with_upstream_glitter2_csv_reader(out_switch)
+    assert "mice" in parsed_switch["pos"]
+    assert "mice_1" not in parsed_switch["pos"]
+    assert "mice_2" not in parsed_switch["pos"]
+    assert parsed_switch["pos"]["mice"].tolist() == [[20.0, 60.0], [30.0, 55.0]]
+    assert parsed_switch["pos"]["animal_center"].tolist() == [
+        [20.0, 60.0],
+        [30.0, 55.0],
+    ]
+
+
+def test_tracks2nix_centroid_only_custom_behaviors_keypoints_and_colon_sanitization(
+    tmp_path: Path,
+) -> None:
+    video_path = _make_video(tmp_path / "misc.mp4", num_frames=2, width=100, height=80)
+    tracking_csv = tmp_path / "misc_tracked.csv"
+    pd.DataFrame(
+        [
+            # Centroid-only subject with colon in label
+            {
+                "frame_number": 0,
+                "cx": 42,
+                "cy": 30,
+                "instance_name": "mouse:A",
+                "class_score": 0.9,
+            },
+            # Pure keypoint must not overwrite animal_center
+            {
+                "frame_number": 0,
+                "cx": 12,
+                "cy": 10,
+                "instance_name": "left_ear",
+                "class_score": 0.95,
+            },
+            # nose_to_nose is a behavior, NOT animal_nose!
+            {
+                "frame_number": 0,
+                "cx": 50,
+                "cy": 40,
+                "instance_name": "nose_to_nose",
+                "class_score": 0.85,
+            },
+            # User-specified custom behavior
+            {
+                "frame_number": 1,
+                "cx": 55,
+                "cy": 45,
+                "instance_name": "custom_sniff",
+                "class_score": 0.85,
+            },
+        ]
+    ).to_csv(tracking_csv, index=False)
+
+    out_nix = tmp_path / "misc_nix.csv"
+    glitter.tracks2nix(
+        video_file=video_path,
+        tracking_results=tracking_csv,
+        out_nix_csv_file=out_nix,
+        behavior_names="custom_sniff",
+        write_video=False,
+    )
+    glitter.validate_nix_csv(out_nix)
+    parsed = _parse_with_upstream_glitter2_csv_reader(out_nix)
+    assert parsed["pos"]["mouse_A"].tolist() == [[42.0, 50.0], [-1.0, -1.0]]
+    assert parsed["pos"]["animal_center"].tolist() == [[42.0, 50.0], [-1.0, -1.0]]
+    assert parsed["pos"]["left_ear"].tolist() == [[12.0, 70.0], [-1.0, -1.0]]
+    assert parsed["pos"]["animal_nose"].tolist() == [[-1.0, -1.0], [-1.0, -1.0]]
+    assert parsed["events"]["nose_to_nose"].tolist() == [1, 0]
+    assert parsed["events"]["custom_sniff"].tolist() == [0, 1]
+
+
+def test_validate_nix_csv_rejects_glitter2_incompatibilities(tmp_path: Path) -> None:
+    # 1. Unrecognized column such as frame_number (issue #51)
+    bad_frame_col = tmp_path / "bad_frame_col.csv"
+    bad_frame_col.write_text(
+        "metadata,value,timestamps,event:Grooming,pos:animal_center:x,pos:animal_center:y,frame_number\n"
+        "filename,a.mp4,0.0,0,10,20,0\n"
+        "pixels_per_meter,0,0.1,1,15,25,1\n"
+        "video_width,100,,,,,\n"
+        "video_height,80,,,,,\n"
+        "saw_all_timestamps,TRUE,,,,,\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unrecognized column type.*frame_number"):
+        glitter.validate_nix_csv(bad_frame_col)
+
+    # 2. Wrong first-three column order
+    bad_order = tmp_path / "bad_order.csv"
+    bad_order.write_text(
+        "timestamps,metadata,value,event:Grooming\n"
+        "0.0,filename,a.mp4,0\n"
+        "0.1,pixels_per_meter,0,1\n"
+        ",video_width,100,\n"
+        ",video_height,80,\n"
+        ",saw_all_timestamps,TRUE,\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="first three columns"):
+        glitter.validate_nix_csv(bad_order)
+
+    # 3. Non-adjacent pos:x / pos:y columns
+    bad_pos_adj = tmp_path / "bad_pos_adj.csv"
+    bad_pos_adj.write_text(
+        "metadata,value,timestamps,pos:mouse:x,event:Grooming,pos:mouse:y\n"
+        "filename,a.mp4,0.0,10,0,20\n"
+        "pixels_per_meter,0,,,,\n"
+        "video_width,100,,,,\n"
+        "video_height,80,,,,\n"
+        "saw_all_timestamps,TRUE,,,,\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unpaired or misordered position columns"):
+        glitter.validate_nix_csv(bad_pos_adj)
+
+    # 4. Float event strings ("0.0") rejected for Glitter2 uint8 compatibility
+    bad_event_float = tmp_path / "bad_event_float.csv"
+    bad_event_float.write_text(
+        "metadata,value,timestamps,event:Grooming\n"
+        "filename,a.mp4,0.0,0.0\n"
+        "pixels_per_meter,0,0.1,1.0\n"
+        "video_width,100,,\n"
+        "video_height,80,,\n"
+        "saw_all_timestamps,TRUE,,\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="uint8"):
+        glitter.validate_nix_csv(bad_event_float)
+
+
+def test_batch_processing_get_tracking_csvs_and_glitter2_flags(tmp_path: Path) -> None:
+    from annolid.postprocessing import batch_processing
+
+    sub = tmp_path / "run1"
+    sub.mkdir()
+    legacy_csv = sub / "dataset_trialA_mask_rcnn_tracking_results.csv"
+    modern_tracking = sub / "trialB_tracking.csv"
+    modern_tracked = sub / "trialC_tracked.csv"
+    predict_csv = sub / "trialD_mask_rcnn_tracking_results_with_segmentation.csv"
+    ignored_nix = sub / "trialB_tracking_nix.csv"
+    ignored_motion = sub / "trialB_tracking_motion.csv"
+    for p in (
+        legacy_csv,
+        modern_tracking,
+        modern_tracked,
+        predict_csv,
+        ignored_nix,
+        ignored_motion,
+    ):
+        p.write_text("frame_number,instance_name\n", encoding="utf-8")
+
+    found = batch_processing.get_tracking_csvs(str(tmp_path), "*/*.csv")
+    assert found == {
+        "trialA": str(legacy_csv),
+        "trialB": str(modern_tracking),
+        "trialC": str(modern_tracked),
+        "trialD": str(predict_csv),
+    }
+
+    parsed = batch_processing.parse_args(
+        [
+            "--video_folder",
+            str(tmp_path),
+            "--subject_names",
+            "mouse_1,mouse_2",
+            "--behavior_names",
+            "sniffing",
+            "--zone_info",
+            str(tmp_path / "zones.json"),
+            "--no_video",
+            "--no_swap_left_right",
+        ]
+    )
+    assert parsed.subject_names == "mouse_1,mouse_2"
+    assert parsed.behavior_names == "sniffing"
+    assert parsed.zone_info == str(tmp_path / "zones.json")
+    assert parsed.no_video is True
+    assert parsed.no_swap_left_right is True
+
+
+def test_tracks2nix_glitter2_circle_zone_alignment_relative_video_bom_and_zone_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify pos/circle geometric alignment after Glitter2's Y-flip, relative video path resolution, BOM CSVs, and inf sanitization."""
+    video_dir = tmp_path / "videos"
+    video_dir.mkdir()
+    out_dir = tmp_path / "exports"
+    out_dir.mkdir()
+    video_path = _make_video(video_dir / "asym.mp4", num_frames=2, width=100, height=80)
+
+    # Asymmetric vertical position near the top of the frame (cy=15 on height=80 -> Glitter2 y=65).
+    # Write with UTF-8 BOM and whitespace-padded headers as produced by spreadsheet edits.
+    tracking_csv = tmp_path / "asym_tracked.csv"
+    tracking_csv.write_text(
+        "\ufeff frame_number , x1 , y1 , x2 , y2 , cx , cy , instance_name , class_score , tracking_id \n"
+        "0,60,5,80,25,70,15,mouse_1,0.95,1\n"
+        "0,60,5,80,25,70,15,novel_object,0.95,2\n",
+        encoding="utf-8",
+    )
+
+    zone_json = tmp_path / "asym_zones.json"
+    zone_json.write_text(
+        json.dumps(
+            {
+                "shapes": [
+                    {
+                        "label": "TopZone",
+                        "shape_type": "rectangle",
+                        "points": [[0, 0], [100, 30]],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Invoke using a relative video path while writing the NIX CSV to another directory.
+    monkeypatch.chdir(tmp_path)
+    out_top_left = out_dir / "asym_nix.csv"
+    res = glitter.tracks2nix(
+        video_file=Path("videos") / "asym.mp4",
+        tracking_results=tracking_csv,
+        out_nix_csv_file=out_top_left,
+        zone_info=zone_json,
+        write_video=False,
+    )
+
+    # Warning surfaces upstream Glitter2 polygon CSV X-flip quirk.
+    assert any("glitter2/storage/imports/csv.py" in w for w in res.warnings)
+
+    glitter.validate_nix_csv(out_top_left)
+    parsed = _parse_with_upstream_glitter2_csv_reader(out_top_left)
+
+    # Metadata filename is resolved to an absolute existing path so Glitter2 finds it from out_dir.
+    meta_video = Path(parsed["metadata"]["filename"])
+    assert meta_video.is_absolute()
+    assert meta_video.resolve() == video_path.resolve()
+
+    # After Glitter2's _parse_pos (no flip) and _parse_zone (flips circle Y),
+    # the mouse pos and circle zone collide at exact bottom-left (70, 65) — zero double-flip!
+    mouse_x, mouse_y = parsed["pos"]["mouse_1"][0].tolist()
+    circle_x, circle_y = parsed["zones"]["novel_object"]["imported_center"]
+    circle_r = parsed["zones"]["novel_object"]["imported_radius"]
+    assert (mouse_x, mouse_y) == (70.0, 65.0)
+    assert (circle_x, circle_y) == (70.0, 65.0)
+    assert float(np.hypot(mouse_x - circle_x, mouse_y - circle_y)) <= circle_r
+
+    # Polygon zone points in top-left coords become exact bottom-left [0,80,100,80,100,50,0,50] when Y-flipped.
+    assert parsed["zones"]["TopZone"]["imported_points_y_flipped"] == [
+        0.0,
+        80.0,
+        100.0,
+        80.0,
+        100.0,
+        50.0,
+        0.0,
+        50.0,
+    ]
+    assert parsed["events"]["mouse_1_in_TopZone"].tolist() == [1, 0]
+
+    # Explicit zone_y_origin="bottom_left" opt-in preserves legacy bottom-left zone coordinates.
+    out_bottom_left = out_dir / "asym_bottom_left_nix.csv"
+    glitter.tracks2nix(
+        video_file=video_path,
+        tracking_results=tracking_csv,
+        out_nix_csv_file=out_bottom_left,
+        zone_info=zone_json,
+        zone_y_origin="bottom_left",
+        write_video=False,
+    )
+    validated_bl = glitter.validate_nix_csv(out_bottom_left)
+    assert validated_bl["zones"]["novel_object"]["center"] == "70, 65"
+    assert (
+        validated_bl["zones"]["TopZone"]["points"] == "0, 80, 100, 80, 100, 50, 0, 50"
+    )
+
+    with pytest.raises(ValueError, match="zone_y_origin"):
+        glitter.tracks2nix(
+            video_file=video_path,
+            tracking_results=tracking_csv,
+            out_nix_csv_file=out_dir / "invalid_origin.csv",
+            zone_y_origin="invalid",
+            write_video=False,
+        )
+
+    # Non-finite pos values (inf/-inf) are sanitized to -1 in GlitterNixExporter.
+    exporter = glitter.GlitterNixExporter(
+        str(video_path), 100, 80, None, pd.DataFrame()
+    )
+    exporter.init_frame(0.0, 0)
+    exporter.record_position(0.0, "animal_center", float("inf"), float("-inf"))
+    inf_csv = out_dir / "inf_sanitized_nix.csv"
+    exporter.export(inf_csv)
+    parsed_inf = _parse_with_upstream_glitter2_csv_reader(inf_csv)
+    assert parsed_inf["pos"]["animal_center"].tolist() == [[-1.0, -1.0]]

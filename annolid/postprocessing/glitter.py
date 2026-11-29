@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from collections import deque
+import csv
 from dataclasses import dataclass, field
 import functools
 import json
@@ -32,6 +33,36 @@ DEFAULT_FALLBACK_FPS = 30.0
 _FFPROBE_TIMEOUT_SECONDS = 30
 _FFMPEG_TIMEOUT_SECONDS = 600
 _MAX_CONSECUTIVE_READ_FAILURES = 32
+_DEFAULT_INTERACT_OBJECT_NAMES = frozenset({"leftteaball", "rightteaball"})
+_GLITTER_FIRST_COLUMNS = ("metadata", "value", "timestamps")
+
+
+def _sanitize_nix_channel_name(name: str) -> str:
+    """Sanitize a label into a valid Glitter2 NIX CSV channel name (no colons)."""
+    cleaned = str(name).strip().replace(":", "_")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned or "unnamed"
+
+
+def _passes_score_threshold(score: float, threshold: float) -> bool:
+    """Return True when a finite score meets threshold or score is unspecified/NaN."""
+    return (not math.isfinite(score)) or (score >= threshold)
+
+
+def _load_default_keypoint_names() -> set[str]:
+    """Load optional KEYPOINTS entries from keypoints.yaml without altering draw.py API."""
+    cfg_path = Path(__file__).resolve().parent.parent / "configs" / "keypoints.yaml"
+    if not cfg_path.is_file():
+        return set()
+    try:
+        from annolid.utils.config import get_config
+
+        loaded = get_config(str(cfg_path))
+        if isinstance(loaded, dict):
+            return set(_normalize_label_names(loaded.get("KEYPOINTS", [])))
+    except Exception:
+        logger.debug("Failed reading KEYPOINTS from %s", cfg_path, exc_info=True)
+    return set()
 
 
 @dataclass(frozen=True)
@@ -464,9 +495,16 @@ class GlitterNixExporter:
         pixels_per_meter: float | int = 0,
     ):
         self.height = int(height)
+        ppm_val = _safe_float(pixels_per_meter)
+        if ppm_val is None:
+            ppm_clean: float | int = 0
+        elif ppm_val.is_integer():
+            ppm_clean = int(ppm_val)
+        else:
+            ppm_clean = ppm_val
         self.metadata_dict = {
             "filename": str(video_file),
-            "pixels_per_meter": pixels_per_meter,
+            "pixels_per_meter": ppm_clean,
             "video_width": f"{width}",
             "video_height": f"{height}",
             "saw_all_timestamps": "TRUE",
@@ -475,6 +513,7 @@ class GlitterNixExporter:
         self.zone_background_dict: Optional[dict[str, list[Any]]] = None
         self.zone_info = zone_info
         self.timestamps: dict[float, dict[str, Any]] = {}
+        self._frame_numbers: dict[float, int] = {}
 
         polygon_text: Optional[str] = None
         if isinstance(self.zone_info, Path):
@@ -502,18 +541,19 @@ class GlitterNixExporter:
                         and "object" in inst_name.lower()
                         and inst_name.lower() != "object_investigation"
                     ):
-                        self.zone_dict[f"zone:{inst_name}:property"] = [
+                        safe_zone = _sanitize_nix_channel_name(inst_name)
+                        self.zone_dict[f"zone:{safe_zone}:property"] = [
                             "type",
                             "center",
                             "radius",
                         ]
-                        self.zone_dict[f"zone:{inst_name}:value"] = [
+                        self.zone_dict[f"zone:{safe_zone}:value"] = [
                             "circle",
                             "0, 0",
                             0,
                         ]
 
-    def init_frame(self, frame_timestamp: float, frame_number: int) -> None:
+    def init_frame(self, frame_timestamp: float, frame_number: int = 0) -> None:
         row = self.timestamps.setdefault(frame_timestamp, {})
         row.setdefault("event:Grooming", 0)
         row.setdefault("event:Rearing", 0)
@@ -529,31 +569,42 @@ class GlitterNixExporter:
         row.setdefault("pos:animal_nose:y", -1)
         row.setdefault("pos:animal_:x", -1)
         row.setdefault("pos:animal_:y", -1)
-        row["frame_number"] = frame_number
+        self._frame_numbers[frame_timestamp] = int(frame_number)
 
     def record_event(
         self, frame_timestamp: float, event_key: str, value: Any = 1
     ) -> None:
-        self.timestamps.setdefault(frame_timestamp, {})[event_key] = value
+        raw_key = str(event_key).strip()
+        if raw_key.startswith("event:"):
+            channel = _sanitize_nix_channel_name(raw_key[len("event:") :])
+        else:
+            channel = _sanitize_nix_channel_name(raw_key)
+        self.timestamps.setdefault(frame_timestamp, {})[f"event:{channel}"] = value
 
     def record_position(
         self, frame_timestamp: float, pos_type: str, x: int | float, y: int | float
     ) -> None:
+        channel = _sanitize_nix_channel_name(pos_type)
         row = self.timestamps.setdefault(frame_timestamp, {})
-        row[f"pos:{pos_type}:x"] = x
-        row[f"pos:{pos_type}:y"] = y
+        row[f"pos:{channel}:x"] = x
+        row[f"pos:{channel}:y"] = y
 
-    def update_zone_object(
-        self, obj_class: str, cx: int, cy_glitter: int, radius: int
-    ) -> None:
-        self.zone_dict[f"zone:{obj_class}:property"] = [
+    def update_zone_object(self, obj_class: str, cx: int, cy: int, radius: int) -> None:
+        """Record a circular object zone.
+
+        Upstream Glitter2 ``_parse_zone`` flips ``center[1] = height - center[1]``
+        during CSV import, so top-left image ``(cx, cy)`` aligns with Glitter2's
+        bottom-left ``pos`` channels after import.
+        """
+        safe_zone = _sanitize_nix_channel_name(obj_class)
+        self.zone_dict[f"zone:{safe_zone}:property"] = [
             "type",
             "center",
             "radius",
         ]
-        self.zone_dict[f"zone:{obj_class}:value"] = [
+        self.zone_dict[f"zone:{safe_zone}:value"] = [
             "circle",
-            f"{int(cx)}, {int(cy_glitter)}",
+            f"{int(cx)}, {int(cy)}",
             max(0, int(radius)),
         ]
 
@@ -563,19 +614,31 @@ class GlitterNixExporter:
         flat_points: Sequence[float],
         *,
         height: Optional[int] = None,
+        zone_y_origin: str = "top_left",
     ) -> None:
-        """Record a static polygon zone in Glitter2 bottom-left coordinate space."""
+        """Record a static polygon zone for Glitter2 CSV export.
+
+        ``zone_y_origin="top_left"`` (default) keeps image coordinates consistent
+        with Glitter2's ``_parse_zone`` convention; ``"bottom_left"`` flips Y to
+        ``height - y``.
+        """
+        if zone_y_origin not in {"top_left", "bottom_left"}:
+            raise ValueError(
+                f"Invalid zone_y_origin {zone_y_origin!r}; expected 'top_left' or 'bottom_left'"
+            )
         if len(flat_points) < 6 or len(flat_points) % 2 != 0:
             return
         frame_h = self.height if height is None else int(height)
         glitter_coords: list[str] = []
         for idx in range(0, len(flat_points), 2):
             x_val = float(flat_points[idx])
-            y_glitter = float(frame_h) - float(flat_points[idx + 1])
+            y_raw = float(flat_points[idx + 1])
+            y_val = float(frame_h) - y_raw if zone_y_origin == "bottom_left" else y_raw
             glitter_coords.append(f"{x_val:g}")
-            glitter_coords.append(f"{y_glitter:g}")
-        self.zone_dict[f"zone:{zone_label}:property"] = ["type", "points"]
-        self.zone_dict[f"zone:{zone_label}:value"] = [
+            glitter_coords.append(f"{y_val:g}")
+        safe_zone = _sanitize_nix_channel_name(zone_label)
+        self.zone_dict[f"zone:{safe_zone}:property"] = ["type", "points"]
+        self.zone_dict[f"zone:{safe_zone}:value"] = [
             "polygon",
             ", ".join(glitter_coords),
         ]
@@ -586,39 +649,72 @@ class GlitterNixExporter:
         df_meta.columns = ["metadata", "value"]
 
         if self.timestamps:
-            df_res = pd.DataFrame.from_dict(self.timestamps, orient="index")
-            df_res.index.rename("timestamps", inplace=True)
-            df_res.reset_index(inplace=True)
-            for col in df_res.columns:
+            raw_res = pd.DataFrame.from_dict(self.timestamps, orient="index")
+            raw_res.index.rename("timestamps", inplace=True)
+            raw_res.reset_index(inplace=True)
+
+            event_cols: list[str] = []
+            pos_order: list[str] = []
+            pos_seen: set[str] = set()
+            for col in raw_res.columns:
+                if col == "timestamps":
+                    continue
                 if col.startswith("event:"):
-                    df_res[col] = (
-                        pd.to_numeric(df_res[col], errors="coerce")
-                        .fillna(0)
-                        .astype("Int64")
-                    )
-                elif col.startswith("pos:") and (
-                    col.endswith(":x") or col.endswith(":y")
-                ):
-                    numeric = pd.to_numeric(df_res[col], errors="coerce").fillna(-1)
-                    if (numeric % 1 == 0).all():
-                        df_res[col] = numeric.astype("Int64")
+                    event_cols.append(col)
+                elif col.startswith("pos:"):
+                    parts = col.split(":")
+                    if len(parts) == 3 and parts[2] in {"x", "y"} and parts[1]:
+                        if parts[1] not in pos_seen:
+                            pos_seen.add(parts[1])
+                            pos_order.append(parts[1])
+
+            ordered_data: dict[str, Any] = {"timestamps": raw_res["timestamps"]}
+            for col in event_cols:
+                ordered_data[col] = (
+                    pd.to_numeric(raw_res[col], errors="coerce")
+                    .fillna(0)
+                    .astype("Int64")
+                )
+            for pos_name in pos_order:
+                for axis in ("x", "y"):
+                    col = f"pos:{pos_name}:{axis}"
+                    if col in raw_res.columns:
+                        numeric = pd.to_numeric(raw_res[col], errors="coerce")
+                        numeric = numeric.where(np.isfinite(numeric), -1).fillna(-1)
                     else:
-                        df_res[col] = numeric
-                elif col == "frame_number":
-                    df_res[col] = pd.to_numeric(df_res[col], errors="coerce").astype(
-                        "Int64"
-                    )
+                        numeric = pd.Series(
+                            [-1] * len(raw_res), index=raw_res.index, dtype="float64"
+                        )
+                    if (numeric % 1 == 0).all():
+                        ordered_data[col] = numeric.astype("Int64")
+                    else:
+                        ordered_data[col] = numeric
+
+            df_res = pd.DataFrame(ordered_data)
         else:
             df_res = pd.DataFrame(columns=["timestamps"])
 
         frames = [df_meta, df_res]
+        emitted_zones: set[str] = set()
         if self.zone_background_dict is not None:
             frames.append(pd.DataFrame.from_dict(self.zone_background_dict))
+            emitted_zones.add("background")
         if self.zone_dict:
-            zone_frames = [
-                pd.DataFrame({col: values}) for col, values in self.zone_dict.items()
-            ]
-            frames.extend(zone_frames)
+            zone_names: list[str] = []
+            for col in self.zone_dict:
+                if not col.startswith("zone:"):
+                    continue
+                parts = col.split(":")
+                if len(parts) == 3 and parts[2] in {"property", "value"} and parts[1]:
+                    if parts[1] not in emitted_zones and parts[1] not in zone_names:
+                        zone_names.append(parts[1])
+            for zone_name in zone_names:
+                prop_col = f"zone:{zone_name}:property"
+                val_col = f"zone:{zone_name}:value"
+                if prop_col in self.zone_dict and val_col in self.zone_dict:
+                    frames.append(pd.DataFrame({prop_col: self.zone_dict[prop_col]}))
+                    frames.append(pd.DataFrame({val_col: self.zone_dict[val_col]}))
+                    emitted_zones.add(zone_name)
 
         return pd.concat(frames, axis=1)
 
@@ -627,8 +723,52 @@ class GlitterNixExporter:
         return _atomic_write_dataframe_csv(df_res, out_nix_csv_file)
 
 
+def _parse_glitter_csv_columns(
+    rows: list[list[str]],
+) -> tuple[list[str], list[list[str]]]:
+    """Parse CSV rows using Glitter2's contiguous-column contract."""
+    if not rows:
+        raise ValueError("NIX CSV file is empty")
+    header = rows[0]
+    done = [False] * len(header)
+    data: list[list[str]] = [[] for _ in header]
+
+    for row in rows[1:]:
+        for col_idx in range(len(header)):
+            value = row[col_idx] if col_idx < len(row) else ""
+            col_name = header[col_idx]
+            if done[col_idx]:
+                if value != "":
+                    if col_name.startswith("event:"):
+                        raise ValueError(
+                            f"Event column {col_name!r} contains NaN on frame rows "
+                            f"(value {value!r} appears after an empty cell)"
+                        )
+                    if col_name.startswith("pos:"):
+                        raise ValueError(
+                            f"Position column {col_name!r} contains NaN on frame rows "
+                            f"(value {value!r} appears after an empty cell)"
+                        )
+                    raise ValueError(
+                        f"Column {col_name!r} contains value {value!r} after an empty cell"
+                    )
+                continue
+            if value == "":
+                done[col_idx] = True
+                continue
+            data[col_idx].append(value)
+
+    return header, data
+
+
 def validate_nix_csv(csv_path: str | Path) -> dict[str, Any]:
     """Parse and strictly validate an exported Glitter2 NIX CSV file.
+
+    Enforces the exact Glitter2 ``glitter2.storage.imports.csv.read_csv``
+    contract (first three column order, contiguous columns with no mid-column
+    gaps, no unrecognized columns such as ``frame_number``, strictly adjacent
+    paired ``pos:*:x``/``pos:*:y`` and ``zone:*:property``/``zone:*:value``
+    columns, matching timestamp lengths, and integer ``0``/``1`` event values).
 
     Returns a structured summary dict containing parsed metadata, timestamps,
     event names, position channel names, and zones. Raises ``ValueError`` if
@@ -638,16 +778,30 @@ def validate_nix_csv(csv_path: str | Path) -> dict[str, Any]:
     if not path.is_file():
         raise FileNotFoundError(f"NIX CSV file not found: {path}")
 
-    df = pd.read_csv(path)
-    for required_col in ("metadata", "value", "timestamps"):
-        if required_col not in df.columns:
+    with open(path, "r", encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.reader(handle))
+
+    header, data = _parse_glitter_csv_columns(rows)
+
+    for required_col in _GLITTER_FIRST_COLUMNS:
+        if required_col not in header:
             raise ValueError(f"Missing required NIX CSV column: {required_col!r}")
+    if tuple(header[:3]) != _GLITTER_FIRST_COLUMNS:
+        raise ValueError(
+            f"Expected the first three columns to be {list(_GLITTER_FIRST_COLUMNS)!r}, "
+            f"got {header[:3]!r}"
+        )
+
+    if len(data[0]) != len(data[1]):
+        raise ValueError(
+            f"Metadata key/value length mismatch: {len(data[0])} vs {len(data[1])}"
+        )
 
     metadata: dict[str, Any] = {}
-    for _, row in df[["metadata", "value"]].dropna(subset=["metadata"]).iterrows():
-        key = str(row["metadata"]).strip()
+    for raw_key, raw_val in zip(data[0], data[1]):
+        key = str(raw_key).strip()
         if key:
-            metadata[key] = row["value"]
+            metadata[key] = raw_val
 
     required_meta = (
         "filename",
@@ -667,9 +821,13 @@ def validate_nix_csv(csv_path: str | Path) -> dict[str, Any]:
             f"Invalid video dimensions in NIX metadata: {metadata['video_width']}x{metadata['video_height']}"
         )
 
-    ts_series = df["timestamps"].dropna()
+    if _safe_float(metadata["pixels_per_meter"]) is None:
+        raise ValueError(
+            f"Invalid pixels_per_meter in NIX metadata: {metadata['pixels_per_meter']!r}"
+        )
+
     timestamps: list[float] = []
-    for raw_ts in ts_series.tolist():
+    for raw_ts in data[2]:
         val = _safe_float(raw_ts)
         if val is None or val < 0.0:
             raise ValueError(f"Invalid timestamp in NIX CSV: {raw_ts!r}")
@@ -679,108 +837,162 @@ def validate_nix_csv(csv_path: str | Path) -> dict[str, Any]:
             )
         timestamps.append(val)
 
-    frame_rows = df.loc[ts_series.index]
-
-    event_cols = [c for c in df.columns if c.startswith("event:")]
-    for col in event_cols:
-        if frame_rows.empty:
-            continue
-        series = frame_rows[col]
-        if series.isna().any():
-            raise ValueError(f"Event column {col!r} contains NaN on frame rows")
-        for val in series.tolist():
-            num = _safe_float(val)
-            if num not in {0.0, 1.0}:
-                raise ValueError(
-                    f"Event column {col!r} contains non-binary value {val!r}"
-                )
-
-    pos_x: set[str] = set()
-    pos_y: set[str] = set()
-    for col in df.columns:
-        if not col.startswith("pos:"):
-            continue
-        parts = col.split(":")
-        if len(parts) != 3 or parts[2] not in {"x", "y"} or not parts[1]:
-            raise ValueError(f"Malformed position column name: {col!r}")
-        if parts[2] == "x":
-            pos_x.add(parts[1])
-        else:
-            pos_y.add(parts[1])
-        if not frame_rows.empty and frame_rows[col].isna().any():
-            raise ValueError(f"Position column {col!r} contains NaN on frame rows")
-    if pos_x != pos_y:
-        raise ValueError(
-            f"Unpaired position columns: x_only={sorted(pos_x - pos_y)}, y_only={sorted(pos_y - pos_x)}"
-        )
-
-    zone_prop_cols: dict[str, str] = {}
-    zone_val_cols: dict[str, str] = {}
-    for col in df.columns:
-        if not col.startswith("zone:"):
-            continue
-        parts = col.split(":")
-        if len(parts) != 3 or parts[2] not in {"property", "value"} or not parts[1]:
-            raise ValueError(f"Malformed zone column name: {col!r}")
-        if parts[2] == "property":
-            zone_prop_cols[parts[1]] = col
-        else:
-            zone_val_cols[parts[1]] = col
-
-    if set(zone_prop_cols) != set(zone_val_cols):
-        raise ValueError(
-            f"Unpaired zone columns: prop_only={sorted(set(zone_prop_cols) - set(zone_val_cols))}, "
-            f"val_only={sorted(set(zone_val_cols) - set(zone_prop_cols))}"
-        )
-
+    num_timestamps = len(timestamps)
+    event_cols: list[str] = []
+    event_raw_series: list[tuple[str, list[str]]] = []
+    pos_names: list[str] = []
+    pos_seen: set[str] = set()
     zones: dict[str, dict[str, Any]] = {}
-    for zone_name in sorted(zone_prop_cols):
-        props = df[zone_prop_cols[zone_name]].dropna().tolist()
-        vals = df[zone_val_cols[zone_name]].dropna().tolist()
-        if len(props) != len(vals):
-            raise ValueError(
-                f"Zone {zone_name!r} property/value length mismatch: {len(props)} vs {len(vals)}"
-            )
-        zone_map = {str(k).strip(): v for k, v in zip(props, vals)}
-        zone_type = str(zone_map.get("type", "")).strip().lower()
-        if zone_type == "polygon":
-            raw_pts = str(zone_map.get("points", "")).strip()
-            coords = [_safe_float(tok) for tok in raw_pts.split(",") if tok.strip()]
-            if (
-                len(coords) < 6
-                or len(coords) % 2 != 0
-                or any(c is None for c in coords)
-            ):
+
+    idx = 3
+    while idx < len(header):
+        col = header[idx]
+        if not col:
+            if data[idx]:
                 raise ValueError(
-                    f"Zone {zone_name!r} has invalid polygon points: {raw_pts!r}"
+                    f"Non-empty data found under blank header at column {idx}"
                 )
-        elif zone_type == "circle":
-            raw_center = str(zone_map.get("center", "")).strip()
-            if "[" in raw_center or "]" in raw_center:
+            idx += 1
+            continue
+
+        if col.startswith("event:"):
+            event_name = col[len("event:") :]
+            if not event_name.strip():
+                raise ValueError(f"Malformed event column name: {col!r}")
+            col_vals = data[idx]
+            if len(col_vals) != num_timestamps:
                 raise ValueError(
-                    f"Zone {zone_name!r} circle center should be 'x, y', got {raw_center!r}"
+                    f"Event column {col!r} contains NaN on frame rows "
+                    f"(expected {num_timestamps} values, got {len(col_vals)})"
                 )
-            center_coords = [
-                _safe_float(tok) for tok in raw_center.split(",") if tok.strip()
-            ]
-            if len(center_coords) != 2 or any(c is None for c in center_coords):
+            for raw_val in col_vals:
+                num = _safe_float(raw_val)
+                if num not in {0.0, 1.0}:
+                    raise ValueError(
+                        f"Event column {col!r} contains non-binary value {raw_val!r}"
+                    )
+            event_cols.append(col)
+            event_raw_series.append((col, col_vals))
+            idx += 1
+            continue
+
+        if col.startswith("pos:"):
+            parts = col.split(":")
+            if len(parts) != 3 or parts[2] != "x" or not parts[1]:
+                raise ValueError(f"Malformed position column name: {col!r}")
+            pos_name = parts[1]
+            expected_y = f"pos:{pos_name}:y"
+            if idx + 1 >= len(header) or header[idx + 1] != expected_y:
                 raise ValueError(
-                    f"Zone {zone_name!r} has invalid circle center: {raw_center!r}"
+                    f"Unpaired or misordered position columns: expected {col!r} "
+                    f"immediately followed by {expected_y!r}"
                 )
-            radius_val = _safe_float(zone_map.get("radius"))
-            if radius_val is None or radius_val < 0.0:
+            x_vals = data[idx]
+            y_vals = data[idx + 1]
+            if len(x_vals) != num_timestamps:
                 raise ValueError(
-                    f"Zone {zone_name!r} has invalid circle radius: {zone_map.get('radius')!r}"
+                    f"Position column {col!r} contains NaN on frame rows "
+                    f"(expected {num_timestamps} values, got {len(x_vals)})"
                 )
-        else:
-            raise ValueError(f"Zone {zone_name!r} has unsupported type {zone_type!r}")
-        zones[zone_name] = zone_map
+            if len(y_vals) != num_timestamps:
+                raise ValueError(
+                    f"Position column {expected_y!r} contains NaN on frame rows "
+                    f"(expected {num_timestamps} values, got {len(y_vals)})"
+                )
+            for raw_val in x_vals:
+                if _safe_float(raw_val) is None:
+                    raise ValueError(
+                        f"Position column {col!r} contains non-numeric value {raw_val!r}"
+                    )
+            for raw_val in y_vals:
+                if _safe_float(raw_val) is None:
+                    raise ValueError(
+                        f"Position column {expected_y!r} contains non-numeric value {raw_val!r}"
+                    )
+            if pos_name not in pos_seen:
+                pos_seen.add(pos_name)
+                pos_names.append(pos_name)
+            idx += 2
+            continue
+
+        if col.startswith("zone:"):
+            parts = col.split(":")
+            if len(parts) != 3 or parts[2] != "property" or not parts[1]:
+                raise ValueError(f"Malformed zone column name: {col!r}")
+            zone_name = parts[1]
+            expected_val_col = f"zone:{zone_name}:value"
+            if idx + 1 >= len(header) or header[idx + 1] != expected_val_col:
+                raise ValueError(
+                    f"Unpaired or misordered zone columns: expected {col!r} "
+                    f"immediately followed by {expected_val_col!r}"
+                )
+            props = data[idx]
+            vals = data[idx + 1]
+            if len(props) != len(vals):
+                raise ValueError(
+                    f"Zone {zone_name!r} property/value length mismatch: {len(props)} vs {len(vals)}"
+                )
+            zone_map = {str(k).strip(): v for k, v in zip(props, vals)}
+            zone_type = str(zone_map.get("type", "")).strip().lower()
+            if zone_type == "polygon":
+                raw_pts = str(zone_map.get("points", "")).strip()
+                coords = [_safe_float(tok) for tok in raw_pts.split(",") if tok.strip()]
+                if (
+                    len(coords) < 6
+                    or len(coords) % 2 != 0
+                    or any(c is None for c in coords)
+                ):
+                    raise ValueError(
+                        f"Zone {zone_name!r} has invalid polygon points: {raw_pts!r}"
+                    )
+            elif zone_type == "circle":
+                raw_center = str(zone_map.get("center", "")).strip()
+                if "[" in raw_center or "]" in raw_center:
+                    raise ValueError(
+                        f"Zone {zone_name!r} circle center should be 'x, y', got {raw_center!r}"
+                    )
+                center_coords = [
+                    _safe_float(tok) for tok in raw_center.split(",") if tok.strip()
+                ]
+                if len(center_coords) != 2 or any(c is None for c in center_coords):
+                    raise ValueError(
+                        f"Zone {zone_name!r} has invalid circle center: {raw_center!r}"
+                    )
+                radius_val = _safe_float(zone_map.get("radius"))
+                if radius_val is None or radius_val < 0.0:
+                    raise ValueError(
+                        f"Zone {zone_name!r} has invalid circle radius: {zone_map.get('radius')!r}"
+                    )
+            else:
+                raise ValueError(
+                    f"Zone {zone_name!r} has unsupported type {zone_type!r}"
+                )
+            zones[zone_name] = zone_map
+            idx += 2
+            continue
+
+        raise ValueError(f"Unrecognized column type with name {col!r}")
+
+    # Glitter2 parses event columns with np.array(col, dtype=np.uint8), which
+    # rejects float strings like "0.0" or "1.0".
+    for col, col_vals in event_raw_series:
+        for raw_val in col_vals:
+            try:
+                int_val = int(raw_val.strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"Event column {col!r} must contain integer 0/1 values for Glitter2 uint8 import, got {raw_val!r}"
+                ) from exc
+            if int_val not in {0, 1}:
+                raise ValueError(
+                    f"Event column {col!r} contains non-binary value {raw_val!r}"
+                )
 
     return {
         "metadata": metadata,
         "timestamps": timestamps,
         "events": event_cols,
-        "positions": sorted(pos_x),
+        "positions": sorted(pos_names),
         "zones": zones,
     }
 
@@ -1128,15 +1340,21 @@ class _FrameExportContext:
     right_interact_object: str
     animal_names: list[str]
     configured_animals: list[str]
+    explicit_subjects: list[str]
     behaviors: list[str]
     zones_names: list[str]
     body_parts: set[str]
+    pure_keypoints: set[str]
+    primary_subject_label: Optional[str]
+    multi_track_classes: set[str]
+    primary_track_id_by_class: dict[str, int]
     keypoints_connection_rules: list[tuple[str, str, tuple[int, int, int]]]
     compiled_zones: list[CompiledZone]
     right_zone_box: Optional[list[float]]
     analyzer: BehaviorAnalyzer
     exporter: GlitterNixExporter
     visualizer: Optional[TrackingVisualizer]
+    zone_y_origin: str = "top_left"
     counters: dict[str, int] = field(
         default_factory=lambda: {
             "grooming": 0,
@@ -1146,6 +1364,155 @@ class _FrameExportContext:
             "right_interact": 0,
         }
     )
+
+
+def _is_tracked_subject_label(
+    label: str,
+    *,
+    explicit_subjects: Sequence[str],
+    behaviors: Sequence[str],
+    zones_names: Sequence[str],
+    pure_keypoints: set[str],
+) -> bool:
+    """Return True when ``label`` represents a tracked animal/subject rather than a behavior, zone, static object, or pure keypoint."""
+    normalized = _normalize_interaction_class(label)
+    if _label_in_collection(label, explicit_subjects) or _label_in_collection(
+        normalized, explicit_subjects
+    ):
+        return True
+
+    lowered = normalized.lower()
+    if (
+        lowered in {"grooming", "object_investigation", "leftinteract", "rightinteract"}
+        or "rearing" in lowered
+        or _label_in_collection(normalized, behaviors)
+        or _label_in_collection(label, behaviors)
+    ):
+        return False
+    if (
+        _label_in_collection(normalized, zones_names)
+        or _label_in_collection(label, zones_names)
+        or "zone" in lowered
+    ):
+        return False
+    if ("object" in lowered and lowered != "object_investigation") or (
+        lowered in _DEFAULT_INTERACT_OBJECT_NAMES
+    ):
+        return False
+    if lowered == "nose" or "nose" in lowered:
+        return False
+    if _label_in_collection(normalized, pure_keypoints) or _label_in_collection(
+        label, pure_keypoints
+    ):
+        return False
+    return True
+
+
+def _analyze_tracked_subjects(
+    df: pd.DataFrame,
+    *,
+    explicit_subjects: Sequence[str],
+    default_animal_names: Sequence[str],
+    behaviors: Sequence[str],
+    zones_names: Sequence[str],
+    pure_keypoints: set[str],
+    score_threshold: float,
+) -> tuple[Optional[str], set[str], dict[str, int]]:
+    """Inspect tracking rows to identify primary subject and multi-instance-per-frame classes."""
+    observed_subjects: list[str] = []
+    seen_subjects_lower: set[str] = set()
+    frame_class_tids: dict[tuple[int, str], set[int]] = {}
+    all_tids_by_class: dict[str, set[int]] = {}
+
+    if (
+        isinstance(df, pd.DataFrame)
+        and not df.empty
+        and "instance_name" in df.columns
+        and "frame_number" in df.columns
+    ):
+        for record in df.to_dict(orient="records"):
+            frame_idx = _safe_int(_unwrap_scalar(record.get("frame_number")))
+            if frame_idx is None:
+                continue
+            raw_label = _safe_label_str(_unwrap_scalar(record.get("instance_name")))
+            if raw_label is None:
+                continue
+            if "class_score" in record:
+                parsed_score = _safe_float(_unwrap_scalar(record.get("class_score")))
+                score = parsed_score if parsed_score is not None else float("nan")
+            else:
+                score = 1.0
+            if not _passes_score_threshold(score, score_threshold):
+                continue
+
+            x1 = _safe_float(_unwrap_scalar(record.get("x1")))
+            y1 = _safe_float(_unwrap_scalar(record.get("y1")))
+            x2 = _safe_float(_unwrap_scalar(record.get("x2")))
+            y2 = _safe_float(_unwrap_scalar(record.get("y2")))
+            raw_cx = _safe_float(_unwrap_scalar(record.get("cx")))
+            raw_cy = _safe_float(_unwrap_scalar(record.get("cy")))
+            has_bbox = all(v is not None for v in (x1, y1, x2, y2))
+            has_center = has_bbox or (raw_cx is not None and raw_cy is not None)
+            if not has_center:
+                continue
+
+            norm_label = _normalize_interaction_class(raw_label)
+            if not _is_tracked_subject_label(
+                norm_label,
+                explicit_subjects=explicit_subjects,
+                behaviors=behaviors,
+                zones_names=zones_names,
+                pure_keypoints=pure_keypoints,
+            ):
+                continue
+
+            key = norm_label.lower()
+            if key not in seen_subjects_lower:
+                seen_subjects_lower.add(key)
+                observed_subjects.append(norm_label)
+
+            tid_int = _safe_int(_unwrap_scalar(record.get("tracking_id")))
+            if tid_int is not None and tid_int >= 0:
+                frame_class_tids.setdefault((frame_idx, key), set()).add(tid_int)
+                all_tids_by_class.setdefault(key, set()).add(tid_int)
+
+    multi_track_classes: set[str] = {
+        cls_key for (_, cls_key), tids in frame_class_tids.items() if len(tids) >= 2
+    }
+    primary_track_id_by_class: dict[str, int] = {
+        cls_key: min(all_tids_by_class[cls_key])
+        for cls_key in multi_track_classes
+        if all_tids_by_class.get(cls_key)
+    }
+
+    primary_subject_label: Optional[str] = None
+    if explicit_subjects:
+        for candidate in explicit_subjects:
+            if candidate.lower() in seen_subjects_lower:
+                primary_subject_label = candidate
+                break
+        if primary_subject_label is None:
+            primary_subject_label = explicit_subjects[0]
+    elif "centroid" in seen_subjects_lower:
+        primary_subject_label = "centroid"
+    else:
+        for candidate in default_animal_names:
+            cand_lower = candidate.lower()
+            if cand_lower in _DEFAULT_INTERACT_OBJECT_NAMES:
+                continue
+            if cand_lower in seen_subjects_lower:
+                primary_subject_label = candidate
+                break
+        if primary_subject_label is None:
+            for obs in observed_subjects:
+                obs_lower = obs.lower()
+                if any(tok in obs_lower for tok in ("mouse", "mice", "vole")):
+                    primary_subject_label = obs
+                    break
+        if primary_subject_label is None and observed_subjects:
+            primary_subject_label = observed_subjects[0]
+
+    return primary_subject_label, multi_track_classes, primary_track_id_by_class
 
 
 def _process_video_frame(
@@ -1169,6 +1536,13 @@ def _process_video_frame(
         frame = ctx.visualizer.draw_compiled_zone_masks(frame, ctx.compiled_zones)
 
     parts_locations: dict[str, tuple[int, int, tuple[int, int, int]]] = {}
+    best_pos_scores: dict[str, float] = {}
+
+    def _record_best_position(channel: str, x: int, y: int, rank: float) -> None:
+        prev = best_pos_scores.get(channel)
+        if prev is None or rank > prev:
+            best_pos_scores[channel] = rank
+            ctx.exporter.record_position(frame_timestamp, channel, x, y)
 
     for bf in bbox_info:
         _frame_num = _safe_int(_unwrap_scalar(bf.get("frame_number")))
@@ -1184,6 +1558,8 @@ def _process_video_frame(
             score = parsed_score if parsed_score is not None else float("nan")
         else:
             score = 1.0
+        passes_score = _passes_score_threshold(score, ctx.score_threshold)
+        rank_score = score if math.isfinite(score) else 1.0
 
         x1 = _safe_float(_unwrap_scalar(bf.get("x1")))
         y1 = _safe_float(_unwrap_scalar(bf.get("y1")))
@@ -1191,52 +1567,117 @@ def _process_video_frame(
         y2 = _safe_float(_unwrap_scalar(bf.get("y2")))
         has_bbox = all(v is not None for v in (x1, y1, x2, y2))
 
+        raw_cx = _safe_float(_unwrap_scalar(bf.get("cx")))
+        raw_cy = _safe_float(_unwrap_scalar(bf.get("cy")))
+        has_center = has_bbox or (raw_cx is not None and raw_cy is not None)
+
         tid_int = _safe_int(bf.get("tracking_id"))
         tracking_id: int | str = tid_int if tid_int is not None else ""
 
         parsed_mask = _parse_rle_mask(bf.get("segmentation"))
         bbox = [[x1, y1, x2, y2]] if has_bbox else None
 
+        cx: Optional[int] = None
+        cy: Optional[int] = None
+        cy_glitter: Optional[int] = None
+        if has_center:
+            if raw_cx is not None:
+                cx = int(raw_cx)
+            else:
+                assert x1 is not None and x2 is not None
+                cx = int((x1 + x2) / 2.0)
+            if raw_cy is not None:
+                cy = int(raw_cy)
+                cy_glitter = int(ctx.height - raw_cy)
+            else:
+                assert y1 is not None and y2 is not None
+                cy = int((y1 + y2) / 2.0)
+                cy_glitter = int(((ctx.height - y1) + (ctx.height - y2)) / 2.0)
+
+        norm_class = _normalize_interaction_class(_class)
+        is_subject_label = _is_tracked_subject_label(
+            norm_class,
+            explicit_subjects=ctx.explicit_subjects,
+            behaviors=ctx.behaviors,
+            zones_names=ctx.zones_names,
+            pure_keypoints=ctx.pure_keypoints,
+        )
+        zone_subject_name = _class
         if (
-            parsed_mask is not None
-            and not _label_in_collection(_class, ctx.zones_names)
-            and score >= ctx.score_threshold
+            is_subject_label
+            and norm_class.lower() in ctx.multi_track_classes
+            and tid_int is not None
+            and tid_int >= 0
+        ):
+            zone_subject_name = f"{_class}_{tid_int}"
+
+        if (
+            not _label_in_collection(_class, ctx.zones_names)
+            and passes_score
             and _label_in_collection(_class, ctx.animal_names)
         ):
-            for zone in ctx.compiled_zones:
-                if ctx.analyzer.animal_in_zone(
-                    parsed_mask, zone.rle, ctx.overlap_threshold
-                ):
-                    event = f"{_class}_in_{zone.label}"
-                    ctx.exporter.record_event(frame_timestamp, f"event:{event}", 1)
-                    if (
-                        ctx.render_visuals
-                        and ctx.visualizer is not None
-                        and bbox is not None
+            if parsed_mask is not None:
+                for zone in ctx.compiled_zones:
+                    if ctx.analyzer.animal_in_zone(
+                        parsed_mask, zone.rle, ctx.overlap_threshold
                     ):
-                        draw.draw_boxes(
-                            frame,
-                            bbox,
-                            identities=[event],
-                            draw_track=False,
-                            points=ctx.visualizer.points,
+                        event = f"{zone_subject_name}_in_{zone.label}"
+                        ctx.exporter.record_event(frame_timestamp, f"event:{event}", 1)
+                        if (
+                            ctx.render_visuals
+                            and ctx.visualizer is not None
+                            and bbox is not None
+                        ):
+                            draw.draw_boxes(
+                                frame,
+                                bbox,
+                                identities=[event],
+                                draw_track=False,
+                                points=ctx.visualizer.points,
+                            )
+
+                if ctx.render_visuals and ctx.overlay_mask:
+                    try:
+                        decoded_mask = mask_util.decode(parsed_mask)[:, :]
+                        frame = draw.draw_binary_masks(
+                            frame, [decoded_mask], [f"{_class}-{tracking_id}"]
                         )
+                    except Exception:
+                        logger.debug(
+                            "Failed decoding binary mask for %s at frame %d",
+                            _class,
+                            frame_number,
+                            exc_info=True,
+                        )
+            elif (
+                is_subject_label
+                and cx is not None
+                and cy is not None
+                and ctx.compiled_zones
+            ):
+                for zone in ctx.compiled_zones:
+                    mask_h, mask_w = zone.binary_mask.shape[:2]
+                    if (
+                        0 <= cy < mask_h
+                        and 0 <= cx < mask_w
+                        and zone.binary_mask[cy, cx] > 0
+                    ):
+                        event = f"{zone_subject_name}_in_{zone.label}"
+                        ctx.exporter.record_event(frame_timestamp, f"event:{event}", 1)
+                        if (
+                            ctx.render_visuals
+                            and ctx.visualizer is not None
+                            and bbox is not None
+                        ):
+                            draw.draw_boxes(
+                                frame,
+                                bbox,
+                                identities=[event],
+                                draw_track=False,
+                                points=ctx.visualizer.points,
+                            )
 
-            if ctx.render_visuals and ctx.overlay_mask:
-                try:
-                    decoded_mask = mask_util.decode(parsed_mask)[:, :]
-                    frame = draw.draw_binary_masks(
-                        frame, [decoded_mask], [f"{_class}-{tracking_id}"]
-                    )
-                except Exception:
-                    logger.debug(
-                        "Failed decoding binary mask for %s at frame %d",
-                        _class,
-                        frame_number,
-                        exc_info=True,
-                    )
-
-        _class = _normalize_interaction_class(_class)
+        _class = norm_class
 
         is_draw = True
         if (
@@ -1247,17 +1688,10 @@ def _process_video_frame(
         ):
             is_draw = False
 
-        if not has_bbox or _frame_num != frame_number:
+        if not has_center or _frame_num != frame_number:
             continue
 
-        assert x1 is not None and y1 is not None and x2 is not None and y2 is not None
-        glitter_y1 = ctx.height - y1
-        glitter_y2 = ctx.height - y2
-        raw_cx = _safe_float(bf.get("cx"))
-        raw_cy = _safe_float(bf.get("cy"))
-        cx = int(raw_cx) if raw_cx is not None else int((x1 + x2) / 2.0)
-        cy = int(raw_cy) if raw_cy is not None else int((y1 + y2) / 2.0)
-        cy_glitter = int((glitter_y1 + glitter_y2) / 2.0)
+        assert cx is not None and cy is not None and cy_glitter is not None
         _, color = draw.get_label_color(_class)
 
         is_keypoint_in_mask = ctx.analyzer.keypoint_in_body_mask(
@@ -1268,55 +1702,94 @@ def _process_video_frame(
 
         class_lower = _class.lower()
         interaction_active = False
-        if class_lower == "nose" or "nose" in class_lower:
-            ctx.exporter.record_position(frame_timestamp, "animal_nose", cx, cy_glitter)
-        elif (
-            class_lower == "centroid"
-            or class_lower.endswith("mouse")
-            or class_lower.endswith("vole")
-        ):
-            ctx.exporter.record_position(
-                frame_timestamp, "animal_center", cx, cy_glitter
-            )
-        elif class_lower == "grooming":
-            ctx.exporter.record_event(frame_timestamp, "event:Grooming", 1)
-            ctx.exporter.record_position(frame_timestamp, "animal_", cx, cy_glitter)
-            ctx.counters["grooming"] += 1
-        elif "rearing" in class_lower:
-            ctx.exporter.record_event(frame_timestamp, "event:Rearing", 1)
-            ctx.exporter.record_position(frame_timestamp, "animal_", cx, cy_glitter)
-            ctx.counters["rearing"] += 1
-        elif class_lower == "object_investigation":
-            ctx.exporter.record_event(frame_timestamp, "event:Object_investigation", 1)
-            ctx.exporter.record_position(frame_timestamp, "animal_", cx, cy_glitter)
-            ctx.counters["object_investigation"] += 1
-        elif _class == "LeftInteract" and left_interact > 0.0:
-            interaction_active = True
-            ctx.exporter.record_position(
-                frame_timestamp, "interact_center", cx, cy_glitter
-            )
-            if cx > ctx.width / 2.0:
-                ctx.exporter.record_event(frame_timestamp, "event:RightInteract", 1)
-                ctx.counters["right_interact"] += 1
-                _class = "RightInteract"
+        is_explicit_subject = _label_in_collection(_class, ctx.explicit_subjects)
+
+        def _record_subject_position() -> None:
+            if class_lower in {"centroid", "animal_center"}:
+                _record_best_position("animal_center", cx, cy_glitter, rank_score)
+                return
+            if (
+                class_lower in ctx.multi_track_classes
+                and tid_int is not None
+                and tid_int >= 0
+            ):
+                pos_channel = _sanitize_nix_channel_name(f"{_class}_{tid_int}")
+                is_primary_track = (
+                    ctx.primary_track_id_by_class.get(class_lower) == tid_int
+                )
             else:
-                ctx.exporter.record_event(frame_timestamp, "event:LeftInteract", 1)
-                ctx.counters["left_interact"] += 1
-        elif (
-            is_draw
-            and _class == "RightInteract"
-            and score >= ctx.score_threshold
-            and right_interact > 0.0
-        ):
-            interaction_active = True
-            ctx.exporter.record_event(frame_timestamp, "event:RightInteract", 1)
-            ctx.exporter.record_position(
-                frame_timestamp, "interact_center", cx, cy_glitter
-            )
-            ctx.counters["right_interact"] += 1
-        elif "object" in class_lower and class_lower != "object_investigation":
-            radius = int(min(abs(x2 - x1), abs(y2 - y1)) / 2.0)
-            ctx.exporter.update_zone_object(_class, cx, cy_glitter, radius)
+                pos_channel = _sanitize_nix_channel_name(_class)
+                is_primary_track = True
+            _record_best_position(pos_channel, cx, cy_glitter, rank_score)
+            if (
+                ctx.primary_subject_label is not None
+                and class_lower == ctx.primary_subject_label.lower()
+                and is_primary_track
+            ):
+                _record_best_position("animal_center", cx, cy_glitter, rank_score)
+
+        if passes_score:
+            if is_explicit_subject:
+                _record_subject_position()
+            elif class_lower == "grooming":
+                ctx.exporter.record_event(frame_timestamp, "event:Grooming", 1)
+                _record_best_position("animal_", cx, cy_glitter, rank_score)
+                ctx.counters["grooming"] += 1
+            elif "rearing" in class_lower:
+                ctx.exporter.record_event(frame_timestamp, "event:Rearing", 1)
+                _record_best_position("animal_", cx, cy_glitter, rank_score)
+                ctx.counters["rearing"] += 1
+            elif class_lower == "object_investigation":
+                ctx.exporter.record_event(
+                    frame_timestamp, "event:Object_investigation", 1
+                )
+                _record_best_position("animal_", cx, cy_glitter, rank_score)
+                ctx.counters["object_investigation"] += 1
+            elif _class == "LeftInteract" and left_interact > 0.0:
+                interaction_active = True
+                _record_best_position("interact_center", cx, cy_glitter, rank_score)
+                if cx > ctx.width / 2.0:
+                    ctx.exporter.record_event(frame_timestamp, "event:RightInteract", 1)
+                    ctx.counters["right_interact"] += 1
+                    _class = "RightInteract"
+                else:
+                    ctx.exporter.record_event(frame_timestamp, "event:LeftInteract", 1)
+                    ctx.counters["left_interact"] += 1
+            elif is_draw and _class == "RightInteract" and right_interact > 0.0:
+                interaction_active = True
+                ctx.exporter.record_event(frame_timestamp, "event:RightInteract", 1)
+                _record_best_position("interact_center", cx, cy_glitter, rank_score)
+                ctx.counters["right_interact"] += 1
+            elif _label_in_collection(_class, ctx.behaviors):
+                if _class not in {"LeftInteract", "RightInteract"}:
+                    ctx.exporter.record_event(frame_timestamp, f"event:{_class}", 1)
+            elif _label_in_collection(_class, ctx.zones_names) or "zone" in class_lower:
+                pass
+            elif "object" in class_lower and class_lower != "object_investigation":
+                if has_bbox:
+                    assert (
+                        x1 is not None
+                        and y1 is not None
+                        and x2 is not None
+                        and y2 is not None
+                    )
+                    radius = int(min(abs(x2 - x1), abs(y2 - y1)) / 2.0)
+                    zone_cy = cy if ctx.zone_y_origin == "top_left" else cy_glitter
+                    ctx.exporter.update_zone_object(_class, cx, zone_cy, radius)
+            elif class_lower in _DEFAULT_INTERACT_OBJECT_NAMES:
+                pass
+            elif class_lower == "nose" or "nose" in class_lower:
+                _record_best_position("animal_nose", cx, cy_glitter, rank_score)
+                if class_lower not in {"nose", "animal_nose"}:
+                    _record_best_position(
+                        _sanitize_nix_channel_name(_class), cx, cy_glitter, rank_score
+                    )
+            elif _label_in_collection(_class, ctx.pure_keypoints):
+                _record_best_position(
+                    _sanitize_nix_channel_name(_class), cx, cy_glitter, rank_score
+                )
+            else:
+                _record_subject_position()
 
         freezing = ctx.analyzer.is_freezing(_frame_num, _class)
         if freezing:
@@ -1328,7 +1801,7 @@ def _process_video_frame(
         if (
             is_draw
             and _label_in_collection(_class, ctx.behaviors)
-            and score >= ctx.score_threshold
+            and passes_score
             and not _label_in_collection(_class, ctx.body_parts)
             and not _label_in_collection(_class, ctx.animal_names)
         ):
@@ -1356,7 +1829,7 @@ def _process_video_frame(
                     draw_track=False,
                     points=ctx.visualizer.points,
                 )
-        elif score >= ctx.score_threshold:
+        elif passes_score:
             if (
                 is_keypoint_in_mask
                 or any(ch.isdigit() for ch in _class)
@@ -1451,6 +1924,7 @@ def tracks2nix(
     show_window: bool = False,
     swap_left_right: bool = True,
     pixels_per_meter: float | int = 0,
+    zone_y_origin: str = "top_left",
     device: Optional[str] = None,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
@@ -1499,6 +1973,11 @@ def tracks2nix(
         float(motion_threshold) if motion_threshold is not None else 0.0
     )
     resolved_overlap_threshold = float(overlap_threshold)
+    resolved_zone_y_origin = str(zone_y_origin or "top_left").strip().lower()
+    if resolved_zone_y_origin not in {"top_left", "bottom_left"}:
+        raise ValueError(
+            f"Invalid zone_y_origin {zone_y_origin!r}; expected 'top_left' or 'bottom_left'"
+        )
 
     result = GlitterExportResult()
     logger.info(
@@ -1515,15 +1994,23 @@ def tracks2nix(
         body_parts,
     ) = _resolve_label_groups(subject_names, behavior_names)
 
+    explicit_subjects = _normalize_label_names(subject_names)
     configured_animals = list(animal_names)
-    subject_animal_name = (
+    default_subject_name = (
         configured_animals[0] if len(configured_animals) > 0 else "subject_vole"
     )
+    subject_animal_name = (
+        explicit_subjects[0] if len(explicit_subjects) > 0 else default_subject_name
+    )
     left_interact_object = (
-        configured_animals[1] if len(configured_animals) > 1 else "left_vole"
+        explicit_subjects[1]
+        if len(explicit_subjects) > 1
+        else (configured_animals[1] if len(configured_animals) > 1 else "left_vole")
     )
     right_interact_object = (
-        configured_animals[2] if len(configured_animals) > 2 else "right_vole"
+        explicit_subjects[2]
+        if len(explicit_subjects) > 2
+        else (configured_animals[2] if len(configured_animals) > 2 else "right_vole")
     )
 
     df_motion = None
@@ -1553,7 +2040,9 @@ def tracks2nix(
             result.cancelled = True
             return result
 
-    df = pd.read_csv(tracking_path).drop(columns=["Unnamed: 0"], errors="ignore")
+    df = pd.read_csv(tracking_path, encoding="utf-8-sig")
+    df.columns = [str(col).strip() for col in df.columns]
+    df = df.drop(columns=["Unnamed: 0"], errors="ignore")
 
     zone_json_path, zone_polygon_str, zone_warning = _resolve_zone_info(zone_info)
     if zone_warning:
@@ -1608,6 +2097,12 @@ def tracks2nix(
                 lambda row: TracksResults.switch_left_right(row, width), axis=1
             )
 
+        compiled_zones, right_zone_box = _compile_zone_masks(zones, height, width)
+        if compiled_zones:
+            zones_names = _extend_unique(
+                zones_names, [zone.label for zone in compiled_zones]
+            )
+
         if not df.empty and "instance_name" in df.columns:
             for raw_name in df["instance_name"].dropna().unique():
                 inst_name = _safe_label_str(raw_name)
@@ -1619,6 +2114,44 @@ def tracks2nix(
                     and not _label_in_collection(inst_name, zones_names)
                 ):
                     animal_names = _extend_unique(animal_names, [inst_name])
+
+        all_keypoint_names = set(body_parts) | _load_default_keypoint_names()
+        non_keypoint_lowers = {name.lower() for name in configured_animals} | {
+            name.lower() for name in explicit_subjects
+        }
+        pure_keypoints = {
+            kp for kp in all_keypoint_names if kp.lower() not in non_keypoint_lowers
+        }
+
+        (
+            primary_subject_label,
+            multi_track_classes,
+            primary_track_id_by_class,
+        ) = _analyze_tracked_subjects(
+            df,
+            explicit_subjects=explicit_subjects,
+            default_animal_names=configured_animals,
+            behaviors=behaviors,
+            zones_names=zones_names,
+            pure_keypoints=pure_keypoints,
+            score_threshold=resolved_score_threshold,
+        )
+        if (
+            not explicit_subjects
+            and primary_subject_label is not None
+            and primary_subject_label.lower() != subject_animal_name.lower()
+        ):
+            observed_lowers = (
+                {
+                    lbl.lower()
+                    for raw in df["instance_name"].dropna().unique()
+                    if (lbl := _safe_label_str(raw)) is not None
+                }
+                if (not df.empty and "instance_name" in df.columns)
+                else set()
+            )
+            if subject_animal_name.lower() not in observed_lowers:
+                subject_animal_name = primary_subject_label
 
         analyzer = BehaviorAnalyzer(
             df,
@@ -1632,16 +2165,28 @@ def tracks2nix(
             zone_polygon_str if zone_polygon_str is not None else zone_json_path
         )
         exporter = GlitterNixExporter(
-            str(video_path),
+            os.path.abspath(str(video_path)),
             width,
             height,
             exporter_zone_arg,
             df,
             pixels_per_meter=pixels_per_meter,
         )
-        compiled_zones, right_zone_box = _compile_zone_masks(zones, height, width)
         for zone in compiled_zones:
-            exporter.add_zone_polygon(zone.label, zone.flat_points, height=height)
+            exporter.add_zone_polygon(
+                zone.label,
+                zone.flat_points,
+                height=height,
+                zone_y_origin=resolved_zone_y_origin,
+            )
+        if compiled_zones or zone_polygon_str is not None:
+            result.warnings.append(
+                "Polygon zones were exported for Glitter2 CSV import; note that "
+                "upstream Glitter2 (glitter2/storage/imports/csv.py) flips polygon X "
+                "coordinates instead of Y when importing CSV polygons. Use Annolid's "
+                "precomputed event:<subject>_in_<zone> columns or draw polygon zones "
+                "directly in Glitter2 if using unpatched Glitter2."
+            )
 
         render_visuals = bool(write_video or show_window)
         if write_video:
@@ -1674,15 +2219,21 @@ def tracks2nix(
             right_interact_object=right_interact_object,
             animal_names=animal_names,
             configured_animals=configured_animals,
+            explicit_subjects=explicit_subjects,
             behaviors=behaviors,
             zones_names=zones_names,
             body_parts=body_parts,
+            pure_keypoints=pure_keypoints,
+            primary_subject_label=primary_subject_label,
+            multi_track_classes=multi_track_classes,
+            primary_track_id_by_class=primary_track_id_by_class,
             keypoints_connection_rules=keypoints_connection_rules,
             compiled_zones=compiled_zones,
             right_zone_box=right_zone_box,
             analyzer=analyzer,
             exporter=exporter,
             visualizer=visualizer,
+            zone_y_origin=resolved_zone_y_origin,
         )
         last_timestamp: Optional[float] = None
 

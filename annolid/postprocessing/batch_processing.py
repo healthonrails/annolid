@@ -13,14 +13,43 @@ def get_videos(videos_dir="/data/videos/", video_file_pattern="*/*.mp4"):
     return videos
 
 
+def _infer_video_stem_from_csv(csv_path: str | Path) -> str:
+    """Derive the matching source video stem from a tracking CSV filename."""
+    filename = Path(csv_path).name
+    stem = Path(csv_path).stem
+    if "dataset_" in filename:
+        after_dataset = filename.split("dataset_", 1)[1]
+        if "_mask_r" in after_dataset:
+            return after_dataset.split("_mask_r", 1)[0]
+        stem = Path(after_dataset).stem
+
+    for marker in (
+        "_mask_rcnn",
+        "_mask_r",
+        "_tracking_results",
+        "_tracking",
+        "_tracked",
+    ):
+        if marker in stem:
+            candidate = stem.split(marker, 1)[0]
+            if candidate:
+                return candidate
+    return stem
+
+
 def get_tracking_csvs(csv_dir="/data/csvs/", csv_file_pattern="*/*.csv"):
     tracking_res = {}
-    csv_files = glob.glob(os.path.join(csv_dir, csv_file_pattern))
-    assert len(csv_files) > 0
-    for cs in csv_files:
-        video_name_no_ext = (
-            os.path.basename(cs).split("dataset_")[1].split("_mask_r")[0]
+    csv_files = [
+        cs
+        for cs in glob.glob(os.path.join(csv_dir, csv_file_pattern))
+        if not (
+            Path(cs).name.lower().endswith("nix.csv")
+            or Path(cs).name.lower().endswith("_motion.csv")
         )
+    ]
+    assert len(csv_files) > 0
+    for cs in sorted(csv_files):
+        video_name_no_ext = _infer_video_stem_from_csv(cs)
         tracking_res[video_name_no_ext] = cs
 
     return tracking_res
@@ -160,6 +189,34 @@ def parse_args(args=None):
         help="class score threshold",
         default=0.1,
     )
+    parser.add_argument(
+        "--subject_names",
+        type=str,
+        default=None,
+        help="optional comma-separated list of subject names",
+    )
+    parser.add_argument(
+        "--behavior_names",
+        type=str,
+        default=None,
+        help="optional comma-separated list of behavior names",
+    )
+    parser.add_argument(
+        "--zone_info",
+        type=str,
+        default=None,
+        help="optional LabelMe zone JSON file or background polygon coordinates",
+    )
+    parser.add_argument(
+        "--no_video",
+        action="store_true",
+        help="skip rendering annotated *_tracked.mp4 videos and export NIX CSVs only",
+    )
+    parser.add_argument(
+        "--no_swap_left_right",
+        action="store_true",
+        help="disable automatic Left/Right label swapping across the horizontal midpoint",
+    )
     return parser.parse_args(args)
 
 
@@ -195,8 +252,13 @@ def main():
             video_file=v,
             tracking_results=csv_file,
             out_nix_csv_file=out_nix_csv,
+            zone_info=args.zone_info,
             score_threshold=args.score_threshold,
             motion_threshold=args.motion_threshold,
+            subject_names=args.subject_names,
+            behavior_names=args.behavior_names,
+            write_video=not args.no_video,
+            swap_left_right=not args.no_swap_left_right,
         )
         print("Finish tracking video: ", video_name)
 
