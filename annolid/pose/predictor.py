@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import math
 import os
 from pathlib import Path
 import platform
 import subprocess
+import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -34,7 +36,7 @@ from annolid.pose.export import (
     SINGLE_OUTPUT_NAMES,
     onnx_metadata_path_for,
 )
-from annolid.utils.atomic_io import atomic_write_json
+from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
 
 __all__ = ["FastPosePredictor"]
 
@@ -714,15 +716,14 @@ class FastPosePredictor:
         }
         return ds, timing
 
-    def _write_labelme_frame(
+    def _build_labelme_payload(
         self,
-        out_json: Path,
         *,
         image_name: str,
         width: int,
         height: int,
         instances: Sequence[PoseInstance],
-    ) -> None:
+    ) -> Dict[str, Any]:
         shapes: List[Dict[str, Any]] = []
         multi = self.mode == "multi" or len(instances) > 1
         for i_idx, inst in enumerate(instances):
@@ -732,7 +733,9 @@ class FastPosePredictor:
                     {
                         "label": lbl,
                         "points": [[round(float(pt.x), 3), round(float(pt.y), 3)]],
-                        "group_id": i_idx + 1 if multi else None,
+                        "group_id": int(inst.track_id)
+                        if (multi and inst.track_id is not None)
+                        else (i_idx + 1 if multi else None),
                         "shape_type": "point",
                         "flags": {"kp_visible": True},
                         "score": round(float(pt.score), 4)
@@ -743,7 +746,7 @@ class FastPosePredictor:
         flags: Dict[str, bool] = {}
         if not shapes:
             flags[NEGATIVE_FRAME_FLAG] = True
-        payload = {
+        return {
             "version": "5.0.0",
             "flags": flags,
             "shapes": shapes,
@@ -752,7 +755,24 @@ class FastPosePredictor:
             "imageHeight": int(height),
             "imageWidth": int(width),
         }
+
+    def _write_labelme_frame(
+        self,
+        out_json: Path,
+        *,
+        image_name: str,
+        width: int,
+        height: int,
+        instances: Sequence[PoseInstance],
+    ) -> Dict[str, Any]:
+        payload = self._build_labelme_payload(
+            image_name=image_name,
+            width=width,
+            height=height,
+            instances=instances,
+        )
         atomic_write_json(out_json, payload, indent=2, ensure_ascii=True)
+        return payload
 
     def predict_directory(
         self,
@@ -760,6 +780,10 @@ class FastPosePredictor:
         output_dir: str | Path,
         *,
         batch_size: int = 8,
+        progress_callback: Optional[
+            Callable[[int, int, Dict[str, float]], None]
+        ] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """Run batched inference over a folder of images and write LabelMe JSONs."""
         in_dir = Path(input_dir).expanduser().resolve()
@@ -771,31 +795,55 @@ class FastPosePredictor:
         image_paths = sorted(
             p for p in in_dir.iterdir() if p.is_file() and p.suffix.lower() in exts
         )
-        samples = [
-            PoseSample(
-                image_path=p,
-                frame_index=i,
-                keypoints_xyv=np.zeros(
-                    (0, len(self.keypoint_names), 3), dtype=np.float32
-                ),
-            )
-            for i, p in enumerate(image_paths)
-        ]
-        ds, timing = self.predict_samples(samples, batch_size=batch_size)
-        for p, frame in zip(image_paths, ds.frames):
-            self._write_labelme_frame(
-                out_dir / f"{p.stem}.json",
-                image_name=p.name,
-                width=int(frame.image_width or 0),
-                height=int(frame.image_height or 0),
-                instances=frame.instances,
-            )
+        bs = max(1, int(batch_size))
+        total = len(image_paths)
+        processed = 0
+        was_cancelled = False
+        t0 = time.perf_counter()
+
+        for start in range(0, total, bs):
+            if cancel_event is not None and cancel_event.is_set():
+                was_cancelled = True
+                break
+            chunk_paths = image_paths[start : start + bs]
+            rgbs: List[np.ndarray] = []
+            for p in chunk_paths:
+                bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
+                if bgr is None:
+                    raise FileNotFoundError(f"Unable to read image: {p}")
+                rgbs.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            preds = self.predict_batch_rgb(rgbs)
+            for p, rgb, insts in zip(chunk_paths, rgbs, preds):
+                self._write_labelme_frame(
+                    out_dir / f"{p.stem}.json",
+                    image_name=p.name,
+                    width=int(rgb.shape[1]),
+                    height=int(rgb.shape[0]),
+                    instances=insts,
+                )
+            processed += len(chunk_paths)
+            if progress_callback is not None:
+                dt = max(1e-9, time.perf_counter() - t0)
+                progress_callback(
+                    processed,
+                    total,
+                    {"fps": float(processed / dt), "elapsed_s": float(dt)},
+                )
+
+        self._sync_backend()
+        elapsed = max(1e-9, time.perf_counter() - t0)
         return {
             "input_dir": str(in_dir),
             "output_dir": str(out_dir),
-            "frames_processed": len(image_paths),
+            "frames_processed": processed,
+            "total_frames": total,
+            "cancelled": was_cancelled,
             "backend": self.backend,
-            **timing,
+            "num_frames": float(processed),
+            "total_seconds": float(elapsed),
+            "ms_per_frame": float(1000.0 * elapsed / max(1, processed)),
+            "fps": float(processed / elapsed),
+            "batch_size": float(bs),
         }
 
     def predict_video(
@@ -806,6 +854,14 @@ class FastPosePredictor:
         batch_size: int = 8,
         max_frames: Optional[int] = None,
         temporal_smooth: bool = False,
+        confidence_weighted: bool = False,
+        viterbi_heading: bool = False,
+        save_ndjson: bool = False,
+        save_tracking_csv: bool = False,
+        progress_callback: Optional[
+            Callable[[int, int, Dict[str, float]], None]
+        ] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """Run batched inference on a video and write per-frame LabelMe JSONs."""
         vpath = Path(video_path).expanduser().resolve()
@@ -822,20 +878,71 @@ class FastPosePredictor:
         vid_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
         if not math.isfinite(vid_fps) or vid_fps <= 0.0:
             vid_fps = 30.0
+        raw_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        est_total = (
+            min(raw_total, int(max_frames))
+            if (raw_total > 0 and max_frames is not None)
+            else (int(max_frames) if max_frames is not None else raw_total)
+        )
         stem = vpath.stem
         bs = max(1, int(batch_size))
         buf_rgb: List[np.ndarray] = []
         buf_idx: List[int] = []
         collected_frames: List[PoseFrame] = []
+        ndjson_lines: List[str] = []
+        tracking_rows: List[Tuple[int, float, float, str, int, float]] = []
+        need_buffer_all = bool(temporal_smooth)
         total_frames = 0
+        was_cancelled = False
         t0 = time.perf_counter()
+
+        def _record_extras(
+            f_i: int,
+            payload: Dict[str, Any],
+            instances: Sequence[PoseInstance],
+        ) -> None:
+            if save_ndjson:
+                rec = {
+                    "frame": int(f_i),
+                    "imagePath": payload["imagePath"],
+                    "imageHeight": payload["imageHeight"],
+                    "imageWidth": payload["imageWidth"],
+                    "flags": payload["flags"],
+                    "shapes": payload["shapes"],
+                }
+                ndjson_lines.append(json.dumps(rec, ensure_ascii=True))
+            if save_tracking_csv:
+                for i_idx, inst in enumerate(instances):
+                    pts = [
+                        (float(pt.x), float(pt.y))
+                        for pt in inst.keypoints.values()
+                        if pt.is_valid
+                    ]
+                    if not pts:
+                        continue
+                    cx = sum(p[0] for p in pts) / float(len(pts))
+                    cy = sum(p[1] for p in pts) / float(len(pts))
+                    tid = (
+                        int(inst.track_id) if inst.track_id is not None else (i_idx + 1)
+                    )
+                    sc = float(inst.score) if inst.score is not None else 1.0
+                    tracking_rows.append(
+                        (
+                            int(f_i),
+                            round(cx, 3),
+                            round(cy, 3),
+                            str(inst.instance_name or f"track_{tid}"),
+                            tid,
+                            round(sc, 4),
+                        )
+                    )
 
         def _flush() -> None:
             if not buf_rgb:
                 return
             preds = self.predict_batch_rgb(buf_rgb)
             for f_i, rgb, insts in zip(buf_idx, buf_rgb, preds):
-                if temporal_smooth:
+                if need_buffer_all:
                     collected_frames.append(
                         PoseFrame(
                             frame_index=int(f_i),
@@ -847,19 +954,30 @@ class FastPosePredictor:
                         )
                     )
                 else:
-                    self._write_labelme_frame(
+                    payload = self._write_labelme_frame(
                         out_dir / f"{stem}_{f_i:09d}.json",
                         image_name=f"{stem}_{f_i:09d}.png",
                         width=int(rgb.shape[1]),
                         height=int(rgb.shape[0]),
                         instances=insts,
                     )
+                    _record_extras(f_i, payload, insts)
             buf_rgb.clear()
             buf_idx.clear()
+            if progress_callback is not None:
+                dt = max(1e-9, time.perf_counter() - t0)
+                progress_callback(
+                    total_frames,
+                    est_total,
+                    {"fps": float(total_frames / dt), "elapsed_s": float(dt)},
+                )
 
         try:
             f_idx = 0
             while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    was_cancelled = True
+                    break
                 if max_frames is not None and f_idx >= int(max_frames):
                     break
                 ret, bgr = cap.read()
@@ -886,23 +1004,59 @@ class FastPosePredictor:
                 multi_animal=(self.mode == "multi"),
                 source_format="fastpose_video",
             )
-            sm_ds = smooth_pose_dataset_temporal(raw_ds, fps=vid_fps)
+            sm_ds = smooth_pose_dataset_temporal(
+                raw_ds,
+                fps=vid_fps,
+                viterbi_heading=bool(viterbi_heading),
+                confidence_weighted=bool(confidence_weighted),
+            )
             for fr in sm_ds.frames:
-                self._write_labelme_frame(
+                payload = self._write_labelme_frame(
                     out_dir / f"{stem}_{int(fr.frame_index):09d}.json",
                     image_name=f"{stem}_{int(fr.frame_index):09d}.png",
                     width=int(fr.image_width or 0),
                     height=int(fr.image_height or 0),
                     instances=fr.instances,
                 )
+                _record_extras(int(fr.frame_index), payload, fr.instances)
+
+        ndjson_path: Optional[Path] = None
+        if save_ndjson:
+            ndjson_path = out_dir / f"{stem}_annotations.ndjson"
+            atomic_write_text(
+                ndjson_path,
+                "\n".join(ndjson_lines) + ("\n" if ndjson_lines else ""),
+                encoding="utf-8",
+            )
+
+        tracking_csv_path: Optional[Path] = None
+        if save_tracking_csv:
+            tracking_csv_path = out_dir / f"{stem}_tracking.csv"
+            import io as _io
+
+            buf_csv = _io.StringIO()
+            writer = csv.writer(buf_csv)
+            writer.writerow(
+                ["frame_number", "cx", "cy", "instance_name", "track_id", "score"]
+            )
+            writer.writerows(tracking_rows)
+            atomic_write_text(tracking_csv_path, buf_csv.getvalue(), encoding="utf-8")
 
         elapsed = max(1e-9, time.perf_counter() - t0)
         return {
             "video_path": str(vpath),
             "output_dir": str(out_dir),
             "frames_processed": total_frames,
+            "video_fps": float(vid_fps),
+            "cancelled": was_cancelled,
             "backend": self.backend,
             "temporal_smooth": bool(temporal_smooth),
+            "confidence_weighted": bool(confidence_weighted),
+            "viterbi_heading": bool(viterbi_heading),
+            "ndjson_path": str(ndjson_path) if ndjson_path is not None else None,
+            "tracking_csv_path": (
+                str(tracking_csv_path) if tracking_csv_path is not None else None
+            ),
             "total_seconds": float(elapsed),
             "ms_per_frame": float(1000.0 * elapsed / max(1, total_frames)),
             "fps": float(total_frames / elapsed),

@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 import math
 from pathlib import Path
 import random
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -95,6 +96,7 @@ class FastPoseTrainResult:
     train_seconds: float
     num_parameters: int
     history: Tuple[Dict[str, float], ...] = ()
+    cancelled: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -115,6 +117,7 @@ class FastPoseTrainResult:
             "train_seconds": round(float(self.train_seconds), 3),
             "num_parameters": int(self.num_parameters),
             "history": list(self.history),
+            "cancelled": bool(self.cancelled),
         }
 
 
@@ -241,6 +244,7 @@ def train_fastpose(
     train_samples: Optional[Sequence[PoseSample]] = None,
     val_samples: Optional[Sequence[PoseSample]] = None,
     progress_callback: Optional[Callable[[int, int, Dict[str, float]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> FastPoseTrainResult:
     """Train a FastPoseNet model with smart defaults, EMA, and optional fused ONNX export."""
     t0 = time.perf_counter()
@@ -407,13 +411,20 @@ def train_fastpose(
 
     global_step = 0
     ema_every = max(1, int(cfg.ema_every))
+    was_cancelled = False
     for epoch in range(1, total_epochs + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            was_cancelled = True
+            break
         train_ds.set_epoch(epoch)
         model.train()
         running_loss = 0.0
         n_steps = 0
 
         for batch in train_loader:
+            if cancel_event is not None and cancel_event.is_set():
+                was_cancelled = True
+                break
             imgs = batch["image"].to(device, non_blocking=False)
             targets = {
                 k: v.to(device, non_blocking=False) for k, v in batch["targets"].items()
@@ -448,6 +459,9 @@ def train_fastpose(
                 ema.update(model)
             running_loss += float(loss.detach().item())
             n_steps += 1
+
+        if was_cancelled:
+            break
 
         scheduler.step()
         train_loss = running_loss / max(1, n_steps)
@@ -517,7 +531,7 @@ def train_fastpose(
     torch.save({**base_payload, "model_state": last_state}, last_ckpt)
 
     onnx_path: Optional[Path] = None
-    if cfg.export_onnx:
+    if cfg.export_onnx and not was_cancelled:
         try:
             from annolid.pose.export import export_fastpose_onnx
 
@@ -541,6 +555,7 @@ def train_fastpose(
         train_seconds=elapsed,
         num_parameters=model.count_parameters(),
         history=tuple(history),
+        cancelled=was_cancelled,
     )
     atomic_write_json(out_dir / "train_summary.json", result.to_dict(), indent=2)
     return result

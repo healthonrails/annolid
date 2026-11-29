@@ -472,6 +472,45 @@ class ToolingDialogsMixin:
         except Exception as exc:
             logger.debug("Could not open Pose Estimation Workbench: %s", exc)
 
+    def open_fastpose_studio(self, *, initial_tab: str = "train") -> None:
+        """Open the non-modal FastPose Studio (Train, Infer, Export/Process, Benchmark & Reports)."""
+        try:
+            from annolid.gui.widgets.fastpose_studio_dialog import FastPoseStudioDialog
+
+            dialog = getattr(self, "_fastpose_studio_dialog", None)
+            if dialog is None:
+                dialog = FastPoseStudioDialog(
+                    owner_window=self,
+                    initial_tab=initial_tab,
+                    parent=self,
+                )
+                open_dir_fn = getattr(self, "importDirImages", None)
+                if callable(open_dir_fn):
+                    dialog.openDirectoryRequested.connect(open_dir_fn)
+                open_wb_fn = getattr(self, "open_pose_workbench", None)
+                if callable(open_wb_fn):
+                    dialog.openPoseWorkbenchRequested.connect(
+                        lambda tab: open_wb_fn(initial_tab=str(tab or "eval"))
+                    )
+                dialog.finished.connect(
+                    lambda *_: setattr(self, "_fastpose_studio_dialog", None)
+                )
+                dialog.destroyed.connect(
+                    lambda *_: setattr(self, "_fastpose_studio_dialog", None)
+                )
+                self._fastpose_studio_dialog = dialog
+            else:
+                dialog.studio.apply_owner_context()
+                dialog.studio.refresh_discovered_models()
+                dialog.studio.select_tab(initial_tab)
+
+            dialog.show()
+            dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
+            dialog.raise_()
+            dialog.activateWindow()
+        except Exception as exc:
+            logger.debug("Could not open FastPose Studio: %s", exc)
+
     def _add_real_time_stamps(self):
         folder = QtWidgets.QFileDialog.getExistingDirectory(
             self, self.tr("Select folder to annotate"), str(Path.home())

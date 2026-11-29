@@ -559,6 +559,15 @@ class MenuController:
                 "icon_name": "visualization",
             },
             {
+                "name": "fastpose_studio",
+                "text": w.tr("&FastPose Studio (Train, Infer && Reports)…"),
+                "slot": w.open_fastpose_studio,
+                "tip": w.tr(
+                    "Train FastPose v2.1 models (ResNet-18, ShuffleNetV2, MobileNetV3-Small, RepRes), run batched/ONNX/INT8 inference & temporal tracking, benchmark vs. SLEAP, and generate HTML/Markdown/CSV results reports"
+                ),
+                "icon_name": "train",
+            },
+            {
                 "name": "pose_workbench",
                 "text": w.tr("&Pose Estimation Workbench…"),
                 "slot": w.open_pose_workbench,
@@ -1769,6 +1778,7 @@ class MenuController:
                 actions["training_wizard"],
                 actions["training_dashboard"],
                 actions["inference_wizard"],
+                actions["fastpose_studio"],
                 actions["polygon_classifier_workbench"],
             ),
             # Legacy training dialog
@@ -1805,6 +1815,7 @@ class MenuController:
         analysis_sections = [
             (
                 actions["analysis_studio"],
+                actions["fastpose_studio"],
                 actions["pose_workbench"],
                 actions["pose_label_qc"],
                 actions["labeling_progress_dashboard"],

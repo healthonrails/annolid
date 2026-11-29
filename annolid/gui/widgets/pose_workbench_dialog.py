@@ -193,6 +193,12 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         )
         schema_row.addWidget(self.pose_schema_edit, 1)
         schema_row.addWidget(schema_btn)
+        self.open_fastpose_studio_btn = QtWidgets.QPushButton("FastPose Studio…")
+        self.open_fastpose_studio_btn.setToolTip(
+            "Open FastPose Studio to train models, run ONNX/INT8 inference, benchmark, and generate unified results reports"
+        )
+        self.open_fastpose_studio_btn.clicked.connect(self._open_fastpose_studio)
+        schema_row.addWidget(self.open_fastpose_studio_btn)
         root.addLayout(schema_row)
 
         self.tabs = QtWidgets.QTabWidget()
@@ -1017,6 +1023,16 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
     def _pose_schema_arg(self) -> Optional[str]:
         raw = self.pose_schema_edit.text().strip()
         return raw if raw else None
+
+    def _open_fastpose_studio(self) -> None:
+        owner = self._owner_window
+        if owner is not None and callable(getattr(owner, "open_fastpose_studio", None)):
+            owner.open_fastpose_studio(initial_tab="train")
+            return
+        from annolid.gui.widgets.fastpose_studio_dialog import FastPoseStudioDialog
+
+        dlg = FastPoseStudioDialog(owner_window=owner, initial_tab="train", parent=self)
+        dlg.show()
 
     def _emit_jump_from_table(self, table: QtWidgets.QTableWidget, row: int) -> None:
         cell = table.item(row, 0)
