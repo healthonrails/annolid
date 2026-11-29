@@ -208,13 +208,74 @@ def test_showcase_helpers_sanitize_and_render(tmp_path: Path):
 
 
 def test_book_check_passes_on_repository():
-    """Verify Annolid Book TOC, chapters, local images/animations, links, and headings."""
+    """Verify Annolid Book TOC, chapters, notebooks, local images/animations, links, and headings."""
     site_workflow = _load_script_module("site_workflow.py")
     res = site_workflow.check_book(repo_root=REPO_ROOT)
     assert res.ok, "site_workflow.check_book failed:\n" + "\n".join(res.errors)
     assert res.stats["book_chapters_checked"] >= 25
+    assert res.stats["book_notebooks_checked"] >= 5
     assert res.stats["book_images_checked"] >= 25
     assert res.stats["book_assets_checked"] >= 30
+
+
+def test_book_check_catches_invalid_notebook_heading_syntax_and_leaked_paths(
+    tmp_path: Path,
+):
+    site_workflow = _load_script_module("site_workflow.py")
+    book = tmp_path / "book"
+    (book / "content").mkdir(parents=True)
+    (book / "tutorials").mkdir(parents=True)
+    (book / "images").mkdir(parents=True)
+    (book / "images" / "logo.png").write_bytes(b"png")
+
+    (book / "_config.yml").write_text(
+        "title: Test Book\nlogo: images/logo.png\n", encoding="utf-8"
+    )
+    (book / "_toc.yml").write_text(
+        "format: jb-book\nroot: content/README\nparts:\n"
+        "  - caption: Notebooks\n    chapters:\n"
+        "      - file: tutorials/broken_nb\n",
+        encoding="utf-8",
+    )
+    (book / "content" / "README.md").write_text("# Home\n", encoding="utf-8")
+    broken_nb = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [
+            {
+                "cell_type": "markdown",
+                "metadata": {},
+                "source": [
+                    "Missing heading with [broken link](missing.md)\n",
+                ],
+            },
+            {
+                "cell_type": "code",
+                "execution_count": 1,
+                "metadata": {},
+                "source": ["def broken(:\n", "    pass\n"],
+                "outputs": [
+                    {
+                        "output_type": "stream",
+                        "name": "stdout",
+                        "text": ["Saved to /Users/jdoe_lab/output.csv\n"],
+                    }
+                ],
+            },
+        ],
+    }
+    (book / "tutorials" / "broken_nb.ipynb").write_text(
+        json.dumps(broken_nb), encoding="utf-8"
+    )
+
+    res = site_workflow.check_book(repo_root=tmp_path)
+    assert not res.ok
+    joined = "\n".join(res.errors)
+    assert "missing top-level '# ' markdown heading" in joined
+    assert "Python syntax error" in joined
+    assert "broken relative book link" in joined
+    assert "/Users/jdoe_lab/" in joined
 
 
 def test_book_check_catches_escaping_links_broken_images_and_missing_headings(

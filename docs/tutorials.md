@@ -51,21 +51,32 @@ This page points to practical tutorial material that exists in the repository to
 - [CoWTracker point tracking](cowtracker.md)
 - [Large TIFF and atlas overlays](atlas_overlay_workflow.md)
 
-## Notebook Tutorials in `docs/tutorials/`
+## Notebook Tutorials & Example Code Recipes
 
-Representative notebooks currently tracked in the repo:
+Annolid separates **locally runnable Jupyter notebooks** from **cloud-GPU Colab notebooks** and **historical/external example snippets**:
+
+### Locally Runnable Jupyter Book Notebooks (`book/tutorials/`)
+
+Each notebook below runs offline in a standard Annolid Python environment (auto-generating synthetic demo inputs when no custom path is set) and is published in [The Annolid Book](https://annolid.com/book/):
+
+- `book/tutorials/Extract_frames_from_a_video.ipynb` — smart frame sampling (`uniform`, `kmeans`, `flow`), explicit indices, and batch folders
+- `book/tutorials/Annolid_post_processing_distances.ipynb` — gap filling, IQR outlier filtering, path length, speed, pairwise distances, `TrackingResultsAnalyzer`, and `analyze_kinematics`
+- `book/tutorials/Annolid_post_processing_fix_left_right_switch.ipynb` — midline swap repair, static landmark mode fill, rolling-window gap repair, and `evaluate_track_qc`
+- `book/tutorials/Annolid_post_processing_masks_ious_and_areas.ipynb` — COCO RLE mask areas/perimeters, IoU overlap merging, and batch CSV cleanup (consolidates both single-file and batch mask post-processing tutorials)
+- `book/tutorials/Digging_Analysis_tutorial.ipynb` — timestamp conversions, smoothed `rat`–`cup` mask IoU bout onset detection, and CSV export
+
+### Active Google Colab GPU Notebooks (`docs/tutorials/`)
+
+Launch these GPU-backed workflows directly in Google Colab (see [Google Colab Training and Inference](google_colab.md)):
 
 - `docs/tutorials/Annolid_Colab_Train_and_Inference.ipynb`
-- `docs/tutorials/Extract_frames_from_a_video.ipynb`
-- `docs/tutorials/yolov8_tracking_tutorial.ipynb`
-- `docs/tutorials/Annolid_video_batch_inference.ipynb`
-- `docs/tutorials/Annolid_model_evaluation.ipynb`
-- `docs/tutorials/Annolid_Pose_Estimation_on_YOLO_Tutorial.ipynb`
 - `docs/tutorials/Annolid_Instance_Segmentation_on_YOLO_Tutorial.ipynb`
+- `docs/tutorials/Annolid_Pose_Estimation_on_YOLO_Tutorial.ipynb`
 - `docs/tutorials/YOLO_SAHI_inference_for_ultralytics.ipynb`
-- `docs/tutorials/zero_shot_object_detection_and_tracking_with_grounding_dino.ipynb`
-- `docs/tutorials/RAFT_optical_flow.ipynb`
-- `docs/tutorials/Annolid_behavior_video_classification_on_slowfast.ipynb`
+
+### Legacy & External-Framework Example Notebooks (`docs/tutorials/`)
+
+Historical notebooks depending on Detectron2, YOLACT, Ray Serve, FiftyOne, SlowFast, RAFT, or third-party Colab repositories remain in `docs/tutorials/` for link compatibility. Distilled copy-paste example code and modern `annolid-run` replacements for all 24 notebooks are available in the [Example Code Recipes & Notebook Migration Guide](https://annolid.com/book/content/example_code_recipes.html).
 
 ## How To Choose
 

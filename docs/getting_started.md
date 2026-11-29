@@ -67,6 +67,28 @@ before the full option list.
 If you want Annolid Bot to drive those commands for you, use the typed
 `annolid_run` path described in [Annolid Agent and annolid-run](agent_annolid_run.md).
 
+## Example Code & Runnable Notebooks
+
+Once your environment is verified, you can script common preprocessing and analysis steps directly from Python:
+
+```python
+from annolid.data.frame_sampling import extract_frames_smart
+from annolid.postprocessing.kinematics_stats import analyze_kinematics
+from annolid.postprocessing.track_qc import evaluate_track_qc
+
+# 1. Extract visually diverse frames for annotation
+frames = extract_frames_smart("trial_01.mp4", algo="kmeans", num_frames=30)
+
+# 2. Audit a tracking CSV for gaps, velocity spikes, and swap suspects
+qc = evaluate_track_qc("trial_01_tracked.csv", expected_instances=2, fps=30.0)
+
+# 3. Compute calibrated distances, speeds, and close-contact bouts
+kin = analyze_kinematics("trial_01_tracked.csv", fps=30.0, px_per_cm=12.5)
+```
+
+- **Locally runnable Jupyter notebooks** (self-contained with synthetic demo data and verified plots) live in `book/tutorials/` and are published in [The Annolid Book](https://annolid.com/book/) under **Interactive Jupyter Notebooks**.
+- **Cloud-GPU Colab notebooks and example code recipes** (YOLO, SAHI, batch inference, FiftyOne evaluation, embeddings, optical flow, and legacy Detectron2 patterns) are indexed in [Tutorials](tutorials.md) and the [Example Code Recipes & Notebook Migration Guide](https://annolid.com/book/content/example_code_recipes.html).
+
 ## Optional Next Layers
 
 - Zone analysis and assay summaries: [Zone Analysis](zone_analysis.md)

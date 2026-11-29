@@ -18,9 +18,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ast
 import functools
 import http.server
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -589,6 +591,7 @@ def check_book(
     toc_entries: list[str] = []
     _collect_toc_files(toc_data, toc_entries)
     resolved_md_chapters: list[Path] = []
+    resolved_ipynb_chapters: list[Path] = []
     seen_chapters: set[Path] = set()
     for entry in toc_entries:
         target = _resolve_book_doc(book_dir, entry)
@@ -598,11 +601,17 @@ def check_book(
             )
             continue
         resolved = target.resolve()
-        if resolved.suffix == ".md" and resolved not in seen_chapters:
+        if resolved in seen_chapters:
+            continue
+        if resolved.suffix == ".md":
             seen_chapters.add(resolved)
             resolved_md_chapters.append(resolved)
+        elif resolved.suffix == ".ipynb":
+            seen_chapters.add(resolved)
+            resolved_ipynb_chapters.append(resolved)
 
     result.stats["book_chapters_checked"] = len(resolved_md_chapters)
+    result.stats["book_notebooks_checked"] = len(resolved_ipynb_chapters)
 
     # 3. Validate images, relative links, headings, and path hygiene across TOC Markdown chapters
     checked_images = 0
@@ -684,6 +693,110 @@ def check_book(
             result.errors.append(
                 f"{rel_md}: machine-local absolute path detected: '{leaked}'"
             )
+
+    # 3b. Validate TOC Jupyter notebook chapters (JSON schema, heading, syntax, links, hygiene)
+    for nb_path in resolved_ipynb_chapters:
+        rel_nb = nb_path.relative_to(repo_root)
+        size_kb = nb_path.stat().st_size / 1024.0
+        if size_kb > max_asset_kb:
+            result.errors.append(
+                f"{rel_nb}: notebook is {size_kb:.0f} KB (exceeds max allowed {max_asset_kb} KB)"
+            )
+        try:
+            nb_data = json.loads(nb_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            result.errors.append(f"{rel_nb}: invalid notebook JSON: {exc}")
+            continue
+        if (
+            not isinstance(nb_data, dict)
+            or int(nb_data.get("nbformat", 0) or 0) < 4
+            or not isinstance(nb_data.get("cells"), list)
+            or not nb_data["cells"]
+        ):
+            result.errors.append(
+                f"{rel_nb}: notebook must be nbformat >= 4 with at least one cell"
+            )
+            continue
+
+        md_chunks: list[str] = []
+        code_cell_count = 0
+        for idx, cell in enumerate(nb_data["cells"]):
+            if not isinstance(cell, dict):
+                continue
+            cell_type = cell.get("cell_type")
+            raw_src = cell.get("source", "")
+            src_text = (
+                "".join(str(line) for line in raw_src)
+                if isinstance(raw_src, list)
+                else str(raw_src)
+            )
+            for leaked in _find_non_placeholder_machine_paths(src_text):
+                result.errors.append(
+                    f"{rel_nb} (cell {idx}): machine-local absolute path detected: '{leaked}'"
+                )
+
+            if cell_type == "markdown":
+                md_chunks.append(src_text)
+                cleaned_md = _strip_fenced_code(src_text)
+                for pattern in (_MD_LINK_RE, _HTML_A_HREF_RE):
+                    for match in pattern.finditer(cleaned_md):
+                        ref = match.group(1).strip().strip("<>")
+                        if not ref or ref.startswith(
+                            ("#", "http://", "https://", "mailto:", "javascript:")
+                        ):
+                            continue
+                        checked_links += 1
+                        ref_path = unquote(urlparse(ref).path)
+                        if not ref_path or ref_path.startswith("/"):
+                            continue
+                        target = _resolve_book_relative_link(nb_path, ref_path)
+                        if target is None:
+                            result.errors.append(
+                                f"{rel_nb} (cell {idx}): broken relative book link '{ref}'"
+                            )
+                        elif not _is_within(target, book_dir):
+                            result.errors.append(
+                                f"{rel_nb} (cell {idx}): relative link '{ref}' escapes book/ root"
+                            )
+            elif cell_type == "code":
+                code_cell_count += 1
+                py_lines = [
+                    "" if line.lstrip().startswith(("%", "!")) else line
+                    for line in src_text.splitlines()
+                ]
+                try:
+                    ast.parse("\n".join(py_lines))
+                except SyntaxError as exc:
+                    result.errors.append(
+                        f"{rel_nb} (cell {idx}): Python syntax error: {exc.msg} (line {exc.lineno})"
+                    )
+                for out in cell.get("outputs", []) or []:
+                    if not isinstance(out, dict):
+                        continue
+                    out_texts: list[str] = []
+                    if isinstance(out.get("text"), list):
+                        out_texts.append("".join(str(x) for x in out["text"]))
+                    elif isinstance(out.get("text"), str):
+                        out_texts.append(out["text"])
+                    data_map = out.get("data")
+                    if isinstance(data_map, dict):
+                        plain = data_map.get("text/plain")
+                        if isinstance(plain, list):
+                            out_texts.append("".join(str(x) for x in plain))
+                        elif isinstance(plain, str):
+                            out_texts.append(plain)
+                    for txt in out_texts:
+                        for leaked in _find_non_placeholder_machine_paths(txt):
+                            result.errors.append(
+                                f"{rel_nb} (cell {idx} output): machine-local absolute path detected: '{leaked}'"
+                            )
+
+        if not _TOP_HEADING_RE.search(_strip_fenced_code("\n".join(md_chunks))):
+            result.errors.append(
+                f"{rel_nb}: missing top-level '# ' markdown heading required by Jupyter Book"
+            )
+        if code_cell_count == 0:
+            result.errors.append(f"{rel_nb}: notebook has no code cells")
 
     result.stats["book_images_checked"] = checked_images
     result.stats["book_links_checked"] = checked_links

@@ -34,7 +34,10 @@ Click any badge to launch directly in Google Colab:
 | **Unified Annolid Train & Inference *(Recommended)*** | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/healthonrails/annolid/blob/main/docs/tutorials/Annolid_Colab_Train_and_Inference.ipynb) |
 | **YOLO Instance Segmentation** | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/healthonrails/annolid/blob/main/docs/tutorials/Annolid_Instance_Segmentation_on_YOLO_Tutorial.ipynb) |
 | **YOLO Pose Estimation** | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/healthonrails/annolid/blob/main/docs/tutorials/Annolid_Pose_Estimation_on_YOLO_Tutorial.ipynb) |
+| **YOLO + SAHI Sliced Inference** | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/healthonrails/annolid/blob/main/docs/tutorials/YOLO_SAHI_inference_for_ultralytics.ipynb) |
 | **Legacy Detectron2 Mask R-CNN** | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/healthonrails/annolid/blob/main/docs/tutorials/Annolid_on_Detectron2_Tutorial.ipynb) |
+
+Looking for **locally runnable** Python/Jupyter notebooks (no Colab GPU required) or example code recipes for historical notebooks? See [Example Code Recipes & Notebook Migration Guide](example_code_recipes.md).
 
 ## End-to-End Cloud Workflow
 

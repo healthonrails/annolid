@@ -113,7 +113,7 @@ Validate the contents:
 2. `data.yaml`: the `names` list mirrors your behavior codes; `kpt_shape` and `kpt_labels` reflect the keypoint layout detected from your annotations.
 3. Confirm the splits (train/val/test) contain the expected number of files.
 
-Once verified, follow the existing pose training tutorial (`docs/tutorials/Annolid_Pose_Estimation_on_YOLO11_Tutorial.ipynb`) or the IntegraPose workflows to fine-tune YOLO for simultaneous pose and behavior predictions.
+Once verified, follow the existing pose training tutorial (`docs/tutorials/Annolid_Pose_Estimation_on_YOLO_Tutorial.ipynb`) or the IntegraPose workflows to fine-tune YOLO for simultaneous pose and behavior predictions.
 
 ---
 

@@ -10,6 +10,7 @@ parts:
       - file: content/high_level_overview
       - file: content/how_to_install
       - file: content/quick_reference_cheatsheet
+      - file: content/example_code_recipes
       - file: content/troubleshooting_and_faq
 
   - caption: Prepare Videos & Annotate
@@ -63,6 +64,14 @@ parts:
       - file: content/prediction_review_agent
       - file: tutorials/Integrations_mcp_cloud_memory
       - file: content/Expert_mode_CLI_tools
+
+  - caption: Interactive Jupyter Notebooks
+    chapters:
+      - file: tutorials/Extract_frames_from_a_video
+      - file: tutorials/Annolid_post_processing_distances
+      - file: tutorials/Annolid_post_processing_fix_left_right_switch
+      - file: tutorials/Annolid_post_processing_masks_ious_and_areas
+      - file: tutorials/Digging_Analysis_tutorial
 
   - caption: Resources & Community
     chapters:

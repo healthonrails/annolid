@@ -64,4 +64,4 @@ The exported CSV contains `frame_number`, `instance_name_1`, `instance_name_2`, 
 **Converting pixels to millimeters or centimeters:** Measure a known arena edge (for example a `40 cm` box wall spanning `500 px` → `12.5 px/cm`), then divide pixel distances by `12.5` — or pass `--px-per-cm 12.5` (or `--calibration arena_cal.json`) directly to `annolid-run kinematics` and `annolid-run report`.
 ```
 
-Next: put Track QC, kinematics, zones, ethograms, IRR, and cohort stats together in [Track QC, Statistics & HTML5 Reports](Reporting_and_track_qc.md).
+Next: run this workflow interactively in the [Inter-Instance Distances & Kinematics notebook](Annolid_post_processing_distances.ipynb), or put Track QC, kinematics, zones, ethograms, IRR, and cohort stats together in [Track QC, Statistics & HTML5 Reports](Reporting_and_track_qc.md).

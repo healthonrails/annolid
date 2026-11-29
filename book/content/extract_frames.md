@@ -47,7 +47,7 @@ annolid-run sim2real sample \
 ```
 
 ```{tip}
-Looking for more details on video-first vs. frame-folder workflows? Visit the [Workflows Guide](https://annolid.com/portal/workflows/) on the Annolid Docs Portal.
+Want to run frame extraction interactively in Python? Open the runnable [Extract Frames from a Video notebook](../tutorials/Extract_frames_from_a_video.ipynb), or visit the [Workflows Guide](https://annolid.com/portal/workflows/) on the Annolid Docs Portal.
 ```
 
 Next: start annotating your first frame in [Labeling Instances, Keypoints & Zones](labelling_images.md).
