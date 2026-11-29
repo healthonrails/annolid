@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
+import platform
+import subprocess
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -54,25 +57,16 @@ def _decode_single_np(
     score_threshold: float = 0.25,
     min_present_keypoints: int = 1,
 ) -> List[List[Tuple[float, float, float]]]:
-    """Pure-NumPy decoder for ONNX Runtime single-animal outputs (zero PyTorch required!)."""
+    """Pure-NumPy Local-Window Peak Soft-Argmax decoder for single-animal outputs."""
     hm_logits = outputs["hm_logits"]
-    coords_dsnt = outputs["coords_dsnt"]
     simcc_x = outputs["simcc_x"]
     simcc_y = outputs["simcc_y"]
     vis_logits = outputs["vis_logits"]
 
     h_in, w_in = int(input_hw[0]), int(input_hw[1])
-    b, k = vis_logits.shape
-
-    px = _softmax_np(simcc_x, axis=-1)
-    py = _softmax_np(simcc_y, axis=-1)
-    xs_grid = np.arange(w_in, dtype=np.float32) + 0.5
-    ys_grid = np.arange(h_in, dtype=np.float32) + 0.5
-    sim_x = (px * xs_grid[None, None, :]).sum(axis=-1)
-    sim_y = (py * ys_grid[None, None, :]).sum(axis=-1)
-
-    fx = 0.6 * sim_x + 0.4 * coords_dsnt[:, :, 0]
-    fy = 0.6 * sim_y + 0.4 * coords_dsnt[:, :, 1]
+    b, k, hk, wk = hm_logits.shape
+    st_x = float(w_in) / float(max(1, wk))
+    st_y = float(h_in) / float(max(1, hk))
 
     hm_peak = _sigmoid_np(hm_logits.max(axis=(2, 3)))
     vis_prob = _sigmoid_np(vis_logits)
@@ -89,8 +83,45 @@ def _decode_single_np(
             score_val = float(sc[bi, ki])
             if score_val < float(score_threshold):
                 kps.append((float("nan"), float("nan"), score_val))
+                continue
+
+            hmap = hm_logits[bi, ki]
+            flat = int(np.argmax(hmap))
+            py, px = divmod(flat, wk)
+            y0, y1 = max(0, py - 2), min(hk - 1, py + 2)
+            x0, x1 = max(0, px - 2), min(wk - 1, px + 2)
+            patch = hmap[y0 : y1 + 1, x0 : x1 + 1]
+            p_exp = np.exp(patch - float(patch.max()))
+            p_w = p_exp / max(float(p_exp.sum()), 1e-12)
+            xs = np.arange(x0, x1 + 1, dtype=np.float32)
+            ys = np.arange(y0, y1 + 1, dtype=np.float32)
+            hx_px = (float((p_w * xs[None, :]).sum()) + 0.5) * st_x
+            hy_px = (float((p_w * ys[:, None]).sum()) + 0.5) * st_y
+
+            sx_row = simcc_x[bi, ki]
+            ix = int(np.argmax(sx_row))
+            ax0, ax1 = max(0, ix - 4), min(w_in - 1, ix + 4)
+            px1 = np.exp(sx_row[ax0 : ax1 + 1] - float(sx_row[ax0 : ax1 + 1].max()))
+            px1 /= max(float(px1.sum()), 1e-12)
+            simx = float(
+                (px1 * (np.arange(ax0, ax1 + 1, dtype=np.float32) + 0.5)).sum()
+            )
+
+            sy_row = simcc_y[bi, ki]
+            iy = int(np.argmax(sy_row))
+            ay0, ay1 = max(0, iy - 4), min(h_in - 1, iy + 4)
+            py1 = np.exp(sy_row[ay0 : ay1 + 1] - float(sy_row[ay0 : ay1 + 1].max()))
+            py1 /= max(float(py1.sum()), 1e-12)
+            simy = float(
+                (py1 * (np.arange(ay0, ay1 + 1, dtype=np.float32) + 0.5)).sum()
+            )
+
+            if math.hypot(simx - hx_px, simy - hy_px) <= 6.0:
+                fx = 0.5 * hx_px + 0.5 * simx
+                fy = 0.5 * hy_px + 0.5 * simy
             else:
-                kps.append((float(fx[bi, ki]), float(fy[bi, ki]), score_val))
+                fx, fy = hx_px, hy_px
+            kps.append((float(fx), float(fy), score_val))
         results.append(kps)
     return results
 
@@ -112,28 +143,33 @@ def _decode_multi_np(
     input_hw: Tuple[int, int],
     center_threshold: float = 0.35,
     kp_threshold: float = 0.20,
-    snap_radius_stride: float = 4.5,
+    snap_radius_px: float = 18.0,
     max_instances: int = 16,
-    nms_radius_px: float = 14.0,
+    nms_radius_px: float = 6.5,
 ) -> List[List[Dict[str, Any]]]:
-    """Pure-NumPy decoder for ONNX Runtime multi-animal outputs (zero PyTorch required!)."""
+    """Pure-NumPy decoder for Stride-4 CenterPose + Stride-2 Local Keypoint Snap."""
     center_hm = _sigmoid_np(outputs["center_logits"])
     c_off_np = outputs["center_offsets"]
     c_vis_np = _sigmoid_np(outputs["center_kp_vis"])
     kp_hm = _sigmoid_np(outputs["kp_logits"])
     k_off_np = outputs["kp_offsets"]
 
-    b, k, h4, w4 = kp_hm.shape
+    b, _1, hc, wc = center_hm.shape
+    _b, k, hk, wk = kp_hm.shape
     h_in, w_in = int(input_hw[0]), int(input_hw[1])
-    stride_x = float(w_in) / float(w4)
-    stride_y = float(h_in) / float(h4)
+    c_stride_x = float(w_in) / float(wc)
+    c_stride_y = float(h_in) / float(hc)
+    k_stride_x = float(w_in) / float(wk)
+    k_stride_y = float(h_in) / float(hk)
 
     c_peaks_np = (center_hm * (center_hm == _max_pool_3x3_np(center_hm)))[:, 0]
     k_peaks_np = kp_hm * (kp_hm == _max_pool_3x3_np(kp_hm))
 
-    batch_results: List[List[Dict[str, Any]]] = []
-    snap_r = max(1, int(math.ceil(float(snap_radius_stride))))
+    snap_rx = max(1, int(math.ceil(float(snap_radius_px) / max(k_stride_x, 1e-6))))
+    snap_ry = max(1, int(math.ceil(float(snap_radius_px) / max(k_stride_y, 1e-6))))
+    sigma_px = max(4.0, 0.45 * float(snap_radius_px))
 
+    batch_results: List[List[Dict[str, Any]]] = []
     for bi in range(b):
         c_map = c_peaks_np[bi]
         ys, xs = (c_map >= float(center_threshold)).nonzero()
@@ -145,6 +181,7 @@ def _decode_multi_np(
             range(len(ys)), key=lambda idx: float(c_map[ys[idx], xs[idx]]), reverse=True
         )
         kept_centers: List[Tuple[float, float]] = []
+        claimed_peaks: set[Tuple[int, int, int]] = set()
         instances: List[Dict[str, Any]] = []
 
         for idx in order:
@@ -153,8 +190,8 @@ def _decode_multi_np(
             cy_i = int(ys[idx])
             cx_i = int(xs[idx])
             c_score = float(c_map[cy_i, cx_i])
-            cx_px = (cx_i + 0.5) * stride_x
-            cy_px = (cy_i + 0.5) * stride_y
+            cx_px = (cx_i + 0.5) * c_stride_x
+            cy_px = (cy_i + 0.5) * c_stride_y
             if any(
                 math.hypot(cx_px - kx, cy_px - ky) < float(nms_radius_px)
                 for kx, ky in kept_centers
@@ -167,13 +204,15 @@ def _decode_multi_np(
                 dx_s = float(c_off_np[bi, 2 * ki, cy_i, cx_i])
                 dy_s = float(c_off_np[bi, 2 * ki + 1, cy_i, cx_i])
                 vis_p = float(c_vis_np[bi, ki, cy_i, cx_i])
-                rx = cx_i + dx_s
-                ry = cy_i + dy_s
+                rx_px = (cx_i + dx_s + 0.5) * c_stride_x
+                ry_px = (cy_i + dy_s + 0.5) * c_stride_y
 
-                x0 = max(0, int(math.floor(rx)) - snap_r)
-                x1 = min(w4 - 1, int(math.ceil(rx)) + snap_r)
-                y0 = max(0, int(math.floor(ry)) - snap_r)
-                y1 = min(h4 - 1, int(math.ceil(ry)) + snap_r)
+                rkx = rx_px / k_stride_x - 0.5
+                rky = ry_px / k_stride_y - 0.5
+                x0 = max(0, int(math.floor(rkx)) - snap_rx)
+                x1 = min(wk - 1, int(math.ceil(rkx)) + snap_rx)
+                y0 = max(0, int(math.floor(rky)) - snap_ry)
+                y1 = min(hk - 1, int(math.ceil(rky)) + snap_ry)
 
                 best_score = -1.0
                 best_xy: Optional[Tuple[int, int]] = None
@@ -184,14 +223,15 @@ def _decode_multi_np(
                     for pr, pc in zip(py_rel, px_rel):
                         gy = y0 + int(pr)
                         gx = x0 + int(pc)
-                        d_grid = math.hypot(gx - rx, gy - ry)
-                        if d_grid > float(snap_radius_stride):
+                        pk_px = (gx + 0.5) * k_stride_x
+                        pk_py = (gy + 0.5) * k_stride_y
+                        d_px = math.hypot(pk_px - rx_px, pk_py - ry_px)
+                        if d_px > float(snap_radius_px):
                             continue
                         hm_v = float(patch[pr, pc])
-                        aff = hm_v * math.exp(
-                            -0.5
-                            * (d_grid / max(1.0, 0.5 * float(snap_radius_stride))) ** 2
-                        )
+                        aff = hm_v * math.exp(-0.5 * (d_px / sigma_px) ** 2)
+                        if (ki, gx, gy) in claimed_peaks:
+                            aff *= 0.25
                         if aff > best_score:
                             best_score = aff
                             best_xy = (gx, gy)
@@ -199,17 +239,35 @@ def _decode_multi_np(
 
                 if best_xy is not None and best_raw_hm >= float(kp_threshold):
                     gx, gy = best_xy
+                    claimed_peaks.add((ki, gx, gy))
                     ox = float(k_off_np[bi, 2 * ki, gy, gx])
                     oy = float(k_off_np[bi, 2 * ki + 1, gy, gx])
-                    px_f = (gx + 0.5 + ox) * stride_x
-                    py_f = (gy + 0.5 + oy) * stride_y
+                    ly0, ly1 = max(0, gy - 1), min(hk - 1, gy + 1)
+                    lx0, lx1 = max(0, gx - 1), min(wk - 1, gx + 1)
+                    lp = kp_hm[bi, ki, ly0 : ly1 + 1, lx0 : lx1 + 1]
+                    lw = float(lp.sum())
+                    if lw > 1e-6:
+                        cx_loc = float(
+                            (
+                                lp * np.arange(lx0, lx1 + 1, dtype=np.float32)[None, :]
+                            ).sum()
+                            / lw
+                        )
+                        cy_loc = float(
+                            (
+                                lp * np.arange(ly0, ly1 + 1, dtype=np.float32)[:, None]
+                            ).sum()
+                            / lw
+                        )
+                    else:
+                        cx_loc, cy_loc = float(gx), float(gy)
+                    px_f = (0.5 * (gx + ox) + 0.5 * cx_loc + 0.5) * k_stride_x
+                    py_f = (0.5 * (gy + oy) + 0.5 * cy_loc + 0.5) * k_stride_y
                     kp_sc = float(math.sqrt(max(0.0, best_raw_hm * max(vis_p, 0.25))))
                     keypoints.append((px_f, py_f, kp_sc))
                     valid_count += 1
                 elif vis_p >= max(float(kp_threshold), 0.35):
-                    px_f = (rx + 0.5) * stride_x
-                    py_f = (ry + 0.5) * stride_y
-                    keypoints.append((px_f, py_f, float(vis_p * c_score)))
+                    keypoints.append((rx_px, ry_px, float(vis_p * c_score)))
                     valid_count += 1
                 else:
                     keypoints.append(
@@ -230,6 +288,26 @@ def _decode_multi_np(
     return batch_results
 
 
+def _optimal_ort_cpu_threads() -> int:
+    """Return optimal intra-op CPU thread count (uses Apple Silicon P-core count when available)."""
+    cpu_cnt = int(os.cpu_count() or 4)
+    if platform.system() == "Darwin":
+        try:
+            out = subprocess.check_output(
+                ["sysctl", "-n", "hw.perflevel0.physicalcpu"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+            ).strip()
+            pcores = int(out)
+            if pcores > 0:
+                return pcores
+        except Exception:
+            pass
+        return max(1, min(4, cpu_cnt // 2))
+    return max(1, min(8, cpu_cnt))
+
+
 class FastPosePredictor:
     """Unified high-speed predictor supporting fused PyTorch (.pt) and ONNX Runtime (.onnx)."""
 
@@ -239,6 +317,8 @@ class FastPosePredictor:
         *,
         backend: str = "auto",
         device: str = "auto",
+        ort_provider: str = "auto",
+        flip_tta: bool = False,
         score_threshold: float = 0.25,
         center_threshold: float = 0.35,
         kp_threshold: float = 0.20,
@@ -248,6 +328,7 @@ class FastPosePredictor:
         if not self.weights_path.is_file():
             raise FileNotFoundError(f"FastPose weights not found: {self.weights_path}")
 
+        self.flip_tta = bool(flip_tta)
         self.score_threshold = float(score_threshold)
         self.center_threshold = float(center_threshold)
         self.kp_threshold = float(kp_threshold)
@@ -263,6 +344,8 @@ class FastPosePredictor:
                 f"Unsupported backend {backend!r}; expected 'auto', 'torch', or 'onnx'."
             )
         self.backend = req_backend
+        self.ort_provider = str(ort_provider or "auto").strip().lower()
+        self.active_providers: Tuple[str, ...] = ()
 
         self._torch_model = None
         self._torch_device = None
@@ -270,11 +353,11 @@ class FastPosePredictor:
         self._ort_output_names: Tuple[str, ...] = ()
 
         if self.backend == "onnx":
-            self._init_onnx(device=device)
+            self._init_onnx(device=device, ort_provider=self.ort_provider)
         else:
             self._init_torch(device=device)
 
-    def _init_onnx(self, *, device: str) -> None:
+    def _init_onnx(self, *, device: str, ort_provider: str = "auto") -> None:
         import onnxruntime as ort
 
         meta_path = onnx_metadata_path_for(self.weights_path)
@@ -304,16 +387,31 @@ class FastPosePredictor:
 
         sess_opts = ort.SessionOptions()
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        sess_opts.intra_op_num_threads = _optimal_ort_cpu_threads()
+        sess_opts.inter_op_num_threads = 1
+        avail = set(ort.get_available_providers())
+        req_p = str(ort_provider or "auto").strip().lower()
+        dev_norm = str(device or "auto").strip().lower()
         providers = ["CPUExecutionProvider"]
-        if str(device or "auto").lower() != "cpu":
-            avail = set(ort.get_available_providers())
+        if req_p == "cpu" or dev_norm == "cpu":
+            providers = ["CPUExecutionProvider"]
+        elif req_p == "coreml":
+            if "CoreMLExecutionProvider" in avail:
+                providers = ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+        elif req_p == "cuda":
             if "CUDAExecutionProvider" in avail:
+                providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        else:
+            if "CUDAExecutionProvider" in avail and dev_norm != "mps":
                 providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
         self._ort_session = ort.InferenceSession(
             str(self.weights_path), sess_options=sess_opts, providers=providers
         )
+        self.active_providers = tuple(self._ort_session.get_providers())
 
     def _init_torch(self, *, device: str) -> None:
+        import torch
+
         from annolid.pose.model import FastPoseConfig, FastPoseNet
         from annolid.pose.trainer import resolve_torch_device
         from annolid.utils.safe_torch_load import safe_torch_load
@@ -337,7 +435,75 @@ class FastPosePredictor:
         model = FastPoseNet(cfg)
         model.load_state_dict(payload["model_state"])
         model.fuse_for_inference()
-        self._torch_model = model.to(self._torch_device).eval()
+        self._use_channels_last = self._torch_device.type == "cpu"
+        if self._use_channels_last:
+            self._torch_model = model.to(
+                self._torch_device, memory_format=torch.channels_last
+            ).eval()
+        else:
+            self._torch_model = model.to(self._torch_device).eval()
+
+    def _sync_backend(self) -> None:
+        if self.backend != "torch" or self._torch_device is None:
+            return
+        from annolid.pose.trainer import sync_torch_device
+
+        sync_torch_device(self._torch_device)
+
+    def _blend_flip_tta(
+        self, x_np: np.ndarray, orig_outputs: Dict[str, np.ndarray]
+    ) -> Dict[str, np.ndarray]:
+        """Symmetry-safe horizontal-flip Test-Time Augmentation averaging logits/offsets."""
+        x_flip = np.ascontiguousarray(x_np[:, :, :, ::-1])
+        flip_out = self._forward_numpy_batch(x_flip)
+
+        k = len(self.keypoint_names)
+        kp_to_idx = {n: i for i, n in enumerate(self.keypoint_names)}
+        perm = list(range(k))
+        for left_n, right_n in (
+            self.schema.symmetry_pairs
+            or PoseSchema.infer_symmetry_pairs(self.keypoint_names)
+        ):
+            li = kp_to_idx.get(left_n)
+            ri = kp_to_idx.get(right_n)
+            if li is not None and ri is not None:
+                perm[li] = ri
+                perm[ri] = li
+
+        out = dict(orig_outputs)
+        if self.mode == "single":
+            hm_f = flip_out["hm_logits"][:, perm, :, ::-1]
+            sx_f = flip_out["simcc_x"][:, perm, ::-1]
+            sy_f = flip_out["simcc_y"][:, perm, :]
+            vis_f = flip_out["vis_logits"][:, perm]
+            out["hm_logits"] = 0.5 * (orig_outputs["hm_logits"] + hm_f)
+            out["simcc_x"] = 0.5 * (orig_outputs["simcc_x"] + sx_f)
+            out["simcc_y"] = 0.5 * (orig_outputs["simcc_y"] + sy_f)
+            out["vis_logits"] = 0.5 * (orig_outputs["vis_logits"] + vis_f)
+        else:
+            c_hm_f = flip_out["center_logits"][:, :, :, ::-1]
+            c_vis_f = flip_out["center_kp_vis"][:, perm, :, ::-1]
+            k_hm_f = flip_out["kp_logits"][:, perm, :, ::-1]
+
+            # Swap (x, y) channel pairs & negate dx on flipped offsets.
+            b, _2k, hc, wc = orig_outputs["center_offsets"].shape
+            c_off_f = flip_out["center_offsets"][:, :, :, ::-1].reshape(b, k, 2, hc, wc)
+            c_off_f = c_off_f[:, perm].copy()
+            c_off_f[:, :, 0] = -c_off_f[:, :, 0]
+            c_off_f = c_off_f.reshape(b, 2 * k, hc, wc)
+
+            _b, _2k2, hk, wk = orig_outputs["kp_offsets"].shape
+            k_off_f = flip_out["kp_offsets"][:, :, :, ::-1].reshape(b, k, 2, hk, wk)
+            k_off_f = k_off_f[:, perm].copy()
+            k_off_f[:, :, 0] = -k_off_f[:, :, 0]
+            k_off_f = k_off_f.reshape(b, 2 * k, hk, wk)
+
+            out["center_logits"] = 0.5 * (orig_outputs["center_logits"] + c_hm_f)
+            out["center_offsets"] = 0.5 * (orig_outputs["center_offsets"] + c_off_f)
+            out["center_kp_vis"] = 0.5 * (orig_outputs["center_kp_vis"] + c_vis_f)
+            out["kp_logits"] = 0.5 * (orig_outputs["kp_logits"] + k_hm_f)
+            out["kp_offsets"] = 0.5 * (orig_outputs["kp_offsets"] + k_off_f)
+        return out
 
     def _forward_numpy_batch(self, x_np: np.ndarray) -> Dict[str, np.ndarray]:
         if self.backend == "onnx":
@@ -352,7 +518,11 @@ class FastPosePredictor:
 
         assert self._torch_model is not None and self._torch_device is not None
         with torch.inference_mode():
-            x_t = torch.from_numpy(x_np).to(self._torch_device)
+            x_t = torch.from_numpy(x_np)
+            if getattr(self, "_use_channels_last", False):
+                x_t = x_t.to(self._torch_device, memory_format=torch.channels_last)
+            else:
+                x_t = x_t.to(self._torch_device)
             out_t = self._torch_model(x_t)
             return {k: v.detach().cpu().numpy() for k, v in out_t.items()}
 
@@ -375,6 +545,8 @@ class FastPosePredictor:
 
         x_np = np.stack(tensors, axis=0).astype(np.float32, copy=False)
         outputs = self._forward_numpy_batch(x_np)
+        if self.flip_tta:
+            outputs = self._blend_flip_tta(x_np, outputs)
 
         batch_instances: List[List[PoseInstance]] = []
         if self.mode == "single":
@@ -487,12 +659,14 @@ class FastPosePredictor:
         # Warmup 1 step for accurate latency measurement.
         if rgbs:
             _ = self.predict_batch_rgb(rgbs[:1])
+        self._sync_backend()
 
         bs = max(1, int(batch_size))
         all_preds: List[List[PoseInstance]] = []
         t0 = time.perf_counter()
         for start in range(0, len(rgbs), bs):
             all_preds.extend(self.predict_batch_rgb(rgbs[start : start + bs]))
+        self._sync_backend()
         elapsed = max(1e-9, time.perf_counter() - t0)
 
         frames: List[PoseFrame] = []
@@ -617,6 +791,7 @@ class FastPosePredictor:
         *,
         batch_size: int = 8,
         max_frames: Optional[int] = None,
+        temporal_smooth: bool = False,
     ) -> Dict[str, Any]:
         """Run batched inference on a video and write per-frame LabelMe JSONs."""
         vpath = Path(video_path).expanduser().resolve()
@@ -630,10 +805,14 @@ class FastPosePredictor:
         if not cap.isOpened():
             raise RuntimeError(f"Unable to open video: {vpath}")
 
+        vid_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        if not math.isfinite(vid_fps) or vid_fps <= 0.0:
+            vid_fps = 30.0
         stem = vpath.stem
         bs = max(1, int(batch_size))
         buf_rgb: List[np.ndarray] = []
         buf_idx: List[int] = []
+        collected_frames: List[PoseFrame] = []
         total_frames = 0
         t0 = time.perf_counter()
 
@@ -642,13 +821,25 @@ class FastPosePredictor:
                 return
             preds = self.predict_batch_rgb(buf_rgb)
             for f_i, rgb, insts in zip(buf_idx, buf_rgb, preds):
-                self._write_labelme_frame(
-                    out_dir / f"{stem}_{f_i:09d}.json",
-                    image_name=f"{stem}_{f_i:09d}.png",
-                    width=int(rgb.shape[1]),
-                    height=int(rgb.shape[0]),
-                    instances=insts,
-                )
+                if temporal_smooth:
+                    collected_frames.append(
+                        PoseFrame(
+                            frame_index=int(f_i),
+                            instances=insts,
+                            image_path=f"{stem}_{f_i:09d}.png",
+                            image_width=int(rgb.shape[1]),
+                            image_height=int(rgb.shape[0]),
+                            video_name=stem,
+                        )
+                    )
+                else:
+                    self._write_labelme_frame(
+                        out_dir / f"{stem}_{f_i:09d}.json",
+                        image_name=f"{stem}_{f_i:09d}.png",
+                        width=int(rgb.shape[1]),
+                        height=int(rgb.shape[0]),
+                        instances=insts,
+                    )
             buf_rgb.clear()
             buf_idx.clear()
 
@@ -670,12 +861,34 @@ class FastPosePredictor:
         finally:
             cap.release()
 
+        if temporal_smooth and collected_frames:
+            from annolid.pose.temporal import smooth_pose_dataset_temporal
+
+            raw_ds = PoseDataset(
+                frames=collected_frames,
+                keypoints=list(self.keypoint_names),
+                edges=list(self.schema.base_edges()),
+                symmetry_pairs=list(self.schema.symmetry_pairs),
+                multi_animal=(self.mode == "multi"),
+                source_format="fastpose_video",
+            )
+            sm_ds = smooth_pose_dataset_temporal(raw_ds, fps=vid_fps)
+            for fr in sm_ds.frames:
+                self._write_labelme_frame(
+                    out_dir / f"{stem}_{int(fr.frame_index):09d}.json",
+                    image_name=f"{stem}_{int(fr.frame_index):09d}.png",
+                    width=int(fr.image_width or 0),
+                    height=int(fr.image_height or 0),
+                    instances=fr.instances,
+                )
+
         elapsed = max(1e-9, time.perf_counter() - t0)
         return {
             "video_path": str(vpath),
             "output_dir": str(out_dir),
             "frames_processed": total_frames,
             "backend": self.backend,
+            "temporal_smooth": bool(temporal_smooth),
             "total_seconds": float(elapsed),
             "ms_per_frame": float(1000.0 * elapsed / max(1, total_frames)),
             "fps": float(total_frames / elapsed),

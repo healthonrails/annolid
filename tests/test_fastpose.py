@@ -13,13 +13,22 @@ import torch
 from annolid.pose.benchmark import format_benchmark_markdown, run_pose_benchmark
 from annolid.pose.dataset import (
     PoseAugmentConfig,
+    PoseSample,
+    adapt_augment_config_for_samples,
     augment_pose_sample,
     build_multi_targets,
     build_single_targets,
     load_pose_samples,
+    load_video_pose_samples,
+    recommend_input_size,
     split_pose_samples,
+    split_pose_samples_temporal,
 )
-from annolid.pose.export import export_fastpose_onnx, onnx_metadata_path_for
+from annolid.pose.export import (
+    export_fastpose_onnx,
+    onnx_metadata_path_for,
+    quantize_fastpose_onnx_int8,
+)
 from annolid.pose.losses import FastPoseLoss
 from annolid.pose.model import (
     FastPoseConfig,
@@ -31,6 +40,11 @@ from annolid.pose.predictor import FastPosePredictor
 from annolid.pose.synthetic import (
     SyntheticPoseDatasetSpec,
     generate_synthetic_pose_dataset,
+)
+from annolid.pose.temporal import (
+    evaluate_pose_tracking_vs_csv,
+    link_pose_tracks_hungarian,
+    smooth_pose_dataset_temporal,
 )
 
 
@@ -93,10 +107,18 @@ def test_fastpose_losses_and_symmetry_augmentation() -> None:
     )
     neg_kps = np.zeros((0, 4, 3), dtype=np.float32)
     t_pos = build_single_targets(
-        pos_kps, input_hw=(128, 128), stride=4, num_keypoints=4
+        pos_kps,
+        input_hw=(128, 128),
+        stride=4,
+        kp_stride=cfg_s.kp_stride,
+        num_keypoints=4,
     )
     t_neg = build_single_targets(
-        neg_kps, input_hw=(128, 128), stride=4, num_keypoints=4
+        neg_kps,
+        input_hw=(128, 128),
+        stride=4,
+        kp_stride=cfg_s.kp_stride,
+        num_keypoints=4,
     )
     targets_s = {k: torch.stack([t_pos[k], t_neg[k]], dim=0) for k in t_pos}
     loss_s, _ = crit_s(m_s(torch.randn(2, 3, 128, 128)), targets_s)
@@ -116,10 +138,18 @@ def test_fastpose_losses_and_symmetry_augmentation() -> None:
         mode="multi", skeleton_edges=cfg_m.skeleton_edges, input_hw=(128, 128)
     )
     tm_pos = build_multi_targets(
-        pos_kps, input_hw=(128, 128), stride=4, num_keypoints=4
+        pos_kps,
+        input_hw=(128, 128),
+        stride=4,
+        kp_stride=cfg_m.kp_stride,
+        num_keypoints=4,
     )
     tm_neg = build_multi_targets(
-        neg_kps, input_hw=(128, 128), stride=4, num_keypoints=4
+        neg_kps,
+        input_hw=(128, 128),
+        stride=4,
+        kp_stride=cfg_m.kp_stride,
+        num_keypoints=4,
     )
     targets_m = {k: torch.stack([tm_pos[k], tm_neg[k]], dim=0) for k in tm_pos}
     loss_m, _ = crit_m(m_m(torch.randn(2, 3, 128, 128)), targets_m)
@@ -294,3 +324,282 @@ def test_fastpose_multi_animal_and_benchmark_smoke(tmp_path: Path) -> None:
     assert re_onnx.is_file()
     pred = FastPosePredictor(re_onnx, backend="onnx", device="cpu")
     assert pred.mode == "multi"
+
+
+def test_fastpose_v2_resnet18_fusion_rectangular_and_flip_tta(tmp_path: Path) -> None:
+    torch.manual_seed(13)
+    cfg = FastPoseConfig(
+        num_keypoints=7,
+        mode="multi",
+        variant="nano",
+        input_size=(128, 192),
+        keypoint_names=(
+            "nose",
+            "left_ear",
+            "right_ear",
+            "neck",
+            "left_hip",
+            "right_hip",
+            "tail_base",
+        ),
+        skeleton_edges=((0, 3), (3, 6)),
+        symmetry_pairs=((1, 2), (4, 5)),
+        backbone="resnet18",
+        pretrained=False,
+    )
+    model = FastPoseNet(cfg).train()
+    _ = model(torch.randn(2, 3, 128, 192))
+    model.eval()
+
+    x = torch.randn(1, 3, 128, 192)
+    with torch.inference_mode():
+        before = {k: v.clone() for k, v in model(x).items()}
+        model.fuse_for_inference()
+        after = model(x)
+    for k in before:
+        assert float((before[k] - after[k]).abs().max().item()) < 1e-4
+    # Stride-2 keypoint heatmap vs stride-4 center heatmap on rectangular 128x192 input.
+    assert after["center_logits"].shape == (1, 1, 32, 48)
+    assert after["kp_logits"].shape == (1, 7, 64, 96)
+
+    # Save unfused model and verify flip_tta predictor works cleanly on CPU.
+    model_raw = FastPoseNet(cfg).eval()
+    ckpt = tmp_path / "r18_multi.pt"
+    torch.save(
+        {
+            "format": "annolid_fastpose_v2",
+            "config": cfg.to_dict(),
+            "schema": {"version": "1.0", "keypoints": list(cfg.keypoint_names)},
+            "model_state": model_raw.state_dict(),
+        },
+        ckpt,
+    )
+    pred_tta = FastPosePredictor(
+        ckpt, backend="torch", device="cpu", flip_tta=True, center_threshold=0.0
+    )
+    img = np.full((180, 320, 3), 120, dtype=np.uint8)
+    insts = pred_tta.predict_image(img)
+    assert isinstance(insts, list)
+
+
+def test_video_direct_loading_temporal_split_and_auto_orient(tmp_path: Path) -> None:
+    # 1. Aspect-preserving rectangular input size recommendations.
+    assert recommend_input_size((570, 1024), target_long_side=320) == (192, 320)
+    assert recommend_input_size((570, 1024), target_long_side=384) == (224, 384)
+    assert recommend_input_size((192, 192), target_long_side=256) == (192, 192)
+    assert recommend_input_size((230, 280), target_long_side=256) == (224, 256)
+
+    # 2. Create tiny synthetic video + insect 3-tagma NDJSON + silhouette NDJSON + tracking CSV.
+    vid_path = tmp_path / "demo_fly.mp4"
+    writer = cv2.VideoWriter(
+        str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (160, 128)
+    )
+    assert writer.isOpened()
+    for _ in range(12):
+        writer.write(np.full((128, 160, 3), 100, dtype=np.uint8))
+    writer.release()
+
+    ann_dir = tmp_path / "demo_fly"
+    ann_dir.mkdir()
+    ndjson_path = ann_dir / "demo_fly_annotations.ndjson"
+    lines = []
+    for f_i in range(12):
+        dx = float(f_i) * 1.5
+        rec = {
+            "frame": f_i,
+            "imagePath": f"demo_fly_{f_i:09d}.png",
+            "imageWidth": 160,
+            "imageHeight": 128,
+            "shapes": [
+                {
+                    "label": "head",
+                    "shape_type": "polygon",
+                    "points": [
+                        [105 + dx, 54],
+                        [122 + dx, 54],
+                        [122 + dx, 72],
+                        [105 + dx, 72],
+                    ],
+                },
+                {
+                    "label": "thorax",
+                    "shape_type": "polygon",
+                    "points": [
+                        [76 + dx, 52],
+                        [104 + dx, 52],
+                        [104 + dx, 74],
+                        [76 + dx, 74],
+                    ],
+                },
+                {
+                    "label": "abdomen",
+                    "shape_type": "polygon",
+                    "points": [
+                        [40 + dx, 56],
+                        [75 + dx, 56],
+                        [75 + dx, 70],
+                        [40 + dx, 70],
+                    ],
+                },
+            ],
+        }
+        lines.append(json.dumps(rec))
+    ndjson_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    samples, schema, gt_ds = load_video_pose_samples(vid_path, max_samples=12)
+    assert len(samples) == 12
+    assert len(gt_ds.frames) == 12
+    assert schema.keypoints == [
+        "head_tip",
+        "neck_joint",
+        "thorax_center",
+        "thorax_abdomen_joint",
+        "abdomen_tip",
+    ]
+    assert samples[0].image_rgb is not None
+    assert samples[0].image_rgb.shape == (128, 160, 3)
+
+    # Strict temporal split preserves chronological separation with a dropped gap.
+    tr, va = split_pose_samples_temporal(samples, val_fraction=0.25, gap_fraction=0.1)
+    assert tr and va
+    assert tr[-1].frame_index < va[0].frame_index
+
+    # Orientation-adaptive augmentation detects consistent tethered heading (vflip disabled!).
+    adapted = adapt_augment_config_for_samples(tr, PoseAugmentConfig())
+    assert adapted.vflip_prob == 0.0
+    assert adapted.rotation_deg <= 40.0
+
+    # Wide 360-deg headings keep full top-down augmentation.
+    rot_samples = []
+    for i in range(16):
+        ang = 2.0 * np.pi * i / 16.0
+        kps = np.array(
+            [[[80 + 25 * np.cos(ang), 80 + 25 * np.sin(ang), 2.0], [80.0, 80.0, 2.0]]],
+            dtype=np.float32,
+        )
+        rot_samples.append(
+            PoseSample(image_path=None, frame_index=i, keypoints_xyv=kps)
+        )
+    kept = adapt_augment_config_for_samples(rot_samples, PoseAugmentConfig())
+    assert kept.rotation_deg == 180.0
+    assert kept.vflip_prob == 0.5
+
+
+def test_temporal_hungarian_linking_flip_guard_and_csv_eval(tmp_path: Path) -> None:
+    from annolid.annotation.pose_interop.model import (
+        PoseDataset,
+        PoseFrame,
+        PoseInstance,
+        PosePoint,
+    )
+
+    # Build 6 consecutive frames of a mouse moving right, with an artificial 1-frame 180-deg flip at frame 3!
+    frames = []
+    csv_lines = ["frame_number,cx,cy,instance_name"]
+    for f_i in range(6):
+        cx = 50.0 + f_i * 5.0
+        cy = 60.0
+        csv_lines.append(f"{f_i},{cx},{cy},mouse")
+        if f_i == 3:
+            # Isolated 180-degree head<->tail flip!
+            nose = PosePoint(x=cx - 15.0, y=cy, visibility=2, score=0.9)
+            tail = PosePoint(x=cx + 15.0, y=cy, visibility=2, score=0.9)
+        else:
+            nose = PosePoint(x=cx + 15.0, y=cy, visibility=2, score=0.9)
+            tail = PosePoint(x=cx - 15.0, y=cy, visibility=2, score=0.9)
+        frames.append(
+            PoseFrame(
+                frame_index=f_i,
+                instances=[
+                    PoseInstance(
+                        instance_name="m",
+                        keypoints={"nose": nose, "tail_base": tail},
+                        track_id=None,
+                        score=0.9,
+                        is_predicted=True,
+                    )
+                ],
+            )
+        )
+    ds = PoseDataset(frames=frames, keypoints=["nose", "tail_base"])
+    linked = link_pose_tracks_hungarian(ds)
+    tids = [fr.instances[0].track_id for fr in linked.frames]
+    assert len(set(tids)) == 1
+
+    sm = smooth_pose_dataset_temporal(ds, fps=25.0, guard_180_flip=True)
+    # Frame 3 nose must now be ahead of tail_base again (180-deg flip fixed!).
+    f3 = sm.frames[3].instances[0]
+    assert f3.keypoints["nose"].x > f3.keypoints["tail_base"].x
+
+    csv_path = tmp_path / "tracking.csv"
+    csv_path.write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+    ev = evaluate_pose_tracking_vs_csv(sm, csv_path, instance_filter=["mouse"])
+    assert ev["frames_evaluated"] == 6
+    assert ev["detection_recall"] == 1.0
+    assert ev["id_switches"] == 0
+    assert ev["centroid_p50_px"] < 2.0
+
+
+@pytest.mark.parametrize("backbone", ["shufflenet_v2", "mobilenet_v3_small"])
+def test_cpu_optimized_backbones_fusion_and_int8_onnx_export(
+    backbone: str, tmp_path: Path
+) -> None:
+    torch.manual_seed(21)
+    cfg = FastPoseConfig(
+        num_keypoints=5,
+        mode="single",
+        variant="nano",
+        input_size=(128, 128),
+        keypoint_names=("head_tip", "neck", "thorax", "joint", "abdomen_tip"),
+        skeleton_edges=((0, 1), (1, 2), (2, 3), (3, 4)),
+        backbone=backbone,
+        pretrained=False,
+    )
+    model = FastPoseNet(cfg).train()
+    _ = model(torch.randn(2, 3, 128, 128))
+    model.eval()
+
+    x = torch.randn(1, 3, 128, 128)
+    with torch.inference_mode():
+        before = {k: v.clone() for k, v in model(x).items()}
+        model.fuse_for_inference()
+        after = model(x)
+    for k in before:
+        assert float((before[k] - after[k]).abs().max().item()) < 1e-4
+
+    # Export fused ONNX + INT8 QDQ ONNX and run CPU predictor cleanly.
+    raw = FastPoseNet(cfg).eval()
+    ckpt = tmp_path / f"{backbone}.pt"
+    onnx_fp32 = tmp_path / f"{backbone}.onnx"
+    torch.save(
+        {
+            "format": "annolid_fastpose_v2",
+            "config": cfg.to_dict(),
+            "schema": {"version": "1.0", "keypoints": list(cfg.keypoint_names)},
+            "model_state": raw.state_dict(),
+        },
+        ckpt,
+    )
+    export_fastpose_onnx(ckpt, onnx_fp32)
+    pred_cpu = FastPosePredictor(
+        ckpt, backend="torch", device="cpu", score_threshold=0.0
+    )
+    assert getattr(pred_cpu, "_use_channels_last", False) is True
+    img = np.full((128, 128, 3), 110, dtype=np.uint8)
+    assert len(pred_cpu.predict_image(img)) == 1
+
+    if backbone == "shufflenet_v2":
+        int8_p = quantize_fastpose_onnx_int8(
+            onnx_fp32,
+            calibration_images_rgb=[img, np.full((128, 128, 3), 140, dtype=np.uint8)],
+        )
+        assert int8_p.is_file()
+        assert onnx_metadata_path_for(int8_p).is_file()
+        pred_i8 = FastPosePredictor(
+            int8_p,
+            backend="onnx",
+            device="cpu",
+            ort_provider="cpu",
+            score_threshold=0.0,
+        )
+        assert len(pred_i8.predict_image(img)) == 1

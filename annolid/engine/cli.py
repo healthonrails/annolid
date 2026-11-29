@@ -1577,29 +1577,68 @@ def _cmd_pose_qc(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_input_size_arg(raw: object) -> Optional[tuple[int, int]]:
+    text = str(raw or "256").strip().lower()
+    if text in ("auto", ""):
+        return None
+    if "x" in text:
+        parts = text.split("x", 1)
+        h = max(64, (int(parts[0]) // 16) * 16)
+        w = max(64, (int(parts[1]) // 16) * 16)
+        return (h, w)
+    sz = max(64, (int(text) // 16) * 16)
+    return (sz, sz)
+
+
 def _cmd_benchmark_pose(args: argparse.Namespace) -> int:
     from annolid.pose.benchmark import (
+        RealVideoBenchmarkSpec,
         format_benchmark_markdown,
         run_pose_benchmark,
+        run_real_video_benchmark,
     )
 
-    sz = max(64, (int(args.input_size) // 16) * 16)
     variants = tuple(
         v.strip() for v in str(args.variants or "nano,small").split(",") if v.strip()
     )
-    report = run_pose_benchmark(
-        args.output_dir,
-        preset=str(args.preset or "all"),
-        num_frames=int(args.num_frames),
-        image_size=(sz, sz),
-        epochs=int(args.epochs),
-        batch_size=int(args.batch_size),
-        variants=variants,
-        sleap_base_filters=int(getattr(args, "sleap_filters", 24)),
-        device=str(args.device or "cpu"),
-        seed=int(args.seed),
-        verbose=not bool(getattr(args, "json", False)),
-    )
+    in_size = _parse_input_size_arg(getattr(args, "input_size", "256"))
+    video_path = getattr(args, "video", None)
+    if video_path:
+        vpath = Path(video_path).expanduser().resolve()
+        spec = RealVideoBenchmarkSpec(
+            name=vpath.stem,
+            video_path=str(vpath),
+            annotation_source=getattr(args, "annotations", None),
+            tracking_csv=getattr(args, "tracking_csv", None),
+            input_size=in_size,
+            max_samples=int(getattr(args, "max_samples", 480)),
+        )
+        report = run_real_video_benchmark(
+            [spec],
+            args.output_dir,
+            epochs=int(args.epochs),
+            batch_size=int(args.batch_size),
+            variants=variants,
+            sleap_base_filters=int(getattr(args, "sleap_filters", 24)),
+            device=str(args.device or "auto"),
+            seed=int(args.seed),
+            verbose=not bool(getattr(args, "json", False)),
+        )
+    else:
+        sz_hw = in_size or (256, 256)
+        report = run_pose_benchmark(
+            args.output_dir,
+            preset=str(args.preset or "all"),
+            num_frames=int(args.num_frames),
+            image_size=sz_hw,
+            epochs=int(args.epochs),
+            batch_size=int(args.batch_size),
+            variants=variants,
+            sleap_base_filters=int(getattr(args, "sleap_filters", 24)),
+            device=str(args.device or "cpu"),
+            seed=int(args.seed),
+            verbose=not bool(getattr(args, "json", False)),
+        )
     if bool(getattr(args, "json", False)):
         print(json.dumps(report.to_dict(), indent=2))
     else:
@@ -6020,19 +6059,40 @@ def _build_root_parser() -> argparse.ArgumentParser:
 
     bench_pose_p = sub.add_parser(
         "benchmark-pose",
-        help="Benchmark Annolid FastPose (PyTorch & ONNX Runtime) vs SLEAP-UNet baselines on generated synthetic datasets.",
+        help="Benchmark Annolid FastPose (PyTorch & ONNX Runtime) vs SLEAP-UNet baselines on synthetic or real annotated videos.",
     )
     bench_pose_p.add_argument(
         "--output-dir",
         "-o",
         required=True,
-        help="Output directory for generated datasets, trained models, and benchmark_report.{md,json,csv}.",
+        help="Output directory for trained models and benchmark_report.{md,json,csv}.",
+    )
+    bench_pose_p.add_argument(
+        "--video",
+        default=None,
+        help="Optional real video path (.mp4/.avi) to benchmark with strict temporal train/val split.",
+    )
+    bench_pose_p.add_argument(
+        "--annotations",
+        default=None,
+        help="Optional LabelMe JSON directory or *_annotations.ndjson path (auto-discovered beside --video if omitted).",
+    )
+    bench_pose_p.add_argument(
+        "--tracking-csv",
+        default=None,
+        help="Optional Annolid tracking CSV used for velocity-anchored silhouette heading disambiguation.",
+    )
+    bench_pose_p.add_argument(
+        "--max-samples",
+        type=int,
+        default=480,
+        help="Maximum uniformly sampled frames to load from --video (default: 480).",
     )
     bench_pose_p.add_argument(
         "--preset",
         choices=("single_mouse", "multi_mouse", "all"),
         default="all",
-        help="Benchmark scenario preset (default: all).",
+        help="Synthetic benchmark scenario preset when --video is omitted (default: all).",
     )
     bench_pose_p.add_argument(
         "--num-frames",
@@ -6042,9 +6102,9 @@ def _build_root_parser() -> argparse.ArgumentParser:
     )
     bench_pose_p.add_argument(
         "--input-size",
-        type=int,
-        default=256,
-        help="Square image & model input resolution (default: 256).",
+        type=str,
+        default="auto",
+        help="Model input resolution: 'auto', integer (e.g. '256'), or 'HxW' (e.g. '224x384').",
     )
     bench_pose_p.add_argument(
         "--epochs",

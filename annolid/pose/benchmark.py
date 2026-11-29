@@ -23,7 +23,10 @@ from annolid.pose.baselines import (
 from annolid.pose.dataset import (
     PoseSample,
     load_pose_samples,
+    load_video_pose_samples,
+    recommend_input_size,
     split_pose_samples,
+    split_pose_samples_temporal,
 )
 from annolid.pose.predictor import FastPosePredictor
 from annolid.pose.synthetic import (
@@ -37,7 +40,9 @@ from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
 __all__ = [
     "PoseBenchmarkEntry",
     "PoseBenchmarkReport",
+    "RealVideoBenchmarkSpec",
     "run_pose_benchmark",
+    "run_real_video_benchmark",
     "format_benchmark_markdown",
     "write_benchmark_report",
 ]
@@ -68,12 +73,13 @@ class PoseBenchmarkEntry:
     keypoint_f1: float
     swap_rate: Optional[float]
     neg_fp_rate: Optional[float]
+    per_keypoint_rmse: Tuple[Tuple[str, float], ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         def _r(v: Optional[float], n: int = 4) -> Optional[float]:
             return None if v is None else round(float(v), n)
 
-        return {
+        d = {
             "scenario": self.scenario,
             "model_name": self.model_name,
             "backend": self.backend,
@@ -96,6 +102,28 @@ class PoseBenchmarkEntry:
             "swap_rate": _r(self.swap_rate, 4),
             "neg_fp_rate": _r(self.neg_fp_rate, 4),
         }
+        if self.per_keypoint_rmse:
+            d["per_keypoint_rmse"] = {
+                k: round(float(v), 3) for k, v in self.per_keypoint_rmse
+            }
+        return d
+
+
+@dataclass(frozen=True)
+class RealVideoBenchmarkSpec:
+    """One real video dataset specification for temporal-split pose benchmarking."""
+
+    name: str
+    video_path: str
+    annotation_source: Optional[str] = None
+    tracking_csv: Optional[str] = None
+    input_size: Optional[Tuple[int, int]] = None  # None = auto aspect-preserving
+    target_long_side: int = 256
+    max_samples: int = 480
+    min_frame_index: Optional[int] = None
+    max_frame_index: Optional[int] = None
+    val_fraction: float = 0.25
+    gap_fraction: float = 0.05
 
 
 @dataclass(frozen=True)
@@ -172,6 +200,11 @@ def _entry_from_eval(
         pck_thresholds_px=(2.0, 4.0, 8.0),
     )
     neg_fp = _negative_fp_rate(pred_ds, val_samples)
+    per_kp_rmse = tuple(
+        (str(m.keypoint), float(m.rmse_px))
+        for m in ev.per_keypoint
+        if m.rmse_px is not None
+    )
     return PoseBenchmarkEntry(
         scenario=scenario,
         model_name=model_name,
@@ -194,6 +227,7 @@ def _entry_from_eval(
         keypoint_f1=ev.keypoint_f1,
         swap_rate=ev.swap_rate,
         neg_fp_rate=neg_fp,
+        per_keypoint_rmse=per_kp_rmse,
     )
 
 
@@ -407,6 +441,273 @@ def run_pose_benchmark(
     return report
 
 
+def _fmt_px(val: Optional[float]) -> str:
+    return "n/a" if val is None else f"{val:.2f}px"
+
+
+def run_real_video_benchmark(
+    specs: Sequence[RealVideoBenchmarkSpec],
+    output_dir: str | Path,
+    *,
+    epochs: int = 35,
+    batch_size: int = 16,
+    variants: Sequence[str] = ("nano", "small"),
+    fastpose_models: Optional[Sequence[Tuple[str, str, str, bool]]] = None,
+    sleap_base_filters: int = 24,
+    include_sleap: bool = True,
+    benchmark_coreml: bool = True,
+    device: str = "auto",
+    seed: int = 42,
+    verbose: bool = True,
+) -> PoseBenchmarkReport:
+    """Benchmark FastPose vs SLEAP-UNet on real annotated videos with strict temporal splits."""
+    out_dir = Path(output_dir).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    entries: List[PoseBenchmarkEntry] = []
+
+    has_coreml = False
+    if benchmark_coreml:
+        try:
+            import onnxruntime as ort
+
+            has_coreml = "CoreMLExecutionProvider" in set(ort.get_available_providers())
+        except Exception:
+            has_coreml = False
+
+    for spec in specs:
+        sc_dir = out_dir / spec.name
+        samples, schema, gt_full = load_video_pose_samples(
+            spec.video_path,
+            spec.annotation_source,
+            tracking_csv=spec.tracking_csv,
+            max_samples=int(spec.max_samples),
+            min_frame_index=spec.min_frame_index,
+            max_frame_index=spec.max_frame_index,
+        )
+        train_samples, val_samples = split_pose_samples_temporal(
+            samples,
+            val_fraction=float(spec.val_fraction),
+            gap_fraction=float(spec.gap_fraction),
+        )
+        gt_val = _subset_gt_dataset(gt_full, val_samples)
+
+        img_h, img_w = (
+            (int(samples[0].image_rgb.shape[0]), int(samples[0].image_rgb.shape[1]))
+            if samples and samples[0].image_rgb is not None
+            else (256, 256)
+        )
+        in_hw = spec.input_size or recommend_input_size(
+            (img_h, img_w), target_long_side=int(spec.target_long_side)
+        )
+        max_inst = max((int(s.keypoints_xyv.shape[0]) for s in samples), default=1)
+        mode = "multi" if max_inst > 1 else "single"
+
+        if verbose:
+            tr_range = (
+                f"{train_samples[0].frame_index}..{train_samples[-1].frame_index}"
+                if train_samples
+                else "none"
+            )
+            va_range = (
+                f"{val_samples[0].frame_index}..{val_samples[-1].frame_index}"
+                if val_samples
+                else "none"
+            )
+            print(
+                f"\n=== [{spec.name}] {img_w}x{img_h} -> input {in_hw[0]}x{in_hw[1]} "
+                f"| mode={mode} | kps={len(schema.keypoints)} "
+                f"| train={len(train_samples)} ({tr_range}) | val={len(val_samples)} ({va_range}) ===",
+                flush=True,
+            )
+
+        if include_sleap:
+            if verbose:
+                print(
+                    f"[{spec.name}] Training SLEAP baseline (f={sleap_base_filters}, {epochs} epochs) on {device}...",
+                    flush=True,
+                )
+            if mode == "single":
+                sl = train_and_eval_sleap_single(
+                    train_samples,
+                    val_samples,
+                    schema,
+                    input_size=in_hw,
+                    epochs=int(epochs),
+                    batch_size=int(batch_size),
+                    base_filters=int(sleap_base_filters),
+                    device_name=device,
+                    seed=int(seed),
+                )
+            else:
+                sl = train_and_eval_sleap_topdown(
+                    train_samples,
+                    val_samples,
+                    schema,
+                    input_size=in_hw,
+                    epochs=int(epochs),
+                    batch_size=int(batch_size),
+                    base_filters=int(sleap_base_filters),
+                    device_name=device,
+                    seed=int(seed),
+                )
+            sl_entry = _entry_from_eval(
+                scenario=spec.name,
+                model_name=sl["name"],
+                backend=f"pytorch-{device}",
+                num_parameters=sl["num_parameters"],
+                model_size_mb=sl["model_size_mb"],
+                train_seconds=sl["train_seconds"],
+                ms_b1=sl["ms_per_frame_b1"],
+                fps_b1=sl["fps_b1"],
+                ms_b8=sl["ms_per_frame_b8"],
+                fps_b8=sl["fps_b8"],
+                gt_val=gt_val,
+                pred_ds=sl["pred_dataset"],
+                val_samples=val_samples,
+                schema=schema,
+            )
+            entries.append(sl_entry)
+            if verbose:
+                print(
+                    f"  -> {sl_entry.model_name}: train={sl_entry.train_seconds:.1f}s, "
+                    f"FPS(b1/b8)={sl_entry.fps_b1:.1f}/{sl_entry.fps_b8:.1f}, "
+                    f"RMSE={_fmt_px(sl_entry.rmse_px)}, p50={_fmt_px(sl_entry.p50_px)}, "
+                    f"p90={_fmt_px(sl_entry.p90_px)}, PCK@4/8={(sl_entry.pck_4px or 0) * 100:.1f}%/{(sl_entry.pck_8px or 0) * 100:.1f}%, "
+                    f"OKS mAP={sl_entry.oks_map:.3f}, AP50={sl_entry.oks_ap50:.3f}, swap={sl_entry.swap_rate}",
+                    flush=True,
+                )
+
+        model_list = (
+            list(fastpose_models)
+            if fastpose_models is not None
+            else [(f"Annolid FastPose-{v}", str(v), "repres", False) for v in variants]
+        )
+        for label, var, bb, pretr in model_list:
+            slug = f"fastpose_{var}_{bb}{'_pt' if pretr else ''}".replace(
+                "-", "_"
+            ).lower()
+            if verbose:
+                print(
+                    f"[{spec.name}] Training {label} ({mode}, bb={bb}, pretr={pretr}, {epochs} epochs) on {device}...",
+                    flush=True,
+                )
+            var_dir = sc_dir / slug
+            res = train_fastpose(
+                None,
+                var_dir,
+                config=FastPoseTrainConfig(
+                    variant=str(var),
+                    backbone=str(bb),
+                    pretrained=bool(pretr),
+                    mode=mode,
+                    input_size=in_hw,
+                    epochs=int(epochs),
+                    batch_size=int(batch_size),
+                    device=device,
+                    seed=int(seed),
+                    export_onnx=True,
+                ),
+                pose_schema=schema,
+                train_samples=train_samples,
+                val_samples=val_samples,
+            )
+            pt_size_mb = float(res.num_parameters * 4) / (1024.0 * 1024.0)
+
+            pred_pt = FastPosePredictor(
+                res.best_checkpoint, backend="torch", device=device
+            )
+            ds_pt_b1, t_pt_b1 = pred_pt.predict_samples(val_samples, batch_size=1)
+            _ds_pt_b8, t_pt_b8 = pred_pt.predict_samples(val_samples, batch_size=8)
+            pt_entry = _entry_from_eval(
+                scenario=spec.name,
+                model_name=label,
+                backend=f"pytorch-fused-{device}",
+                num_parameters=res.num_parameters,
+                model_size_mb=pt_size_mb,
+                train_seconds=res.train_seconds,
+                ms_b1=t_pt_b1["ms_per_frame"],
+                fps_b1=t_pt_b1["fps"],
+                ms_b8=t_pt_b8["ms_per_frame"],
+                fps_b8=t_pt_b8["fps"],
+                gt_val=gt_val,
+                pred_ds=ds_pt_b1,
+                val_samples=val_samples,
+                schema=schema,
+            )
+            entries.append(pt_entry)
+            if verbose:
+                kp_str = ", ".join(
+                    f"{k}:{v:.1f}" for k, v in pt_entry.per_keypoint_rmse
+                )
+                print(
+                    f"  -> {label} ({pt_entry.backend}): train={pt_entry.train_seconds:.1f}s, "
+                    f"FPS(b1/b8)={pt_entry.fps_b1:.1f}/{pt_entry.fps_b8:.1f}, "
+                    f"RMSE={_fmt_px(pt_entry.rmse_px)}, p50={_fmt_px(pt_entry.p50_px)}, "
+                    f"p90={_fmt_px(pt_entry.p90_px)}, PCK@4/8={(pt_entry.pck_4px or 0) * 100:.1f}%/{(pt_entry.pck_8px or 0) * 100:.1f}%, "
+                    f"OKS mAP={pt_entry.oks_map:.3f}, AP50={pt_entry.oks_ap50:.3f}, swap={pt_entry.swap_rate}",
+                    flush=True,
+                )
+                if kp_str:
+                    print(f"     per-kp RMSE (px): {kp_str}", flush=True)
+
+            if res.onnx_path is not None and res.onnx_path.is_file():
+                onnx_size_mb = float(res.onnx_path.stat().st_size) / (1024.0 * 1024.0)
+                for prov_name, prov_label in [("cpu", "onnxruntime-cpu")] + (
+                    [("coreml", "onnxruntime-coreml")] if has_coreml else []
+                ):
+                    try:
+                        pred_ort = FastPosePredictor(
+                            res.onnx_path,
+                            backend="onnx",
+                            device=device if prov_name != "cpu" else "cpu",
+                            ort_provider=prov_name,
+                        )
+                        ds_ort_b1, t_ort_b1 = pred_ort.predict_samples(
+                            val_samples, batch_size=1
+                        )
+                        _ds_ort_b8, t_ort_b8 = pred_ort.predict_samples(
+                            val_samples, batch_size=8
+                        )
+                    except Exception as exc:
+                        if verbose:
+                            print(
+                                f"  -> {label} ({prov_label}): skipped ({exc})",
+                                flush=True,
+                            )
+                        continue
+                    ort_entry = _entry_from_eval(
+                        scenario=spec.name,
+                        model_name=label,
+                        backend=prov_label,
+                        num_parameters=res.num_parameters,
+                        model_size_mb=onnx_size_mb,
+                        train_seconds=res.train_seconds,
+                        ms_b1=t_ort_b1["ms_per_frame"],
+                        fps_b1=t_ort_b1["fps"],
+                        ms_b8=t_ort_b8["ms_per_frame"],
+                        fps_b8=t_ort_b8["fps"],
+                        gt_val=gt_val,
+                        pred_ds=ds_ort_b1,
+                        val_samples=val_samples,
+                        schema=schema,
+                    )
+                    entries.append(ort_entry)
+                    if verbose:
+                        print(
+                            f"  -> {label} ({prov_label}): FPS(b1/b8)={ort_entry.fps_b1:.1f}/{ort_entry.fps_b8:.1f}, "
+                            f"RMSE={_fmt_px(ort_entry.rmse_px)}, OKS mAP={ort_entry.oks_map:.3f}",
+                            flush=True,
+                        )
+
+    report = PoseBenchmarkReport(
+        output_dir=str(out_dir),
+        device=str(device),
+        entries=tuple(entries),
+    )
+    write_benchmark_report(report, out_dir)
+    return report
+
+
 def format_benchmark_markdown(report: PoseBenchmarkReport) -> str:
     """Format a clean Markdown comparison table for CLI and documentation."""
     lines = [
@@ -444,8 +745,10 @@ def write_benchmark_report(
 
     buf = io.StringIO()
     if report.entries:
-        keys = list(report.entries[0].to_dict().keys())
-        writer = csv.DictWriter(buf, fieldnames=keys)
+        keys = [
+            k for k in report.entries[0].to_dict().keys() if k != "per_keypoint_rmse"
+        ]
+        writer = csv.DictWriter(buf, fieldnames=keys, extrasaction="ignore")
         writer.writeheader()
         for e in report.entries:
             writer.writerow(e.to_dict())

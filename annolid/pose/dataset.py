@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import csv
 import hashlib
+import json
 import math
 from pathlib import Path
 import random
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import re
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -20,7 +23,12 @@ from annolid.annotation.negative_frames import (
     is_negative_frame_payload,
 )
 from annolid.annotation.pose_interop.converters import read_pose_dataset
-from annolid.annotation.pose_interop.model import PoseDataset
+from annolid.annotation.pose_interop.model import (
+    PoseDataset,
+    PoseFrame,
+    PoseInstance,
+    PosePoint,
+)
 from annolid.annotation.pose_schema import PoseSchema, find_pose_schema_in_dir
 from annolid.datasets.labelme_collection import resolve_image_path
 from annolid.utils.annotation_store import load_labelme_json
@@ -30,7 +38,10 @@ __all__ = [
     "PoseAugmentConfig",
     "FastPoseTorchDataset",
     "load_pose_samples",
+    "load_video_pose_samples",
     "split_pose_samples",
+    "split_pose_samples_temporal",
+    "recommend_input_size",
     "infer_pose_metadata",
     "letterbox_image_and_keypoints",
     "unletterbox_keypoints",
@@ -63,6 +74,7 @@ class PoseAugmentConfig:
     """Pose-aware data augmentation parameters."""
 
     enabled: bool = True
+    auto_orient: bool = True  # adapt rotation/vflip to training orientation spread
     rotation_deg: float = 180.0
     scale_range: Tuple[float, float] = (0.82, 1.18)
     translate_frac: float = 0.08
@@ -73,6 +85,66 @@ class PoseAugmentConfig:
     noise_std: float = 6.0
     blur_prob: float = 0.15
     cutout_prob: float = 0.20
+
+
+def adapt_augment_config_for_samples(
+    train_samples: Sequence[PoseSample],
+    cfg: PoseAugmentConfig,
+    *,
+    symmetry_pairs: Sequence[Tuple[int, int]] = (),
+) -> PoseAugmentConfig:
+    """Adapt rotation/flip/shift augmentation strictly from training-split orientation spread.
+
+    Top-down free-roaming arenas (360-deg headings, low circular resultant ``R``) keep full
+    ``+-180`` deg rotation + flips. Directional / tethered / side-view setups (``R >= 0.65``)
+    automatically disable impossible upside-down flips and strengthen translation jitter so the
+    model generalizes cleanly across spatial shifts without wasting capacity on inverted poses.
+    """
+    if not cfg.enabled or not cfg.auto_orient or not train_samples:
+        return cfg
+    angles: List[float] = []
+    for s in train_samples:
+        kps = s.keypoints_xyv
+        if kps.ndim != 3 or kps.shape[0] == 0 or kps.shape[1] < 2:
+            continue
+        for i in range(kps.shape[0]):
+            valid_idx = np.nonzero(kps[i, :, 2] > 0)[0]
+            if valid_idx.size < 2:
+                continue
+            p0 = kps[i, int(valid_idx[0]), :2]
+            p1 = kps[i, int(valid_idx[-1]), :2]
+            dx = float(p0[0] - p1[0])
+            dy = float(p0[1] - p1[1])
+            if math.hypot(dx, dy) > 4.0:
+                angles.append(math.atan2(dy, dx))
+    if len(angles) < 8:
+        return cfg
+
+    ang = np.asarray(angles, dtype=np.float64)
+    r_len = float(math.hypot(float(np.mean(np.cos(ang))), float(np.mean(np.sin(ang)))))
+    if r_len < 0.65:
+        return cfg
+
+    # Strongly directional / tethered setup (e.g. side-view fly): preserve gravity axis!
+    circ_std_deg = math.degrees(math.sqrt(max(0.0, -2.0 * math.log(max(r_len, 1e-6)))))
+    rot_deg = min(40.0, max(18.0, 2.5 * circ_std_deg))
+    return PoseAugmentConfig(
+        enabled=cfg.enabled,
+        auto_orient=cfg.auto_orient,
+        rotation_deg=min(float(cfg.rotation_deg), rot_deg),
+        scale_range=(
+            max(0.85, float(cfg.scale_range[0])),
+            min(1.15, float(cfg.scale_range[1])),
+        ),
+        translate_frac=max(float(cfg.translate_frac), 0.15),
+        hflip_prob=float(cfg.hflip_prob) if symmetry_pairs else 0.0,
+        vflip_prob=0.0,
+        brightness_jitter=cfg.brightness_jitter,
+        contrast_jitter=cfg.contrast_jitter,
+        noise_std=cfg.noise_std,
+        blur_prob=cfg.blur_prob,
+        cutout_prob=min(float(cfg.cutout_prob), 0.12),
+    )
 
 
 def normalize_rgb_to_chw(img_rgb: np.ndarray) -> np.ndarray:
@@ -340,6 +412,736 @@ def split_pose_samples(
     return train_out, val_out
 
 
+def recommend_input_size(
+    image_hw: Tuple[int, int],
+    *,
+    target_long_side: int = 256,
+    min_side: int = 128,
+    max_side: int = 512,
+    divisor: int = 16,
+) -> Tuple[int, int]:
+    """Recommend aspect-ratio-preserving ``(H, W)`` input dimensions divisible by ``divisor``."""
+    h_orig, w_orig = max(1, int(image_hw[0])), max(1, int(image_hw[1]))
+    long_orig = max(h_orig, w_orig)
+    eff_long = min(
+        int(max_side), max(int(min_side), min(long_orig, int(target_long_side)))
+    )
+    eff_long = max(int(divisor), int(round(eff_long / float(divisor))) * int(divisor))
+    scale = float(eff_long) / float(long_orig)
+    h_scaled = int(math.ceil((h_orig * scale) / float(divisor))) * int(divisor)
+    w_scaled = int(math.ceil((w_orig * scale) / float(divisor))) * int(divisor)
+    h_out = max(int(min_side), min(int(max_side), h_scaled))
+    w_out = max(int(min_side), min(int(max_side), w_scaled))
+    # Keep multiple of divisor after clamping.
+    h_out = max(int(divisor), (h_out // int(divisor)) * int(divisor))
+    w_out = max(int(divisor), (w_out // int(divisor)) * int(divisor))
+    return int(h_out), int(w_out)
+
+
+def split_pose_samples_temporal(
+    samples: Sequence[PoseSample],
+    *,
+    val_fraction: float = 0.25,
+    gap_fraction: float = 0.05,
+) -> Tuple[List[PoseSample], List[PoseSample]]:
+    """Leak-free contiguous temporal split: past frames -> train, buffer gap dropped, future -> val."""
+    ordered = sorted(
+        samples, key=lambda s: (int(s.frame_index), str(s.image_path or ""))
+    )
+    n = len(ordered)
+    if n <= 1:
+        return list(ordered), list(ordered)
+    val_frac = max(0.05, min(0.5, float(val_fraction)))
+    gap_frac = max(0.0, min(0.2, float(gap_fraction)))
+    n_val = max(1, int(round(n * val_frac)))
+    n_gap = int(round(n * gap_frac))
+    n_train = max(1, n - n_val - n_gap)
+    if n_train + n_val > n:
+        n_gap = 0
+        n_train = max(1, n - n_val)
+    train_out = ordered[:n_train]
+    val_out = ordered[n - n_val :]
+    return train_out, val_out
+
+
+_FRAME_NUM_RE = re.compile(r"(\d+)$")
+
+
+def _extract_frame_index_from_record(rec: Mapping[str, Any], fallback: int) -> int:
+    for key in ("frame", "frame_index", "frame_number"):
+        val = rec.get(key)
+        if val is not None:
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                pass
+    img_path = str(rec.get("imagePath") or "")
+    stem = Path(img_path).stem if img_path else ""
+    m = _FRAME_NUM_RE.search(stem)
+    if m:
+        return int(m.group(1))
+    return int(fallback)
+
+
+def _load_tracking_centroids(
+    tracking_csv: Optional[str | Path],
+) -> Dict[int, Dict[str, Tuple[float, float]]]:
+    """Read ``{frame_index: {instance_name: (cx, cy)}}`` from an Annolid tracking CSV."""
+    if tracking_csv is None:
+        return {}
+    path = Path(tracking_csv).expanduser().resolve()
+    if not path.is_file():
+        return {}
+    out: Dict[int, Dict[str, Tuple[float, float]]] = {}
+    with path.open("r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        for row in reader:
+            try:
+                f_idx = int(float(row.get("frame_number") or row.get("frame") or -1))
+                cx = float(row.get("cx") or "nan")
+                cy = float(row.get("cy") or "nan")
+            except (TypeError, ValueError):
+                continue
+            if f_idx < 0 or not (math.isfinite(cx) and math.isfinite(cy)):
+                continue
+            name = str(row.get("instance_name") or "mouse").strip() or "mouse"
+            out.setdefault(f_idx, {})[name] = (cx, cy)
+    return out
+
+
+def _polygon_to_mask(
+    points: Sequence[Sequence[float]], hw: Tuple[int, int]
+) -> Optional[np.ndarray]:
+    if not points or len(points) < 3:
+        return None
+    pts = np.asarray(points, dtype=np.float32)
+    if pts.ndim != 2 or pts.shape[1] < 2:
+        return None
+    poly = np.round(pts[:, :2]).astype(np.int32)
+    mask = np.zeros((int(hw[0]), int(hw[1])), dtype=np.uint8)
+    cv2.fillPoly(mask, [poly], 1)
+    if int(np.count_nonzero(mask)) < 4:
+        return None
+    return mask.astype(np.float32)
+
+
+def _resolve_silhouette_headings(
+    frame_indices: Sequence[int],
+    major_axes: Sequence[np.ndarray],
+    elongations: Sequence[float],
+    taper_scores: Sequence[float],
+    centroids_by_frame: Mapping[int, Tuple[float, float]],
+    *,
+    vel_window: int = 4,
+    min_speed_px: float = 0.8,
+) -> List[np.ndarray]:
+    """Globally disambiguate 180-deg PCA axis sign via 2-state Viterbi DP (velocity + taper + continuity)."""
+    n = len(frame_indices)
+    if n == 0:
+        return []
+
+    all_sorted_frames = sorted(centroids_by_frame.keys())
+    frame_pos = {f: i for i, f in enumerate(all_sorted_frames)}
+
+    emissions = np.zeros((n, 2), dtype=np.float64)  # state 0 -> +u, state 1 -> -u
+    for i, f_idx in enumerate(frame_indices):
+        u = major_axes[i]
+        # Compute local smoothed locomotion velocity from full centroid timeline.
+        vel_term = 0.0
+        pos = frame_pos.get(int(f_idx))
+        if pos is not None:
+            p0 = max(0, pos - int(vel_window))
+            p1 = min(len(all_sorted_frames) - 1, pos + int(vel_window))
+            if p1 > p0:
+                f0, f1 = all_sorted_frames[p0], all_sorted_frames[p1]
+                dt = max(1, f1 - f0)
+                if dt <= 4 * int(vel_window):
+                    c0 = centroids_by_frame[f0]
+                    c1 = centroids_by_frame[f1]
+                    vx = (c1[0] - c0[0]) / float(dt)
+                    vy = (c1[1] - c0[1]) / float(dt)
+                    spd = math.hypot(vx, vy)
+                    if spd >= float(min_speed_px):
+                        v_u = np.array([vx / spd, vy / spd], dtype=np.float64)
+                        vel_term = 4.5 * min(spd / 2.0, 2.5) * float(np.dot(u, v_u))
+        taper_term = 0.35 * float(taper_scores[i])
+        score_pos = vel_term + taper_term
+        emissions[i, 0] = score_pos
+        emissions[i, 1] = -score_pos
+
+    dp = np.zeros((n, 2), dtype=np.float64)
+    back = np.zeros((n, 2), dtype=np.int64)
+    dp[0] = emissions[0]
+    signs = (1.0, -1.0)
+
+    for i in range(1, n):
+        df = max(1, int(frame_indices[i]) - int(frame_indices[i - 1]))
+        decay = math.exp(-float(df - 1) / 30.0)
+        w_trans = 2.2 * min(float(elongations[i - 1]), float(elongations[i])) * decay
+        dot_u = float(np.dot(major_axes[i - 1], major_axes[i]))
+        for cur in (0, 1):
+            s_cur = signs[cur]
+            best_val = -1e18
+            best_prev = 0
+            for prev in (0, 1):
+                s_prev = signs[prev]
+                val = (
+                    dp[i - 1, prev]
+                    + w_trans * (s_prev * s_cur * dot_u)
+                    + emissions[i, cur]
+                )
+                if val > best_val:
+                    best_val = val
+                    best_prev = prev
+            dp[i, cur] = best_val
+            back[i, cur] = best_prev
+
+    states = [0] * n
+    states[-1] = int(np.argmax(dp[-1]))
+    for i in range(n - 2, -1, -1):
+        states[i] = int(back[i + 1, states[i + 1]])
+
+    return [major_axes[i] * signs[states[i]] for i in range(n)]
+
+
+def _parse_point_shapes_record(
+    rec: Mapping[str, Any],
+    *,
+    known_kp_names: Optional[Sequence[str]] = None,
+) -> Tuple[List[PoseInstance], List[str]]:
+    """Parse point shapes from one LabelMe record into multi- or single-animal ``PoseInstance``s."""
+    shapes = rec.get("shapes") or []
+    grouped: Dict[Tuple[Optional[int], str], Dict[str, PosePoint]] = {}
+    discovered_kps: List[str] = []
+    discovered_set: set[str] = set()
+
+    # Detect common instance prefixes across point labels (e.g. resident_nose, intruder_nose).
+    point_shapes = [
+        s
+        for s in shapes
+        if isinstance(s, Mapping)
+        and str(s.get("shape_type") or "").strip().lower() == "point"
+        and s.get("points")
+    ]
+    if not point_shapes:
+        return [], []
+
+    known_set = set(known_kp_names or ())
+    group_ids = {s.get("group_id") for s in point_shapes}
+    multi_group = len(group_ids) > 1
+
+    # Check if prefixes like "resident_" / "intruder_" are used.
+    prefix_counts: Dict[str, int] = {}
+    for s in point_shapes:
+        lbl = str(s.get("label") or "").strip()
+        if "_" in lbl:
+            pref = lbl.split("_", 1)[0]
+            prefix_counts[pref] = prefix_counts.get(pref, 0) + 1
+    has_prefix_groups = multi_group or (
+        len(prefix_counts) >= 2 and all(c >= 3 for c in prefix_counts.values())
+    )
+
+    for s in point_shapes:
+        lbl = str(s.get("label") or "").strip()
+        pts = s.get("points") or []
+        if not lbl or not pts:
+            continue
+        pt0 = pts[0]
+        if len(pt0) < 2:
+            continue
+        x, y = float(pt0[0]), float(pt0[1])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            continue
+        gid = s.get("group_id")
+        if has_prefix_groups and "_" in lbl:
+            pref, kp_name = lbl.split("_", 1)
+            inst_key = (gid if gid is not None else None, pref)
+        else:
+            inst_key = (gid if gid is not None else 0, f"instance_{gid or 0}")
+            kp_name = lbl
+        if known_set and kp_name not in known_set:
+            continue
+        if kp_name not in discovered_set:
+            discovered_set.add(kp_name)
+            discovered_kps.append(kp_name)
+        flags = s.get("flags") if isinstance(s.get("flags"), Mapping) else {}
+        vis = int(KeypointVisibility.VISIBLE)
+        if flags.get("kp_occluded"):
+            vis = int(KeypointVisibility.OCCLUDED)
+        elif flags.get("kp_missing"):
+            vis = int(KeypointVisibility.MISSING)
+        grouped.setdefault(inst_key, {})[kp_name] = PosePoint(
+            x=x, y=y, visibility=vis, score=1.0
+        )
+
+    instances: List[PoseInstance] = []
+    for idx, ((gid, inst_name), kp_map) in enumerate(
+        sorted(
+            grouped.items(),
+            key=lambda kv: (kv[0][0] if kv[0][0] is not None else 999, kv[0][1]),
+        )
+    ):
+        instances.append(
+            PoseInstance(
+                instance_name=str(inst_name),
+                keypoints=kp_map,
+                track_id=int(gid) if gid is not None else idx,
+                score=1.0,
+                is_predicted=False,
+            )
+        )
+    return instances, discovered_kps
+
+
+def _discover_annotation_records(
+    video_path: Path,
+    annotation_source: Optional[str | Path] = None,
+) -> Tuple[List[Tuple[int, Dict[str, Any]]], Path]:
+    """Load all annotation records ``[(frame_idx, payload), ...]`` from NDJSON or per-frame JSONs."""
+    if annotation_source is not None:
+        src = Path(annotation_source).expanduser().resolve()
+    else:
+        cand_dir = video_path.parent / video_path.stem
+        if cand_dir.is_dir():
+            src = cand_dir
+        else:
+            raise FileNotFoundError(
+                f"Annotation directory not found for video {video_path.name}: expected {cand_dir}"
+            )
+
+    ndjson_file: Optional[Path] = None
+    if src.is_file() and src.suffix.lower() == ".ndjson":
+        ndjson_file = src
+    elif src.is_dir():
+        nds = sorted(src.glob("*_annotations.ndjson"))
+        if nds:
+            ndjson_file = nds[0]
+
+    records_by_frame: Dict[int, Dict[str, Any]] = {}
+    if ndjson_file is not None:
+        with ndjson_file.open("r", encoding="utf-8") as fh:
+            for line_i, line in enumerate(fh):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                f_idx = _extract_frame_index_from_record(rec, line_i)
+                records_by_frame[f_idx] = rec
+    elif src.is_dir():
+        json_files = sorted(
+            p for p in src.glob("*.json") if not p.name.startswith("pose_schema")
+        )
+        for idx, jp in enumerate(json_files):
+            try:
+                rec = load_labelme_json(jp)
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            m = _FRAME_NUM_RE.search(jp.stem)
+            fallback_f = int(m.group(1)) if m else idx
+            f_idx = _extract_frame_index_from_record(rec, fallback_f)
+            records_by_frame[f_idx] = rec
+    else:
+        raise FileNotFoundError(f"Unsupported annotation source: {src}")
+
+    ordered = sorted(records_by_frame.items(), key=lambda kv: kv[0])
+    return ordered, src
+
+
+def load_video_pose_samples(
+    video_path: str | Path,
+    annotation_source: Optional[str | Path] = None,
+    *,
+    pose_schema: Optional[PoseSchema | str | Path] = None,
+    tracking_csv: Optional[str | Path] = None,
+    max_samples: int = 480,
+    min_frame_index: Optional[int] = None,
+    max_frame_index: Optional[int] = None,
+    derive_from_polygons: str = "auto",
+    include_negative_frames: bool = False,
+) -> Tuple[List[PoseSample], PoseSchema, PoseDataset]:
+    """Load pose samples directly from a video + LabelMe JSON/NDJSON annotations (no PNG extraction).
+
+    Supports:
+    - Direct multi- or single-animal ``point`` keypoint annotations (e.g. CalMS21/MARS).
+    - Insect 3-tagma body-part polygons (``head``, ``thorax``, ``abdomen``) via
+      :func:`annolid.postprocessing.body_part_to_pose.extract_insect_pose_from_part_masks`.
+    - Animal whole-body or body-part polygons (e.g. ``mouse`` silhouette) via
+      velocity-anchored Viterbi heading disambiguation +
+      :func:`annolid.postprocessing.body_part_to_pose.extract_pose_from_part_masks`.
+    """
+    vpath = Path(video_path).expanduser().resolve()
+    if not vpath.is_file():
+        raise FileNotFoundError(f"Video file not found: {vpath}")
+
+    records, src_path = _discover_annotation_records(vpath, annotation_source)
+    if not records:
+        raise ValueError(f"No annotation records found in: {src_path}")
+
+    cap = cv2.VideoCapture(str(vpath))
+    if not cap.isOpened():
+        raise RuntimeError(f"Unable to open video: {vpath}")
+    vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    vid_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+
+    # Filter records to valid video frame bounds and optional [min_frame_index, max_frame_index].
+    if vid_total > 0:
+        records = [(f, r) for f, r in records if 0 <= f < vid_total]
+    if min_frame_index is not None:
+        records = [(f, r) for f, r in records if f >= int(min_frame_index)]
+    if max_frame_index is not None:
+        records = [(f, r) for f, r in records if f <= int(max_frame_index)]
+    if not records:
+        cap.release()
+        raise ValueError(
+            f"No annotation frames overlap video frame count ({vid_total})."
+        )
+
+    # Inspect annotation modality on a small probe subset.
+    probe = records[:: max(1, len(records) // 25)][:25]
+    has_points = False
+    poly_labels: set[str] = set()
+    for _f, rec in probe:
+        for sh in rec.get("shapes") or []:
+            if not isinstance(sh, Mapping):
+                continue
+            st = str(sh.get("shape_type") or "").strip().lower()
+            lbl = str(sh.get("label") or "").strip().lower()
+            if st == "point":
+                has_points = True
+            elif st == "polygon" and lbl:
+                poly_labels.add(lbl)
+
+    mode_kind = "points"
+    if not has_points:
+        if str(derive_from_polygons).lower() == "never":
+            cap.release()
+            raise ValueError(f"No point keypoints found in {src_path}")
+        if {"head", "thorax", "abdomen"}.issubset(poly_labels):
+            mode_kind = "insect_tagma"
+        else:
+            mode_kind = "silhouette_mouse"
+
+    # Build full centroid timeline for silhouette heading disambiguation before subsampling.
+    tracking_centroids: Dict[int, Tuple[float, float]] = {}
+    if mode_kind == "silhouette_mouse":
+        t_map = _load_tracking_centroids(tracking_csv)
+        if t_map:
+            for f_i, inst_map in t_map.items():
+                first_xy = next(iter(inst_map.values()))
+                tracking_centroids[f_i] = first_xy
+        else:
+            for f_i, rec in records:
+                for sh in rec.get("shapes") or []:
+                    if str(sh.get("shape_type") or "").lower() == "polygon":
+                        pts = np.asarray(sh.get("points") or [], dtype=np.float64)
+                        if pts.ndim == 2 and pts.shape[0] >= 3:
+                            tracking_centroids[f_i] = (
+                                float(pts[:, 0].mean()),
+                                float(pts[:, 1].mean()),
+                            )
+                            break
+
+    # Uniformly subsample across the video timeline up to max_samples.
+    n_avail = len(records)
+    if max_samples > 0 and n_avail > int(max_samples):
+        sel_idx = np.linspace(0, n_avail - 1, int(max_samples), dtype=np.int64)
+        selected = [records[int(i)] for i in sorted(set(sel_idx.tolist()))]
+    else:
+        selected = list(records)
+
+    # Resolve schema & convert selected records to PoseFrames.
+    schema: Optional[PoseSchema] = None
+    if isinstance(pose_schema, PoseSchema):
+        schema = pose_schema
+    elif pose_schema is not None:
+        schema = PoseSchema.load(pose_schema)
+    elif src_path.is_dir():
+        found = find_pose_schema_in_dir(src_path, search_parent=True)
+        if found is not None:
+            schema = PoseSchema.load(found)
+
+    parsed_frames: List[Tuple[int, List[PoseInstance]]] = []
+    if mode_kind == "points":
+        kp_order: List[str] = list(schema.keypoints) if schema is not None else []
+        kp_seen = set(kp_order)
+        for f_i, rec in selected:
+            insts, kps_found = _parse_point_shapes_record(
+                rec, known_kp_names=schema.keypoints if schema is not None else None
+            )
+            for kn in kps_found:
+                if kn not in kp_seen:
+                    kp_seen.add(kn)
+                    kp_order.append(kn)
+            if insts or include_negative_frames:
+                parsed_frames.append((f_i, insts))
+        if schema is None:
+            calms_edges = [
+                ("nose", "left_ear"),
+                ("nose", "right_ear"),
+                ("nose", "neck"),
+                ("left_ear", "neck"),
+                ("right_ear", "neck"),
+                ("neck", "left_hip"),
+                ("neck", "right_hip"),
+                ("neck", "tail_base"),
+                ("left_hip", "tail_base"),
+                ("right_hip", "tail_base"),
+            ]
+            edges = [(a, b) for a, b in calms_edges if a in kp_seen and b in kp_seen]
+            if not edges and len(kp_order) >= 2:
+                edges = [
+                    (kp_order[i], kp_order[i + 1]) for i in range(len(kp_order) - 1)
+                ]
+            schema = PoseSchema(
+                version="1.0",
+                keypoints=kp_order,
+                edges=edges,
+                symmetry_pairs=PoseSchema.infer_symmetry_pairs(kp_order),
+            )
+    elif mode_kind == "insect_tagma":
+        from annolid.postprocessing.body_part_to_pose import (
+            INSECT_3TAGMA_KEYPOINTS,
+            extract_insect_pose_from_part_masks,
+        )
+
+        prev_h: Optional[np.ndarray] = None
+        for f_i, rec in selected:
+            h = int(rec.get("imageHeight") or vid_h)
+            w = int(rec.get("imageWidth") or vid_w)
+            pm: Dict[str, Optional[np.ndarray]] = {}
+            for sh in rec.get("shapes") or []:
+                if str(sh.get("shape_type") or "").lower() != "polygon":
+                    continue
+                lbl = str(sh.get("label") or "").strip().lower()
+                if lbl in ("head", "thorax", "abdomen"):
+                    m = _polygon_to_mask(sh.get("points") or [], (h, w))
+                    if m is not None:
+                        pm[lbl] = m if lbl not in pm else np.maximum(pm[lbl], m)
+            kps, prev_h = extract_insect_pose_from_part_masks(pm, prev_heading_u=prev_h)
+            if len(kps) == len(INSECT_3TAGMA_KEYPOINTS):
+                parsed_frames.append(
+                    (
+                        f_i,
+                        [
+                            PoseInstance(
+                                instance_name="fly_1",
+                                keypoints=kps,
+                                track_id=0,
+                                score=1.0,
+                                is_predicted=False,
+                            )
+                        ],
+                    )
+                )
+        if schema is None:
+            kp_list = list(INSECT_3TAGMA_KEYPOINTS)
+            schema = PoseSchema(
+                version="1.0",
+                keypoints=kp_list,
+                edges=[(kp_list[i], kp_list[i + 1]) for i in range(len(kp_list) - 1)],
+                symmetry_pairs=[],
+            )
+    else:
+        from annolid.postprocessing.body_part_to_pose import (
+            CALMS7_KEYPOINTS,
+            extract_pose_from_part_masks,
+        )
+
+        # Pass 1: compute analytical polygon moments across ALL annotated frames in the video
+        # so 2-state Viterbi DP runs frame-by-frame (df=1) with zero stationary-bout heading flips!
+        all_f: List[int] = []
+        all_maj: List[np.ndarray] = []
+        all_elong: List[float] = []
+        all_taper: List[float] = []
+        selected_set = {f_i for f_i, _ in selected}
+
+        for f_i, rec in records:
+            poly_pts: Optional[np.ndarray] = None
+            for sh in rec.get("shapes") or []:
+                if str(sh.get("shape_type") or "").lower() != "polygon":
+                    continue
+                pts = np.asarray(sh.get("points") or [], dtype=np.float32)
+                if pts.ndim == 2 and pts.shape[0] >= 3:
+                    poly_pts = pts[:, :2]
+                    break
+            if poly_pts is None:
+                continue
+            m = cv2.moments(poly_pts)
+            area = float(m.get("m00", 0.0))
+            if area < 12.0:
+                continue
+            cx = float(m["m10"]) / area
+            cy = float(m["m01"]) / area
+            if f_i not in tracking_centroids:
+                tracking_centroids[f_i] = (cx, cy)
+            mu20 = float(m["mu20"]) / area
+            mu02 = float(m["mu02"]) / area
+            mu11 = float(m["mu11"]) / area
+            theta = 0.5 * math.atan2(2.0 * mu11, mu20 - mu02)
+            major = np.array([math.cos(theta), math.sin(theta)], dtype=np.float64)
+            tr = mu20 + mu02
+            disc = math.sqrt(max(0.0, (mu20 - mu02) ** 2 + 4.0 * mu11 * mu11))
+            lam1 = max(1e-6, 0.5 * (tr + disc))
+            lam2 = max(0.0, 0.5 * (tr - disc))
+            elong = max(0.0, 1.0 - lam2 / lam1)
+            # Lightweight vertex-based width taper along major axis (snout narrower than rump).
+            rel = poly_pts.astype(np.float64) - np.array([[cx, cy]])
+            minor = np.array([-major[1], major[0]], dtype=np.float64)
+            pa = rel @ major
+            pl = np.abs(rel @ minor)
+            q_hi = float(np.percentile(pa, 65.0))
+            q_lo = float(np.percentile(pa, 35.0))
+            w_pos = float(np.mean(pl[pa >= q_hi])) if np.any(pa >= q_hi) else 0.0
+            w_neg = float(np.mean(pl[pa <= q_lo])) if np.any(pa <= q_lo) else 0.0
+            taper = (w_neg - w_pos) / max(1.0, w_neg + w_pos)
+            all_f.append(int(f_i))
+            all_maj.append(major)
+            all_elong.append(elong)
+            all_taper.append(taper)
+
+        resolved_all = _resolve_silhouette_headings(
+            all_f, all_maj, all_elong, all_taper, tracking_centroids
+        )
+        heading_by_frame = {
+            f_i: hu for f_i, hu in zip(all_f, resolved_all) if f_i in selected_set
+        }
+
+        for f_i, rec in selected:
+            hu = heading_by_frame.get(int(f_i))
+            if hu is None:
+                continue
+            h = int(rec.get("imageHeight") or vid_h)
+            w = int(rec.get("imageWidth") or vid_w)
+            mask: Optional[np.ndarray] = None
+            for sh in rec.get("shapes") or []:
+                if str(sh.get("shape_type") or "").lower() != "polygon":
+                    continue
+                pm = _polygon_to_mask(sh.get("points") or [], (h, w))
+                if pm is not None:
+                    mask = pm if mask is None else np.maximum(mask, pm)
+            if mask is None:
+                continue
+            kps, _ = extract_pose_from_part_masks(
+                {}, instance_mask=mask, prev_heading_u=hu
+            )
+            if kps:
+                parsed_frames.append(
+                    (
+                        f_i,
+                        [
+                            PoseInstance(
+                                instance_name="mouse_1",
+                                keypoints=kps,
+                                track_id=0,
+                                score=1.0,
+                                is_predicted=False,
+                            )
+                        ],
+                    )
+                )
+        if schema is None:
+            kp_list = list(CALMS7_KEYPOINTS)
+            schema = PoseSchema(
+                version="1.0",
+                keypoints=kp_list,
+                edges=[
+                    ("nose", "left_ear"),
+                    ("nose", "right_ear"),
+                    ("nose", "neck"),
+                    ("left_ear", "neck"),
+                    ("right_ear", "neck"),
+                    ("neck", "left_hip"),
+                    ("neck", "right_hip"),
+                    ("neck", "tail_base"),
+                    ("left_hip", "tail_base"),
+                    ("right_hip", "tail_base"),
+                ],
+                symmetry_pairs=[("left_ear", "right_ear"), ("left_hip", "right_hip")],
+            )
+
+    assert schema is not None
+    kp_names = list(schema.keypoints)
+    kp_to_idx = {n: i for i, n in enumerate(kp_names)}
+    num_k = len(kp_names)
+
+    # Decode ONLY the selected video frames directly into RGB numpy arrays!
+    samples: List[PoseSample] = []
+    gt_frames: List[PoseFrame] = []
+    cur_pos = -1
+    try:
+        for f_i, insts in parsed_frames:
+            if cur_pos < 0 or f_i < cur_pos or (f_i - cur_pos) > 32:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, float(f_i))
+                cur_pos = f_i
+            else:
+                while cur_pos < f_i:
+                    if not cap.grab():
+                        break
+                    cur_pos += 1
+            ret, bgr = cap.read()
+            cur_pos += 1
+            if not ret or bgr is None:
+                continue
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            h_f, w_f = int(rgb.shape[0]), int(rgb.shape[1])
+
+            arr = np.zeros((len(insts), num_k, 3), dtype=np.float32)
+            inst_names: List[str] = []
+            for ii, inst in enumerate(insts):
+                inst_names.append(str(inst.instance_name or f"instance_{ii}"))
+                for kn, pt in inst.keypoints.items():
+                    ki = kp_to_idx.get(kn)
+                    if ki is None or not pt.is_valid or int(pt.visibility) <= 0:
+                        continue
+                    arr[ii, ki, 0] = float(pt.x)
+                    arr[ii, ki, 1] = float(pt.y)
+                    arr[ii, ki, 2] = float(pt.visibility)
+
+            samples.append(
+                PoseSample(
+                    image_path=None,
+                    frame_index=int(f_i),
+                    keypoints_xyv=arr,
+                    is_negative=(len(insts) == 0),
+                    source_group=vpath.stem,
+                    image_rgb=rgb,
+                    instance_names=tuple(inst_names),
+                    metadata={"video_path": str(vpath), "mode_kind": mode_kind},
+                )
+            )
+            gt_frames.append(
+                PoseFrame(
+                    frame_index=int(f_i),
+                    instances=insts,
+                    image_path=f"{vpath.stem}_{f_i:09d}.png",
+                    image_width=w_f,
+                    image_height=h_f,
+                    video_name=vpath.stem,
+                )
+            )
+    finally:
+        cap.release()
+
+    max_inst = max((len(fr.instances) for fr in gt_frames), default=1)
+    gt_dataset = PoseDataset(
+        frames=gt_frames,
+        keypoints=kp_names,
+        edges=list(schema.base_edges()),
+        symmetry_pairs=list(schema.symmetry_pairs),
+        multi_animal=(max_inst > 1),
+        source_format=f"video_{mode_kind}",
+    )
+    return samples, schema, gt_dataset
+
+
 def augment_pose_sample(
     img_rgb: np.ndarray,
     kps_xyv: np.ndarray,
@@ -467,23 +1269,27 @@ def build_single_targets(
     input_hw: Tuple[int, int],
     stride: int,
     num_keypoints: int,
-    sigma_hm: float = 1.8,
+    kp_stride: Optional[int] = None,
+    sigma_hm: Optional[float] = None,
     sigma_simcc: float = 3.0,
 ) -> Dict[str, torch.Tensor]:
-    """Build single-animal supervision tensors (handles negative frames cleanly)."""
+    """Build single-animal supervision tensors (supports stride-2 or stride-4 heatmaps)."""
     h_in, w_in = int(input_hw[0]), int(input_hw[1])
-    h4 = h_in // int(stride)
-    w4 = w_in // int(stride)
+    eff_stride = int(kp_stride if kp_stride is not None else stride)
+    h_k = h_in // eff_stride
+    w_k = w_in // eff_stride
     k = int(num_keypoints)
+    eff_sigma = (
+        float(sigma_hm) if sigma_hm is not None else (2.2 if eff_stride <= 2 else 1.8)
+    )
 
-    hm = np.zeros((k, h4, w4), dtype=np.float32)
+    hm = np.zeros((k, h_k, w_k), dtype=np.float32)
     simcc_x = np.zeros((k, w_in), dtype=np.float32)
     simcc_y = np.zeros((k, h_in), dtype=np.float32)
     coords = np.zeros((k, 2), dtype=np.float32)
     valid = np.zeros((k,), dtype=np.float32)
 
     if kps_xyv.shape[0] > 0:
-        # Select instance with most valid keypoints if multiple exist.
         best_i = int(np.argmax((kps_xyv[:, :, 2] > 0).sum(axis=1)))
         inst = kps_xyv[best_i]
         xs_grid = np.arange(w_in, dtype=np.float32) + 0.5
@@ -499,9 +1305,9 @@ def build_single_targets(
             valid[ki] = 1.0
             coords[ki, 0] = x
             coords[ki, 1] = y
-            gx = x / float(stride) - 0.5
-            gy = y / float(stride) - 0.5
-            draw_gaussian_2d(hm[ki], gx, gy, sigma_hm)
+            gx = x / float(eff_stride) - 0.5
+            gy = y / float(eff_stride) - 0.5
+            draw_gaussian_2d(hm[ki], gx, gy, eff_sigma)
 
             gx_1d = np.exp(-((xs_grid - x) ** 2) * inv_2s2)
             gy_1d = np.exp(-((ys_grid - y) ** 2) * inv_2s2)
@@ -523,25 +1329,33 @@ def build_multi_targets(
     input_hw: Tuple[int, int],
     stride: int,
     num_keypoints: int,
-    sigma_center: float = 2.2,
-    sigma_kp: float = 1.5,
+    kp_stride: Optional[int] = None,
+    sigma_center: float = 2.0,
+    sigma_kp: Optional[float] = None,
 ) -> Dict[str, torch.Tensor]:
-    """Build single-stage multi-animal CenterPose + Local Heatmap Snap targets."""
+    """Build single-stage multi-animal CenterPose (stride-4) + Local Heatmap Snap (stride-2/4) targets."""
     h_in, w_in = int(input_hw[0]), int(input_hw[1])
-    h4 = h_in // int(stride)
-    w4 = w_in // int(stride)
+    h_c = h_in // int(stride)
+    w_c = w_in // int(stride)
+    eff_kp_stride = int(kp_stride if kp_stride is not None else stride)
+    h_k = h_in // eff_kp_stride
+    w_k = w_in // eff_kp_stride
     k = int(num_keypoints)
+    eff_sigma_kp = (
+        float(sigma_kp)
+        if sigma_kp is not None
+        else (2.0 if eff_kp_stride <= 2 else 1.5)
+    )
 
-    center_hm = np.zeros((1, h4, w4), dtype=np.float32)
-    center_offsets = np.zeros((2 * k, h4, w4), dtype=np.float32)
-    center_mask = np.zeros((1, h4, w4), dtype=np.float32)
-    center_kp_valid = np.zeros((k, h4, w4), dtype=np.float32)
-    kp_hm = np.zeros((k, h4, w4), dtype=np.float32)
-    kp_offsets = np.zeros((2 * k, h4, w4), dtype=np.float32)
-    kp_off_mask = np.zeros((k, h4, w4), dtype=np.float32)
+    center_hm = np.zeros((1, h_c, w_c), dtype=np.float32)
+    center_offsets = np.zeros((2 * k, h_c, w_c), dtype=np.float32)
+    center_mask = np.zeros((1, h_c, w_c), dtype=np.float32)
+    center_kp_valid = np.zeros((k, h_c, w_c), dtype=np.float32)
+    kp_hm = np.zeros((k, h_k, w_k), dtype=np.float32)
+    kp_offsets = np.zeros((2 * k, h_k, w_k), dtype=np.float32)
+    kp_off_mask = np.zeros((k, h_k, w_k), dtype=np.float32)
 
-    # Track nearest-center distance per pixel so overlapping 3x3 patches stay assigned to closest animal.
-    center_owner_dist = np.full((h4, w4), float("inf"), dtype=np.float32)
+    center_owner_dist = np.full((h_c, w_c), float("inf"), dtype=np.float32)
 
     for inst_i in range(int(kps_xyv.shape[0])):
         inst = kps_xyv[inst_i]
@@ -555,25 +1369,23 @@ def build_multi_targets(
         if not valid_pts:
             continue
 
-        # Robust instance center = midpoint of valid keypoints' bounding box (centered on torso).
         xs = [p[1] for p in valid_pts]
         ys = [p[2] for p in valid_pts]
         cx_px = 0.5 * (min(xs) + max(xs))
         cy_px = 0.5 * (min(ys) + max(ys))
         cx_g = cx_px / float(stride) - 0.5
         cy_g = cy_px / float(stride) - 0.5
-        cxi = max(0, min(w4 - 1, int(round(cx_g))))
-        cyi = max(0, min(h4 - 1, int(round(cy_g))))
+        cxi = max(0, min(w_c - 1, int(round(cx_g))))
+        cyi = max(0, min(h_c - 1, int(round(cy_g))))
         draw_gaussian_2d(center_hm[0], float(cxi), float(cyi), sigma_center)
 
-        # Supervise a 3x3 neighborhood around (cxi, cyi) for strong center-offset robustness.
         for dy in (-1, 0, 1):
             ny = cyi + dy
-            if ny < 0 or ny >= h4:
+            if ny < 0 or ny >= h_c:
                 continue
             for dx in (-1, 0, 1):
                 nx = cxi + dx
-                if nx < 0 or nx >= w4:
+                if nx < 0 or nx >= w_c:
                     continue
                 d_own = math.hypot(nx - cx_g, ny - cy_g)
                 if d_own >= float(center_owner_dist[ny, nx]):
@@ -588,13 +1400,13 @@ def build_multi_targets(
                     center_offsets[2 * ki + 1, ny, nx] = kp_gy - float(ny)
                     center_kp_valid[ki, ny, nx] = 1.0
 
-        # Local keypoint heatmaps + sub-pixel offsets.
+        # High-resolution (stride-2) local keypoint heatmaps + sub-pixel offsets.
         for ki, px, py in valid_pts:
-            kp_gx = px / float(stride) - 0.5
-            kp_gy = py / float(stride) - 0.5
-            kxi = max(0, min(w4 - 1, int(round(kp_gx))))
-            kyi = max(0, min(h4 - 1, int(round(kp_gy))))
-            draw_gaussian_2d(kp_hm[ki], float(kxi), float(kyi), sigma_kp)
+            kp_gx = px / float(eff_kp_stride) - 0.5
+            kp_gy = py / float(eff_kp_stride) - 0.5
+            kxi = max(0, min(w_k - 1, int(round(kp_gx))))
+            kyi = max(0, min(h_k - 1, int(round(kp_gy))))
+            draw_gaussian_2d(kp_hm[ki], float(kxi), float(kyi), eff_sigma_kp)
             kp_offsets[2 * ki, kyi, kxi] = float(
                 np.clip(kp_gx - float(kxi), -0.75, 0.75)
             )
@@ -625,6 +1437,7 @@ class FastPoseTorchDataset(Dataset):
         num_keypoints: int,
         input_hw: Tuple[int, int] = (256, 256),
         stride: int = 4,
+        kp_stride: int = 2,
         symmetry_pairs: Sequence[Tuple[int, int]] = (),
         augment: Optional[PoseAugmentConfig] = None,
         cache_images: bool = True,
@@ -635,10 +1448,11 @@ class FastPoseTorchDataset(Dataset):
         self.num_keypoints = int(num_keypoints)
         self.input_hw = (int(input_hw[0]), int(input_hw[1]))
         self.stride = int(stride)
+        self.kp_stride = int(kp_stride)
         self.symmetry_pairs = tuple((int(a), int(b)) for a, b in symmetry_pairs)
         self.augment = augment
         self.cache_images = bool(cache_images)
-        self._img_cache: Dict[int, np.ndarray] = {}
+        self._lb_cache: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
         self._base_seed = int(seed)
         self._epoch = 0
 
@@ -648,28 +1462,30 @@ class FastPoseTorchDataset(Dataset):
     def __len__(self) -> int:
         return len(self.samples)
 
-    def _read_rgb(self, index: int) -> np.ndarray:
+    def _read_letterboxed(self, index: int) -> Tuple[np.ndarray, np.ndarray]:
+        if self.cache_images and index in self._lb_cache:
+            img_c, kps_c = self._lb_cache[index]
+            return img_c, kps_c
         sample = self.samples[index]
         if sample.image_rgb is not None:
-            return sample.image_rgb
-        if self.cache_images and index in self._img_cache:
-            return self._img_cache[index]
-        if sample.image_path is None:
+            rgb = sample.image_rgb
+        elif sample.image_path is not None:
+            bgr = cv2.imread(str(sample.image_path), cv2.IMREAD_COLOR)
+            if bgr is None:
+                raise FileNotFoundError(f"Unable to read image: {sample.image_path}")
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        else:
             raise ValueError(f"Sample {index} has neither image_rgb nor image_path.")
-        bgr = cv2.imread(str(sample.image_path), cv2.IMREAD_COLOR)
-        if bgr is None:
-            raise FileNotFoundError(f"Unable to read image: {sample.image_path}")
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        if self.cache_images and len(self._img_cache) < 2048:
-            self._img_cache[index] = rgb
-        return rgb
-
-    def __getitem__(self, index: int) -> Dict[str, Any]:
-        sample = self.samples[index]
-        rgb = self._read_rgb(index)
         img_lb, kps_lb, _meta = letterbox_image_and_keypoints(
             rgb, sample.keypoints_xyv, self.input_hw
         )
+        if self.cache_images and len(self._lb_cache) < 2048:
+            self._lb_cache[index] = (img_lb, kps_lb)
+        return img_lb, kps_lb
+
+    def __getitem__(self, index: int) -> Dict[str, Any]:
+        sample = self.samples[index]
+        img_lb, kps_lb = self._read_letterboxed(index)
 
         if self.augment is not None and self.augment.enabled:
             h_seed = int.from_bytes(
@@ -693,6 +1509,7 @@ class FastPoseTorchDataset(Dataset):
                 kps_lb,
                 input_hw=self.input_hw,
                 stride=self.stride,
+                kp_stride=self.kp_stride,
                 num_keypoints=self.num_keypoints,
             )
         else:
@@ -700,6 +1517,7 @@ class FastPoseTorchDataset(Dataset):
                 kps_lb,
                 input_hw=self.input_hw,
                 stride=self.stride,
+                kp_stride=self.kp_stride,
                 num_keypoints=self.num_keypoints,
             )
         return {

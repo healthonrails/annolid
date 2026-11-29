@@ -35,7 +35,7 @@ from annolid.pose.dataset import (
     normalize_rgb_to_chw,
     unletterbox_keypoints,
 )
-from annolid.pose.trainer import resolve_torch_device
+from annolid.pose.trainer import resolve_torch_device, sync_torch_device
 
 __all__ = [
     "SleapUNet",
@@ -191,17 +191,19 @@ class _SleapSingleDataset(Dataset):
         self.sigma = float(sigma)
         self.symmetry_pairs = tuple(symmetry_pairs)
         self.augment = augment
-        self._imgs = [_read_sample_rgb(s) for s in self.samples]
+        self._lbs = [
+            letterbox_image_and_keypoints(
+                _read_sample_rgb(s), s.keypoints_xyv, self.input_hw
+            )[:2]
+            for s in self.samples
+        ]
         self._rng = np.random.default_rng(int(seed))
 
     def __len__(self) -> int:
         return len(self.samples)
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        sample = self.samples[idx]
-        img, kps, _meta = letterbox_image_and_keypoints(
-            self._imgs[idx], sample.keypoints_xyv, self.input_hw
-        )
+        img, kps = self._lbs[idx]
         if self.augment is not None and self.augment.enabled:
             img, kps = augment_pose_sample(
                 img,
@@ -293,6 +295,7 @@ def train_and_eval_sleap_single(
             loss.backward()
             opt.step()
         sched.step()
+    sync_torch_device(device)
     train_seconds = time.perf_counter() - t0
 
     # Benchmark inference latency at batch=1 and batch=8, and produce PoseDataset on val_samples.
@@ -308,6 +311,7 @@ def train_and_eval_sleap_single(
             x0 = torch.from_numpy(normalize_rgb_to_chw(lb0))[None].to(device)
             with torch.inference_mode():
                 _ = model(x0)
+        sync_torch_device(device)
 
         preds_all: List[List[PoseInstance]] = []
         t_inf = time.perf_counter()
@@ -361,6 +365,7 @@ def train_and_eval_sleap_single(
                         )
                     else:
                         preds_all.append([])
+        sync_torch_device(device)
         elapsed = max(1e-9, time.perf_counter() - t_inf)
         return preds_all, elapsed
 
@@ -448,16 +453,19 @@ class _SleapCentroidDataset(Dataset):
         self.sigma = float(sigma)
         self.symmetry_pairs = tuple(symmetry_pairs)
         self.augment = augment
-        self._imgs = [_read_sample_rgb(s) for s in self.samples]
+        self._lbs = [
+            letterbox_image_and_keypoints(
+                _read_sample_rgb(s), s.keypoints_xyv, self.input_hw
+            )[:2]
+            for s in self.samples
+        ]
         self._rng = np.random.default_rng(int(seed))
 
     def __len__(self) -> int:
         return len(self.samples)
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        img, kps, _meta = letterbox_image_and_keypoints(
-            self._imgs[idx], self.samples[idx].keypoints_xyv, self.input_hw
-        )
+        img, kps = self._lbs[idx]
         if self.augment is not None and self.augment.enabled:
             img, kps = augment_pose_sample(
                 img,
@@ -493,6 +501,7 @@ class _SleapCenteredInstanceDataset(Dataset):
         *,
         num_keypoints: int,
         crop_size: int = 128,
+        crop_window_px: Optional[int] = None,
         output_stride: int = 2,
         sigma: float = 2.5,
         symmetry_pairs: Sequence[Tuple[int, int]] = (),
@@ -500,6 +509,8 @@ class _SleapCenteredInstanceDataset(Dataset):
     ) -> None:
         self.num_keypoints = int(num_keypoints)
         self.crop_size = int(crop_size)
+        self.crop_window_px = int(crop_window_px or crop_size)
+        self.crop_scale = float(self.crop_size) / float(max(1, self.crop_window_px))
         self.output_stride = int(output_stride)
         self.sigma = float(sigma)
         self.symmetry_pairs = tuple(symmetry_pairs)
@@ -510,7 +521,7 @@ class _SleapCenteredInstanceDataset(Dataset):
             translate_frac=0.05,
             cutout_prob=0.15,
         )
-        # Flatten every animal instance into a centered crop example.
+        # Flatten every animal instance into a centered crop example (auto-scaled to crop_size).
         self._items: List[Tuple[np.ndarray, np.ndarray]] = []
         for s in samples:
             if s.keypoints_xyv.shape[0] == 0:
@@ -523,10 +534,18 @@ class _SleapCenteredInstanceDataset(Dataset):
                     continue
                 cx = 0.5 * (float(inst[valid, 0].min()) + float(inst[valid, 0].max()))
                 cy = 0.5 * (float(inst[valid, 1].min()) + float(inst[valid, 1].max()))
-                crop, x0, y0 = _crop_centered_patch(rgb, cx, cy, self.crop_size)
+                crop, x0, y0 = _crop_centered_patch(rgb, cx, cy, self.crop_window_px)
+                if self.crop_window_px != self.crop_size:
+                    crop = cv2.resize(
+                        crop,
+                        (self.crop_size, self.crop_size),
+                        interpolation=cv2.INTER_AREA
+                        if self.crop_scale < 1.0
+                        else cv2.INTER_LINEAR,
+                    )
                 local = inst.copy()
-                local[valid, 0] -= x0
-                local[valid, 1] -= y0
+                local[valid, 0] = (local[valid, 0] - x0) * self.crop_scale
+                local[valid, 1] = (local[valid, 1] - y0) * self.crop_scale
                 self._items.append((crop, local[None, :, :]))
 
     def __len__(self) -> int:
@@ -618,6 +637,30 @@ def train_and_eval_sleap_topdown(
             opt_c.step()
         sched_c.step()
 
+    # Infer fair SLEAP crop window from 95th-percentile animal extent so large-resolution
+    # animals (e.g. 220px mice in 1024x570 frames) are never clipped by a fixed 128px crop.
+    extents: List[float] = []
+    for s in train_samples:
+        for i in range(s.keypoints_xyv.shape[0]):
+            valid = s.keypoints_xyv[i, :, 2] > 0
+            if int(np.count_nonzero(valid)) >= 2:
+                bw = float(
+                    s.keypoints_xyv[i, valid, 0].max()
+                    - s.keypoints_xyv[i, valid, 0].min()
+                )
+                bh = float(
+                    s.keypoints_xyv[i, valid, 1].max()
+                    - s.keypoints_xyv[i, valid, 1].min()
+                )
+                extents.append(max(bw, bh))
+    p95_extent = float(np.percentile(extents, 95.0)) if extents else float(crop_size)
+    crop_window_px = max(
+        int(crop_size), int(math.ceil((1.35 * p95_extent) / 16.0)) * 16
+    )
+    crop_scale = float(crop_size) / float(max(1, crop_window_px))
+    inv_crop_scale = 1.0 / max(crop_scale, 1e-6)
+    center_nms_px = max(12.0, min(32.0, 0.14 * p95_extent))
+
     # Stage 2: Centered-Instance UNet (stride 2 on crop_size x crop_size)
     inst_net = SleapUNet(
         len(kp_names), base_filters=int(base_filters), output_stride=2
@@ -626,6 +669,7 @@ def train_and_eval_sleap_topdown(
         train_samples,
         num_keypoints=len(kp_names),
         crop_size=int(crop_size),
+        crop_window_px=crop_window_px,
         output_stride=2,
         sigma=2.5,
         symmetry_pairs=sym_idx,
@@ -651,6 +695,7 @@ def train_and_eval_sleap_topdown(
             opt_i.step()
         sched_i.step()
 
+    sync_torch_device(device)
     train_seconds = time.perf_counter() - t0
 
     centroid_net.eval()
@@ -670,6 +715,7 @@ def train_and_eval_sleap_topdown(
                 _ = inst_net(
                     torch.zeros((1, 3, int(crop_size), int(crop_size)), device=device)
                 )
+        sync_torch_device(device)
 
         preds_all: List[List[PoseInstance]] = []
         t_inf = time.perf_counter()
@@ -714,7 +760,7 @@ def train_and_eval_sleap_topdown(
                         c_orig = unletterbox_keypoints(c_lb, meta)[0]
                         cx_o, cy_o = float(c_orig[0]), float(c_orig[1])
                         if any(
-                            math.hypot(cx_o - px, cy_o - py) < 16.0
+                            math.hypot(cx_o - px, cy_o - py) < center_nms_px
                             for px, py, _ in centers_orig
                         ):
                             continue
@@ -728,8 +774,16 @@ def train_and_eval_sleap_topdown(
                     crop_origins = []
                     for cx_o, cy_o, _sc in centers_orig:
                         crop, x0, y0 = _crop_centered_patch(
-                            rgb, cx_o, cy_o, int(crop_size)
+                            rgb, cx_o, cy_o, crop_window_px
                         )
+                        if crop_window_px != int(crop_size):
+                            crop = cv2.resize(
+                                crop,
+                                (int(crop_size), int(crop_size)),
+                                interpolation=cv2.INTER_AREA
+                                if crop_scale < 1.0
+                                else cv2.INTER_LINEAR,
+                            )
                         crops_np.append(normalize_rgb_to_chw(crop))
                         crop_origins.append((x0, y0))
 
@@ -753,8 +807,8 @@ def train_and_eval_sleap_topdown(
                             )
                             if ksc >= float(kp_threshold):
                                 kp_dict[name] = PosePoint(
-                                    x=float(lx + x0),
-                                    y=float(ly + y0),
+                                    x=float(lx * inv_crop_scale + x0),
+                                    y=float(ly * inv_crop_scale + y0),
                                     score=float(ksc),
                                     visibility=int(KeypointVisibility.VISIBLE),
                                 )
@@ -769,6 +823,7 @@ def train_and_eval_sleap_topdown(
                                 )
                             )
                     preds_all.append(frame_insts)
+        sync_torch_device(device)
         elapsed = max(1e-9, time.perf_counter() - t_inf)
         return preds_all, elapsed
 

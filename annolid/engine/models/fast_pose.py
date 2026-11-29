@@ -50,6 +50,17 @@ class FastPosePlugin(ModelPluginBase):
             help="Backbone size preset (default: small).",
         )
         parser.add_argument(
+            "--backbone",
+            choices=("repres", "resnet18", "shufflenet_v2", "mobilenet_v3_small"),
+            default="repres",
+            help="Encoder backbone: 'repres', 'resnet18', 'shufflenet_v2' (CPU-fast), or 'mobilenet_v3_small' (default: repres).",
+        )
+        parser.add_argument(
+            "--pretrained",
+            action="store_true",
+            help="Initialize supported backbones (e.g. resnet18) from ImageNet weights.",
+        )
+        parser.add_argument(
             "--mode",
             choices=("auto", "single", "multi"),
             default="auto",
@@ -57,9 +68,9 @@ class FastPosePlugin(ModelPluginBase):
         )
         parser.add_argument(
             "--input-size",
-            type=int,
-            default=256,
-            help="Square letterbox input resolution divisible by 16 (default: 256).",
+            type=str,
+            default="256",
+            help="Input resolution divisible by 16: integer (e.g. '256') or 'HxW' (e.g. '192x320').",
         )
         parser.add_argument(
             "--epochs", type=int, default=40, help="Training epochs (default: 40)."
@@ -125,6 +136,16 @@ class FastPosePlugin(ModelPluginBase):
             help="Multi-animal center detection threshold (default: 0.35).",
         )
         parser.add_argument(
+            "--flip-tta",
+            action="store_true",
+            help="Enable symmetry-safe horizontal-flip Test-Time Augmentation.",
+        )
+        parser.add_argument(
+            "--temporal-smooth",
+            action="store_true",
+            help="Enable Hungarian track linking + One-Euro temporal smoothing on video inference.",
+        )
+        parser.add_argument(
             "--max-frames",
             type=int,
             default=None,
@@ -148,11 +169,22 @@ class FastPosePlugin(ModelPluginBase):
                 prefix=args.run_name or f"fast_pose_{args.variant}",
             )
 
-        sz = max(64, (int(args.input_size) // 16) * 16)
+        raw_sz = str(args.input_size or "256").strip().lower()
+        if "x" in raw_sz:
+            sh, sw = raw_sz.split("x", 1)
+            in_hw = (
+                max(64, (int(sh) // 16) * 16),
+                max(64, (int(sw) // 16) * 16),
+            )
+        else:
+            sz = max(64, (int(raw_sz) // 16) * 16)
+            in_hw = (sz, sz)
         cfg = FastPoseTrainConfig(
             variant=str(args.variant),
+            backbone=str(getattr(args, "backbone", "repres")),
+            pretrained=bool(getattr(args, "pretrained", False)),
             mode=str(args.mode),
-            input_size=(sz, sz),
+            input_size=in_hw,
             epochs=int(args.epochs),
             batch_size=int(args.batch),
             lr=float(args.lr),
@@ -185,6 +217,7 @@ class FastPosePlugin(ModelPluginBase):
             args.weights,
             backend=str(args.backend or "auto"),
             device=str(args.device or "auto"),
+            flip_tta=bool(getattr(args, "flip_tta", False)),
             score_threshold=float(args.score_threshold),
             center_threshold=float(args.center_threshold),
         )
@@ -201,6 +234,7 @@ class FastPosePlugin(ModelPluginBase):
                 out_dir,
                 batch_size=int(args.batch),
                 max_frames=args.max_frames,
+                temporal_smooth=bool(getattr(args, "temporal_smooth", False)),
             )
         elif in_path.is_file():
             out_dir.mkdir(parents=True, exist_ok=True)

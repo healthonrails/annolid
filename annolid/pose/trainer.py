@@ -20,6 +20,7 @@ from annolid.pose.dataset import (
     FastPoseTorchDataset,
     PoseAugmentConfig,
     PoseSample,
+    adapt_augment_config_for_samples,
     infer_pose_metadata,
     load_pose_samples,
     split_pose_samples,
@@ -38,24 +39,30 @@ __all__ = [
     "FastPoseTrainConfig",
     "FastPoseTrainResult",
     "resolve_torch_device",
+    "sync_torch_device",
     "train_fastpose",
 ]
 
 
 @dataclass(frozen=True)
 class FastPoseTrainConfig:
-    """Training hyperparameters for FastPoseNet (all have smart zero-tuning defaults)."""
+    """Training hyperparameters for FastPoseNet v2 (all have smart zero-tuning defaults)."""
 
     variant: str = "small"  # "nano" | "small" | "base"
+    backbone: str = "repres"  # "repres" | "resnet18"
+    pretrained: bool = False
     mode: str = "auto"  # "auto" | "single" | "multi"
     input_size: Tuple[int, int] = (256, 256)
+    kp_stride: int = 2
     epochs: int = 40
     batch_size: int = 16
-    lr: float = 2.5e-3
+    lr: float = 2.0e-3
+    backbone_lr_mult: float = 0.25
     weight_decay: float = 1e-4
     warmup_epochs: int = 3
     val_fraction: float = 0.2
     ema_decay: float = 0.99
+    ema_every: int = 2
     grad_clip: float = 2.0
     device: str = "auto"
     num_workers: int = 0
@@ -118,8 +125,20 @@ def resolve_torch_device(requested: Optional[str]) -> torch.device:
     return torch.device(req)
 
 
+def sync_torch_device(device: torch.device) -> None:
+    """Synchronize asynchronous CUDA or Apple Silicon MPS streams for accurate timing."""
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize()
+    elif (
+        device.type == "mps"
+        and hasattr(torch, "mps")
+        and hasattr(torch.mps, "synchronize")
+    ):
+        torch.mps.synchronize()
+
+
 class _ModelEMA:
-    """Lightweight Exponential Moving Average shadow copy for pose checkpoints."""
+    """Vectorized Exponential Moving Average shadow copy for fast MPS/CUDA updates."""
 
     def __init__(self, model: FastPoseNet, decay: float = 0.99) -> None:
         self.decay = float(decay)
@@ -127,18 +146,31 @@ class _ModelEMA:
         for p in self.ema.parameters():
             p.requires_grad_(False)
         self.updates = 0
+        self._ema_float: List[torch.Tensor] = []
+        self._src_float: List[torch.Tensor] = []
+        self._pairs_other: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        msd = model.state_dict()
+        for k, v in self.ema.state_dict().items():
+            src = msd[k]
+            if v.dtype.is_floating_point:
+                self._ema_float.append(v)
+                self._src_float.append(src)
+            else:
+                self._pairs_other.append((v, src))
 
     @torch.no_grad()
     def update(self, model: FastPoseNet) -> None:
         self.updates += 1
-        d = self.decay * (1.0 - math.exp(-float(self.updates) / 25.0))
-        msd = model.state_dict()
-        for k, v in self.ema.state_dict().items():
-            src = msd[k].detach()
-            if v.dtype.is_floating_point:
-                v.mul_(d).add_(src, alpha=1.0 - d)
-            else:
-                v.copy_(src)
+        d = self.decay * (1.0 - math.exp(-float(self.updates) / 20.0))
+        if self._ema_float:
+            try:
+                torch._foreach_mul_(self._ema_float, d)
+                torch._foreach_add_(self._ema_float, self._src_float, alpha=1.0 - d)
+            except Exception:
+                for dst, src in zip(self._ema_float, self._src_float):
+                    dst.mul_(d).add_(src.detach(), alpha=1.0 - d)
+        for dst, src in self._pairs_other:
+            dst.copy_(src)
 
 
 def _quick_val_rmse(
@@ -262,6 +294,9 @@ def train_fastpose(
         skeleton_edges=edge_indices,
         symmetry_pairs=sym_indices,
         stride=4,
+        kp_stride=int(cfg.kp_stride),
+        backbone=str(cfg.backbone).lower(),
+        pretrained=bool(cfg.pretrained),
     )
 
     schema_path = out_dir / "pose_schema.json"
@@ -271,14 +306,18 @@ def train_fastpose(
     model = FastPoseNet(model_cfg).to(device)
     ema = _ModelEMA(model, decay=float(cfg.ema_decay)) if cfg.ema_decay > 0.0 else None
 
+    eff_aug = adapt_augment_config_for_samples(
+        tr_list, cfg.augment, symmetry_pairs=sym_indices
+    )
     train_ds = FastPoseTorchDataset(
         tr_list,
         mode=mode,
         num_keypoints=len(kp_names),
         input_hw=(h_in, w_in),
         stride=model_cfg.stride,
+        kp_stride=model_cfg.kp_stride,
         symmetry_pairs=sym_indices,
-        augment=cfg.augment,
+        augment=eff_aug,
         seed=int(cfg.seed),
     )
     val_ds = FastPoseTorchDataset(
@@ -287,6 +326,7 @@ def train_fastpose(
         num_keypoints=len(kp_names),
         input_hw=(h_in, w_in),
         stride=model_cfg.stride,
+        kp_stride=model_cfg.kp_stride,
         symmetry_pairs=sym_indices,
         augment=None,
         seed=int(cfg.seed) + 1000,
@@ -315,8 +355,19 @@ def train_fastpose(
         stride=model_cfg.stride,
     )
 
+    if bool(cfg.pretrained) and str(cfg.backbone).lower() != "repres":
+        param_groups = [
+            {
+                "params": model.backbone_parameters(),
+                "lr": float(cfg.lr) * float(cfg.backbone_lr_mult),
+            },
+            {"params": model.head_parameters(), "lr": float(cfg.lr)},
+        ]
+    else:
+        param_groups = [{"params": model.parameters(), "lr": float(cfg.lr)}]
+
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        param_groups,
         lr=float(cfg.lr),
         weight_decay=float(cfg.weight_decay),
     )
@@ -345,6 +396,8 @@ def train_fastpose(
         else (1 if total_epochs <= 10 else max(1, total_epochs // 8))
     )
 
+    global_step = 0
+    ema_every = max(1, int(cfg.ema_every))
     for epoch in range(1, total_epochs + 1):
         train_ds.set_epoch(epoch)
         model.train()
@@ -379,7 +432,10 @@ def train_fastpose(
                     )
                 optimizer.step()
 
-            if ema is not None:
+            global_step += 1
+            if ema is not None and (
+                global_step % ema_every == 0 or epoch == total_epochs
+            ):
                 ema.update(model)
             running_loss += float(loss.detach().item())
             n_steps += 1
@@ -460,6 +516,7 @@ def train_fastpose(
         except Exception:
             onnx_path = None
 
+    sync_torch_device(device)
     elapsed = time.perf_counter() - t0
     result = FastPoseTrainResult(
         output_dir=out_dir,

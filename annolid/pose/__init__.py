@@ -19,8 +19,16 @@ __all__ = [
     "FastPosePredictor",
     "train_fastpose",
     "export_fastpose_onnx",
+    "quantize_fastpose_onnx_int8",
+    "load_video_pose_samples",
+    "split_pose_samples_temporal",
+    "recommend_input_size",
+    "link_pose_tracks_hungarian",
+    "smooth_pose_dataset_temporal",
+    "evaluate_pose_tracking_vs_csv",
     "generate_synthetic_pose_dataset",
     "run_pose_benchmark",
+    "run_real_video_benchmark",
 ]
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
@@ -33,11 +41,37 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "train_fastpose": ("annolid.pose.trainer", "train_fastpose"),
     "FastPosePredictor": ("annolid.pose.predictor", "FastPosePredictor"),
     "export_fastpose_onnx": ("annolid.pose.export", "export_fastpose_onnx"),
+    "quantize_fastpose_onnx_int8": (
+        "annolid.pose.export",
+        "quantize_fastpose_onnx_int8",
+    ),
+    "load_video_pose_samples": ("annolid.pose.dataset", "load_video_pose_samples"),
+    "split_pose_samples_temporal": (
+        "annolid.pose.dataset",
+        "split_pose_samples_temporal",
+    ),
+    "recommend_input_size": ("annolid.pose.dataset", "recommend_input_size"),
+    "link_pose_tracks_hungarian": (
+        "annolid.pose.temporal",
+        "link_pose_tracks_hungarian",
+    ),
+    "smooth_pose_dataset_temporal": (
+        "annolid.pose.temporal",
+        "smooth_pose_dataset_temporal",
+    ),
+    "evaluate_pose_tracking_vs_csv": (
+        "annolid.pose.temporal",
+        "evaluate_pose_tracking_vs_csv",
+    ),
     "generate_synthetic_pose_dataset": (
         "annolid.pose.synthetic",
         "generate_synthetic_pose_dataset",
     ),
     "run_pose_benchmark": ("annolid.pose.benchmark", "run_pose_benchmark"),
+    "run_real_video_benchmark": (
+        "annolid.pose.benchmark",
+        "run_real_video_benchmark",
+    ),
 }
 
 
