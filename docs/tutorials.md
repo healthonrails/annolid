@@ -8,6 +8,7 @@ This page points to practical tutorial material that exists in the repository to
 | --- | --- |
 | Follow a complete worked real-data demo (polygons, 14 keypoints, QC, zones, report) | [Resident-Intruder End-to-End Walkthrough (`mouse083_task1_annotator1`)](tutorials/mouse083_resident_intruder_showcase.md) |
 | Train FastPose models, run ONNX/INT8 inference, benchmark vs. SLEAP, and build HTML reports | [FastPose Studio End-to-End GUI Tutorial (with generated dataset)](tutorials/fastpose_studio_tutorial.md) |
+| Create, customize, and drive 3D Mouse, Rat, and *Drosophila* digital twins (GUI, Sim-to-Real, Real-to-Sim & Python) | [Create 3D Animal Digital Twins Step-by-Step Tutorial](tutorials/create_3d_animal_digital_twins.md) |
 | Learn the basic GUI tracking loop | [Tracking four interacting mice with one labeled frame](https://youtu.be/PNbPA649r78) and [Workflows](workflows.md) |
 | Downsample or preprocess videos | [GUI video downsample workflow](tutorials/video_downsample_workflow.md) and [Video Processing with FFmpeg](tutorials/video_ffmpeg_processing.md) |
 | Speed up CUTIE tracking | [Segment-based batch tracking](tutorials/segment-based-batch-tracking.md#11-reduce-cutie-analysis-time) and [GUI video downsample workflow](tutorials/video_downsample_workflow.md#practical-presets) |
@@ -30,6 +31,7 @@ This page points to practical tutorial material that exists in the repository to
 
 - [Resident-Intruder End-to-End Walkthrough (`mouse083_task1_annotator1`)](tutorials/mouse083_resident_intruder_showcase.md)
 - [FastPose Studio Tutorial: End-to-End Pose Training, Inference, Processing & Reports](tutorials/fastpose_studio_tutorial.md)
+- [Step-by-Step Tutorial: Creating 3D Animal Digital Twins in Annolid](tutorials/create_3d_animal_digital_twins.md)
 - [GUI video downsample workflow (single video + batch overrides)](tutorials/video_downsample_workflow.md)
 - [Behavior labeling with Timeline, Flags, and Annolid Bot](tutorials/behavior_timeline_flags_bot.md)
 - [Segment-based batch tracking](tutorials/segment-based-batch-tracking.md)
