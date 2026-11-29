@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from annolid.annotation.pose_interop.deeplabcut import (
     find_dlc_analysis_file_for_video,
@@ -19,10 +19,12 @@ from annolid.annotation.pose_interop.labelme import (
     read_pose_from_tracking_csv,
     write_pose_to_coco_json,
     write_pose_to_labelme_dir,
+    write_pose_to_tracking_csv,
 )
 from annolid.annotation.pose_interop.model import (
     PoseDataset,
     detect_pose_source_format,
+    normalize_shape_mode,
 )
 from annolid.annotation.pose_interop.sleap import (
     SleapH5Reader,
@@ -46,6 +48,13 @@ _FORMAT_ALIASES = {
     "lightning-pose": "deeplabcut_csv",
     "lightning_pose": "deeplabcut_csv",
     "simba": "deeplabcut_csv",
+    "bsoid": "deeplabcut_csv",
+    "b-soid": "deeplabcut_csv",
+    "b_soid": "deeplabcut_csv",
+    "vame": "deeplabcut_csv",
+    "moseq": "deeplabcut_csv",
+    "keypoint-moseq": "deeplabcut_csv",
+    "keypoint_moseq": "deeplabcut_csv",
     "movement": "deeplabcut_csv",
     "dlc-h5": "deeplabcut_h5",
     "deeplabcut-h5": "deeplabcut_h5",
@@ -101,8 +110,10 @@ def read_pose_dataset(
     include_predicted: bool = True,
     include_occluded: bool = True,
     recursive: bool = False,
+    shape_mode: str = "auto",
 ) -> PoseDataset:
     """Load any supported pose/tracking source into a canonical ``PoseDataset``."""
+    resolved_shape_mode = normalize_shape_mode(shape_mode)
     src_path = Path(source).expanduser().resolve()
     fmt = normalize_pose_format(source_format)
     if fmt == "auto":
@@ -145,12 +156,15 @@ def read_pose_dataset(
             src_path,
             pose_schema=pose_schema,
             recursive=recursive,
+            shape_mode=resolved_shape_mode,
+            default_instance=default_instance,
         )
     if fmt == "annolid_tracking_csv":
         return read_pose_from_tracking_csv(
             src_path,
             pose_schema=pose_schema,
             default_instance=default_instance,
+            shape_mode=resolved_shape_mode,
         )
     if fmt == "coco_json":
         return read_pose_from_coco_json(src_path)
@@ -400,6 +414,79 @@ def import_pose_to_labelme(
     return summary
 
 
+_SIBLING_VIDEO_EXTS: Tuple[str, ...] = (
+    ".mp4",
+    ".avi",
+    ".mov",
+    ".mkv",
+    ".m4v",
+    ".mpg",
+    ".mpeg",
+)
+
+
+def discover_sibling_video_for_source(source: str | Path) -> Optional[Path]:
+    """Locate a matching source video beside an Annolid folder, JSON, or tracking CSV.
+
+    Handles standard Annolid layouts such as:
+    - ``/dir/session01/`` -> ``/dir/session01.mp4``
+    - ``/dir/session01_tracking.csv`` / ``/dir/session01_tracked.csv`` -> ``/dir/session01.mp4``
+    - ``/dir/session01/000000000.json`` -> ``/dir/session01.mp4``
+    """
+    src = Path(source).expanduser()
+    if not src.exists():
+        return None
+
+    candidates: List[Tuple[Path, str]] = []
+    if src.is_dir():
+        candidates.append((src.parent, src.name))
+    elif src.is_file():
+        stem = src.stem
+        base_stem = stem
+        for suffix in ("_tracking", "_tracked"):
+            if base_stem.endswith(suffix) and len(base_stem) > len(suffix):
+                base_stem = base_stem[: -len(suffix)]
+                break
+        if base_stem != stem:
+            candidates.append((src.parent, base_stem))
+        candidates.append((src.parent, stem))
+        if src.suffix.lower() == ".json":
+            candidates.append((src.parent.parent, src.parent.name))
+
+    seen: set[Tuple[Path, str]] = set()
+    for folder, stem_name in candidates:
+        key = (folder, stem_name)
+        if not stem_name or key in seen or not folder.is_dir():
+            continue
+        seen.add(key)
+        for ext in _SIBLING_VIDEO_EXTS:
+            cand = folder / f"{stem_name}{ext}"
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _probe_video_frame_count(video_path: Optional[str | Path]) -> Optional[int]:
+    if not video_path:
+        return None
+    vp = Path(video_path).expanduser()
+    if not vp.is_file():
+        return None
+    try:
+        import cv2
+
+        cap = cv2.VideoCapture(str(vp))
+        if not cap.isOpened():
+            return None
+        try:
+            count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            return count if count > 0 else None
+        finally:
+            cap.release()
+    except Exception:
+        return None
+
+
 def export_pose_dataset(
     source: str | Path,
     output_path: str | Path,
@@ -415,19 +502,36 @@ def export_pose_dataset(
     embed_images: bool = False,
     write_config_yaml: bool = True,
     recursive: bool = False,
+    shape_mode: str = "auto",
+    fill_missing_frames: bool = False,
+    total_frames: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Export Annolid LabelMe / Tracking CSV / COCO / pose data to DLC, Lightning Pose, or SLEAP."""
+    """Export Annolid LabelMe / AnnotationStore / Tracking CSV / COCO / pose data to DLC, Lightning Pose, SLEAP, SimBA, B-SOiD, VAME, movement, COCO, or Annolid tracking CSV."""
     tgt_fmt = normalize_pose_format(target_format)
+    resolved_video_path: Optional[str | Path] = video_path
+    if resolved_video_path is None and fill_missing_frames:
+        resolved_video_path = discover_sibling_video_for_source(source)
+
     dataset = read_pose_dataset(
         source,
         source_format=source_format,
-        video_path=video_path,
+        video_path=resolved_video_path,
         pose_schema=pose_schema,
         recursive=recursive,
+        shape_mode=shape_mode,
     )
     if not dataset.frames:
         raise ValueError(f"No pose frames found in {source}.")
 
+    resolved_total_frames: Optional[int] = (
+        int(total_frames)
+        if total_frames is not None and int(total_frames) > 0
+        else None
+    )
+    if fill_missing_frames and resolved_total_frames is None and resolved_video_path:
+        resolved_total_frames = _probe_video_frame_count(resolved_video_path)
+
+    shape_mode_used = str(dataset.metadata.get("shape_mode_used") or shape_mode)
     out = Path(output_path).expanduser().resolve()
     if tgt_fmt == "deeplabcut_csv":
         if out.is_dir():
@@ -437,14 +541,24 @@ def export_pose_dataset(
             out,
             scorer=scorer,
             multi_animal=multi_animal,
+            fill_missing_frames=fill_missing_frames,
+            total_frames=resolved_total_frames,
+        )
+        max_fidx = max((int(f.frame_index) for f in dataset.frames), default=-1)
+        exported_count = (
+            max(resolved_total_frames or 0, max_fidx + 1)
+            if (fill_missing_frames or resolved_total_frames is not None)
+            else len(dataset.frames)
         )
         return {
             "target_format": "deeplabcut_csv",
             "output_path": str(written),
-            "frames_exported": len(dataset.frames),
+            "frames_exported": exported_count,
             "multi_animal": bool(
                 multi_animal if multi_animal is not None else dataset.is_multi_animal()
             ),
+            "shape_mode": shape_mode_used,
+            "fill_missing_frames": bool(fill_missing_frames),
             "keypoints": dataset.resolved_keypoints(),
             "instances": dataset.resolved_instances(),
         }
@@ -457,14 +571,24 @@ def export_pose_dataset(
             out,
             scorer=scorer,
             multi_animal=multi_animal,
+            fill_missing_frames=fill_missing_frames,
+            total_frames=resolved_total_frames,
+        )
+        max_fidx = max((int(f.frame_index) for f in dataset.frames), default=-1)
+        exported_count = (
+            max(resolved_total_frames or 0, max_fidx + 1)
+            if (fill_missing_frames or resolved_total_frames is not None)
+            else len(dataset.frames)
         )
         return {
             "target_format": "deeplabcut_h5",
             "output_path": str(written),
-            "frames_exported": len(dataset.frames),
+            "frames_exported": exported_count,
             "multi_animal": bool(
                 multi_animal if multi_animal is not None else dataset.is_multi_animal()
             ),
+            "shape_mode": shape_mode_used,
+            "fill_missing_frames": bool(fill_missing_frames),
             "keypoints": dataset.resolved_keypoints(),
             "instances": dataset.resolved_instances(),
         }
@@ -481,6 +605,7 @@ def export_pose_dataset(
             multi_animal=multi_animal,
         )
         res["target_format"] = "deeplabcut_project"
+        res["shape_mode"] = shape_mode_used
         return res
 
     if tgt_fmt == "sleap_analysis_h5":
@@ -489,13 +614,22 @@ def export_pose_dataset(
         written = write_sleap_analysis_h5(
             dataset,
             out,
-            video_path=video_path,
+            video_path=resolved_video_path,
+            total_frames=resolved_total_frames,
+        )
+        max_fidx = max((int(f.frame_index) for f in dataset.frames), default=-1)
+        exported_count = (
+            max(resolved_total_frames or 0, max_fidx + 1)
+            if (fill_missing_frames or resolved_total_frames is not None)
+            else len(dataset.frames)
         )
         return {
             "target_format": "sleap_analysis_h5",
             "output_path": str(written),
-            "frames_exported": len(dataset.frames),
+            "frames_exported": exported_count,
             "multi_animal": dataset.is_multi_animal(),
+            "shape_mode": shape_mode_used,
+            "fill_missing_frames": bool(fill_missing_frames),
             "keypoints": dataset.resolved_keypoints(),
             "instances": dataset.resolved_instances(),
         }
@@ -507,7 +641,7 @@ def export_pose_dataset(
         written = write_sleap_slp(
             dataset,
             out,
-            video_path=video_path,
+            video_path=resolved_video_path,
             embed_images=embed_images,
         )
         return {
@@ -516,6 +650,7 @@ def export_pose_dataset(
             "embed_images": bool(embed_images),
             "frames_exported": len(dataset.frames),
             "multi_animal": dataset.is_multi_animal(),
+            "shape_mode": shape_mode_used,
             "keypoints": dataset.resolved_keypoints(),
             "instances": dataset.resolved_instances(),
         }
@@ -526,9 +661,19 @@ def export_pose_dataset(
     if tgt_fmt == "coco_json":
         if out.is_dir():
             out = out / f"{Path(source).stem}_coco_keypoints.json"
-        return write_pose_to_coco_json(dataset, out)
+        res = write_pose_to_coco_json(dataset, out)
+        res["shape_mode"] = shape_mode_used
+        return res
+
+    if tgt_fmt == "annolid_tracking_csv":
+        if out.is_dir():
+            out = out / f"{Path(source).stem}_tracking.csv"
+        res = write_pose_to_tracking_csv(dataset, out)
+        res["shape_mode"] = shape_mode_used
+        return res
 
     raise ValueError(
         f"Unsupported export target_format={target_format!r}. "
-        "Choose one of: deeplabcut_csv, deeplabcut_project, sleap_analysis_h5, sleap_slp, labelme_dir, coco_json."
+        "Choose one of: deeplabcut_csv, deeplabcut_h5, deeplabcut_project, "
+        "sleap_analysis_h5, sleap_slp, labelme_dir, coco_json, annolid_tracking_csv."
     )

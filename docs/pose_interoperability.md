@@ -9,8 +9,26 @@ Annolid provides bidirectional import and export for pose and keypoint tracking 
 | **Lightning Pose** (`.csv`, training projects) | Uses DLC 3- and 4-row CSV format | Same as DeepLabCut CSV / training project | Use `--format lightning-pose` or `--format auto`. |
 | **SLEAP** projects (`.slp`, `.pkg.slp`) | Multi-video, `/tracks_json` track names, point/instance scores, skeleton edges & symmetry, occluded keypoints | `.slp` or self-contained `.pkg.slp` (`--embed-images`) | Prefers user labels over overlapping predictions on the same frame by default. |
 | **SLEAP** Analysis HDF5 (`.analysis.h5`) | `/tracks`, `/node_names`, `/track_names`, `/edge_names`, `/point_scores`, `/instance_scores` | Standard SLEAP analysis HDF5 (`tracks`, `point_scores`, `instance_scores`, `track_occupancy`, `edge_names`, `edge_inds`) | Requires `h5py` (`pip install 'annolid[sleap]'`). |
-| **SimBA / B-SOiD / VAME / Keypoint-MoSeq / `movement`** | Standard DLC CSV or SLEAP `.analysis.h5` | `--format deeplabcut-csv`, `--format simba`, or `--format sleap-h5` | Directly readable from Annolid LabelMe folders, `AnnotationStore` NDJSON, or `*_tracking.csv`. |
+| **SimBA / B-SOiD / VAME / Keypoint-MoSeq / `movement`** | Standard DLC CSV or SLEAP `.analysis.h5` | `--format deeplabcut-csv`, `--format simba`, `--format b-soid`, `--format vame`, `--format keypoint-moseq`, `--format movement`, or `--format sleap-h5` | Works directly from Annolid segmentation/detection LabelMe folders (polygons, masks, bboxes), `AnnotationStore` NDJSON, `*_tracking.csv` / `*_tracked.csv`, or pose keypoints. Use `--single-animal` for 3-row flattened CSVs and `--fill-missing-frames` for video-aligned `0..N-1` rows. |
+| **Annolid Tracking CSV (`*_tracking.csv`)** | `*_tracking.csv` & `*_tracked.csv` (auto-discovers `pose_schema.json`, splits `<animal>:<part>` & multi-animal prefixes, filters mixed parent polygons cleanly) | `--format tracking-csv` / `--format annolid-tracking-csv` | Bidirectional bridge: export DeepLabCut / SLEAP / COCO pose predictions into Annolid `*_tracking.csv` for Annolid zone, kinematics, and Track QC post-processing. |
 | **COCO Keypoints** (`.json`) | Keypoints + skeleton edges (with bbox-center fallback) and optional `pose_schema.json` export | COCO keypoints export with canonical `PoseSchema` order, 1-indexed `skeleton` edges, and `coco2deeplabcut` real DLC CSV export | Preserves visibility (`1=occluded`, `2=visible`) in both directions. |
+
+---
+
+## Exporting Annolid Segmentation & Tracking Models to Pose Formats
+
+Annolid segmentation, detection, and VOS models (Mask R-CNN, YOLO, Cutie, SAM2/SAM3, body-part segmentation) output polygons, masks, bounding boxes, `*_annotations.ndjson`, and `*_tracking.csv` / `*_tracked.csv`. You can export these outputs directly into pose-model formats (DeepLabCut `.csv`/`.h5`, SLEAP `.analysis.h5`/`.slp`, SimBA, B-SOiD, VAME, Keypoint-MoSeq, `movement`, COCO Keypoints) using `--shape-mode`:
+
+- **`auto` (default)**: Uses `point` keypoints when present; if a folder contains only polygon/mask/rectangle/circle outputs (no point shapes), automatically extracts their centroids. On mixed `*_tracking.csv` files containing both parent animal bounding polygons and point keypoints, keeps the keypoints cleanly without creating duplicate tracks.
+- **`points`**: Strictly `point` keypoint shapes only.
+- **`centroids`**: Extracts `(cx, cy)` centroids from non-zone polygon, mask, rectangle, and circle shapes.
+- **`all`**: Combines `point` keypoints and non-point shape centroids (attaching parent animal polygons as `centroid` on the same animal track).
+- **`body-parts`**: Converts Annolid body-part segmentation polygons/masks (`head`, `snout`, `ear`, `torso`, `tail` or insect `head`, `thorax`, `abdomen`) — from either a LabelMe/AnnotationStore folder or a `*_tracking.csv` containing COCO RLE masks in the `segmentation` column — into canonical 7-keypoint CalMS21/MARS mouse or 5-keypoint insect skeletons.
+
+For downstream behavioral pipelines that index frames strictly by row position (`SimBA`, `B-SOiD`, `VAME`, `Keypoint-MoSeq`, `movement`), pass:
+
+- `--fill-missing-frames` (optionally with `--video trial.mp4` or `--total-frames N`) to pad undetected frames (`0..N-1`) with `NaN` rows. When `--video` and `--total-frames` are omitted, Annolid automatically discovers a sibling video (e.g., `trial.mp4` beside `trial/` or `trial_tracking.csv`) so trailing undetected frames are padded to the exact video length.
+- `--single-animal` to flatten multi-animal exports into a 3-row header (`scorer / bodyparts / coords`, e.g., `mouse_1_nose`, `mouse_2_nose`) without dropping animals.
 
 ---
 
@@ -27,9 +45,11 @@ Open **Tools → DeepLabCut / Lightning Pose Import & Export…**:
 2. **Import DLC / Lightning Pose training data**:
    - Select a `labeled-data` folder containing `CollectedData_*.csv` or `CollectedData_*.h5`.
    - If a sibling `config.yaml` exists, Annolid reads its `skeleton` edges and body-part ordering into `pose_schema.json`.
-3. **Export Annolid LabelMe / Tracking → DeepLabCut / Lightning Pose / SimBA**:
-   - Select a LabelMe annotation directory (including `*_annotations.ndjson` `AnnotationStore` files) or an Annolid `*_tracking.csv`.
-   - Choose **Analysis CSV** (for DeepLabCut, Lightning Pose, SimBA, B-SOiD, VAME, or `movement`) or **Training Project** (`labeled-data/` + `config.yaml`).
+3. **Export Annolid LabelMe / Tracking → DeepLabCut / Lightning Pose / SimBA / B-SOiD**:
+   - Select a LabelMe annotation directory (including `*_annotations.ndjson` `AnnotationStore` files with either keypoints or segmentation polygons/masks) or an Annolid `*_tracking.csv` / `*_tracked.csv`.
+   - Choose **Analysis CSV** (for DeepLabCut, Lightning Pose, SimBA, B-SOiD, VAME, Keypoint-MoSeq, or `movement`), **Analysis HDF5 (`.h5`)**, or **Training Project** (`labeled-data/` + `config.yaml`).
+   - Optionally select **Shape extraction** (`Auto`, `Keypoints only`, `Centroids`, `All`, or `Body-part masks → 7-kp`), **Header layout** (`Auto`, 3-row flattened single-animal, or 4-row multi-animal), and **Pad missing frames (`0..N-1`)**.
+   - You can also export pose-model outputs in one click directly from **Convert → Export Tracking CSV(s)** via the optional **Also export pose-model compatible output** checkbox.
 
 ### SLEAP (`.slp`, `.pkg.slp`, `.analysis.h5`)
 
@@ -103,6 +123,27 @@ annolid-run export-pose ./trial_tracking.csv \
   --format sleap-h5 \
   --video ./trial.mp4 \
   -o ./trial.analysis.h5
+
+# Export Annolid segmentation / mask / polygon outputs (centroids) to video-aligned 3-row SimBA / B-SOiD CSV
+annolid-run export-pose ./trial_segmentation_results \
+  --format b-soid \
+  --shape-mode centroids \
+  --single-animal \
+  --fill-missing-frames \
+  --video ./trial.mp4 \
+  -o ./trial_bsoid.csv
+
+# Export Annolid body-part segmentation masks directly to a 7-keypoint SLEAP Analysis HDF5
+annolid-run export-pose ./trial_body_parts \
+  --format sleap-h5 \
+  --shape-mode body-parts \
+  --video ./trial.mp4 \
+  -o ./trial_7kp.analysis.h5
+
+# Export external DeepLabCut / SLEAP predictions to Annolid *_tracking.csv for Annolid post-processing
+annolid-run export-pose ./trialDLC_dlcrnet_filtered.csv \
+  --format tracking-csv \
+  -o ./trial_tracking.csv
 
 # Export LabelMe folder to a self-contained SLEAP .pkg.slp
 annolid-run export-pose ./trial_labelme \

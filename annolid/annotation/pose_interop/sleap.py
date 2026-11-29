@@ -1797,6 +1797,7 @@ def write_sleap_analysis_h5(
     *,
     video_path: Optional[str | Path] = None,
     default_score: float = 1.0,
+    total_frames: Optional[int] = None,
 ) -> Path:
     """Export a ``PoseDataset`` to SLEAP Analysis HDF5 format (``.analysis.h5``).
 
@@ -1820,7 +1821,8 @@ def write_sleap_analysis_h5(
     schema = dataset.to_pose_schema(preset="auto")
 
     frame_indices = [int(f.frame_index) for f in dataset.frames]
-    n_frames = (max(frame_indices) + 1) if frame_indices else 0
+    max_obs = (max(frame_indices) + 1) if frame_indices else 0
+    n_frames = max(int(total_frames or 0), max_obs)
     n_tracks = len(instances)
     n_nodes = len(keypoints)
 

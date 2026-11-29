@@ -1239,6 +1239,10 @@ def _cmd_import_pose(args: argparse.Namespace) -> int:
 def _cmd_export_pose(args: argparse.Namespace) -> int:
     from annolid.services.export import export_pose_dataset
 
+    multi_animal = args.multi_animal
+    if bool(getattr(args, "single_animal", False)):
+        multi_animal = False
+
     summary = export_pose_dataset(
         args.source,
         args.output,
@@ -1247,12 +1251,15 @@ def _cmd_export_pose(args: argparse.Namespace) -> int:
         pose_schema=args.pose_schema,
         video_path=args.video,
         scorer=str(args.scorer or "annolid"),
-        multi_animal=args.multi_animal,
+        multi_animal=multi_animal,
         video_name=args.video_name,
         copy_images=not bool(args.no_copy_images),
         embed_images=bool(args.embed_images),
         write_config_yaml=not bool(args.no_config_yaml),
         recursive=bool(args.recursive),
+        shape_mode=str(getattr(args, "shape_mode", "auto") or "auto"),
+        fill_missing_frames=bool(getattr(args, "fill_missing_frames", False)),
+        total_frames=getattr(args, "total_frames", None),
     )
     print(json.dumps(summary, indent=2))
     return 0
@@ -5264,17 +5271,17 @@ def _build_root_parser() -> argparse.ArgumentParser:
 
     export_pose_p = sub.add_parser(
         "export-pose",
-        help="Export Annolid LabelMe / AnnotationStore / Tracking CSV / COCO pose data to DeepLabCut (CSV or training project), Lightning Pose, SimBA, or SLEAP (.slp / .analysis.h5).",
+        help="Export Annolid LabelMe / AnnotationStore / Tracking CSV / COCO pose or segmentation data to DeepLabCut (CSV/H5/project), Lightning Pose, SimBA, B-SOiD, VAME, Keypoint-MoSeq, movement, SLEAP (.slp / .analysis.h5), COCO, or Annolid tracking CSV.",
     )
     export_pose_p.add_argument(
         "source",
-        help="Input LabelMe directory, single LabelMe JSON, Annolid *_tracking.csv, COCO JSON, or pose file.",
+        help="Input LabelMe directory, single LabelMe JSON, Annolid *_tracking.csv / *_tracked.csv, COCO JSON, or pose file.",
     )
     export_pose_p.add_argument(
         "--output",
         "-o",
         required=True,
-        help="Output file path (.csv, .h5, .slp, .pkg.slp) or project directory (for deeplabcut-project).",
+        help="Output file path (.csv, .h5, .slp, .pkg.slp, .json) or project directory (for deeplabcut-project).",
     )
     export_pose_p.add_argument(
         "--format",
@@ -5285,18 +5292,38 @@ def _build_root_parser() -> argparse.ArgumentParser:
             "deeplabcut-project",
             "lightning-pose",
             "simba",
+            "bsoid",
+            "b-soid",
+            "vame",
+            "keypoint-moseq",
+            "moseq",
+            "movement",
             "sleap-h5",
             "sleap-slp",
             "labelme",
             "coco",
             "coco-json",
+            "tracking-csv",
+            "annolid-tracking-csv",
         ),
-        help="Target pose format.",
+        help="Target pose or tracking format.",
     )
     export_pose_p.add_argument(
         "--source-format",
         default="auto",
         help="Input format hint (default: auto).",
+    )
+    export_pose_p.add_argument(
+        "--shape-mode",
+        default="auto",
+        choices=("auto", "points", "centroids", "all", "body-parts"),
+        help=(
+            "How to extract coordinates from Annolid LabelMe / AnnotationStore / Tracking CSV inputs: "
+            "'auto' uses point keypoints when present and falls back to polygon/mask/bbox centroids, "
+            "'points' keeps keypoints only, 'centroids' uses polygon/mask/bbox centroids, "
+            "'all' combines both, and 'body-parts' derives canonical 7-kp mouse or 5-kp insect skeletons "
+            "from body-part segmentation masks (default: auto)."
+        ),
     )
     export_pose_p.add_argument(
         "--pose-schema",
@@ -5306,18 +5333,36 @@ def _build_root_parser() -> argparse.ArgumentParser:
     export_pose_p.add_argument(
         "--video",
         default=None,
-        help="Optional source video path recorded in SLEAP metadata.",
+        help="Optional source video path (used for SLEAP metadata and frame count when --fill-missing-frames is set).",
     )
     export_pose_p.add_argument(
         "--scorer",
         default="annolid",
         help="Scorer name for DeepLabCut / Lightning Pose exports (default: annolid).",
     )
-    export_pose_p.add_argument(
+    export_animal_grp = export_pose_p.add_mutually_exclusive_group()
+    export_animal_grp.add_argument(
         "--multi-animal",
         action="store_true",
         default=None,
         help="Force 4-level multi-animal DLC header (auto-detected by default).",
+    )
+    export_animal_grp.add_argument(
+        "--single-animal",
+        action="store_true",
+        default=False,
+        help="Force 3-level single-animal DLC header (flattens multi-animal columns for SimBA / B-SOiD / VAME).",
+    )
+    export_pose_p.add_argument(
+        "--fill-missing-frames",
+        action="store_true",
+        help="Pad missing frames (0..N-1) with NaN rows for video-aligned DLC / SimBA / B-SOiD / VAME / SLEAP exports.",
+    )
+    export_pose_p.add_argument(
+        "--total-frames",
+        type=int,
+        default=None,
+        help="Optional total frame count when padding missing frames without a --video file.",
     )
     export_pose_p.add_argument(
         "--video-name",

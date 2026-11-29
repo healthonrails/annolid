@@ -26,6 +26,43 @@ from annolid.utils.body_part_shapes import infer_intra_part_skeleton_edges
 HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
 ZIP_MAGIC = b"PK\x03\x04"
 
+_SHAPE_MODE_ALIASES: Dict[str, str] = {
+    "": "auto",
+    "auto": "auto",
+    "point": "points",
+    "points": "points",
+    "keypoint": "points",
+    "keypoints": "points",
+    "centroid": "centroids",
+    "centroids": "centroids",
+    "polygon": "centroids",
+    "polygons": "centroids",
+    "mask": "centroids",
+    "masks": "centroids",
+    "shape": "centroids",
+    "shapes": "centroids",
+    "all": "all",
+    "both": "all",
+    "points+centroids": "all",
+    "body_parts": "body_parts",
+    "body-parts": "body_parts",
+    "bodyparts": "body_parts",
+    "body_parts_to_pose": "body_parts",
+    "body-parts-to-pose": "body_parts",
+    "geometric": "body_parts",
+}
+
+
+def normalize_shape_mode(mode: Optional[str]) -> str:
+    """Normalize a pose shape extraction mode for Annolid LabelMe / Tracking sources."""
+    raw = str(mode or "auto").strip().lower()
+    if raw not in _SHAPE_MODE_ALIASES:
+        supported = ("auto", "points", "centroids", "all", "body_parts")
+        raise ValueError(
+            f"Unsupported shape_mode {mode!r}. Choose one of: {', '.join(supported)}."
+        )
+    return _SHAPE_MODE_ALIASES[raw]
+
 
 def is_finite_number(value: Any) -> bool:
     """Return True when ``value`` can be converted to a finite float."""
@@ -309,7 +346,11 @@ def detect_pose_source_format(path: str | Path) -> str:
         header_tokens = {
             tok.strip().lower() for tok in (head[0].split(",") if head else [])
         }
-        if {"frame_number", "instance_name", "cx", "cy"}.issubset(header_tokens):
+        if {"frame_number", "instance_name"}.issubset(header_tokens) and (
+            {"cx", "cy"}.issubset(header_tokens)
+            or {"cx_tracked", "cy_tracked"}.issubset(header_tokens)
+            or {"x1", "y1", "x2", "y2"}.issubset(header_tokens)
+        ):
             return "annolid_tracking_csv"
         return "unknown"
 

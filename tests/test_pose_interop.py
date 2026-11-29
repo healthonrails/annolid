@@ -921,12 +921,38 @@ def test_gui_dlc_and_sleap_dialogs_smoke(monkeypatch: pytest.MonkeyPatch) -> Non
     assert dlc_dlg.mode_combo.count() == 3
     dlc_dlg.mode_combo.setCurrentIndex(2)
     assert dlc_dlg.stack.currentIndex() == 2
+    export_fmts = [
+        dlc_dlg.export_format_combo.itemData(i)
+        for i in range(dlc_dlg.export_format_combo.count())
+    ]
+    assert export_fmts == ["deeplabcut-csv", "deeplabcut-h5", "deeplabcut-project"]
+    dlc_dlg.export_source_edit.setText("/tmp/trial_dir")
+    dlc_dlg._on_export_format_changed()
+    assert dlc_dlg.export_output_edit.text().endswith("_dlc.csv")
+    dlc_dlg.export_format_combo.setCurrentIndex(1)
+    assert dlc_dlg.export_output_edit.text().endswith("_dlc.h5")
+    assert dlc_dlg.export_fill_missing_check.isEnabled() is True
+    dlc_dlg.export_format_combo.setCurrentIndex(2)
+    assert dlc_dlg.export_output_edit.text().endswith("_dlc_project")
+    assert dlc_dlg.export_fill_missing_check.isEnabled() is False
+    assert dlc_dlg.export_shape_mode_combo.count() == 5
+    assert dlc_dlg.export_header_layout_combo.count() == 3
+    assert dlc_dlg.export_video_edit.text() == ""
     dlc_dlg.close()
 
     sleap_dlg = ConvertSleapDialog()
     assert sleap_dlg.mode_combo.count() == 2
     sleap_dlg.mode_combo.setCurrentIndex(1)
     assert sleap_dlg.stack.currentIndex() == 1
+    assert sleap_dlg.combo_export_shape_mode.count() == 5
+    sleap_dlg.txt_export_src.setText("/tmp/trial_dir")
+    sleap_dlg.txt_export_out.setText("/tmp/trial.analysis.h5")
+    sleap_dlg.combo_export_shape_mode.setCurrentIndex(2)
+    job = sleap_dlg._make_job()
+    assert job.shape_mode == "centroids"
+    assert job.fill_missing_frames is True
+    sleap_dlg.combo_export_fmt.setCurrentIndex(1)  # sleap-slp
+    assert sleap_dlg.chk_export_fill_missing.isEnabled() is False
     sleap_dlg.close()
 
 
@@ -1161,3 +1187,903 @@ def test_sleap_zip_containers_json_and_wrapped_hdf5_and_zipslip_safety(
     w0 = json.loads((out_wrapped / "000000000.json").read_text(encoding="utf-8"))
     assert w0["shapes"][0]["instance_label"] == "fly_1"
     assert w0["shapes"][0]["points"] == [[5.0, 6.0]]
+
+
+def test_polygon_mask_bbox_labelme_export_auto_and_explicit_shape_modes(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("h5py")
+    # 1. Pure Annolid segmentation/detection folder (NO point shapes): polygons, rectangle, circle, + zone
+    seg_dir = tmp_path / "annolid_seg_model"
+    seg_dir.mkdir()
+    frame0 = {
+        "version": "5.5.0",
+        "flags": {},
+        "imagePath": "000000000.png",
+        "imageData": None,
+        "imageWidth": 200,
+        "imageHeight": 200,
+        "shapes": [
+            {
+                "label": "nose",
+                "points": [[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]],
+                "group_id": 1,
+                "shape_type": "polygon",
+                "flags": {},
+                "score": 0.94,
+            },
+            {
+                "label": "left_ear",
+                "points": [[30.0, 10.0], [50.0, 30.0]],
+                "group_id": 2,
+                "shape_type": "rectangle",
+                "flags": {},
+                "score": 0.88,
+            },
+            {
+                "label": "tail_base",
+                "points": [[90.0, 100.0], [95.0, 100.0]],
+                "group_id": 3,
+                "shape_type": "circle",
+                "flags": {},
+                "score": 0.91,
+            },
+            {
+                "label": "arena_zone",
+                "points": [[0.0, 0.0], [200.0, 0.0], [200.0, 200.0], [0.0, 200.0]],
+                "group_id": None,
+                "shape_type": "polygon",
+                "flags": {"semantic_type": "zone"},
+            },
+        ],
+    }
+    (seg_dir / "clip_000000000.json").write_text(json.dumps(frame0), encoding="utf-8")
+
+    # Auto mode falls back to centroids on polygon-only outputs, ignores zones, and keeps single-animal body parts together.
+    ds_auto = read_pose_dataset(seg_dir)
+    assert ds_auto.metadata["shape_mode_used"] == "centroids"
+    assert ds_auto.is_multi_animal() is False
+    assert ds_auto.resolved_keypoints() == ["nose", "left_ear", "tail_base"]
+    kps = ds_auto.frames[0].instances[0].keypoints
+    assert (kps["nose"].x, kps["nose"].y) == pytest.approx((15.0, 15.0))
+    assert (kps["left_ear"].x, kps["left_ear"].y) == pytest.approx((40.0, 20.0))
+    assert (kps["tail_base"].x, kps["tail_base"].y) == pytest.approx((90.0, 100.0))
+    assert "arena_zone" not in kps
+
+    # Explicit points-only mode on a polygon-only folder produces no frames.
+    with pytest.raises(ValueError, match="No pose frames"):
+        export_pose_dataset(
+            seg_dir,
+            tmp_path / "should_fail.csv",
+            target_format="deeplabcut-csv",
+            shape_mode="points",
+        )
+
+    # Export directly to DLC CSV and SLEAP Analysis H5!
+    out_dlc = tmp_path / "seg_dlc.csv"
+    res_dlc = export_pose_dataset(seg_dir, out_dlc, target_format="deeplabcut-csv")
+    assert res_dlc["shape_mode"] == "centroids"
+    assert res_dlc["multi_animal"] is False
+    re_dlc = read_pose_dataset(out_dlc)
+    assert re_dlc.frames[0].instances[0].keypoints["nose"].x == pytest.approx(15.0)
+    assert re_dlc.frames[0].instances[0].keypoints["left_ear"].x == pytest.approx(40.0)
+
+    out_slp_h5 = tmp_path / "seg.analysis.h5"
+    export_pose_dataset(seg_dir, out_slp_h5, target_format="sleap-h5")
+    re_h5 = read_pose_dataset(out_slp_h5)
+    assert re_h5.resolved_keypoints() == ["nose", "left_ear", "tail_base"]
+
+    # 2. Mixed folder (whole-animal polygons + point keypoints): auto keeps points only, all includes centroid cleanly.
+    mixed_dir = tmp_path / "mixed_dir"
+    mixed_dir.mkdir()
+    mixed_payload = {
+        "version": "5.5.0",
+        "flags": {},
+        "imagePath": "000000000.png",
+        "imageWidth": 200,
+        "imageHeight": 200,
+        "shapes": [
+            {
+                "label": "mouse_1",
+                "points": [[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]],
+                "group_id": 0,
+                "shape_type": "polygon",
+                "flags": {},
+            },
+            {
+                "label": "mouse_1:nose",
+                "instance_label": "mouse_1",
+                "display_label": "nose",
+                "points": [[35.0, 20.0]],
+                "group_id": 0,
+                "shape_type": "point",
+                "flags": {"kp_visible": True},
+            },
+            {
+                "label": "mouse_2",
+                "points": [
+                    [100.0, 100.0],
+                    [140.0, 100.0],
+                    [140.0, 140.0],
+                    [100.0, 140.0],
+                ],
+                "group_id": 1,
+                "shape_type": "polygon",
+                "flags": {},
+            },
+            {
+                "label": "mouse_2:nose",
+                "instance_label": "mouse_2",
+                "display_label": "nose",
+                "points": [[135.0, 120.0]],
+                "group_id": 1,
+                "shape_type": "point",
+                "flags": {"kp_visible": True},
+            },
+        ],
+    }
+    (mixed_dir / "000000000.json").write_text(
+        json.dumps(mixed_payload), encoding="utf-8"
+    )
+
+    ds_mixed_auto = read_pose_dataset(mixed_dir, shape_mode="auto")
+    assert ds_mixed_auto.metadata["shape_mode_used"] == "points"
+    assert ds_mixed_auto.resolved_instances() == ["mouse_1", "mouse_2"]
+    assert ds_mixed_auto.resolved_keypoints() == ["nose"]
+
+    ds_mixed_all = read_pose_dataset(mixed_dir, shape_mode="all")
+    assert ds_mixed_all.resolved_instances() == ["mouse_1", "mouse_2"]
+    assert set(ds_mixed_all.resolved_keypoints()) == {"centroid", "nose"}
+    by_inst = {i.instance_name: i for i in ds_mixed_all.frames[0].instances}
+    assert by_inst["mouse_1"].keypoints["centroid"].x == pytest.approx(20.0)
+    assert by_inst["mouse_1"].keypoints["nose"].x == pytest.approx(35.0)
+
+    ds_mixed_cent = read_pose_dataset(mixed_dir, shape_mode="centroids")
+    assert ds_mixed_cent.resolved_instances() == ["mouse_1", "mouse_2"]
+    assert ds_mixed_cent.resolved_keypoints() == ["centroid"]
+
+
+def test_multi_animal_whole_body_and_hierarchical_polygons_no_sparse_cartesian(
+    tmp_path: Path,
+) -> None:
+    # 1. Distinct whole-animal labels with distinct group_ids (resident / intruder)
+    whole_dir = tmp_path / "whole_animals"
+    whole_dir.mkdir()
+    (whole_dir / "000000000.json").write_text(
+        json.dumps(
+            {
+                "version": "5.5.0",
+                "flags": {},
+                "imageWidth": 200,
+                "imageHeight": 200,
+                "shapes": [
+                    {
+                        "label": "resident",
+                        "group_id": 0,
+                        "shape_type": "polygon",
+                        "points": [[10, 10], [30, 10], [30, 30], [10, 30]],
+                        "flags": {},
+                    },
+                    {
+                        "label": "intruder",
+                        "group_id": 1,
+                        "shape_type": "polygon",
+                        "points": [[110, 110], [130, 110], [130, 130], [110, 130]],
+                        "flags": {},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ds_whole = read_pose_dataset(whole_dir)
+    assert ds_whole.resolved_instances() == ["resident", "intruder"]
+    assert ds_whole.resolved_keypoints() == ["centroid"]
+
+    # 2. Same class repeated with distinct group_ids (mouse #1, mouse #2)
+    same_cls_dir = tmp_path / "same_cls"
+    same_cls_dir.mkdir()
+    (same_cls_dir / "000000000.json").write_text(
+        json.dumps(
+            {
+                "version": "5.5.0",
+                "flags": {},
+                "imageWidth": 200,
+                "imageHeight": 200,
+                "shapes": [
+                    {
+                        "label": "mouse",
+                        "group_id": 1,
+                        "shape_type": "rectangle",
+                        "points": [[0, 0], [20, 20]],
+                        "flags": {},
+                    },
+                    {
+                        "label": "mouse",
+                        "group_id": 2,
+                        "shape_type": "rectangle",
+                        "points": [[100, 100], [120, 120]],
+                        "flags": {},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ds_same = read_pose_dataset(same_cls_dir)
+    assert ds_same.resolved_instances() == ["mouse_1", "mouse_2"]
+    assert ds_same.resolved_keypoints() == ["centroid"]
+
+    # 3. Hierarchical body-part polygons + parent animal polygons -> merged under same instances
+    hier_dir = tmp_path / "hier_parts"
+    hier_dir.mkdir()
+    (hier_dir / "000000000.json").write_text(
+        json.dumps(
+            {
+                "version": "5.5.0",
+                "flags": {},
+                "imageWidth": 200,
+                "imageHeight": 200,
+                "shapes": [
+                    {
+                        "label": "mouse_1",
+                        "group_id": 0,
+                        "shape_type": "polygon",
+                        "points": [[0, 0], [60, 0], [60, 40], [0, 40]],
+                        "flags": {},
+                    },
+                    {
+                        "label": "mouse_1:head",
+                        "parent_instance": "mouse_1",
+                        "part_label": "head",
+                        "group_id": 0,
+                        "shape_type": "polygon",
+                        "points": [[40, 10], [60, 10], [60, 30], [40, 30]],
+                        "flags": {"is_body_part": True},
+                    },
+                    {
+                        "label": "mouse_1:tail",
+                        "parent_instance": "mouse_1",
+                        "part_label": "tail",
+                        "group_id": 0,
+                        "shape_type": "polygon",
+                        "points": [[0, 15], [10, 15], [10, 25], [0, 25]],
+                        "flags": {"is_body_part": True},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ds_hier = read_pose_dataset(hier_dir)
+    assert ds_hier.resolved_instances() == ["mouse_1"]
+    assert set(ds_hier.resolved_keypoints()) == {"centroid", "head", "tail"}
+
+
+def test_body_parts_shape_mode_exports_7kp_mouse_and_5kp_insect_pose(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("h5py")
+    # Mouse hierarchical body-part masks -> CalMS21 7 keypoints
+    mouse_dir = tmp_path / "mouse_parts"
+    mouse_dir.mkdir()
+    for fidx in (0, 1):
+        dx = float(fidx * 5)
+        payload = {
+            "version": "5.5.0",
+            "flags": {},
+            "imagePath": f"{fidx:09d}.png",
+            "imageWidth": 240,
+            "imageHeight": 200,
+            "shapes": [
+                {
+                    "label": "mouse_1",
+                    "group_id": 0,
+                    "shape_type": "polygon",
+                    "points": [
+                        [40 + dx, 70],
+                        [150 + dx, 70],
+                        [150 + dx, 130],
+                        [40 + dx, 130],
+                    ],
+                    "flags": {},
+                },
+                {
+                    "label": "mouse_1:torso",
+                    "parent_instance": "mouse_1",
+                    "part_label": "torso",
+                    "group_id": 0,
+                    "shape_type": "polygon",
+                    "points": [
+                        [50 + dx, 75],
+                        [115 + dx, 75],
+                        [115 + dx, 125],
+                        [50 + dx, 125],
+                    ],
+                    "flags": {"is_body_part": True},
+                },
+                {
+                    "label": "mouse_1:head",
+                    "parent_instance": "mouse_1",
+                    "part_label": "head",
+                    "group_id": 0,
+                    "shape_type": "polygon",
+                    "points": [
+                        [115 + dx, 80],
+                        [148 + dx, 80],
+                        [148 + dx, 120],
+                        [115 + dx, 120],
+                    ],
+                    "flags": {"is_body_part": True},
+                },
+                {
+                    "label": "mouse_1:snout",
+                    "parent_instance": "mouse_1",
+                    "part_label": "snout",
+                    "group_id": 0,
+                    "shape_type": "polygon",
+                    "points": [
+                        [142 + dx, 92],
+                        [158 + dx, 92],
+                        [158 + dx, 108],
+                        [142 + dx, 108],
+                    ],
+                    "flags": {"is_body_part": True},
+                },
+                {
+                    "label": "mouse_1:tail",
+                    "parent_instance": "mouse_1",
+                    "part_label": "tail",
+                    "group_id": 0,
+                    "shape_type": "polygon",
+                    "points": [
+                        [15 + dx, 96],
+                        [52 + dx, 96],
+                        [52 + dx, 104],
+                        [15 + dx, 104],
+                    ],
+                    "flags": {"is_body_part": True},
+                },
+            ],
+        }
+        (mouse_dir / f"{fidx:09d}.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+
+    out_h5 = tmp_path / "mouse_7kp.analysis.h5"
+    summary = export_pose_dataset(
+        mouse_dir,
+        out_h5,
+        target_format="sleap-h5",
+        shape_mode="body-parts",
+    )
+    assert summary["shape_mode"] == "body_parts"
+    assert summary["keypoints"] == [
+        "nose",
+        "left_ear",
+        "right_ear",
+        "neck",
+        "left_hip",
+        "right_hip",
+        "tail_base",
+    ]
+    ds_7kp = read_pose_dataset(out_h5)
+    assert len(ds_7kp.frames) == 2
+    assert ds_7kp.frames[0].instances[0].keypoints["nose"].x > (
+        ds_7kp.frames[0].instances[0].keypoints["tail_base"].x
+    )
+
+    # Insect tagmata polygons -> 5 canonical insect keypoints
+    fly_dir = tmp_path / "fly_parts"
+    fly_dir.mkdir()
+    (fly_dir / "000000000.json").write_text(
+        json.dumps(
+            {
+                "version": "5.5.0",
+                "flags": {},
+                "imageWidth": 200,
+                "imageHeight": 160,
+                "shapes": [
+                    {
+                        "label": "head",
+                        "shape_type": "polygon",
+                        "points": [[120, 65], [145, 65], [145, 95], [120, 95]],
+                        "flags": {},
+                    },
+                    {
+                        "label": "thorax",
+                        "shape_type": "polygon",
+                        "points": [[85, 60], [122, 60], [122, 100], [85, 100]],
+                        "flags": {},
+                    },
+                    {
+                        "label": "abdomen",
+                        "shape_type": "polygon",
+                        "points": [[35, 65], [87, 65], [87, 95], [35, 95]],
+                        "flags": {},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ds_fly = read_pose_dataset(fly_dir, shape_mode="body_parts")
+    assert ds_fly.resolved_keypoints() == [
+        "head_tip",
+        "neck_joint",
+        "thorax_center",
+        "thorax_abdomen_joint",
+        "abdomen_tip",
+    ]
+    assert ds_fly.frames[0].instances[0].keypoints["head_tip"].x > (
+        ds_fly.frames[0].instances[0].keypoints["abdomen_tip"].x
+    )
+
+
+def test_tracking_csv_real_annolid_variants_and_bidirectional_tracking_csv_export(
+    tmp_path: Path,
+) -> None:
+    # 1. Mixed tracking CSV with parent polygon rows + point keypoint rows + duplicate confidence tie-break
+    mixed_csv = tmp_path / "trial_tracking.csv"
+    mixed_csv.write_text(
+        "\n".join(
+            [
+                "frame_number,x1,y1,x2,y2,cx,cy,instance_name,class_score,segmentation,tracking_id",
+                "0,0,0,40,40,20.0,20.0,mouse_1,0.95,{},0",
+                "0,35,20,35,20,35.0,20.0,mouse_1:nose,0.92,,0",
+                "0,99,99,99,99,99.0,99.0,mouse_1:nose,0.25,,0",
+                "0,100,100,140,140,120.0,120.0,mouse_2,0.94,{},1",
+                "0,135,120,135,120,135.0,120.0,mouse_2:nose,0.89,,1",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ds_auto = read_pose_dataset(mixed_csv)
+    assert ds_auto.resolved_instances() == ["mouse_1", "mouse_2"]
+    assert ds_auto.resolved_keypoints() == ["nose"]
+    by_i = {i.instance_name: i for i in ds_auto.frames[0].instances}
+    # Higher confidence 0.92 wins over lower confidence duplicate 0.25
+    assert by_i["mouse_1"].keypoints["nose"].x == pytest.approx(35.0)
+    assert by_i["mouse_1"].keypoints["nose"].score == pytest.approx(0.92)
+
+    ds_all = read_pose_dataset(mixed_csv, shape_mode="all")
+    assert ds_all.resolved_instances() == ["mouse_1", "mouse_2"]
+    assert set(ds_all.resolved_keypoints()) == {"centroid", "nose"}
+
+    # 2. Whole-animal tracking CSV (distinct animals with distinct tracking_ids) -> no sparse Cartesian columns
+    whole_csv = tmp_path / "whole_tracking.csv"
+    whole_csv.write_text(
+        "\n".join(
+            [
+                "frame_number,x1,y1,x2,y2,cx,cy,instance_name,class_score,segmentation,tracking_id",
+                "0,0,0,40,40,20.0,20.0,mouse_1,0.95,,1",
+                "0,100,100,140,140,120.0,120.0,mouse_2,0.91,,2",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ds_whole = read_pose_dataset(whole_csv)
+    assert ds_whole.resolved_instances() == ["mouse_1", "mouse_2"]
+    assert ds_whole.resolved_keypoints() == ["centroid"]
+
+    # 3. Underscore multi-animal names without PoseSchema vs directional single-animal names
+    prefixed_csv = tmp_path / "prefixed_tracked.csv"
+    prefixed_csv.write_text(
+        "\n".join(
+            [
+                "frame_number,instance_name,cx,cy",
+                "0,mouse_1_nose,10.0,20.0",
+                "0,mouse_1_left_ear,14.0,18.0",
+                "0,mouse_2_nose,50.0,60.0",
+                "0,mouse_2_left_ear,54.0,58.0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ds_pref = read_pose_dataset(prefixed_csv)
+    assert ds_pref.resolved_instances() == ["mouse_1", "mouse_2"]
+    assert ds_pref.resolved_keypoints() == ["nose", "left_ear"]
+
+    directional_csv = tmp_path / "single_dir_tracked.csv"
+    directional_csv.write_text(
+        "\n".join(
+            [
+                "frame_number,instance_name,cx,cy",
+                "0,left_ear,10.0,20.0",
+                "0,right_ear,20.0,20.0",
+                "0,front_left_paw,12.0,30.0",
+                "0,front_right_paw,18.0,30.0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ds_dir = read_pose_dataset(directional_csv)
+    assert ds_dir.is_multi_animal() is False
+    assert ds_dir.resolved_keypoints() == [
+        "left_ear",
+        "right_ear",
+        "front_left_paw",
+        "front_right_paw",
+    ]
+
+    # 4. Bbox-only CSV (no cx/cy) auto-detects and computes bbox centers
+    bbox_csv = tmp_path / "bbox_only.csv"
+    bbox_csv.write_text(
+        "\n".join(
+            [
+                "frame_number,x1,y1,x2,y2,instance_name,score",
+                "0,10,20,30,60,nose,0.85",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert detect_pose_source_format(bbox_csv) == "annolid_tracking_csv"
+    ds_bbox = read_pose_dataset(bbox_csv)
+    assert (
+        ds_bbox.frames[0].instances[0].keypoints["nose"].x,
+        ds_bbox.frames[0].instances[0].keypoints["nose"].y,
+    ) == pytest.approx((20.0, 40.0))
+
+    # 5. Bidirectional: External DLC CSV -> Annolid *_tracking.csv -> Re-read cleanly
+    dlc_in = tmp_path / "external_dlc.csv"
+    dlc_in.write_text(
+        "\n".join(
+            [
+                "scorer,dlc,dlc,dlc,dlc,dlc,dlc",
+                "individuals,m1,m1,m1,m2,m2,m2",
+                "bodyparts,nose,nose,nose,nose,nose,nose",
+                "coords,x,y,likelihood,x,y,likelihood",
+                "0,12.5,24.5,0.97,80.0,90.0,0.86",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    annolid_csv = tmp_path / "converted_tracking.csv"
+    trk_summary = export_pose_dataset(dlc_in, annolid_csv, target_format="tracking-csv")
+    assert trk_summary["target_format"] == "annolid_tracking_csv"
+    assert trk_summary["rows_exported"] == 2
+    assert detect_pose_source_format(annolid_csv) == "annolid_tracking_csv"
+    re_trk = read_pose_dataset(annolid_csv)
+    assert re_trk.resolved_instances() == ["m1", "m2"]
+    assert re_trk.frames[0].instances[0].keypoints["nose"].x == pytest.approx(12.5)
+
+
+def test_dlc_dense_frame_padding_and_single_animal_3row_flattening_and_cli_aliases(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("h5py")
+    import h5py
+    import pandas as pd
+
+    lm_dir = tmp_path / "sparse_multi"
+    lm_dir.mkdir()
+    for fidx in (0, 3):
+        (lm_dir / f"clip_{fidx:09d}.json").write_text(
+            json.dumps(
+                {
+                    "version": "5.5.0",
+                    "flags": {},
+                    "imageWidth": 100,
+                    "imageHeight": 100,
+                    "shapes": [
+                        {
+                            "label": "mouse_1:nose",
+                            "instance_label": "mouse_1",
+                            "display_label": "nose",
+                            "group_id": 0,
+                            "shape_type": "point",
+                            "points": [[10.0 + fidx, 20.0]],
+                            "flags": {"kp_visible": True},
+                            "score": 0.95,
+                        },
+                        {
+                            "label": "mouse_2:nose",
+                            "instance_label": "mouse_2",
+                            "display_label": "nose",
+                            "group_id": 1,
+                            "shape_type": "point",
+                            "points": [[60.0 + fidx, 70.0]],
+                            "flags": {"kp_visible": True},
+                            "score": 0.90,
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    # 1. Single-animal 3-row flattening preserves BOTH mice + fills missing frames 0..4
+    bsoid_csv = tmp_path / "out_bsoid.csv"
+    res = export_pose_dataset(
+        lm_dir,
+        bsoid_csv,
+        target_format="b-soid",
+        multi_animal=False,
+        fill_missing_frames=True,
+        total_frames=5,
+        scorer="annolid_lab",
+    )
+    assert res["target_format"] == "deeplabcut_csv"
+    assert res["multi_animal"] is False
+    assert res["frames_exported"] == 5
+
+    tbl = parse_dlc_table(bsoid_csv)
+    assert tbl.multi_animal is False
+    assert tbl.bodyparts == ("mouse_1_nose", "mouse_2_nose")
+    assert list(tbl.df.index) == [0, 1, 2, 3, 4]
+    assert pd.isna(tbl.df.loc[1, ("annolid_lab", "mouse_1_nose", "x")])
+    assert pd.isna(tbl.df.loc[4, ("annolid_lab", "mouse_2_nose", "y")])
+    assert tbl.df.loc[3, ("annolid_lab", "mouse_2_nose", "x")] == pytest.approx(63.0)
+
+    # 2. Same for DLC H5 (3-row flattened + dense 5 frames)
+    out_h5 = tmp_path / "out_flat.h5"
+    export_pose_dataset(
+        lm_dir,
+        out_h5,
+        target_format="deeplabcut-h5",
+        multi_animal=False,
+        fill_missing_frames=True,
+        total_frames=5,
+    )
+    tbl_h5 = parse_dlc_table(out_h5)
+    assert tbl_h5.multi_animal is False
+    assert tbl_h5.bodyparts == ("mouse_1_nose", "mouse_2_nose")
+    assert list(tbl_h5.df.index) == [0, 1, 2, 3, 4]
+
+    # 3. SLEAP Analysis H5 honors total_frames=5
+    out_sleap_h5 = tmp_path / "out_dense.analysis.h5"
+    export_pose_dataset(
+        lm_dir,
+        out_sleap_h5,
+        target_format="sleap-h5",
+        total_frames=5,
+    )
+    with h5py.File(out_sleap_h5, "r") as h5:
+        assert h5["tracks"].shape == (2, 2, 1, 5)
+        assert np.isnan(h5["tracks"][0, 0, 0, 1])
+        assert np.isnan(h5["tracks"][0, 0, 0, 4])
+        assert h5["tracks"][1, 0, 0, 3] == pytest.approx(63.0)
+
+    # 4. DLC training project with multi_animal=False writes flattened config.yaml bodyparts matching CSV
+    flat_proj = tmp_path / "flat_proj"
+    proj_res = export_pose_dataset(
+        lm_dir,
+        flat_proj,
+        target_format="deeplabcut-project",
+        multi_animal=False,
+        scorer="lab",
+        video_name="v1",
+    )
+    cfg = yaml.safe_load(Path(proj_res["config_yaml"]).read_text(encoding="utf-8"))
+    assert cfg["multianimalproject"] is False
+    assert cfg["bodyparts"] == ["mouse_1_nose", "mouse_2_nose"]
+
+    # 5. CLI flags: --format vame --single-animal --fill-missing-frames --total-frames 5 + --format tracking-csv
+    cli_vame = tmp_path / "cli_vame.csv"
+    rc = cli_main(
+        [
+            "export-pose",
+            str(lm_dir),
+            "-o",
+            str(cli_vame),
+            "--format",
+            "vame",
+            "--single-animal",
+            "--fill-missing-frames",
+            "--total-frames",
+            "5",
+        ]
+    )
+    assert rc == 0
+    vame_payload = json.loads(capsys.readouterr().out)
+    assert vame_payload["frames_exported"] == 5
+    assert vame_payload["multi_animal"] is False
+    assert parse_dlc_table(cli_vame).bodyparts == ("mouse_1_nose", "mouse_2_nose")
+
+    cli_trk = tmp_path / "cli_back_tracking.csv"
+    rc2 = cli_main(
+        [
+            "export-pose",
+            str(cli_vame),
+            "-o",
+            str(cli_trk),
+            "--format",
+            "tracking-csv",
+        ]
+    )
+    assert rc2 == 0
+    trk_payload = json.loads(capsys.readouterr().out)
+    assert trk_payload["target_format"] == "annolid_tracking_csv"
+    assert cli_trk.is_file()
+
+
+def test_body_parts_shape_mode_from_rle_tracking_csv_and_missing_seg_error(
+    tmp_path: Path,
+) -> None:
+    import csv
+
+    pytest.importorskip("pycocotools")
+    pytest.importorskip("h5py")
+    from annolid.annotation.masks import binary_mask_to_coco_rle
+
+    h, w = 200, 240
+
+    def _rect_rle(x1: int, y1: int, x2: int, y2: int) -> str:
+        m = np.zeros((h, w), dtype=np.uint8)
+        m[y1:y2, x1:x2] = 1
+        return json.dumps(binary_mask_to_coco_rle(m))
+
+    rle_csv = tmp_path / "bodyparts_tracking.csv"
+    with rle_csv.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(
+            [
+                "frame_number",
+                "x1",
+                "y1",
+                "x2",
+                "y2",
+                "cx",
+                "cy",
+                "instance_name",
+                "class_score",
+                "segmentation",
+                "tracking_id",
+            ]
+        )
+        for fidx in (0, 1):
+            dx = fidx * 6
+            rows = [
+                ("mouse_1", 40 + dx, 70, 155 + dx, 130, 0.96),
+                ("mouse_1:torso", 50 + dx, 75, 115 + dx, 125, 0.94),
+                ("mouse_1:head", 115 + dx, 80, 148 + dx, 120, 0.93),
+                ("mouse_1:snout", 142 + dx, 92, 158 + dx, 108, 0.91),
+                ("mouse_1:tail", 15 + dx, 96, 52 + dx, 104, 0.90),
+            ]
+            for name, x1, y1, x2, y2, sc in rows:
+                writer.writerow(
+                    [
+                        fidx,
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        0.5 * (x1 + x2),
+                        0.5 * (y1 + y2),
+                        name,
+                        sc,
+                        _rect_rle(x1, y1, x2, y2),
+                        0,
+                    ]
+                )
+
+    out_dlc = tmp_path / "rle_7kp_dlc.csv"
+    summary = export_pose_dataset(
+        rle_csv,
+        out_dlc,
+        target_format="deeplabcut-csv",
+        shape_mode="body-parts",
+    )
+    assert summary["shape_mode"] == "body_parts"
+    assert summary["frames_exported"] == 2
+    assert summary["keypoints"] == [
+        "nose",
+        "left_ear",
+        "right_ear",
+        "neck",
+        "left_hip",
+        "right_hip",
+        "tail_base",
+    ]
+    ds_back = read_pose_dataset(out_dlc)
+    assert ds_back.frames[0].instances[0].keypoints["nose"].x > (
+        ds_back.frames[0].instances[0].keypoints["tail_base"].x
+    )
+
+    # A tracking CSV without RLE segmentation masks raises a clear ValueError.
+    no_seg_csv = tmp_path / "no_seg_tracked.csv"
+    no_seg_csv.write_text(
+        "frame_number,instance_name,cx,cy\n0,mouse_1:head,10.0,20.0\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="segmentation"):
+        read_pose_dataset(no_seg_csv, shape_mode="body_parts")
+
+
+def test_sibling_video_auto_discovery_pads_trailing_undetected_frames(
+    tmp_path: Path,
+) -> None:
+    import cv2
+    import h5py
+    import pandas as pd
+    from annolid.annotation.pose_interop import discover_sibling_video_for_source
+
+    # Write a real 8-frame synthetic video beside both `<stem>/` and `<stem>_tracking.csv`
+    vid_path = tmp_path / "session_demo.mp4"
+    writer = cv2.VideoWriter(
+        str(vid_path),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        10.0,
+        (64, 48),
+    )
+    assert writer.isOpened()
+    for i in range(8):
+        frame = np.full((48, 64, 3), i * 20, dtype=np.uint8)
+        writer.write(frame)
+    writer.release()
+
+    # LabelMe folder only has detections on frames 0 and 2 (trailing frames 3..7 undetected!)
+    lm_dir = tmp_path / "session_demo"
+    lm_dir.mkdir()
+    for fidx in (0, 2):
+        (lm_dir / f"session_demo_{fidx:09d}.json").write_text(
+            json.dumps(
+                {
+                    "version": "5.5.0",
+                    "flags": {},
+                    "imageWidth": 64,
+                    "imageHeight": 48,
+                    "shapes": [
+                        {
+                            "label": "nose",
+                            "shape_type": "polygon",
+                            "points": [[10, 10], [20, 10], [20, 20], [10, 20]],
+                            "flags": {},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    assert discover_sibling_video_for_source(lm_dir) == vid_path
+
+    # Export WITHOUT passing video_path or total_frames -> auto-discovers session_demo.mp4 (8 frames)!
+    out_dlc = tmp_path / "session_demo_dlc.csv"
+    res_dlc = export_pose_dataset(
+        lm_dir,
+        out_dlc,
+        target_format="deeplabcut-csv",
+        fill_missing_frames=True,
+    )
+    assert res_dlc["frames_exported"] == 8
+    tbl = parse_dlc_table(out_dlc)
+    assert list(tbl.df.index) == list(range(8))
+    assert pd.isna(tbl.df.loc[7, ("annolid", "nose", "x")])
+    assert tbl.df.loc[2, ("annolid", "nose", "x")] == pytest.approx(15.0)
+
+    # SLEAP Analysis H5 also auto-pads trailing frames to 8 when fill_missing_frames=True!
+    out_slp_h5 = tmp_path / "session_demo.analysis.h5"
+    res_h5 = export_pose_dataset(
+        lm_dir,
+        out_slp_h5,
+        target_format="sleap-h5",
+        fill_missing_frames=True,
+    )
+    assert res_h5["frames_exported"] == 8
+    with h5py.File(out_slp_h5, "r") as h5:
+        assert h5["tracks"].shape == (1, 2, 1, 8)
+        assert np.isnan(h5["tracks"][0, 0, 0, 7])
+
+    # Sibling video discovery also works from `<stem>_tracking.csv`!
+    trk_csv = tmp_path / "session_demo_tracking.csv"
+    trk_csv.write_text(
+        "frame_number,x1,y1,x2,y2,cx,cy,instance_name,class_score,segmentation,tracking_id\n"
+        "0,10,10,20,20,15.0,15.0,nose,0.9,,0\n",
+        encoding="utf-8",
+    )
+    assert discover_sibling_video_for_source(trk_csv) == vid_path
+    out_from_csv = tmp_path / "from_csv_dlc.csv"
+    res_csv = export_pose_dataset(
+        trk_csv,
+        out_from_csv,
+        target_format="deeplabcut-csv",
+        fill_missing_frames=True,
+    )
+    assert res_csv["frames_exported"] == 8

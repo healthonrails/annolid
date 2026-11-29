@@ -27,6 +27,7 @@ from qtpy.QtWidgets import (
 )
 
 from annolid.services.export import export_pose_dataset, import_sleap_dataset
+from annolid.services.export import discover_pose_source_video
 
 
 def _suggest_out_dir(sleap_path: Path) -> Path:
@@ -62,6 +63,8 @@ class ExportSleapJob:
     pose_schema_path: Optional[Path] = None
     video_path: Optional[Path] = None
     embed_images: bool = False
+    shape_mode: str = "auto"
+    fill_missing_frames: bool = False
 
 
 class _Worker(QObject):
@@ -81,7 +84,8 @@ class _Worker(QObject):
                 self.log.emit(f"[ui] Source: {self._job.source_path}")
                 self.log.emit(f"[ui] Output: {self._job.output_path}")
                 self.log.emit(
-                    f"[ui] Format: {self._job.target_format} (embed_images={self._job.embed_images})"
+                    f"[ui] Format: {self._job.target_format} "
+                    f"(embed_images={self._job.embed_images}, shape_mode={self._job.shape_mode})"
                 )
                 out = export_pose_dataset(
                     self._job.source_path,
@@ -90,6 +94,8 @@ class _Worker(QObject):
                     pose_schema=self._job.pose_schema_path,
                     video_path=self._job.video_path,
                     embed_images=self._job.embed_images,
+                    shape_mode=self._job.shape_mode,
+                    fill_missing_frames=self._job.fill_missing_frames,
                 )
                 self.finished.emit(out if isinstance(out, dict) else {"result": out})
                 return
@@ -315,6 +321,21 @@ class ConvertSleapDialog(QDialog):
         )
         self.btn_export_video = QPushButton("Video…")
 
+        self.combo_export_shape_mode = QComboBox()
+        self.combo_export_shape_mode.addItem(
+            "Auto (points, else polygon/mask centroids)", "auto"
+        )
+        self.combo_export_shape_mode.addItem("Keypoints only (points)", "points")
+        self.combo_export_shape_mode.addItem(
+            "Polygon / mask / bbox centroids", "centroids"
+        )
+        self.combo_export_shape_mode.addItem(
+            "Both keypoints and shape centroids", "all"
+        )
+        self.combo_export_shape_mode.addItem(
+            "Body-part masks → 7-kp mouse / 5-kp insect pose", "body_parts"
+        )
+
         grid.addWidget(QLabel("Annolid source:"), 0, 0)
         grid.addWidget(self.txt_export_src, 0, 1)
         grid.addLayout(src_btns, 0, 2)
@@ -333,6 +354,15 @@ class ConvertSleapDialog(QDialog):
         grid.addWidget(QLabel("Video (optional):"), 4, 0)
         grid.addWidget(self.txt_export_video, 4, 1)
         grid.addWidget(self.btn_export_video, 4, 2)
+
+        grid.addWidget(QLabel("Shape extraction:"), 5, 0)
+        grid.addWidget(self.combo_export_shape_mode, 5, 1, 1, 2)
+
+        self.chk_export_fill_missing = QCheckBox(
+            "Pad trailing undetected frames to full video length (.analysis.h5)"
+        )
+        self.chk_export_fill_missing.setChecked(True)
+        grid.addWidget(self.chk_export_fill_missing, 6, 0, 1, 3)
 
         layout.addWidget(grp)
         layout.addStretch(1)
@@ -488,11 +518,12 @@ class ConvertSleapDialog(QDialog):
             self.txt_pose_schema.setText(path)
 
     def _suggest_export_out(self) -> None:
+        fmt = str(self.combo_export_fmt.currentData() or "sleap-h5")
+        self.chk_export_fill_missing.setEnabled(fmt == "sleap-h5")
         raw_src = self.txt_export_src.text().strip()
         if not raw_src:
             return
         src = Path(raw_src).expanduser()
-        fmt = str(self.combo_export_fmt.currentData() or "sleap-h5")
         if fmt == "sleap-h5":
             ext = ".analysis.h5"
         elif fmt == "sleap-pkg-slp":
@@ -509,6 +540,10 @@ class ConvertSleapDialog(QDialog):
         )
         if folder:
             self.txt_export_src.setText(folder)
+            if not self.txt_export_video.text().strip():
+                sibling_video = discover_pose_source_video(folder)
+                if sibling_video is not None:
+                    self.txt_export_video.setText(str(sibling_video))
             if not self.txt_export_out.text().strip():
                 self._suggest_export_out()
 
@@ -521,6 +556,10 @@ class ConvertSleapDialog(QDialog):
         )
         if path:
             self.txt_export_src.setText(path)
+            if not self.txt_export_video.text().strip():
+                sibling_video = discover_pose_source_video(path)
+                if sibling_video is not None:
+                    self.txt_export_video.setText(str(sibling_video))
             if not self.txt_export_out.text().strip():
                 self._suggest_export_out()
 
@@ -578,6 +617,11 @@ class ConvertSleapDialog(QDialog):
                 pose_schema_path=Path(schema_txt).expanduser() if schema_txt else None,
                 video_path=Path(video_txt).expanduser() if video_txt else None,
                 embed_images=embed,
+                shape_mode=str(self.combo_export_shape_mode.currentData() or "auto"),
+                fill_missing_frames=(
+                    target_fmt == "sleap-h5"
+                    and self.chk_export_fill_missing.isChecked()
+                ),
             )
 
         assert self._sleap_path is not None

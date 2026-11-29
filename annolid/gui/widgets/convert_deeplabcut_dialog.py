@@ -10,6 +10,7 @@ from annolid.domain import DeepLabCutTrainingImportConfig
 from annolid.gui.cursor_utils import set_widget_busy_cursor
 from annolid.services.export import import_deeplabcut_dataset
 from annolid.services.export import (
+    discover_pose_source_video,
     export_pose_dataset,
     find_deeplabcut_analysis_file,
     import_deeplabcut_analysis,
@@ -237,8 +238,12 @@ class ConvertDLCDialog(QtWidgets.QDialog):
 
         self.export_format_combo = QtWidgets.QComboBox()
         self.export_format_combo.addItem(
-            "DeepLabCut / Lightning Pose / SimBA Analysis CSV (.csv)",
+            "DeepLabCut / Lightning Pose / SimBA / B-SOiD Analysis CSV (.csv)",
             "deeplabcut-csv",
+        )
+        self.export_format_combo.addItem(
+            "DeepLabCut / Lightning Pose Analysis HDF5 (.h5)",
+            "deeplabcut-h5",
         )
         self.export_format_combo.addItem(
             "DeepLabCut / Lightning Pose Training Project (labeled-data + config.yaml)",
@@ -251,7 +256,7 @@ class ConvertDLCDialog(QtWidgets.QDialog):
 
         self.export_output_edit = QtWidgets.QLineEdit()
         self.export_output_edit.setPlaceholderText(
-            "Select output .csv file or project folder…"
+            "Select output .csv, .h5, or project folder…"
         )
         exp_out_row = QtWidgets.QHBoxLayout()
         exp_out_row.addWidget(self.export_output_edit, 1)
@@ -262,6 +267,32 @@ class ConvertDLCDialog(QtWidgets.QDialog):
 
         self.export_scorer_edit = QtWidgets.QLineEdit("annolid")
         form.addRow("Scorer name:", self.export_scorer_edit)
+
+        self.export_shape_mode_combo = QtWidgets.QComboBox()
+        self.export_shape_mode_combo.addItem(
+            "Auto (points, else polygon/mask centroids)", "auto"
+        )
+        self.export_shape_mode_combo.addItem("Keypoints only (points)", "points")
+        self.export_shape_mode_combo.addItem(
+            "Polygon / mask / bbox centroids", "centroids"
+        )
+        self.export_shape_mode_combo.addItem(
+            "Both keypoints and shape centroids", "all"
+        )
+        self.export_shape_mode_combo.addItem(
+            "Body-part masks → 7-kp mouse / 5-kp insect pose", "body_parts"
+        )
+        form.addRow("Shape extraction:", self.export_shape_mode_combo)
+
+        self.export_header_layout_combo = QtWidgets.QComboBox()
+        self.export_header_layout_combo.addItem(
+            "Auto (3-row single / 4-row multi)", "auto"
+        )
+        self.export_header_layout_combo.addItem(
+            "Single-animal 3-row (SimBA / B-SOiD / VAME flattened)", "single"
+        )
+        self.export_header_layout_combo.addItem("Multi-animal 4-row (maDLC)", "multi")
+        form.addRow("Header layout:", self.export_header_layout_combo)
 
         self.export_schema_edit = QtWidgets.QLineEdit()
         self.export_schema_edit.setPlaceholderText(
@@ -274,12 +305,30 @@ class ConvertDLCDialog(QtWidgets.QDialog):
         sch_row.addWidget(sch_btn)
         form.addRow("Pose schema:", sch_row)
 
+        self.export_video_edit = QtWidgets.QLineEdit()
+        self.export_video_edit.setPlaceholderText(
+            "Optional source video (auto-detected if sibling exists; pads trailing frames)"
+        )
+        exp_vid_row = QtWidgets.QHBoxLayout()
+        exp_vid_row.addWidget(self.export_video_edit, 1)
+        exp_vid_btn = QtWidgets.QPushButton("Browse…")
+        exp_vid_btn.clicked.connect(self._browse_export_video)
+        exp_vid_row.addWidget(exp_vid_btn)
+        form.addRow("Video (optional):", exp_vid_row)
+
+        self.export_fill_missing_check = QtWidgets.QCheckBox(
+            "Pad missing frames (0..N-1) with NaN for video-aligned post-processing"
+        )
+        self.export_fill_missing_check.setChecked(False)
+        form.addRow("", self.export_fill_missing_check)
+
         self.export_copy_images_check = QtWidgets.QCheckBox(
             "Copy sidecar images into labeled-data/ (training project export)"
         )
         self.export_copy_images_check.setChecked(True)
         form.addRow("", self.export_copy_images_check)
 
+        self._last_suggested_export_output: str = ""
         self.export_source_edit.textChanged.connect(self._update_enabled_state)
         self.export_output_edit.textChanged.connect(self._update_enabled_state)
         self._on_export_format_changed()
@@ -289,17 +338,25 @@ class ConvertDLCDialog(QtWidgets.QDialog):
         self.stack.setCurrentIndex(self.mode_combo.currentIndex())
         self._update_enabled_state()
 
+    def _suggest_export_output_path(self, src_text: str, fmt: str) -> str:
+        p = Path(src_text).expanduser()
+        if fmt == "deeplabcut-project":
+            return str(p.parent / f"{p.stem}_dlc_project")
+        if fmt == "deeplabcut-h5":
+            return str(p.parent / f"{p.stem}_dlc.h5")
+        return str(p.parent / f"{p.stem}_dlc.csv")
+
     def _on_export_format_changed(self) -> None:
         fmt = str(self.export_format_combo.currentData() or "deeplabcut-csv")
         is_project = fmt == "deeplabcut-project"
         self.export_copy_images_check.setEnabled(is_project)
+        self.export_fill_missing_check.setEnabled(not is_project)
         src = self.export_source_edit.text().strip()
-        if src and not self.export_output_edit.text().strip():
-            p = Path(src).expanduser()
-            if is_project:
-                self.export_output_edit.setText(str(p.parent / f"{p.stem}_dlc_project"))
-            else:
-                self.export_output_edit.setText(str(p.parent / f"{p.stem}_dlc.csv"))
+        cur_out = self.export_output_edit.text().strip()
+        if src and (not cur_out or cur_out == self._last_suggested_export_output):
+            suggested = self._suggest_export_output_path(src, fmt)
+            self._last_suggested_export_output = suggested
+            self.export_output_edit.setText(suggested)
 
     def _browse_dlc_csv(self) -> None:
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
@@ -380,6 +437,10 @@ class ConvertDLCDialog(QtWidgets.QDialog):
         if not folder:
             return
         self.export_source_edit.setText(folder)
+        if not self.export_video_edit.text().strip():
+            sibling_video = discover_pose_source_video(folder)
+            if sibling_video is not None:
+                self.export_video_edit.setText(str(sibling_video))
         self._on_export_format_changed()
         self._update_enabled_state()
 
@@ -393,8 +454,22 @@ class ConvertDLCDialog(QtWidgets.QDialog):
         if not path:
             return
         self.export_source_edit.setText(path)
+        if not self.export_video_edit.text().strip():
+            sibling_video = discover_pose_source_video(path)
+            if sibling_video is not None:
+                self.export_video_edit.setText(str(sibling_video))
         self._on_export_format_changed()
         self._update_enabled_state()
+
+    def _browse_export_video(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Select source video file",
+            self.export_video_edit.text().strip() or str(Path.home()),
+            "Video Files (*.mp4 *.avi *.mov *.mkv *.m4v);;All files (*)",
+        )
+        if path:
+            self.export_video_edit.setText(path)
 
     def _browse_export_output(self) -> None:
         fmt = str(self.export_format_combo.currentData() or "deeplabcut-csv")
@@ -405,6 +480,15 @@ class ConvertDLCDialog(QtWidgets.QDialog):
             )
             if folder:
                 self.export_output_edit.setText(folder)
+        elif fmt == "deeplabcut-h5":
+            path, _ = QtWidgets.QFileDialog.getSaveFileName(
+                self,
+                "Save DeepLabCut / Lightning Pose HDF5",
+                base,
+                "HDF5 Files (*.h5 *.hdf5);;All files (*)",
+            )
+            if path:
+                self.export_output_edit.setText(path)
         else:
             path, _ = QtWidgets.QFileDialog.getSaveFileName(
                 self,
@@ -534,7 +618,16 @@ class ConvertDLCDialog(QtWidgets.QDialog):
         target_format = str(self.export_format_combo.currentData() or "deeplabcut-csv")
         scorer = self.export_scorer_edit.text().strip() or "annolid"
         schema_path = self.export_schema_edit.text().strip() or None
+        video_path = self.export_video_edit.text().strip() or None
         copy_images = bool(self.export_copy_images_check.isChecked())
+        shape_mode = str(self.export_shape_mode_combo.currentData() or "auto")
+        header_layout = str(self.export_header_layout_combo.currentData() or "auto")
+        multi_animal: Optional[bool] = (
+            False
+            if header_layout == "single"
+            else (True if header_layout == "multi" else None)
+        )
+        fill_missing_frames = bool(self.export_fill_missing_check.isChecked())
 
         def export_task() -> Dict[str, Any]:
             return export_pose_dataset(
@@ -542,8 +635,12 @@ class ConvertDLCDialog(QtWidgets.QDialog):
                 output_path,
                 target_format=target_format,
                 pose_schema=schema_path,
+                video_path=video_path,
                 scorer=scorer,
+                multi_animal=multi_animal,
                 copy_images=copy_images,
+                shape_mode=shape_mode,
+                fill_missing_frames=fill_missing_frames,
             )
 
         self._start_worker(export_task)

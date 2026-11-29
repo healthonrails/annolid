@@ -6,6 +6,7 @@ from pathlib import Path
 from qtpy.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -20,6 +21,7 @@ from qtpy.QtWidgets import (
 
 from annolid.annotation.labelme2csv import convert_json_to_csv
 from annolid.postprocessing.zone_schema import load_zone_shapes
+from annolid.services.export import export_pose_dataset
 from annolid.utils.annotation_store import load_labelme_json
 
 
@@ -88,6 +90,39 @@ class LabelmeJsonToCsvDialog(QDialog):
         self.force_rewrite_tracking_checkbox.setChecked(False)
         layout.addWidget(self.force_rewrite_tracking_checkbox)
 
+        self.generate_pose_export_checkbox = QCheckBox(
+            "Also export pose-model compatible output (DeepLabCut / SimBA / B-SOiD / SLEAP)",
+            self,
+        )
+        self.generate_pose_export_checkbox.setChecked(False)
+        self.generate_pose_export_checkbox.toggled.connect(self._refresh_ui_state)
+        layout.addWidget(self.generate_pose_export_checkbox)
+
+        pose_opts_row = QHBoxLayout()
+        pose_opts_row.addWidget(QLabel("Pose format:", self))
+        self.pose_export_format_combo = QComboBox(self)
+        self.pose_export_format_combo.addItem(
+            "DeepLabCut / SimBA / B-SOiD CSV (*_dlc.csv)", "deeplabcut-csv"
+        )
+        self.pose_export_format_combo.addItem(
+            "DeepLabCut HDF5 (*_dlc.h5)", "deeplabcut-h5"
+        )
+        self.pose_export_format_combo.addItem(
+            "SLEAP Analysis HDF5 (*.analysis.h5)", "sleap-h5"
+        )
+        self.pose_export_format_combo.addItem("SLEAP Project (*.slp)", "sleap-slp")
+        pose_opts_row.addWidget(self.pose_export_format_combo, 1)
+
+        pose_opts_row.addWidget(QLabel("Shapes:", self))
+        self.pose_export_shape_mode_combo = QComboBox(self)
+        self.pose_export_shape_mode_combo.addItem("Auto", "auto")
+        self.pose_export_shape_mode_combo.addItem("Keypoints only", "points")
+        self.pose_export_shape_mode_combo.addItem("Centroids", "centroids")
+        self.pose_export_shape_mode_combo.addItem("All", "all")
+        self.pose_export_shape_mode_combo.addItem("Body-parts → 7-kp", "body_parts")
+        pose_opts_row.addWidget(self.pose_export_shape_mode_combo)
+        layout.addLayout(pose_opts_row)
+
         return box
 
     def _build_zone_policy_group(self) -> QGroupBox:
@@ -153,20 +188,34 @@ class LabelmeJsonToCsvDialog(QDialog):
 
     def _refresh_ui_state(self) -> None:
         has_folder = bool(self.json_folder_path)
+        pose_enabled = self.generate_pose_export_checkbox.isChecked()
         has_output = (
             self.generate_tracking_checkbox.isChecked()
             or self.generate_tracked_checkbox.isChecked()
+            or pose_enabled
         )
         tracked_enabled = self.generate_tracked_checkbox.isChecked()
         policy_enabled = self.apply_zone_policy_checkbox.isChecked() and tracked_enabled
 
         self.btn_run.setEnabled(has_folder and has_output)
+        self.pose_export_format_combo.setEnabled(pose_enabled)
+        self.pose_export_shape_mode_combo.setEnabled(pose_enabled)
         self.apply_zone_policy_checkbox.setEnabled(tracked_enabled)
         self.zone_policy_path_edit.setEnabled(policy_enabled)
         self.zone_policy_browse_btn.setEnabled(policy_enabled)
         self.zone_file_path_edit.setEnabled(policy_enabled)
         self.zone_file_browse_btn.setEnabled(policy_enabled)
         self.export_policy_audit_checkbox.setEnabled(policy_enabled)
+
+    @staticmethod
+    def _default_pose_export_path(json_folder_path: str, target_format: str) -> Path:
+        if target_format == "deeplabcut-h5":
+            return Path(f"{json_folder_path}_dlc.h5")
+        if target_format == "sleap-h5":
+            return Path(f"{json_folder_path}.analysis.h5")
+        if target_format == "sleap-slp":
+            return Path(f"{json_folder_path}.slp")
+        return Path(f"{json_folder_path}_dlc.csv")
 
     @staticmethod
     def _default_tracking_csv_path(json_folder_path: str) -> Path:
@@ -297,10 +346,10 @@ class LabelmeJsonToCsvDialog(QDialog):
         return corrected_path, audit_path
 
     def run_conversion(self) -> None:
-        if not (
-            self.generate_tracking_checkbox.isChecked()
-            or self.generate_tracked_checkbox.isChecked()
-        ):
+        export_tracking = self.generate_tracking_checkbox.isChecked()
+        export_tracked = self.generate_tracked_checkbox.isChecked()
+        export_pose = self.generate_pose_export_checkbox.isChecked()
+        if not (export_tracking or export_tracked or export_pose):
             QMessageBox.warning(
                 self,
                 "No Output Selected",
@@ -314,7 +363,7 @@ class LabelmeJsonToCsvDialog(QDialog):
 
         if (
             self.apply_zone_policy_checkbox.isChecked()
-            and self.generate_tracked_checkbox.isChecked()
+            and export_tracked
             and not self.zone_policy_path_edit.text().strip()
         ):
             QMessageBox.warning(
@@ -328,37 +377,56 @@ class LabelmeJsonToCsvDialog(QDialog):
             tracking_csv_path = self._default_tracking_csv_path(self.json_folder_path)
             tracked_csv_path = self._default_tracked_csv_path(self.json_folder_path)
 
-            convert_json_to_csv(
-                self.json_folder_path,
-                csv_file=str(tracking_csv_path),
-                tracked_csv_file=(
-                    str(tracked_csv_path)
-                    if self.generate_tracked_checkbox.isChecked()
-                    else None
-                ),
-                force_rewrite_tracking_csv=self.force_rewrite_tracking_checkbox.isChecked(),
-                include_tracking_output=self.generate_tracking_checkbox.isChecked(),
-            )
+            if export_tracking or export_tracked:
+                convert_json_to_csv(
+                    self.json_folder_path,
+                    csv_file=str(tracking_csv_path),
+                    tracked_csv_file=(
+                        str(tracked_csv_path) if export_tracked else None
+                    ),
+                    force_rewrite_tracking_csv=self.force_rewrite_tracking_checkbox.isChecked(),
+                    include_tracking_output=export_tracking,
+                )
 
             corrected_path = None
             audit_path = None
-            if (
-                self.apply_zone_policy_checkbox.isChecked()
-                and self.generate_tracked_checkbox.isChecked()
-            ):
+            if self.apply_zone_policy_checkbox.isChecked() and export_tracked:
                 corrected_path, audit_path = self._apply_zone_policy_to_tracked_csv(
                     tracked_csv_path
                 )
 
+            pose_output_path = None
+            if export_pose:
+                pose_fmt = str(
+                    self.pose_export_format_combo.currentData() or "deeplabcut-csv"
+                )
+                pose_shape_mode = str(
+                    self.pose_export_shape_mode_combo.currentData() or "auto"
+                )
+                pose_target = self._default_pose_export_path(
+                    self.json_folder_path, pose_fmt
+                )
+                pose_summary = export_pose_dataset(
+                    self.json_folder_path,
+                    pose_target,
+                    target_format=pose_fmt,
+                    shape_mode=pose_shape_mode,
+                    fill_missing_frames=pose_fmt
+                    in ("deeplabcut-csv", "deeplabcut-h5", "sleap-h5"),
+                )
+                pose_output_path = pose_summary.get("output_path") or str(pose_target)
+
             lines = ["Export completed successfully."]
-            if self.generate_tracking_checkbox.isChecked():
+            if export_tracking:
                 lines.append(f"- Tracking CSV: {tracking_csv_path}")
-            if self.generate_tracked_checkbox.isChecked():
+            if export_tracked:
                 lines.append(f"- Tracked CSV: {tracked_csv_path}")
             if corrected_path is not None:
                 lines.append(f"- Zone-corrected tracked CSV: {corrected_path}")
             if audit_path is not None:
                 lines.append(f"- Zone policy audit CSV: {audit_path}")
+            if pose_output_path is not None:
+                lines.append(f"- Pose-compatible export: {pose_output_path}")
 
             QMessageBox.information(self, "Success", "\n".join(lines))
 

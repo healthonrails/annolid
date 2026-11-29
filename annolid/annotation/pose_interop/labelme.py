@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import csv
+import io
 import json
 import math
 from pathlib import Path
@@ -21,14 +23,17 @@ from annolid.annotation.pose_interop.model import (
     dedup_pairs,
     dedup_preserve_order,
     is_finite_number,
+    normalize_shape_mode,
 )
-from annolid.annotation.pose_schema import PoseSchema
+from annolid.annotation.pose_schema import POSE_SCHEMA_PRESETS, PoseSchema
 from annolid.utils.annotation_compat import __version__ as LABELME_VERSION
 from annolid.utils.annotation_store import AnnotationStore, load_labelme_json
-from annolid.utils.atomic_io import atomic_write_json
+from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
 from annolid.utils.body_part_shapes import (
     extract_body_part_label,
     extract_body_part_parent_instance,
+    is_anatomical_body_part_label,
+    is_body_part_shape_payload,
     split_body_part_csv_instance_name,
 )
 from annolid.utils.zone_shapes import is_zone_shape_payload
@@ -88,6 +93,350 @@ def _extract_shape_score(shape: Mapping[str, Any]) -> Optional[float]:
         val = shape.get(key)
         if is_finite_number(val):
             return float(val)
+    return None
+
+
+def _polygon_centroid(points: Sequence[Any]) -> Optional[Tuple[float, float]]:
+    """Compute planar polygon centroid via shoelace formula with vertex-mean fallback."""
+    pts: List[Tuple[float, float]] = []
+    for pt in points:
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            if is_finite_number(pt[0]) and is_finite_number(pt[1]):
+                pts.append((float(pt[0]), float(pt[1])))
+    n = len(pts)
+    if n == 0:
+        return None
+    if n == 1:
+        return pts[0]
+    if n == 2:
+        return (0.5 * (pts[0][0] + pts[1][0]), 0.5 * (pts[0][1] + pts[1][1]))
+
+    area2 = 0.0
+    cx_num = 0.0
+    cy_num = 0.0
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        cross = x0 * y1 - x1 * y0
+        area2 += cross
+        cx_num += (x0 + x1) * cross
+        cy_num += (y0 + y1) * cross
+    if abs(area2) > 1e-9:
+        cx = cx_num / (3.0 * area2)
+        cy = cy_num / (3.0 * area2)
+        if math.isfinite(cx) and math.isfinite(cy):
+            return (cx, cy)
+
+    cx = sum(p[0] for p in pts) / float(n)
+    cy = sum(p[1] for p in pts) / float(n)
+    if math.isfinite(cx) and math.isfinite(cy):
+        return (cx, cy)
+    return None
+
+
+def _extract_shape_centroid(
+    shape: Mapping[str, Any],
+    *,
+    img_hw: Optional[Tuple[int, int]] = None,
+) -> Optional[Tuple[float, float]]:
+    """Extract a 2D ``(x, y)`` centroid from any non-zone LabelMe shape."""
+    stype = str(shape.get("shape_type") or "").strip().lower()
+    points = shape.get("points")
+    pts_list = points if isinstance(points, list) else []
+
+    if stype in ("point", "circle"):
+        if pts_list:
+            pt0 = pts_list[0]
+            if (
+                isinstance(pt0, (list, tuple))
+                and len(pt0) >= 2
+                and is_finite_number(pt0[0])
+                and is_finite_number(pt0[1])
+            ):
+                return (float(pt0[0]), float(pt0[1]))
+        return None
+
+    if stype == "rectangle":
+        valid: List[Tuple[float, float]] = []
+        for pt in pts_list[:2]:
+            if (
+                isinstance(pt, (list, tuple))
+                and len(pt) >= 2
+                and is_finite_number(pt[0])
+                and is_finite_number(pt[1])
+            ):
+                valid.append((float(pt[0]), float(pt[1])))
+        if len(valid) >= 2:
+            return (
+                0.5 * (valid[0][0] + valid[1][0]),
+                0.5 * (valid[0][1] + valid[1][1]),
+            )
+        return None
+
+    if stype == "mask" and shape.get("mask") is not None:
+        if img_hw is not None and img_hw[0] > 0 and img_hw[1] > 0:
+            try:
+                import numpy as np
+                from annolid.utils.annotation_compat import shape_to_mask
+
+                mask_arr = shape_to_mask(
+                    img_hw,
+                    pts_list,
+                    shape_type="mask",
+                    mask=shape.get("mask"),
+                )
+                ys, xs = np.nonzero(mask_arr)
+                if xs.size > 0:
+                    return (float(np.mean(xs)), float(np.mean(ys)))
+            except Exception:
+                pass
+        return _polygon_centroid(pts_list)
+
+    if stype in ("line", "linestrip"):
+        valid_pts = [
+            (float(pt[0]), float(pt[1]))
+            for pt in pts_list
+            if isinstance(pt, (list, tuple))
+            and len(pt) >= 2
+            and is_finite_number(pt[0])
+            and is_finite_number(pt[1])
+        ]
+        if not valid_pts:
+            return None
+        return (
+            sum(p[0] for p in valid_pts) / float(len(valid_pts)),
+            sum(p[1] for p in valid_pts) / float(len(valid_pts)),
+        )
+
+    # Polygon or unspecified multi-vertex shape
+    if len(pts_list) >= 2:
+        return _polygon_centroid(pts_list)
+    return None
+
+
+_NON_INSTANCE_PREFIX_TOKENS = frozenset(
+    {
+        "left",
+        "right",
+        "l",
+        "r",
+        "front",
+        "back",
+        "rear",
+        "fore",
+        "hind",
+        "upper",
+        "lower",
+        "mid",
+        "middle",
+        "top",
+        "bottom",
+        "inner",
+        "outer",
+        "distal",
+        "proximal",
+        "anterior",
+        "posterior",
+        "dorsal",
+        "ventral",
+        "head",
+        "tail",
+        "body",
+        "spine",
+        "neck",
+        "ear",
+        "eye",
+        "paw",
+        "leg",
+        "arm",
+        "wing",
+        "fin",
+        "hip",
+        "shoulder",
+        "nose",
+        "snout",
+        "base",
+        "tip",
+    }
+)
+
+
+def _is_directional_or_anatomical_prefix(prefix: str) -> bool:
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", prefix.strip().lower()) if tok]
+    if not tokens:
+        return True
+    return all(tok in _NON_INSTANCE_PREFIX_TOKENS for tok in tokens)
+
+
+def _infer_underscore_instance_splits(
+    raw_names: Sequence[str],
+    *,
+    schema_obj: Optional[PoseSchema] = None,
+) -> Dict[str, Tuple[str, str]]:
+    """Infer ``raw_name -> (instance, keypoint)`` when multiple animal prefixes share anatomical suffixes.
+
+    Safely avoids splitting single-animal lateral/directional names such as ``left_ear`` or
+    ``front_left_paw``.
+    """
+    unique_names = dedup_preserve_order(raw_names)
+    if len(unique_names) < 2:
+        return {}
+
+    schema_kps = (
+        {str(k).strip().lower() for k in schema_obj.keypoints if str(k).strip()}
+        if schema_obj is not None
+        else set()
+    )
+    candidates: Dict[str, Tuple[str, str]] = {}
+    suffix_to_prefixes: Dict[str, set[str]] = {}
+
+    for name in unique_names:
+        if ":" in name or "_" not in name:
+            continue
+        parts = name.split("_")
+        # Prefer the longest clean anatomical suffix (e.g. "mouse_1_left_ear" -> ("mouse_1", "left_ear")),
+        # requiring the suffix to start with an anatomical/directional token (or exact schema keypoint)
+        # rather than an animal/index token such as "1" in "mouse_1_nose".
+        best: Optional[Tuple[str, str]] = None
+        for split_idx in range(1, len(parts)):
+            prefix = "_".join(parts[:split_idx]).strip()
+            suffix = "_".join(parts[split_idx:]).strip()
+            if not prefix or not suffix:
+                continue
+            if _is_directional_or_anatomical_prefix(prefix):
+                continue
+            suffix_low = suffix.lower()
+            if suffix_low in schema_kps:
+                best = (prefix, suffix)
+                break
+            first_suffix_tok = parts[split_idx].strip().lower()
+            if (
+                first_suffix_tok
+                and (
+                    first_suffix_tok in _NON_INSTANCE_PREFIX_TOKENS
+                    or is_anatomical_body_part_label(first_suffix_tok)
+                )
+                and is_anatomical_body_part_label(suffix)
+            ):
+                best = (prefix, suffix)
+                break
+        if best is not None:
+            candidates[name] = best
+            suffix_to_prefixes.setdefault(best[1].lower(), set()).add(best[0])
+
+    shared_prefixes: set[str] = set()
+    for prefixes in suffix_to_prefixes.values():
+        if len(prefixes) >= 2:
+            shared_prefixes.update(prefixes)
+
+    if len(shared_prefixes) < 2:
+        return {}
+    return {
+        name: pair for name, pair in candidates.items() if pair[0] in shared_prefixes
+    }
+
+
+def _resolve_unprefixed_entity_plan(
+    entries: Sequence[Tuple[str, Optional[int]]],
+    *,
+    schema_obj: Optional[PoseSchema],
+    default_instance: str,
+    tid_prefix: str,
+) -> Dict[Tuple[str, Optional[int]], Tuple[str, str]]:
+    """Disambiguate unprefixed ``(raw_name, tid)`` pairs into ``(instance_name, keypoint_name)``.
+
+    Prevents sparse Cartesian products when whole-animal masks/tracks carry distinct
+    tracker IDs (``mouse_1``/tid=1, ``mouse_2``/tid=2) or when body-part masks on a
+    single animal receive distinct VOS object IDs (``nose``/tid=1, ``tail_base``/tid=2).
+    """
+    unique_pairs = list(dict.fromkeys(entries))
+    if not unique_pairs:
+        return {}
+
+    schema_kps = (
+        {str(k).strip().lower() for k in schema_obj.keypoints if str(k).strip()}
+        if schema_obj is not None
+        else set()
+    )
+    distinct_tids = {tid for _, tid in unique_pairs if tid is not None}
+
+    if len(distinct_tids) <= 1:
+        return {
+            (raw_name, tid): (default_instance, raw_name)
+            for raw_name, tid in unique_pairs
+        }
+
+    names_per_tid: Dict[int, set[str]] = {}
+    tids_per_name: Dict[str, set[int]] = {}
+    for raw_name, tid in unique_pairs:
+        if tid is None:
+            continue
+        names_per_tid.setdefault(tid, set()).add(raw_name)
+        tids_per_name.setdefault(raw_name, set()).add(tid)
+
+    # Multi-animal keypoints grouped by shared track_id (e.g. tid=0 has nose+tail, tid=1 has nose+tail).
+    if any(len(names) > 1 for names in names_per_tid.values()):
+        return {
+            (raw_name, tid): (
+                f"{tid_prefix}_{tid}" if tid is not None else default_instance,
+                raw_name,
+            )
+            for raw_name, tid in unique_pairs
+        }
+
+    # Same class repeated across multiple track IDs (e.g. "mouse" tid=1 and "mouse" tid=2).
+    if any(len(tids) > 1 for tids in tids_per_name.values()):
+        mapping: Dict[Tuple[str, Optional[int]], Tuple[str, str]] = {}
+        for raw_name, tid in unique_pairs:
+            if tid is None:
+                mapping[(raw_name, tid)] = (raw_name, "centroid")
+            elif len(tids_per_name.get(raw_name, ())) > 1:
+                mapping[(raw_name, tid)] = (f"{raw_name}_{tid}", "centroid")
+            else:
+                mapping[(raw_name, tid)] = (raw_name, "centroid")
+        return mapping
+
+    # Strict 1-to-1 bijection between track ID and label name:
+    # - All anatomical body parts (e.g. Cutie VOS tracking nose=1, ear=2, tail=3) -> single animal
+    # - Distinct animal labels (e.g. mouse_1=1, mouse_2=2 or resident=0, intruder=1) -> multi-animal centroids
+    unique_names = [raw_name for raw_name, _ in unique_pairs]
+    all_body_parts = bool(unique_names) and all(
+        (n.lower() in schema_kps) or is_anatomical_body_part_label(n)
+        for n in unique_names
+    )
+    if all_body_parts:
+        return {
+            (raw_name, tid): (default_instance, raw_name)
+            for raw_name, tid in unique_pairs
+        }
+    return {(raw_name, tid): (raw_name, "centroid") for raw_name, tid in unique_pairs}
+
+
+def _discover_pose_schema_for_path(target: Path) -> Optional[PoseSchema]:
+    """Auto-discover a sibling or frame-folder ``pose_schema.{json,yaml,yml}``."""
+    candidates: List[Path] = []
+    if target.is_dir():
+        search_dirs = [target, target.parent]
+    else:
+        stem = target.stem
+        for suffix in ("_tracking", "_tracked"):
+            if stem.endswith(suffix) and len(stem) > len(suffix):
+                stem = stem[: -len(suffix)]
+                break
+        search_dirs = [target.parent, target.parent / stem]
+
+    for folder in search_dirs:
+        if not folder.is_dir():
+            continue
+        for fname in ("pose_schema.json", "pose_schema.yaml", "pose_schema.yml"):
+            candidates.append(folder / fname)
+
+    for candidate in candidates:
+        if candidate.is_file():
+            try:
+                return PoseSchema.load(candidate)
+            except Exception:
+                continue
     return None
 
 
@@ -280,48 +629,1054 @@ def _parse_labelme_payload_to_frame(
     )
 
 
+def _has_any_valid_point_shape(
+    ordered_payloads: Sequence[Tuple[int, Mapping[str, Any], Optional[Path], str]],
+) -> bool:
+    for _fidx, payload, _jpath, _vname in ordered_payloads:
+        shapes = payload.get("shapes")
+        if not isinstance(shapes, list):
+            continue
+        for shape in shapes:
+            if not isinstance(shape, Mapping) or is_zone_shape_payload(shape):
+                continue
+            if str(shape.get("shape_type") or "").strip().lower() != "point":
+                continue
+            points = shape.get("points")
+            if (
+                isinstance(points, list)
+                and points
+                and isinstance(points[0], (list, tuple))
+                and len(points[0]) >= 2
+                and is_finite_number(points[0][0])
+                and is_finite_number(points[0][1])
+            ):
+                return True
+    return False
+
+
+def _extract_explicit_shape_identity(
+    shape: Mapping[str, Any],
+    *,
+    payload_instance: str,
+    pose_schema: Optional[PoseSchema],
+) -> Tuple[str, str, Optional[int], str]:
+    """Return ``(explicit_inst, explicit_kp, gid, raw_label)`` without guessing fallback inst."""
+    raw_gid = shape.get("group_id")
+    gid: Optional[int] = None
+    if raw_gid is not None and not isinstance(raw_gid, bool):
+        try:
+            gid = int(raw_gid)
+        except (TypeError, ValueError):
+            gid = None
+
+    flags = shape.get("flags") if isinstance(shape.get("flags"), Mapping) else {}
+    raw_label = str(shape.get("label") or "").strip()
+
+    explicit_instance = ""
+    for key in ("instance_label", "parent_instance", "instance_name"):
+        val = shape.get(key)
+        if isinstance(val, str) and val.strip():
+            explicit_instance = val.strip()
+            break
+        fval = flags.get(key)
+        if isinstance(fval, str) and fval.strip():
+            explicit_instance = fval.strip()
+            break
+
+    explicit_kp = ""
+    for key in ("display_label", "part_label", "body_part"):
+        val = shape.get(key)
+        if isinstance(val, str) and val.strip():
+            explicit_kp = val.strip()
+            break
+        fval = flags.get(key)
+        if isinstance(fval, str) and fval.strip():
+            explicit_kp = fval.strip()
+            break
+
+    if explicit_instance and explicit_kp:
+        return explicit_instance, explicit_kp, gid, raw_label
+
+    if pose_schema is not None and raw_label:
+        stripped_inst, stripped_kp = pose_schema.strip_instance_prefix(raw_label)
+        if stripped_inst and stripped_kp:
+            return (
+                explicit_instance or stripped_inst,
+                explicit_kp or stripped_kp,
+                gid,
+                raw_label,
+            )
+
+    if ":" in raw_label:
+        prefix, rest = raw_label.split(":", 1)
+        if prefix.strip() and rest.strip():
+            return (
+                explicit_instance or prefix.strip(),
+                explicit_kp or rest.strip(),
+                gid,
+                raw_label,
+            )
+
+    inst_hint = explicit_instance or payload_instance
+    if inst_hint and raw_label and not explicit_kp:
+        if raw_label.lower().startswith(inst_hint.lower()) and len(raw_label) > len(
+            inst_hint
+        ):
+            suffix = raw_label[len(inst_hint) :]
+            if suffix and suffix[0] in ("_", "-", ":", "|", " "):
+                trimmed = suffix.lstrip("_-:| ").strip()
+                if trimmed:
+                    return inst_hint, trimmed, gid, raw_label
+
+    if is_body_part_shape_payload(shape):
+        bp_parent = explicit_instance or extract_body_part_parent_instance(shape)
+        bp_part = explicit_kp or extract_body_part_label(shape) or raw_label
+        if bp_parent and bp_part:
+            return bp_parent, bp_part, gid, raw_label
+
+    return explicit_instance, explicit_kp, gid, raw_label
+
+
+def _build_shape_pose_frames(
+    ordered_payloads: Sequence[Tuple[int, Mapping[str, Any], Optional[Path], str]],
+    *,
+    pose_schema: Optional[PoseSchema],
+    mode: str,
+    default_instance: str = "instance_0",
+) -> List[PoseFrame]:
+    """Build ``PoseFrame`` list from LabelMe payloads in ``centroids`` or ``all`` mode."""
+    raw_obs: List[Dict[str, Any]] = []
+    frame_meta: Dict[int, Dict[str, Any]] = {}
+
+    for fidx, payload, jpath, vname in ordered_payloads:
+        shapes = payload.get("shapes")
+        if not isinstance(shapes, list):
+            shapes = []
+
+        img_w_raw = payload.get("imageWidth")
+        img_h_raw = payload.get("imageHeight")
+        img_w = (
+            int(img_w_raw)
+            if is_finite_number(img_w_raw) and int(img_w_raw) > 0
+            else None
+        )
+        img_h = (
+            int(img_h_raw)
+            if is_finite_number(img_h_raw) and int(img_h_raw) > 0
+            else None
+        )
+        img_hw = (img_h, img_w) if (img_h and img_w) else None
+        src_img = _find_sidecar_image(jpath, payload) if jpath is not None else None
+        payload_instance = str(payload.get("instance_label") or "").strip()
+        if not payload_instance and isinstance(
+            payload.get("annolid_flags_meta"), Mapping
+        ):
+            payload_instance = str(
+                payload["annolid_flags_meta"].get("instance_label") or ""
+            ).strip()
+
+        frame_meta[fidx] = {
+            "image_path": str(
+                payload.get("imagePath") or (src_img.name if src_img else "")
+            ),
+            "image_width": img_w,
+            "image_height": img_h,
+            "video_name": vname,
+            "source_json_path": str(jpath) if jpath else None,
+            "source_image_path": str(src_img) if src_img else None,
+        }
+
+        for shape in shapes:
+            if not isinstance(shape, Mapping) or is_zone_shape_payload(shape):
+                continue
+            stype = str(shape.get("shape_type") or "").strip().lower()
+            is_point = stype == "point"
+            if mode == "centroids" and is_point:
+                continue
+            if mode == "points" and not is_point:
+                continue
+
+            xy = _extract_shape_centroid(shape, img_hw=img_hw)
+            if xy is None:
+                continue
+
+            vis = visibility_from_labelme_shape(shape)
+            vis_code = int(vis) if vis is not None else int(KeypointVisibility.VISIBLE)
+            if vis_code <= int(KeypointVisibility.MISSING):
+                continue
+
+            explicit_inst, explicit_kp, gid, raw_label = (
+                _extract_explicit_shape_identity(
+                    shape,
+                    payload_instance=payload_instance,
+                    pose_schema=pose_schema,
+                )
+            )
+            if not (explicit_kp or raw_label):
+                continue
+
+            flags = (
+                shape.get("flags") if isinstance(shape.get("flags"), Mapping) else {}
+            )
+            raw_obs.append(
+                {
+                    "frame_index": int(fidx),
+                    "x": float(xy[0]),
+                    "y": float(xy[1]),
+                    "score": _extract_shape_score(shape),
+                    "visibility": vis_code,
+                    "is_predicted": bool(flags.get("predicted", False)),
+                    "is_point": is_point,
+                    "explicit_inst": explicit_inst,
+                    "explicit_kp": explicit_kp,
+                    "gid": gid,
+                    "raw_label": raw_label,
+                    "payload_instance": payload_instance,
+                }
+            )
+
+    if not raw_obs:
+        return []
+
+    # Infer multi-animal prefix splits (e.g. mouse_1_nose / mouse_2_nose) for unprefixed shapes.
+    unprefixed_labels = [
+        o["raw_label"]
+        for o in raw_obs
+        if not (o["explicit_inst"] and o["explicit_kp"]) and o["raw_label"]
+    ]
+    inferred_splits = _infer_underscore_instance_splits(
+        unprefixed_labels, schema_obj=pose_schema
+    )
+
+    known_parents: set[str] = set()
+    for o in raw_obs:
+        if o["explicit_inst"] and o["explicit_kp"]:
+            known_parents.add(o["explicit_inst"])
+        elif o["raw_label"] in inferred_splits:
+            known_parents.add(inferred_splits[o["raw_label"]][0])
+
+    # Collect remaining unprefixed entries for dataset-wide entity resolution.
+    unprefixed_entries: List[Tuple[str, Optional[int]]] = []
+    for o in raw_obs:
+        if o["explicit_inst"] and o["explicit_kp"]:
+            continue
+        if o["raw_label"] in inferred_splits:
+            continue
+        if o["raw_label"] in known_parents:
+            continue
+        if o["explicit_inst"] and o["raw_label"] == o["explicit_inst"]:
+            continue
+        unprefixed_entries.append((o["raw_label"], o["gid"]))
+
+    entity_plan = _resolve_unprefixed_entity_plan(
+        unprefixed_entries,
+        schema_obj=pose_schema,
+        default_instance=default_instance,
+        tid_prefix="instance",
+    )
+
+    by_frame: Dict[int, Dict[Tuple[str, Optional[int]], PoseInstance]] = {}
+    order_by_frame: Dict[int, List[Tuple[str, Optional[int]]]] = {}
+    kp_meta_by_slot: Dict[Tuple[int, str, Optional[int], str], Tuple[bool, float]] = {}
+
+    for o in raw_obs:
+        fidx = o["frame_index"]
+        gid = o["gid"]
+        raw_label = o["raw_label"]
+
+        if o["explicit_inst"] and o["explicit_kp"]:
+            inst_name = o["explicit_inst"]
+            kp_name = o["explicit_kp"]
+        elif raw_label in inferred_splits:
+            inst_name, kp_name = inferred_splits[raw_label]
+        elif raw_label in known_parents:
+            inst_name = raw_label
+            kp_name = "centroid"
+        elif o["explicit_inst"] and raw_label == o["explicit_inst"]:
+            inst_name = o["explicit_inst"]
+            kp_name = "centroid"
+        else:
+            inst_name, kp_name = entity_plan.get(
+                (raw_label, gid),
+                (o["payload_instance"] or default_instance, raw_label),
+            )
+            if inst_name == default_instance and o["payload_instance"]:
+                inst_name = o["payload_instance"]
+
+        # When multiple observations resolve to the same named instance (e.g. parent + parts),
+        # merge them under a single per-frame PoseInstance key.
+        key = (inst_name, gid if inst_name.startswith("instance_") else None)
+        fmap = by_frame.setdefault(fidx, {})
+        if key not in fmap:
+            fmap[key] = PoseInstance(
+                instance_name=inst_name,
+                keypoints={},
+                track_id=gid,
+                is_predicted=bool(o["is_predicted"]),
+            )
+            order_by_frame.setdefault(fidx, []).append(key)
+        inst_obj = fmap[key]
+        if inst_obj.track_id is None and gid is not None:
+            inst_obj.track_id = gid
+
+        slot = (fidx, key[0], key[1], kp_name)
+        new_score = float(o["score"]) if o["score"] is not None else -1.0
+        prev_meta = kp_meta_by_slot.get(slot)
+        if prev_meta is not None:
+            prev_is_point, prev_score = prev_meta
+            # Points take precedence over polygon centroids; otherwise keep higher confidence.
+            if prev_is_point and not o["is_point"]:
+                continue
+            if prev_is_point == o["is_point"] and prev_score > new_score:
+                continue
+
+        kp_meta_by_slot[slot] = (bool(o["is_point"]), new_score)
+        inst_obj.keypoints[kp_name] = PosePoint(
+            x=o["x"],
+            y=o["y"],
+            score=o["score"],
+            visibility=o["visibility"],
+        )
+        if o["is_predicted"]:
+            inst_obj.is_predicted = True
+
+    frames: List[PoseFrame] = []
+    for fidx in sorted(by_frame.keys()):
+        instances = [
+            by_frame[fidx][k]
+            for k in order_by_frame.get(fidx, [])
+            if by_frame[fidx][k].keypoints
+        ]
+        if not instances:
+            continue
+        for inst_obj in instances:
+            scores = [
+                pt.score
+                for pt in inst_obj.keypoints.values()
+                if pt.score is not None and math.isfinite(pt.score)
+            ]
+            if scores and inst_obj.score is None:
+                inst_obj.score = sum(scores) / len(scores)
+        meta = frame_meta[fidx]
+        frames.append(
+            PoseFrame(
+                frame_index=int(fidx),
+                instances=instances,
+                image_path=meta["image_path"],
+                image_width=meta["image_width"],
+                image_height=meta["image_height"],
+                video_index=0,
+                video_name=meta["video_name"],
+                source_json_path=meta["source_json_path"],
+                source_image_path=meta["source_image_path"],
+            )
+        )
+    return frames
+
+
+_MOUSE_BODY_PART_ALIASES: Dict[str, str] = {
+    "head": "head",
+    "skull": "head",
+    "snout": "snout",
+    "nose": "snout",
+    "rostrum": "snout",
+    "muzzle": "snout",
+    "ear": "ear",
+    "ears": "ear",
+    "left_ear": "ear",
+    "right_ear": "ear",
+    "torso": "torso",
+    "body": "torso",
+    "trunk": "torso",
+    "back": "torso",
+    "abdomen": "torso",
+    "tail": "tail",
+    "tail_base": "tail",
+    "tail_tip": "tail",
+}
+
+_INSECT_BODY_PART_ALIASES: Dict[str, str] = {
+    "head": "head",
+    "thorax": "thorax",
+    "abdomen": "abdomen",
+}
+
+
+def _infer_frame_hw(
+    payload: Mapping[str, Any],
+    source_json_path: Optional[Path],
+) -> Tuple[int, int]:
+    img_w = payload.get("imageWidth")
+    img_h = payload.get("imageHeight")
+    if (
+        is_finite_number(img_w)
+        and is_finite_number(img_h)
+        and int(img_w) > 0
+        and int(img_h) > 0
+    ):
+        return int(img_h), int(img_w)
+    if source_json_path is not None:
+        sidecar = _find_sidecar_image(source_json_path, payload)
+        if sidecar is not None:
+            try:
+                from PIL import Image
+
+                with Image.open(sidecar) as im:
+                    if im.width > 0 and im.height > 0:
+                        return int(im.height), int(im.width)
+            except Exception:
+                pass
+    max_x = 0.0
+    max_y = 0.0
+    for shape in payload.get("shapes") or []:
+        if not isinstance(shape, Mapping):
+            continue
+        for pt in shape.get("points") or []:
+            if (
+                isinstance(pt, (list, tuple))
+                and len(pt) >= 2
+                and is_finite_number(pt[0])
+                and is_finite_number(pt[1])
+            ):
+                max_x = max(max_x, float(pt[0]))
+                max_y = max(max_y, float(pt[1]))
+    return max(64, int(math.ceil(max_y)) + 16), max(64, int(math.ceil(max_x)) + 16)
+
+
+def _load_body_part_pose_helpers():
+    try:
+        import numpy as np
+        from annolid.postprocessing.body_part_to_pose import (
+            CALMS7_KEYPOINTS,
+            INSECT_3TAGMA_KEYPOINTS,
+            extract_insect_pose_from_part_masks,
+            extract_pose_from_part_masks,
+            group_part_detections_to_pose_frame,
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "shape_mode='body_parts' requires 'numpy' and 'opencv-python' (cv2). "
+            "Install OpenCV or use shape_mode='centroids' / 'auto'."
+        ) from exc
+    return (
+        np,
+        CALMS7_KEYPOINTS,
+        INSECT_3TAGMA_KEYPOINTS,
+        extract_insect_pose_from_part_masks,
+        extract_pose_from_part_masks,
+        group_part_detections_to_pose_frame,
+    )
+
+
+def _decode_coco_rle_mask(raw_seg: Any) -> Optional[Any]:
+    """Safely decode a COCO RLE dict or stringified dict into a 2D float32 mask."""
+    if raw_seg is None:
+        return None
+    rle: Optional[Mapping[str, Any]] = None
+    if isinstance(raw_seg, Mapping):
+        rle = raw_seg
+    elif isinstance(raw_seg, str):
+        text = raw_seg.strip()
+        if not text or text.lower() in {"none", "nan", "null", "{}"}:
+            return None
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            try:
+                parsed = ast.literal_eval(text)
+            except (ValueError, SyntaxError, TypeError):
+                return None
+        if isinstance(parsed, Mapping):
+            rle = parsed
+    if not rle or "counts" not in rle or "size" not in rle:
+        return None
+
+    try:
+        import numpy as np
+        import pycocotools.mask as mask_util
+    except ImportError as exc:
+        raise ImportError(
+            "Decoding COCO RLE masks from tracking CSV for shape_mode='body_parts' "
+            "requires 'pycocotools' and 'numpy'."
+        ) from exc
+
+    rle_payload = dict(rle)
+    counts = rle_payload.get("counts")
+    size = rle_payload.get("size")
+    if isinstance(counts, list) and isinstance(size, (list, tuple)) and len(size) == 2:
+        try:
+            rle_payload = mask_util.frPyObjects(rle_payload, int(size[0]), int(size[1]))
+        except Exception:
+            return None
+    elif isinstance(counts, str):
+        rle_payload["counts"] = counts.encode("utf-8")
+
+    try:
+        decoded = mask_util.decode(rle_payload)
+    except Exception:
+        return None
+    arr = np.asarray(decoded, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[:, :, 0]
+    if arr.ndim != 2 or arr.shape[0] <= 0 or arr.shape[1] <= 0:
+        return None
+    return arr
+
+
+def _strip_part_query_suffix(label: str) -> str:
+    return str(label or "").split("#", 1)[0].strip()
+
+
+def _solve_body_part_frame_instances(
+    *,
+    fidx: int,
+    rasterized: Sequence[Mapping[str, Any]],
+    image_hw: Tuple[int, int],
+    insect_mode: bool,
+    prev_headings: Dict[str, Any],
+    payload_instance: str,
+    default_instance: str,
+    np_mod: Any,
+    extract_insect_fn: Any,
+    extract_mouse_fn: Any,
+    group_mouse_fn: Any,
+) -> Tuple[List[PoseInstance], Dict[str, Any]]:
+    """Derive per-frame ``PoseInstance`` skeletons from rasterized part/parent masks."""
+    h, w = image_hw
+    part_aliases = (
+        _INSECT_BODY_PART_ALIASES if insect_mode else _MOUSE_BODY_PART_ALIASES
+    )
+    has_explicit_parents = any(
+        item["explicit_inst"] and item["explicit_kp"] for item in rasterized
+    )
+
+    frame_instances: List[PoseInstance] = []
+    if has_explicit_parents:
+        by_parent: Dict[str, Dict[str, Any]] = {}
+        parent_order: List[str] = []
+        for item in rasterized:
+            if item["explicit_inst"] and item["explicit_kp"]:
+                pname = item["explicit_inst"]
+                kp_clean = _strip_part_query_suffix(item["explicit_kp"]).lower()
+                p_chan = part_aliases.get(kp_clean)
+                if pname not in by_parent:
+                    by_parent[pname] = {
+                        "parent_mask": None,
+                        "parts": {},
+                        "ears": [],
+                        "score": item["score"],
+                        "gid": item["gid"],
+                    }
+                    parent_order.append(pname)
+                bucket = by_parent[pname]
+                if p_chan == "ear" and not insect_mode:
+                    bucket["ears"].append(item["mask"])
+                elif p_chan is not None:
+                    existing_m = bucket["parts"].get(p_chan)
+                    bucket["parts"][p_chan] = (
+                        item["mask"]
+                        if existing_m is None
+                        else np_mod.maximum(existing_m, item["mask"])
+                    )
+        # Attach matching whole-animal parent masks if present.
+        for item in rasterized:
+            if item["explicit_inst"] and item["explicit_kp"]:
+                continue
+            pname = item["explicit_inst"] or item["raw_label"]
+            if pname in by_parent:
+                existing_pm = by_parent[pname]["parent_mask"]
+                by_parent[pname]["parent_mask"] = (
+                    item["mask"]
+                    if existing_pm is None
+                    else np_mod.maximum(existing_pm, item["mask"])
+                )
+                by_parent[pname]["score"] = item["score"]
+
+        for idx_p, pname in enumerate(parent_order):
+            bucket = by_parent[pname]
+            if insect_mode:
+                kps, heading_u = extract_insect_fn(
+                    bucket["parts"],
+                    prev_heading_u=prev_headings.get(pname),
+                )
+                skel_name = "insect_3tagma_5kp"
+            else:
+                kps, heading_u = extract_mouse_fn(
+                    bucket["parts"],
+                    instance_mask=bucket["parent_mask"],
+                    ear_masks=bucket["ears"] or None,
+                    prev_heading_u=prev_headings.get(pname),
+                )
+                skel_name = "mouse_calms21_7kp"
+            if heading_u is not None:
+                prev_headings[pname] = heading_u
+            if kps:
+                frame_instances.append(
+                    PoseInstance(
+                        instance_name=pname,
+                        keypoints=kps,
+                        track_id=(
+                            bucket["gid"] if bucket["gid"] is not None else idx_p
+                        ),
+                        skeleton_name=skel_name,
+                        score=float(bucket["score"]),
+                        is_predicted=True,
+                    )
+                )
+        return frame_instances, prev_headings
+
+    if insect_mode:
+        parts: Dict[str, Any] = {}
+        for item in rasterized:
+            chan = _INSECT_BODY_PART_ALIASES.get(
+                _strip_part_query_suffix(item["raw_label"]).lower()
+            )
+            if chan is not None:
+                parts[chan] = (
+                    item["mask"]
+                    if chan not in parts
+                    else np_mod.maximum(parts[chan], item["mask"])
+                )
+        inst_name = payload_instance or default_instance or "fly"
+        kps, heading_u = extract_insect_fn(
+            parts,
+            prev_heading_u=prev_headings.get(inst_name),
+        )
+        if heading_u is not None:
+            prev_headings[inst_name] = heading_u
+        if kps:
+            frame_instances.append(
+                PoseInstance(
+                    instance_name=inst_name,
+                    keypoints=kps,
+                    track_id=0,
+                    skeleton_name="insect_3tagma_5kp",
+                    score=1.0,
+                    is_predicted=True,
+                )
+            )
+        return frame_instances, prev_headings
+
+    parent_classes: List[str] = []
+    detections: List[Dict[str, Any]] = []
+    for item in rasterized:
+        raw_lbl = _strip_part_query_suffix(item["raw_label"])
+        mapped_part = _MOUSE_BODY_PART_ALIASES.get(raw_lbl.lower())
+        if mapped_part is not None:
+            detections.append(
+                {
+                    "class_name": mapped_part,
+                    "score": float(item["score"]),
+                    "mask": item["mask"],
+                }
+            )
+        else:
+            if raw_lbl and raw_lbl not in parent_classes:
+                parent_classes.append(raw_lbl)
+            detections.append(
+                {
+                    "class_name": raw_lbl or default_instance,
+                    "score": float(item["score"]),
+                    "mask": item["mask"],
+                }
+            )
+
+    if parent_classes:
+        pose_frame, prev_headings = group_mouse_fn(
+            detections,
+            frame_index=int(fidx),
+            image_hw=(h, w),
+            parent_classes=parent_classes,
+            prev_headings=prev_headings,
+            dedup_parents=False,
+        )
+        return list(pose_frame.instances), prev_headings
+
+    parts = {}
+    ears: List[Any] = []
+    for det in detections:
+        cname = det["class_name"]
+        if cname == "ear":
+            ears.append(det["mask"])
+        else:
+            parts[cname] = (
+                det["mask"]
+                if cname not in parts
+                else np_mod.maximum(parts[cname], det["mask"])
+            )
+    inst_name = payload_instance or default_instance or "mouse"
+    kps, heading_u = extract_mouse_fn(
+        parts,
+        ear_masks=ears or None,
+        prev_heading_u=prev_headings.get(inst_name),
+    )
+    if heading_u is not None:
+        prev_headings[inst_name] = heading_u
+    if kps:
+        frame_instances.append(
+            PoseInstance(
+                instance_name=inst_name,
+                keypoints=kps,
+                track_id=0,
+                skeleton_name="mouse_calms21_7kp",
+                score=1.0,
+                is_predicted=True,
+            )
+        )
+    return frame_instances, prev_headings
+
+
+def _finalize_body_part_pose_dataset(
+    frames: List[PoseFrame],
+    *,
+    insect_mode: bool,
+    source_path: Path,
+    source_format: str,
+    calms7_keypoints: Sequence[str],
+    insect_keypoints: Sequence[str],
+) -> PoseDataset:
+    if insect_mode:
+        kps_order = list(insect_keypoints)
+        edges = [
+            ("head_tip", "neck_joint"),
+            ("neck_joint", "thorax_center"),
+            ("thorax_center", "thorax_abdomen_joint"),
+            ("thorax_abdomen_joint", "abdomen_tip"),
+        ]
+        sym_pairs: List[Tuple[str, str]] = []
+    else:
+        preset = POSE_SCHEMA_PRESETS["Mouse CalMS21 / MARS (7 keypoints)"]
+        kps_order = list(calms7_keypoints)
+        edges = list(preset["edges"])
+        sym_pairs = list(preset["symmetry_pairs"])
+
+    dataset = PoseDataset(
+        frames=frames,
+        keypoints=kps_order,
+        edges=edges,
+        symmetry_pairs=sym_pairs,
+        instances=[],
+        scorer="annolid",
+        source_format=source_format,
+        metadata={
+            "source_path": str(source_path),
+            "shape_mode_used": "body_parts",
+        },
+    )
+    dataset.instances = dataset.resolved_instances()
+    dataset.multi_animal = dataset.is_multi_animal()
+    return dataset
+
+
+def _build_body_part_pose_dataset(
+    ordered_payloads: Sequence[Tuple[int, Mapping[str, Any], Optional[Path], str]],
+    *,
+    source_path: Path,
+    source_format: str,
+    pose_schema: Optional[PoseSchema],
+    default_instance: str = "mouse",
+) -> PoseDataset:
+    """Derive canonical pose keypoints from Annolid body-part polygon/mask annotations."""
+    (
+        np_mod,
+        calms7_keypoints,
+        insect_keypoints,
+        extract_insect_fn,
+        extract_mouse_fn,
+        group_mouse_fn,
+    ) = _load_body_part_pose_helpers()
+    from annolid.utils.annotation_compat import shape_to_mask
+
+    # Detect whether any frame contains insect tagmata ("thorax") to select insect vs mouse geometry.
+    observed_part_tokens: set[str] = set()
+    for _fidx, payload, _jpath, _vname in ordered_payloads:
+        for shape in payload.get("shapes") or []:
+            if not isinstance(shape, Mapping) or is_zone_shape_payload(shape):
+                continue
+            part_lbl = extract_body_part_label(shape) or str(shape.get("label") or "")
+            tok = _strip_part_query_suffix(part_lbl).lower()
+            if tok:
+                observed_part_tokens.add(tok)
+    insect_mode = "thorax" in observed_part_tokens
+
+    frames: List[PoseFrame] = []
+    prev_headings: Dict[str, Any] = {}
+
+    for fidx, payload, jpath, vname in sorted(
+        ordered_payloads, key=lambda item: item[0]
+    ):
+        shapes = payload.get("shapes")
+        if not isinstance(shapes, list) or not shapes:
+            continue
+        h, w = _infer_frame_hw(payload, jpath)
+        src_img = _find_sidecar_image(jpath, payload) if jpath is not None else None
+        payload_instance = str(payload.get("instance_label") or "").strip()
+
+        rasterized: List[Dict[str, Any]] = []
+        for shape in shapes:
+            if not isinstance(shape, Mapping) or is_zone_shape_payload(shape):
+                continue
+            stype = str(shape.get("shape_type") or "polygon").strip().lower()
+            if stype == "point":
+                continue
+            pts = shape.get("points") or []
+            if stype != "mask" and (not isinstance(pts, list) or len(pts) < 2):
+                continue
+            try:
+                mask_bool = shape_to_mask(
+                    (h, w),
+                    pts,
+                    shape_type=stype,
+                    mask=shape.get("mask"),
+                )
+            except Exception:
+                continue
+            mask_f32 = np_mod.asarray(mask_bool, dtype=np_mod.float32)
+            if int(np_mod.count_nonzero(mask_f32 > 0.35)) < 3:
+                continue
+
+            explicit_inst, explicit_kp, gid, raw_label = (
+                _extract_explicit_shape_identity(
+                    shape,
+                    payload_instance=payload_instance,
+                    pose_schema=pose_schema,
+                )
+            )
+            rasterized.append(
+                {
+                    "mask": mask_f32,
+                    "score": _extract_shape_score(shape) or 1.0,
+                    "raw_label": raw_label,
+                    "explicit_inst": explicit_inst,
+                    "explicit_kp": explicit_kp,
+                    "gid": gid,
+                    "is_part": is_body_part_shape_payload(shape)
+                    or bool(explicit_inst and explicit_kp),
+                }
+            )
+
+        if not rasterized:
+            continue
+
+        frame_instances, prev_headings = _solve_body_part_frame_instances(
+            fidx=int(fidx),
+            rasterized=rasterized,
+            image_hw=(h, w),
+            insect_mode=insect_mode,
+            prev_headings=prev_headings,
+            payload_instance=payload_instance,
+            default_instance=default_instance,
+            np_mod=np_mod,
+            extract_insect_fn=extract_insect_fn,
+            extract_mouse_fn=extract_mouse_fn,
+            group_mouse_fn=group_mouse_fn,
+        )
+        if frame_instances:
+            frames.append(
+                PoseFrame(
+                    frame_index=int(fidx),
+                    instances=frame_instances,
+                    image_path=str(
+                        payload.get("imagePath") or (src_img.name if src_img else "")
+                    ),
+                    image_width=w,
+                    image_height=h,
+                    video_index=0,
+                    video_name=vname,
+                    source_json_path=str(jpath) if jpath else None,
+                    source_image_path=str(src_img) if src_img else None,
+                )
+            )
+
+    return _finalize_body_part_pose_dataset(
+        frames,
+        insect_mode=insect_mode,
+        source_path=source_path,
+        source_format=source_format,
+        calms7_keypoints=calms7_keypoints,
+        insect_keypoints=insect_keypoints,
+    )
+
+
+def _read_body_part_pose_from_tracking_csv(
+    csv_path: Path,
+    *,
+    schema_obj: Optional[PoseSchema],
+    default_instance: str = "mouse",
+) -> PoseDataset:
+    """Derive canonical pose keypoints from COCO RLE masks stored in ``*_tracking.csv``."""
+    (
+        np_mod,
+        calms7_keypoints,
+        insect_keypoints,
+        extract_insect_fn,
+        extract_mouse_fn,
+        group_mouse_fn,
+    ) = _load_body_part_pose_helpers()
+
+    raw_mask_rows: List[Dict[str, Any]] = []
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        if not reader.fieldnames:
+            raise ValueError(f"Empty tracking CSV: {csv_path}")
+        fields = list(reader.fieldnames)
+        frame_col = _resolve_csv_header_column(
+            fields, ("frame_number", "frame", "frame_idx", "frame_index")
+        )
+        inst_col = _resolve_csv_header_column(
+            fields, ("instance_name", "instance_label", "label")
+        )
+        seg_col = _resolve_csv_header_column(fields, ("segmentation", "mask", "rle"))
+        score_col = _resolve_csv_header_column(
+            fields, ("class_score", "score", "confidence", "likelihood")
+        )
+        tid_col = _resolve_csv_header_column(
+            fields, ("tracking_id", "track_id", "group_id")
+        )
+        if frame_col is None or inst_col is None:
+            raise ValueError(
+                f"Tracking CSV '{csv_path.name}' must contain frame_number and instance_name columns."
+            )
+        if seg_col is None:
+            raise ValueError(
+                f"shape_mode='body_parts' requires a 'segmentation' column with COCO RLE masks "
+                f"(or a LabelMe/AnnotationStore directory with polygon/mask shapes): {csv_path.name}"
+            )
+
+        for row in reader:
+            raw_frame = row.get(frame_col)
+            raw_name = str(row.get(inst_col) or "").strip()
+            if not raw_name or not is_finite_number(raw_frame):
+                continue
+            mask_f32 = _decode_coco_rle_mask(row.get(seg_col))
+            if mask_f32 is None or int(np_mod.count_nonzero(mask_f32 > 0.35)) < 3:
+                continue
+            raw_score = row.get(score_col) if score_col else None
+            score = float(raw_score) if is_finite_number(raw_score) else 1.0
+            raw_tid = row.get(tid_col) if tid_col else None
+            tid = int(float(raw_tid)) if is_finite_number(raw_tid) else None
+            raw_mask_rows.append(
+                {
+                    "frame_index": int(float(raw_frame)),
+                    "raw_label": raw_name,
+                    "mask": mask_f32,
+                    "score": score,
+                    "gid": tid,
+                }
+            )
+
+    if not raw_mask_rows:
+        raise ValueError(
+            f"shape_mode='body_parts' found no decodable COCO RLE masks in '{csv_path.name}'. "
+            "Supply a LabelMe/AnnotationStore folder with polygon/mask shapes or a tracking CSV with RLE segmentations."
+        )
+
+    unprefixed = [r["raw_label"] for r in raw_mask_rows if ":" not in r["raw_label"]]
+    inferred_splits = _infer_underscore_instance_splits(
+        unprefixed, schema_obj=schema_obj
+    )
+
+    by_frame: Dict[int, List[Dict[str, Any]]] = {}
+    observed_tokens: set[str] = set()
+    for r in raw_mask_rows:
+        raw_name = r["raw_label"]
+        explicit_inst = ""
+        explicit_kp = ""
+        if ":" in raw_name:
+            parent, part = split_body_part_csv_instance_name(raw_name)
+            if parent and part:
+                explicit_inst, explicit_kp = parent, part
+        if not explicit_kp and schema_obj is not None:
+            stripped_inst, stripped_kp = schema_obj.strip_instance_prefix(raw_name)
+            if stripped_inst and stripped_kp:
+                explicit_inst, explicit_kp = stripped_inst, stripped_kp
+        if not explicit_kp and raw_name in inferred_splits:
+            explicit_inst, explicit_kp = inferred_splits[raw_name]
+
+        tok = _strip_part_query_suffix(explicit_kp or raw_name).lower()
+        if tok:
+            observed_tokens.add(tok)
+
+        by_frame.setdefault(r["frame_index"], []).append(
+            {
+                "mask": r["mask"],
+                "score": r["score"],
+                "raw_label": raw_name,
+                "explicit_inst": explicit_inst,
+                "explicit_kp": explicit_kp,
+                "gid": r["gid"],
+                "is_part": bool(explicit_inst and explicit_kp),
+            }
+        )
+
+    insect_mode = "thorax" in observed_tokens
+    frames: List[PoseFrame] = []
+    prev_headings: Dict[str, Any] = {}
+    for fidx in sorted(by_frame.keys()):
+        items = by_frame[fidx]
+        h, w = int(items[0]["mask"].shape[0]), int(items[0]["mask"].shape[1])
+        frame_instances, prev_headings = _solve_body_part_frame_instances(
+            fidx=fidx,
+            rasterized=items,
+            image_hw=(h, w),
+            insect_mode=insect_mode,
+            prev_headings=prev_headings,
+            payload_instance="",
+            default_instance=default_instance,
+            np_mod=np_mod,
+            extract_insect_fn=extract_insect_fn,
+            extract_mouse_fn=extract_mouse_fn,
+            group_mouse_fn=group_mouse_fn,
+        )
+        if frame_instances:
+            frames.append(
+                PoseFrame(
+                    frame_index=fidx,
+                    instances=frame_instances,
+                    image_width=w,
+                    image_height=h,
+                    video_index=0,
+                    video_name=csv_path.stem,
+                )
+            )
+
+    return _finalize_body_part_pose_dataset(
+        frames,
+        insect_mode=insect_mode,
+        source_path=csv_path,
+        source_format="annolid_tracking_csv",
+        calms7_keypoints=calms7_keypoints,
+        insect_keypoints=insect_keypoints,
+    )
+
+
 def read_pose_from_labelme_dir(
     source_dir: str | Path,
     *,
     pose_schema: Optional[PoseSchema | str | Path] = None,
     recursive: bool = False,
     include_annotation_store: bool = True,
+    shape_mode: str = "auto",
+    default_instance: str = "instance_0",
 ) -> PoseDataset:
-    """Read keypoint pose annotations from a LabelMe JSON directory (and AnnotationStore)."""
+    """Read pose observations from a LabelMe JSON directory (and AnnotationStore).
+
+    Parameters
+    ----------
+    shape_mode:
+        - ``"auto"`` (default): reads ``point`` shapes when present; otherwise
+          automatically extracts centroids from non-zone Annolid model shapes
+          (polygons, masks, rectangles, circles).
+        - ``"points"``: strictly ``point`` shapes only.
+        - ``"centroids"``: centroids of non-zone polygon/mask/rectangle/circle shapes.
+        - ``"all"``: both ``point`` shapes and non-point shape centroids.
+        - ``"body_parts"``: derives canonical 7-keypoint mouse (or 5-keypoint insect)
+          pose skeletons from body-part segmentation polygons/masks.
+    """
+    mode = normalize_shape_mode(shape_mode)
     root = Path(source_dir).expanduser().resolve()
     if not root.exists():
         raise FileNotFoundError(f"LabelMe directory not found: {root}")
-    if root.is_file() and root.suffix.lower() == ".json":
-        payload = load_labelme_json(root)
-        schema_obj = (
-            PoseSchema.load(pose_schema)
-            if isinstance(pose_schema, (str, Path))
-            else pose_schema
-        )
-        if schema_obj is None:
-            cand_schema = root.parent / "pose_schema.json"
-            if cand_schema.is_file():
-                try:
-                    schema_obj = PoseSchema.load(cand_schema)
-                except Exception:
-                    schema_obj = None
-        fidx = _extract_frame_index_from_stem(root.stem) or 0
-        frame = _parse_labelme_payload_to_frame(
-            payload,
-            frame_index=fidx,
-            pose_schema=schema_obj,
-            source_json_path=root,
-            video_name=root.parent.name,
-        )
-        return PoseDataset(
-            frames=[frame],
-            keypoints=list(schema_obj.keypoints) if schema_obj else [],
-            edges=list(schema_obj.edges) if schema_obj else [],
-            symmetry_pairs=list(schema_obj.symmetry_pairs) if schema_obj else [],
-            instances=list(schema_obj.instances) if schema_obj else [],
-            source_format="labelme_json",
-            metadata={"source_path": str(root)},
-        )
 
     schema_obj: Optional[PoseSchema]
     if isinstance(pose_schema, PoseSchema):
@@ -329,18 +1684,62 @@ def read_pose_from_labelme_dir(
     elif isinstance(pose_schema, (str, Path)):
         schema_obj = PoseSchema.load(pose_schema)
     else:
-        schema_obj = None
-        for candidate in (
-            root / "pose_schema.json",
-            root / "pose_schema.yaml",
-            root.parent / "pose_schema.json",
-        ):
-            if candidate.is_file():
-                try:
-                    schema_obj = PoseSchema.load(candidate)
-                    break
-                except Exception:
-                    continue
+        schema_obj = _discover_pose_schema_for_path(root)
+
+    if root.is_file() and root.suffix.lower() == ".json":
+        payload = load_labelme_json(root)
+        fidx = _extract_frame_index_from_stem(root.stem) or 0
+        ordered_payloads = [(fidx, payload, root, root.parent.name)]
+        if mode == "body_parts":
+            return _build_body_part_pose_dataset(
+                ordered_payloads,
+                source_path=root,
+                source_format="labelme_json",
+                pose_schema=schema_obj,
+                default_instance=default_instance,
+            )
+        effective_mode = (
+            "points"
+            if (
+                mode == "points"
+                or (mode == "auto" and _has_any_valid_point_shape(ordered_payloads))
+            )
+            else ("all" if mode == "all" else "centroids")
+        )
+        if effective_mode == "points":
+            frames = [
+                _parse_labelme_payload_to_frame(
+                    payload,
+                    frame_index=fidx,
+                    pose_schema=schema_obj,
+                    source_json_path=root,
+                    video_name=root.parent.name,
+                )
+            ]
+        else:
+            frames = _build_shape_pose_frames(
+                ordered_payloads,
+                pose_schema=schema_obj,
+                mode=effective_mode,
+                default_instance=default_instance,
+            )
+        dataset = PoseDataset(
+            frames=frames,
+            keypoints=list(schema_obj.keypoints) if schema_obj else [],
+            edges=list(schema_obj.edges) if schema_obj else [],
+            symmetry_pairs=list(schema_obj.symmetry_pairs) if schema_obj else [],
+            instances=list(schema_obj.instances) if schema_obj else [],
+            scorer="annolid",
+            source_format="labelme_json",
+            metadata={
+                "source_path": str(root),
+                "shape_mode_used": effective_mode,
+            },
+        )
+        dataset.keypoints = dataset.resolved_keypoints()
+        dataset.instances = dataset.resolved_instances()
+        dataset.multi_animal = dataset.is_multi_animal()
+        return dataset
 
     # Collect per-frame payloads from AnnotationStore(s) first, then override with manual JSONs.
     frame_payloads: Dict[int, Tuple[Mapping[str, Any], Optional[Path]]] = {}
@@ -375,31 +1774,53 @@ def read_pose_from_labelme_dir(
         else:
             ordered_non_numeric.append((json_path, payload))
 
-    frames: List[PoseFrame] = []
+    ordered_payloads: List[Tuple[int, Mapping[str, Any], Optional[Path], str]] = []
     for fidx in sorted(frame_payloads.keys()):
         payload, jpath = frame_payloads[fidx]
-        frame = _parse_labelme_payload_to_frame(
-            payload,
-            frame_index=fidx,
-            pose_schema=schema_obj,
-            source_json_path=jpath,
-            video_name=root.name,
-        )
-        if frame.instances:
-            frames.append(frame)
+        ordered_payloads.append((fidx, payload, jpath, root.name))
 
     next_idx = (max(frame_payloads.keys()) + 1) if frame_payloads else 0
     for jpath, payload in ordered_non_numeric:
-        frame = _parse_labelme_payload_to_frame(
-            payload,
-            frame_index=next_idx,
-            pose_schema=schema_obj,
-            source_json_path=jpath,
-            video_name=jpath.parent.name,
-        )
+        ordered_payloads.append((next_idx, payload, jpath, jpath.parent.name))
         next_idx += 1
-        if frame.instances:
-            frames.append(frame)
+
+    if mode == "body_parts":
+        return _build_body_part_pose_dataset(
+            ordered_payloads,
+            source_path=root,
+            source_format="labelme_dir",
+            pose_schema=schema_obj,
+            default_instance=default_instance,
+        )
+
+    effective_mode = (
+        "points"
+        if (
+            mode == "points"
+            or (mode == "auto" and _has_any_valid_point_shape(ordered_payloads))
+        )
+        else ("all" if mode == "all" else "centroids")
+    )
+
+    if effective_mode == "points":
+        frames = []
+        for fidx, payload, jpath, vname in ordered_payloads:
+            frame = _parse_labelme_payload_to_frame(
+                payload,
+                frame_index=fidx,
+                pose_schema=schema_obj,
+                source_json_path=jpath,
+                video_name=vname,
+            )
+            if frame.instances:
+                frames.append(frame)
+    else:
+        frames = _build_shape_pose_frames(
+            ordered_payloads,
+            pose_schema=schema_obj,
+            mode=effective_mode,
+            default_instance=default_instance,
+        )
 
     dataset = PoseDataset(
         frames=frames,
@@ -409,7 +1830,10 @@ def read_pose_from_labelme_dir(
         instances=list(schema_obj.instances) if schema_obj else [],
         scorer="annolid",
         source_format="labelme_dir",
-        metadata={"source_path": str(root)},
+        metadata={
+            "source_path": str(root),
+            "shape_mode_used": effective_mode,
+        },
     )
     dataset.keypoints = dataset.resolved_keypoints()
     dataset.instances = dataset.resolved_instances()
@@ -417,13 +1841,27 @@ def read_pose_from_labelme_dir(
     return dataset
 
 
+def _resolve_csv_header_column(
+    fieldnames: Sequence[str],
+    candidates: Sequence[str],
+) -> Optional[str]:
+    lowered = {str(col).strip().lower(): col for col in fieldnames}
+    for cand in candidates:
+        hit = lowered.get(cand.lower())
+        if hit is not None:
+            return hit
+    return None
+
+
 def read_pose_from_tracking_csv(
     csv_path: str | Path,
     *,
     pose_schema: Optional[PoseSchema | str | Path] = None,
     default_instance: str = "instance_0",
+    shape_mode: str = "auto",
 ) -> PoseDataset:
-    """Read keypoint trajectories from an Annolid ``*_tracking.csv`` or ``*_tracked.csv``."""
+    """Read keypoint or object-centroid trajectories from an Annolid ``*_tracking.csv`` or ``*_tracked.csv``."""
+    mode = normalize_shape_mode(shape_mode)
     path = Path(csv_path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f"Tracking CSV not found: {path}")
@@ -434,75 +1872,240 @@ def read_pose_from_tracking_csv(
     elif isinstance(pose_schema, (str, Path)):
         schema_obj = PoseSchema.load(pose_schema)
     else:
-        schema_obj = None
+        schema_obj = _discover_pose_schema_for_path(path)
 
-    by_frame: Dict[int, Dict[str, PoseInstance]] = {}
+    if mode == "body_parts":
+        return _read_body_part_pose_from_tracking_csv(
+            path,
+            schema_obj=schema_obj,
+            default_instance=default_instance,
+        )
+
+    raw_rows: List[Dict[str, Any]] = []
     with path.open("r", encoding="utf-8-sig", newline="") as fh:
         reader = csv.DictReader(fh)
         if not reader.fieldnames:
             raise ValueError(f"Empty tracking CSV: {path}")
+        fields = list(reader.fieldnames)
+        frame_col = _resolve_csv_header_column(
+            fields, ("frame_number", "frame", "frame_idx", "frame_index")
+        )
+        inst_col = _resolve_csv_header_column(
+            fields, ("instance_name", "instance_label", "label")
+        )
+        cx_col = _resolve_csv_header_column(fields, ("cx", "cx_tracked", "cx_tracking"))
+        cy_col = _resolve_csv_header_column(fields, ("cy", "cy_tracked", "cy_tracking"))
+        x1_col = _resolve_csv_header_column(fields, ("x1", "xmin", "left"))
+        y1_col = _resolve_csv_header_column(fields, ("y1", "ymin", "top"))
+        x2_col = _resolve_csv_header_column(fields, ("x2", "xmax", "right"))
+        y2_col = _resolve_csv_header_column(fields, ("y2", "ymax", "bottom"))
+        score_col = _resolve_csv_header_column(
+            fields, ("class_score", "score", "confidence", "likelihood")
+        )
+        tid_col = _resolve_csv_header_column(
+            fields, ("tracking_id", "track_id", "group_id")
+        )
+        if frame_col is None or inst_col is None:
+            raise ValueError(
+                f"Tracking CSV '{path.name}' must contain frame_number and instance_name columns."
+            )
+
         for row in reader:
-            raw_frame = row.get("frame_number")
-            raw_name = str(row.get("instance_name") or "").strip()
-            raw_cx = row.get("cx")
-            raw_cy = row.get("cy")
-            if not raw_name or not (
-                is_finite_number(raw_frame)
-                and is_finite_number(raw_cx)
-                and is_finite_number(raw_cy)
-            ):
+            raw_frame = row.get(frame_col)
+            raw_name = str(row.get(inst_col) or "").strip()
+            if not raw_name or not is_finite_number(raw_frame):
                 continue
 
-            fidx = int(float(raw_frame))
-            x_val = float(raw_cx)
-            y_val = float(raw_cy)
-            raw_score = row.get("class_score")
+            raw_x1 = row.get(x1_col) if x1_col else None
+            raw_y1 = row.get(y1_col) if y1_col else None
+            raw_x2 = row.get(x2_col) if x2_col else None
+            raw_y2 = row.get(y2_col) if y2_col else None
+            has_bbox = (
+                is_finite_number(raw_x1)
+                and is_finite_number(raw_y1)
+                and is_finite_number(raw_x2)
+                and is_finite_number(raw_y2)
+            )
+            raw_cx = row.get(cx_col) if cx_col else None
+            raw_cy = row.get(cy_col) if cy_col else None
+            if is_finite_number(raw_cx) and is_finite_number(raw_cy):
+                x_val = float(raw_cx)
+                y_val = float(raw_cy)
+            elif has_bbox:
+                x_val = 0.5 * (float(raw_x1) + float(raw_x2))
+                y_val = 0.5 * (float(raw_y1) + float(raw_y2))
+            else:
+                continue
+
+            is_point_row: Optional[bool] = None
+            if has_bbox:
+                is_point_row = (
+                    abs(float(raw_x2) - float(raw_x1)) <= 1e-6
+                    and abs(float(raw_y2) - float(raw_y1)) <= 1e-6
+                )
+
+            raw_score = row.get(score_col) if score_col else None
             score = float(raw_score) if is_finite_number(raw_score) else None
 
-            raw_tid = row.get("tracking_id")
+            raw_tid = row.get(tid_col) if tid_col else None
             tid: Optional[int] = None
             if is_finite_number(raw_tid):
                 tid = int(float(raw_tid))
 
-            inst_name = ""
-            kp_name = ""
-            if ":" in raw_name:
-                parent, part = split_body_part_csv_instance_name(raw_name)
-                if parent and part:
-                    inst_name, kp_name = parent, part
-            if not kp_name and schema_obj is not None:
-                stripped_inst, stripped_kp = schema_obj.strip_instance_prefix(raw_name)
-                if stripped_inst and stripped_kp:
-                    inst_name, kp_name = stripped_inst, stripped_kp
-            if not kp_name:
-                inst_name = f"track_{tid}" if tid is not None else default_instance
-                kp_name = raw_name
-
-            frame_map = by_frame.setdefault(fidx, {})
-            inst_obj = frame_map.get(inst_name)
-            if inst_obj is None:
-                inst_obj = PoseInstance(
-                    instance_name=inst_name,
-                    keypoints={},
-                    track_id=tid,
-                    is_predicted=True,
-                )
-                frame_map[inst_name] = inst_obj
-            inst_obj.keypoints[kp_name] = PosePoint(
-                x=x_val,
-                y=y_val,
-                score=score,
-                visibility=int(KeypointVisibility.VISIBLE),
+            raw_rows.append(
+                {
+                    "frame_index": int(float(raw_frame)),
+                    "raw_name": raw_name,
+                    "x": x_val,
+                    "y": y_val,
+                    "score": score,
+                    "tid": tid,
+                    "is_point_row": is_point_row,
+                }
             )
 
-    frames = [
-        PoseFrame(
-            frame_index=fidx,
-            instances=list(by_frame[fidx].values()),
-            video_name=path.stem,
+    if not raw_rows:
+        return PoseDataset(
+            frames=[],
+            keypoints=list(schema_obj.keypoints) if schema_obj else [],
+            edges=list(schema_obj.edges) if schema_obj else [],
+            symmetry_pairs=list(schema_obj.symmetry_pairs) if schema_obj else [],
+            instances=list(schema_obj.instances) if schema_obj else [],
+            scorer="annolid",
+            source_format="annolid_tracking_csv",
+            metadata={"source_path": str(path), "shape_mode_used": mode},
         )
-        for fidx in sorted(by_frame.keys())
+
+    has_point_rows = any(r["is_point_row"] is True for r in raw_rows)
+    has_region_rows = any(r["is_point_row"] is False for r in raw_rows)
+    if mode == "points":
+        filtered_rows = [r for r in raw_rows if r["is_point_row"] is not False]
+        effective_mode = "points"
+    elif mode == "centroids":
+        filtered_rows = [r for r in raw_rows if r["is_point_row"] is not True]
+        effective_mode = "centroids"
+    elif mode == "all":
+        filtered_rows = raw_rows
+        effective_mode = "all"
+    else:
+        # "auto": when a tracking CSV mixes point keypoints and parent bounding polygons,
+        # keep the point keypoints cleanly; otherwise preserve all tracked centroids/points.
+        if has_point_rows and has_region_rows:
+            filtered_rows = [r for r in raw_rows if r["is_point_row"] is True]
+            effective_mode = "points"
+        else:
+            filtered_rows = raw_rows
+            effective_mode = "points" if has_point_rows else "centroids"
+
+    # First resolve explicit ":" / PoseSchema / inferred multi-animal prefix splits.
+    explicit_pairs: Dict[int, Tuple[str, str]] = {}
+    unprefixed_names: List[str] = []
+    for idx, r in enumerate(filtered_rows):
+        raw_name = r["raw_name"]
+        if ":" in raw_name:
+            parent, part = split_body_part_csv_instance_name(raw_name)
+            if parent and part:
+                explicit_pairs[idx] = (parent, part)
+                continue
+        if schema_obj is not None:
+            stripped_inst, stripped_kp = schema_obj.strip_instance_prefix(raw_name)
+            if stripped_inst and stripped_kp:
+                explicit_pairs[idx] = (stripped_inst, stripped_kp)
+                continue
+        unprefixed_names.append(raw_name)
+
+    inferred_splits = _infer_underscore_instance_splits(
+        unprefixed_names, schema_obj=schema_obj
+    )
+    for idx, r in enumerate(filtered_rows):
+        if idx in explicit_pairs:
+            continue
+        if r["raw_name"] in inferred_splits:
+            explicit_pairs[idx] = inferred_splits[r["raw_name"]]
+
+    known_parents = {inst for inst, _kp in explicit_pairs.values()}
+    unprefixed_entries: List[Tuple[str, Optional[int]]] = [
+        (r["raw_name"], r["tid"])
+        for idx, r in enumerate(filtered_rows)
+        if idx not in explicit_pairs and r["raw_name"] not in known_parents
     ]
+    entity_plan = _resolve_unprefixed_entity_plan(
+        unprefixed_entries,
+        schema_obj=schema_obj,
+        default_instance=default_instance,
+        tid_prefix="track",
+    )
+
+    by_frame: Dict[int, Dict[str, PoseInstance]] = {}
+    slot_priority: Dict[Tuple[int, str, str], Tuple[bool, float]] = {}
+
+    for idx, r in enumerate(filtered_rows):
+        fidx = r["frame_index"]
+        raw_name = r["raw_name"]
+        tid = r["tid"]
+
+        if idx in explicit_pairs:
+            inst_name, kp_name = explicit_pairs[idx]
+        elif raw_name in known_parents:
+            inst_name = raw_name
+            kp_name = "centroid"
+        else:
+            inst_name, kp_name = entity_plan.get(
+                (raw_name, tid),
+                (f"track_{tid}" if tid is not None else default_instance, raw_name),
+            )
+
+        frame_map = by_frame.setdefault(fidx, {})
+        inst_obj = frame_map.get(inst_name)
+        if inst_obj is None:
+            inst_obj = PoseInstance(
+                instance_name=inst_name,
+                keypoints={},
+                track_id=tid,
+                is_predicted=True,
+            )
+            frame_map[inst_name] = inst_obj
+        elif inst_obj.track_id is None and tid is not None:
+            inst_obj.track_id = tid
+
+        slot = (fidx, inst_name, kp_name)
+        new_is_pt = bool(r["is_point_row"] is True)
+        new_score = float(r["score"]) if r["score"] is not None else -1.0
+        prev = slot_priority.get(slot)
+        if prev is not None:
+            prev_is_pt, prev_score = prev
+            if prev_is_pt and not new_is_pt:
+                continue
+            if prev_is_pt == new_is_pt and prev_score > new_score:
+                continue
+
+        slot_priority[slot] = (new_is_pt, new_score)
+        inst_obj.keypoints[kp_name] = PosePoint(
+            x=r["x"],
+            y=r["y"],
+            score=r["score"],
+            visibility=int(KeypointVisibility.VISIBLE),
+        )
+
+    frames: List[PoseFrame] = []
+    for fidx in sorted(by_frame.keys()):
+        instances = [inst for inst in by_frame[fidx].values() if inst.keypoints]
+        for inst_obj in instances:
+            scores = [
+                pt.score
+                for pt in inst_obj.keypoints.values()
+                if pt.score is not None and math.isfinite(pt.score)
+            ]
+            if scores and inst_obj.score is None:
+                inst_obj.score = sum(scores) / len(scores)
+        if instances:
+            frames.append(
+                PoseFrame(
+                    frame_index=fidx,
+                    instances=instances,
+                    video_name=path.stem,
+                )
+            )
 
     dataset = PoseDataset(
         frames=frames,
@@ -512,7 +2115,10 @@ def read_pose_from_tracking_csv(
         instances=list(schema_obj.instances) if schema_obj else [],
         scorer="annolid",
         source_format="annolid_tracking_csv",
-        metadata={"source_path": str(path)},
+        metadata={
+            "source_path": str(path),
+            "shape_mode_used": effective_mode,
+        },
     )
     dataset.keypoints = dataset.resolved_keypoints()
     dataset.instances = dataset.resolved_instances()
@@ -1039,4 +2645,109 @@ def write_pose_to_coco_json(
         "annotations_exported": len(annotations),
         "keypoints": keypoints,
         "instances": dataset.resolved_instances(),
+    }
+
+
+def write_pose_to_tracking_csv(
+    dataset: PoseDataset,
+    output_csv: str | Path,
+    *,
+    default_score: float = 1.0,
+) -> Dict[str, Any]:
+    """Export a ``PoseDataset`` to Annolid's canonical ``*_tracking.csv`` format.
+
+    Enables running Annolid tracking/zone/kinematics/QC post-processing on outputs
+    originating from external pose models (DeepLabCut, Lightning Pose, SLEAP, COCO).
+    """
+    out_path = Path(output_csv).expanduser().resolve()
+    keypoints = dataset.resolved_keypoints()
+    if not keypoints:
+        raise ValueError(
+            "Cannot export Annolid tracking CSV: dataset contains no keypoints."
+        )
+
+    instances = dataset.resolved_instances() or ["instance_0"]
+    inst_to_tid = {name: idx for idx, name in enumerate(instances)}
+    single_centroid_only = keypoints == ["centroid"]
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(
+        [
+            "frame_number",
+            "x1",
+            "y1",
+            "x2",
+            "y2",
+            "cx",
+            "cy",
+            "instance_name",
+            "class_score",
+            "segmentation",
+            "tracking_id",
+        ]
+    )
+
+    sorted_frames = sorted(
+        dataset.frames, key=lambda f: (int(f.video_index), int(f.frame_index))
+    )
+    rows_exported = 0
+    frames_with_rows = 0
+
+    for frame in sorted_frames:
+        fidx = int(frame.frame_index)
+        frame_had_row = False
+        for inst in frame.instances:
+            inst_name = str(inst.instance_name or "").strip() or instances[0]
+            tid = (
+                int(inst.track_id)
+                if inst.track_id is not None and int(inst.track_id) >= 0
+                else inst_to_tid.get(inst_name, 0)
+            )
+            for kp_name in keypoints:
+                pt = inst.keypoints.get(kp_name)
+                if pt is None or not pt.is_valid:
+                    continue
+                x_val = round(float(pt.x), 4)
+                y_val = round(float(pt.y), 4)
+                if pt.score is not None and math.isfinite(float(pt.score)):
+                    score = round(float(pt.score), 6)
+                elif inst.score is not None and math.isfinite(float(inst.score)):
+                    score = round(float(inst.score), 6)
+                else:
+                    score = round(float(default_score), 6)
+                csv_name = (
+                    inst_name
+                    if single_centroid_only and inst_name
+                    else (f"{inst_name}:{kp_name}" if inst_name else kp_name)
+                )
+                writer.writerow(
+                    [
+                        fidx,
+                        x_val,
+                        y_val,
+                        x_val,
+                        y_val,
+                        x_val,
+                        y_val,
+                        csv_name,
+                        score,
+                        "",
+                        tid,
+                    ]
+                )
+                rows_exported += 1
+                frame_had_row = True
+        if frame_had_row:
+            frames_with_rows += 1
+
+    atomic_write_text(out_path, buf.getvalue(), encoding="utf-8")
+    return {
+        "target_format": "annolid_tracking_csv",
+        "output_path": str(out_path),
+        "frames_exported": frames_with_rows,
+        "rows_exported": rows_exported,
+        "multi_animal": dataset.is_multi_animal(),
+        "keypoints": keypoints,
+        "instances": instances,
     }

@@ -55,6 +55,14 @@ def find_deeplabcut_analysis_file(video_path: str | Path) -> Optional[Path]:
     return find_dlc_analysis_file_for_video(video_path)
 
 
+def discover_pose_source_video(source_path: str | Path) -> Optional[Path]:
+    from annolid.annotation.pose_interop.converters import (
+        discover_sibling_video_for_source,
+    )
+
+    return discover_sibling_video_for_source(source_path)
+
+
 def export_pose_dataset(*args: Any, **kwargs: Any):
     from annolid.annotation.pose_interop.converters import (
         export_pose_dataset as _export_pose_dataset,
@@ -218,6 +226,7 @@ def run_glitter2_export_cli(
 __all__ = [
     "build_yolo_dataset_from_index",
     "default_glitter2_nix_csv_path",
+    "discover_pose_source_video",
     "export_behavior_time_budget",
     "export_glitter2_nix",
     "export_labelme_json_to_csv",

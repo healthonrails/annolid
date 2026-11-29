@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from annolid.annotation.pose_interop.converters import (
+    discover_sibling_video_for_source,
     export_pose_dataset,
     import_pose_to_labelme,
     normalize_pose_format,
@@ -32,6 +33,7 @@ from annolid.annotation.pose_interop.labelme import (
     read_pose_from_tracking_csv,
     write_pose_to_coco_json,
     write_pose_to_labelme_dir,
+    write_pose_to_tracking_csv,
 )
 from annolid.annotation.pose_interop.model import (
     HDF5_MAGIC,
@@ -42,6 +44,7 @@ from annolid.annotation.pose_interop.model import (
     PosePoint,
     detect_pose_source_format,
     infer_edges_for_keypoints,
+    normalize_shape_mode,
 )
 from annolid.annotation.pose_interop.sleap import (
     INSTANCE_TYPE_PREDICTED,
@@ -82,6 +85,7 @@ __all__ = [
     "detect_sleap_container",
     "detect_sleap_h5_kind",
     "discover_dlc_config_near",
+    "discover_sibling_video_for_source",
     "export_pose_dataset",
     "extract_sleap_zip_frames",
     "find_dlc_analysis_file_for_video",
@@ -89,6 +93,7 @@ __all__ = [
     "infer_edges_for_keypoints",
     "is_dlc_csv_file",
     "normalize_pose_format",
+    "normalize_shape_mode",
     "parse_dlc_table",
     "read_dlc_analysis",
     "read_dlc_project_config",
@@ -108,6 +113,7 @@ __all__ = [
     "write_dlc_training_project",
     "write_pose_to_coco_json",
     "write_pose_to_labelme_dir",
+    "write_pose_to_tracking_csv",
     "write_sleap_analysis_h5",
     "write_sleap_slp",
 ]

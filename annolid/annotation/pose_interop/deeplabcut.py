@@ -977,6 +977,81 @@ def read_dlc_analysis(
     )
 
 
+def _build_single_animal_flat_columns(
+    instances: Sequence[str],
+    keypoints: Sequence[str],
+) -> List[Tuple[str, str, str]]:
+    """Return ``(instance_name, keypoint_name, csv_bodypart_name)`` triples for 3-level DLC output.
+
+    Preserves all animals when ``multi_animal=False`` is explicitly requested on a
+    multi-instance dataset (matching the 3-level SimBA / B-SOiD / VAME convention).
+    """
+    if len(instances) <= 1:
+        inst0 = instances[0] if instances else "individual1"
+        return [(inst0, bp, bp) for bp in keypoints]
+
+    single_centroid_only = list(keypoints) == ["centroid"]
+    flat_cols: List[Tuple[str, str, str]] = []
+    used_names: set[str] = set()
+    for ind in instances:
+        for bp in keypoints:
+            base = ind if single_centroid_only else f"{ind}_{bp}"
+            col_name = base
+            suffix = 2
+            while col_name in used_names:
+                col_name = f"{base}_{suffix}"
+                suffix += 1
+            used_names.add(col_name)
+            flat_cols.append((ind, bp, col_name))
+    return flat_cols
+
+
+def _resolve_dlc_export_frames(
+    dataset: PoseDataset,
+    *,
+    fill_missing_frames: bool = False,
+    total_frames: Optional[int] = None,
+) -> List[PoseFrame]:
+    """Return frames to export, optionally padded to contiguous ``0..N-1`` rows."""
+    sorted_frames = sorted(
+        dataset.frames, key=lambda f: (int(f.video_index), int(f.frame_index))
+    )
+    if not fill_missing_frames and total_frames is None:
+        return sorted_frames
+
+    by_idx: Dict[int, PoseFrame] = {}
+    for frame in sorted_frames:
+        fidx = int(frame.frame_index)
+        if fidx < 0:
+            continue
+        existing = by_idx.get(fidx)
+        if existing is None:
+            by_idx[fidx] = frame
+        else:
+            # Merge instances if duplicate frame indices exist.
+            merged = list(existing.instances) + list(frame.instances)
+            by_idx[fidx] = PoseFrame(
+                frame_index=fidx,
+                instances=merged,
+                image_path=existing.image_path or frame.image_path,
+                image_width=existing.image_width or frame.image_width,
+                image_height=existing.image_height or frame.image_height,
+                video_index=existing.video_index,
+                video_name=existing.video_name or frame.video_name,
+                source_json_path=existing.source_json_path or frame.source_json_path,
+                source_image_path=existing.source_image_path or frame.source_image_path,
+            )
+
+    max_obs = max(by_idx.keys(), default=-1)
+    n_frames = max(int(total_frames or 0), max_obs + 1)
+    if n_frames <= 0:
+        return []
+    return [
+        by_idx.get(fidx, PoseFrame(frame_index=fidx, instances=[]))
+        for fidx in range(n_frames)
+    ]
+
+
 def write_dlc_analysis_csv(
     dataset: PoseDataset,
     output_csv: str | Path,
@@ -984,11 +1059,13 @@ def write_dlc_analysis_csv(
     scorer: Optional[str] = None,
     multi_animal: Optional[bool] = None,
     default_likelihood: float = 1.0,
+    fill_missing_frames: bool = False,
+    total_frames: Optional[int] = None,
 ) -> Path:
-    """Export a ``PoseDataset`` to a DeepLabCut / Lightning Pose / SimBA-compatible CSV.
+    """Export a ``PoseDataset`` to a DeepLabCut / Lightning Pose / SimBA / B-SOiD / VAME-compatible CSV.
 
     Produces:
-    - 3 header rows (``scorer``, ``bodyparts``, ``coords``) for single-animal data, or
+    - 3 header rows (``scorer``, ``bodyparts``, ``coords``) for single-animal (or flattened) data, or
     - 4 header rows (``scorer``, ``individuals``, ``bodyparts``, ``coords``) for multi-animal data.
     """
     out_path = Path(output_csv).expanduser().resolve()
@@ -1006,6 +1083,7 @@ def write_dlc_analysis_csv(
 
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
+    flat_cols: List[Tuple[str, str, str]] = []
 
     if use_multi:
         row_scorer = ["scorer"]
@@ -1024,20 +1102,25 @@ def write_dlc_analysis_csv(
         writer.writerow(row_bp)
         writer.writerow(row_coords)
     else:
+        flat_cols = _build_single_animal_flat_columns(instances, keypoints)
         row_scorer = ["scorer"]
         row_bp = ["bodyparts"]
         row_coords = ["coords"]
-        for bp in keypoints:
+        for _ind, _bp, col_bp in flat_cols:
             for coord in ("x", "y", "likelihood"):
                 row_scorer.append(scorer_name)
-                row_bp.append(bp)
+                row_bp.append(col_bp)
                 row_coords.append(coord)
         writer.writerow(row_scorer)
         writer.writerow(row_bp)
         writer.writerow(row_coords)
 
-    sorted_frames = sorted(dataset.frames, key=lambda f: (f.video_index, f.frame_index))
-    for frame in sorted_frames:
+    export_frames = _resolve_dlc_export_frames(
+        dataset,
+        fill_missing_frames=fill_missing_frames,
+        total_frames=total_frames,
+    )
+    for frame in export_frames:
         row: List[Any] = [int(frame.frame_index)]
         by_inst: Dict[str, PoseInstance] = {}
         for inst in frame.instances:
@@ -1045,12 +1128,28 @@ def write_dlc_analysis_csv(
             if name not in by_inst:
                 by_inst[name] = inst
 
-        target_instances = instances if use_multi else [instances[0]]
-        for ind in target_instances:
-            inst_obj = by_inst.get(ind)
-            if inst_obj is None and not use_multi and frame.instances:
-                inst_obj = frame.instances[0]
-            for bp in keypoints:
+        if use_multi:
+            for ind in instances:
+                inst_obj = by_inst.get(ind)
+                for bp in keypoints:
+                    pt = inst_obj.keypoints.get(bp) if inst_obj is not None else None
+                    if pt is not None and pt.is_valid:
+                        like = (
+                            float(pt.score)
+                            if pt.score is not None and math.isfinite(float(pt.score))
+                            else float(default_likelihood)
+                        )
+                        row.extend(
+                            [f"{float(pt.x):.4f}", f"{float(pt.y):.4f}", f"{like:.6f}"]
+                        )
+                    else:
+                        row.extend(["", "", ""])
+        else:
+            single_inst_mode = len(instances) == 1
+            for ind, bp, _col_bp in flat_cols:
+                inst_obj = by_inst.get(ind)
+                if inst_obj is None and single_inst_mode and frame.instances:
+                    inst_obj = frame.instances[0]
                 pt = inst_obj.keypoints.get(bp) if inst_obj is not None else None
                 if pt is not None and pt.is_valid:
                     like = (
@@ -1194,6 +1293,8 @@ def _build_dlc_analysis_dataframe(
     scorer: Optional[str] = None,
     multi_animal: Optional[bool] = None,
     default_likelihood: float = 1.0,
+    fill_missing_frames: bool = False,
+    total_frames: Optional[int] = None,
 ) -> pd.DataFrame:
     """Build a 3- or 4-level DeepLabCut analysis MultiIndex DataFrame."""
     keypoints = dataset.resolved_keypoints()
@@ -1211,6 +1312,7 @@ def _build_dlc_analysis_dataframe(
     scorer_name = str(scorer or dataset.scorer or "annolid").strip() or "annolid"
 
     tuples: List[Tuple[str, ...]] = []
+    flat_cols: List[Tuple[str, str, str]] = []
     if use_multi:
         for ind in instances:
             for bp in keypoints:
@@ -1220,19 +1322,24 @@ def _build_dlc_analysis_dataframe(
             tuples, names=["scorer", "individuals", "bodyparts", "coords"]
         )
     else:
-        for bp in keypoints:
+        flat_cols = _build_single_animal_flat_columns(instances, keypoints)
+        for _ind, _bp, col_bp in flat_cols:
             for coord in ("x", "y", "likelihood"):
-                tuples.append((scorer_name, bp, coord))
+                tuples.append((scorer_name, col_bp, coord))
         columns = pd.MultiIndex.from_tuples(
             tuples, names=["scorer", "bodyparts", "coords"]
         )
 
-    sorted_frames = sorted(dataset.frames, key=lambda f: (f.video_index, f.frame_index))
-    frame_indices = [int(f.frame_index) for f in sorted_frames]
-    matrix = np.full((len(sorted_frames), len(tuples)), np.nan, dtype=np.float64)
+    export_frames = _resolve_dlc_export_frames(
+        dataset,
+        fill_missing_frames=fill_missing_frames,
+        total_frames=total_frames,
+    )
+    frame_indices = [int(f.frame_index) for f in export_frames]
+    matrix = np.full((len(export_frames), len(tuples)), np.nan, dtype=np.float64)
 
-    target_instances = instances if use_multi else [instances[0]]
-    for row_idx, frame in enumerate(sorted_frames):
+    single_inst_mode = len(instances) == 1
+    for row_idx, frame in enumerate(export_frames):
         by_inst: Dict[str, PoseInstance] = {}
         for inst in frame.instances:
             name = str(inst.instance_name or "").strip() or instances[0]
@@ -1240,11 +1347,26 @@ def _build_dlc_analysis_dataframe(
                 by_inst[name] = inst
 
         col_idx = 0
-        for ind in target_instances:
-            inst_obj = by_inst.get(ind)
-            if inst_obj is None and not use_multi and frame.instances:
-                inst_obj = frame.instances[0]
-            for bp in keypoints:
+        if use_multi:
+            for ind in instances:
+                inst_obj = by_inst.get(ind)
+                for bp in keypoints:
+                    pt = inst_obj.keypoints.get(bp) if inst_obj is not None else None
+                    if pt is not None and pt.is_valid:
+                        like = (
+                            float(pt.score)
+                            if pt.score is not None and math.isfinite(float(pt.score))
+                            else float(default_likelihood)
+                        )
+                        matrix[row_idx, col_idx] = float(pt.x)
+                        matrix[row_idx, col_idx + 1] = float(pt.y)
+                        matrix[row_idx, col_idx + 2] = like
+                    col_idx += 3
+        else:
+            for ind, bp, _col_bp in flat_cols:
+                inst_obj = by_inst.get(ind)
+                if inst_obj is None and single_inst_mode and frame.instances:
+                    inst_obj = frame.instances[0]
                 pt = inst_obj.keypoints.get(bp) if inst_obj is not None else None
                 if pt is not None and pt.is_valid:
                     like = (
@@ -1269,6 +1391,8 @@ def write_dlc_analysis_h5(
     scorer: Optional[str] = None,
     multi_animal: Optional[bool] = None,
     default_likelihood: float = 1.0,
+    fill_missing_frames: bool = False,
+    total_frames: Optional[int] = None,
 ) -> Path:
     """Export a ``PoseDataset`` to a DeepLabCut / Lightning Pose analysis ``.h5`` file."""
     df = _build_dlc_analysis_dataframe(
@@ -1276,6 +1400,8 @@ def write_dlc_analysis_h5(
         scorer=scorer,
         multi_animal=multi_animal,
         default_likelihood=default_likelihood,
+        fill_missing_frames=fill_missing_frames,
+        total_frames=total_frames,
     )
     return _write_pandas_fixed_hdf5(df, output_path, key="df_with_missing")
 
@@ -1319,6 +1445,7 @@ def write_dlc_training_project(
 
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
+    flat_cols: List[Tuple[str, str, str]] = []
 
     if use_multi:
         row_scorer = ["scorer", "", ""]
@@ -1337,13 +1464,14 @@ def write_dlc_training_project(
         writer.writerow(row_bp)
         writer.writerow(row_coords)
     else:
+        flat_cols = _build_single_animal_flat_columns(instances, keypoints)
         row_scorer = ["scorer", "", ""]
         row_bp = ["bodyparts", "", ""]
         row_coords = ["coords", "", ""]
-        for bp in keypoints:
+        for _ind, _bp, col_bp in flat_cols:
             for coord in ("x", "y"):
                 row_scorer.append(scorer_name)
-                row_bp.append(bp)
+                row_bp.append(col_bp)
                 row_coords.append(coord)
         writer.writerow(row_scorer)
         writer.writerow(row_bp)
@@ -1352,6 +1480,7 @@ def write_dlc_training_project(
     copied_images = 0
     rows_written = 0
     sorted_frames = sorted(dataset.frames, key=lambda f: (f.video_index, f.frame_index))
+    single_inst_mode = len(instances) == 1
     for frame in sorted_frames:
         img_name = (
             Path(frame.image_path).name
@@ -1373,12 +1502,20 @@ def write_dlc_training_project(
             if name not in by_inst:
                 by_inst[name] = inst
 
-        target_instances = instances if use_multi else [instances[0]]
-        for ind in target_instances:
-            inst_obj = by_inst.get(ind)
-            if inst_obj is None and not use_multi and frame.instances:
-                inst_obj = frame.instances[0]
-            for bp in keypoints:
+        if use_multi:
+            for ind in instances:
+                inst_obj = by_inst.get(ind)
+                for bp in keypoints:
+                    pt = inst_obj.keypoints.get(bp) if inst_obj is not None else None
+                    if pt is not None and pt.is_valid:
+                        row.extend([f"{float(pt.x):.4f}", f"{float(pt.y):.4f}"])
+                    else:
+                        row.extend(["", ""])
+        else:
+            for ind, bp, _col_bp in flat_cols:
+                inst_obj = by_inst.get(ind)
+                if inst_obj is None and single_inst_mode and frame.instances:
+                    inst_obj = frame.instances[0]
                 pt = inst_obj.keypoints.get(bp) if inst_obj is not None else None
                 if pt is not None and pt.is_valid:
                     row.extend([f"{float(pt.x):.4f}", f"{float(pt.y):.4f}"])
@@ -1404,9 +1541,9 @@ def write_dlc_training_project(
                     names=["scorer", "individuals", "bodyparts", "coords"],
                 )
             else:
-                for bp in keypoints:
+                for _ind, _bp, col_bp in flat_cols:
                     for coord in ("x", "y"):
-                        train_tuples.append((scorer_name, bp, coord))
+                        train_tuples.append((scorer_name, col_bp, coord))
                 train_cols = pd.MultiIndex.from_tuples(
                     train_tuples,
                     names=["scorer", "bodyparts", "coords"],
@@ -1416,7 +1553,6 @@ def write_dlc_training_project(
             train_mat = np.full(
                 (len(sorted_frames), len(train_tuples)), np.nan, dtype=np.float64
             )
-            target_instances = instances if use_multi else [instances[0]]
             for r_i, frame in enumerate(sorted_frames):
                 img_name = (
                     Path(frame.image_path).name
@@ -1430,11 +1566,24 @@ def write_dlc_training_project(
                     if nm not in by_inst_h5:
                         by_inst_h5[nm] = inst
                 c_i = 0
-                for ind in target_instances:
-                    inst_obj = by_inst_h5.get(ind)
-                    if inst_obj is None and not use_multi and frame.instances:
-                        inst_obj = frame.instances[0]
-                    for bp in keypoints:
+                if use_multi:
+                    for ind in instances:
+                        inst_obj = by_inst_h5.get(ind)
+                        for bp in keypoints:
+                            pt = (
+                                inst_obj.keypoints.get(bp)
+                                if inst_obj is not None
+                                else None
+                            )
+                            if pt is not None and pt.is_valid:
+                                train_mat[r_i, c_i] = float(pt.x)
+                                train_mat[r_i, c_i + 1] = float(pt.y)
+                            c_i += 2
+                else:
+                    for ind, bp, _col_bp in flat_cols:
+                        inst_obj = by_inst_h5.get(ind)
+                        if inst_obj is None and single_inst_mode and frame.instances:
+                            inst_obj = frame.instances[0]
                         pt = (
                             inst_obj.keypoints.get(bp) if inst_obj is not None else None
                         )
@@ -1459,6 +1608,16 @@ def write_dlc_training_project(
     config_out: Optional[Path] = None
     if write_config_yaml:
         schema = dataset.to_pose_schema(preset="auto")
+        if use_multi or len(instances) <= 1:
+            config_skeleton = [[a, b] for a, b in schema.edges]
+        else:
+            col_lookup = {(ind, bp): col_bp for ind, bp, col_bp in flat_cols}
+            config_skeleton = [
+                [col_lookup[(ind, a)], col_lookup[(ind, b)]]
+                for ind in instances
+                for a, b in schema.edges
+                if (ind, a) in col_lookup and (ind, b) in col_lookup
+            ]
         config_payload: Dict[str, Any] = {
             "Task": out_root.name,
             "scorer": scorer_name,
@@ -1472,7 +1631,7 @@ def write_dlc_training_project(
             "batch_size": 8,
             "cropping": False,
             "numframes2pick": max(20, rows_written),
-            "skeleton": [[a, b] for a, b in schema.edges],
+            "skeleton": config_skeleton,
             "skeleton_color": "black",
             "pcutoff": 0.6,
             "dotsize": 8,
@@ -1485,7 +1644,7 @@ def write_dlc_training_project(
             config_payload["uniquebodyparts"] = []
             config_payload["bodyparts"] = "MULTI!"
         else:
-            config_payload["bodyparts"] = list(keypoints)
+            config_payload["bodyparts"] = [col_bp for _ind, _bp, col_bp in flat_cols]
         config_out = out_root / "config.yaml"
         atomic_write_text(
             config_out,
