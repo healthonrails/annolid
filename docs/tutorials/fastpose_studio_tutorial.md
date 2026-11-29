@@ -58,11 +58,12 @@ Annolid generates a realistic synthetic arena containing:
 ![Generated synthetic mouse pose dataset preview showing five annotated 8-keypoint frames and one empty negative frame](../imgs/fastpose_studio/01_generated_dataset_preview.png)
 *Figure 1: Sample frames from the generated 64-frame synthetic mouse pose dataset (256×256), including curved postures with 8 anatomical keypoints and an empty negative frame (bottom-right) used for false-positive suppression.*
 
-4. Click **Inspect Source**. FastPose Studio scans the dataset and reports:
-   - Total samples and negative frame count (`64 samples (5 negative)`),
-   - Auto-detected mode (`single` or `multi`),
-   - Keypoint list and native vs. recommended aspect-preserving input size, and
-   - Orientation check (`Free-roaming 360°` vs. `Tethered / side-view`, automatically disabling vertical flips on side-view/tethered recordings).
+Next, click **Inspect Source**. FastPose Studio scans the dataset and reports:
+
+- Total samples and negative frame count (`64 samples (5 negative)`),
+- Auto-detected mode (`single` or `multi`),
+- Keypoint list and native vs. recommended aspect-preserving input size, and
+- Orientation check (`Free-roaming 360°` vs. `Tethered / side-view`, automatically disabling vertical flips on side-view/tethered recordings).
 
 ---
 
