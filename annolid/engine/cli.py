@@ -2698,6 +2698,46 @@ def _cmd_runtime_cli(argv: list[str]) -> int:
         help="Emit verification report as JSON.",
     )
 
+    check_p = sub.add_parser(
+        "check",
+        help="Run runtime environment diagnostics (Python, dependencies, imports, CLI/GUI smoke).",
+    )
+    check_p.add_argument(
+        "--no-gui",
+        action="store_true",
+        help="Skip Qt/GUI binding and import checks (for headless core-only installs).",
+    )
+    check_p.add_argument(
+        "--expect-lean",
+        action="store_true",
+        help="Assert heavy optional ML/viewer packages are absent and lean entrypoints import cleanly.",
+    )
+    check_p.add_argument(
+        "--strict-pip-check",
+        action="store_true",
+        help="Run `uv pip check` / `pip check` across the entire Python environment.",
+    )
+    check_p.add_argument(
+        "--skip-cli-smoke",
+        action="store_true",
+        help="Skip spawning subprocess smoke checks for `annolid` and `annolid-run`.",
+    )
+    check_p.add_argument(
+        "--gui-smoke",
+        action="store_true",
+        help="Boot the Annolid GUI headlessly under QT_QPA_PLATFORM=offscreen and verify clean exit.",
+    )
+    check_p.add_argument(
+        "--require-ffmpeg",
+        action="store_true",
+        help="Fail instead of warning when no FFmpeg binary is detected.",
+    )
+    check_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit structured JSON output.",
+    )
+
     effective_argv = argv if argv else ["status"]
     if effective_argv in (["-h"], ["--help"]):
         parser.print_help()
@@ -2955,6 +2995,26 @@ def _cmd_runtime_cli(argv: list[str]) -> int:
                 f"({report['wheel_count']} wheels, {manifest_note})"
             )
         return 0
+
+    if cmd == "check":
+        from annolid.infrastructure.environment_check import (
+            format_environment_report,
+            run_runtime_environment_checks,
+        )
+
+        env_report = run_runtime_environment_checks(
+            require_gui=not bool(args.no_gui),
+            expect_lean=bool(args.expect_lean),
+            strict_pip_check=bool(args.strict_pip_check),
+            skip_cli_smoke=bool(args.skip_cli_smoke),
+            gui_smoke=bool(args.gui_smoke),
+            require_ffmpeg=bool(args.require_ffmpeg),
+        )
+        if bool(args.json):
+            print(json.dumps(env_report.to_dict(), indent=2))
+        else:
+            print(format_environment_report(env_report))
+        return 0 if env_report.ok else 1
 
     parser.print_help()
     return 2

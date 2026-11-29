@@ -40,6 +40,7 @@ runs:
       shell: bash
       env:
         VENV_PATH: ${{ inputs.venv-path }}
+        PYTHON_VERSION: ${{ inputs.python-version }}
       run: |
         set -euo pipefail
-        uv venv "${VENV_PATH}"
+        uv venv --python "${PYTHON_VERSION}" "${VENV_PATH}"

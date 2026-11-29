@@ -110,6 +110,7 @@ You can also inspect, pre-install, or export offline wheelhouse bundles for air-
 
 ```bash
 annolid-run runtime status
+annolid-run runtime check
 annolid-run runtime install tracking sam3
 annolid-run runtime bundle tracking sam3 --out ./annolid-wheelhouse
 annolid-run runtime install tracking sam3 --wheelhouse ./annolid-wheelhouse --offline

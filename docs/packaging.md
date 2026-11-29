@@ -141,6 +141,7 @@ Before publishing a release, run the smallest checks that cover the changed surf
 
 ```bash
 source .venv/bin/activate
+python scripts/check_environment.py --mode all --gui-smoke
 pytest
 python -m build
 python -m twine check dist/*

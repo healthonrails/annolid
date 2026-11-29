@@ -10,8 +10,8 @@ dependencies:
   - python>=3.10
   - pip
   - cython
-  - pytorch::torchvision>=0.19
-  - pytorch::pytorch>=2.5
+  - pytorch::torchvision>=0.20.0
+  - pytorch::pytorch>=2.5.0
   - cudatoolkit
   - cudnn
   - ffmpeg
@@ -25,7 +25,7 @@ dependencies:
   - scipy>=1.5.2
   - easydict>=1.9
   - pip:
-    - pillow>=8.3.1
+    - Pillow>=9.3.0
     - imgviz>=1.7.5
     # needed on KDE/Qt envs for matplotlib
     - PyYAML>=5.3

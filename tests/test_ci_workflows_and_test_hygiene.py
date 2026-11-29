@@ -82,18 +82,21 @@ def test_shared_setup_uv_venv_composite_action_contract() -> None:
     assert any(u.startswith("astral-sh/setup-uv@") for u in uses_list)
     assert "python-version" in (data.get("inputs") or {})
     assert "cache-dependency-glob" in (data.get("inputs") or {})
+    venv_runs = "\n".join(str(step.get("run") or "") for step in steps)
+    assert 'uv venv --python "${PYTHON_VERSION}" "${VENV_PATH}"' in venv_runs
 
 
-def test_ci_workflow_runs_parallel_lint_build_and_docs_jobs() -> None:
+def test_ci_workflow_runs_parallel_lint_environment_build_and_docs_jobs() -> None:
     data = _load_yaml(WORKFLOWS_DIR / "CI.yml")
     triggers = data.get(True) or data.get("on") or {}
     assert "workflow_dispatch" in triggers
 
     jobs = data["jobs"]
     # Keep `build` job ID intact for branch-protection compatibility while
-    # splitting fast `lint` and `docs` checks into parallel jobs.
-    assert {"lint", "build", "docs"}.issubset(jobs.keys())
+    # splitting fast `lint`, `environment`, and `docs` checks into parallel jobs.
+    assert {"lint", "environment", "build", "docs"}.issubset(jobs.keys())
     assert "needs" not in jobs["lint"]
+    assert "needs" not in jobs["environment"]
     assert "needs" not in jobs["build"]
     assert "needs" not in jobs["docs"]
 
@@ -104,9 +107,29 @@ def test_ci_workflow_runs_parallel_lint_build_and_docs_jobs() -> None:
     )
     assert "uv lock --check" in lint_runs
     assert "bash -n" in lint_runs
+    assert "python scripts/check_environment.py --mode repo" in lint_runs
+
+    env_job = jobs["environment"]
+    matrix_entries = env_job["strategy"]["matrix"]["include"]
+    matrix_oses = {entry["os"] for entry in matrix_entries}
+    matrix_pythons = {str(entry["python-version"]) for entry in matrix_entries}
+    assert {"ubuntu-latest", "macos-latest", "windows-latest"}.issubset(matrix_oses)
+    assert {"3.10", "3.11", "3.12", "3.13"}.issubset(matrix_pythons)
+    assert any(bool(entry.get("check-packaging")) for entry in matrix_entries)
+
+    env_runs = "\n".join(str(s.get("run") or "") for s in env_job["steps"])
+    assert 'uv pip install ".[gui]"' in env_runs
+    assert "python scripts/check_environment.py" in env_runs
+    assert "--expect-lean" in env_runs
+    assert "--strict-pip-check" in env_runs
+    assert "--gui-smoke" in env_runs
+    assert "python -m build --no-isolation" in env_runs
+    assert "scripts/check_distribution_artifacts.py" in env_runs
+    assert "python -m twine check" in env_runs
 
     build_runs = "\n".join(str(s.get("run") or "") for s in jobs["build"]["steps"])
     assert "pytest -o log_cli=false --durations=25" in build_runs
+    assert "uv pip check" in build_runs
     assert 'uv pip install ".[sam3]"' in build_runs
     # Duplicate smoke rerun removed since those tests already run in base pytest.
     assert "tests/test_agent_skill_precedence.py" not in build_runs

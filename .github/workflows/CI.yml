@@ -1,4 +1,4 @@
-# Annolid CI: fast parallel lint, core + optional SAM3 tests, agent eval gate, and strict docs verification.
+# Annolid CI: fast parallel lint, environment matrix, core + optional SAM3 tests, agent eval gate, and strict docs verification.
 
 name: Annolid CI
 
@@ -83,6 +83,107 @@ jobs:
           print(f"Validated {len(yaml_files)} GitHub YAML files.")
           PY
 
+      - name: Verify environment manifests and Python 3.10 compatibility
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          python scripts/check_environment.py --mode repo
+
+  environment:
+    name: Environment checks (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+
+    defaults:
+      run:
+        shell: bash
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+            check-packaging: false
+          - os: ubuntu-latest
+            python-version: "3.11"
+            check-packaging: true
+          - os: ubuntu-latest
+            python-version: "3.12"
+            check-packaging: false
+          - os: ubuntu-latest
+            python-version: "3.13"
+            check-packaging: false
+          - os: macos-latest
+            python-version: "3.11"
+            check-packaging: false
+          - os: windows-latest
+            python-version: "3.11"
+            check-packaging: false
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          submodules: ${{ matrix.check-packaging && 'recursive' || 'false' }}
+
+      - name: Set up Python and uv environment
+        uses: ./.github/actions/setup-uv-venv
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache-suffix: env-${{ matrix.os }}-py${{ matrix.python-version }}
+
+      - name: Install Linux GUI runtime dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 \
+            libgl1 \
+            libxkbcommon-x11-0 \
+            libxcb-cursor0
+
+      - name: Install lean default GUI environment
+        run: |
+          set -euo pipefail
+          if [ -f ".venv/Scripts/activate" ]; then
+            source .venv/Scripts/activate
+          else
+            source .venv/bin/activate
+          fi
+          uv pip install ".[gui]"
+
+      - name: Run lean runtime and headless GUI environment checks
+        run: |
+          set -euo pipefail
+          if [ -f ".venv/Scripts/activate" ]; then
+            source .venv/Scripts/activate
+          else
+            source .venv/bin/activate
+          fi
+          python scripts/check_environment.py \
+            --mode runtime \
+            --expect-lean \
+            --strict-pip-check \
+            --gui-smoke
+
+      - name: Verify source/wheel distribution packaging
+        if: matrix.check-packaging
+        run: |
+          set -euo pipefail
+          if [ -f ".venv/Scripts/activate" ]; then
+            source .venv/Scripts/activate
+          else
+            source .venv/bin/activate
+          fi
+          uv pip install "setuptools>=77.0.0" wheel build twine
+          DIST_DIR="$(mktemp -d)"
+          trap 'rm -rf "${DIST_DIR}"' EXIT
+          python -m build --no-isolation --outdir "${DIST_DIR}"
+          python scripts/check_distribution_artifacts.py "${DIST_DIR}"/*.whl "${DIST_DIR}"/*.tar.gz
+          python -m twine check "${DIST_DIR}"/*.whl "${DIST_DIR}"/*.tar.gz
+
   build:
     name: Test suite (base + SAM3 + agent eval)
     runs-on: ubuntu-latest
@@ -126,6 +227,7 @@ jobs:
           # then install Annolid (and its declared dependencies) from pyproject.toml.
           uv pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
           uv pip install ".[gui,test]"
+          uv pip check
 
       - name: Test with pytest (base)
         run: |
@@ -138,6 +240,7 @@ jobs:
           set -euo pipefail
           source .venv/bin/activate
           uv pip install ".[sam3]"
+          uv pip check
 
       - name: Test with pytest (SAM3 optional)
         run: |

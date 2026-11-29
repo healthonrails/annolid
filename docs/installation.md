@@ -197,6 +197,7 @@ any time from **Settings → Runtime & Optional Packages…** or from the CLI:
 
 ```bash
 annolid-run runtime status
+annolid-run runtime check
 annolid-run runtime profiles
 annolid-run runtime install tracking sam3
 ```
@@ -268,6 +269,7 @@ Run:
 ```bash
 annolid --help
 annolid-run --help
+annolid-run runtime check
 ```
 
 Launch the GUI:

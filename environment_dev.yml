@@ -1,4 +1,4 @@
-# Installs dependencies for Annolid managed by Anaconda.
+# Installs development and documentation dependencies for Annolid managed by Conda.
 #
 name: annolid-dev
 #prefix: /path/to/my/envs/annolid-dev
@@ -7,26 +7,25 @@ channels:
   - pytorch
   - defaults
 dependencies:
-  - python==3.10
+  - python>=3.10
   - pip
   - cython
-  - pytorch::torchvision>=0.19
-  - pytorch::pytorch>=2.5
+  - pytorch::torchvision>=0.20.0
+  - pytorch::pytorch>=2.5.0
   - ffmpeg
   - matplotlib
   - git
   - curl
   - unzip
-  - pyqt
+  - pyside6
   - qtpy
   - opencv
-  - pyqtwebengine
   - conda-forge::bash
-  - numpy>=1.18.2
+  - numpy>=1.24
   - scipy>=1.5.2
   - easydict>=1.9
   - pip:
-    - pillow>=8.3.1
+    - Pillow>=9.3.0
     - imgviz>=1.7.5
     # needed on KDE/Qt envs for matplotlib
     - PyYAML>=5.3
@@ -35,6 +34,7 @@ dependencies:
     - tensorboard>=2.3.0
     - imageio>=2.8.0
     - imageio-ffmpeg>=0.4.2
-    - dataclasses>=0.6; python_version < '3.7'
-    - jupyter-book==0.12.1
+    - pytest>=8.0.0
+    - ruff==0.14.14
+    - jupyter-book<2
     - -e .
