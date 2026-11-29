@@ -511,6 +511,46 @@ class ToolingDialogsMixin:
         except Exception as exc:
             logger.debug("Could not open FastPose Studio: %s", exc)
 
+    def open_voice_studio(self, *, initial_tab: str = "voice") -> None:
+        """Open the non-modal Voice & Narration Studio (TTS, Profiles, Audio Export, Batch SRT)."""
+        try:
+            from annolid.gui.widgets.voice_studio_dialog import VoiceStudioDialog
+
+            dialog = getattr(self, "_voice_studio_dialog", None)
+            if dialog is None:
+                dialog = VoiceStudioDialog(
+                    initial_tab=initial_tab,
+                    parent=self,
+                )
+
+                def _sync_pdf_tts(_settings=None) -> None:
+                    pdf_mgr = getattr(self, "pdf_manager", None)
+                    controls = getattr(pdf_mgr, "pdf_tts_controls", None)
+                    if controls is not None and callable(
+                        getattr(controls, "reload_from_disk", None)
+                    ):
+                        controls.reload_from_disk()
+
+                dialog.studio.tts_controls.settingsChanged.connect(_sync_pdf_tts)
+                dialog.studio.tts_controls.profilesChanged.connect(_sync_pdf_tts)
+                dialog.finished.connect(
+                    lambda *_: setattr(self, "_voice_studio_dialog", None)
+                )
+                dialog.destroyed.connect(
+                    lambda *_: setattr(self, "_voice_studio_dialog", None)
+                )
+                self._voice_studio_dialog = dialog
+            else:
+                dialog.studio.refresh()
+                dialog.studio.select_tab(initial_tab)
+
+            dialog.show()
+            dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
+            dialog.raise_()
+            dialog.activateWindow()
+        except Exception as exc:
+            logger.debug("Could not open Voice & Narration Studio: %s", exc)
+
     def _add_real_time_stamps(self):
         folder = QtWidgets.QFileDialog.getExistingDirectory(
             self, self.tr("Select folder to annotate"), str(Path.home())

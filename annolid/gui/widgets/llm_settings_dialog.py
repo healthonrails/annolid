@@ -554,6 +554,8 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         )
         pocket_prompt_browse = QtWidgets.QPushButton("Browse…")
         pocket_prompt_browse.clicked.connect(self._browse_pocket_prompt)
+        pocket_prompt_record = QtWidgets.QPushButton("Record…")
+        pocket_prompt_record.clicked.connect(self._record_pocket_prompt)
         pocket_prompt_clear = QtWidgets.QPushButton("Clear")
         pocket_prompt_clear.clicked.connect(self._clear_pocket_prompt)
         prompt_row = QtWidgets.QWidget()
@@ -561,6 +563,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         prompt_layout.setContentsMargins(0, 0, 0, 0)
         prompt_layout.addWidget(self.tts_pocket_prompt_edit, 1)
         prompt_layout.addWidget(pocket_prompt_browse)
+        prompt_layout.addWidget(pocket_prompt_record)
         prompt_layout.addWidget(pocket_prompt_clear)
         layout.addRow("Pocket prompt:", prompt_row)
 
@@ -629,6 +632,22 @@ class LLMSettingsDialog(QtWidgets.QDialog):
             float(self._tts_settings.get("speed", self._tts_defaults["speed"]))
         )
         layout.addRow("Speed:", self.tts_speed_spin)
+
+        tts_actions_row = QtWidgets.QWidget()
+        tts_actions_layout = QtWidgets.QHBoxLayout(tts_actions_row)
+        tts_actions_layout.setContentsMargins(0, 0, 0, 0)
+        self.tts_test_voice_button = QtWidgets.QPushButton("Test Voice")
+        self.tts_test_voice_button.clicked.connect(self._test_tts_voice)
+        self.tts_open_studio_button = QtWidgets.QPushButton("Voice Studio & Profiles…")
+        self.tts_open_studio_button.clicked.connect(self._open_voice_studio_from_dialog)
+        tts_actions_layout.addWidget(self.tts_test_voice_button)
+        tts_actions_layout.addWidget(self.tts_open_studio_button)
+        tts_actions_layout.addStretch(1)
+        layout.addRow("Quick Actions:", tts_actions_row)
+
+        self.tts_status_label = QtWidgets.QLabel("")
+        self.tts_status_label.setWordWrap(True)
+        layout.addRow("", self.tts_status_label)
 
         self._tts_tab_widget = tab_widget
         self._tabs.addTab(tab_widget, "Text-to-Speech")
@@ -1175,6 +1194,101 @@ class LLMSettingsDialog(QtWidgets.QDialog):
 
     def _clear_pocket_prompt(self) -> None:
         self.tts_pocket_prompt_edit.setText("")
+
+    def _record_pocket_prompt(self) -> None:
+        from annolid.gui.widgets.tts_controls import VoicePromptRecorderDialog
+
+        dialog = VoicePromptRecorderDialog(self)
+        if dialog.exec_() != QtWidgets.QDialog.Accepted:
+            return
+        path = dialog.recorded_path()
+        if path:
+            self.tts_pocket_prompt_edit.setText(path)
+
+    def _collect_current_tts_form(self) -> Dict[str, Any]:
+        return {
+            "engine": self.tts_engine_combo.currentData() or "auto",
+            "voice": self.tts_voice_combo.currentText().strip()
+            or self._tts_defaults["voice"],
+            "pocket_voice": self.tts_pocket_voice_combo.currentText().strip()
+            or self._tts_defaults["pocket_voice"],
+            "pocket_speed": float(self.tts_pocket_speed_spin.value()),
+            "pocket_prompt_path": self.tts_pocket_prompt_edit.text().strip(),
+            "lang": self.tts_lang_combo.currentText().strip()
+            or self._tts_defaults["lang"],
+            "speed": float(self.tts_speed_spin.value()),
+            "chatterbox_voice_path": self.tts_chatterbox_voice_edit.text().strip(),
+            "chatterbox_dtype": self.tts_chatterbox_dtype_combo.currentText().strip()
+            or "fp32",
+            "chatterbox_max_new_tokens": int(
+                self.tts_chatterbox_max_tokens_spin.value()
+            ),
+            "chatterbox_repetition_penalty": float(
+                self.tts_chatterbox_rep_penalty_spin.value()
+            ),
+            "chatterbox_apply_watermark": bool(
+                self.tts_chatterbox_watermark_check.isChecked()
+            ),
+        }
+
+    def _test_tts_voice(self) -> None:
+        from annolid.gui.widgets.tts_controls import _VoicePreviewWorker
+        from annolid.services.voice_service import DEFAULT_TEST_SAMPLE_TEXT
+
+        if getattr(self, "_tts_preview_thread", None) is not None:
+            return
+        self.tts_test_voice_button.setEnabled(False)
+        self.tts_status_label.setText("Synthesizing voice preview…")
+        thread = QtCore.QThread(self)
+        worker = _VoicePreviewWorker(
+            text=DEFAULT_TEST_SAMPLE_TEXT,
+            settings=self._collect_current_tts_form(),
+        )
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+
+        def _done(status: str, error: str) -> None:
+            self.tts_test_voice_button.setEnabled(True)
+            self._tts_preview_thread = None
+            self._tts_preview_worker = None
+            self.tts_status_label.setText(
+                f"Preview failed: {error}" if error else status
+            )
+
+        worker.finished.connect(_done)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        self._tts_preview_thread = thread
+        self._tts_preview_worker = worker
+        thread.start()
+
+    def _open_voice_studio_from_dialog(self) -> None:
+        from annolid.gui.widgets.voice_studio_dialog import VoiceStudioDialog
+
+        save_tts_settings(self._collect_current_tts_form())
+        dlg = VoiceStudioDialog(initial_tab="voice", parent=self)
+        dlg.exec_()
+        refreshed = load_tts_settings()
+        self._tts_settings = refreshed
+        idx = self.tts_engine_combo.findData(
+            str(refreshed.get("engine", "auto")).strip().lower()
+        )
+        if idx >= 0:
+            self.tts_engine_combo.setCurrentIndex(idx)
+        self.tts_voice_combo.setCurrentText(str(refreshed.get("voice", "")))
+        self.tts_pocket_voice_combo.setCurrentText(
+            str(refreshed.get("pocket_voice", ""))
+        )
+        self.tts_pocket_speed_spin.setValue(float(refreshed.get("pocket_speed", 1.0)))
+        self.tts_pocket_prompt_edit.setText(
+            str(refreshed.get("pocket_prompt_path", ""))
+        )
+        self.tts_chatterbox_voice_edit.setText(
+            str(refreshed.get("chatterbox_voice_path", ""))
+        )
+        self.tts_lang_combo.setCurrentText(str(refreshed.get("lang", "")))
+        self.tts_speed_spin.setValue(float(refreshed.get("speed", 1.0)))
 
     def _copy_box_redirect_uri(self) -> None:
         text = str(self.box_redirect_uri_edit.text() or "").strip()
@@ -2331,30 +2445,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
                     f"Failed to update agent config runtime settings.\n\n{exc}",
                 )
 
-        self._tts_settings = {
-            "engine": self.tts_engine_combo.currentData() or "auto",
-            "voice": self.tts_voice_combo.currentText().strip()
-            or self._tts_defaults["voice"],
-            "pocket_voice": self.tts_pocket_voice_combo.currentText().strip()
-            or self._tts_defaults["pocket_voice"],
-            "pocket_speed": float(self.tts_pocket_speed_spin.value()),
-            "pocket_prompt_path": self.tts_pocket_prompt_edit.text().strip(),
-            "lang": self.tts_lang_combo.currentText().strip()
-            or self._tts_defaults["lang"],
-            "speed": float(self.tts_speed_spin.value()),
-            "chatterbox_voice_path": self.tts_chatterbox_voice_edit.text().strip(),
-            "chatterbox_dtype": self.tts_chatterbox_dtype_combo.currentText().strip()
-            or "fp32",
-            "chatterbox_max_new_tokens": int(
-                self.tts_chatterbox_max_tokens_spin.value()
-            ),
-            "chatterbox_repetition_penalty": float(
-                self.tts_chatterbox_rep_penalty_spin.value()
-            ),
-            "chatterbox_apply_watermark": bool(
-                self.tts_chatterbox_watermark_check.isChecked()
-            ),
-        }
+        self._tts_settings = self._collect_current_tts_form()
         save_tts_settings(self._tts_settings)
         if self.persist_env_checkbox.isChecked():
             try:

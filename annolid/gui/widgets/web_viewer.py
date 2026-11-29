@@ -3133,43 +3133,9 @@ class WebViewerWidget(QtWidgets.QWidget):
 
     @staticmethod
     def _tts_settings_snapshot() -> Dict[str, object]:
-        from annolid.utils.tts_settings import default_tts_settings, load_tts_settings
+        from annolid.utils.tts_settings import get_tts_settings_snapshot
 
-        settings = load_tts_settings()
-        defaults = default_tts_settings()
-        return {
-            "engine": settings.get("engine", defaults.get("engine", "auto")),
-            "voice": settings.get("voice", defaults["voice"]),
-            "pocket_voice": settings.get(
-                "pocket_voice", defaults.get("pocket_voice", "alba")
-            ),
-            "pocket_prompt_path": settings.get(
-                "pocket_prompt_path", defaults.get("pocket_prompt_path", "")
-            ),
-            "pocket_speed": settings.get(
-                "pocket_speed", defaults.get("pocket_speed", 1.0)
-            ),
-            "lang": settings.get("lang", defaults["lang"]),
-            "speed": settings.get("speed", defaults["speed"]),
-            "chatterbox_voice_path": settings.get(
-                "chatterbox_voice_path", defaults.get("chatterbox_voice_path", "")
-            ),
-            "chatterbox_dtype": settings.get(
-                "chatterbox_dtype", defaults.get("chatterbox_dtype", "fp32")
-            ),
-            "chatterbox_max_new_tokens": settings.get(
-                "chatterbox_max_new_tokens",
-                defaults.get("chatterbox_max_new_tokens", 1024),
-            ),
-            "chatterbox_repetition_penalty": settings.get(
-                "chatterbox_repetition_penalty",
-                defaults.get("chatterbox_repetition_penalty", 1.2),
-            ),
-            "chatterbox_apply_watermark": settings.get(
-                "chatterbox_apply_watermark",
-                defaults.get("chatterbox_apply_watermark", False),
-            ),
-        }
+        return get_tts_settings_snapshot()
 
     @QtCore.Slot(str)
     def _on_speak_status(self, message: str) -> None:

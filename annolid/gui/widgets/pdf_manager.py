@@ -168,6 +168,11 @@ class PdfManager(QtCore.QObject):
                 | QtWidgets.QDockWidget.DockWidgetClosable
             )
             controls = TtsControlsWidget(dock)
+            open_voice_fn = getattr(self.window, "open_voice_studio", None)
+            if callable(open_voice_fn):
+                controls.openVoiceStudioRequested.connect(
+                    lambda: open_voice_fn(initial_tab="voice")
+                )
             container = QtWidgets.QWidget(dock)
             lay = QtWidgets.QVBoxLayout(container)
             lay.setContentsMargins(8, 8, 8, 8)

@@ -568,6 +568,14 @@ class MenuController:
                 "icon_name": "train",
             },
             {
+                "name": "voice_studio",
+                "text": w.tr("&Voice && Narration Studio…"),
+                "slot": w.open_voice_studio,
+                "tip": w.tr(
+                    "Configure Pocket (Kyutai), Kokoro, Chatterbox, and gTTS voices, save/share portable voice profile bundles, preview speech, export WAV/MP3 audio, and generate multi-scene narration packs with SRT captions"
+                ),
+            },
+            {
                 "name": "pose_workbench",
                 "text": w.tr("&Pose Estimation Workbench…"),
                 "slot": w.open_pose_workbench,
@@ -1779,6 +1787,7 @@ class MenuController:
                 actions["training_dashboard"],
                 actions["inference_wizard"],
                 actions["fastpose_studio"],
+                actions["voice_studio"],
                 actions["polygon_classifier_workbench"],
             ),
             # Legacy training dialog
@@ -1933,6 +1942,7 @@ class MenuController:
         settings_sections = [
             (
                 actions["advance_params"],
+                actions["voice_studio"],
                 actions["open_runtime_manager"],
                 actions["project_schema"],
                 actions["pose_schema"],

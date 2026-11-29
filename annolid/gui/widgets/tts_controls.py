@@ -3,21 +3,23 @@ from __future__ import annotations
 import datetime
 import os
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Mapping, Optional
 
 import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import Signal
 from qtpy.QtWidgets import (
-    QComboBox,
     QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QSpinBox,
     QStackedWidget,
@@ -36,7 +38,21 @@ from annolid.agents.pocket_tts import (
     DEFAULT_VOICE as POCKET_DEFAULT_VOICE,
     get_available_voices as get_pocket_voices,
 )
-from annolid.utils.tts_settings import load_tts_settings, save_tts_settings
+from annolid.utils.tts_settings import (
+    apply_voice_profile,
+    delete_voice_profile,
+    describe_tts_settings,
+    export_voice_profile_bundle,
+    extract_voice_settings,
+    get_voice_profile,
+    import_voice_profile_bundle,
+    list_voice_profiles,
+    load_tts_settings,
+    save_tts_settings,
+    save_voice_profile,
+    validate_prompt_paths,
+    voice_prompts_dir,
+)
 
 
 _DISABLE_VALUES = {"1", "true", "yes", "on"}
@@ -90,27 +106,24 @@ class _VoicePromptRecordWorker(QtCore.QObject):
             )
             sd.wait()
 
-            samples = np.asarray(recording).reshape(-1)
-            samples = np.clip(samples, -1.0, 1.0)
-            pcm16 = (samples * 32767.0).astype(np.int16)
+            from annolid.services.voice_service import write_wav_file
 
-            out_path = Path(self._out_path)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-
-            import wave
-
-            with wave.open(str(out_path), "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(self._sample_rate)
-                wf.writeframes(pcm16.tobytes())
-
-            self.finished.emit(str(out_path), "")
+            samples = np.asarray(recording, dtype=np.float32).reshape(-1)
+            write_wav_file(
+                self._out_path,
+                samples,
+                self._sample_rate,
+                channels=1,
+                normalize_peak=0.92,
+            )
+            self.finished.emit(str(self._out_path), "")
         except Exception as exc:
             self.finished.emit("", str(exc))
 
 
-class _VoicePromptRecorderDialog(QtWidgets.QDialog):
+class VoicePromptRecorderDialog(QtWidgets.QDialog):
+    """Modal microphone recorder for saving reusable voice prompt WAV files."""
+
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Record Voice Prompt")
@@ -170,7 +183,7 @@ class _VoicePromptRecorderDialog(QtWidgets.QDialog):
         self._recording = True
 
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_dir = Path.home() / ".annolid" / "tts_prompts"
+        out_dir = voice_prompts_dir()
         out_path = out_dir / f"voice_prompt_{ts}.wav"
 
         duration_s = float(self.duration_spin.value())
@@ -219,15 +232,38 @@ class _VoicePromptRecorderDialog(QtWidgets.QDialog):
         super().closeEvent(event)
 
 
-class _PromptPathRow(QWidget):
-    """
-    Prompt selector block:
+# Backwards-compatible alias for internal callers
+_VoicePromptRecorderDialog = VoicePromptRecorderDialog
 
-      [ line edit ......................... ]
-      [ Record… ]
-      [ Browse… ]
-      [ Clear  ]
-    """
+
+class _VoicePreviewWorker(QtCore.QObject):
+    finished = QtCore.Signal(str, str)  # status_message, error_message
+
+    def __init__(self, *, text: str, settings: Dict[str, object]) -> None:
+        super().__init__()
+        self._text = str(text)
+        self._settings = dict(settings)
+
+    @QtCore.Slot()
+    def run(self) -> None:
+        try:
+            if _audio_disabled_by_env():
+                raise RuntimeError(
+                    "Audio playback is disabled via ANNOLID_DISABLE_AUDIO."
+                )
+            from annolid.services.voice_service import speak_text
+
+            res = speak_text(self._text, blocking=True, settings=self._settings)
+            self.finished.emit(
+                f"Played {res.duration_s:.1f}s preview ({describe_tts_settings(res.settings_used)}).",
+                "",
+            )
+        except Exception as exc:
+            self.finished.emit("", str(exc))
+
+
+class _PromptPathRow(QWidget):
+    """Prompt selector block with Browse, Record, and Clear actions."""
 
     pathChanged = Signal(str)
     recordRequested = Signal()
@@ -252,29 +288,31 @@ class _PromptPathRow(QWidget):
         self.line_edit.editingFinished.connect(self._on_edit_finished)
         layout.addWidget(self.line_edit)
 
-        # Row 1: Browse…
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 0, 0, 0)
+        btn_row.setSpacing(6)
+        layout.addLayout(btn_row)
+
         self.btn_browse = QPushButton("Browse…", self)
         open_icon = _theme_icon("document-open")
         if not open_icon.isNull():
             self.btn_browse.setIcon(open_icon)
         self.btn_browse.clicked.connect(self._on_browse)
-        layout.addWidget(self.btn_browse)
+        btn_row.addWidget(self.btn_browse)
 
-        # Row 2: Record…
         self.btn_record = QPushButton("Record…", self)
         mic = _theme_icon("audio-input-microphone")
         if not mic.isNull():
             self.btn_record.setIcon(mic)
         self.btn_record.clicked.connect(lambda: self.recordRequested.emit())
-        layout.addWidget(self.btn_record)
+        btn_row.addWidget(self.btn_record)
 
-        # Row 3: Clear
         self.btn_clear = QPushButton("Clear", self)
         clear_icon = _theme_icon("edit-clear")
         if not clear_icon.isNull():
             self.btn_clear.setIcon(clear_icon)
         self.btn_clear.clicked.connect(lambda: self.set_path(""))
-        layout.addWidget(self.btn_clear)
+        btn_row.addWidget(self.btn_clear)
 
     def _on_edit_finished(self) -> None:
         self.set_path(self.line_edit.text().strip())
@@ -284,7 +322,7 @@ class _PromptPathRow(QWidget):
             self,
             self._dialog_title,
             str(Path.home()),
-            "Audio Files (*.wav *.flac *.mp3);;All Files (*)",
+            "Audio Files (*.wav *.flac *.mp3 *.ogg *.m4a);;All Files (*)",
         )
         if path:
             self.set_path(path)
@@ -306,17 +344,30 @@ class _PromptPathRow(QWidget):
 
 
 class TtsControlsWidget(QWidget):
-    """Modernized controls for selecting TTS engine, voice, language, and speed."""
+    """Shared controls for TTS engine, voices, shareable profiles, and live voice testing."""
 
     settingsChanged = Signal(dict)
+    profilesChanged = Signal()
+    openVoiceStudioRequested = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        show_profiles: bool = True,
+        show_studio_button: bool = True,
+    ) -> None:
         super().__init__(parent)
         self._settings = load_tts_settings()
+        self._show_profiles = bool(show_profiles)
+        self._show_studio_button = bool(show_studio_button)
         self._prewarm_key: tuple[str, str] | None = None
         self._prewarm_pocket_key: tuple[str, str] | None = None
+        self._preview_thread: Optional[QtCore.QThread] = None
+        self._preview_worker: Optional[_VoicePreviewWorker] = None
+        self._previewing = False
+        self._syncing_ui = False
 
-        # cached settings
         self._pocket_prompt_path = str(
             self._settings.get("pocket_prompt_path", "")
         ).strip()
@@ -337,13 +388,64 @@ class TtsControlsWidget(QWidget):
         )
 
         self._build_ui()
+        self._refresh_profile_combo()
         self._sync_engine_page()
+        self._refresh_status_badge()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
 
-        # --- Top: Engine chooser
+        # --- Shareable Voice Profiles bar
+        self.profile_box = QGroupBox("Voice Profiles (Save & Share)", self)
+        prof_layout = QVBoxLayout(self.profile_box)
+        prof_layout.setContentsMargins(8, 8, 8, 8)
+        prof_layout.setSpacing(6)
+
+        prof_top = QHBoxLayout()
+        prof_top.setSpacing(6)
+        self.profile_combo = QComboBox(self.profile_box)
+        self.profile_combo.setToolTip(
+            "Switch between saved voice presets (including Pocket/Kyutai prompt voices)."
+        )
+        self.profile_combo.currentIndexChanged.connect(self._on_profile_selected)
+        prof_top.addWidget(self.profile_combo, 1)
+        prof_layout.addLayout(prof_top)
+
+        prof_btns = QHBoxLayout()
+        prof_btns.setSpacing(6)
+        self.btn_save_profile = QPushButton("Save…", self.profile_box)
+        self.btn_save_profile.setToolTip(
+            "Save current voice settings as a reusable profile."
+        )
+        self.btn_save_profile.clicked.connect(self._save_current_profile)
+        prof_btns.addWidget(self.btn_save_profile)
+
+        self.btn_share_profile = QPushButton("Share…", self.profile_box)
+        self.btn_share_profile.setToolTip(
+            "Export a portable .zip bundle (including reference WAV prompt) or .json to share."
+        )
+        self.btn_share_profile.clicked.connect(self._share_current_profile)
+        prof_btns.addWidget(self.btn_share_profile)
+
+        self.btn_import_profile = QPushButton("Import…", self.profile_box)
+        self.btn_import_profile.setToolTip(
+            "Import a shared .zip or .json voice profile bundle and activate it."
+        )
+        self.btn_import_profile.clicked.connect(self._import_profile_bundle)
+        prof_btns.addWidget(self.btn_import_profile)
+
+        self.btn_delete_profile = QPushButton("Delete", self.profile_box)
+        self.btn_delete_profile.setToolTip("Delete the selected saved voice profile.")
+        self.btn_delete_profile.clicked.connect(self._delete_selected_profile)
+        prof_btns.addWidget(self.btn_delete_profile)
+
+        prof_layout.addLayout(prof_btns)
+        self.profile_box.setVisible(self._show_profiles)
+        root.addWidget(self.profile_box)
+
+        # --- Engine chooser
         top = QHBoxLayout()
         root.addLayout(top)
 
@@ -351,6 +453,7 @@ class TtsControlsWidget(QWidget):
         top.addWidget(lbl)
 
         self.engine_combo = QComboBox(self)
+        self.engine_combo.addItem("Auto (Recommended)", "auto")
         self.engine_combo.addItem("Kokoro", "kokoro")
         self.engine_combo.addItem("Pocket (Kyutai)", "pocket")
         self.engine_combo.addItem("Chatterbox", "chatterbox")
@@ -375,25 +478,63 @@ class TtsControlsWidget(QWidget):
         self.pages = QStackedWidget(self)
         root.addWidget(self.pages, 1)
 
+        self.page_auto = QWidget(self)
         self.page_kokoro = QWidget(self)
         self.page_pocket = QWidget(self)
         self.page_chatterbox = QWidget(self)
         self.page_gtts = QWidget(self)
 
+        self.pages.addWidget(self.page_auto)
         self.pages.addWidget(self.page_kokoro)
         self.pages.addWidget(self.page_pocket)
         self.pages.addWidget(self.page_chatterbox)
         self.pages.addWidget(self.page_gtts)
 
+        self._build_auto_page()
         self._build_kokoro_page()
         self._build_pocket_page()
         self._build_chatterbox_page()
         self._build_gtts_page()
 
-        # signals
+        # --- Active summary + Test Voice + Voice Studio quick bar
+        self.status_badge = QLabel("", self)
+        self.status_badge.setWordWrap(True)
+        root.addWidget(self.status_badge)
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(6)
+        self.btn_test_voice = QPushButton("Test Voice", self)
+        self.btn_test_voice.setToolTip(
+            "Synthesize and play a short sample sentence with the current voice settings."
+        )
+        self.btn_test_voice.clicked.connect(self._on_test_voice_clicked)
+        action_row.addWidget(self.btn_test_voice)
+
+        self.btn_open_studio = QPushButton("Voice Studio…", self)
+        self.btn_open_studio.setToolTip(
+            "Open Voice & Narration Studio to export speech audio, batch-narrate scripts, and share voice bundles."
+        )
+        self.btn_open_studio.clicked.connect(self._on_open_studio_clicked)
+        self.btn_open_studio.setVisible(self._show_studio_button)
+        action_row.addWidget(self.btn_open_studio)
+        action_row.addStretch(1)
+        root.addLayout(action_row)
+
         self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
 
     # -------------------- Pages
+
+    def _build_auto_page(self) -> None:
+        layout = QVBoxLayout(self.page_auto)
+        msg = QLabel(
+            "Auto mode automatically picks the first available local or online TTS engine:\n"
+            "Kokoro → Pocket (Kyutai) → Chatterbox → gTTS.\n\n"
+            "Pick a specific engine above to customize voices, speed, or custom WAV voice prompts.",
+            self.page_auto,
+        )
+        msg.setWordWrap(True)
+        layout.addWidget(msg)
+        layout.addStretch(1)
 
     def _build_kokoro_page(self) -> None:
         layout = QVBoxLayout(self.page_kokoro)
@@ -480,7 +621,8 @@ class TtsControlsWidget(QWidget):
         form.addRow("Prompt:", self.pocket_prompt_row)
 
         hint = QLabel(
-            "Tip: you can either pick a built-in voice, or provide a prompt file path.",
+            "Tip: pick a built-in voice or attach/record a short prompt WAV. "
+            "Use Share… above to bundle this voice and prompt WAV as a portable .zip.",
             self.page_pocket,
         )
         hint.setWordWrap(True)
@@ -589,6 +731,50 @@ class TtsControlsWidget(QWidget):
             ),
         }
 
+    def apply_settings(
+        self, settings: Mapping[str, object], *, persist: bool = True
+    ) -> None:
+        """Populate all controls from ``settings`` without intermediate save storms."""
+        clean = extract_voice_settings(settings)
+        self._syncing_ui = True
+        try:
+            idx = self.engine_combo.findData(clean["engine"])
+            if idx >= 0:
+                self.engine_combo.setCurrentIndex(idx)
+            self.voice_combo.setCurrentText(str(clean["voice"]))
+            self.language_combo.setCurrentText(str(clean["lang"]))
+            self.speed_spin.setValue(float(clean["speed"]))
+            self.pocket_voice_combo.setCurrentText(str(clean["pocket_voice"]))
+            self.pocket_speed_spin.setValue(float(clean["pocket_speed"]))
+            self._pocket_prompt_path = str(clean["pocket_prompt_path"])
+            self.pocket_prompt_row.set_path(self._pocket_prompt_path)
+            self._chatterbox_voice_path = str(clean["chatterbox_voice_path"])
+            self.chatterbox_prompt_row.set_path(self._chatterbox_voice_path)
+            self.chatterbox_dtype_combo.setCurrentText(str(clean["chatterbox_dtype"]))
+            self.chatterbox_max_tokens_spin.setValue(
+                int(clean["chatterbox_max_new_tokens"])
+            )
+            self.chatterbox_rep_penalty_spin.setValue(
+                float(clean["chatterbox_repetition_penalty"])
+            )
+            self.chatterbox_watermark_check.setChecked(
+                bool(clean["chatterbox_apply_watermark"])
+            )
+        finally:
+            self._syncing_ui = False
+
+        self._sync_engine_page()
+        if persist:
+            self._persist_settings()
+        else:
+            self._refresh_status_badge()
+
+    def reload_from_disk(self) -> None:
+        """Reload persisted TTS settings and saved profile list from disk."""
+        self._settings = load_tts_settings()
+        self.apply_settings(self._settings, persist=False)
+        self._refresh_profile_combo()
+
     def set_language_and_voice(
         self,
         lang: str,
@@ -609,15 +795,203 @@ class TtsControlsWidget(QWidget):
         if persist:
             self._persist_settings()
 
+    # -------------------- Profiles & Sharing
+
+    def _refresh_profile_combo(self, *, select_name: Optional[str] = None) -> None:
+        profiles = list_voice_profiles()
+        active_name = select_name
+        if active_name is None:
+            active_name = str(
+                load_tts_settings().get("active_profile", "") or ""
+            ).strip()
+
+        self.profile_combo.blockSignals(True)
+        try:
+            self.profile_combo.clear()
+            self.profile_combo.addItem("(Current Settings)", "")
+            for name, entry in profiles.items():
+                label = f"{name} — {describe_tts_settings(entry['settings'])}"
+                self.profile_combo.addItem(label, name)
+            if active_name:
+                idx = self.profile_combo.findData(active_name)
+                if idx >= 0:
+                    self.profile_combo.setCurrentIndex(idx)
+        finally:
+            self.profile_combo.blockSignals(False)
+
+        has_selected = bool(self.profile_combo.currentData())
+        self.btn_delete_profile.setEnabled(has_selected)
+
+    def _on_profile_selected(self) -> None:
+        prof_name = str(self.profile_combo.currentData() or "").strip()
+        self.btn_delete_profile.setEnabled(bool(prof_name))
+        if not prof_name:
+            return
+        prof = get_voice_profile(prof_name)
+        if prof is None:
+            return
+        apply_voice_profile(prof["name"])
+        self.apply_settings(prof["settings"], persist=False)
+        self.settingsChanged.emit(self.current_settings())
+        self.profilesChanged.emit()
+
+    def _save_current_profile(self) -> None:
+        current_prof = str(self.profile_combo.currentData() or "").strip()
+        name, ok = QInputDialog.getText(
+            self,
+            "Save Voice Profile",
+            "Profile name (e.g. Lab Narrator, Pocket Custom):",
+            text=current_prof,
+        )
+        if not ok or not str(name or "").strip():
+            return
+        clean_name = str(name).strip()
+        save_voice_profile(clean_name, self.current_settings())
+        apply_voice_profile(clean_name)
+        self._refresh_profile_combo(select_name=clean_name)
+        self._refresh_status_badge(override_text=f"Saved profile '{clean_name}'.")
+        self.profilesChanged.emit()
+
+    def _share_current_profile(self) -> None:
+        selected = str(self.profile_combo.currentData() or "").strip()
+        default_stem = selected or "annolid_voice_profile"
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Shareable Voice Profile Bundle",
+            str(Path.home() / f"{default_stem}.zip"),
+            "Portable Voice Bundle (*.zip);;Voice Profile JSON (*.json)",
+        )
+        if not out_path:
+            return
+        try:
+            target = export_voice_profile_bundle(
+                selected if selected else self.current_settings(),
+                out_path,
+                name=selected or Path(out_path).stem,
+                include_prompt_audio=True,
+            )
+            self._refresh_status_badge(
+                override_text=f"Shared bundle exported: {target.name}"
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Voice Profile Failed", str(exc))
+
+    def _import_profile_bundle(self) -> None:
+        bundle_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Shared Voice Profile Bundle",
+            str(Path.home()),
+            "Voice Profile Bundles (*.zip *.json);;All Files (*)",
+        )
+        if not bundle_path:
+            return
+        try:
+            imported = import_voice_profile_bundle(bundle_path, activate=True)
+            self.apply_settings(imported["settings"], persist=False)
+            self._refresh_profile_combo(select_name=imported["name"])
+            self._refresh_status_badge(
+                override_text=f"Imported & activated '{imported['name']}'."
+            )
+            self.settingsChanged.emit(self.current_settings())
+            self.profilesChanged.emit()
+        except Exception as exc:
+            QMessageBox.warning(self, "Import Voice Profile Failed", str(exc))
+
+    def _delete_selected_profile(self) -> None:
+        prof_name = str(self.profile_combo.currentData() or "").strip()
+        if not prof_name:
+            return
+        if delete_voice_profile(prof_name):
+            self._refresh_profile_combo(select_name="")
+            self._refresh_status_badge(override_text=f"Deleted profile '{prof_name}'.")
+            self.profilesChanged.emit()
+
+    # -------------------- Preview & Studio Launch
+
+    def _on_test_voice_clicked(self) -> None:
+        if self._previewing:
+            from annolid.utils.audio_playback import stop_audio_playback
+
+            stop_audio_playback()
+            self._previewing = False
+            self.btn_test_voice.setText("Test Voice")
+            self._refresh_status_badge(override_text="Preview stopped.")
+            return
+
+        from annolid.services.voice_service import DEFAULT_TEST_SAMPLE_TEXT
+
+        self._previewing = True
+        self.btn_test_voice.setText("Stop")
+        self._refresh_status_badge(override_text="Synthesizing voice preview…")
+
+        thread = QtCore.QThread(self)
+        worker = _VoicePreviewWorker(
+            text=DEFAULT_TEST_SAMPLE_TEXT,
+            settings=self.current_settings(),
+        )
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._on_preview_finished)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        self._preview_thread = thread
+        self._preview_worker = worker
+        thread.start()
+
+    @QtCore.Slot(str, str)
+    def _on_preview_finished(self, status: str, error: str) -> None:
+        self._previewing = False
+        self.btn_test_voice.setText("Test Voice")
+        self._preview_thread = None
+        self._preview_worker = None
+        if error:
+            self._refresh_status_badge(
+                override_text=f"Preview failed: {error}", warn=True
+            )
+        else:
+            self._refresh_status_badge(override_text=status)
+
+    def _on_open_studio_clicked(self) -> None:
+        self.openVoiceStudioRequested.emit()
+        # If no parent connected a handler, open the studio dialog directly.
+        if self.receivers(self.openVoiceStudioRequested) <= 0:
+            from annolid.gui.widgets.voice_studio_dialog import VoiceStudioDialog
+
+            dlg = VoiceStudioDialog(parent=self.window())
+            dlg.show()
+
     # -------------------- Internal
 
+    def _refresh_status_badge(
+        self, *, override_text: Optional[str] = None, warn: bool = False
+    ) -> None:
+        if override_text:
+            color = "#B45309" if warn else "#0F766E"
+            self.status_badge.setStyleSheet(f"color: {color}; font-size: 11px;")
+            self.status_badge.setText(override_text)
+            return
+
+        cur = self.current_settings()
+        warnings = validate_prompt_paths(cur)
+        summary = describe_tts_settings(cur)
+        if warnings:
+            self.status_badge.setStyleSheet("color: #B45309; font-size: 11px;")
+            self.status_badge.setText(f"{summary}  ⚠ {warnings[0]}")
+        else:
+            self.status_badge.setStyleSheet("color: #0F766E; font-size: 11px;")
+            self.status_badge.setText(f"Active: {summary}")
+
     def _on_engine_changed(self) -> None:
+        if self._syncing_ui:
+            return
         self._sync_engine_page()
         self._persist_settings()
 
     def _sync_engine_page(self) -> None:
         engine = str(self.engine_combo.currentData() or "kokoro").strip().lower()
         page_map = {
+            "auto": self.page_auto,
             "kokoro": self.page_kokoro,
             "pocket": self.page_pocket,
             "chatterbox": self.page_chatterbox,
@@ -631,31 +1005,44 @@ class TtsControlsWidget(QWidget):
             self._prewarm_pocket_async()
 
     def _persist_settings(self) -> None:
+        if self._syncing_ui:
+            return
         settings = self.current_settings()
         save_tts_settings(settings)
+        self._refresh_status_badge()
         self.settingsChanged.emit(settings)
 
     def _reset_defaults_for_engine(self) -> None:
         engine = str(self.engine_combo.currentData() or "kokoro").strip().lower()
-        if engine == "kokoro":
-            self.voice_combo.setCurrentText(DEFAULT_VOICE)
-            self.language_combo.setCurrentText(DEFAULT_LANG)
-            self.speed_spin.setValue(float(DEFAULT_SPEED))
-        elif engine == "pocket":
-            self.pocket_voice_combo.setCurrentText(POCKET_DEFAULT_VOICE)
-            self.pocket_speed_spin.setValue(1.0)
-            self.pocket_prompt_row.set_path("")
-        elif engine == "chatterbox":
-            self.chatterbox_prompt_row.set_path("")
-            self.chatterbox_dtype_combo.setCurrentText("fp32")
-            self.chatterbox_max_tokens_spin.setValue(1024)
-            self.chatterbox_rep_penalty_spin.setValue(1.2)
-            self.chatterbox_watermark_check.setChecked(False)
+        self._syncing_ui = True
+        try:
+            if engine == "kokoro":
+                self.voice_combo.setCurrentText(DEFAULT_VOICE)
+                self.language_combo.setCurrentText(DEFAULT_LANG)
+                self.speed_spin.setValue(float(DEFAULT_SPEED))
+            elif engine == "pocket":
+                self.pocket_voice_combo.setCurrentText(POCKET_DEFAULT_VOICE)
+                self.pocket_speed_spin.setValue(1.0)
+                self._pocket_prompt_path = ""
+                self.pocket_prompt_row.set_path("")
+            elif engine == "chatterbox":
+                self._chatterbox_voice_path = ""
+                self.chatterbox_prompt_row.set_path("")
+                self.chatterbox_dtype_combo.setCurrentText("fp32")
+                self.chatterbox_max_tokens_spin.setValue(1024)
+                self.chatterbox_rep_penalty_spin.setValue(1.2)
+                self.chatterbox_watermark_check.setChecked(False)
+        finally:
+            self._syncing_ui = False
         self._persist_settings()
 
     def _prewarm_chatterbox_async(self) -> None:
+        if _audio_disabled_by_env():
+            return
         dtype = self.chatterbox_dtype_combo.currentText().strip() or "fp32"
         voice_path = (self._chatterbox_voice_path or "").strip()
+        if voice_path and not Path(voice_path).expanduser().is_file():
+            return
         key = (dtype, voice_path)
         if self._prewarm_key == key:
             return
@@ -678,8 +1065,18 @@ class TtsControlsWidget(QWidget):
         QtCore.QThreadPool.globalInstance().start(_Runnable(dtype, voice_path))
 
     def _prewarm_pocket_async(self) -> None:
+        if _audio_disabled_by_env():
+            return
         voice = self.pocket_voice_combo.currentText().strip() or POCKET_DEFAULT_VOICE
         prompt_path = (self._pocket_prompt_path or "").strip()
+        if (
+            prompt_path
+            and not prompt_path.lower().startswith(
+                ("http://", "https://", "hf://", "ftp://")
+            )
+            and not Path(prompt_path).expanduser().is_file()
+        ):
+            prompt_path = ""
         key = (voice, prompt_path)
         if self._prewarm_pocket_key == key:
             return
@@ -703,7 +1100,7 @@ class TtsControlsWidget(QWidget):
         QtCore.QThreadPool.globalInstance().start(_Runnable(voice_spec))
 
     def _record_voice_prompt(self) -> None:
-        dialog = _VoicePromptRecorderDialog(self)
+        dialog = VoicePromptRecorderDialog(self)
         if dialog.exec_() != QtWidgets.QDialog.Accepted:
             return
         path = dialog.recorded_path()
@@ -711,7 +1108,7 @@ class TtsControlsWidget(QWidget):
             self.chatterbox_prompt_row.set_path(path)
 
     def _record_pocket_prompt(self) -> None:
-        dialog = _VoicePromptRecorderDialog(self)
+        dialog = VoicePromptRecorderDialog(self)
         if dialog.exec_() != QtWidgets.QDialog.Accepted:
             return
         path = dialog.recorded_path()

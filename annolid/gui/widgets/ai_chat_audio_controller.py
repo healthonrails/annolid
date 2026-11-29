@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import re
 import tempfile
 import threading
 import time
@@ -11,7 +10,8 @@ import numpy as np
 from qtpy import QtCore
 from qtpy.QtWidgets import QLabel, QPlainTextEdit, QPushButton
 
-from annolid.utils.tts_settings import default_tts_settings, load_tts_settings
+from annolid.services.voice_service import chunk_text_for_speech
+from annolid.utils.tts_settings import get_tts_settings_snapshot
 
 
 class _AudioUiBridge(QtCore.QObject):
@@ -120,53 +120,14 @@ class ChatAudioController:
     def _iter_tts_chunks(
         text: str, max_chunk_chars: int = 700, fallback_chunk_chars: int = 300
     ) -> Iterator[str]:
-        """
-        Yield chunks suitable for robust TTS synthesis/playback on long messages.
-
-        The first pass splits by sentence/newline boundaries. Oversized segments are
-        then split by punctuation and finally by word-safe fixed length.
-        """
-        cleaned = " ".join(str(text or "").strip().split())
-        if not cleaned:
-            return
-
-        # Keep end punctuation attached to sentence chunks.
-        sentence_parts = re.split(r"(?<=[.!?])\s+|\n+", cleaned)
-        sentence_parts = [part.strip() for part in sentence_parts if part.strip()]
-        if not sentence_parts:
-            sentence_parts = [cleaned]
-
-        for sentence in sentence_parts:
-            if len(sentence) <= max_chunk_chars:
-                yield sentence
-                continue
-
-            # Split oversized sentence by punctuation separators first.
-            sub_parts = re.split(r"(?<=[,;:])\s+", sentence)
-            sub_parts = [part.strip() for part in sub_parts if part.strip()]
-            if not sub_parts:
-                sub_parts = [sentence]
-
-            for sub in sub_parts:
-                if len(sub) <= max_chunk_chars:
-                    yield sub
-                    continue
-
-                # Last fallback: bounded word chunks.
-                words = sub.split()
-                current: list[str] = []
-                current_len = 0
-                for word in words:
-                    add_len = len(word) + (1 if current else 0)
-                    if current and current_len + add_len > fallback_chunk_chars:
-                        yield " ".join(current)
-                        current = [word]
-                        current_len = len(word)
-                    else:
-                        current.append(word)
-                        current_len += add_len
-                if current:
-                    yield " ".join(current)
+        """Yield sentence-aware chunks suitable for robust TTS synthesis/playback."""
+        return iter(
+            chunk_text_for_speech(
+                text,
+                max_chunk_chars=max_chunk_chars,
+                fallback_chunk_chars=fallback_chunk_chars,
+            )
+        )
 
     def toggle_recording(self) -> None:
         if self._closed:
@@ -283,41 +244,7 @@ class ChatAudioController:
 
     @staticmethod
     def _tts_settings_snapshot() -> Dict[str, object]:
-        settings = load_tts_settings()
-        defaults = default_tts_settings()
-        return {
-            "engine": settings.get("engine", defaults.get("engine", "auto")),
-            "voice": settings.get("voice", defaults["voice"]),
-            "pocket_voice": settings.get(
-                "pocket_voice", defaults.get("pocket_voice", "alba")
-            ),
-            "pocket_prompt_path": settings.get(
-                "pocket_prompt_path", defaults.get("pocket_prompt_path", "")
-            ),
-            "pocket_speed": settings.get(
-                "pocket_speed", defaults.get("pocket_speed", 1.0)
-            ),
-            "lang": settings.get("lang", defaults["lang"]),
-            "speed": settings.get("speed", defaults["speed"]),
-            "chatterbox_voice_path": settings.get(
-                "chatterbox_voice_path", defaults.get("chatterbox_voice_path", "")
-            ),
-            "chatterbox_dtype": settings.get(
-                "chatterbox_dtype", defaults.get("chatterbox_dtype", "fp32")
-            ),
-            "chatterbox_max_new_tokens": settings.get(
-                "chatterbox_max_new_tokens",
-                defaults.get("chatterbox_max_new_tokens", 1024),
-            ),
-            "chatterbox_repetition_penalty": settings.get(
-                "chatterbox_repetition_penalty",
-                defaults.get("chatterbox_repetition_penalty", 1.2),
-            ),
-            "chatterbox_apply_watermark": settings.get(
-                "chatterbox_apply_watermark",
-                defaults.get("chatterbox_apply_watermark", False),
-            ),
-        }
+        return get_tts_settings_snapshot()
 
     def _set_status_text(self, text: str) -> None:
         if self._closed:
