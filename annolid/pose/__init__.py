@@ -24,6 +24,7 @@ __all__ = [
     "split_pose_samples_temporal",
     "recommend_input_size",
     "link_pose_tracks_hungarian",
+    "correct_pose_heading_flips_viterbi",
     "smooth_pose_dataset_temporal",
     "evaluate_pose_tracking_vs_csv",
     "generate_synthetic_pose_dataset",
@@ -54,6 +55,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "link_pose_tracks_hungarian": (
         "annolid.pose.temporal",
         "link_pose_tracks_hungarian",
+    ),
+    "correct_pose_heading_flips_viterbi": (
+        "annolid.pose.temporal",
+        "correct_pose_heading_flips_viterbi",
     ),
     "smooth_pose_dataset_temporal": (
         "annolid.pose.temporal",

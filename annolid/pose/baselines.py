@@ -29,6 +29,7 @@ from annolid.annotation.pose_schema import PoseSchema
 from annolid.pose.dataset import (
     PoseAugmentConfig,
     PoseSample,
+    adapt_augment_config_for_samples,
     augment_pose_sample,
     draw_gaussian_2d,
     letterbox_image_and_keypoints,
@@ -39,8 +40,10 @@ from annolid.pose.trainer import resolve_torch_device, sync_torch_device
 
 __all__ = [
     "SleapUNet",
+    "DLCResNet50Pose",
     "train_and_eval_sleap_single",
     "train_and_eval_sleap_topdown",
+    "train_and_eval_dlc_resnet50",
 ]
 
 
@@ -244,8 +247,13 @@ def train_and_eval_sleap_single(
     device_name: str = "auto",
     seed: int = 42,
     score_threshold: float = 0.25,
+    auto_orient_augment: bool = True,
+    val_best_checkpoint: bool = True,
+    return_model: bool = False,
 ) -> Dict[str, Any]:
     """Train and benchmark a faithful SLEAP Single-Animal UNet (stride-2 MSE heatmaps)."""
+    import copy
+
     random.seed(int(seed))
     np.random.seed(int(seed))
     torch.manual_seed(int(seed))
@@ -263,6 +271,13 @@ def train_and_eval_sleap_single(
     model = SleapUNet(
         len(kp_names), base_filters=int(base_filters), output_stride=2
     ).to(device)
+    aug_cfg = (
+        adapt_augment_config_for_samples(
+            train_samples, PoseAugmentConfig(), symmetry_pairs=sym_idx
+        )
+        if bool(auto_orient_augment)
+        else PoseAugmentConfig()
+    )
     ds_tr = _SleapSingleDataset(
         train_samples,
         num_keypoints=len(kp_names),
@@ -270,7 +285,7 @@ def train_and_eval_sleap_single(
         output_stride=2,
         sigma=2.5,
         symmetry_pairs=sym_idx,
-        augment=PoseAugmentConfig(),
+        augment=aug_cfg,
         seed=seed,
     )
     loader = DataLoader(
@@ -279,12 +294,35 @@ def train_and_eval_sleap_single(
         shuffle=True,
         num_workers=0,
     )
+    val_loader = None
+    if bool(val_best_checkpoint) and val_samples:
+        ds_va = _SleapSingleDataset(
+            val_samples,
+            num_keypoints=len(kp_names),
+            input_hw=input_size,
+            output_stride=2,
+            sigma=2.5,
+            symmetry_pairs=sym_idx,
+            augment=None,
+            seed=seed + 1000,
+        )
+        val_loader = DataLoader(
+            ds_va,
+            batch_size=max(1, min(int(batch_size), len(ds_va))),
+            shuffle=False,
+            num_workers=0,
+        )
+
     opt = torch.optim.Adam(model.parameters(), lr=float(lr))
+    total_ep = max(1, int(epochs))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-        opt, T_max=max(1, int(epochs)), eta_min=float(lr) * 0.05
+        opt, T_max=total_ep, eta_min=float(lr) * 0.05
     )
 
-    for _ep in range(max(1, int(epochs))):
+    best_val = float("inf")
+    best_state = None
+    val_every = max(1, total_ep // 10)
+    for ep in range(1, total_ep + 1):
         model.train()
         for xb, yb in loader:
             xb = xb.to(device)
@@ -295,6 +333,20 @@ def train_and_eval_sleap_single(
             loss.backward()
             opt.step()
         sched.step()
+        if val_loader is not None and (ep % val_every == 0 or ep == total_ep):
+            model.eval()
+            vloss, vn = 0.0, 0
+            with torch.inference_mode():
+                for xb, yb in val_loader:
+                    pred = model(xb.to(device))
+                    vloss += float(F.mse_loss(pred, yb.to(device)).item())
+                    vn += 1
+            mean_vl = vloss / max(1, vn)
+            if mean_vl < best_val:
+                best_val = mean_vl
+                best_state = copy.deepcopy(model.state_dict())
+    if best_state is not None:
+        model.load_state_dict(best_state)
     sync_torch_device(device)
     train_seconds = time.perf_counter() - t0
 
@@ -392,7 +444,7 @@ def train_and_eval_sleap_single(
     )
     n_val = max(1, len(val_samples))
     n_params = model.count_parameters()
-    return {
+    out_d: Dict[str, Any] = {
         "name": f"SLEAP-UNet (f={base_filters}, stride=2)",
         "pred_dataset": pred_ds,
         "train_seconds": float(train_seconds),
@@ -403,6 +455,9 @@ def train_and_eval_sleap_single(
         "ms_per_frame_b8": float(1000.0 * sec_b8 / n_val),
         "fps_b8": float(n_val / sec_b8),
     }
+    if return_model:
+        out_d["model"] = model
+    return out_d
 
 
 def _crop_centered_patch(
@@ -505,6 +560,7 @@ class _SleapCenteredInstanceDataset(Dataset):
         output_stride: int = 2,
         sigma: float = 2.5,
         symmetry_pairs: Sequence[Tuple[int, int]] = (),
+        augment: bool = True,
         seed: int = 42,
     ) -> None:
         self.num_keypoints = int(num_keypoints)
@@ -514,6 +570,7 @@ class _SleapCenteredInstanceDataset(Dataset):
         self.output_stride = int(output_stride)
         self.sigma = float(sigma)
         self.symmetry_pairs = tuple(symmetry_pairs)
+        self._augment_enabled = bool(augment)
         self._rng = np.random.default_rng(int(seed))
         self._aug = PoseAugmentConfig(
             rotation_deg=180.0,
@@ -553,13 +610,16 @@ class _SleapCenteredInstanceDataset(Dataset):
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
         crop, kps = self._items[idx]
-        crop_aug, kps_aug = augment_pose_sample(
-            crop,
-            kps,
-            cfg=self._aug,
-            symmetry_pairs=self.symmetry_pairs,
-            rng=self._rng,
-        )
+        if self._augment_enabled:
+            crop_aug, kps_aug = augment_pose_sample(
+                crop,
+                kps,
+                cfg=self._aug,
+                symmetry_pairs=self.symmetry_pairs,
+                rng=self._rng,
+            )
+        else:
+            crop_aug, kps_aug = crop, kps
         h_out = self.crop_size // self.output_stride
         w_out = self.crop_size // self.output_stride
         hm = np.zeros((self.num_keypoints, h_out, w_out), dtype=np.float32)
@@ -588,8 +648,14 @@ def train_and_eval_sleap_topdown(
     seed: int = 42,
     centroid_threshold: float = 0.30,
     kp_threshold: float = 0.20,
+    auto_orient_augment: bool = True,
+    val_best_checkpoint: bool = True,
+    tight_nms: bool = True,
+    return_models: bool = False,
 ) -> Dict[str, Any]:
     """Train & benchmark SLEAP's default 2-stage Top-Down pipeline (Centroid + Centered-Instance UNets)."""
+    import copy
+
     random.seed(int(seed))
     np.random.seed(int(seed))
     torch.manual_seed(int(seed))
@@ -608,13 +674,20 @@ def train_and_eval_sleap_topdown(
     centroid_net = SleapUNet(1, base_filters=int(base_filters), output_stride=4).to(
         device
     )
+    aug_cfg = (
+        adapt_augment_config_for_samples(
+            train_samples, PoseAugmentConfig(), symmetry_pairs=sym_idx
+        )
+        if bool(auto_orient_augment)
+        else PoseAugmentConfig()
+    )
     ds_c = _SleapCentroidDataset(
         train_samples,
         input_hw=input_size,
         output_stride=4,
         sigma=2.0,
         symmetry_pairs=sym_idx,
-        augment=PoseAugmentConfig(),
+        augment=aug_cfg,
         seed=seed,
     )
     loader_c = DataLoader(
@@ -623,11 +696,31 @@ def train_and_eval_sleap_topdown(
         shuffle=True,
         num_workers=0,
     )
+    val_c_loader = None
+    if bool(val_best_checkpoint) and val_samples:
+        ds_vc = _SleapCentroidDataset(
+            val_samples,
+            input_hw=input_size,
+            output_stride=4,
+            sigma=2.0,
+            symmetry_pairs=sym_idx,
+            augment=None,
+            seed=seed + 1000,
+        )
+        val_c_loader = DataLoader(
+            ds_vc,
+            batch_size=max(1, min(int(batch_size), len(ds_vc))),
+            shuffle=False,
+            num_workers=0,
+        )
     opt_c = torch.optim.Adam(centroid_net.parameters(), lr=float(lr))
+    total_ep = max(1, int(epochs))
     sched_c = torch.optim.lr_scheduler.CosineAnnealingLR(
-        opt_c, T_max=max(1, int(epochs)), eta_min=float(lr) * 0.05
+        opt_c, T_max=total_ep, eta_min=float(lr) * 0.05
     )
-    for _ep in range(max(1, int(epochs))):
+    best_vc, best_c_state = float("inf"), None
+    val_every = max(1, total_ep // 10)
+    for ep in range(1, total_ep + 1):
         centroid_net.train()
         for xb, yb in loader_c:
             xb, yb = xb.to(device), yb.to(device)
@@ -636,6 +729,20 @@ def train_and_eval_sleap_topdown(
             loss.backward()
             opt_c.step()
         sched_c.step()
+        if val_c_loader is not None and (ep % val_every == 0 or ep == total_ep):
+            centroid_net.eval()
+            vl, vn = 0.0, 0
+            with torch.inference_mode():
+                for xb, yb in val_c_loader:
+                    vl += float(
+                        F.mse_loss(centroid_net(xb.to(device)), yb.to(device)).item()
+                    )
+                    vn += 1
+            if vl / max(1, vn) < best_vc:
+                best_vc = vl / max(1, vn)
+                best_c_state = copy.deepcopy(centroid_net.state_dict())
+    if best_c_state is not None:
+        centroid_net.load_state_dict(best_c_state)
 
     # Infer fair SLEAP crop window from 95th-percentile animal extent so large-resolution
     # animals (e.g. 220px mice in 1024x570 frames) are never clipped by a fixed 128px crop.
@@ -659,7 +766,11 @@ def train_and_eval_sleap_topdown(
     )
     crop_scale = float(crop_size) / float(max(1, crop_window_px))
     inv_crop_scale = 1.0 / max(crop_scale, 1e-6)
-    center_nms_px = max(12.0, min(32.0, 0.14 * p95_extent))
+    center_nms_px = (
+        max(10.0, min(18.0, 0.08 * p95_extent))
+        if bool(tight_nms)
+        else max(12.0, min(32.0, 0.14 * p95_extent))
+    )
 
     # Stage 2: Centered-Instance UNet (stride 2 on crop_size x crop_size)
     inst_net = SleapUNet(
@@ -681,11 +792,32 @@ def train_and_eval_sleap_topdown(
         shuffle=True,
         num_workers=0,
     )
+    val_i_loader = None
+    if bool(val_best_checkpoint) and val_samples:
+        ds_vi = _SleapCenteredInstanceDataset(
+            val_samples,
+            num_keypoints=len(kp_names),
+            crop_size=int(crop_size),
+            crop_window_px=crop_window_px,
+            output_stride=2,
+            sigma=2.5,
+            symmetry_pairs=sym_idx,
+            augment=False,
+            seed=seed + 1017,
+        )
+        if len(ds_vi) > 0:
+            val_i_loader = DataLoader(
+                ds_vi,
+                batch_size=max(1, min(int(batch_size), len(ds_vi))),
+                shuffle=False,
+                num_workers=0,
+            )
     opt_i = torch.optim.Adam(inst_net.parameters(), lr=float(lr))
     sched_i = torch.optim.lr_scheduler.CosineAnnealingLR(
-        opt_i, T_max=max(1, int(epochs)), eta_min=float(lr) * 0.05
+        opt_i, T_max=total_ep, eta_min=float(lr) * 0.05
     )
-    for _ep in range(max(1, int(epochs))):
+    best_vi, best_i_state = float("inf"), None
+    for ep in range(1, total_ep + 1):
         inst_net.train()
         for xb, yb in loader_i:
             xb, yb = xb.to(device), yb.to(device)
@@ -694,6 +826,20 @@ def train_and_eval_sleap_topdown(
             loss.backward()
             opt_i.step()
         sched_i.step()
+        if val_i_loader is not None and (ep % val_every == 0 or ep == total_ep):
+            inst_net.eval()
+            vl, vn = 0.0, 0
+            with torch.inference_mode():
+                for xb, yb in val_i_loader:
+                    vl += float(
+                        F.mse_loss(inst_net(xb.to(device)), yb.to(device)).item()
+                    )
+                    vn += 1
+            if vl / max(1, vn) < best_vi:
+                best_vi = vl / max(1, vn)
+                best_i_state = copy.deepcopy(inst_net.state_dict())
+    if best_i_state is not None:
+        inst_net.load_state_dict(best_i_state)
 
     sync_torch_device(device)
     train_seconds = time.perf_counter() - t0
@@ -850,7 +996,7 @@ def train_and_eval_sleap_topdown(
     )
     n_val = max(1, len(val_samples))
     n_params = centroid_net.count_parameters() + inst_net.count_parameters()
-    return {
+    out_d: Dict[str, Any] = {
         "name": f"SLEAP-TopDown-UNet (2-stage, f={base_filters})",
         "pred_dataset": pred_ds,
         "train_seconds": float(train_seconds),
@@ -860,4 +1006,320 @@ def train_and_eval_sleap_topdown(
         "fps_b1": float(n_val / sec_b1),
         "ms_per_frame_b8": float(1000.0 * sec_b8 / n_val),
         "fps_b8": float(n_val / sec_b8),
+        "crop_window_px": int(crop_window_px),
+        "center_nms_px": float(center_nms_px),
     }
+    if return_models:
+        out_d["centroid_net"] = centroid_net
+        out_d["inst_net"] = inst_net
+    return out_d
+
+
+class DLCResNet50Pose(nn.Module):
+    """DeepLabCut-style ImageNet ResNet-50 + stride-4 transposed conv scoremap + locref head."""
+
+    def __init__(self, num_keypoints: int, *, pretrained: bool = True) -> None:
+        super().__init__()
+        from torchvision import models
+
+        weights = models.ResNet50_Weights.DEFAULT if pretrained else None
+        backbone = models.resnet50(weights=weights)
+        # Standard DLC stride-16 encoder (layer1..layer3 -> 1024 ch) + 2x deconv to stride-4.
+        self.stem = nn.Sequential(
+            backbone.conv1, backbone.bn1, backbone.relu, backbone.maxpool
+        )
+        self.layer1 = backbone.layer1
+        self.layer2 = backbone.layer2
+        self.layer3 = backbone.layer3
+        self.deconv = nn.Sequential(
+            nn.ConvTranspose2d(
+                1024, 256, kernel_size=4, stride=2, padding=1, bias=False
+            ),
+            nn.BatchNorm2d(256),
+            nn.ReLU(inplace=True),
+            nn.ConvTranspose2d(
+                256, 128, kernel_size=4, stride=2, padding=1, bias=False
+            ),
+            nn.BatchNorm2d(128),
+            nn.ReLU(inplace=True),
+        )
+        self.hm_head = nn.Conv2d(128, int(num_keypoints), kernel_size=1, bias=True)
+        nn.init.constant_(self.hm_head.bias, -2.19)
+        self.locref_head = nn.Conv2d(
+            128, int(num_keypoints) * 2, kernel_size=1, bias=True
+        )
+        nn.init.zeros_(self.locref_head.bias)
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        f = self.layer3(self.layer2(self.layer1(self.stem(x))))
+        up = self.deconv(f)
+        return self.hm_head(up), self.locref_head(up)
+
+    def count_parameters(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+
+def train_and_eval_dlc_resnet50(
+    train_samples: Sequence[PoseSample],
+    val_samples: Sequence[PoseSample],
+    schema: PoseSchema,
+    *,
+    input_size: Tuple[int, int] = (256, 256),
+    epochs: int = 35,
+    batch_size: int = 16,
+    lr: float = 1e-3,
+    pretrained: bool = True,
+    device_name: str = "auto",
+    seed: int = 42,
+    score_threshold: float = 0.20,
+    return_model: bool = False,
+) -> Dict[str, Any]:
+    """Train & benchmark a DeepLabCut-style pretrained ResNet-50 + stride-4 locref model."""
+    import copy
+
+    from annolid.pose.losses import penalty_reduced_focal_loss
+
+    random.seed(int(seed))
+    np.random.seed(int(seed))
+    torch.manual_seed(int(seed))
+
+    kp_names = tuple(schema.keypoints)
+    kp_to_idx = {n: i for i, n in enumerate(kp_names)}
+    sym_idx = [
+        (kp_to_idx[a], kp_to_idx[b])
+        for a, b in (schema.symmetry_pairs or PoseSchema.infer_symmetry_pairs(kp_names))
+        if a in kp_to_idx and b in kp_to_idx
+    ]
+    device = resolve_torch_device(device_name)
+
+    t0 = time.perf_counter()
+    model = DLCResNet50Pose(len(kp_names), pretrained=pretrained).to(device)
+    aug_cfg = adapt_augment_config_for_samples(
+        train_samples, PoseAugmentConfig(), symmetry_pairs=sym_idx
+    )
+
+    class _DLCSingleDS(Dataset):
+        def __init__(self, samples, aug, s_seed):
+            self.samples = list(samples)
+            self.aug = aug
+            self._rng = np.random.default_rng(int(s_seed))
+            self._lbs = [
+                letterbox_image_and_keypoints(
+                    _read_sample_rgb(s), s.keypoints_xyv, input_size
+                )[:2]
+                for s in self.samples
+            ]
+
+        def __len__(self):
+            return len(self.samples)
+
+        def __getitem__(self, idx):
+            img, kps = self._lbs[idx]
+            if self.aug is not None and self.aug.enabled:
+                img, kps = augment_pose_sample(
+                    img, kps, cfg=self.aug, symmetry_pairs=sym_idx, rng=self._rng
+                )
+            h_out, w_out = input_size[0] // 4, input_size[1] // 4
+            hm = np.zeros((len(kp_names), h_out, w_out), dtype=np.float32)
+            loc = np.zeros((len(kp_names) * 2, h_out, w_out), dtype=np.float32)
+            mask = np.zeros((len(kp_names), h_out, w_out), dtype=np.float32)
+            if kps.shape[0] > 0:
+                best_i = int(np.argmax((kps[:, :, 2] > 0).sum(axis=1)))
+                inst = kps[best_i]
+                for ki in range(len(kp_names)):
+                    if inst[ki, 2] <= 0:
+                        continue
+                    gx = float(inst[ki, 0]) / 4.0 - 0.5
+                    gy = float(inst[ki, 1]) / 4.0 - 0.5
+                    draw_gaussian_2d(hm[ki], gx, gy, 2.0)
+                    ix, iy = int(round(gx)), int(round(gy))
+                    if 0 <= ix < w_out and 0 <= iy < h_out:
+                        loc[2 * ki, iy, ix] = gx - float(ix)
+                        loc[2 * ki + 1, iy, ix] = gy - float(iy)
+                        mask[ki, iy, ix] = 1.0
+            return (
+                torch.from_numpy(normalize_rgb_to_chw(img)),
+                torch.from_numpy(hm),
+                torch.from_numpy(loc),
+                torch.from_numpy(mask),
+            )
+
+    ds_tr = _DLCSingleDS(train_samples, aug_cfg, seed)
+    ds_va = _DLCSingleDS(val_samples, None, seed + 1000)
+    tr_loader = DataLoader(
+        ds_tr, batch_size=max(1, min(int(batch_size), len(ds_tr))), shuffle=True
+    )
+    va_loader = DataLoader(
+        ds_va,
+        batch_size=max(1, min(int(batch_size), max(1, len(ds_va)))),
+        shuffle=False,
+    )
+
+    bb_params = (
+        list(model.stem.parameters())
+        + list(model.layer1.parameters())
+        + list(model.layer2.parameters())
+        + list(model.layer3.parameters())
+    )
+    hd_params = (
+        list(model.deconv.parameters())
+        + list(model.hm_head.parameters())
+        + list(model.locref_head.parameters())
+    )
+    opt = torch.optim.AdamW(
+        [
+            {"params": bb_params, "lr": float(lr) * (0.2 if pretrained else 1.0)},
+            {"params": hd_params, "lr": float(lr)},
+        ],
+        weight_decay=1e-4,
+    )
+    total_ep = max(1, int(epochs))
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=total_ep, eta_min=float(lr) * 0.05
+    )
+
+    def _loss_fn(hm_l, loc_p, hm_t, loc_t, m_t):
+        fl = penalty_reduced_focal_loss(hm_l, hm_t)
+        b_sz, k_n, hh, ww = m_t.shape
+        lp = loc_p.reshape(b_sz, k_n, 2, hh, ww)
+        lt = loc_t.reshape(b_sz, k_n, 2, hh, ww)
+        ll = (
+            F.smooth_l1_loss(lp, lt, beta=0.1, reduction="none").sum(dim=2) * m_t
+        ).sum() / torch.clamp(m_t.sum(), min=1.0)
+        return fl + 2.0 * ll
+
+    best_vl, best_st = float("inf"), None
+    val_every = max(1, total_ep // 8)
+    for ep in range(1, total_ep + 1):
+        model.train()
+        for xb, hmb, locb, mb in tr_loader:
+            opt.zero_grad(set_to_none=True)
+            hl, lp = model(xb.to(device))
+            loss = _loss_fn(hl, lp, hmb.to(device), locb.to(device), mb.to(device))
+            loss.backward()
+            opt.step()
+        sched.step()
+        if len(ds_va) > 0 and (ep % val_every == 0 or ep == total_ep):
+            model.eval()
+            vl, vn = 0.0, 0
+            with torch.inference_mode():
+                for xb, hmb, locb, mb in va_loader:
+                    hl, lp = model(xb.to(device))
+                    vl += float(
+                        _loss_fn(
+                            hl, lp, hmb.to(device), locb.to(device), mb.to(device)
+                        ).item()
+                    )
+                    vn += 1
+            if vl / max(1, vn) < best_vl:
+                best_vl = vl / max(1, vn)
+                best_st = copy.deepcopy(model.state_dict())
+    if best_st is not None:
+        model.load_state_dict(best_st)
+    sync_torch_device(device)
+    train_seconds = time.perf_counter() - t0
+
+    model.eval()
+    val_rgbs = [_read_sample_rgb(s) for s in val_samples]
+    empty_kps = np.zeros((0, len(kp_names), 3), dtype=np.float32)
+
+    def _run_val(bs: int) -> Tuple[List[List[PoseInstance]], float]:
+        if val_rgbs:
+            lb0, _, _ = letterbox_image_and_keypoints(
+                val_rgbs[0], empty_kps, input_size
+            )
+            with torch.inference_mode():
+                _ = model(torch.from_numpy(normalize_rgb_to_chw(lb0))[None].to(device))
+        sync_torch_device(device)
+        preds_all: List[List[PoseInstance]] = []
+        t_inf = time.perf_counter()
+        with torch.inference_mode():
+            for start in range(0, len(val_rgbs), max(1, bs)):
+                chunk = val_rgbs[start : start + max(1, bs)]
+                xs, metas = [], []
+                for rgb in chunk:
+                    lb, _, meta = letterbox_image_and_keypoints(
+                        rgb, empty_kps, input_size
+                    )
+                    xs.append(normalize_rgb_to_chw(lb))
+                    metas.append(meta)
+                hl, lp = model(torch.from_numpy(np.stack(xs, axis=0)).to(device))
+                hms = torch.sigmoid(hl).detach().cpu().numpy()
+                locs = lp.detach().cpu().numpy()
+                for bi, meta in enumerate(metas):
+                    xy_raw = np.zeros((len(kp_names), 2), dtype=np.float32)
+                    scores = np.zeros((len(kp_names),), dtype=np.float32)
+                    _, _, hh, ww = hms.shape
+                    for ki in range(len(kp_names)):
+                        hm_k = hms[bi, ki]
+                        flat = int(np.argmax(hm_k))
+                        py, px = divmod(flat, ww)
+                        ox = float(locs[bi, 2 * ki, py, px])
+                        oy = float(locs[bi, 2 * ki + 1, py, px])
+                        xy_raw[ki, 0] = (float(px) + ox + 0.5) * 4.0
+                        xy_raw[ki, 1] = (float(py) + oy + 0.5) * 4.0
+                        scores[ki] = float(hm_k[py, px])
+                    xy_orig = unletterbox_keypoints(xy_raw, meta)
+                    kp_dict, valid_sc = {}, []
+                    for ki, name in enumerate(kp_names):
+                        if float(scores[ki]) >= float(score_threshold):
+                            kp_dict[name] = PosePoint(
+                                x=float(xy_orig[ki, 0]),
+                                y=float(xy_orig[ki, 1]),
+                                score=float(scores[ki]),
+                                visibility=int(KeypointVisibility.VISIBLE),
+                            )
+                            valid_sc.append(float(scores[ki]))
+                    if kp_dict:
+                        preds_all.append(
+                            [
+                                PoseInstance(
+                                    instance_name="mouse_1",
+                                    keypoints=kp_dict,
+                                    track_id=1,
+                                    score=float(np.mean(valid_sc)),
+                                    is_predicted=True,
+                                )
+                            ]
+                        )
+                    else:
+                        preds_all.append([])
+        sync_torch_device(device)
+        return preds_all, max(1e-9, time.perf_counter() - t_inf)
+
+    preds_b1, sec_b1 = _run_val(1)
+    _preds_b8, sec_b8 = _run_val(8)
+    frames = [
+        PoseFrame(
+            frame_index=int(s.frame_index),
+            instances=insts,
+            image_path=s.image_path.name if s.image_path else "",
+            image_width=int(rgb.shape[1]),
+            image_height=int(rgb.shape[0]),
+        )
+        for s, insts, rgb in zip(val_samples, preds_b1, val_rgbs)
+    ]
+    pred_ds = PoseDataset(
+        frames=frames,
+        keypoints=list(kp_names),
+        edges=list(schema.base_edges()),
+        symmetry_pairs=list(schema.symmetry_pairs),
+        multi_animal=False,
+        source_format="dlc_resnet50_baseline",
+    )
+    n_val = max(1, len(val_samples))
+    n_params = model.count_parameters()
+    out_d: Dict[str, Any] = {
+        "name": "DLC-ResNet50 (stride-4 locref)",
+        "pred_dataset": pred_ds,
+        "train_seconds": float(train_seconds),
+        "num_parameters": int(n_params),
+        "model_size_mb": float(n_params * 4) / (1024.0 * 1024.0),
+        "ms_per_frame_b1": float(1000.0 * sec_b1 / n_val),
+        "fps_b1": float(n_val / sec_b1),
+        "ms_per_frame_b8": float(1000.0 * sec_b8 / n_val),
+        "fps_b8": float(n_val / sec_b8),
+    }
+    if return_model:
+        out_d["model"] = model
+    return out_d

@@ -18,6 +18,7 @@ from annolid.annotation.pose_interop.model import (
 
 __all__ = [
     "link_pose_tracks_hungarian",
+    "correct_pose_heading_flips_viterbi",
     "smooth_pose_dataset_temporal",
     "evaluate_pose_tracking_vs_csv",
 ]
@@ -186,6 +187,196 @@ def _one_euro_alpha(cutoff: float, dt: float) -> float:
     return 1.0 / (1.0 + tau / max(1e-6, float(dt)))
 
 
+def _flip_instance_180(
+    inst: PoseInstance,
+    *,
+    head_kp: str,
+    tail_kp: str,
+) -> PoseInstance:
+    """Invert a predicted skeleton 180 degrees around the head-tail midpoint."""
+    p_head = inst.keypoints.get(head_kp)
+    p_tail = inst.keypoints.get(tail_kp)
+    if (
+        p_head is not None
+        and p_tail is not None
+        and p_head.is_valid
+        and p_tail.is_valid
+    ):
+        mx = 0.5 * (float(p_head.x) + float(p_tail.x))
+        my = 0.5 * (float(p_head.y) + float(p_tail.y))
+    else:
+        c = _instance_centroid(inst)
+        if c is None:
+            return inst
+        mx, my = c
+
+    flipped: Dict[str, PosePoint] = {}
+    for kn, pt in inst.keypoints.items():
+        if pt.is_valid and int(pt.visibility) > 0:
+            flipped[kn] = PosePoint(
+                x=2.0 * mx - float(pt.x),
+                y=2.0 * my - float(pt.y),
+                visibility=pt.visibility,
+                score=pt.score,
+            )
+        else:
+            flipped[kn] = pt
+    return PoseInstance(
+        instance_name=inst.instance_name,
+        keypoints=flipped,
+        track_id=inst.track_id,
+        skeleton_name=inst.skeleton_name,
+        score=inst.score,
+        is_predicted=inst.is_predicted,
+    )
+
+
+def correct_pose_heading_flips_viterbi(
+    dataset: PoseDataset,
+    *,
+    max_gap_frames: int = 4,
+    speed_thresh_px: float = 1.5,
+    vel_weight: float = 2.0,
+    trans_weight: float = 2.5,
+    keep_prior: float = 0.20,
+    link_tracks: bool = False,
+    max_jump_px: float = 120.0,
+) -> PoseDataset:
+    """Global 2-state Viterbi DP to fix single- and multi-frame 180-deg heading flips.
+
+    State ``+1`` retains the predicted pose; state ``-1`` rotates the skeleton 180 deg
+    around its head-tail midpoint when sustained heading inversions contradict locomotion
+    velocity and surrounding temporal orientation continuity.
+    """
+    work = (
+        link_pose_tracks_hungarian(dataset, max_jump_px=max_jump_px)
+        if link_tracks
+        else dataset
+    )
+    ordered = sorted(work.frames, key=lambda f: int(f.frame_index))
+    kp_order = list(work.keypoints)
+    if len(ordered) < 3 or len(kp_order) < 2:
+        return work
+
+    head_kp, tail_kp = kp_order[0], kp_order[-1]
+    frame_insts: List[List[PoseInstance]] = [list(fr.instances) for fr in ordered]
+    by_track: Dict[int, List[Tuple[int, int, int]]] = {}
+    for fp, fr in enumerate(ordered):
+        for ip, inst in enumerate(fr.instances):
+            tid = int(inst.track_id) if inst.track_id is not None else ip
+            by_track.setdefault(tid, []).append((fp, int(fr.frame_index), ip))
+
+    for _tid, seq in by_track.items():
+        n = len(seq)
+        if n < 3:
+            continue
+        # Extract centroids, unit headings, and confidence per track step.
+        centroids: List[Optional[Tuple[float, float]]] = []
+        headings: List[Optional[Tuple[float, float]]] = []
+        for fp, _fi, ip in seq:
+            inst = frame_insts[fp][ip]
+            centroids.append(_instance_centroid(inst))
+            p0 = inst.keypoints.get(head_kp)
+            p1 = inst.keypoints.get(tail_kp)
+            if p0 is not None and p1 is not None and p0.is_valid and p1.is_valid:
+                dx, dy = float(p0.x - p1.x), float(p0.y - p1.y)
+                nrm = math.hypot(dx, dy)
+                headings.append((dx / nrm, dy / nrm) if nrm > 3.0 else None)
+            else:
+                headings.append(None)
+
+        # Estimate multi-frame locomotion direction (radius up to 3 frames) for velocity cue.
+        emit_plus = np.full(n, float(keep_prior), dtype=np.float64)
+        emit_minus = np.full(n, -float(keep_prior), dtype=np.float64)
+        for i in range(n):
+            hi = headings[i]
+            ci = centroids[i]
+            if hi is None or ci is None:
+                continue
+            # Look backward/forward within contiguous frames for clean velocity vector.
+            lo = max(0, i - 3)
+            hi_idx = min(n - 1, i + 3)
+            while lo < i and (seq[i][1] - seq[lo][1]) > max_gap_frames * 2:
+                lo += 1
+            while hi_idx > i and (seq[hi_idx][1] - seq[i][1]) > max_gap_frames * 2:
+                hi_idx -= 1
+            c_lo, c_hi = centroids[lo], centroids[hi_idx]
+            if c_lo is not None and c_hi is not None and hi_idx > lo:
+                dt_f = float(max(1, seq[hi_idx][1] - seq[lo][1]))
+                vx = (c_hi[0] - c_lo[0]) / dt_f
+                vy = (c_hi[1] - c_lo[1]) / dt_f
+                spd = math.hypot(vx, vy)
+                if spd >= float(speed_thresh_px):
+                    dot_v = (vx * hi[0] + vy * hi[1]) / spd
+                    scale_v = min(1.0, spd / (2.5 * float(speed_thresh_px)))
+                    emit_plus[i] += float(vel_weight) * scale_v * dot_v
+                    emit_minus[i] -= float(vel_weight) * scale_v * dot_v
+
+        # Forward Viterbi DP over states 0 -> +1 (keep), 1 -> -1 (flip 180 deg).
+        dp = np.zeros((n, 2), dtype=np.float64)
+        back = np.zeros((n, 2), dtype=np.int32)
+        dp[0, 0] = emit_plus[0]
+        dp[0, 1] = emit_minus[0]
+        signs = (1.0, -1.0)
+        for i in range(1, n):
+            gap = seq[i][1] - seq[i - 1][1]
+            h_prev, h_cur = headings[i - 1], headings[i]
+            if gap <= int(max_gap_frames) and h_prev is not None and h_cur is not None:
+                raw_dot = h_prev[0] * h_cur[0] + h_prev[1] * h_cur[1]
+                # Penalize sudden heading reversals between consecutive frames.
+                t_scale = float(trans_weight) * (1.0 / max(1.0, float(gap)))
+            else:
+                raw_dot = 0.0
+                t_scale = 0.0
+            for cur_s in (0, 1):
+                em = emit_plus[i] if cur_s == 0 else emit_minus[i]
+                best_v = -1e18
+                best_p = 0
+                for prev_s in (0, 1):
+                    tr = t_scale * signs[prev_s] * signs[cur_s] * raw_dot
+                    cand = dp[i - 1, prev_s] + tr + em
+                    if cand > best_v:
+                        best_v = cand
+                        best_p = prev_s
+                dp[i, cur_s] = best_v
+                back[i, cur_s] = best_p
+
+        states = [0] * n
+        states[n - 1] = 0 if dp[n - 1, 0] >= dp[n - 1, 1] else 1
+        for i in range(n - 2, -1, -1):
+            states[i] = int(back[i + 1, states[i + 1]])
+
+        for i, st in enumerate(states):
+            if st == 1:
+                fp, _fi, ip = seq[i]
+                frame_insts[fp][ip] = _flip_instance_180(
+                    frame_insts[fp][ip], head_kp=head_kp, tail_kp=tail_kp
+                )
+
+    out_frames = [
+        PoseFrame(
+            frame_index=fr.frame_index,
+            instances=insts,
+            image_path=fr.image_path,
+            image_width=fr.image_width,
+            image_height=fr.image_height,
+            video_name=fr.video_name,
+            source_image_path=fr.source_image_path,
+            source_json_path=fr.source_json_path,
+        )
+        for fr, insts in zip(ordered, frame_insts)
+    ]
+    return PoseDataset(
+        frames=out_frames,
+        keypoints=list(work.keypoints),
+        edges=list(work.edges),
+        symmetry_pairs=list(work.symmetry_pairs),
+        instances=list(work.instances),
+        multi_animal=work.multi_animal,
+        source_format=work.source_format,
+    )
+
+
 def smooth_pose_dataset_temporal(
     dataset: PoseDataset,
     *,
@@ -195,15 +386,21 @@ def smooth_pose_dataset_temporal(
     d_cutoff: float = 1.0,
     max_gap_frames: int = 4,
     guard_180_flip: bool = True,
+    viterbi_heading: bool = False,
+    confidence_weighted: bool = False,
     link_tracks: bool = True,
     max_jump_px: float = 120.0,
 ) -> PoseDataset:
-    """Apply gap-safe One-Euro temporal smoothing + isolated 180-deg flip suppression."""
+    """Apply gap-safe One-Euro temporal smoothing + isolated or Viterbi 180-deg flip suppression."""
     work = (
         link_pose_tracks_hungarian(dataset, max_jump_px=max_jump_px)
         if link_tracks
         else dataset
     )
+    if viterbi_heading:
+        work = correct_pose_heading_flips_viterbi(
+            work, max_gap_frames=max_gap_frames, link_tracks=False
+        )
     ordered = sorted(work.frames, key=lambda f: int(f.frame_index))
     if len(ordered) < 2:
         return work
@@ -305,7 +502,12 @@ def smooth_pose_dataset_temporal(
                 a_d = _one_euro_alpha(d_cutoff, dt)
                 edx = a_d * dx + (1.0 - a_d) * pdx
                 edy = a_d * dy + (1.0 - a_d) * pdy
-                cutoff = float(min_cutoff) + float(beta) * math.hypot(edx, edy)
+                eff_min_cutoff = float(min_cutoff)
+                if confidence_weighted and pt.score is not None:
+                    sc = max(0.0, min(1.0, float(pt.score)))
+                    # Preserve crisp high-confidence peaks while strongly damping uncertain frames.
+                    eff_min_cutoff *= 0.4 + 2.8 * (sc * sc)
+                cutoff = eff_min_cutoff + float(beta) * math.hypot(edx, edy)
                 a_x = _one_euro_alpha(cutoff, dt)
                 sx = a_x * x + (1.0 - a_x) * px
                 sy = a_x * y + (1.0 - a_x) * py

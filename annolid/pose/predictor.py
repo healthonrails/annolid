@@ -146,6 +146,8 @@ def _decode_multi_np(
     snap_radius_px: float = 18.0,
     max_instances: int = 16,
     nms_radius_px: float = 6.5,
+    claim_penalty: float = 0.25,
+    use_kp_snap: bool = True,
 ) -> List[List[Dict[str, Any]]]:
     """Pure-NumPy decoder for Stride-4 CenterPose + Stride-2 Local Keypoint Snap."""
     center_hm = _sigmoid_np(outputs["center_logits"])
@@ -217,7 +219,7 @@ def _decode_multi_np(
                 best_score = -1.0
                 best_xy: Optional[Tuple[int, int]] = None
                 best_raw_hm = 0.0
-                if x1 >= x0 and y1 >= y0:
+                if bool(use_kp_snap) and x1 >= x0 and y1 >= y0:
                     patch = k_peaks_np[bi, ki, y0 : y1 + 1, x0 : x1 + 1]
                     py_rel, px_rel = (patch > 0.05).nonzero()
                     for pr, pc in zip(py_rel, px_rel):
@@ -231,7 +233,7 @@ def _decode_multi_np(
                         hm_v = float(patch[pr, pc])
                         aff = hm_v * math.exp(-0.5 * (d_px / sigma_px) ** 2)
                         if (ki, gx, gy) in claimed_peaks:
-                            aff *= 0.25
+                            aff *= float(claim_penalty)
                         if aff > best_score:
                             best_score = aff
                             best_xy = (gx, gy)
@@ -323,6 +325,10 @@ class FastPosePredictor:
         center_threshold: float = 0.35,
         kp_threshold: float = 0.20,
         max_instances: int = 16,
+        nms_radius_px: float = 6.5,
+        snap_radius_px: float = 18.0,
+        claim_penalty: float = 0.25,
+        use_kp_snap: bool = True,
     ) -> None:
         self.weights_path = Path(weights_path).expanduser().resolve()
         if not self.weights_path.is_file():
@@ -333,6 +339,10 @@ class FastPosePredictor:
         self.center_threshold = float(center_threshold)
         self.kp_threshold = float(kp_threshold)
         self.max_instances = int(max_instances)
+        self.nms_radius_px = float(nms_radius_px)
+        self.snap_radius_px = float(snap_radius_px)
+        self.claim_penalty = float(claim_penalty)
+        self.use_kp_snap = bool(use_kp_snap)
 
         req_backend = str(backend or "auto").strip().lower()
         if req_backend == "auto":
@@ -595,7 +605,11 @@ class FastPosePredictor:
                 input_hw=self.input_size,
                 center_threshold=self.center_threshold,
                 kp_threshold=self.kp_threshold,
+                snap_radius_px=self.snap_radius_px,
                 max_instances=self.max_instances,
+                nms_radius_px=self.nms_radius_px,
+                claim_penalty=self.claim_penalty,
+                use_kp_snap=self.use_kp_snap,
             )
             for inst_dicts, meta in zip(decoded_multi, metas):
                 out_insts: List[PoseInstance] = []

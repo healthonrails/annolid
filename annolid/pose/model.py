@@ -98,6 +98,7 @@ class FastPoseConfig:
         "repres"  # "repres" | "resnet18" | "shufflenet_v2" | "mobilenet_v3_small"
     )
     pretrained: bool = False
+    use_sppf: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -113,6 +114,7 @@ class FastPoseConfig:
             "kp_stride": int(self.kp_stride),
             "backbone": str(self.backbone),
             "pretrained": bool(self.pretrained),
+            "use_sppf": bool(self.use_sppf),
         }
 
     @classmethod
@@ -139,6 +141,7 @@ class FastPoseConfig:
             kp_stride=int(data.get("kp_stride", default_kp_stride)),
             backbone=str(data.get("backbone", default_backbone)),
             pretrained=bool(data.get("pretrained", False)),
+            use_sppf=bool(data.get("use_sppf", True)),
         )
 
 
@@ -855,8 +858,10 @@ class FastPoseNet(nn.Module):
                 f"Unsupported FastPose backbone {config.backbone!r}; expected 'repres', 'resnet18', 'shufflenet_v2', or 'mobilenet_v3_small'."
             )
 
-        # Global receptive field pyramid pooling at stride-16.
-        self.sppf = SPPFBlock(c3, pool_size=5)
+        # Global receptive field pyramid pooling at stride-16 (toggleable for ablations).
+        self.sppf: nn.Module = (
+            SPPFBlock(c3, pool_size=5) if bool(config.use_sppf) else nn.Identity()
+        )
 
         # Shift-equivariant dual-resolution FPN (stride-4 context + stride-2 high-res).
         self.lat3 = ConvBNAct(c3, fpn_dim, kernel_size=1, act=False)
@@ -1058,6 +1063,8 @@ def decode_multi_animal(
     snap_radius_px: float = 18.0,
     max_instances: int = 16,
     nms_radius_px: float = 6.5,
+    claim_penalty: float = 0.25,
+    use_kp_snap: bool = True,
 ) -> List[List[Dict[str, Any]]]:
     """Decode Stride-4 CenterPose + Stride-2 Local Keypoint Snap with exclusive peak matching."""
     center_hm = torch.sigmoid(outputs["center_logits"])  # (B, 1, H_c, W_c)
@@ -1143,7 +1150,7 @@ def decode_multi_animal(
                 best_score = -1.0
                 best_xy: Optional[Tuple[int, int]] = None
                 best_raw_hm = 0.0
-                if x1 >= x0 and y1 >= y0:
+                if bool(use_kp_snap) and x1 >= x0 and y1 >= y0:
                     patch = k_peaks_np[bi, ki, y0 : y1 + 1, x0 : x1 + 1]
                     py_rel, px_rel = (patch > 0.05).nonzero()
                     for pr, pc in zip(py_rel, px_rel):
@@ -1158,7 +1165,7 @@ def decode_multi_animal(
                         aff = hm_v * math.exp(-0.5 * (d_px / sigma_px) ** 2)
                         # Penalize peaks already claimed by a higher-confidence animal.
                         if (ki, gx, gy) in claimed_peaks:
-                            aff *= 0.25
+                            aff *= float(claim_penalty)
                         if aff > best_score:
                             best_score = aff
                             best_xy = (gx, gy)

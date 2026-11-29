@@ -54,6 +54,9 @@ class FastPoseTrainConfig:
     mode: str = "auto"  # "auto" | "single" | "multi"
     input_size: Tuple[int, int] = (256, 256)
     kp_stride: int = 2
+    use_sppf: bool = True
+    bone_loss_weight: Optional[float] = None
+    auto_orient_augment: bool = True
     epochs: int = 40
     batch_size: int = 16
     lr: float = 2.0e-3
@@ -297,6 +300,7 @@ def train_fastpose(
         kp_stride=int(cfg.kp_stride),
         backbone=str(cfg.backbone).lower(),
         pretrained=bool(cfg.pretrained),
+        use_sppf=bool(cfg.use_sppf),
     )
 
     schema_path = out_dir / "pose_schema.json"
@@ -306,8 +310,12 @@ def train_fastpose(
     model = FastPoseNet(model_cfg).to(device)
     ema = _ModelEMA(model, decay=float(cfg.ema_decay)) if cfg.ema_decay > 0.0 else None
 
-    eff_aug = adapt_augment_config_for_samples(
-        tr_list, cfg.augment, symmetry_pairs=sym_indices
+    eff_aug = (
+        adapt_augment_config_for_samples(
+            tr_list, cfg.augment, symmetry_pairs=sym_indices
+        )
+        if bool(cfg.auto_orient_augment)
+        else cfg.augment
     )
     train_ds = FastPoseTorchDataset(
         tr_list,
@@ -353,6 +361,7 @@ def train_fastpose(
         skeleton_edges=edge_indices,
         input_hw=(h_in, w_in),
         stride=model_cfg.stride,
+        bone_weight=cfg.bone_loss_weight,
     )
 
     if bool(cfg.pretrained) and str(cfg.backbone).lower() != "repres":

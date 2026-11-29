@@ -120,17 +120,67 @@ def export_fastpose_onnx(
     return out_path
 
 
+def _collect_sensitive_quant_nodes(onnx_path: Path) -> list[str]:
+    """Identify HardSwish/HardSigmoid and output-head nodes to keep in FP32 during QDQ INT8."""
+    try:
+        import onnx
+    except Exception:
+        return []
+    model = onnx.load(str(onnx_path))
+    graph = model.graph
+    out_names = {o.name for o in graph.output}
+    exclude: set[str] = set()
+    hsig_outputs: set[str] = set()
+
+    # Pass 1: flag HardSwish / HardSigmoid and output-head nodes by name or op_type.
+    head_markers = (
+        "/head/",
+        "head.",
+        "hm_head",
+        "offset_head",
+        "simcc_",
+        "vis_fc",
+        "center_hm",
+        "center_offsets",
+        "center_kp_vis",
+        "kp_hm",
+        "kp_offsets",
+    )
+    for node in graph.node:
+        op = str(node.op_type)
+        nname = str(node.name or "")
+        if op in {"HardSwish", "HardSigmoid"}:
+            if nname:
+                exclude.add(nname)
+            hsig_outputs.update(node.output)
+        if any(o in out_names for o in node.output) or any(
+            m in nname for m in head_markers
+        ):
+            if nname:
+                exclude.add(nname)
+
+    # Pass 2: exclude Mul/Add/Div/Clip ops directly consuming HardSigmoid outputs (decomposed Hardswish).
+    for node in graph.node:
+        if any(inp in hsig_outputs for inp in node.input):
+            if node.name:
+                exclude.add(str(node.name))
+    return sorted(exclude)
+
+
 def quantize_fastpose_onnx_int8(
     onnx_path: str | Path,
     output_path: Optional[str | Path] = None,
     *,
     calibration_images_rgb: Sequence[np.ndarray],
     max_calibration_samples: int = 32,
+    exclude_sensitive_ops: bool = False,
+    nodes_to_exclude: Optional[Sequence[str]] = None,
 ) -> Path:
     """Static QDQ INT8 quantization for fast CPU ONNX Runtime inference (1.5x-2.2x speedup).
 
-    Recommended for ``repres``, ``resnet18``, and ``shufflenet_v2`` backbones; copies
-    the ``.fastpose.json`` metadata sidecar beside the quantized model automatically.
+    Set ``exclude_sensitive_ops=True`` for ``mobilenet_v3_small`` (keeps Hardswish blocks
+    and output-head logits in FP32 to prevent asymmetric activation clipping). Copies the
+    ``.fastpose.json`` metadata sidecar beside the quantized model automatically.
     """
     import json
     from onnxruntime.quantization import (
@@ -178,6 +228,10 @@ def quantize_fastpose_onnx_int8(
         def get_next(self):
             return next(self._iter, None)
 
+    excl: set[str] = set(str(n) for n in (nodes_to_exclude or ()))
+    if exclude_sensitive_ops:
+        excl.update(_collect_sensitive_quant_nodes(src_path))
+
     quantize_static(
         model_input=str(src_path),
         model_output=str(out_path),
@@ -186,6 +240,7 @@ def quantize_fastpose_onnx_int8(
         activation_type=QuantType.QUInt8,
         weight_type=QuantType.QInt8,
         per_channel=False,
+        nodes_to_exclude=sorted(excl) if excl else None,
     )
     shutil.copyfile(meta_path, onnx_metadata_path_for(out_path))
     return out_path

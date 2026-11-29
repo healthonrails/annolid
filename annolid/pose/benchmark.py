@@ -74,6 +74,8 @@ class PoseBenchmarkEntry:
     swap_rate: Optional[float]
     neg_fp_rate: Optional[float]
     per_keypoint_rmse: Tuple[Tuple[str, float], ...] = ()
+    p95_px: Optional[float] = None
+    instance_recall: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         def _r(v: Optional[float], n: int = 4) -> Optional[float]:
@@ -94,11 +96,13 @@ class PoseBenchmarkEntry:
             "mae_px": _r(self.mae_px, 3),
             "p50_px": _r(self.p50_px, 3),
             "p90_px": _r(self.p90_px, 3),
+            "p95_px": _r(self.p95_px, 3),
             "pck_4px": _r(self.pck_4px, 4),
             "pck_8px": _r(self.pck_8px, 4),
             "oks_map": round(float(self.oks_map), 4),
             "oks_ap50": round(float(self.oks_ap50), 4),
             "keypoint_f1": round(float(self.keypoint_f1), 4),
+            "instance_recall": _r(self.instance_recall, 4),
             "swap_rate": _r(self.swap_rate, 4),
             "neg_fp_rate": _r(self.neg_fp_rate, 4),
         }
@@ -205,6 +209,11 @@ def _entry_from_eval(
         for m in ev.per_keypoint
         if m.rmse_px is not None
     )
+    inst_recall = (
+        float(ev.matched_instances_total) / float(ev.gt_instances_total)
+        if int(ev.gt_instances_total) > 0
+        else None
+    )
     return PoseBenchmarkEntry(
         scenario=scenario,
         model_name=model_name,
@@ -228,6 +237,8 @@ def _entry_from_eval(
         swap_rate=ev.swap_rate,
         neg_fp_rate=neg_fp,
         per_keypoint_rmse=per_kp_rmse,
+        p95_px=ev.p95_px,
+        instance_recall=inst_recall,
     )
 
 

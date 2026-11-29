@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Sequence, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -99,12 +99,14 @@ class FastPoseLoss(nn.Module):
         skeleton_edges: Sequence[Tuple[int, int]] = (),
         input_hw: Tuple[int, int] = (256, 256),
         stride: int = 4,
+        bone_weight: Optional[float] = None,
     ) -> None:
         super().__init__()
         self.mode = str(mode).strip().lower()
         self.skeleton_edges = tuple((int(a), int(b)) for a, b in skeleton_edges)
         self.input_hw = (int(input_hw[0]), int(input_hw[1]))
         self.stride = int(stride)
+        self.bone_weight = None if bone_weight is None else float(bone_weight)
 
     def forward(
         self,
@@ -177,12 +179,13 @@ class FastPoseLoss(nn.Module):
             outputs["vis_logits"], targets["valid"].to(outputs["vis_logits"].dtype)
         )
 
+        bw_single = 5.0 if self.bone_weight is None else self.bone_weight
         total = (
             1.2 * hm_loss
             + 0.6 * simcc_loss
             + 12.0 * coord_dsnt_loss
             + 10.0 * coord_sim_loss
-            + 5.0 * b_loss
+            + bw_single * b_loss
             + 0.5 * vis_loss
         )
         return total, {}
@@ -240,11 +243,12 @@ class FastPoseLoss(nn.Module):
             * k_mask
         ).sum() / torch.clamp(k_mask.sum(), min=1.0)
 
+        bw_multi = 18.0 if self.bone_weight is None else self.bone_weight
         total = (
             1.5 * c_hm_loss
             + 2.0 * k_hm_loss
             + 40.0 * coff_loss
-            + 18.0 * b_loss
+            + bw_multi * b_loss
             + 0.8 * c_vis_loss
             + 4.0 * koff_loss
         )

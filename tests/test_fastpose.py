@@ -603,3 +603,128 @@ def test_cpu_optimized_backbones_fusion_and_int8_onnx_export(
             score_threshold=0.0,
         )
         assert len(pred_i8.predict_image(img)) == 1
+
+
+def test_viterbi_heading_smoother_fixes_multiframe_180_flip() -> None:
+    from annolid.annotation.pose_interop.model import (
+        PoseDataset,
+        PoseFrame,
+        PoseInstance,
+        PosePoint,
+    )
+    from annolid.pose.temporal import correct_pose_heading_flips_viterbi
+
+    # Mouse moves smoothly right (+4 px/frame) over 12 frames, with a 3-frame consecutive
+    # 180-degree head<->tail flip on frames 5, 6, 7 (which a 1-frame guard cannot fix!).
+    frames = []
+    for f_i in range(12):
+        cx = 40.0 + f_i * 4.0
+        cy = 50.0
+        flipped = f_i in (5, 6, 7)
+        sign = -1.0 if flipped else 1.0
+        nose = PosePoint(x=cx + sign * 14.0, y=cy, visibility=2, score=0.9)
+        tail = PosePoint(x=cx - sign * 14.0, y=cy, visibility=2, score=0.9)
+        frames.append(
+            PoseFrame(
+                frame_index=f_i,
+                instances=[
+                    PoseInstance(
+                        instance_name="m",
+                        keypoints={"nose": nose, "tail_base": tail},
+                        track_id=1,
+                        score=0.9,
+                        is_predicted=True,
+                    )
+                ],
+            )
+        )
+    ds = PoseDataset(frames=frames, keypoints=["nose", "tail_base"])
+    fixed = correct_pose_heading_flips_viterbi(ds)
+    for f_i in range(12):
+        inst = fixed.frames[f_i].instances[0]
+        assert inst.keypoints["nose"].x > inst.keypoints["tail_base"].x
+
+    sm = smooth_pose_dataset_temporal(
+        ds, fps=25.0, viterbi_heading=True, confidence_weighted=True
+    )
+    for f_i in range(12):
+        inst = sm.frames[f_i].instances[0]
+        assert inst.keypoints["nose"].x > inst.keypoints["tail_base"].x
+
+
+def test_ablation_toggles_selective_int8_and_dlc_baseline(tmp_path: Path) -> None:
+    from annolid.pose.baselines import DLCResNet50Pose
+    from annolid.pose.losses import FastPoseLoss
+
+    # 1. FastPoseConfig(use_sppf=False) round-trip + fusion drift < 1e-4
+    cfg = FastPoseConfig(
+        num_keypoints=5,
+        mode="multi",
+        variant="nano",
+        input_size=(128, 128),
+        keypoint_names=("nose", "l_ear", "r_ear", "neck", "tail"),
+        skeleton_edges=((0, 3), (3, 4)),
+        backbone="repres",
+        use_sppf=False,
+    )
+    assert FastPoseConfig.from_dict(cfg.to_dict()).use_sppf is False
+    model = FastPoseNet(cfg).eval()
+    x = torch.randn(1, 3, 128, 128)
+    with torch.inference_mode():
+        before = {k: v.clone() for k, v in model(x).items()}
+        model.fuse_for_inference()
+        after = model(x)
+    for k in before:
+        assert float((before[k] - after[k]).abs().max().item()) < 1e-4
+
+    # 2. FastPoseLoss(bone_weight=0.0) cleanly disables bone loss term
+    loss_fn = FastPoseLoss(
+        mode="multi",
+        skeleton_edges=((0, 3), (3, 4)),
+        input_hw=(128, 128),
+        bone_weight=0.0,
+    )
+    assert loss_fn.bone_weight == 0.0
+
+    # 3. Selective QDQ INT8 quantization excludes Hardswish / output heads
+    mv3_cfg = FastPoseConfig(
+        num_keypoints=5,
+        mode="single",
+        variant="nano",
+        input_size=(128, 128),
+        keypoint_names=("a", "b", "c", "d", "e"),
+        backbone="mobilenet_v3_small",
+        pretrained=False,
+    )
+    mv3 = FastPoseNet(mv3_cfg).eval()
+    ckpt = tmp_path / "mv3.pt"
+    onnx_p = tmp_path / "mv3.onnx"
+    torch.save(
+        {
+            "format": "annolid_fastpose_v2",
+            "config": mv3_cfg.to_dict(),
+            "schema": {"version": "1.0", "keypoints": list(mv3_cfg.keypoint_names)},
+            "model_state": mv3.state_dict(),
+        },
+        ckpt,
+    )
+    export_fastpose_onnx(ckpt, onnx_p)
+    img = np.full((128, 128, 3), 120, dtype=np.uint8)
+    sel_int8 = quantize_fastpose_onnx_int8(
+        onnx_p,
+        tmp_path / "mv3_sel_int8.onnx",
+        calibration_images_rgb=[img, np.full((128, 128, 3), 160, dtype=np.uint8)],
+        exclude_sensitive_ops=True,
+    )
+    assert sel_int8.is_file()
+    pred_sel = FastPosePredictor(
+        sel_int8, backend="onnx", device="cpu", ort_provider="cpu", score_threshold=0.0
+    )
+    assert len(pred_sel.predict_image(img)) == 1
+
+    # 4. DLCResNet50Pose forward output shapes (stride-4 hm + locref)
+    dlc = DLCResNet50Pose(num_keypoints=5, pretrained=False).eval()
+    with torch.inference_mode():
+        hm, loc = dlc(torch.randn(1, 3, 128, 128))
+    assert hm.shape == (1, 5, 32, 32)
+    assert loc.shape == (1, 10, 32, 32)
