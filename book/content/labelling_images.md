@@ -34,6 +34,52 @@ width: 96%
 The Annolid annotation workspace combining whole-body polygons, anatomical keypoints, the active behavior badge (`• investigation`), and synchronized right-hand docks.
 ```
 
+## Choosing the Right Shape Tool
+
+Picking the right shape upfront keeps your annotations clean and compatible with tracking, pose, and COCO/YOLO export:
+
+| Shape Tool | Shortcut | How to Draw | Best Used For |
+| --- | --- | --- | --- |
+| **AI-Polygon** | Right-click → `Create AI-Polygon` | Click foreground points (`Shift+Click` to exclude background), then `Ctrl+Left-Click` (`Cmd+Click`) to finish | Fast, tight outlines of animals and irregular arena objects |
+| **Polygon** | `Ctrl+N` | Click **at least 3 distinct vertices**; click vertex 1, double-click, or press `Enter` to close | Manual outlines of animals, novel objects, or irregular zones |
+| **Rectangle** | `Ctrl+R` | **Two clicks**: click one corner, move the cursor, and click the opposite corner *(not click-and-drag)* | Interaction/contact regions, bounding-box detection datasets, rectangular chambers |
+| **Oriented Rectangle** | Edit menu / toolbar | 3 clicks (first edge + perpendicular extent); `Shift+Drag` a corner to rotate | Rotated boxes for elongated animals or oriented objects |
+| **Point** | `Ctrl+I` (or Keypoint Sequencer `Ctrl+Shift+K`) | Single click per landmark (`Shift+Click` marks occluded `v=1`) | Anatomical keypoints (`nose`, `ears`, `tail_base`) — never use Polygon mode for single points |
+| **Circle** / **Circle (3-Point)** | Edit menu / toolbar | Center + edge click, or 3 circumference clicks | Circular dishes, cylinders, burrow openings, circular zones |
+| **Line** / **Line Strip** | Edit menu / toolbar | 2 clicks (Line) or multi-click + `Ctrl+Click` / double-click (Line Strip) | Scale bars, arena dividers, open midline traces |
+| **Flags & Timeline** | **Flags** / **Timeline** docks | Toggle checkboxes or mark start/stop intervals | Temporal behavior bouts (`grooming`, `rearing`, `investigation`, `freezing`) |
+
+## Worked Labeling Examples
+
+If you are unsure how to break a behavioral assay into shapes, start from these proven patterns:
+
+### Example 1: Mouse Interacting with an Object
+
+Suppose you want to label a mouse investigating a novel object (such as a block, cup, or teaball):
+
+1. **Use a Polygon (or AI-Polygon)** to outline the mouse (`mouse`).
+2. **Use a second Polygon (or AI-Polygon)** to outline the object (`object` or `novel_object`).
+3. **Use a Rectangle (`Ctrl+R`)** enclosing the mouse + object contact region to label the interaction (`interaction` or `object_investigation`) on frames where contact occurs.
+
+```text
+Non-interacting frame:   mouse (polygon), object (polygon)
+Interacting frame:       mouse (polygon), object (polygon), interaction (rectangle)
+```
+
+```{tip}
+If you also want exact ethogram bout durations or nose-to-object distances, pair your `mouse` and `object` polygons with a `nose` **Point** (`Ctrl+I`) and score temporal bouts in the **Flags** / **Timeline** dock.
+```
+
+### Example 2: Multi-Animal Social Assay (Resident–Intruder)
+
+- **Individual tracking (Cutie / SAM3 / DINOv3)**: Outline each animal with a **Polygon** using a distinct identity label (`resident`, `intruder` or `mouse_1`, `mouse_2`), and optionally add a **Rectangle** for spatial contact regions or **Flags / Timeline** bouts for ethograms (`investigation`, `mount`).
+- **Multi-animal pose**: Assign a matching numeric `group_id` (for example `1` for `resident`, `2` for `intruder`) to each animal's body polygon and all of its **Point** keypoints (`nose`, `left_ear`, `right_ear`, `tail_base`).
+- **General class detector**: If you are training a detector to recognize *any* mouse across new cages, use the shared class label `mouse` on every animal (with distinct `group_id`s).
+
+### Example 3: Spatial Zones & Place Preference
+
+Draw chambers or ports (`left_chamber`, `center`, `right_chamber`) through **Video Tools → Zones** using **Polygon**, **Rectangle**, or **Circle**, and save them once as `<rig>_zones.json`. Zone shapes carry `semantic_type=zone` so Annolid excludes them automatically from COCO/YOLO animal training exports.
+
 ## Step-by-Step: Label Your First Seed Frame
 
 1. **Open your video** (`File → Open Video`) — or click **`Open Dir`** if you extracted images beforehand.
@@ -76,6 +122,28 @@ How you name your labels tells Annolid whether to preserve individual identities
 ```{warning}
 If you manually edit a saved `labels.txt` file outside Annolid, keep the first two header lines (`__ignore__` and `_background_`) intact if they are present.
 ```
+
+## Common Pitfalls & Export Gotchas
+
+Avoid these frequent mistakes before running tracking or exporting to COCO/YOLO:
+
+1. **Triple-clicking in Polygon mode thinking it creates a point**:
+   - Rapidly clicking in **Polygon** mode (`Ctrl+N`) looks like a dot on screen, but in legacy LabelMe it creates a degenerate **1- or 2-point polygon**. External `labelme2coco` scripts fail on export because COCO polygons require **at least 3 vertices (6 coordinates)** and non-zero area.
+   - **Fix**: Always switch to **Point** mode (`Ctrl+I`) for single-point landmarks/keypoints. Annolid's canvas prevents closing a polygon with fewer than **3 distinct vertices** (press `Backspace`/`Delete` to remove the last vertex or `Esc` to cancel an unfinished shape), and Annolid's built-in `labelme2coco` converter logs a warning and skips legacy `< 3`-vertex polygons rather than crashing—review export logs and fix any flagged JSONs so annotations are not omitted.
+2. **Clicking and dragging to draw a Rectangle**:
+   - **Rectangle** (`Ctrl+R`) uses **two separate clicks** (click corner 1, move the mouse, click opposite corner 2)—not click-and-drag. Clicking twice in the same place creates a zero-area box.
+3. **Using too few or too many polygon vertices**:
+   - Fewer than 3 vertices is invalid, while tracing 100+ vertices slows editing and bloats JSON files. Aim for roughly **8–25 vertices** around curved silhouettes, or use **AI-Polygon**.
+4. **Inconsistent label spelling or capitalization**:
+   - Mixing `mouse_1`, `Mouse_1`, and `mouse 1` splits one target into three separate classes in COCO, YOLO, and CSV exports. Define canonical names once in `project.annolid.json` or `labels.txt` and pick them from the **Labels** list.
+5. **Picking an occluded or touching seed frame**:
+   - Starting tracking on a frame where two animals overlap can merge masks and trigger immediate ID swaps. Pick a frame where subjects are clearly separated.
+6. **Forgetting `group_id` on multi-animal keypoints**:
+   - In COCO keypoints export, ungrouped `point` shapes without a `group_id` (or `<instance>:` prefix) merge into a single default instance per frame. Assign the same `group_id` to an animal's body polygon and its keypoints (or use the **Keypoint Sequencer**).
+7. **Drawing zones as regular shapes**:
+   - Regular polygons are exported as trainable object classes. Use **Video Tools → Zones** so arena regions carry `semantic_type=zone` and stay excluded from training exports.
+
+For the full reference checklist and COCO/YOLO pre-export checks, see the [Labeling Guide](https://annolid.com/portal/labeling_guide/) on the Docs Portal and [Data Formats & COCO / YOLO / NDJSON Cookbook](../tutorials/COCO_and_data_formats.md).
 
 ## How Many Frames Should You Label?
 

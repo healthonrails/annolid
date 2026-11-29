@@ -138,6 +138,7 @@ If COCO training fails, check these first:
 - when using a YOLO pose model, prefer `person_keypoints_*.json` over detection-only `instances_*.json`
 - DinoKPSEG inputs are COCO pose, not COCO detection
 - if your YAML has no `names`/`nc`, ensure COCO `categories` contain valid names for class inference
+- when converting from LabelMe JSONs via `labelme2coco`, every `polygon` shape must have **at least 3 distinct vertices** (legacy 1- or 2-point polygons—for example from rapid clicking in Polygon mode instead of **Point** mode—are skipped with a warning and error out in external LabelMe COCO scripts); see the [Labeling Guide](labeling_guide.md#5-common-pitfalls-how-to-avoid-them) for full annotation hygiene checks
 
 ## Implementation Note
 

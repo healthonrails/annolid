@@ -6,6 +6,7 @@ This page points to practical tutorial material that exists in the repository to
 
 | If you need to... | Use |
 | --- | --- |
+| Understand what to label, which shapes to use, and pitfalls to avoid | [Labeling Guide](labeling_guide.md) |
 | Follow a complete worked real-data demo (polygons, 14 keypoints, QC, zones, report) | [Resident-Intruder End-to-End Walkthrough (`mouse083_task1_annotator1`)](tutorials/mouse083_resident_intruder_showcase.md) |
 | Train FastPose models, run ONNX/INT8 inference, benchmark vs. SLEAP, and build HTML reports | [FastPose Studio End-to-End GUI Tutorial (with generated dataset)](tutorials/fastpose_studio_tutorial.md) |
 | Create, customize, and drive 3D Mouse, Rat, and *Drosophila* digital twins (GUI, Sim-to-Real, Real-to-Sim & Python) | [Create 3D Animal Digital Twins Step-by-Step Tutorial](tutorials/create_3d_animal_digital_twins.md) |

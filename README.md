@@ -196,7 +196,7 @@ See [CLI Model Workflows](docs/workflows.md#3-cli-model-workflow) and [Annolid A
 - **Adjust label colors for review.** Right-click a label in **Labels** or a shape in **Label Instances**, then select **Change color**. The preference is stored in app settings without changing LabelMe JSON files.
 - **Configure defaults.** Annolid uses `~/.labelmerc` (`C:\Users\<username>\.labelmerc` on Windows). Supply a different configuration with `annolid --config /path/to/config.yaml`.
 
-See the [annotation guide](annolid/annotation/labelme.md), [behavior labeling tutorial](docs/tutorials/behavior_timeline_flags_bot.md), and [zone analysis guide](docs/zone_analysis.md) for detailed controls and output formats.
+See the [labeling guide](docs/labeling_guide.md) (what to label, shape choices, worked examples, and COCO export pitfalls), the [legacy LabelMe reference](annolid/annotation/labelme.md), [behavior labeling tutorial](docs/tutorials/behavior_timeline_flags_bot.md), and [zone analysis guide](docs/zone_analysis.md) for detailed controls and output formats.
 
 ## Tutorials and Specialized Workflows
 

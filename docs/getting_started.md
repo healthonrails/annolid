@@ -10,7 +10,7 @@ Use this page as the fastest path from installation to a verified Annolid sessio
    - `annolid-run --help`
 3. Launch the GUI with `annolid`.
 4. Open a short sample video.
-5. Label one or more instances on a representative frame.
+5. Label one or more instances on a representative frame (see the [Labeling Guide](labeling_guide.md) for shape choices, worked examples, and common pitfalls).
 6. Run tracking/propagation and review identity consistency.
 7. Export results for downstream analysis.
 
@@ -46,7 +46,7 @@ For a user install that does not need source editing, prefer the one-line instal
 - Review overlap, occlusion, swaps, and high-motion sections early.
 - Save LabelMe-compatible JSON files and export any analysis CSVs you need.
 
-See the [Resident-Intruder End-to-End Walkthrough (`mouse083_task1_annotator1`)](tutorials/mouse083_resident_intruder_showcase.md) for a real worked example with live tracking results, or [Workflows](workflows.md) for detailed operating patterns.
+See the [Labeling Guide](labeling_guide.md) for detailed examples of what to label (polygons, rectangles for interactions, keypoints, zones) and pitfalls to avoid before COCO/YOLO export, the [Resident-Intruder End-to-End Walkthrough (`mouse083_task1_annotator1`)](tutorials/mouse083_resident_intruder_showcase.md) for a real worked example with live tracking results, or [Workflows](workflows.md) for detailed operating patterns.
 
 ## First CLI Session Checklist
 

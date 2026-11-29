@@ -1,5 +1,7 @@
 # Annotate Images and Videos
 
+> **Updated Annolid Guide:** Annolid now includes a built-in LabelMe-compatible GUI with direct video labeling, AI-Polygons, keypoints, zones, and built-in COCO/YOLO export—you do **not** need to install standalone `labelme`. See the full [Annolid Labeling Guide](../../docs/labeling_guide.md) for current workflows, shape choices, worked examples, and pre-export checklists. This file is kept as a quick reference for LabelMe JSON conventions and legacy standalone `labelme` usage.
+
 ## Introduction
 There are many free and open source image and video annotation tools that can be used with Annolid.  Here we describe one recommended Python tool, [labelme](https://github.com/wkentaro/labelme), by Kentaro Wada.
 
@@ -128,15 +130,32 @@ Click **Edit** -> **Keep Previous Annotation**
 `A` : Prev Image
 
 
-#### Here are some additional examples of labelling using different shapes:
+#### 4. Worked Examples of What & How to Label
 
-Labelling a person in an image: Use a polygon to outline the person's body.
-Labelling a car in an image: Use a polygon to outline the car.
-Labelling a road in an image: Use a polygon to outline the road.
-Labelling a pedestrian crossing in an image: Use a polygon to outline the pedestrian crossing.
-Pitfalls to avoid when labelling:
+It is easy to be unsure which shape type to pick for a behavioral assay. Here are common Annolid patterns:
 
-Avoid using too few points to define a polygon. For example, using only two points to define a polygon will result in an invalid shape.
-Avoid using too many points to define a polygon. This can make the label more difficult to understand and can also increase the file size of the labelled image.
-Be careful when creating a rectangle label. Make sure to click and drag the mouse to create the rectangle, rather than just clicking to create individual points.
-It's also important to ensure that the labels are accurate and consistent. For example, if you are labelling objects in an image, make sure to use the same label type (e.g., polygon) for all objects and to label all relevant parts of the object (e.g., the entire body of a person, rather than just their head).
+- **Mouse interacting with an object**:
+  - Use a **Polygon** (`Ctrl+N`) or **AI-Polygon** to outline the mouse (`mouse`).
+  - Use a second **Polygon** to outline the object (`object` or `novel_object`).
+  - Use a **Rectangle** (`Ctrl+R`) enclosing the mouse + object contact area to label the interaction (`interaction` or `object_investigation`) on frames where the interaction happens.
+- **Multi-animal social tracking (e.g., resident–intruder)**:
+  - Use a **Polygon** with a unique identity per individual (`resident`, `intruder` or `mouse_1`, `mouse_2`) when tracking individuals, or a shared class name (`mouse`) when training a general class detector.
+  - Use **Point** (`Ctrl+I`) for anatomical landmarks (`nose`, `left_ear`, `right_ear`, `tail_base`) and link each animal's body polygon and keypoints with the same `group_id`.
+- **Arena zones / place preference**:
+  - Use **Polygon**, **Rectangle**, or **Circle** inside **Video Tools → Zones** so zones are tagged with `semantic_type=zone` and kept out of COCO/YOLO instance training datasets.
+
+#### 5. Common Pitfalls to Avoid When Labeling
+
+- **Triple-clicking in Polygon mode thinking it makes a point (2-point polygons)**:
+  - Rapidly clicking in **Polygon** mode can look like a point, but in legacy LabelMe it creates an invalid **1- or 2-point polygon** that causes errors when exporting to COCO-compatible labels (COCO polygons require **at least 3 distinct vertices** and non-zero area).
+  - Always switch to **Point** mode (`Ctrl+I`) for single-point landmarks/keypoints. Annolid's canvas prevents closing polygons with fewer than 3 distinct vertices (`Backspace`/`Delete` undoes the last vertex; `Esc` cancels an open shape), and Annolid's built-in `labelme2coco` converter logs a warning and skips legacy `< 3`-vertex polygons instead of crashing.
+- **Clicking and dragging to draw a Rectangle**:
+  - In Annolid and LabelMe, **Rectangle** (`Ctrl+R`) is created with **two separate clicks** (click corner 1, move the cursor, click the opposite corner)—not click-and-drag. Clicking twice on the same pixel creates a zero-area box.
+- **Using too few or too many polygon vertices**:
+  - Fewer than 3 vertices is invalid; using excessively dense vertices (100+ points) makes editing harder and bloats JSON files. Aim for roughly 8–25 vertices (or use **AI-Polygon**).
+- **Inconsistent label names across frames**:
+  - Typos or mixed capitalization (`mouse_1` vs. `Mouse_1` vs. `mouse 1`) split one label into multiple classes in COCO/YOLO/CSV exports. Define labels once in `project.annolid.json` or `labels.txt` and keep `__ignore__` and `_background_` intact when using a legacy `labels.txt`.
+- **Missing `group_id` on multi-animal keypoints**:
+  - Ungrouped `point` shapes without a `group_id` (or `<instance>:` prefix) are grouped into one default instance per frame during COCO keypoints export.
+
+See [docs/labeling_guide.md](../../docs/labeling_guide.md) for the complete guide.

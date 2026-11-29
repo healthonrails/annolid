@@ -84,6 +84,7 @@ nav:
   - Home: index.md
   - Start Here:
       - Getting Started: getting_started.md
+      - Labeling Guide: labeling_guide.md
       - Installation: installation.md
       - uv Setup: install_with_uv.md
       - One-Line Installer: one_line_install_choices.md
