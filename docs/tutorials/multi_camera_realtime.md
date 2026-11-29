@@ -28,6 +28,7 @@ For command-line use, run one process per camera:
 ```bash
 source .venv/bin/activate
 python -m annolid.realtime.perception \
+  --camera-id front_cam \
   --camera-index 0 \
   --publisher tcp://*:5555 \
   --model yolo11n-seg.pt \
@@ -39,6 +40,7 @@ python -m annolid.realtime.perception \
 ```bash
 source .venv/bin/activate
 python -m annolid.realtime.perception \
+  --camera-id side_cam \
   --camera-index 'rtsp://user:pass@192.168.1.50:554/stream1' \
   --publisher tcp://*:5556 \
   --model yolo11n-seg.pt \
