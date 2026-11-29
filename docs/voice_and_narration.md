@@ -86,3 +86,9 @@ scenes = [
 batch = narrate_scenes(scenes, "output/videos/demo/voiceover", write_master_wav=True, write_srt=True)
 print(batch.manifest_path, batch.srt_path, batch.total_duration_s)
 ```
+
+---
+
+## Creating Narrated Step-by-Step Tutorial Videos
+
+To pair your saved Annolid voice profile with studio 1080p visuals, animated spotlight callouts, QA stills, and YouTube/X chapter drafts, see [Tutorial Video Studio](tutorial_video_studio.md) (`annolid-run tutorial-video`).

@@ -31,6 +31,7 @@ from .research import (
     ResearchPacketTool,
 )
 from .function_ffmpeg import VideoFFmpegProcessTool
+from .tutorial_video import AnnolidTutorialVideoTool
 from .function_video import (
     VideoInfoTool,
     VideoListInferenceModelsTool,
@@ -313,6 +314,12 @@ async def register_nanobot_style_tools(
     )
     register_tool(
         VideoFFmpegProcessTool(
+            allowed_dir=allowed_dir,
+            allowed_read_roots=allowed_read_roots,
+        )
+    )
+    register_tool(
+        AnnolidTutorialVideoTool(
             allowed_dir=allowed_dir,
             allowed_read_roots=allowed_read_roots,
         )

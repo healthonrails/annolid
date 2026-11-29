@@ -42,6 +42,7 @@ Concise routing guide for the Annolid agent tool stack (exact JSON parameter sch
 
 - Video: `video_info`, `video_sample_frames`, `video_segment`, `video_process_segments`, `video_segment_frame_grid`, `video_list_inference_models`, `video_run_model_inference`, `camera_snapshot`, `caption`
 - FFmpeg: `video_ffmpeg_process(path, output_path?, action?, scale_factor?, target_fps?, auto_contrast?, contrast_strength?, denoise?, crop?, x?, y?, width?, height?, overwrite?)`
+- Tutorial Videos: `annolid_tutorial_video(action="list_layouts"|"scaffold"|"validate"|"render"|"verify"|"publish", spec_path?, out_path?, out_dir?, from_doc?, reuse_voiceover?, silent?, profile?, engine?, video_path?)`
 - SAM3 windowed tracking: `sam3_agent_video_track(...)` (reuses active GUI bot VLM model; `gui_segment_track_video(..., model_name="SAM3", mode="track")` routes here too)
 - Post-hoc NDJSON repair: `gui_correct_tracking_ndjson(...)` (defaults to filling empty `shapes`; supports `temporal_repair=true` + `expected_instance_count`; pass `output_ndjson_path` for a copy)
 - GUI context, video & AI: `gui_context`, `gui_shared_image_path`, `gui_open_video`, `gui_set_frame`, `gui_select_annotation_model`, `gui_set_ai_text_prompt`, `gui_run_ai_text_segmentation`, `gui_segment_track_video`, `gui_track_next_frames`

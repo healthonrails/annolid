@@ -56,14 +56,22 @@ _EXPORTS = {
     "TrackQCIssue": "annolid.domain.tracks",
     "TrackQCReport": "annolid.domain.tracks",
     "TransitionEdge": "annolid.domain.timelines",
+    "TutorialSceneSpec": "annolid.domain.tutorial_video",
+    "TutorialVideoSpec": "annolid.domain.tutorial_video",
     "VideoRef": "annolid.domain.behavior_agent",
     "VideoFrameDataset": "annolid.domain.datasets",
+    "VoiceConfig": "annolid.domain.tutorial_video",
+    "build_starter_tutorial_spec": "annolid.domain.tutorial_video",
     "combine_labels": "annolid.domain.keypoints",
     "default_behavior_spec": "annolid.domain.project_schema",
     "load_behavior_spec": "annolid.domain.project_schema",
+    "load_tutorial_spec": "annolid.domain.tutorial_video",
     "normalize_event_label": "annolid.domain.behavior_events",
     "save_behavior_spec": "annolid.domain.project_schema",
+    "save_tutorial_spec": "annolid.domain.tutorial_video",
+    "scaffold_tutorial_spec_from_markdown": "annolid.domain.tutorial_video",
     "validate_behavior_spec": "annolid.domain.project_schema",
+    "validate_tutorial_spec": "annolid.domain.tutorial_video",
 }
 
 __all__ = sorted(_EXPORTS)

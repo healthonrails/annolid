@@ -1,0 +1,54 @@
+---
+name: tutorial-video
+description: Create narrated 1080p step-by-step tutorial videos from declarative JSON/YAML storyboards or Markdown docs using Annolid's shared Tutorial Video Studio and active Voice Service.
+metadata: '{"annolid":{"always":false,"tags":["tutorial","video","walkthrough","narration","voiceover","storyboard","screencast","youtube","captions","demo","pocket","tts"]}}'
+requires:
+  any_bins:
+    - ffmpeg
+---
+
+# Tutorial Video Production
+
+Use `annolid_tutorial_video` (or `annolid-run tutorial-video`) to turn Annolid workflows, GUI screenshots, animated 3D clips, or Markdown tutorials into polished 1920x1080 30 FPS narrated tutorial videos complete with thumbnails, SRT captions, per-scene QA stills, `ffprobe`/loudness audits, and YouTube/X publishing drafts.
+
+## Tool: `annolid_tutorial_video`
+
+| Action | Purpose |
+| --- | --- |
+| `list_layouts` | Inspect all 7 built-in studio layouts (`hero_intro`, `spotlight_walkthrough`, `dual_media_stack`, `triptych_showcase`, `pipeline_with_media`, `code_and_cli_outro`, `full_media`) and color themes. |
+| `scaffold` | Generate a starter storyboard JSON/YAML, or auto-parse an existing Markdown guide (`from_doc`) into scenes, referenced images, bullets, and code blocks. |
+| `validate` | Validate storyboard schema, normalized `[0, 1]` spotlight coordinates, and referenced asset paths before rendering. |
+| `render` | Synthesize narration (inheriting the user's active Annolid PDF Speech voice unless overridden), compose 1080p H.264 + AAC stereo MP4, save `thumbnail.jpg` and `qa_stills/qa_*.jpg`, verify streams/loudness, and write `youtube_description.txt`, `x_post.txt`, and `README.txt`. |
+| `verify` | Run `ffprobe` stream inspection and `ffmpeg volumedetect` loudness check on an existing MP4. |
+| `publish` | Regenerate `youtube_description.txt` (with exact `MM:SS` chapters), `x_post.txt`, and `README.txt` from a storyboard and `voiceover_manifest.json`. |
+
+## Standard Production Workflow (Bot & Coding Agents)
+
+1. **Discover layouts** if needed via `annolid_tutorial_video(action="list_layouts")`.
+2. **Scaffold a storyboard** inside the workspace (e.g., `output/videos/<slug>/storyboard.json`):
+   - From an existing written guide: `annolid_tutorial_video(action="scaffold", from_doc="docs/tutorials/<guide>.md", out_path="output/videos/<slug>/storyboard.json")`.
+   - From scratch: `annolid_tutorial_video(action="scaffold", title="...", out_path="output/videos/<slug>/storyboard.json")`.
+3. **Curate real visuals & narration**:
+   - Attach real GUI screenshots (PNG/JPG), animated frame folders (`.jpg`/`.png` sequences), or MP4 clips in each scene's `media[]` array.
+   - Add timed `spotlights[]` (`nx, ny, nw, nh`, `start_frac..end_frac`, `tag_pos`) to draw viewer attention to specific buttons, tabs, or inputs.
+   - Keep each scene's spoken `narration` concise (25–55 words; ~12–28s per scene) and factual.
+4. **Validate before rendering**:
+   - Call `annolid_tutorial_video(action="validate", spec_path=...)` to verify zero schema or missing-asset errors.
+5. **Render** (use `silent=true` for a fast layout dry-run, or omit `silent` to voice with the user's active Annolid Voice / Pocket TTS setup):
+   - `annolid_tutorial_video(action="render", spec_path=..., out_dir="output/videos/<slug>")`.
+   - Pass `profile`, `engine`, `voice`, `prompt_path`, or `speed` only when the user asks to override their active Annolid PDF Speech voice.
+6. **Visual QA & Fast Polish Loop**:
+   - Inspect every saved still under `<out_dir>/qa_stills/qa_*.jpg` and `<out_dir>/thumbnail.jpg` using `read_file`.
+   - Check that no spotlight border cuts through UI labels, no pill clips text, and all contrast is readable.
+   - If any spotlight or text needs adjustment, edit `storyboard.json` and re-render with `reuse_voiceover=true` (`--reuse-voiceover`) so TTS is skipped and the visual pass completes in seconds.
+7. **Report verified outputs**:
+   - Confirm `verification.ok == true`, report exact resolution/FPS/duration/size and loudness (`mean_volume_db`, `max_volume_db`), and link the final MP4, thumbnail, captions, QA stills, and YouTube/X drafts.
+
+## Headless CLI Equivalent
+
+```bash
+annolid-run tutorial-video scaffold --from-doc docs/tutorials/create_3d_animal_digital_twins.md --out output/videos/my_demo/storyboard.json
+annolid-run tutorial-video validate --spec output/videos/my_demo/storyboard.json
+annolid-run tutorial-video render --spec output/videos/my_demo/storyboard.json --out-dir output/videos/my_demo
+annolid-run tutorial-video render --spec output/videos/my_demo/storyboard.json --out-dir output/videos/my_demo --reuse-voiceover
+```

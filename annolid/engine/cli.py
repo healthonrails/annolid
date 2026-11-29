@@ -114,6 +114,7 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "citations-format",
             "memory",
             "voice",
+            "tutorial-video",
         ),
     ),
 )
@@ -376,6 +377,10 @@ def _collect_root_command_help(
     command_help.setdefault(
         "voice",
         "Voice synthesis, multi-scene narration, and shareable TTS voice profiles.",
+    )
+    command_help.setdefault(
+        "tutorial-video",
+        "Scaffold, narrate, compose, verify, and publish 1080p step-by-step tutorial videos.",
     )
     return command_help
 
@@ -2985,6 +2990,14 @@ def _dispatch_operator_commands(argv: list[str]) -> Optional[int]:
         from annolid.services.voice_cli import main as voice_cli_main
 
         return int(voice_cli_main(argv[1:]))
+
+    # annolid-run tutorial-video ...
+    if argv[0] == "tutorial-video":
+        from annolid.services.tutorial_video_cli import (
+            main as tutorial_video_cli_main,
+        )
+
+        return int(tutorial_video_cli_main(argv[1:]))
 
     # annolid-run agent skills refresh
     if (
