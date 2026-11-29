@@ -4,6 +4,8 @@ Annolid provides an end-to-end pose estimation workflow spanning visual-diversit
 
 For bidirectional format conversion with DeepLabCut, Lightning Pose, SLEAP (`.slp`, `.pkg.slp`, `.analysis.h5`), SimBA, `movement`, and COCO Keypoints, see [DeepLabCut, SLEAP & Pose Interoperability](pose_interoperability.md).
 
+For the Annolid FastPose v2.1 architecture, controlled ablations, and Apple Silicon hardware benchmarks, see [`paper/annolid_fastpose/annolid_fastpose.md`](https://github.com/healthonrails/annolid/blob/main/paper/annolid_fastpose/annolid_fastpose.md).
+
 ---
 
 ## 1. Define a Skeleton (`PoseSchema`)

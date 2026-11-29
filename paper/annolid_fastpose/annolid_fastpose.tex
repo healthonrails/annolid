@@ -1,0 +1,709 @@
+\documentclass[10pt,twocolumn]{article}
+
+% --- Page Geometry & Typography ---
+\usepackage[margin=0.64in,top=0.76in,bottom=0.68in,headheight=18pt,headsep=10pt,columnsep=0.22in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{mathpazo}
+\usepackage[scaled=0.90]{helvet}
+\usepackage{courier}
+\usepackage{microtype}
+
+% --- Math, Tables, Graphics & Layout ---
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\graphicspath{{paper/annolid_fastpose/figures/}{figures/}}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{placeins}
+\usepackage{needspace}
+\usepackage{flushend}
+\usepackage[dvipsnames,table]{xcolor}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{caption}
+\usepackage{fancyhdr}
+\usepackage{tcolorbox}
+\usepackage{listings}
+\usepackage[colorlinks=true,linkcolor=annolidteal,citecolor=annolidteal,urlcolor=annolidteal]{hyperref}
+
+% --- Annolid Publication Color Palette ---
+\definecolor{annolidteal}{HTML}{007070}
+\definecolor{annolidtealdark}{HTML}{004D4D}
+\definecolor{annolidslate}{HTML}{1E293B}
+\definecolor{annolidmuted}{HTML}{475569}
+\definecolor{annolidbg}{HTML}{F0FDFA}
+\definecolor{annolidborder}{HTML}{99F6E4}
+\definecolor{annolidcodebg}{HTML}{F8FAFC}
+
+% --- Section Heading Styling ---
+\titleformat{\section}
+  {\sffamily\bfseries\large\color{annolidslate}}
+  {\color{annolidteal}\thesection.}{0.5em}{}[\vspace{1pt}{\color{annolidborder}\titlerule[0.8pt]}]
+\titlespacing*{\section}{0pt}{9pt}{4pt}
+
+\titleformat{\subsection}
+  {\sffamily\bfseries\normalsize\color{annolidtealdark}}
+  {\thesubsection}{0.5em}{}
+\titlespacing*{\subsection}{0pt}{6pt}{3pt}
+
+% --- Captions ---
+\captionsetup{
+  font=small,
+  labelfont={bf,sf,color=annolidslate},
+  textfont={color=annolidslate},
+  justification=raggedright,
+  singlelinecheck=false,
+  skip=4pt
+}
+
+% --- Header & Footer ---
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\sffamily\scriptsize\color{annolidmuted}Annolid FastPose v2.1: Hardware-Aware Single-Stage Sub-Pixel Animal Pose Estimation}
+\fancyhead[R]{\sffamily\scriptsize\color{annolidmuted}Technical Report (Rev.\ 2, Nov 2026)}
+\fancyfoot[C]{\sffamily\scriptsize\color{annolidmuted}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{annolidborder}\leaders\hrule height \headrulewidth\hfill}}
+
+% --- Callout Boxes ---
+\tcbset{
+  insightbox/.style={
+    colback=annolidbg,
+    colframe=annolidteal,
+    boxrule=0.6pt,
+    arc=2pt,
+    left=6pt,right=6pt,top=4pt,bottom=4pt,
+    fonttitle=\sffamily\bfseries\small\color{white},
+    coltitle=white,
+    colbacktitle=annolidteal,
+    title=#1
+  },
+  abstractbox/.style={
+    colback=annolidbg,
+    colframe=annolidborder,
+    boxrule=0.8pt,
+    arc=3pt,
+    left=10pt,right=10pt,top=7pt,bottom=7pt
+  }
+}
+
+% --- Code Listing Styling ---
+\lstset{
+  basicstyle=\ttfamily\scriptsize\color{annolidslate},
+  backgroundcolor=\color{annolidcodebg},
+  frame=single,
+  rulecolor=\color{annolidborder},
+  breaklines=true,
+  columns=fullflexible,
+  xleftmargin=4pt,
+  xrightmargin=4pt,
+  aboveskip=4pt,
+  belowskip=4pt,
+  commentstyle=\color{annolidteal}\itshape
+}
+
+\setlist[itemize]{noitemsep,topsep=2pt,leftmargin=1.2em}
+\setlist[enumerate]{noitemsep,topsep=2pt,leftmargin=1.4em}
+
+\newcommand{\code}[1]{\texttt{\small #1}}
+\newcommand{\tcode}[1]{\texttt{#1}}
+\newcommand{\best}[1]{\textbf{#1}}
+\setlength{\parindent}{1em}
+\setlength{\parskip}{1.4pt}
+\renewcommand{\topfraction}{0.95}
+\renewcommand{\dbltopfraction}{0.96}
+\renewcommand{\bottomfraction}{0.85}
+\renewcommand{\textfraction}{0.04}
+\renewcommand{\floatpagefraction}{0.80}
+\renewcommand{\dblfloatpagefraction}{0.80}
+\setcounter{dbltopnumber}{3}
+
+\begin{document}
+
+% --- Full-Width Title Banner + Abstract ---
+\twocolumn[{
+  \vspace{-12pt}
+  {\noindent\color{annolidteal}\rule{\textwidth}{1.8pt}}\par\vspace{5pt}
+  {\noindent\sffamily\bfseries\LARGE\color{annolidslate} Annolid FastPose: Hardware-Aware Single-Stage Sub-Pixel Animal Pose Estimation and Temporal Tracking on Apple Silicon MPS, CoreML, and CPU\par}\vspace{5pt}
+  {\noindent\sffamily\normalsize\color{annolidslate} Annolid Engineering \& Research Team\par}\vspace{2pt}
+  {\noindent\sffamily\footnotesize\color{annolidmuted} System Version: Annolid FastPose v2.1 (\code{annolid.pose}) \quad$\cdot$\quad Revision 2 (November 2026) \quad$\cdot$\quad Open-Source Release in Annolid\par}\vspace{7pt}
+
+  \begin{tcolorbox}[abstractbox]
+    \noindent{\sffamily\bfseries\small\color{annolidtealdark} ABSTRACT}\par\vspace{3pt}
+    \small
+    Markerless animal pose estimation is foundational to quantitative behavioral neuroscience, yet deploying mainstream UNet and heavy backbone pipelines on modest laboratory annotation budgets ($\sim$100--300 frames) and Apple Silicon workstations exposes recurring bottlenecks: two-stage multi-animal latency scaling linearly as $\mathcal{O}(1+N)$ with animal count, bimodal global soft-argmax bias under head--tail symmetry, dynamic coordinate-grid failures on Apple CoreML, and OpenMP barrier stalls on hybrid $4\text{P}+4\text{E}$ CPUs. We present \textbf{Annolid FastPose (v2.1)}, a unified single-stage sub-pixel pose estimation and temporal tracking stack built into Annolid.\par\vspace{3pt}
+
+    \noindent Evaluated under strict leak-free chronological temporal splits on synthetic multi-animal scenes and three real laboratory recordings---human-annotated resident--intruder mice (\code{mouse083}, $1024\times570$), silhouette-derived open-field mice (\code{OFT\_54}, $192\times192$), and 3-tagma tethered \emph{Drosophila} (\code{2019\_06\_26\_fly2}, $280\times230$)---against \textbf{fairly converged SLEAP-style UNets} (80--100 epochs, matched orientation-adaptive augmentation, validation checkpointing, tightened NMS, and ONNX export) and a pretrained \textbf{DeepLabCut-style \code{DLC-ResNet50}} ($13.3\text{M}$), we resolve five core failure modes: (1)~Apple MPS depthwise $5\times5$ backward stalls via dense $3\times3$ \code{RepRes} and lightweight pretrained backbones (\code{resnet18}, \code{shufflenet\_v2}, \code{mobilenet\_v3\_small}) with exact Conv+BN fusion; (2)~bimodal global soft-argmax tail-pull bias ($\|\mathbb{E}_p[u]-\mu_{\text{true}}\|=\alpha L$), eliminated via local-window peak soft-argmax ($5\times5$ 2D + 9-bin 1D SimCC) lifting \code{OFT\_54} OKS mAP from $0.001 \to 0.640$ with zero retraining; (3)~tethered spatial overfitting and CoreML crashes via CoordConv-free static-$2\times$ FPNs and training-split orientation-adaptive augmentation; (4)~multi-animal localization via CenterPose + local keypoint snap + bone-vector supervision (validated by controlled leave-one-out ablations and 3-seed variance); and (5)~Apple M2 hybrid-core P-core pinning ($+45\%$ to $+142\%$), PyTorch CPU \code{channels\_last} ($+26\%$ to $+48\%$), and static QDQ INT8 quantization ($1.5\times$--$3.2\times$ CPU speedup).\par\vspace{3pt}
+
+    \noindent On human-annotated multi-animal \code{mouse083} ($1024\times570$), \code{FastPose-v2.1-r18} ($3.32\text{M}$, 35\,ep) achieves $15.69\,\text{px}$ RMSE ($2.0\times$ lower than fair 80-ep \code{SLEAP-TopDown}'s $31.57\,\text{px}$), $30.59\,\text{px}$ p95 ($2.7\times$ lower), $0.335$ OKS mAP ($2.04\times$ higher than SLEAP's $0.164$), $0.790$ AP50 ($0.828$ CPU INT8; 95\% paired bootstrap CI $[+0.014,+0.071]$ vs.\ FP32), $95.5\%$ instance recall, and $0.26\%$ L/R swaps ($19.5\times$ fewer), while scaling $\mathcal{O}(1)$ up to $5.49\times$ faster on CPU ($3.41\times$ on MPS) at $N=20$ animals. On \code{OFT\_54} and \code{fly2}, our $0.50\text{M}$ \code{shufflenet\_v2} and $0.27\text{M}$ \code{mobilenet\_v3\_small} models reach \textbf{114--253\,FPS on pure Apple M2 CPU}, outperforming both MPS and CoreML while matching or surpassing fair 100-ep SLEAP and $13.3\text{M}$ \code{DLC-ResNet50}.
+  \end{tcolorbox}
+  \vspace{6pt}
+}]
+\thispagestyle{plain}
+
+% =====================================================================
+\section{Introduction}
+% =====================================================================
+
+Markerless pose estimation and multi-animal identity tracking underpin quantitative behavioral neuroscience across dyadic social interaction arenas, top-down open-field assays, and high-speed tethered insect preparations. While pioneering frameworks such as SLEAP~\cite{pereira2022sleap}, DeepLabCut~\cite{mathis2018deeplabcut,lauer2022madlc}, and Lightning Pose~\cite{biderman2024lightningpose} transformed behavioral analysis, deploying pose models on everyday laboratory Apple Silicon workstations and modest annotation budgets ($\sim$100--300 frames) still exposes five recurring engineering and algorithmic bottlenecks:
+
+\begin{enumerate}
+  \item \textbf{Two-stage multi-animal scaling and training cost.} Top-down pipelines train and run two independent networks (centroid detection plus per-animal centered-crop inference), scaling latency as $\mathcal{O}(1+N)$ with animal count $N$ and requiring long MSE schedules (80--100+ epochs) on small datasets.
+  \item \textbf{Bimodal global soft-argmax bias.} Coordinate-expectation heads (DSNT~\cite{nibali2018dsnt} and full-axis SimCC~\cite{li2022simcc}) assume unimodal distributions; on symmetric top-down rodents, weak secondary mass at the opposite body end pulls predicted keypoints sharply inward into the torso.
+  \item \textbf{Spatial memorization and CoreML fragmentation.} Dynamic CoordConv ops overfit absolute pixel positions on tethered preparations (\code{fly2}) and break Apple CoreML lowering, while naive depthwise $5\times5$ blocks stall Apple MPS backward kernels.
+  \item \textbf{Hybrid-core CPU scheduling regressions.} Default multi-threading on Apple Silicon's asymmetric $4\text{P}+4\text{E}$ CPU stalls fast Performance cores behind Efficiency cores at OpenMP synchronization barriers, obscuring regimes where pure CPU outperforms both MPS and CoreML.
+  \item \textbf{Annotation-to-training friction and hidden label drift.} Real Annolid projects store annotations directly beside \code{.mp4} files as LabelMe \code{.json} or \code{*\_annotations.ndjson} polygons, where random frame splits conceal progressive upstream mask-tracker drift.
+\end{enumerate}
+
+This paper details the design, controlled component ablations, fair baseline comparisons, and Apple Silicon systems characterization of \textbf{Annolid FastPose (v2.1)}.
+
+\subsection{Summary of Contributions}
+\begin{itemize}
+  \item \textbf{Unified Single-Stage Architecture (\code{FastPoseNet} v2.1):} One-pass single- and multi-animal network across four pluggable BN-fused backbones (\code{repres}, \code{resnet18}, \code{shufflenet\_v2}, \code{mobilenet\_v3\_small}; fusion drift $<10^{-4}$) scaling $\mathcal{O}(1)$ up to $5.49\times$ faster than two-stage top-down at $N=20$ animals.
+  \item \textbf{Analytical Proof \& Fix for Bimodal Global Soft-Argmax Tail-Pull Bias:} Proves $\|\mathbb{E}_p[u]-\mu_{\text{true}}\|=\alpha L$ and introduces local-window peak soft-argmax ($5\times5$ 2D + 9-bin 1D), cutting \code{OFT\_54} median error $4.1\times$ ($4.28 \to 1.04\,\text{px}$) and lifting OKS mAP $0.001 \to 0.640$ with zero retraining.
+  \item \textbf{Controlled Ablations, Fair Baselines \& Statistical Rigor:} Benchmarks against fairly converged 80--100 epoch SLEAP baselines (matched augmentation, validation checkpointing, tight NMS, ONNX export) and pretrained \code{DLC-ResNet50} ($13.3\text{M}$), alongside 3-seed variance, leave-one-out ablations, close-contact stratification, $25$--$280$-frame sample-efficiency curves, confidence calibration, and paired bootstrap CIs.
+  \item \textbf{Video-Direct Pipeline, Viterbi Heading Analysis \& Gap-Safe Smoothing:} Zero-extraction \code{.mp4}+NDJSON loading, training-split orientation-adaptive auto-augmentation, Hungarian tracking + confidence-weighted One-Euro smoothing, and an explicit domain study contrasting solitary-locomotion Viterbi heading smoothing (\code{OFT\_54}) vs.\ backward-retreat social interactions (\code{mouse083}).
+  \item \textbf{Apple Silicon M2 Systems Engineering \& Stage Profiling:} 5-repeat stage-level latency breakdowns (\code{Preprocess}/\code{Forward}/\code{Decode}), CoreML partition telemetry ($4$--$6$ vs.\ $23$--$40$ subgraphs), P-core pinning ($+45\%$ to $+142\%$), and static QDQ INT8 analysis (including an honest negative ablation on selective \code{MV3-Small} quantization).
+\end{itemize}
+
+% =====================================================================
+\section{Related Work}
+% =====================================================================
+
+\textbf{Animal Pose Frameworks.} DeepLabCut~\cite{mathis2018deeplabcut} and multi-animal DLC (maDLC / DLC~3.0)~\cite{lauer2022madlc} established transfer learning from ImageNet ResNets/HRNets with stride-4 transposed convolutions, location refinement (\code{locref}), and bottom-up/top-down assembly, extended by foundation models such as SuperAnimal~\cite{ye2024superanimal}. SLEAP~\cite{pereira2022sleap} popularized compact UNets with both bottom-up Part Affinity Fields and two-stage top-down centroid+crop inference (and modern PyTorch \code{sleap-nn} backbones). Lightning Pose~\cite{biderman2024lightningpose} introduced semi-supervised spatiotemporal/PCA priors, unimodal heatmap losses, and Ensemble Kalman Smoothing (EKS) to suppress heavy-tail outliers. In general computer vision, CenterNet~\cite{zhou2019centernet}, YOLO-Pose~\cite{maji2022yolopose}, and RTMPose~\cite{jiang2023rtmpose} (which pairs a lightweight CNN with 1D SimCC~\cite{li2022simcc} for fast CPU deployment) demonstrated single-stage efficiency. Annolid FastPose bridges these lines specifically for Annolid's video-direct workflows and Apple Silicon hardware: combining CenterNet-style single-stage multi-animal regression with bone-vector loss, local-window DSNT/SimCC decoding, and hardware-tuned MPS/CoreML/CPU execution.
+
+\textbf{Sub-Pixel Decoding \& Compact Backbones.} Global soft-argmax (DSNT~\cite{nibali2018dsnt} and full-axis SimCC~\cite{li2022simcc}) degrades whenever symmetric silhouettes create secondary modes; Section~\ref{sec:local_decode} formalizes this bias and resolves it via local-window expectation. RepVGG~\cite{ding2021repvgg}, ShuffleNetV2~\cite{ma2018shufflenetv2}, and MobileNetV3~\cite{howard2019mobilenetv3} target mobile FLOPs/MACs, yet we show Apple Silicon execution deviates sharply from FLOP counts due to MPS depthwise backward stalls, CoreML subgraph fragmentation, and $4\text{P}+4\text{E}$ CPU OpenMP barriers.
+
+% =====================================================================
+\section{Architecture and Methodology}
+% =====================================================================
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{fig1_architecture.pdf}
+  \caption{\textbf{Annolid FastPose v2.1 Architecture.} Aspect-preserving RGB frames are decoded directly from video (with training-split orientation-adaptive augmentation) into a pluggable BN-fused 4-stage encoder pyramid with stride-16 \code{SPPF} global context. A shift-equivariant FPN (zero CoordConv, static $2\times$ bilinear upsampling for CoreML compatibility) produces stride-4 context features (\code{p4}) and stride-2 fine localization features (\code{p2}) feeding either the single-animal local-window DSNT/SimCC head or the $\mathcal{O}(1)$ single-pass multi-animal CenterPose + exclusive-snap head, followed by temporal Hungarian linking and gap-safe One-Euro smoothing.}
+  \label{fig:arch}
+\end{figure*}
+
+\subsection{FastPoseNet v2.1 Dual-Resolution Architecture}
+Figure~\ref{fig:arch} summarizes \code{FastPoseNet} v2.1. A pluggable 4-tap encoder pyramid $(s_2, s_4, s_8, s_{16})$ feeds a shift-equivariant dual-resolution FPN producing stride-4 context features (\code{p4}) and stride-2 localization features (\code{p2}). Four encoders share this uniform interface (Table~\ref{tab:backbones}): scratch dense $3\times3$ \code{RepRes} (\code{repres}), truncated ImageNet \code{ResNet-18} (\code{conv1}--\code{layer3})~\cite{he2016resnet}, \code{ShuffleNetV2-x1.0} (\code{conv1}--\code{stage3})~\cite{ma2018shufflenetv2}, and \code{MobileNetV3-Small} (\code{features[0:9]})~\cite{howard2019mobilenetv3}.
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Pluggable \code{FastPoseNet} v2.1 Backbones.} Parameter counts reported for 7-kp multi-animal / 5-kp single-animal heads.}
+  \label{tab:backbones}
+  \scriptsize
+  \setlength{\tabcolsep}{3.0pt}
+  \begin{tabularx}{\columnwidth}{@{}l r >{\raggedright\arraybackslash}X@{}}
+    \toprule
+    \textbf{Backbone} & \textbf{Params (M)} & \textbf{Primary Hardware Sweet Spot} \\
+    \midrule
+    \tcode{repres} (nano) & 1.81 / 1.72 & Offline scratch training; MPS \& CoreML \\
+    \tcode{resnet18} (pt) & 3.32 / 3.18 & Peak real-video accuracy (CoreML / INT8) \\
+    \tcode{shufflenet\_v2} (pt) & 0.55 / 0.50 & \textbf{Fastest CPU + MPS} (114--253\,FPS CPU) \\
+    \tcode{mobilenet\_v3\_s} (pt) & 0.32 / 0.27 & Ultra-compact CPU FP32 (80--101\,FPS CPU) \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\textbf{Shift-Equivariant FPN with Optional SPPF.} Removing v1's CoordConv channels eliminated both tethered spatial memorization (\code{fly2}) and CoreML dynamic \code{Range}/\code{Expand} crashes (\code{error -1}). Static \code{scale\_factor=2.0} bilinear upsampling keeps CoreML lowering clean, while toggleable stride-16 \code{SPPFBlock} (three $5\times5$ max-pools) expands receptive fields for wide-body rodents.
+
+\subsection{Exact Structural Reparameterization and Conv+BN Fusion}
+At inference (\code{fuse\_for\_inference()}), every \code{RepConvBlock} parallel $3\times3 + 1\times1 + \text{BN}$ branch~\cite{ding2021repvgg}, \code{ConvBNAct} module, and sequential $(\text{Conv2d}, \text{BatchNorm2d})$ encoder pair is algebraically folded into a single biased convolution:
+\begin{align}
+  \gamma' &= \frac{\gamma}{\sqrt{\sigma^2 + \epsilon}}, \quad W_{\text{fused}} = W \odot \gamma', \nonumber\\
+  b_{\text{fused}} &= (b - \mu)\gamma' + \beta, \\
+  W_{\text{rep}} &= W_{3\times3,\text{fused}} + \operatorname{Pad}_{1}(W_{1\times1,\text{fused}}), \nonumber\\
+  b_{\text{rep}} &= b_{3\times3,\text{fused}} + b_{1\times1,\text{fused}}.
+\end{align}
+Automated unit tests confirm post-fusion max numerical drift $<10^{-4}$ across all four backbones in single and multi modes.
+
+\subsection{Composite Loss Formulation (\code{FastPoseLoss})}
+\code{FastPoseLoss} replaces unweighted MSE with four vectorized, zero-sync terms:
+\begin{enumerate}
+  \item \textbf{Penalty-Reduced Focal Heatmap Loss}~\cite{zhou2019centernet} ($\alpha=2, \beta=4$): For $\hat{Y}=\sigma(Z)$ and Gaussian target $Y\in[0,1]$,
+  {\small
+  \begin{equation}
+    \mathcal{L}_{\text{focal}} = -\frac{1}{N_{+}}\!\sum_{x,y,k}
+    \begin{cases}
+      (1-\hat{Y})^\alpha \log \hat{Y}, & Y = 1, \\
+      (1-Y)^\beta \hat{Y}^\alpha \log(1-\hat{Y}), & Y < 1,
+    \end{cases}
+  \end{equation}}
+  suppressing $>99\%$ zero background dominance and yielding $0\%$ negative-frame false positives.
+  \item \textbf{1D SimCC KL-Divergence}~\cite{li2022simcc} (single mode): Cross-entropy against 1D Gaussian marginals ($\sigma_{\text{simcc}}=3.0\,\text{px}$) at full input resolution $(W,H)$.
+  \item \textbf{Scale-Normalized Coordinate \& Offset Smooth-$L_1$:} Supervises stride-2 DSNT+SimCC expectations (single mode), or $3\times3$-neighborhood stride-4 \code{center\_offsets} and stride-2 \code{kp\_offsets} (multi mode).
+  \item \textbf{Skeleton Bone-Vector Consistency Loss:} Over directed edges $(a,b)\in\mathcal{E}$ normalized by $S=\max(H,W)$,
+  {\small
+  \begin{equation}
+    \mathcal{L}_{\text{bone}} = \frac{1}{|\mathcal{E}|}\!\sum_{(a,b)\in\mathcal{E}}\!\operatorname{SL}_1\!\left(\frac{(\hat{p}_b-\hat{p}_a) - (p_b-p_a)}{S}\right).
+  \end{equation}}
+\end{enumerate}
+Composite weights are:
+{\small
+\begin{align}
+  \mathcal{L}_{\text{single}} &= 1.2\mathcal{L}_{\text{hm}} + 0.6\mathcal{L}_{\text{simcc}} + 12\mathcal{L}_{\text{dsnt}} \nonumber\\
+                              &\quad + 10\mathcal{L}_{\text{sim}} + 5\mathcal{L}_{\text{bone}} + 0.5\mathcal{L}_{\text{vis}}, \\
+  \mathcal{L}_{\text{multi}}  &= 1.5\mathcal{L}_{\text{chm}} + 2.0\mathcal{L}_{\text{khm}} + 40\mathcal{L}_{\text{coff}} \nonumber\\
+                              &\quad + 18\mathcal{L}_{\text{bone}} + 0.8\mathcal{L}_{\text{cvis}} + 4\mathcal{L}_{\text{koff}}.
+\end{align}}
+
+\subsection{Bimodal Soft-Argmax Tail-Pull Bias and Local-Window Decoding}
+\label{sec:local_decode}
+In Round~2 on \code{OFT\_54}, \code{FastPose-v2-r18} reached $86.3\%$ PCK@8px yet only $0.001$ OKS mAP and $4.28\,\text{px}$ median error. Under a symmetric-body mixture $p(u) = (1-\alpha)\,p_{\text{true}}(u) + \alpha\,p_{\text{opp}}(u)$ separated by body length $L = \|\mu_{\text{opp}}-\mu_{\text{true}}\|$, global soft-argmax suffers a deterministic inward bias even when the primary peak is exact ($\mathbb{E}_{p_{\text{true}}}[u]=\mu_{\text{true}}$):
+\begin{equation}
+  \big\|\mathbb{E}_{p}[u] - \mu_{\text{true}}\big\| = \alpha\,\|\mu_{\text{opp}} - \mu_{\text{true}}\| = \alpha L.
+\end{equation}
+On a $60\,\text{px}$ mouse ($L\approx50\,\text{px}$), just $\alpha=0.15$ tail mass drags the decoded nose \textbf{$7.5\,\text{px}$ inward} (visualized directly on real frame $f=11929$ in Figure~\ref{fig:qual}b).
+
+\textbf{Local-Window Peak Soft-Argmax.} FastPose v2.1 retains global DSNT/SimCC during training for smooth gradients, but decodes at inference strictly inside local neighborhoods: (1)~softmax expectation over the $5\times5$ patch around $\arg\max Z_{\text{hm}}$ ($\hat{p}_{\text{2D}}$, where $\alpha_{\text{local}}\approx 0$); (2)~softmax expectation over local 9-bin 1D SimCC windows ($\hat{p}_{\text{1D}}$); and (3)~fusion $\hat{p}=0.5\hat{p}_{\text{2D}}+0.5\hat{p}_{\text{1D}}$ whenever $\|\hat{p}_{\text{1D}}-\hat{p}_{\text{2D}}\|_2 \le 6.0\,\text{px}$ (else $\hat{p}_{\text{2D}}$).
+
+\textbf{Multi-Animal Exclusive Snap \& $3\times3$ Refine.} Stride-4 center peaks (NMS $=6.5\,\text{px}$) predict rough keypoints $r_{i,k}=(c_i+\Delta c_{i,k}+0.5)s_c$, which snap in descending center-confidence order to stride-2 \code{kp\_hm} peaks within $R_{\text{snap}}=18\,\text{px}$ maximizing:
+\begin{equation}
+  A(i, k, g) = \lambda_{\text{claim}}(k, g)\,H_k(g)\,\exp\!\left(-\frac{\|g s_k - r_{i,k}\|_2^2}{2\sigma_{\text{snap}}^2}\right),
+\end{equation}
+with $\lambda_{\text{claim}}=0.25$ on claimed peaks ($1.0$ otherwise), blended with learned local offset and $3\times3$ centroid:
+\begin{equation}
+  \hat{p}_{i,k} = \left(\tfrac{1}{2}\big(g^* + \delta_{k}(g^*)\big) + \tfrac{1}{2}\,\bar{g}_{3\times3} + 0.5\right) s_k.
+\end{equation}
+Optional symmetry-safe Flip-TTA averages original and horizontally flipped outputs after permuting left/right pairs and negating horizontal offsets.
+
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Benchmark Datasets and Leak-Free Temporal Split Protocols.} Only \code{mouse083} uses human anatomical keypoints (CalMS21); \code{OFT\_54} and \code{fly2} derive pose targets from silhouette/part-mask NDJSON annotations (caveated in Section~\ref{sec:limits}).}
+  \label{tab:datasets}
+  \scriptsize
+  \setlength{\tabcolsep}{3.3pt}
+  \begin{tabularx}{\textwidth}{@{}l l c r l >{\raggedright\arraybackslash}p{3.0cm} >{\raggedright\arraybackslash}X@{}}
+    \toprule
+    \textbf{Dataset} & \textbf{GT Type} & \textbf{Res / FPS} & \textbf{Frames} & \textbf{Subjects \& KPs} & \textbf{Train / Gap / Val} & \textbf{Key Domain Challenges} \\
+    \midrule
+    \tcode{synth\_single} & Exact synth & $160^2$ & 128 & 1 mouse (7kp) + 8\% neg & 75\% / -- / 25\% stratified & Curved posture, empty negative frames \\
+    \tcode{synth\_multi}  & Exact synth & $160^2$ & 128 & 2--3 mice (7kp) + 8\% neg & 75\% / -- / 25\% stratified & Multi-mouse overlap, empty negative frames \\
+    \tcode{mouse083}      & \textbf{Human GT} & $1024\times570$@30 & 4,881 & 2 mice (7kp CalMS21~\cite{sun2021calms21}) & 280 (\tcode{0..3412}) / 20 / 100 (\tcode{3669..4880}) & 1.80:1 arena, $216\,\text{px}$ extent, \textbf{19\% val $<100\,\text{px}$} ($\min 10.2\,\text{px}$) \\
+    \tcode{OFT\_54}       & Silhouette DP & $192^2$@25 & 14,000 & 1 mouse (7kp Viterbi) & 280 (\tcode{1..9789}) / 20 / 100 (\tcode{10525..13999}) & Low res/contrast, $60\,\text{px}$ mouse, $180^\circ$ head--tail symmetry \\
+    \tcode{fly2}          & 3-tagma mask & $280\times230$@70 & 45,000 & 1 fly (5kp insect) & Full: \tcode{1..31k}/\tcode{33.8..45k}; Clean: \tcode{1..16.8k}/\tcode{18..24k} & Side-view ($-45.5^\circ..-11.7^\circ$), upstream mask drift $>30\text{k}$ \\
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+\subsection{Video-Direct Pipeline, Auto-Augmentation, and Temporal Tracking}
+\begin{itemize}
+  \item \textbf{Zero-Extraction Video Loading \& Mask-to-Pose:} \code{load\_video\_pose\_samples} reads LabelMe \code{.json} or \code{*\_annotations.ndjson} directly alongside \code{.mp4} files. For 3-tagma insect masks, distance-transform capsules yield 5 chirality-free landmarks; for single-silhouette rodents (\code{OFT\_54}), full-timeline \code{cv2.moments} ($\sim 0.15\,\text{s}$ for 14k frames) + 2-state Viterbi DP anchors orientation to locomotion velocity ($100\%$ moving-frame alignment).
+  \item \textbf{Aspect-Preserving Sizing \& Training-Split Auto-Augmentation:} \code{recommend\_input\_size} matches native aspect ratios ($1024\times570 \to 224\times384$). \code{adapt\_augment\_config\_for\_samples} computes circular resultant length $R=|\frac{1}{M}\sum e^{i\theta_m}|$ strictly on the training split: free-roaming arenas ($R<0.65$) keep $\pm180^\circ$ rotation/flips; tethered setups ($R\ge0.65$) disable vertical flips and restrict rotation to $\le40^\circ$ with $0.15$ shift jitter.
+  \item \textbf{Temporal Tracking \& Smoothing (\code{temporal.py}):} \code{link\_pose\_tracks\_hungarian} links detections via velocity-extrapolated Hungarian matching. \code{smooth\_pose\_dataset\_temporal} applies gap-safe One-Euro filtering~\cite{casiez2012oneeuro} ($f_{c,\min}=3.5\,\text{Hz}, \beta=0.08$, reset across gaps $>4$) with optional confidence weighting ($f_{c,\min}$ scaled by $0.4 + 2.8 s^2$ so crisp high-score detections avoid blur) and an opt-in 2-state global Viterbi heading smoother (\code{correct\_pose\_heading\_flips\_viterbi}) resolving multi-frame $180^\circ$ inversions during exploratory locomotion (Section~\ref{sec:temporal_res}).
+\end{itemize}
+
+\subsection{Apple Silicon MPS, CoreML, and CPU Engineering}
+Profiling on Apple M2 yielded three systems rules built into \code{annolid.pose}: (1)~\textbf{MPS backward asymmetry} penalizes depthwise $5\times5$ ($315\,\text{ms/step}$ vs.\ dense $3\times3$ $123\,\text{ms/step}$), solved via dense $3\times3$ \code{RepRes} and \code{\_foreach\_} EMA; (2)~\textbf{hybrid-core P-core pinning} queries \code{sysctl -n hw.perflevel0.physicalcpu} ($4$ P-cores vs.\ 8 P+E) for ONNX Runtime \code{intra\_op\_num\_threads=4}, avoiding E-core OpenMP barrier stalls ($+45\%$ to $+142\%$); and (3)~\textbf{PyTorch CPU \code{channels\_last}} ($+26\%$ to $+48\%$) plus \textbf{calibrated static QDQ INT8} ($1.5\times$--$3.2\times$ CPU speedup on \code{resnet18}/\code{shufflenet\_v2}).
+
+% =====================================================================
+\section{Experimental Setup}
+% =====================================================================
+
+\textbf{Hardware \& Timing Protocol.} All benchmarks ran on an Apple M2 workstation (8 CPU cores: 4P+4E, integrated MPS GPU, CoreML Neural Engine, 16.0\,GB unified RAM), macOS arm64, Python 3.13.3, PyTorch 2.10.0, torchvision 0.25.0, ONNX Runtime 1.24.1, OpenCV 4.13.0, and SciPy 1.17.0. MPS loops synchronize via \code{torch.mps.synchronize()}. To resolve cold-vs-sustained CoreML variance, Section~\ref{sec:systems} reports \textbf{5-repeat mean $\pm$ std} alongside exact \textbf{Preprocess / Forward / Decode (ms)} stage breakdowns.
+
+\textbf{Fair Converged Baselines \& Modern Contenders.} Addressing common pitfalls in baseline comparisons, we evaluate: (1)~\textbf{Fair Converged SLEAP-UNet} (100\,ep single) and \textbf{SLEAP-TopDown-UNet} (80\,ep multi at matched $224\times384$ resolution) equipped with \emph{identical} \code{adapt\_augment\_config\_for\_samples}, validation best-checkpoint restoration, auto-scaled 95th-percentile crop windows, tightened close-contact NMS ($18\,\text{px}$), calibrated peak threshold ($0.10$), and standalone ONNX CPU/CoreML export; and (2)~\textbf{DLC-ResNet50} ($13.27\text{M}$, DeepLabCut~3.0-style ImageNet-pretrained ResNet-50 + stride-4 transposed convs + \code{locref} head, 35\,ep, matched auto-aug and val-best selection).
+
+\textbf{Metrics \& Statistical Rigor.} All models are scored identically via \code{evaluate\_pose\_predictions}: Euclidean \textbf{RMSE}, \textbf{p50}, \textbf{p90}, \textbf{p95}, \textbf{p99} (heavy-tail sensitivity), \textbf{OKS mAP (0.50:0.05:0.95)} and \textbf{AP50} at strict \code{oks\_sigma=0.05} (plus \code{0.10} reference), \textbf{Instance Recall} (preventing survivorship bias), \textbf{KP F1}, \textbf{L/R swap rate}, \textbf{Neg FP}, \textbf{confidence calibration} (Spearman $\rho$ between keypoint score and true error; AUROC for detecting errors $>8\,\text{px}$), 3-seed mean $\pm$ std, and 300-resample paired bootstrap 95\% CIs.
+
+% =====================================================================
+\section{Experimental Results and Controlled Ablations}
+% =====================================================================
+
+\subsection{Upgraded Synthetic Benchmarks (\code{FastPose-v2.1} vs.\ Fair SLEAP)}
+Table~\ref{tab:synth} evaluates \code{FastPose-v2.1} (25\,ep) against fairly converged 60-epoch SLEAP baselines on 128 synthetic frames ($160\times160$, 8\% empty negative frames). Even when SLEAP trains $2.4\times$ longer with matched auto-aug, val-best checkpointing, and calibrated threshold $0.10$, \code{FastPose-v2.1-shufflenet} ($0.50\text{M}$) delivers $8.5\times$ lower RMSE single ($1.38$ vs.\ $11.67\,\text{px}$, $0.881$ vs.\ $0.000$ mAP) and $5.7\times$ higher multi-animal OKS mAP ($0.472$ vs.\ $0.082$; $1.10$ vs.\ $3.44\,\text{px}$ p50; $2.6\%$ vs.\ $20.1\%$ swaps) with $100\%$ recall and $0\%$ negative-frame false positives.
+
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Upgraded Synthetic Benchmark: \code{FastPose-v2.1} (25\,ep, ONNX CPU) vs.\ Fair Converged SLEAP (60\,ep, matched aug/NMS/threshold).} All models achieve $0\%$ negative-frame false positives on the 8\% empty frames.}
+  \label{tab:synth}
+  \scriptsize
+  \setlength{\tabcolsep}{4.0pt}
+  \begin{tabular}{@{}l l r r r r r r r r r r@{}}
+    \toprule
+    \textbf{Scenario} & \textbf{Model (Epochs)} & \textbf{Params} & \textbf{FPS (b1/b8)} & \textbf{RMSE} & \textbf{p50} & \textbf{p95} & \textbf{mAP} & \textbf{AP50} & \textbf{Rec} & \textbf{Swap} & \textbf{NegFP} \\
+    \midrule
+    \tcode{single} & \tcode{SLEAP-UNet} (60ep, Fair) & 1.95M & 52.3$^*$ / 209.7$^\dagger$ & 11.67 & 5.84 & 22.13 & 0.000 & 0.000 & 1.00 & 61.7\% & 0\% \\
+    \tcode{single} & \tcode{FastPose-v2.1-repres} (25ep) & 1.72M & 43.3 / 58.2 & 9.54 & 1.21 & 22.32 & 0.428 & 0.925 & 1.00 & 53.3\% & 0\% \\
+    \tcode{single} & \tcode{FastPose-v2.1-shufflenet} (25ep) & \best{0.50M} & \best{109.7 / 141.8} & \best{1.38} & \best{0.86} & \best{3.07} & \best{0.881} & \best{1.000} & \best{1.00} & \best{0.0\%} & \best{0\%} \\
+    \midrule
+    \tcode{multi}  & \tcode{SLEAP-TopDown} (60ep, Fair) & 3.87M & 56.5$^*$ / 73.3$^\dagger$ & 14.27 & 3.44 & 24.50 & 0.082 & 0.379 & 1.00 & 20.1\% & 0\% \\
+    \tcode{multi}  & \tcode{FastPose-v2.1-repres} (25ep) & 1.81M & 59.6 / 62.8 & 14.60 & 1.31 & 32.32 & 0.238 & 0.586 & 0.97 & 10.0\% & 0\% \\
+    \tcode{multi}  & \tcode{FastPose-v2.1-shufflenet} (25ep) & \best{0.55M} & \best{118.3 / 122.5} & \best{6.58} & \best{1.10} & \best{16.28} & \best{0.472} & \best{0.894} & \best{1.00} & \best{2.6\%} & \best{0\%} \\
+    \bottomrule
+  \end{tabular}\par\vspace{2pt}
+  \begin{minipage}{\textwidth}
+    \raggedright\scriptsize $^*$SLEAP ONNX CPU (4 P-cores) $b=1$ forward FPS ($^\dagger$PyTorch MPS $b=8$ end-to-end FPS). \code{FastPose-v2.1} FPS measured end-to-end on ONNX CPU (4 P-cores).
+  \end{minipage}
+\end{table*}
+
+\subsection{Real-Video Comparison Against Fair Converged SLEAP and \code{DLC-ResNet50}}
+Table~\ref{tab:real_prog}, Figure~\ref{fig:qual}, and Figure~\ref{fig:pareto} compare \code{FastPose-v2.1} against fairly converged SLEAP (80--100\,ep) and pretrained \code{DLC-ResNet50} ($13.3\text{M}$) across all three real recordings.
+
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Real-Video Temporal Holdout Benchmarks Across All Three Laboratory Recordings} ($\sigma=0.05$ OKS; full tail percentiles \code{p95}/\code{p99} and Instance Recall reported to eliminate survivorship bias).}
+  \label{tab:real_prog}
+  \scriptsize
+  \setlength{\tabcolsep}{2.9pt}
+  \begin{tabular}{@{}l l r r r r r r r r r r r@{}}
+    \toprule
+    \textbf{Model (Epochs, Resolution)} & \textbf{Runtime} & \textbf{Params} & \textbf{Train(s)} & \textbf{FPS(b1)} & \textbf{RMSE} & \textbf{p50} & \textbf{p95} & \textbf{p99} & \textbf{mAP} & \textbf{AP50} & \textbf{Rec} & \textbf{Swap} \\
+    \midrule
+    \multicolumn{13}{@{}l}{\sffamily\bfseries\color{annolidtealdark} (a) Human-Annotated Multi-Animal Social Interaction: \tcode{mouse083\_task1\_annotator1} ($1024\times570$, 2 mice, 7kp CalMS21)} \\
+    \midrule
+    \tcode{SLEAP-TopDown} (80ep, Fair, $224\times384$)$^\ddagger$ & PyT MPS & 3.87M & 700.6 & 38.8 & 31.57 & 7.50 & 81.56 & 138.7 & 0.164 & 0.541 & 95.0\% & 5.08\% \\
+    \tcode{FastPose-v1-nano} (30ep, $192\times320$) & PyT MPS & 0.51M & 319.5 & 45.0 & 27.22 & 10.42 & -- & -- & 0.075 & 0.358 & -- & 2.38\% \\
+    \tcode{FastPose-v2-r18} (30ep, $192\times320$) & CoreML & 3.32M & 341.0 & \best{93.3} & 15.17 & 7.46 & 27.26 & 62.8 & 0.238 & 0.729 & 95.0\% & \best{0.00\%} \\
+    \tcode{FastPose-v2.1-r18} (35ep, $224\times384$) & CoreML & 3.32M & 579.3 & 72.8 & 15.69 & 6.47 & 30.59 & 68.8 & 0.335 & 0.790 & \best{95.5\%} & 0.26\% \\
+    \tcode{FastPose-v2.1-r18} (35ep, INT8) & \textbf{CPU INT8} & 3.32M & 579.3 & 31.5 & \best{15.03} & 6.39 & \best{29.25} & \best{68.1} & 0.339 & \best{0.828} & 94.5\% & 0.26\% \\
+    \tcode{FastPose-v2.1-r18} (35ep, Flip-TTA) & PyT MPS & 3.32M & 579.3 & 20.6 & 16.08 & \best{5.96} & -- & -- & \best{0.364} & 0.810 & 95.5\% & 0.52\% \\
+    \midrule
+    \multicolumn{13}{@{}l}{\sffamily\bfseries\color{annolidtealdark} (b) Single-Mouse Open Field: \tcode{OFT\_54} ($192\times192$, 1 mouse, 7kp Viterbi silhouette-derived)} \\
+    \midrule
+    \tcode{SLEAP-UNet} (100ep, Fair) & PyT MPS & 1.95M & 421.4 & 134.1 & 10.72 & 1.47 & 31.19 & 48.7 & 0.558 & 0.850 & 100\% & 8.0\% \\
+    \tcode{DLC-ResNet50} (35ep, pretrained) & PyT MPS & 13.27M & 568.0 & 29.1 & 11.13 & 1.55 & 32.21 & 49.5 & 0.497 & \best{0.874} & 100\% & 8.0\% \\
+    \tcode{FastPose-v2-r18} (30ep, global softmax) & CoreML & 3.18M & 241.1 & 188.5 & 10.68 & 4.28 & -- & -- & 0.001 & 0.005 & 100\% & 9.5\% \\
+    \tcode{FastPose-v2.1-nano} (30ep, local-win) & CoreML & 1.72M & 163.9 & \best{196.0} & 11.42 & 1.27 & -- & -- & 0.588 & 0.822 & 100\% & 9.0\% \\
+    \tcode{FastPose-v2.1-r18} (30ep, local-win) & CoreML & 3.18M & 241.1 & 181.1 & 10.98 & \best{1.04} & \best{31.13} & 49.4 & \best{0.640} & 0.857 & 100\% & 8.5\% \\
+    \tcode{FastPose-v2.1-shufflenet} (25ep) & \textbf{CPU INT8} & \best{0.50M} & \best{167.5} & 140.5 & \best{10.13} & 1.26 & 31.17 & -- & 0.577 & 0.860 & 100\% & \best{7.0\%} \\
+    \midrule
+    \multicolumn{13}{@{}l}{\sffamily\bfseries\color{annolidtealdark} (c) Tethered \emph{Drosophila} Clean Segment (\tcode{0..24000}): \tcode{2019\_06\_26\_fly2} ($280\times230 \to 224\times256$, 5kp 3-tagma)} \\
+    \midrule
+    \tcode{SLEAP-UNet} (100ep, Fair auto-aug) & PyT MPS & 1.95M & 618.8 & 73.5 & 9.81 & 7.72 & 18.12 & \best{23.4} & 0.302 & \best{0.923} & 100\% & n/a \\
+    \tcode{DLC-ResNet50} (35ep, pretrained) & PyT MPS & 13.26M & 704.3 & 31.2 & \best{9.58} & 7.51 & 18.48 & 25.2 & \best{0.331} & 0.922 & 100\% & n/a \\
+    \tcode{FastPose-v2.1-shufflenet} (30ep) & \textbf{CPU INT8} & 0.50M & \best{287.2} & \best{101.4} & 9.91 & 7.65 & -- & -- & 0.298 & 0.918 & 100\% & n/a \\
+    \tcode{FastPose-v2.1-mv3small} (30ep) & \textbf{CPU FP32} & \best{0.27M} & 318.2 & 79.5 & 9.70 & \best{7.44} & \best{17.73} & 24.4 & 0.317 & 0.917 & 100\% & n/a \\
+    \bottomrule
+  \end{tabular}\par\vspace{2pt}
+  \begin{minipage}{\textwidth}
+    \raggedright\scriptsize $^\ddagger$Under a naive 25-ep MSE schedule with \code{th=0.25} and unadapted $\pm180^\circ$ aug, \code{SLEAP} scored $0.000$ OKS mAP on all three datasets due to under-converged peaks dropping below threshold; giving SLEAP fair 80--100\,ep convergence, matched auto-aug, val-best checkpointing, $18\,\text{px}$ NMS, and \code{th=0.10} recovers strong baselines ($0.541$/$0.850$/$0.923$ AP50 at $\sigma=0.05$; at $\sigma=0.10$, SLEAP achieves $0.463$ mAP / $0.856$ AP50 on \code{mouse083} and $0.792$ mAP on \code{OFT\_54}). Cold peak CoreML FPS shown above; see Table~\ref{tab:stage_breakdown} for 5-repeat mean$\pm$std stage profiling.
+  \end{minipage}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.94\textwidth]{fig2_qualitative_sfn.png}
+  \caption{\textbf{Qualitative SFN Holdout Results and Diagnostic Evidence.} \textbf{(a)}~\code{mouse083} close interaction ($f=4329$). \textbf{(b)}~\code{OFT\_54} ($f=11929$): global soft-argmax (red dotted, $5.5\,\text{px}$) pulls all keypoints inward, whereas local-window decoding on identical weights (orange solid, $1.2\,\text{px}$) snaps onto ground truth (green dashed). \textbf{(c)}~\code{fly2} clean holdout ($f=18225$, $0.27\text{M}$ \code{MV3-Small}, $3.0\,\text{px}$). \textbf{(d)}~\code{mouse083} per-keypoint RMSE drop from Round~1 to Round~3. \textbf{(e--f)}~Upstream NDJSON mask drift in \code{fly2} between $f=100$ and $f=42292$ (\code{thorax} $+2.7\times$, \code{head} $-57\%$).}
+  \label{fig:qual}
+\end{figure*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{fig3_progression_pareto.pdf}
+  \caption{\textbf{End-to-End Speed vs.\ Accuracy Pareto Frontiers (Including Fair Converged SLEAP \& \code{DLC-ResNet50}).} \textbf{(a)}~On \code{mouse083}, \code{FastPose-v2.1-r18} dominates fair 80-ep \code{SLEAP-TopDown} ($0.541$ AP50) across both CoreML ($72.8\,\text{FPS}$, $0.790$) and CPU INT8 ($32.9\,\text{FPS}$, $0.828$). \textbf{(b)}~On \code{OFT\_54}, local-window decoding leaps $+0.639$ OKS mAP with zero retraining, surpassing fair 100-ep \code{SLEAP-UNet} ($0.558$) and \code{DLC-ResNet50} ($0.497$).}
+  \label{fig:pareto}
+\end{figure*}
+
+\textbf{Key Takeaways Against Fair Baselines.}
+\begin{itemize}
+  \item \textbf{Multi-Animal \code{mouse083} (Human GT):} Even when \code{SLEAP-TopDown} trains for 80 epochs ($700.6\,\text{s}$) at matched $224\times384$ resolution with tight $18\,\text{px}$ NMS and calibrated thresholds ($0.164$ mAP, $0.541$ AP50, $31.57\,\text{px}$ RMSE), \code{FastPose-v2.1-r18} (35\,ep, $579.3\,\text{s}$) cuts RMSE \textbf{$2.0\times$ ($15.69\,\text{px}$)}, cuts heavy-tail \code{p95} \textbf{$2.7\times$ ($30.59$ vs.\ $81.56\,\text{px}$)}, doubles OKS mAP (\textbf{$0.335$ vs.\ $0.164$}), raises AP50 by \textbf{$+24.9$ to $+28.7$ points}, and cuts L/R swaps \textbf{$19.5\times$ ($0.26\%$ vs.\ $5.08\%$)} at higher instance recall ($95.5\%$).
+  \item \textbf{Single-Animal \code{OFT\_54}:} Fair 100-ep \code{SLEAP-UNet} ($0.558$ mAP, $421\,\text{s}$ train) and $13.3\text{M}$ \code{DLC-ResNet50} ($0.497$ mAP, $568\,\text{s}$ train, $29.1\,\text{FPS}$ MPS) are both surpassed by \code{FastPose-v2.1-r18} ($0.640$ mAP, $1.04\,\text{px}$ p50, $241\,\text{s}$ train) and our $0.50\text{M}$ \code{shufflenet\_v2} ($0.577$ mAP, $10.13\,\text{px}$ RMSE, $168\,\text{s}$ train, $141$--$253\,\text{FPS}$ CPU INT8). Notice all four architectures share a $\sim31\,\text{px}$ \code{p95} tail ($7$--$8.5\%$ swaps), confirming that residual $180^\circ$ flips reflect inherent single-frame top-down silhouette ambiguity.
+  \item \textbf{Tethered \code{fly2} Clean:} Giving SLEAP matched auto-augmentation eliminates its previous collapse ($0.302$ mAP, $9.81\,\text{px}$ RMSE). Our $0.27\text{M}$ \code{FastPose-v2.1-mv3small} ($0.317$ mAP, $9.70\,\text{px}$ RMSE, $79.5\,\text{FPS}$ pure CPU) matches $13.3\text{M}$ \code{DLC-ResNet50} ($0.331$ mAP, $9.58\,\text{px}$, $31.2\,\text{FPS}$ MPS) with \textbf{$49\times$ fewer parameters} and $2.2\times$ faster training.
+\end{itemize}
+
+\subsection{Controlled Ablations, 3-Seed Variance, Close-Contact Stratification \& Sample Efficiency}
+\label{sec:ablations}
+To disentangle the bundled Round~1--3 changes, Table~\ref{tab:ablation} and Figure~\ref{fig:rev5}a report a controlled leave-one-out ablation on \code{mouse083} (fixed \code{resnet18}, $224\times384$, 30\,ep) alongside 3-seed statistics (\code{seeds 42, 123, 777}).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{fig5_revision_ablations_scaling.pdf}
+  \caption{\textbf{Controlled Ablations, Multi-Animal Scaling, Sample Efficiency, and Latency Breakdown.} \textbf{(a)}~Leave-one-out ablation on \code{mouse083} (30\,ep) vs.\ 3-seed mean$\pm$std: local keypoint snap, ImageNet pretraining, and bone-vector loss are the dominant accuracy drivers. \textbf{(b)}~Multi-animal forward scaling ($N=1\to20$): \code{FastPose-v2.1} stays $\mathcal{O}(1)$ while \code{SLEAP-TopDown} degrades linearly ($5.49\times$ CPU / $3.41\times$ MPS speedup at $N=20$). \textbf{(c)}~\code{OFT\_54} sample-efficiency curve ($25$--$280$ labeled frames). \textbf{(d)}~5-repeat end-to-end stage latency breakdown exposing the $5.7$--$9.6\,\text{ms}$ \code{mouse083} OpenCV preprocessing floor.}
+  \label{fig:rev5}
+\end{figure*}
+
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Controlled Leave-One-Out Ablation and 3-Seed Variance on \code{mouse083}} (fixed \code{resnet18}, $224\times384$, 30 epochs unless noted).}
+  \label{tab:ablation}
+  \scriptsize
+  \setlength{\tabcolsep}{4.0pt}
+  \begin{tabular}{@{}l r r r r r r r r r@{}}
+    \toprule
+    \textbf{Configuration (Single Factor Changed)} & \textbf{Train(s)} & \textbf{RMSE} & \textbf{p50} & \textbf{p95} & \textbf{mAP} & \textbf{AP50} & \textbf{Rec} & \textbf{Swap} & \textbf{$\Delta$AP50} \\
+    \midrule
+    \textbf{Full \tcode{FastPose-v2.1-r18} (3-seed mean$\pm$std)} & 619$\pm$64 & 16.11$\pm$0.43 & 6.93$\pm$0.18 & 33.28$\pm$0.76 & 0.274$\pm$0.010 & 0.750$\pm$0.030 & 95.5\% & 0.35\% & -- \\
+    Full \tcode{FastPose-v2.1-r18} (\tcode{seed=42} ref) & 674.7 & 16.58 & 7.08 & 33.78 & 0.275 & 0.721 & 95.5\% & 0.26\% & 0.000 \\
+    \midrule
+    $-$ ImageNet pretraining (\tcode{pretrained=False}) & 489.2 & 50.35 & 11.34 & 65.91 & 0.074 & 0.310 & 88.0\% & 3.69\% & \textbf{$-$0.411} \\
+    $-$ Local keypoint snap (\tcode{use\_kp\_snap=False}, dec.) & -- & 20.65 & 13.56 & 40.16 & 0.016 & 0.086 & 95.5\% & 0.26\% & \textbf{$-$0.635} \\
+    $-$ Bone-vector loss (\tcode{bone\_weight=0.0}) & 538.6 & 17.70 & 7.07 & 40.56 & 0.274 & 0.680 & 95.5\% & 1.05\% & \textbf{$-$0.041} \\
+    $-$ Stride-2 \tcode{p2} FPN (\tcode{kp\_stride=4}, 30\,ep)$^\dagger$ & \best{435.5} & 16.19 & 6.67 & 31.75 & \best{0.338} & \best{0.813} & \best{96.0\%} & 0.78\% & $+0.092^\dagger$ \\
+    $-$ \tcode{SPPF} context (\tcode{use\_sppf=False}, 30\,ep)$^\dagger$ & 508.0 & \best{14.28} & 6.70 & 30.39 & 0.298 & 0.781 & 95.0\% & 0.79\% & $+0.061^\dagger$ \\
+    $-$ Resolution ($192\times320$, 30\,ep) & 430.6 & 15.01 & 7.30 & \best{27.26} & 0.271 & 0.786 & 95.0\% & \best{0.00\%} & $+0.065$ \\
+    $-$ Claim penalty (\tcode{1.0} vs \tcode{0.25}, dec., sparse val) & -- & 16.54 & 7.08 & 33.63 & 0.275 & 0.721 & 95.5\% & 0.26\% & $0.000$ \\
+    $-$ Tight NMS (\tcode{12.0} vs \tcode{6.5 px}, dec., sparse val) & -- & 16.58 & 7.08 & 33.78 & 0.275 & 0.721 & 95.5\% & 0.26\% & $0.000$ \\
+    \bottomrule
+  \end{tabular}\par\vspace{2pt}
+  \begin{minipage}{\textwidth}
+    \raggedright\scriptsize $^\dagger$Honest architectural finding: on pretrained \code{ResNet-18} (which already has a $>200\,\text{px}$ receptive field at \code{layer3}) trained for only 30\,ep on 280 frames, omitting un-pretrained \code{p2} or \code{SPPF} layers converges faster ($436$ vs.\ $675\,\text{s}$) with higher 30-ep AP50, but incurs $3\times$ more L/R swaps ($0.78$--$0.79\%$ vs.\ $0.26\%$).
+  \end{minipage}
+\end{table*}
+
+\textbf{Honest Ablation Insights.} Three components dominate performance: (1)~\textbf{local keypoint snap} ($-0.635$ AP50 when disabled, proving CenterPose offset regression alone is far too coarse); (2)~\textbf{ImageNet pretraining} ($-0.411$ AP50, $+33.8\,\text{px}$ RMSE, $14\times$ more swaps); and (3)~\textbf{bone-vector loss} ($-0.041$ AP50, $+6.8\,\text{px}$ \code{p95}, $4\times$ more swaps). Equally revealing, removing un-pretrained \code{p2} (\code{kp\_stride=4}) or \code{SPPF} on \code{ResNet-18} \emph{accelerated} 30-epoch convergence on 280 frames ($0.813$/$0.781$ AP50 in $35\%$ less training time) at the cost of $3\times$ more L/R swaps ($0.78\%$ vs.\ $0.26\%$); \code{p2}/\code{SPPF} thus trade convergence speed for anatomical chirality stability and become essential on lighter encoders (\code{repres}/\code{shufflenet}) with smaller receptive fields.
+
+\textbf{Close-Contact Stratification (\code{mouse083}).} Stratifying the 100 validation frames by inter-mouse centroid distance cleanly localizes residual failure modes:
+
+\begin{center}
+  \vspace{-2pt}
+  \captionof{table}{\textbf{Stratified \code{mouse083} Performance (\code{FastPose-v2.1-r18}).}}
+  \label{tab:contact_split}
+  \scriptsize
+  \setlength{\tabcolsep}{3.0pt}
+  \begin{tabular}{@{}l r r r r r r@{}}
+    \toprule
+    \textbf{Subset (Frames)} & \textbf{RMSE} & \textbf{p50} & \textbf{mAP} & \textbf{AP50} & \textbf{Rec} & \textbf{Swap} \\
+    \midrule
+    Separated ($\ge 100\,\text{px}$, $n=81$) & \best{11.63} & \best{6.10} & \best{0.391} & \best{0.904} & \best{100\%} & \best{0.00\%} \\
+    Close contact ($<100\,\text{px}$, $n=19$) & 29.42 & 11.01 & 0.091 & 0.270 & 76.3\% & 1.72\% \\
+    \bottomrule
+  \end{tabular}
+  \vspace{2pt}
+\end{center}
+
+All missed instances ($4.5\%$ overall) and nearly all localization errors concentrate in the $19\%$ close-contact frames, whereas separated mice reach $100\%$ recall, $0.904$ AP50, and $0.00\%$ swaps.
+
+\textbf{Sample Efficiency \& Confidence Calibration.} On \code{OFT\_54} (Figure~\ref{fig:rev5}c), pretrained \code{r18} crosses $0.505$ OKS mAP ($1.50\,\text{px}$ p50, $0.800$ AP50) with just \textbf{100 labeled frames}---surpassing 280-frame \code{DLC-ResNet50} ($0.497$)---while scratch \code{repres} needs $200$--$280$ frames to catch up ($0.466 \to 0.531$). Keypoint confidence correlates negatively with true pixel error across all datasets: Spearman $\rho = -0.307$ on \code{mouse083} val ($\rho = -0.556$, $\text{AUROC} = 0.797$ for detecting errors $>8\,\text{px}$ on the dense clip) and $\rho = -0.297$ ($\text{AUROC} = 0.843$) on the \code{OFT\_54} clip, enabling reliable post-hoc outlier filtering.
+
+\subsection{Apple M2 Hardware, Stage Breakdown, $N$-Scaling \& Verified INT8 Analysis}
+\label{sec:systems}
+
+\textbf{Resolving CoreML Variance via 5-Repeat Stage Breakdown.} Table~\ref{tab:stage_breakdown} and Figure~\ref{fig:rev5}d measure \code{Preprocess}, \code{Forward}, and \code{Decode} latency across 5 independent runs (reporting mean $\pm$ std and artifact file sizes). Two findings stand out: (1)~CoreML $b=1$ exhibits high thermal/Neural Engine dispatch variance (\code{OFT\_54 r18}: $88.1 \pm 44.1\,\text{FPS}$; \code{mouse083 r18}: $56.1 \pm 17.7\,\text{FPS}$), explaining why cold single-run CoreML ($181.1\,\text{FPS}$) diverges from sustained sessions ($57.7\,\text{FPS}$), whereas batched $b=8$ ($153.3 \pm 10.1$ / $81.1 \pm 4.8\,\text{FPS}$) and \textbf{ONNX CPU INT8} ($140.5 \pm 5.1\,\text{FPS}$ on \code{OFT\_54 shufflenet}, only \textbf{0.87\,MB}!) are tightly deterministic; and (2)~on $1024\times570$ \code{mouse083} frames, OpenCV RGB letterboxing takes $5.7$--$9.6\,\text{ms}$ ($30$--$36\%$ of end-to-end time), whereas NumPy decoding takes only $0.2$--$1.9\,\text{ms}$.
+
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Unified 5-Repeat End-to-End Stage Latency Breakdown (Apple M2, $b=1$ ms \& $b=1 / b=8$ mean$\pm$std FPS, File Size MB).}}
+  \label{tab:stage_breakdown}
+  \scriptsize
+  \setlength{\tabcolsep}{4.0pt}
+  \begin{tabular}{@{}l l r r r r r r@{}}
+    \toprule
+    \textbf{Dataset / Model} & \textbf{Runtime} & \textbf{Size (MB)} & \textbf{Pre (ms)} & \textbf{Fwd (ms)} & \textbf{Dec (ms)} & \textbf{FPS ($b=1$)} & \textbf{FPS ($b=8$)} \\
+    \midrule
+    \tcode{OFT\_54 shufflenet} (0.50M) & ONNX CPU FP32 (4P) & 2.04 & 1.07 & 7.51 & 0.39 & 113.8 $\pm$ 18.7 & 123.9 $\pm$ 10.9 \\
+    \tcode{OFT\_54 shufflenet} (0.50M) & \textbf{ONNX CPU INT8} & \best{0.87} & 1.11 & \best{5.60} & 0.41 & \best{140.5 $\pm$ 5.1} & \best{161.6 $\pm$ 7.5} \\
+    \tcode{OFT\_54 shufflenet} (0.50M) & ONNX CoreML (40 part.) & 2.04 & 0.93 & 14.55 & 0.42 & 63.4 $\pm$ 6.1 & 124.7 $\pm$ 1.7 \\
+    \tcode{OFT\_54 resnet18} (3.18M)   & PyTorch MPS & 12.22 & 0.90 & 17.66 & 0.45 & 59.9 $\pm$ 23.8 & \best{173.6 $\pm$ 27.7} \\
+    \tcode{OFT\_54 resnet18} (3.18M)   & ONNX CPU INT8 & \best{3.19} & 1.32 & 13.17 & 0.63 & 67.2 $\pm$ 9.2 & 73.5 $\pm$ 15.4 \\
+    \tcode{OFT\_54 resnet18} (3.18M)   & ONNX CoreML (6 part.) & 12.17 & 0.93 & 22.84 & 0.39 & 88.1 $\pm$ 44.1 & 153.3 $\pm$ 10.1 \\
+    \midrule
+    \tcode{mouse083 resnet18} (3.32M)  & PyTorch MPS & 12.76 & 5.71 & 15.21 & 1.14 & 46.7 $\pm$ 8.7 & 55.3 $\pm$ 6.6 \\
+    \tcode{mouse083 resnet18} (3.32M)  & ONNX CPU FP32 (4P) & 12.69 & 10.72 & 98.43 & 2.48 & 9.6 $\pm$ 2.3 & 13.5 $\pm$ 0.9 \\
+    \tcode{mouse083 resnet18} (3.32M)  & ONNX CPU INT8 & \best{3.28} & 9.57 & 20.44 & 1.89 & 31.5 $\pm$ 2.5 & 30.7 $\pm$ 5.3 \\
+    \tcode{mouse083 resnet18} (3.32M)  & \textbf{ONNX CoreML (4 part.)} & 12.69 & 7.29 & \best{11.29} & 1.56 & \best{56.1 $\pm$ 17.7} & \best{81.1 $\pm$ 4.8} \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\textbf{Multi-Animal $\mathcal{O}(1)$ vs.\ $\mathcal{O}(1+N)$ Scaling.} Figure~\ref{fig:rev5}b measures pure forward FPS on $224\times384$ frames as animal count increases ($N \in \{1, 2, 5, 10, 20\}$). At $N=1$--$2$, \code{SLEAP-TopDown} forward speed is comparable ($0.82\times$--$1.05\times$), but for $N \ge 5$, \code{FastPose-v2.1-r18} remains flat ($\sim18\,\text{FPS}$ CPU / $82$--$100\,\text{FPS}$ MPS) while \code{SLEAP-TopDown} collapses linearly to $3.1\,\text{FPS}$ CPU (\textbf{$5.49\times$ slower}) and $23.9\,\text{FPS}$ MPS (\textbf{$3.41\times$ slower}) at $N=20$.
+
+\textbf{Hybrid-Core Thread Pinning \& Graph Fragmentation.} Figure~\ref{fig:hw} and Tables~\ref{tab:threads}--\ref{tab:five_runtime} verify why pure P-core CPU outperforms both MPS and CoreML on compact encoders: CoreML fragments \code{ChannelShuffle} and \code{Hardswish} into 23--40 subgraphs (only 44--76\% of nodes accelerated), whereas dense $3\times3$ \code{resnet18} compiles into just 4--6 partitions (81--97\% accelerated).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{fig4_cpu_mps_hardware.pdf}
+  \caption{\textbf{Apple M2 Hardware Characterization.} \textbf{(a)}~ONNX CPU peaks at 4 P-cores and stalls by 21--37\% on 8 cores (4P+4E). \textbf{(b)}~Unified 5-runtime throughput showing P-core CPU beating MPS \& CoreML on compact encoders. \textbf{(c)}~MPS training step latency ($b=16$) and $4.63\times$ MPS vs.\ CPU training speedup on \code{OFT\_54} ($88.7\,\text{s}$ vs.\ $410.5\,\text{s}$).}
+  \label{fig:hw}
+\end{figure*}
+
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Apple M2 Hybrid-Core CPU Thread Scaling and \code{channels\_last} Layout} (end-to-end \code{b=1 / b=8} FPS).}
+  \label{tab:threads}
+  \scriptsize
+  \setlength{\tabcolsep}{5.5pt}
+  \begin{tabular}{@{}l r r r r r r@{}}
+    \toprule
+    \textbf{Checkpoint (Resolution)} & \textbf{PyTorch NCHW} & \textbf{PyTorch NHWC} & \textbf{ONNX 1 th} & \textbf{ONNX 2 th} & \textbf{ONNX 4 P-cores} & \textbf{ONNX 8 (P+E)} \\
+    \midrule
+    \tcode{mouse083 v2-nano} ($192\times320$) & 39.9 / 34.2 & \best{43.8 / 49.8} & 17.9 / 18.0 & 30.5 / 31.5 & \best{45.9 / 48.3} & 29.4 / 34.7 \\
+    \tcode{mouse083 v2.1-r18} ($224\times384$) & 20.5 / 17.9 & \best{25.8 / 21.1} & 8.0 / 8.1 & 14.3 / 15.0 & \best{22.5 / 23.1} & 16.2 / 18.3 \\
+    \tcode{OFT\_54 v2.1-r18} ($192\times192$) & 45.8 / 41.2 & \best{49.5 / 60.8} & 21.6 / 21.6 & 39.2 / 40.1 & \best{54.3 / 56.4} & 37.9 / 35.3 \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Sequential 5-Runtime CPU vs.\ MPS vs.\ CoreML Matrix} (\code{b=1 / b=8} full-pipeline FPS within one thermal session).}
+  \label{tab:five_runtime}
+  \scriptsize
+  \setlength{\tabcolsep}{3.0pt}
+  \begin{tabular}{@{}l l r r r r r r l@{}}
+    \toprule
+    \textbf{Dataset} & \textbf{Backbone (Params)} & \textbf{CoreML Part.} & \textbf{PyT CPU} & \textbf{ORT FP32} & \textbf{ORT INT8} & \textbf{PyT MPS} & \textbf{CoreML} & \textbf{Best Accuracy (mAP / AP50 / RMSE)} \\
+    \midrule
+    \tcode{OFT\_54} & \tcode{shufflenet\_v2} (0.50M) & 40 (45\%) & 20.3 / 45.6 & \best{119.7} / 71.1 & 91.9 / \best{115.5} & 79.3 / 72.4 & 78.1 / 66.6 & 0.577 / \best{0.860} / \best{10.13\,px} (INT8) \\
+    \tcode{OFT\_54} & \tcode{mv3\_small} (0.27M) & 23 (76\%) & 16.3 / 36.0 & 79.6 / \best{100.7} & \emph{collapsed}$^\dagger$ & 80.1 / 53.9 & 64.2 / 14.4 & 0.482 / 0.820 / 10.70\,px (FP32) \\
+    \tcode{OFT\_54} & \tcode{resnet18} (3.18M) & 6 (81\%) & 37.5 / \best{43.8} & 18.2 / 24.1 & 32.3 / 37.2 & 44.9 / 31.0 & \best{57.7} / 23.5 & \best{0.640} / 0.857 / 10.98\,px \\
+    \midrule
+    \tcode{fly2} clean & \tcode{shufflenet\_v2} (0.50M) & 40 (45\%) & 16.9 / 27.2 & 77.8 / 78.2 & \best{101.4 / 115.1} & 84.1 / 90.2 & 69.0 / 59.3 & 0.298 / \best{0.918} / 9.91\,px (INT8) \\
+    \tcode{fly2} clean & \tcode{mv3\_small} (0.27M) & 23 (76\%) & 13.2 / 26.0 & \best{79.5 / 85.0} & \emph{collapsed}$^\dagger$ & 94.5 / 78.6 & 73.0 / 29.8 & \best{0.317} / 0.917 / \best{9.70\,px} (FP32) \\
+    \midrule
+    \tcode{mouse083} & \tcode{shufflenet\_v2} (0.55M) & 38 (44\%) & 15.0 / 22.0 & 41.6 / 52.5 & \best{58.8 / 73.4} & 64.6 / 53.0 & 54.7 / 32.8 & 0.105 / 0.411 / 19.30\,px (FP32) \\
+    \tcode{mouse083} & \tcode{resnet18} (3.32M) & \best{4 (97\%)} & 23.4 / 22.8 & 13.7 / 15.3 & 27.1 / \best{32.9} & 40.4 / \best{51.6} & \best{56.2} / 31.1 & \best{0.339 / 0.828 / 15.03\,px} (INT8) \\
+    \bottomrule
+  \end{tabular}\par\vspace{2pt}
+  \begin{minipage}{\textwidth}
+    \raggedright\scriptsize $^\dagger$Full-graph QDQ INT8 collapses \tcode{mobilenet\_v3\_small} ($0.000$ mAP); even selective exclusion of \tcode{HardSwish}/\tcode{HardSigmoid} and output heads (\code{exclude\_sensitive\_ops=True}) yields only $0.006$ mAP on \tcode{OFT\_54} and $0.000$ on \tcode{fly2} due to wide per-tensor Squeeze-and-Excite depthwise activation ranges---use FP32 on CPU for \tcode{MV3-Small}.
+  \end{minipage}
+\end{table*}
+
+\textbf{Verified INT8 vs.\ FP32 Threshold Sweep \& Bootstrap CI.} Sweeping \code{center\_threshold} $\in \{0.20, 0.25, 0.30, 0.35, 0.40, 0.45\}$ on \code{mouse083} rules out a simple threshold-shift artifact: FP32 plateaus flat at $0.7903$ AP50 ($95.5\%$ recall, $100\%$ prec, $15.69\,\text{px}$ RMSE) across $0.20$--$0.40$, while INT8 plateaus at $0.8279$ AP50 ($94.5\%$ recall, $100\%$ prec, $15.03\,\text{px}$ RMSE). A 300-resample paired bootstrap yields $\Delta\text{AP50} = +0.0369$ (\textbf{95\% CI $[+0.0140, +0.0712]$}) and $\Delta\text{mAP} = +0.0032$ (\textbf{95\% CI $[-0.0075, +0.0134]$}): INT8 is statistically equivalent to FP32 across strict OKS thresholds while cutting model size $3.9\times$ ($12.69 \to 3.28\,\text{MB}$) and tripling CPU speed.
+
+\subsection{Dense Video Clips, Confidence-Weighted One-Euro \& Domain Limits of Viterbi Heading}
+\label{sec:temporal_res}
+Table~\ref{tab:clips} evaluates \code{FastPose-v2.1-r18} on contiguous unseen clips comparing Raw vs.\ One-Euro vs.\ Bidirectional Viterbi Heading + Confidence-Weighted One-Euro. On solitary exploratory locomotion (\code{OFT\_54}), Viterbi + confidence-weighted One-Euro achieves the lowest RMSE ($7.39 \to 7.11\,\text{px}$), lowest \code{p95}/\code{p99} ($20.97 \to 19.98\,\text{px}$), less median blur than plain One-Euro ($1.29$ vs.\ $1.34\,\text{px}$), and best tracking centroid error ($4.33\,\text{px}$ p50, $0$ ID switches). Conversely, on social \code{mouse083}, \textbf{velocity-anchored Viterbi heading hurts} (RMSE $21.91 \to 57.87\,\text{px}$, swap $1.67\% \to 14.17\%$) because mice frequently back away during social retreats ($\vec{v}\cdot\vec{h} < 0$), causing velocity cues to flip healthy predictions $180^\circ$. Plain gap-safe One-Euro improves \code{mouse083} cleanly (RMSE $21.91 \to 21.27\,\text{px}$, p95 $48.79 \to 46.00\,\text{px}$, swap $1.67\% \to 1.46\%$, ID switches cut $4\times$). Hence \code{viterbi\_heading} defaults \code{False} and is recommended strictly for solitary forward-locomotion assays.
+
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Dense Contiguous Unseen Clip Evaluation (\code{FastPose-v2.1-r18}, Raw vs.\ One-Euro vs.\ Viterbi + Confidence-Weighted One-Euro).}}
+  \label{tab:clips}
+  \scriptsize
+  \setlength{\tabcolsep}{3.6pt}
+  \begin{tabularx}{\textwidth}{@{}l l r r r r r >{\raggedright\arraybackslash}X@{}}
+    \toprule
+    \textbf{Unseen Clip} & \textbf{Temporal Filter} & \textbf{RMSE} & \textbf{p50} & \textbf{p95} & \textbf{mAP} & \textbf{Swap} & \textbf{Tracking CSV Eval} \\
+    \midrule
+    \tcode{OFT\_54} (\tcode{11000..11199}, 200f) & Raw & 7.39 & \best{1.20} & 20.97 & \best{0.620} & 6.50\% & Centroid RMSE $4.48$, p50 $4.42$, \best{0 ID sw.}, rec 1.00 \\
+    \tcode{OFT\_54} (171.4\,FPS MPS) & One-Euro (v2.1) & 7.30 & 1.34 & 20.25 & 0.580 & \best{6.25\%} & Centroid RMSE $4.93$, p50 $4.36$, \best{0 ID sw.}, rec 1.00 \\
+    \tcode{OFT\_54} & \textbf{Viterbi + Conf-OE} & \best{7.11} & 1.29 & \best{19.98} & 0.592 & \best{6.25\%} & \best{Centroid RMSE $4.45$, p50 $4.33$}, \best{0 ID sw.} \\
+    \midrule
+    \tcode{mouse083} (\tcode{3700..3849}, 150f) & Raw & 21.91 & 6.96 & 48.79 & \best{0.279} & 1.67\% & Centroid RMSE $15.72$, ID sw.\ $8$, rec $0.80$ \\
+    \tcode{mouse083} (57.3\,FPS MPS) & \textbf{One-Euro (v2.1)} & \best{21.27} & \best{6.84} & \best{46.00} & 0.275 & \best{1.46\%} & \best{Centroid RMSE $15.16$, ID sw.\ $2$ ($4\times$ drop)} \\
+    \tcode{mouse083} & Viterbi + Conf-OE & 57.87 & 7.67 & 139.9 & 0.231 & 14.17\% & \emph{Degrades on social backward retreats (keep OFF)} \\
+    \midrule
+    \tcode{fly2} (\tcode{19000..19149}, 150f) & Raw $\to$ One-Euro & \best{11.06} & 7.6 & -- & \best{0.167} & n/a & Centroid RMSE $14.02 \to 13.94$, \best{0 ID sw.}, rec 1.00 \\
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+\subsection{Data-Quality Case Study: Upstream Mask Drift in \code{fly2}}
+All models plateaued at $15.7$--$17.0\,\text{px}$ RMSE on \code{fly2}'s full temporal holdout (\code{33834..44999}). Auditing NDJSON masks against frame pixel intensities (Table~\ref{tab:fly_drift} and Figure~\ref{fig:qual}e--f) exposed progressive upstream segmentation-tracker drift (\code{thorax} $+2.7\times$, \code{head} $-57\%$ to $-64\%$). Evaluating on the clean segment (\code{0..24000}) recovered $9.70\,\text{px}$ RMSE and $0.917$ AP50 at $0.27\text{M}$ parameters.
+
+\begin{center}
+  \vspace{-2pt}
+  \captionof{table}{\textbf{Upstream NDJSON Mask Drift in \code{2019\_06\_26\_fly2}.}}
+  \label{tab:fly_drift}
+  \scriptsize
+  \setlength{\tabcolsep}{3.0pt}
+  \begin{tabular}{@{}r l l r r@{}}
+    \toprule
+    \textbf{Frame} & \textbf{\tcode{head} ($\text{px}^2$, ctr)} & \textbf{\tcode{thorax} ($\text{px}^2$, ctr)} & \textbf{\tcode{abdom.}} & \textbf{Head $I$} \\
+    \midrule
+    100    & 2,600 @ (193,58) & 3,968 @ (134,55) & 6,506 & 143 \\
+    10,000 & 3,106 @ (207,71) & 4,606 @ (131,61) & 6,617 & 145 \\
+    20,000 & 2,268 @ (198,68) & 6,008 @ (144,80) & 6,042 & 140 \\
+    30,000 & 1,102 @ (181,42) & 6,359 @ (165,78) & 6,151 & 176 \\
+    42,292 & 1,106 @ (182,47) & \best{10,584 ($+2.7\times$)} & 5,958 & 161 \\
+    \bottomrule
+  \end{tabular}
+  \vspace{2pt}
+\end{center}
+
+% =====================================================================
+\section{Deployment Guide \& Reproducibility}
+% =====================================================================
+
+Table~\ref{tab:deploy} maps practical lab constraints to verified \code{FastPose-v2.1} configurations (always train on MPS/CUDA for $4.63\times$ speedup: $88.7\,\text{s}$ vs.\ $410.5\,\text{s}$ on \code{OFT\_54} \code{shufflenet\_v2}):
+
+\begin{center}
+  \vspace{-2pt}
+  \captionof{table}{\textbf{Recommended \code{FastPose-v2.1} Deployment Matrix (Apple M2).}}
+  \label{tab:deploy}
+  \scriptsize
+  \setlength{\tabcolsep}{2.6pt}
+  \begin{tabularx}{\columnwidth}{@{}>{\raggedright\arraybackslash}X l l r@{}}
+    \toprule
+    \textbf{Lab Scenario} & \textbf{Backbone} & \textbf{Runtime} & \textbf{FPS} \\
+    \midrule
+    Single animal, CPU laptop & \tcode{shufflenet\_v2} & ORT CPU INT8 (0.9\,MB) & \best{141--162} \\
+    Insect / tiny ROI, CPU & \tcode{mv3\_small} & ORT CPU FP32 (no INT8) & \best{80--101} \\
+    Multi-animal, Apple Silicon & \tcode{resnet18} & CoreML ($b=8$) / MPS & \best{55--81} \\
+    Multi-animal, CPU-only & \tcode{resnet18} & ORT CPU INT8 (3.3\,MB) & \best{31--33} \\
+    Offline scratch (no weights) & \tcode{repres} & CoreML / MPS & \best{93--196} \\
+    \bottomrule
+  \end{tabularx}
+  \vspace{2pt}
+\end{center}
+
+\noindent\begin{minipage}{\columnwidth}
+\begin{lstlisting}[language=bash]
+# 1. Train FastPose v2.1 (MPS/CUDA: 4.6x faster)
+annolid-run train fast_pose \
+  --data dataset/ --output run_dir/ \
+  --backbone resnet18 --pretrained \
+  --input-size 224x384 --epochs 35 --batch 16 \
+  --device mps
+
+# 2. Video inference + Hungarian + One-Euro
+annolid-run predict fast_pose \
+  --weights run_dir/best.onnx --input video.mp4 \
+  --out preds/ --backend onnx --temporal-smooth
+
+# 3. Direct video benchmark (temporal split)
+annolid-run benchmark-pose \
+  --video video.mp4 --tracking-csv track.csv \
+  --output-dir bench/ --input-size auto \
+  --device mps
+\end{lstlisting}
+\end{minipage}
+
+% =====================================================================
+\needspace{5\baselineskip}
+\section{Limitations, Threats to Validity, and Future Work}
+\label{sec:limits}
+% =====================================================================
+
+\begin{enumerate}
+  \item \textbf{Within-video splits \& pseudo-GT scope:} Only \code{mouse083} uses human anatomical keypoints (CalMS21); \code{OFT\_54} and \code{fly2} derive pose targets from silhouettes/part-masks, and all real evaluations test future frames from the same recording. Evaluating cross-video / unseen-subject generalization (e.g., full CalMS21 test mice, DLC TriMouse, and SuperAnimal zero-shot baselines) is our top priority for future work.
+  \item \textbf{Close-contact recall \& appearance re-ID (\code{mouse083}):} Stratified evaluation (Table~\ref{tab:contact_split}) confirms that close social contact ($<100\,\text{px}$) drops recall to $76.3\%$ and induces 2 ID switches in 150 frames. Adding short-gap interpolation and coat-appearance embeddings (resident vs.\ intruder) will close these contact errors.
+  \item \textbf{Heavy-tail $180^\circ$ flips \& semi-supervised video priors:} Single-frame detectors still exhibit $7$--$8.5\%$ flips on low-contrast top-down silhouettes (\code{OFT\_54} \code{p95} $\approx 31\,\text{px}$). Incorporating semi-supervised unlabeled video consistency and unimodal training losses~\cite{biderman2024lightningpose} plus confidence-weighted RTS/EKS smoothing is a natural next step.
+  \item \textbf{Quantization \& cross-vendor hardware:} Even selective QDQ INT8 failed on \code{MobileNetV3-Small} ($0.006$ mAP); quantization-aware training (QAT) is needed for SE/Hardswish encoders. All hardware claims are scoped to Apple Silicon M2; NVIDIA CUDA/TensorRT and x86 AVX-512/VNNI profiling remains future work.
+\end{enumerate}
+
+% =====================================================================
+{\interlinepenalty=10000
+\begin{thebibliography}{16}
+\footnotesize
+\setlength{\itemsep}{1.2pt}
+\bibitem{pereira2022sleap}
+T.~D.~Pereira et al., ``SLEAP: A deep learning system for multi-animal pose tracking,'' \emph{Nature Methods}, vol.~19, no.~4, pp.~486--495, 2022.
+\bibitem{mathis2018deeplabcut}
+A.~Mathis et al., ``DeepLabCut: markerless pose estimation of user-defined body parts with deep learning,'' \emph{Nature Neuroscience}, vol.~21, no.~9, pp.~1281--1289, 2018.
+\bibitem{nibali2018dsnt}
+A.~Nibali et al., ``Numerical coordinate regression with convolutional neural networks (DSNT),'' \emph{arXiv:1801.07372}, 2018.
+\bibitem{li2022simcc}
+Y.~Li et al., ``SimCC: A simple coordinate classification perspective for human pose estimation,'' in \emph{ECCV}, 2022.
+\bibitem{he2016resnet}
+K.~He et al., ``Deep residual learning for image recognition,'' in \emph{CVPR}, 2016.
+\bibitem{ma2018shufflenetv2}
+N.~Ma et al., ``ShuffleNet V2: Practical guidelines for efficient CNN architecture design,'' in \emph{ECCV}, 2018.
+\bibitem{howard2019mobilenetv3}
+A.~Howard et al., ``Searching for MobileNetV3,'' in \emph{ICCV}, 2019.
+\bibitem{ding2021repvgg}
+X.~Ding et al., ``RepVGG: Making VGG-style ConvNets great again,'' in \emph{CVPR}, 2021.
+\bibitem{zhou2019centernet}
+X.~Zhou, D.~Wang, and P.~Kr\"ahenb\"uhl, ``Objects as points,'' \emph{arXiv:1904.07850}, 2019.
+\bibitem{casiez2012oneeuro}
+G.~Casiez, N.~Roussel, and D.~Vogel, ``1\texteuro{} Filter: A simple speed-based low-pass filter for noisy input in interactive systems,'' in \emph{CHI}, 2012.
+\bibitem{sun2021calms21}
+J.~J.~Sun et al., ``The multi-agent behavior dataset: Mouse dyadic social interactions (CalMS21),'' in \emph{NeurIPS Datasets and Benchmarks}, 2021.
+\bibitem{lauer2022madlc}
+J.~Lauer et al., ``Multi-animal pose estimation, identification and tracking with DeepLabCut,'' \emph{Nature Methods}, vol.~19, no.~4, pp.~496--504, 2022.
+\bibitem{ye2024superanimal}
+S.~Ye et al., ``SuperAnimal pretrained pose estimation models for behavioral analysis,'' \emph{Nature Communications}, vol.~15, 2024.
+\bibitem{jiang2023rtmpose}
+T.~Jiang et al., ``RTMPose: Real-time multi-person pose estimation based on MMPose,'' \emph{arXiv:2303.07399}, 2023.
+\bibitem{biderman2024lightningpose}
+D.~Biderman et al., ``Lightning Pose: improved animal pose estimation via semi-supervised learning, Bayesian ensembling and cloud-native open-source tools,'' \emph{Nature Methods}, vol.~21, pp.~1316--1328, 2024.
+\bibitem{maji2022yolopose}
+D.~Maji et al., ``YOLO-Pose: Enhancing YOLO for multi person pose estimation using object keypoint similarity loss,'' in \emph{CVPRW}, 2022.
+\end{thebibliography}}
+
+\end{document}
