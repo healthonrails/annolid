@@ -134,8 +134,8 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.setPixelRatio((DATASET_CAPTURE || IS_SOFTWARE_WEBGL) ? 1 : Math.min(window.devicePixelRatio, 2));
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0xd5d4cf);
-scene.fog = new THREE.FogExp2(0xd5d4cf, 0.0042);
+scene.background = new THREE.Color(0xd6d5d0);
+scene.fog = new THREE.FogExp2(0xd6d5d0, 0.0020);
 
 const camera = new THREE.PerspectiveCamera(34, innerWidth / innerHeight, 0.03, 500);
 const cameraBasePosition = new THREE.Vector3(8.4, 5.4, 22.5);
@@ -158,7 +158,7 @@ const pmremGenerator = new THREE.PMREMGenerator(renderer);
 pmremGenerator.compileEquirectangularShader();
 const roomEnvironment = new RoomEnvironment();
 scene.environment = pmremGenerator.fromScene(roomEnvironment).texture;
-scene.environmentIntensity = 0.58;
+scene.environmentIntensity = 0.46;
 roomEnvironment.dispose();
 pmremGenerator.dispose();
 
@@ -181,7 +181,7 @@ const {
   labFloorAlbedoMap,
   labFloorRoughnessMap,
   labFloorNormalMap,
-  homeCageBeddingMaps,
+  getHomeCageBeddingMaps,
   urineSpotTexture,
   shadowSmudgeTexture,
   fleshMatBase,
@@ -221,21 +221,21 @@ function createContactShadow() {
   const ctx = c.getContext('2d');
   ctx.save();
   ctx.translate(64, 64);
-  ctx.scale(0.64, 1.0);
-  const core = ctx.createRadialGradient(0, 6, 3, 0, 2, 50);
-  core.addColorStop(0.0, 'rgba(18,15,12,0.44)');
-  core.addColorStop(0.38, 'rgba(20,17,14,0.26)');
-  core.addColorStop(0.72, 'rgba(22,19,16,0.09)');
-  core.addColorStop(1.0, 'rgba(22,19,16,0)');
+  ctx.scale(0.62, 1.0);
+  const core = ctx.createRadialGradient(0, 5, 3, 0, 2, 52);
+  core.addColorStop(0.0, 'rgba(14,12,10,0.48)');
+  core.addColorStop(0.36, 'rgba(16,14,12,0.28)');
+  core.addColorStop(0.70, 'rgba(18,16,14,0.10)');
+  core.addColorStop(1.0, 'rgba(18,16,14,0)');
   ctx.fillStyle = core;
   ctx.fillRect(-96, -64, 192, 128);
   ctx.restore();
   const tex = new THREE.CanvasTexture(c);
-  const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.92, depthWrite: false, depthTest: true });
-  const geo = new THREE.PlaneGeometry(4.0, 5.6);
+  const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.94, depthWrite: false, depthTest: true });
+  const geo = new THREE.PlaneGeometry(3.8, 5.4);
   const mesh = new THREE.Mesh(geo, mat);
   mesh.rotation.x = -Math.PI / 2;
-  mesh.position.y = 0.018;
+  mesh.position.y = 0.016;
   mesh.renderOrder = 5;
   return mesh;
 }
@@ -1048,8 +1048,12 @@ class ExpertMouse {
 
     // ═══ APPLY GLSL SHADERS ═══
     applySkinShaderStack(this.fleshMat, 0.52);
-    this.surfaceMat = createCoatMaterial(furColor, skinColor, density, params);
     this.bodyMat = createCoatMaterial(furColor, skinColor, density, params);
+    // Reuse the subject's procedural coat albedo canvas map on surfaceMat so each
+    // mouse generates 1 albedo map instead of 2 while keeping exact per-subject disposal.
+    this.surfaceMat = createCoatMaterial(furColor, skinColor, density, params, {
+      reuseMap: this.bodyMat.map,
+    });
     this.mesh.userData.ownedMaterials.push(this.surfaceMat, this.bodyMat);
     for (const coatMat of [this.surfaceMat, this.bodyMat]) {
       if (params.enableContactAO !== false) {
@@ -1117,7 +1121,7 @@ class ExpertMouse {
     this.rig.add(neckMesh);
     const cervicalCore = new THREE.Mesh(cervicalCoreGeo, this.surfaceMat);
     cervicalCore.name = 'cervical-solid-core';
-    cervicalCore.castShadow = false;
+    cervicalCore.castShadow = true;
     // Prevent bodyMesh self-shadowing from drawing a sharp dark seam line across the
     // shoulder-to-neck intersection on pale and hairless coats.
     cervicalCore.receiveShadow = false;
@@ -1161,6 +1165,7 @@ class ExpertMouse {
       );
       const bfInst = new THREE.InstancedMesh(bfGeo, bfMat, bellyFurCount);
       const bDummy = new THREE.Object3D();
+      const bUp = new THREE.Vector3(0, 1, 0);
       const bNrm = new THREE.Vector3();
       for (let i = 0; i < bellyFurCount; i++) {
         const flank = appearanceRandom() < 0.42;
@@ -1173,7 +1178,7 @@ class ExpertMouse {
         const y = flank ? (-0.06 + (appearanceRandom() - 0.5) * 0.30) : (-0.18 + (appearanceRandom() - 0.5) * 0.22);
         bDummy.position.set(x, y, z);
         bNrm.set(x, y * 1.35 - 0.06, z).normalize();
-        bDummy.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), bNrm);
+        bDummy.quaternion.setFromUnitVectors(bUp, bNrm);
         const s = 0.65 + appearanceRandom() * 0.45;
         bDummy.scale.set(s, s, s);
         bDummy.updateMatrix();
@@ -1194,9 +1199,9 @@ class ExpertMouse {
     this.head.name = 'cranium-and-muzzle';
     this.head.position.set(0, 0.14 * chonk, PROP.bodyLength * 0.20);
     this.headCenterOffset = this.head.position.clone();
-    // The head overlaps the cervical volume; casting or receiving self-shadows
-    // across that intersection creates an artificial dark crescent behind the ear.
-    this.head.castShadow = false;
+    // Cast shadow onto the arena floor so the ears connect seamlessly to the skull
+    // shadow, while keeping head/cervicalCore receiveShadow=false to avoid neck-seam shadows.
+    this.head.castShadow = true;
     this.head.receiveShadow = false;
     this.headGroup.add(this.head);
     this.headFur = generateMultiLayerFur(deformHead, density, furColor, true, params);
@@ -1209,13 +1214,12 @@ class ExpertMouse {
     applySkinShaderStack(noseMat, 0.45);
     noseMat.map = noseAlbedoMap;
     noseMat.normalMap = noseNormalMap;
-    noseMat.normalScale = new THREE.Vector2(0.30, 0.30);
+    noseMat.normalScale = new THREE.Vector2(0.28, 0.28);
     noseMat.roughnessMap = noseRoughnessMap;
-    noseMat.roughness = 0.40;
-    noseMat.transmission = 0.10;
-    noseMat.thickness = 0.12;
-    noseMat.clearcoat = 0.32;
-    noseMat.clearcoatRoughness = 0.22;
+    noseMat.roughness = 0.50;
+    noseMat.transmission = 0.0;
+    noseMat.clearcoat = 0.24;
+    noseMat.clearcoatRoughness = 0.28;
     // Heart-shaped rhinarium with median philtrum cleft and comma-shaped alar wings
     const rhinariumGeo = new THREE.SphereGeometry(0.135, 28, 28);
     deform(rhinariumGeo, (v) => {
@@ -1230,7 +1234,7 @@ class ExpertMouse {
       if (nDist < 0.052 && v.z > 0.008) v.z += (0.052 - nDist) * 0.30;
     });
     this.snoutTip = new THREE.Mesh(rhinariumGeo, noseMat);
-    this.noseBaseScale = new THREE.Vector3(0.64, 0.52, 0.48);
+    this.noseBaseScale = new THREE.Vector3(0.58, 0.46, 0.44);
     this.snoutTip.scale.set(
       this.noseBaseScale.x,
       this.noseBaseScale.y,
@@ -1239,8 +1243,8 @@ class ExpertMouse {
     this.head.add(this.snoutTip);
     // Subtle satin moist sheen on the rhinarium apex (not a glossy blister)
     const moistMat = noseMat.clone();
-    moistMat.roughness = 0.24; moistMat.clearcoat = 0.44;
-    moistMat.clearcoatRoughness = 0.16; moistMat.transmission = 0.04;
+    moistMat.roughness = 0.34; moistMat.clearcoat = 0.36;
+    moistMat.clearcoatRoughness = 0.22; moistMat.transmission = 0.0;
     const moistTip = new THREE.Mesh(new THREE.SphereGeometry(0.044, 14, 14), moistMat);
     moistTip.scale.set(0.92, 0.60, 0.40);
     moistTip.position.set(0, 0.010, 0.046);
@@ -1259,7 +1263,7 @@ class ExpertMouse {
     nR.position.set(-0.032, 0.000, 0.064); this.snoutTip.add(nR);
     // Delicate flush narial rims
     const rimMoistMat = noseMat.clone();
-    rimMoistMat.roughness = 0.26; rimMoistMat.clearcoat = 0.46;
+    rimMoistMat.roughness = 0.34; rimMoistMat.clearcoat = 0.34; rimMoistMat.transmission = 0.0;
     for (const s of [1, -1]) {
       const rim = new THREE.Mesh(new THREE.TorusGeometry(0.011, 0.0022, 8, 12), rimMoistMat);
       rim.position.set(s * 0.032, 0.001, 0.061);
@@ -1289,47 +1293,48 @@ class ExpertMouse {
     this.head.add(this.mouthGroup);
 
     const oralCavityMat = new THREE.MeshStandardMaterial({
-      color: skinHSL.l > 0.5 ? 0x9c626a : 0x261216,
-      roughness: 0.88,
+      color: skinHSL.l > 0.5 ? 0x8e5960 : 0x221014,
+      roughness: 0.90,
       metalness: 0.0,
     });
-    const oralCavityGeo = new THREE.SphereGeometry(0.032, 12, 10);
+    const oralCavityGeo = new THREE.SphereGeometry(0.030, 12, 10);
     this.mouth = new THREE.Mesh(oralCavityGeo, oralCavityMat);
     this.mouth.name = 'oral-cleft-recess';
-    this.mouth.scale.set(1.00, 0.42, 0.30);
+    this.mouth.scale.set(0.96, 0.38, 0.28);
     this.mouth.position.set(0, -0.005, -0.013);
     this.mouth.castShadow = false;
     this.mouthGroup.add(this.mouth);
 
     // Subtle median philtrum shadow crease linking rhinarium to the split upper lip
     const philtrumCreaseMat = new THREE.MeshStandardMaterial({
-      color: skinHSL.l > 0.5 ? 0xcab0b0 : 0x20181a,
-      roughness: 0.88,
+      color: skinHSL.l > 0.5 ? 0xc2a8a8 : 0x20181a,
+      roughness: 0.90,
       metalness: 0.0,
       transparent: true,
-      opacity: 0.34,
+      opacity: 0.26,
     });
     const philtrumCrease = new THREE.Mesh(
-      new THREE.CapsuleGeometry(0.0024, 0.038, 4, 6),
+      new THREE.CapsuleGeometry(0.0022, 0.036, 4, 6),
       philtrumCreaseMat
     );
     philtrumCrease.name = 'philtrum-sulcus';
-    philtrumCrease.position.set(0, 0.032, 0.001);
+    philtrumCrease.position.set(0, 0.030, 0.000);
     this.mouthGroup.add(philtrumCrease);
 
-    // Soft mucosal lip tint matched closely to strain nose/skin tone (standard
-    // material avoids spawning extra transmission passes for 2-mm lip rims).
+    // Soft mucosal lip tint blended organically toward surrounding muzzle coat/skin
     const labialSkinMat = new THREE.MeshStandardMaterial({
-      color: noseMat.color.clone().lerp(new THREE.Color(skinColor), 0.30),
-      roughness: 0.52,
+      color: noseMat.color.clone()
+        .lerp(new THREE.Color(skinColor), 0.32)
+        .lerp(new THREE.Color(furColor), skinHSL.l > 0.5 ? 0.16 : 0.38),
+      roughness: 0.68,
       metalness: 0.0,
-      envMapIntensity: 0.45,
+      envMapIntensity: 0.28,
     });
 
     // Split rodent upper lip: smooth furred bilateral pads tucked seamlessly
     // into the muzzle with soft inverted-Y mucosal edges hugging the incisors.
     const upperLipGeo = new THREE.SphereGeometry(0.028, 10, 10);
-    const upperLipRimGeo = new THREE.CapsuleGeometry(0.0045, 0.032, 4, 6);
+    const upperLipRimGeo = new THREE.CapsuleGeometry(0.0036, 0.028, 4, 6);
     this.upperLips = [1, -1].map(s => {
       const upperLip = new THREE.Mesh(upperLipGeo, this.surfaceMat);
       upperLip.name = s > 0 ? 'left-upper-lip-lobe' : 'right-upper-lip-lobe';
@@ -1342,9 +1347,9 @@ class ExpertMouse {
 
       const lipRim = new THREE.Mesh(upperLipRimGeo, labialSkinMat);
       lipRim.name = s > 0 ? 'left-upper-lip-margin' : 'right-upper-lip-margin';
-      lipRim.position.set(s * 0.020, 0.008, 0.001);
+      lipRim.position.set(s * 0.019, 0.007, 0.000);
       lipRim.rotation.z = s * (Math.PI * 0.5 - 0.48);
-      lipRim.scale.set(0.86, 1.0, 0.62);
+      lipRim.scale.set(0.84, 1.0, 0.56);
       lipRim.castShadow = false;
       this.mouthGroup.add(lipRim);
       return upperLip;
@@ -1411,13 +1416,13 @@ class ExpertMouse {
     chinCushion.castShadow = false;
     this.lowerLip.add(chinCushion);
     const lowerLipEdge = new THREE.Mesh(
-      new THREE.CapsuleGeometry(0.0078, 0.024, 4, 8),
+      new THREE.CapsuleGeometry(0.0062, 0.021, 4, 8),
       labialSkinMat
     );
     lowerLipEdge.name = 'mucosal-lower-lip';
     lowerLipEdge.rotation.z = Math.PI / 2;
-    lowerLipEdge.scale.set(0.88, 1.0, 0.64);
-    lowerLipEdge.position.set(0, 0.003, 0.004);
+    lowerLipEdge.scale.set(0.84, 1.0, 0.56);
+    lowerLipEdge.position.set(0, 0.003, 0.002);
     lowerLipEdge.castShadow = false;
     this.lowerLip.add(lowerLipEdge);
     this.mouthGroup.add(this.lowerLip);
@@ -1436,44 +1441,57 @@ class ExpertMouse {
     this.head.add(this.supraorbitalR);
     this.placeHeadFeatures();
 
-    // EARS (with asymmetry) — rounded mouse pinnae integrated into the skull fur.
+    // EARS (with asymmetry) — rounded translucent mouse pinnae integrated into skull fur.
+    // Driven by linear-HDR subsurface scattering rather than glass transmission > 0.
+    const isPaleEar = (strain.earInnerTransmission ?? 0.35) > 0.34;
     const earOuterMat = this.fleshMat.clone();
     earOuterMat.color.set(strain.earOuterColor ?? skinColor);
     earOuterMat.color.lerp(new THREE.Color(skinColor), strain.earSkinBlend ?? 0.48);
-    earOuterMat.transmission = strain.earOuterTransmission ?? 0.38;
-    earOuterMat.ior = 1.38;
-    earOuterMat.thickness = 0.035;
-    earOuterMat.roughness = strain.earOuterRoughness ?? 0.56;
+    earOuterMat.transmission = 0.0;
+    earOuterMat.roughness = Math.min(0.88, (strain.earOuterRoughness ?? 0.56) + 0.08);
     earOuterMat.map = earAlbedoMap;
     earOuterMat.roughnessMap = earRoughnessMap;
     earOuterMat.normalMap = earNormalMap;
     earOuterMat.normalScale = new THREE.Vector2(0.18, 0.16);
-    earOuterMat.clearcoat = 0.025;
-    earOuterMat.clearcoatRoughness = 0.42;
-    earOuterMat.sheen = 0.16;
+    earOuterMat.clearcoat = 0.02;
+    earOuterMat.clearcoatRoughness = 0.48;
+    earOuterMat.sheen = 0.18;
     earOuterMat.sheenColor = new THREE.Color(strain.earSheenColor ?? 0xd0b5a8);
     earOuterMat.side = THREE.DoubleSide;
-    earOuterMat.attenuationColor = new THREE.Color(strain.earAttenuationColor ?? 0xd89a8a);
-    earOuterMat.attenuationDistance = strain.earAttenuationDistance ?? 0.18;
+    if (params.enableSSS !== false) {
+      annolidShaders.applySSSShader(earOuterMat, {
+        scatterColor: isPaleEar ? [0.98, 0.44, 0.40] : [0.68, 0.30, 0.28],
+        thickness: (params.sssThickness ?? 0.45) * (isPaleEar ? 1.15 : 0.65),
+        distortion: 0.28,
+        wrap: params.sssWrap ?? 0.50,
+        backlight: (params.sssBacklight ?? 0.60) * (isPaleEar ? 1.25 : 0.72),
+      });
+    }
     const earInnerMat = this.fleshMat.clone();
     earInnerMat.color.set(strain.earInnerColor ?? strain.earOuterColor ?? skinColor);
     earInnerMat.color.lerp(new THREE.Color(skinColor), strain.earInnerSkinBlend ?? 0.30);
     earInnerMat.color.offsetHSL(0.0, strain.earInnerSatOffset ?? 0.035, strain.earInnerLightOffset ?? 0.015);
-    earInnerMat.transmission = strain.earInnerTransmission ?? 0.42;
-    earInnerMat.ior = 1.38;
-    earInnerMat.thickness = 0.015;
-    earInnerMat.roughness = 0.58;
+    earInnerMat.transmission = 0.0;
+    earInnerMat.roughness = 0.86;
+    earInnerMat.envMapIntensity = 0.24;
     earInnerMat.map = earAlbedoMap;
     earInnerMat.roughnessMap = earRoughnessMap;
     earInnerMat.normalMap = earNormalMap;
-    earInnerMat.normalScale = new THREE.Vector2(0.23, 0.20);
-    earInnerMat.clearcoat = 0.025;
-    earInnerMat.clearcoatRoughness = 0.40;
+    earInnerMat.normalScale = new THREE.Vector2(0.20, 0.18);
+    earInnerMat.clearcoat = 0.0;
+    earInnerMat.clearcoatRoughness = 0.56;
     earInnerMat.sheen = 0.22;
     earInnerMat.sheenColor = new THREE.Color(strain.earSheenColor ?? 0xffdfc8);
     earInnerMat.side = THREE.DoubleSide;
-    earInnerMat.attenuationColor = new THREE.Color(strain.earAttenuationColor ?? 0xd89a8a);
-    earInnerMat.attenuationDistance = strain.earAttenuationDistance ?? 0.16;
+    if (params.enableSSS !== false) {
+      annolidShaders.applySSSShader(earInnerMat, {
+        scatterColor: isPaleEar ? [1.0, 0.42, 0.38] : [0.74, 0.32, 0.30],
+        thickness: (params.sssThickness ?? 0.45) * (isPaleEar ? 1.25 : 0.78),
+        distortion: 0.30,
+        wrap: params.sssWrap ?? 0.52,
+        backlight: (params.sssBacklight ?? 0.60) * (isPaleEar ? 1.38 : 0.85),
+      });
+    }
 
     const earL = buildMouseEar({
       sideSign: 1,
@@ -1532,22 +1550,21 @@ class ExpertMouse {
     const eyeHsl = {};
     subjectEyeMat.color.getHSL(eyeHsl);
     if (strain.isAlbinoEye || eyeHsl.l > 0.14) {
-      // Authentic BALB/c & Nude albino eye: translucent rose-ruby retinal pupil core
-      // framed by deeper vascular garnet-claret limbus + clean wet corneal gloss.
+      // Authentic BALB/c & Nude albino eye: deep translucent ruby-garnet retinal core
+      // without transmission > 0 (eliminates white refraction stripe & double render pass).
       subjectEyeMat.color.setHex(0xffffff);
       subjectEyeMat.map = albinoEyeIrisMap;
-      subjectEyeMat.roughness = 0.05;
-      subjectEyeMat.envMapIntensity = 0.88;
-      subjectEyeMat.emissive = new THREE.Color(0x882436);
-      subjectEyeMat.emissiveIntensity = 0.16;
-      subjectEyeMat.transmission = 0.12;
-      subjectEyeMat.thickness = 0.20;
+      subjectEyeMat.roughness = 0.04;
+      subjectEyeMat.envMapIntensity = 0.68;
+      subjectEyeMat.emissive = new THREE.Color(0x781c2e);
+      subjectEyeMat.emissiveIntensity = 0.22;
+      subjectEyeMat.transmission = 0.0;
     } else {
-      subjectEyeMat.envMapIntensity = 0.95;
+      subjectEyeMat.envMapIntensity = 0.72;
     }
     const subjectCorneaMat = corneaMat.clone();
     subjectCorneaMat.attenuationColor = subjectEyeMat.color.clone().offsetHSL(0, 0, 0.08);
-    subjectCorneaMat.envMapIntensity = (strain.isAlbinoEye || eyeHsl.l > 0.14) ? 1.15 : 1.45;
+    subjectCorneaMat.envMapIntensity = (strain.isAlbinoEye || eyeHsl.l > 0.14) ? 0.80 : 0.92;
     const lidMat = new THREE.MeshPhysicalMaterial({
       color: new THREE.Color(strain.eyeRimColor ?? 0x221717).lerp(
         new THREE.Color(skinColor),
@@ -1767,11 +1784,10 @@ class ExpertMouse {
     };
     tailMat.attenuationColor.setHSL(tailHSL.h, Math.min(1, tailHSL.s * 1.15), tailHSL.l * 0.55);
     tailMat.map = tailAlbedoMap;
-    tailMat.roughness = 0.62;
-    tailMat.transmission = strain.tailTransmission ?? 0.20;
-    tailMat.thickness = 0.36;
-    tailMat.clearcoat = 0.08;
-    tailMat.clearcoatRoughness = 0.44;
+    tailMat.roughness = 0.64;
+    tailMat.transmission = 0.0;
+    tailMat.clearcoat = 0.07;
+    tailMat.clearcoatRoughness = 0.46;
     tailMat.roughnessMap = tailRoughnessMap;
     tailMat.normalMap = tailNormalMap;
     tailMat.normalScale = new THREE.Vector2(0.38, 0.48);
@@ -6310,44 +6326,42 @@ function createBeddingLayer(count = 1100) {
 function createFloorMarks() {
   const group = new THREE.Group();
   const markGeo = new THREE.PlaneGeometry(1, 1);
-  const addMark = (texture, x, z, sx, sz, opacity, rotation = 0) => {
+  markGeo.rotateX(-Math.PI / 2);
+  const dummy = new THREE.Object3D();
+  const tint = new THREE.Color();
+
+  const buildMarkBatch = (count, texture, baseOpacity, spanPadX, spanPadZ, sxMin, sxRange, szMin, szRange) => {
     const mat = new THREE.MeshBasicMaterial({
       map: texture,
       transparent: true,
-      opacity,
+      opacity: baseOpacity,
       depthWrite: false,
       color: 0xffffff,
     });
-    const mesh = new THREE.Mesh(markGeo, mat);
-    mesh.rotation.x = -Math.PI / 2;
-    mesh.rotation.z = rotation;
-    mesh.position.set(x, 0.034, z);
-    mesh.scale.set(sx, sz, 1);
-    mesh.renderOrder = 3;
-    group.add(mesh);
+    const inst = new THREE.InstancedMesh(markGeo, mat, count);
+    inst.renderOrder = 3;
+    for (let i = 0; i < count; i++) {
+      const x = (random() - 0.5) * (ENCLOSURE_W - spanPadX);
+      const z = (random() - 0.5) * (ENCLOSURE_D - spanPadZ);
+      const sx = sxMin + random() * sxRange;
+      const sz = szMin + random() * szRange;
+      const shade = 0.72 + random() * 0.42;
+      const rot = random() * Math.PI;
+      dummy.position.set(x, 0.032 + (i % 5) * 0.0004, z);
+      dummy.rotation.set(0, rot, 0);
+      dummy.scale.set(sx, 1, sz);
+      dummy.updateMatrix();
+      inst.setMatrixAt(i, dummy.matrix);
+      tint.setRGB(shade, shade, shade);
+      inst.setColorAt(i, tint);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+    return inst;
   };
-  for (let i = 0; i < 22; i++) {
-    addMark(
-      urineSpotTexture,
-      (random() - 0.5) * (ENCLOSURE_W - 5.2),
-      (random() - 0.5) * (ENCLOSURE_D - 4.8),
-      0.7 + random() * 1.8,
-      0.25 + random() * 1.1,
-      0.30 + random() * 0.32,
-      random() * Math.PI
-    );
-  }
-  for (let i = 0; i < 34; i++) {
-    addMark(
-      shadowSmudgeTexture,
-      (random() - 0.5) * (ENCLOSURE_W - 4.6),
-      (random() - 0.5) * (ENCLOSURE_D - 4.4),
-      0.35 + random() * 1.3,
-      0.10 + random() * 0.55,
-      0.15 + random() * 0.26,
-      random() * Math.PI
-    );
-  }
+
+  group.add(buildMarkBatch(22, urineSpotTexture, 0.46, 5.2, 4.8, 0.7, 1.8, 0.25, 1.1));
+  group.add(buildMarkBatch(34, shadowSmudgeTexture, 0.28, 4.6, 4.4, 0.35, 1.3, 0.10, 0.55));
   return group;
 }
 
@@ -6418,14 +6432,17 @@ function createHomeCageEnvironment() {
   group.name = 'home-cage-shoebox-environment';
 
   // Dark matte laboratory bench / optical breadboard surrounding the shoebox cage
+  // (extended to 260x260 so oblique views transition seamlessly into studio fog).
   const benchMat = new THREE.MeshStandardMaterial({
-    color: 0x16171a,
-    roughness: 0.88,
-    metalness: 0.06,
+    color: 0x1a1d22,
+    roughness: 0.90,
+    metalness: 0.05,
   });
-  const benchPlane = new THREE.Mesh(new THREE.PlaneGeometry(96, 72), benchMat);
+  const benchPlane = new THREE.Mesh(new THREE.PlaneGeometry(260, 260), benchMat);
   benchPlane.rotation.x = -Math.PI / 2;
-  benchPlane.position.y = -0.028;
+  // Keep ample vertical separation below y=0 bedding floor so polygonOffset never
+  // pushes the back edge of the bedding beneath the bench at shallow viewing angles.
+  benchPlane.position.y = -0.35;
   benchPlane.receiveShadow = true;
   group.add(benchPlane);
 
@@ -6493,22 +6510,23 @@ function createHomeCageEnvironment() {
   cageWallGeo.setIndex(wallIndices);
   cageWallGeo.computeVertexNormals();
 
+  // Crystal-clear molded polycarbonate walls with crisp specular clearcoat rim
+  // (no milky 86% opacity veil and no transmission > 0 double-scene render pass).
   const polycarbonateMat = new THREE.MeshPhysicalMaterial({
-    color: 0x6c6862,
-    roughness: 0.20,
-    metalness: 0.06,
-    transmission: 0.34,
-    thickness: 0.24,
+    color: 0xcbd5dc,
+    roughness: 0.10,
+    metalness: 0.02,
     ior: 1.58,
     transparent: true,
-    opacity: 0.86,
-    clearcoat: 0.72,
-    clearcoatRoughness: 0.16,
+    opacity: 0.20,
+    clearcoat: 0.90,
+    clearcoatRoughness: 0.08,
     side: THREE.DoubleSide,
+    depthWrite: false,
   });
   const cageWalls = new THREE.Mesh(cageWallGeo, polycarbonateMat);
-  cageWalls.receiveShadow = true;
-  cageWalls.castShadow = true;
+  cageWalls.receiveShadow = false;
+  cageWalls.castShadow = false;
   cageWalls.renderOrder = 12;
   group.add(cageWalls);
 
@@ -6522,12 +6540,12 @@ function createHomeCageEnvironment() {
   const rimCurve = new THREE.CatmullRomCurve3(rimLoopPts, true);
   const rimTubeGeo = new THREE.TubeGeometry(rimCurve, 96, 0.16, 8, true);
   const rimHighlightMat = new THREE.MeshPhysicalMaterial({
-    color: 0x9b9892,
-    roughness: 0.18,
-    metalness: 0.12,
+    color: 0xd4dbe0,
+    roughness: 0.16,
+    metalness: 0.08,
     transparent: true,
-    opacity: 0.62,
-    clearcoat: 0.85,
+    opacity: 0.56,
+    clearcoat: 0.92,
   });
   const rimTube = new THREE.Mesh(rimTubeGeo, rimHighlightMat);
   rimTube.renderOrder = 14;
@@ -6715,17 +6733,17 @@ function createHomeCageEnvironment() {
 // ═══════════════════════════════════════════════════════════════
 const floorGeo = new THREE.PlaneGeometry(46, 34);
 const floorMat = new THREE.MeshPhysicalMaterial({
-  color: 0xf5f6f4,
+  color: 0xf4f5f2,
   map: labFloorAlbedoMap,
   roughnessMap: labFloorRoughnessMap,
   normalMap: labFloorNormalMap,
-  normalScale: new THREE.Vector2(0.075, 0.075),
-  roughness: 0.82,
+  normalScale: new THREE.Vector2(0.08, 0.08),
+  roughness: 0.84,
   metalness: 0.0,
-  emissive: 0xc8cbc8,
-  emissiveIntensity: 0.010,
-  clearcoat: 0.05,
-  clearcoatRoughness: 0.78,
+  emissive: 0x000000,
+  emissiveIntensity: 0.0,
+  clearcoat: 0.04,
+  clearcoatRoughness: 0.80,
   polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1
 });
 const floor = new THREE.Mesh(floorGeo, floorMat);
@@ -6739,14 +6757,11 @@ scene.add(beddingLayer);
 const enclosureMat = new THREE.MeshPhysicalMaterial({
   color: 0xd7eef8,
   transparent: true,
-  opacity: 0.18,
-  roughness: 0.06,
+  opacity: 0.13,
+  roughness: 0.07,
   metalness: 0.0,
-  transmission: 0.18,
-  thickness: 0.08,
-  ior: 1.45,
-  clearcoat: 0.30,
-  clearcoatRoughness: 0.18,
+  clearcoat: 0.42,
+  clearcoatRoughness: 0.12,
   side: THREE.BackSide,
   depthWrite: false
 });
@@ -6757,7 +6772,7 @@ scene.add(enclosureBox);
 
 const enclosureEdges = new THREE.LineSegments(
   new THREE.EdgesGeometry(new THREE.BoxGeometry(ENCLOSURE_W, ENCLOSURE_H, ENCLOSURE_D)),
-  new THREE.LineBasicMaterial({ color: 0x8b8f8a, transparent: true, opacity: 0.28 })
+  new THREE.LineBasicMaterial({ color: 0x8b8f8a, transparent: true, opacity: 0.26 })
 );
 enclosureEdges.material.depthTest = true;
 enclosureEdges.renderOrder = 25;
@@ -6765,12 +6780,25 @@ enclosureEdges.position.copy(enclosureBox.position); scene.add(enclosureEdges);
 const arenaHardwareGroup = createArenaHardware();
 scene.add(arenaHardwareGroup);
 
-for (const tex of [homeCageBeddingMaps.albedo, homeCageBeddingMaps.normal, homeCageBeddingMaps.roughness]) {
-  tex.repeat.set(1.45, 1.10);
+// Lazily instantiated on first Home Cage activation to eliminate 16,200 bedding
+// canvas ops and 2,660 instanced granules/strips on Open Field startup.
+let homeCageGroup = null;
+let homeCageMapsConfigured = false;
+function ensureHomeCageEnvironment() {
+  const maps = getHomeCageBeddingMaps();
+  if (!homeCageMapsConfigured) {
+    for (const tex of [maps.albedo, maps.normal, maps.roughness]) {
+      tex.repeat.set(1.45, 1.10);
+    }
+    homeCageMapsConfigured = true;
+  }
+  if (!homeCageGroup) {
+    homeCageGroup = createHomeCageEnvironment();
+    homeCageGroup.visible = false;
+    scene.add(homeCageGroup);
+  }
+  return { group: homeCageGroup, maps };
 }
-const homeCageGroup = createHomeCageEnvironment();
-homeCageGroup.visible = false;
-scene.add(homeCageGroup);
 
 const grid = new THREE.GridHelper(38, 19, 0xb8b1a4, 0xd1c7b5);
 grid.position.y = 0.05;
@@ -6787,38 +6815,103 @@ scene.add(grid);
 // ═══════════════════════════════════════════════════════════════
 // 12. LIGHTING (3-point photographic behavioral-arena studio setup)
 // ═══════════════════════════════════════════════════════════════
-const ambientLight = new THREE.AmbientLight(0xf7f2ea, 0.20);
+const ambientLight = new THREE.AmbientLight(0xf7f2ea, 0.14);
 scene.add(ambientLight);
 
-const hemiLight = new THREE.HemisphereLight(0xf6f8fc, 0xaba090, 0.38);
+const hemiLight = new THREE.HemisphereLight(0xf4f7fc, 0x9c9284, 0.36);
 hemiLight.position.set(0, 20, 0); scene.add(hemiLight);
 
-// Key light (overhead diffused lab panel)
+// Key light (warm 3/4 overhead diffused lab panel casting soft grounded shadows)
 const defaultShadowMapSize = (!DATASET_CAPTURE && IS_SOFTWARE_WEBGL) ? 1024 : 4096;
-const keyLight = new THREE.DirectionalLight(0xfff5ea, 1.08);
-keyLight.position.set(-5, 17, 6); keyLight.castShadow = true;
+const keyLight = new THREE.DirectionalLight(0xfff4e6, 1.18);
+keyLight.position.set(-6, 17, 7); keyLight.castShadow = true;
 keyLight.shadow.mapSize.width = defaultShadowMapSize;
 keyLight.shadow.mapSize.height = defaultShadowMapSize;
-keyLight.shadow.camera.near = 0.5; keyLight.shadow.camera.far = 30;
+keyLight.shadow.camera.near = 0.5; keyLight.shadow.camera.far = 32;
 keyLight.shadow.camera.left = -20; keyLight.shadow.camera.right = 20;
 keyLight.shadow.camera.top = 15; keyLight.shadow.camera.bottom = -15;
-keyLight.shadow.bias = -0.0008; keyLight.shadow.normalBias = 0.018;
+keyLight.shadow.bias = -0.0005;
+keyLight.shadow.normalBias = 0.024;
+keyLight.shadow.radius = 2.4;
 scene.add(keyLight);
 
-// Fill light (soft cool bounce from acrylic enclosure)
-const fillLight = new THREE.DirectionalLight(0xeaf2ff, 0.21);
-fillLight.position.set(8, 7, 8); fillLight.castShadow = false;
+// Fill light (soft cool bounce from acrylic enclosure contrasting the warm key)
+const fillLight = new THREE.DirectionalLight(0xdceaff, 0.24);
+fillLight.position.set(9, 7, 8); fillLight.castShadow = false;
 scene.add(fillLight);
 
-// Rim light (crisp dorsal guard-hair specular separation for dark & white coats)
-const rimLight = new THREE.DirectionalLight(0xf9fcff, 0.40);
-rimLight.position.set(6, 8.5, -9); rimLight.castShadow = false;
+// Rim light (crisp dorsal guard-hair & translucent ear backlit separation)
+const rimLight = new THREE.DirectionalLight(0xf8fbff, 0.52);
+rimLight.position.set(6, 9, -10); rimLight.castShadow = false;
 scene.add(rimLight);
 
-const softbox = new THREE.RectAreaLight(0xfff2e4, 0.72, 16, 10);
-softbox.position.set(-2, 9, 5);
-softbox.lookAt(0, 1.0, 0);
+// Overhead studio softbox fill (real DirectionalLight — replaces previously
+// uninitialized RectAreaLight that emitted zero light while bloating shaders)
+const softbox = new THREE.DirectionalLight(0xfff3e6, 0.28);
+softbox.position.set(-2, 15, 6);
+softbox.castShadow = false;
 scene.add(softbox);
+
+const LIGHTING_PRESETS = Object.freeze({
+  'Studio Daylight': Object.freeze({
+    env: 0.46,
+    exposure: 0.94,
+    ambientColor: 0xf7f2ea, ambient: 0.14,
+    hemiSky: 0xf4f7fc, hemiGround: 0x9c9284, hemi: 0.36,
+    keyColor: 0xfff4e6, key: 1.18, keyPos: [-6, 17, 7],
+    fillColor: 0xdceaff, fill: 0.24,
+    rimColor: 0xf8fbff, rim: 0.52, rimPos: [6, 9, -10],
+    softboxColor: 0xfff3e6, softbox: 0.28,
+    background: null, fogDensity: null, postFX: false, saturation: 0.98,
+  }),
+  'Warm Lab': Object.freeze({
+    env: 0.36,
+    exposure: 0.92,
+    ambientColor: 0xf6e6d4, ambient: 0.16,
+    hemiSky: 0xfff1df, hemiGround: 0x8e7c68, hemi: 0.34,
+    keyColor: 0xffdfba, key: 1.08, keyPos: [-7, 15, 8],
+    fillColor: 0xe8e4f5, fill: 0.18,
+    rimColor: 0xfff0dc, rim: 0.48, rimPos: [7, 8.5, -9],
+    softboxColor: 0xffe6ca, softbox: 0.24,
+    background: null, fogDensity: null, postFX: false, saturation: 1.02,
+  }),
+  'High Contrast': Object.freeze({
+    env: 0.26,
+    exposure: 0.96,
+    ambientColor: 0xe8ecf5, ambient: 0.08,
+    hemiSky: 0xd8e2f0, hemiGround: 0x484440, hemi: 0.22,
+    keyColor: 0xfff6ec, key: 1.42, keyPos: [-8, 16, 6],
+    fillColor: 0xbfd4f2, fill: 0.14,
+    rimColor: 0xffffff, rim: 0.82, rimPos: [7, 9.5, -10],
+    softboxColor: 0xfff3e4, softbox: 0.16,
+    background: 0x16191f, fogDensity: 0.0028, postFX: false, saturation: 1.04,
+  }),
+  'IR Night': Object.freeze({
+    env: 0.16,
+    exposure: 0.92,
+    ambientColor: 0xd8b4ba, ambient: 0.22,
+    hemiSky: 0xd4b6bc, hemiGround: 0x3a2c30, hemi: 0.28,
+    keyColor: 0xe8c6cc, key: 0.72, keyPos: [-5, 17, 6],
+    fillColor: 0xc8aeb4, fill: 0.18,
+    rimColor: 0xf0d4da, rim: 0.38, rimPos: [6, 8.5, -9],
+    softboxColor: 0xdcb8be, softbox: 0.24,
+    background: 0x20191b, fogDensity: 0.006, postFX: false, saturation: 0.96,
+  }),
+  'CaLMS Monochrome': Object.freeze({
+    env: 0.44,
+    exposure: 0.94,
+    ambientColor: 0xf4f4f4, ambient: 0.34,
+    hemiSky: 0xf8f8fa, hemiGround: 0x4c4a46, hemi: 0.54,
+    keyColor: 0xffffff, key: 0.94, keyPos: [-2.2, 22.0, 2.5],
+    fillColor: 0xeeeeff, fill: 0.28,
+    rimColor: 0xffffff, rim: 0.36, rimPos: [6, 8.5, -9],
+    softboxColor: 0xffffff, softbox: 0.32,
+    background: 0x161719, fogDensity: 0.0, postFX: true, saturation: 0.03,
+  }),
+});
+const LIGHTING_PRESET_NAMES = Object.freeze(Object.keys(LIGHTING_PRESETS));
+const _shaderKeyDirScratch = new THREE.Vector3();
+const _shaderRimDirScratch = new THREE.Vector3();
 
 // ═══════════════════════════════════════════════════════════════
 // 13. GUI & LOGIC
@@ -6963,7 +7056,6 @@ function applyArenaStyle(styleName, options = {}) {
   }
 
   floor.visible = isLegacy && !isVentral;
-  homeCageGroup.visible = isHomeCage && !isVentral;
   enclosureBox.visible = isOpenField;
   enclosureEdges.visible = isOpenField;
   arenaHardwareGroup.visible = isOpenField;
@@ -6971,29 +7063,47 @@ function applyArenaStyle(styleName, options = {}) {
   beddingLayer.visible = isLegacy && !isVentral;
   grid.visible = isOpenField && !isVentral;
 
-  if (isHomeCage) {
+  if (isHomeCage && !isVentral) {
+    const { group: hcGroup, maps: hcMaps } = ensureHomeCageEnvironment();
+    hcGroup.visible = true;
     // Fit the textured bedding plane cleanly inside the rounded polycarbonate shoebox base
     floor.scale.set(0.732, 0.688, 1.0);
     floorMat.color.setHex(0xd4c7af);
-    floorMat.map = homeCageBeddingMaps.albedo;
-    floorMat.roughnessMap = homeCageBeddingMaps.roughness;
-    floorMat.normalMap = homeCageBeddingMaps.normal;
+    floorMat.map = hcMaps.albedo;
+    floorMat.roughnessMap = hcMaps.roughness;
+    floorMat.normalMap = hcMaps.normal;
     floorMat.normalScale.set(0.52, 0.52);
     floorMat.roughness = 0.94;
     floorMat.emissiveIntensity = 0.0;
     floorMat.clearcoat = 0.0;
     floorMat.needsUpdate = true;
-  } else if (isOpenField) {
-    floor.scale.set(1.0, 1.0, 1.0);
-    floorMat.color.setHex(0xf5f6f4);
-    floorMat.map = labFloorAlbedoMap;
-    floorMat.roughnessMap = labFloorRoughnessMap;
-    floorMat.normalMap = labFloorNormalMap;
-    floorMat.normalScale.set(0.075, 0.075);
-    floorMat.roughness = 0.82;
-    floorMat.emissiveIntensity = 0.010;
-    floorMat.clearcoat = 0.05;
-    floorMat.needsUpdate = true;
+  } else {
+    if (homeCageGroup) homeCageGroup.visible = false;
+    if (isOpenField) {
+      floor.scale.set(1.0, 1.0, 1.0);
+      floorMat.color.setHex(0xf4f5f2);
+      floorMat.map = labFloorAlbedoMap;
+      floorMat.roughnessMap = labFloorRoughnessMap;
+      floorMat.normalMap = labFloorNormalMap;
+      floorMat.normalScale.set(0.08, 0.08);
+      floorMat.roughness = 0.84;
+      floorMat.emissiveIntensity = 0.0;
+      floorMat.clearcoat = 0.04;
+      floorMat.needsUpdate = true;
+    }
+  }
+
+  // Match scene background & atmospheric fog to each arena's studio floor so
+  // elevated & dark-studio arenas never reveal a bright sky horizon gap.
+  const activePreset = typeof guiParams !== 'undefined'
+    ? LIGHTING_PRESETS[guiParams.lightingPreset]
+    : null;
+  if (!isVentral && !DATASET_LIGHTING && (!activePreset || activePreset.background == null)) {
+    const atmo = nextArena.atmosphere || { background: 0xd6d5d0, fogColor: 0xd6d5d0, fogDensity: 0.0020 };
+    scene.background = new THREE.Color(atmo.background);
+    scene.fog = atmo.fogDensity > 0
+      ? new THREE.FogExp2(atmo.fogColor, atmo.fogDensity)
+      : null;
   }
 
   // Keep Open Field / Home Cage shadow frustum exact; widen for elevated and large maze arenas.
@@ -7002,13 +7112,13 @@ function applyArenaStyle(styleName, options = {}) {
     keyLight.shadow.camera.right = 20;
     keyLight.shadow.camera.top = 15;
     keyLight.shadow.camera.bottom = -15;
-    keyLight.shadow.camera.far = 30;
+    keyLight.shadow.camera.far = 32;
   } else {
     keyLight.shadow.camera.left = -27;
     keyLight.shadow.camera.right = 27;
     keyLight.shadow.camera.top = 25;
     keyLight.shadow.camera.bottom = -25;
-    keyLight.shadow.camera.far = 46;
+    keyLight.shadow.camera.far = 48;
   }
   keyLight.shadow.camera.updateProjectionMatrix();
 
@@ -7041,48 +7151,71 @@ function applyArenaStyle(styleName, options = {}) {
   }
 }
 
+function applyLightingPreset(presetName, options = {}) {
+  const preset = LIGHTING_PRESETS[presetName] || LIGHTING_PRESETS['Studio Daylight'];
+  const isVentral = DATASET_CAPTURE && DATASET_CAMERA_VIEW === 'bottom-up';
+  scene.environmentIntensity = preset.env;
+  renderer.toneMappingExposure = preset.exposure;
+  ambientLight.color.setHex(preset.ambientColor);
+  ambientLight.intensity = preset.ambient;
+  hemiLight.color.setHex(preset.hemiSky);
+  hemiLight.groundColor.setHex(preset.hemiGround);
+  hemiLight.intensity = preset.hemi;
+  keyLight.color.setHex(preset.keyColor);
+  keyLight.intensity = preset.key;
+  keyLight.position.set(...preset.keyPos);
+  fillLight.color.setHex(preset.fillColor);
+  fillLight.intensity = preset.fill;
+  rimLight.color.setHex(preset.rimColor);
+  rimLight.intensity = preset.rim;
+  rimLight.position.set(...preset.rimPos);
+  softbox.color.setHex(preset.softboxColor);
+  softbox.intensity = preset.softbox;
+
+  if (!isVentral) {
+    if (preset.background != null) {
+      scene.background = new THREE.Color(preset.background);
+      scene.fog = preset.fogDensity > 0
+        ? new THREE.FogExp2(preset.background, preset.fogDensity)
+        : null;
+    } else if (activeArena?.atmosphere) {
+      const atmo = activeArena.atmosphere;
+      scene.background = new THREE.Color(atmo.background);
+      scene.fog = atmo.fogDensity > 0
+        ? new THREE.FogExp2(atmo.fogColor, atmo.fogDensity)
+        : null;
+    }
+  }
+
+  if (typeof guiParams !== 'undefined') {
+    guiParams.lightingPreset = presetName in LIGHTING_PRESETS ? presetName : 'Studio Daylight';
+    guiParams.keyIntensity = preset.key;
+    guiParams.fillIntensity = preset.fill;
+    guiParams.rimIntensity = preset.rim;
+    guiParams.softboxIntensity = preset.softbox;
+    guiParams.ambientIntensity = preset.ambient;
+    if (options.syncPostFX !== false) {
+      guiParams.enablePostFX = Boolean(preset.postFX);
+      guiParams.postSaturation = preset.saturation;
+      postFX.enabled = guiParams.enablePostFX;
+      postFX.uniforms.uSaturation.value = guiParams.postSaturation;
+    }
+  }
+  if (typeof syncSubjectShaderUniforms === 'function') {
+    syncSubjectShaderUniforms();
+  }
+}
+
 if (DATASET_LIGHTING === 'ir_night') {
-  scene.background = new THREE.Color(0x20191b);
-  scene.fog = new THREE.FogExp2(0x20191b, 0.006);
-  scene.environmentIntensity = 0.16;
-  ambientLight.color.setHex(0xd8b4ba);
-  ambientLight.intensity = 0.22;
-  hemiLight.color.setHex(0xd4b6bc);
-  hemiLight.groundColor.setHex(0x3a2c30);
-  hemiLight.intensity = 0.28;
-  keyLight.color.setHex(0xe8c6cc);
-  keyLight.intensity = 0.72;
-  fillLight.color.setHex(0xc8aeb4);
-  fillLight.intensity = 0.18;
-  rimLight.color.setHex(0xf0d4da);
-  rimLight.intensity = 0.38;
-  softbox.color.setHex(0xdcb8be);
-  softbox.intensity = 0.42;
+  applyLightingPreset('IR Night', { syncPostFX: false });
 } else if (DATASET_LIGHTING === 'dim_warm') {
   scene.environmentIntensity = 0.34;
   ambientLight.intensity = 0.14;
   keyLight.color.setHex(0xffdfbe);
-  keyLight.intensity = 0.48;
-  softbox.intensity = 0.38;
+  keyLight.intensity = 0.52;
+  softbox.intensity = 0.20;
 } else if (DATASET_LIGHTING === 'calms_gray') {
-  // Overhead monochrome / near-IR behavioral cage-rack camera (like mouse083_task1_annotator1.mp4)
-  scene.background = new THREE.Color(0x161719);
-  scene.fog = null;
-  scene.environmentIntensity = 0.44;
-  ambientLight.color.setHex(0xf4f4f4);
-  ambientLight.intensity = 0.34;
-  hemiLight.color.setHex(0xf8f8fa);
-  hemiLight.groundColor.setHex(0x4c4a46);
-  hemiLight.intensity = 0.54;
-  keyLight.color.setHex(0xffffff);
-  keyLight.intensity = 0.94;
-  keyLight.position.set(-2.2, 22.0, 2.5);
-  fillLight.color.setHex(0xeeeeff);
-  fillLight.intensity = 0.28;
-  rimLight.color.setHex(0xffffff);
-  rimLight.intensity = 0.36;
-  softbox.color.setHex(0xffffff);
-  softbox.intensity = 0.68;
+  applyLightingPreset('CaLMS Monochrome', { syncPostFX: false });
 }
 
 const isHomeCageDefault = INITIAL_ARENA_SPEC.id === 'home_cage';
@@ -7132,8 +7265,17 @@ const guiParams = {
   qualityMode: 'Photo', furDetailLevel: 'Med',
   enableVignette: false, enableGrain: false, enableAO: true,
   // Lighting
-  keyIntensity: 1.08, fillIntensity: 0.21, rimIntensity: 0.40, softboxIntensity: 0.72,
-  keyColorTemp: 5600, ambientIntensity: 0.20,
+  lightingPreset: DATASET_LIGHTING === 'ir_night'
+    ? 'IR Night'
+    : (DATASET_LIGHTING === 'calms_gray'
+      ? 'CaLMS Monochrome'
+      : (DATASET_LIGHTING === 'dim_warm' ? 'Warm Lab' : 'Studio Daylight')),
+  keyIntensity: keyLight.intensity,
+  fillIntensity: fillLight.intensity,
+  rimIntensity: rimLight.intensity,
+  softboxIntensity: softbox.intensity,
+  keyColorTemp: 5600,
+  ambientIntensity: ambientLight.intensity,
   // Proportions (exposed)
   propBodyLength: PROP.bodyLength, propBodyGirthX: PROP.bodyGirthX,
   propWaistTaper: PROP.waistTaper, propHaunchWidth: PROP.haunchWidth,
@@ -7280,8 +7422,11 @@ function applySubjectWireframe(mouse, enabled) {
   }
 }
 
-function syncSubjectShaderUniforms() {
-  for (const mouse of mice) {
+function syncSubjectShaderUniforms(targets = mice) {
+  const subjectList = Array.isArray(targets) ? targets : mice;
+  _shaderKeyDirScratch.copy(keyLight.position).normalize();
+  _shaderRimDirScratch.copy(rimLight.position).normalize();
+  for (const mouse of subjectList) {
     const materials = new Set(mouse.mesh.userData?.ownedMaterials || []);
     mouse.mesh.traverse(node => {
       if (!node.material) return;
@@ -7306,6 +7451,10 @@ function syncSubjectShaderUniforms() {
           scale.microStrengthCap ?? 0.3,
           guiParams.microStrength * (scale.microStrengthScale ?? 1.0)
         ),
+        uFurKeyDir: _shaderKeyDirScratch,
+        uFurRimDir: _shaderRimDirScratch,
+        uSSSKeyDir: _shaderKeyDirScratch,
+        uSSSRimDir: _shaderRimDirScratch,
       });
     }
   }
@@ -7507,10 +7656,14 @@ furFolder.close();
 
 // Lighting
 const lightFolder = gui.addFolder('Lighting');
+lightFolder.add(guiParams, 'lightingPreset', LIGHTING_PRESET_NAMES).name('Lighting Preset').onChange(v => {
+  applyLightingPreset(v);
+  gui.controllersRecursive().forEach(c => c.updateDisplay());
+});
 lightFolder.add(guiParams, 'keyIntensity', 0.0, 2.0, 0.05).name('Key Intensity').onChange(v => { keyLight.intensity = v; });
 lightFolder.add(guiParams, 'fillIntensity', 0.0, 2.0, 0.05).name('Fill Intensity').onChange(v => { fillLight.intensity = v; });
 lightFolder.add(guiParams, 'rimIntensity', 0.0, 2.0, 0.05).name('Rim Intensity').onChange(v => { rimLight.intensity = v; });
-lightFolder.add(guiParams, 'softboxIntensity', 0.0, 5.0, 0.05).name('Softbox').onChange(v => { softbox.intensity = v; });
+lightFolder.add(guiParams, 'softboxIntensity', 0.0, 2.0, 0.05).name('Softbox').onChange(v => { softbox.intensity = v; });
 lightFolder.add(guiParams, 'ambientIntensity', 0.0, 2.0, 0.05).name('Ambient Intensity').onChange(v => { ambientLight.intensity = v; });
 lightFolder.close();
 
@@ -7657,6 +7810,7 @@ function spawnMouse(options = {}) {
     m.tailDyn.lift = -0.04 + random() * 0.03;
   }
   scene.add(m.mesh);
+  syncSubjectShaderUniforms([m]);
   if (guiParams.wireframeMode) applySubjectWireframe(m, true);
   m.syncTrackingVisibility(guiParams.showTrackingKeypoints);
   mice.push(m);
@@ -8943,6 +9097,17 @@ window.annolidTwoMice = Object.freeze({
     });
     gui.controllersRecursive().forEach(c => c.updateDisplay());
     return summarizeArenaSpec(activeArena);
+  },
+  getLightingPresets: () => [...LIGHTING_PRESET_NAMES],
+  setLightingPreset: presetName => {
+    if (!(presetName in LIGHTING_PRESETS)) {
+      throw new RangeError(
+        `Unknown lighting preset ${JSON.stringify(presetName)}; available: ${LIGHTING_PRESET_NAMES.join(', ')}.`
+      );
+    }
+    applyLightingPreset(presetName);
+    gui.controllersRecursive().forEach(c => c.updateDisplay());
+    return guiParams.lightingPreset;
   },
   getActionSpec: () => getMouseActionSpec(),
   getObservation: trackId => findSubjectByTrackId(trackId).getObservation(),

@@ -291,6 +291,176 @@ def test_annolid_shaders_program_keys_zero_options_and_live_uniforms():
     assert result["liveSpineStretchUpdated"] is True
 
 
+def test_annolid_shaders_linear_hdr_injection_instancing_and_dynamic_lights():
+    result = run_javascript(
+        """
+        import { AnnolidShaders } from './annolid/gui/assets/threejs/annolid_shaders.js';
+        import { THREE } from './annolid/gui/assets/threejs/annolid_threejs_runtime.js';
+
+        const shaders = new AnnolidShaders(THREE);
+        const makeMat = () => ({
+          needsUpdate: false,
+          onBeforeCompile: () => {},
+          customProgramCacheKey() { return 'std'; },
+        });
+        const makeFullShader = () => ({
+          uniforms: {},
+          vertexShader: [
+            'void main() {',
+            '#include <beginnormal_vertex>',
+            '#include <project_vertex>',
+            '#include <worldpos_vertex>',
+            '}',
+          ].join('\\n'),
+          fragmentShader: [
+            'void main() {',
+            '#include <normal_fragment_maps>',
+            '#include <tonemapping_fragment>',
+            '#include <dithering_fragment>',
+            '}',
+          ].join('\\n'),
+        });
+
+        const coat = makeMat();
+        shaders.applyFurShader(coat, { anisotropy: 32.0, specIntensity: 0.06 });
+        shaders.applyContactAO(coat, { radius: 0.72, intensity: 0.16 });
+        shaders.applyMicroDetail(coat, { scale: 48.0, strength: 0.012 });
+        shaders.applySpinalFlexShader(coat, { halfLen: 2.68 });
+
+        const compiledCoat = makeFullShader();
+        coat.onBeforeCompile(compiledCoat, null);
+
+        const sssMat = makeMat();
+        shaders.applySSSShader(sssMat, { thickness: 0.5, backlight: 0.8 });
+        const compiledSss = makeFullShader();
+        sssMat.onBeforeCompile(compiledSss, null);
+
+        const customKeyDir = new THREE.Vector3(0.0, 0.8, 0.6);
+        shaders.updateUniforms(coat, {
+          uFurKeyDir: customKeyDir,
+          uFurRimDir: [0.0, 0.6, -0.8],
+        });
+        shaders.updateUniforms(sssMat, {
+          uSSSKeyDir: customKeyDir,
+          uSSSRimDir: [0.0, 0.6, -0.8],
+        });
+
+        const frag = compiledCoat.fragmentShader;
+        const tonemapIdx = frag.indexOf('#include <tonemapping_fragment>');
+        const furIdx = frag.indexOf('uFurSpecIntensity');
+        const aoIdx = frag.indexOf('uAOIntensity');
+        const sssFrag = compiledSss.fragmentShader;
+        const sssTonemapIdx = sssFrag.indexOf('#include <tonemapping_fragment>');
+        const sssIdx = sssFrag.indexOf('uSSSBacklight');
+
+        console.log(JSON.stringify({
+          furBeforeTonemap: furIdx > 0 && furIdx < tonemapIdx,
+          aoBeforeTonemap: aoIdx > 0 && aoIdx < tonemapIdx,
+          sssBeforeTonemap: sssIdx > 0 && sssIdx < sssTonemapIdx,
+          hasInstancingSupport: compiledCoat.vertexShader.includes('#ifdef USE_INSTANCING'),
+          hasSpineNormalTransform: compiledCoat.vertexShader.includes('annolidTransformSpineNormal'),
+          hasSmoothMicroNoise:
+            frag.includes('annolidValueNoise3D')
+            && frag.includes('fwidth(lp)')
+            && !frag.includes('43758.5453'),
+          keyDirSynced:
+            Math.abs(compiledCoat.uniforms.uFurKeyDir.value.y - 0.8) < 1e-5
+            && Math.abs(compiledCoat.uniforms.uFurKeyDir.value.z - 0.6) < 1e-5
+            && Math.abs(compiledSss.uniforms.uSSSKeyDir.value.z - 0.6) < 1e-5,
+          rimDirSynced:
+            Math.abs(compiledCoat.uniforms.uFurRimDir.value.z + 0.8) < 1e-5
+            && Math.abs(compiledSss.uniforms.uSSSRimDir.value.z + 0.8) < 1e-5,
+        }));
+        """,
+        include_simulation=False,
+    )
+    assert all(result.values()), f"Shader upgrade contract failed: {result}"
+
+
+def test_mouse_model_optimization_and_single_pass_material_contracts():
+    result = run_javascript(
+        """
+        import { THREE } from './annolid/gui/assets/threejs/annolid_threejs_runtime.js';
+        import { AnnolidShaders } from './annolid/gui/assets/threejs/annolid_shaders.js';
+        import { createMouseModel } from './annolid/gui/assets/threejs/two_mice_model.js';
+        import { createSeededRandom } from './annolid/gui/assets/threejs/two_mice_simulation.js';
+        """
+        + _CANVAS_DOCUMENT_STUB_JS
+        + """
+        let canvasCreateCount = 0;
+        const origCreate = globalThis.document.createElement;
+        globalThis.document.createElement = (...args) => {
+          canvasCreateCount++;
+          return origCreate(...args);
+        };
+
+        const model = createMouseModel(THREE, new AnnolidShaders(THREE), createSeededRandom(91));
+        const canvasesAfterInit = canvasCreateCount;
+        const beddingA = model.getHomeCageBeddingMaps();
+        const canvasesAfterFirstBedding = canvasCreateCount;
+        const beddingB = model.homeCageBeddingMaps;
+        const canvasesAfterSecondBedding = canvasCreateCount;
+
+        const firstCoatMat = model.createCoatMaterial('#151416', '#4c3e40', 0.96, {});
+        const secondCoatMat = model.createCoatMaterial(
+          '#151416', '#4c3e40', 0.96, {}, { reuseMap: firstCoatMat.map }
+        );
+        const sharedCoatMaps =
+          firstCoatMat.map === secondCoatMat.map
+          && firstCoatMat.normalMap === secondCoatMat.normalMap
+          && firstCoatMat.roughnessMap === secondCoatMat.roughnessMap;
+
+        const whiskers = model.createAnatomicalWhiskers(0x3a3533, true, 0.72);
+        const supra = model.createSupraorbitalWhiskers(0x3a3533, true, 0.62);
+        const fur = model.generateMultiLayerFur(model.deformBody, 0.05, '#151416', false);
+        const guardMesh = fur.children[1];
+        const nrmAttr = guardMesh.geometry.attributes.normal;
+        let minOutwardNormalY = Infinity;
+        for (let i = 0; i < nrmAttr.count; i++) {
+          minOutwardNormalY = Math.min(minOutwardNormalY, nrmAttr.getY(i));
+        }
+
+        const foreChain = model.createForelimbChain(secondCoatMat, model.fleshMatBase, {}, 0.1, '#151416', 'L');
+        let anyTransmissive = (model.fleshMatBase.transmission || 0) > 0;
+        foreChain.traverse(node => {
+          if (!node.material) return;
+          const mats = Array.isArray(node.material) ? node.material : [node.material];
+          for (const m of mats) {
+            if ((m?.transmission || 0) > 0) anyTransmissive = true;
+          }
+        });
+
+        model.disposeSubject(whiskers);
+        model.disposeSubject(supra);
+        model.disposeSubject(fur);
+        model.disposeSubject(foreChain);
+        firstCoatMat.map?.dispose?.();
+        firstCoatMat.dispose();
+        secondCoatMat.dispose();
+        model.disposeSharedResources();
+
+        console.log(JSON.stringify({
+          lazyBeddingGeneratedOnDemand: canvasesAfterFirstBedding === canvasesAfterInit + 3,
+          lazyBeddingCached: beddingA === beddingB && canvasesAfterSecondBedding === canvasesAfterFirstBedding,
+          sharedCoatMaps,
+          whiskersMergedSingleDraw:
+            whiskers.children.length === 1
+            && whiskers.children[0].isMesh
+            && whiskers.children[0].name.includes('vibrissa'),
+          supraMergedSingleDraw:
+            supra.children.length === 1
+            && supra.children[0].isMesh
+            && supra.children[0].name.includes('vibrissa'),
+          smoothOutwardFurNormals: minOutwardNormalY > 0.75,
+          furSkipsSelfShadowAcne: fur.children.every(c => c.receiveShadow === false),
+          zeroTransmissionPassMaterials: !anyTransmissive,
+        }));
+        """,
+        include_simulation=False,
+    )
+    assert all(result.values()), f"Model optimization contract failed: {result}"
+
+
 def test_threejs_runtime_and_two_mice_assets_have_no_external_cdn_imports():
     assets = REPO_ROOT / "annolid/gui/assets/threejs"
     offline_files = (

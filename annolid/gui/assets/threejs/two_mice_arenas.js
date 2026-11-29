@@ -193,6 +193,7 @@ export const ARENA_CATALOG = Object.freeze([
       obstacles: Object.freeze([]),
     }),
     bounds: Object.freeze({ minX: -18, maxX: 18, minZ: -13, maxZ: 13 }),
+    atmosphere: Object.freeze({ background: 0xd6d5d0, fogColor: 0xd6d5d0, fogDensity: 0.0020 }),
     defaultCamera: Object.freeze({
       position: Object.freeze([8.4, 5.4, 22.5]),
       target: Object.freeze([0, 1.05, 0]),
@@ -230,9 +231,10 @@ export const ARENA_CATALOG = Object.freeze([
       obstacles: Object.freeze([]),
     }),
     bounds: Object.freeze({ minX: -18, maxX: 18, minZ: -13, maxZ: 13 }),
+    atmosphere: Object.freeze({ background: 0x1b1e23, fogColor: 0x1b1e23, fogDensity: 0.0026 }),
     defaultCamera: Object.freeze({
-      position: Object.freeze([8.4, 8.8, 24.5]),
-      target: Object.freeze([0, 0.95, 0]),
+      position: Object.freeze([8.4, 17.5, 22.5]),
+      target: Object.freeze([0, 0.65, 0]),
       topDownHeight: 54,
     }),
     flyZones: Object.freeze({
@@ -266,8 +268,9 @@ export const ARENA_CATALOG = Object.freeze([
       obstacles: Object.freeze([]),
     }),
     bounds: Object.freeze({ minX: -15.6, maxX: 15.6, minZ: -15.6, maxZ: 15.6 }),
+    atmosphere: Object.freeze({ background: 0x1f2329, fogColor: 0x1f2329, fogDensity: 0.0026 }),
     defaultCamera: Object.freeze({
-      position: Object.freeze([11.0, 19.8, 28.5]),
+      position: Object.freeze([11.0, 21.0, 28.0]),
       target: Object.freeze([0, 0.8, 0]),
       topDownHeight: 52,
     }),
@@ -303,8 +306,9 @@ export const ARENA_CATALOG = Object.freeze([
     legacyRect: false,
     geometry: buildPolygonGeometry(EPM_VERTICES, EPM_EDGE_WALLED),
     bounds: Object.freeze({ minX: -19.0, maxX: 19.0, minZ: -19.0, maxZ: 19.0 }),
+    atmosphere: Object.freeze({ background: 0x22262d, fogColor: 0x22262d, fogDensity: 0.0026 }),
     defaultCamera: Object.freeze({
-      position: Object.freeze([23.0, 25.0, 32.0]),
+      position: Object.freeze([23.0, 25.5, 31.5]),
       target: Object.freeze([0, 0.4, 0]),
       topDownHeight: 62,
     }),
@@ -343,6 +347,7 @@ export const ARENA_CATALOG = Object.freeze([
     legacyRect: false,
     geometry: buildYMazePolygon(4.4, 18.2),
     bounds: Object.freeze({ minX: -18.5, maxX: 18.5, minZ: -18.6, maxZ: 13.5 }),
+    atmosphere: Object.freeze({ background: 0x1c2026, fogColor: 0x1c2026, fogDensity: 0.0026 }),
     defaultCamera: Object.freeze({
       position: Object.freeze([15.5, 25.5, 32.0]),
       target: Object.freeze([0, 0.6, -2.0]),
@@ -381,6 +386,7 @@ export const ARENA_CATALOG = Object.freeze([
     legacyRect: false,
     geometry: buildPolygonGeometry(T_MAZE_VERTICES, null),
     bounds: Object.freeze({ minX: -18.5, maxX: 18.5, minZ: -13.5, maxZ: 14.0 }),
+    atmosphere: Object.freeze({ background: 0x1c2026, fogColor: 0x1c2026, fogDensity: 0.0026 }),
     defaultCamera: Object.freeze({
       position: Object.freeze([14.0, 23.5, 33.5]),
       target: Object.freeze([0, 0.6, -1.5]),
@@ -432,9 +438,10 @@ export const ARENA_CATALOG = Object.freeze([
       ]),
     }),
     bounds: Object.freeze({ minX: -21.4, maxX: 21.4, minZ: -11.6, maxZ: 11.6 }),
+    atmosphere: Object.freeze({ background: 0x1d2127, fogColor: 0x1d2127, fogDensity: 0.0026 }),
     defaultCamera: Object.freeze({
-      position: Object.freeze([10.5, 22.0, 35.5]),
-      target: Object.freeze([0, 0.9, 0]),
+      position: Object.freeze([10.0, 29.5, 31.5]),
+      target: Object.freeze([0, 0.7, 0]),
       topDownHeight: 60,
     }),
     flyZones: Object.freeze({
@@ -492,9 +499,10 @@ export const ARENA_CATALOG = Object.freeze([
       ]),
     }),
     bounds: Object.freeze({ minX: -18.0, maxX: 18.0, minZ: -11.6, maxZ: 11.6 }),
+    atmosphere: Object.freeze({ background: 0x1b1f25, fogColor: 0x1b1f25, fogDensity: 0.0026 }),
     defaultCamera: Object.freeze({
-      position: Object.freeze([9.0, 22.0, 30.5]),
-      target: Object.freeze([0, 0.9, 0]),
+      position: Object.freeze([9.0, 24.5, 30.0]),
+      target: Object.freeze([0, 0.85, 0]),
       topDownHeight: 54,
     }),
     flyZones: Object.freeze({
@@ -539,8 +547,9 @@ export const ARENA_CATALOG = Object.freeze([
       obstacles: Object.freeze([]),
     }),
     bounds: Object.freeze({ minX: -16.5, maxX: 16.5, minZ: -16.5, maxZ: 16.5 }),
+    atmosphere: Object.freeze({ background: 0x21252c, fogColor: 0x21252c, fogDensity: 0.0026 }),
     defaultCamera: Object.freeze({
-      position: Object.freeze([16.0, 22.8, 34.5]),
+      position: Object.freeze([16.0, 23.5, 34.0]),
       target: Object.freeze([0, 0.3, 0]),
       topDownHeight: 60,
     }),
@@ -587,9 +596,10 @@ export const ARENA_CATALOG = Object.freeze([
       ]),
     }),
     bounds: Object.freeze({ minX: -16.0, maxX: 16.0, minZ: -16.0, maxZ: 16.0 }),
+    atmosphere: Object.freeze({ background: 0x1d2127, fogColor: 0x1d2127, fogDensity: 0.0026 }),
     defaultCamera: Object.freeze({
-      position: Object.freeze([11.5, 20.5, 32.0]),
-      target: Object.freeze([0, 0.9, -0.5]),
+      position: Object.freeze([11.5, 25.0, 31.0]),
+      target: Object.freeze([0, 0.85, -0.5]),
       topDownHeight: 54,
     }),
     flyZones: Object.freeze({
@@ -1801,11 +1811,59 @@ function createCanvasCueTexture(THREE, patternType, labelText = '') {
   return tex;
 }
 
-function createLabSubFloor(THREE, y = -0.06, size = 120, color = 0x1b1e23) {
+function createSubFloorStudioTexture(THREE, baseColorHex) {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  const base = new THREE.Color(baseColorHex);
+  const center = base.clone().offsetHSL(0, 0, 0.055);
+  const edge = base.clone().offsetHSL(0, 0, -0.025);
+  const toCss = col => {
+    const s = col.clone().convertLinearToSRGB();
+    return `rgb(${Math.round(s.r * 255)},${Math.round(s.g * 255)},${Math.round(s.b * 255)})`;
+  };
+  const grad = ctx.createRadialGradient(128, 128, 14, 128, 128, 128);
+  grad.addColorStop(0.0, toCss(center));
+  grad.addColorStop(0.45, toCss(base));
+  grad.addColorStop(1.0, toCss(edge));
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 256, 256);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createBarnesHoleDepthTexture(THREE) {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  const grad = ctx.createRadialGradient(64, 64, 6, 64, 64, 62);
+  grad.addColorStop(0.0, '#050608');
+  grad.addColorStop(0.68, '#0b0d11');
+  grad.addColorStop(0.90, '#1d2128');
+  grad.addColorStop(1.0, '#363c46');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 128, 128);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createLabSubFloor(THREE, y = -0.06, size = 260, color = 0x1d2127) {
+  const map = createSubFloorStudioTexture(THREE, color);
   const mat = new THREE.MeshStandardMaterial({
-    color,
-    roughness: 0.90,
-    metalness: 0.04,
+    color: map ? 0xffffff : color,
+    map,
+    roughness: 0.92,
+    metalness: 0.03,
   });
   const mesh = new THREE.Mesh(new THREE.PlaneGeometry(size, size), mat);
   mesh.rotation.x = -Math.PI / 2;
@@ -1835,6 +1893,14 @@ function createExtrudedDeckMesh(THREE, vertices, thickness, material) {
   geo.rotateX(Math.PI / 2);
   // Shift slightly so the top bevel sits flush at y = 0.0
   geo.translate(0, -0.06, 0);
+  // Normalize world-unit ExtrudeGeometry UVs so shared lab PVC textures tile naturally.
+  const uvAttr = geo.attributes.uv;
+  if (uvAttr) {
+    for (let i = 0; i < uvAttr.count; i++) {
+      uvAttr.setXY(i, uvAttr.getX(i) * 0.032, uvAttr.getY(i) * 0.032);
+    }
+    uvAttr.needsUpdate = true;
+  }
   geo.computeVertexNormals();
   const mesh = new THREE.Mesh(geo, material);
   mesh.receiveShadow = true;
@@ -1907,7 +1973,7 @@ function buildCircularOpenFieldVisual(THREE, spec, shared) {
   const R = 15.6;
   const wallH = 8.4;
 
-  group.add(createLabSubFloor(THREE, -0.35, 110, 0x202328));
+  group.add(createLabSubFloor(THREE, -0.35, 260, 0x1f2329));
 
   // Matte clinical cylindrical base plinth (top flush at y = 0.0)
   const floorMat = new THREE.MeshPhysicalMaterial({
@@ -1916,9 +1982,9 @@ function buildCircularOpenFieldVisual(THREE, spec, shared) {
     roughnessMap: shared?.labFloorRoughnessMap || null,
     normalMap: shared?.labFloorNormalMap || null,
     normalScale: new THREE.Vector2(0.06, 0.06),
-    roughness: 0.84,
+    roughness: 0.86,
     metalness: 0.0,
-    clearcoat: 0.04,
+    clearcoat: 0.02,
   });
   const floorDisc = new THREE.Mesh(new THREE.CylinderGeometry(R + 0.35, R + 0.55, 0.34, 72), floorMat);
   floorDisc.position.y = -0.17;
@@ -1932,15 +1998,15 @@ function buildCircularOpenFieldVisual(THREE, spec, shared) {
   addFloorLine(THREE, group, -1.6, 0, 1.6, 0, 0.08, 0x6c7780, 0.30, 0.014);
   addFloorLine(THREE, group, 0, -1.6, 0, 1.6, 0.08, 0x6c7780, 0.30, 0.014);
 
-  // Translucent frosted acrylic drum wall (open-ended cylinder)
+  // Crystal-clear acrylic drum wall (open-ended cylinder)
   const wallMat = new THREE.MeshPhysicalMaterial({
     color: 0xe4edf2,
-    roughness: 0.16,
+    roughness: 0.12,
     metalness: 0.02,
     transparent: true,
-    opacity: 0.30,
+    opacity: 0.17,
     clearcoat: 0.45,
-    clearcoatRoughness: 0.14,
+    clearcoatRoughness: 0.12,
     side: THREE.DoubleSide,
     depthWrite: false,
   });
@@ -1974,7 +2040,7 @@ function buildCircularOpenFieldVisual(THREE, spec, shared) {
   return group;
 }
 
-function buildElevatedPlusMazeVisual(THREE, spec) {
+function buildElevatedPlusMazeVisual(THREE, spec, shared) {
   const group = new THREE.Group();
   group.name = 'arena-elevated-plus-maze';
   const dropY = -8.5;
@@ -1982,15 +2048,19 @@ function buildElevatedPlusMazeVisual(THREE, spec) {
   const closedWallH = 6.2;
   const openLipH = 0.42;
 
-  // Recessed laboratory room floor beneath the elevated maze
-  group.add(createLabSubFloor(THREE, dropY, 130, 0x25282e));
-  const roomGrid = new THREE.GridHelper(96, 24, 0x383d46, 0x2e333b);
+  // Recessed laboratory room floor beneath the elevated maze (extends seamlessly into horizon fog)
+  group.add(createLabSubFloor(THREE, dropY, 260, 0x22262d));
+  const roomGrid = new THREE.GridHelper(110, 28, 0x353b45, 0x2a2f38);
   roomGrid.position.y = dropY + 0.02;
   group.add(roomGrid);
 
-  // Matte slate polypropylene maze deck (top flush at y = 0.0)
+  // Matte textured slate-putty polypropylene maze deck (top flush at y = 0.0)
   const deckMat = new THREE.MeshStandardMaterial({
-    color: 0xced3d8,
+    color: shared?.labFloorAlbedoMap ? 0xe4e8ec : 0xced3d8,
+    map: shared?.labFloorAlbedoMap || null,
+    roughnessMap: shared?.labFloorRoughnessMap || null,
+    normalMap: shared?.labFloorNormalMap || null,
+    normalScale: new THREE.Vector2(0.06, 0.06),
     roughness: 0.86,
     metalness: 0.02,
   });
@@ -2075,16 +2145,20 @@ function buildElevatedPlusMazeVisual(THREE, spec) {
   return group;
 }
 
-function buildYMazeVisual(THREE, spec) {
+function buildYMazeVisual(THREE, spec, shared) {
   const group = new THREE.Group();
   group.name = 'arena-y-maze';
   const deckThick = 0.45;
   const wallH = 6.2;
 
-  group.add(createLabSubFloor(THREE, -deckThick, 120, 0x1d2026));
+  group.add(createLabSubFloor(THREE, -deckThick, 260, 0x1c2026));
 
   const deckMat = new THREE.MeshStandardMaterial({
-    color: 0xe6e7e4,
+    color: shared?.labFloorAlbedoMap ? 0xf2f3f0 : 0xe6e7e4,
+    map: shared?.labFloorAlbedoMap || null,
+    roughnessMap: shared?.labFloorRoughnessMap || null,
+    normalMap: shared?.labFloorNormalMap || null,
+    normalScale: new THREE.Vector2(0.055, 0.055),
     roughness: 0.85,
     metalness: 0.0,
   });
@@ -2154,16 +2228,20 @@ function buildYMazeVisual(THREE, spec) {
   return group;
 }
 
-function buildTMazeVisual(THREE, spec) {
+function buildTMazeVisual(THREE, spec, shared) {
   const group = new THREE.Group();
   group.name = 'arena-t-maze';
   const deckThick = 0.45;
   const wallH = 6.2;
 
-  group.add(createLabSubFloor(THREE, -deckThick, 120, 0x1d2026));
+  group.add(createLabSubFloor(THREE, -deckThick, 260, 0x1c2026));
 
   const deckMat = new THREE.MeshStandardMaterial({
-    color: 0xe7e8e5,
+    color: shared?.labFloorAlbedoMap ? 0xf2f3f0 : 0xe7e8e5,
+    map: shared?.labFloorAlbedoMap || null,
+    roughnessMap: shared?.labFloorRoughnessMap || null,
+    normalMap: shared?.labFloorNormalMap || null,
+    normalScale: new THREE.Vector2(0.055, 0.055),
     roughness: 0.85,
     metalness: 0.0,
   });
@@ -2280,16 +2358,21 @@ function buildWireHoldingCup(THREE, x, z, accentColor, isSocial) {
   tagDot.position.y = H + 0.38;
   cup.add(tagDot);
 
-  // 18 vertical steel wire bars + mid-height reinforcing ring
+  // 18 vertical steel wire bars batched into a single InstancedMesh draw call + reinforcing rings
   const barGeo = new THREE.CylinderGeometry(0.055, 0.055, H, 8);
   const barCount = 18;
+  const barsInst = new THREE.InstancedMesh(barGeo, wireMat, barCount);
+  barsInst.name = 'holding-cup-wire-bars';
+  barsInst.castShadow = true;
+  const barDummy = new THREE.Object3D();
   for (let i = 0; i < barCount; i++) {
     const a = (i / barCount) * Math.PI * 2;
-    const bar = new THREE.Mesh(barGeo, wireMat);
-    bar.position.set(Math.cos(a) * (R - 0.10), H * 0.5, Math.sin(a) * (R - 0.10));
-    bar.castShadow = true;
-    cup.add(bar);
+    barDummy.position.set(Math.cos(a) * (R - 0.10), H * 0.5, Math.sin(a) * (R - 0.10));
+    barDummy.updateMatrix();
+    barsInst.setMatrixAt(i, barDummy.matrix);
   }
+  barsInst.instanceMatrix.needsUpdate = true;
+  cup.add(barsInst);
   for (const ry of [H * 0.35, H * 0.68]) {
     const ring = new THREE.Mesh(new THREE.TorusGeometry(R - 0.10, 0.055, 8, 32), wireMat);
     ring.rotation.x = Math.PI / 2;
@@ -2306,18 +2389,20 @@ function buildWireHoldingCup(THREE, x, z, accentColor, isSocial) {
     );
     pad.position.y = 0.42;
     cup.add(pad);
-    const plushBody = new THREE.Mesh(
-      new THREE.SphereGeometry(0.95, 16, 12),
-      new THREE.MeshStandardMaterial({ color: 0xb98a62, roughness: 0.85 })
-    );
-    plushBody.scale.set(0.85, 0.72, 1.22);
-    plushBody.position.set(0, 1.05, 0.1);
+    const stimulusMat = new THREE.MeshStandardMaterial({ color: 0xba8b63, roughness: 0.88 });
+    const plushBody = new THREE.Mesh(new THREE.SphereGeometry(0.92, 16, 12), stimulusMat);
+    plushBody.scale.set(0.84, 0.70, 1.20);
+    plushBody.position.set(0, 1.02, 0.12);
     cup.add(plushBody);
+    const plushHead = new THREE.Mesh(new THREE.SphereGeometry(0.46, 12, 10), stimulusMat);
+    plushHead.scale.set(0.86, 0.78, 1.12);
+    plushHead.position.set(0, 1.18, 1.02);
+    cup.add(plushHead);
   } else {
     // Clean geometric acrylic prism inside the non-social object cup
     const objMesh = new THREE.Mesh(
       new THREE.OctahedronGeometry(1.05, 0),
-      new THREE.MeshStandardMaterial({ color: 0x4b7d8e, roughness: 0.36, metalness: 0.14 })
+      new THREE.MeshStandardMaterial({ color: 0x4b7d8e, roughness: 0.34, metalness: 0.14 })
     );
     objMesh.position.y = 1.45;
     cup.add(objMesh);
@@ -2332,7 +2417,7 @@ function buildThreeChamberVisual(THREE, spec, shared) {
   const hz = spec.geometry.halfZ; // 11.2
   const wallH = 7.8;
 
-  group.add(createLabSubFloor(THREE, -0.35, 130, 0x1e2126));
+  group.add(createLabSubFloor(THREE, -0.35, 260, 0x1d2127));
 
   // Crisp non-glare rectangular floor deck (top flush at y = 0.0)
   const floorMat = new THREE.MeshPhysicalMaterial({
@@ -2341,7 +2426,7 @@ function buildThreeChamberVisual(THREE, spec, shared) {
     roughnessMap: shared?.labFloorRoughnessMap || null,
     normalMap: shared?.labFloorNormalMap || null,
     normalScale: new THREE.Vector2(0.05, 0.05),
-    roughness: 0.84,
+    roughness: 0.85,
     metalness: 0.0,
   });
   const deck = new THREE.Mesh(new THREE.BoxGeometry(hx * 2 + 0.8, 0.34, hz * 2 + 0.8), floorMat);
@@ -2355,14 +2440,14 @@ function buildThreeChamberVisual(THREE, spec, shared) {
   addFloorLine(THREE, group, -7.0, -3.7, -7.0, 3.7, 0.10, 0x7b858e, 0.32, 0.014);
   addFloorLine(THREE, group, 7.0, -3.7, 7.0, 3.7, 0.10, 0x7b858e, 0.32, 0.014);
 
-  // Outer clear polycarbonate walls + anodized frame rails
+  // Crystal-clear outer polycarbonate walls + anodized frame rails
   const glassMat = new THREE.MeshPhysicalMaterial({
     color: 0xdcf0f9,
-    roughness: 0.09,
+    roughness: 0.08,
     metalness: 0.0,
     transparent: true,
-    opacity: 0.24,
-    clearcoat: 0.42,
+    opacity: 0.14,
+    clearcoat: 0.48,
     side: THREE.DoubleSide,
     depthWrite: false,
   });
@@ -2381,10 +2466,10 @@ function buildThreeChamberVisual(THREE, spec, shared) {
   // Two clear polycarbonate internal dividers at x = ±7.0 with framed central doorways (z ∈ [-3.7, +3.7])
   const dividerMat = new THREE.MeshPhysicalMaterial({
     color: 0xcbe4f2,
-    roughness: 0.12,
+    roughness: 0.10,
     metalness: 0.02,
     transparent: true,
-    opacity: 0.42,
+    opacity: 0.30,
     clearcoat: 0.50,
     side: THREE.DoubleSide,
     depthWrite: false,
@@ -2398,24 +2483,27 @@ function buildThreeChamberVisual(THREE, spec, shared) {
       panel.position.set(divX, wallH * 0.5, 0.5 * (zMin + zMax));
       panel.renderOrder = 11;
       group.add(panel);
-      const topRail = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.16, segLen + 0.06), railMat);
+      const topRail = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.16, segLen + 0.04), railMat);
       topRail.position.set(divX, wallH + 0.06, 0.5 * (zMin + zMax));
       group.add(topRail);
     }
-    // Doorway vertical jambs + header lintel + raised clear sliding door above opening
+    // Doorway vertical jambs + header lintel + cleanly raised clear sliding door (zero overlap with header)
     for (const jz of [-3.7, 3.7]) {
       const jamb = new THREE.Mesh(new THREE.BoxGeometry(0.62, wallH + 1.8, 0.24), jambMat);
       jamb.position.set(divX, (wallH + 1.8) * 0.5, jz);
       jamb.castShadow = true;
       group.add(jamb);
     }
-    const header = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.30, 7.64), jambMat);
+    const header = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.30, 7.16), jambMat);
     header.position.set(divX, 4.45, 0);
     group.add(header);
-    const raisedDoor = new THREE.Mesh(new THREE.BoxGeometry(0.18, 4.4, 7.2), glassMat);
-    raisedDoor.position.set(divX, 6.8, 0);
+    const raisedDoor = new THREE.Mesh(new THREE.BoxGeometry(0.18, 4.30, 7.10), glassMat);
+    raisedDoor.position.set(divX, 6.95, 0);
     raisedDoor.renderOrder = 12;
     group.add(raisedDoor);
+    const doorTopBar = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.18, 7.12), railMat);
+    doorTopBar.position.set(divX, 9.18, 0);
+    group.add(doorTopBar);
   }
 
   // Two cylindrical wire holding cups (Left = Social stimulus, Right = Novel object)
@@ -2425,7 +2513,7 @@ function buildThreeChamberVisual(THREE, spec, shared) {
   return group;
 }
 
-function buildLightDarkBoxVisual(THREE, spec) {
+function buildLightDarkBoxVisual(THREE, spec, shared) {
   const group = new THREE.Group();
   group.name = 'arena-light-dark-box';
   const hx = spec.geometry.halfX; // 17.6
@@ -2433,124 +2521,146 @@ function buildLightDarkBoxVisual(THREE, spec) {
   const divX = -5.4;
   const wallH = 7.4;
 
-  group.add(createLabSubFloor(THREE, -0.35, 120, 0x1c1f24));
+  group.add(createLabSubFloor(THREE, -0.35, 260, 0x1b1f25));
 
-  // Light compartment floor (x ∈ [-5.4, +17.6], crisp bright matte white)
+  // Light compartment floor (x ∈ [-5.4, +17.6], crisp bright matte anti-glare white polymer)
   const lightW = hx - divX; // 23.0
-  const lightFloorMat = new THREE.MeshStandardMaterial({ color: 0xf7f8f6, roughness: 0.80, metalness: 0.0 });
+  const lightFloorMat = new THREE.MeshStandardMaterial({
+    color: 0xf9faf8,
+    roughnessMap: shared?.labFloorRoughnessMap || null,
+    normalMap: shared?.labFloorNormalMap || null,
+    normalScale: new THREE.Vector2(0.055, 0.055),
+    roughness: 0.82,
+    metalness: 0.0,
+  });
   const lightDeck = new THREE.Mesh(new THREE.BoxGeometry(lightW + 0.4, 0.34, hz * 2 + 0.6), lightFloorMat);
   lightDeck.position.set(divX + lightW * 0.5 + 0.2, -0.17, 0);
   lightDeck.receiveShadow = true;
   group.add(lightDeck);
 
-  // Dark compartment floor (x ∈ [-17.6, -5.4], matte charcoal black)
+  // Dark compartment floor (x ∈ [-17.6, -5.4], matte tactile charcoal polymer)
   const darkW = divX - (-hx); // 12.2
-  const darkFloorMat = new THREE.MeshStandardMaterial({ color: 0x24262b, roughness: 0.88, metalness: 0.04 });
+  const darkFloorMat = new THREE.MeshStandardMaterial({
+    color: 0x252830,
+    roughnessMap: shared?.labFloorRoughnessMap || null,
+    normalMap: shared?.labFloorNormalMap || null,
+    normalScale: new THREE.Vector2(0.065, 0.065),
+    roughness: 0.88,
+    metalness: 0.04,
+  });
   const darkDeck = new THREE.Mesh(new THREE.BoxGeometry(darkW + 0.4, 0.34, hz * 2 + 0.6), darkFloorMat);
   darkDeck.position.set(-hx + darkW * 0.5 - 0.2, -0.17, 0);
   darkDeck.receiveShadow = true;
   group.add(darkDeck);
 
-  // Materials for Light walls vs Dark walls (front +Z light wall is translucent viewing acrylic so mice remain fully visible)
-  const lightWallMat = new THREE.MeshStandardMaterial({ color: 0xeeeff0, roughness: 0.46, metalness: 0.02 });
+  // Materials for Light walls vs Dark walls (front +Z light wall is crystal-clear viewing acrylic)
+  const lightWallMat = new THREE.MeshStandardMaterial({ color: 0xeeeff0, roughness: 0.48, metalness: 0.02 });
   const lightFrontGlassMat = new THREE.MeshPhysicalMaterial({
     color: 0xe6f0f5,
-    roughness: 0.14,
+    roughness: 0.10,
     metalness: 0.0,
     transparent: true,
-    opacity: 0.24,
-    clearcoat: 0.42,
+    opacity: 0.14,
+    clearcoat: 0.45,
     side: THREE.DoubleSide,
     depthWrite: false,
   });
   const lightRailMat = new THREE.MeshStandardMaterial({ color: 0xd0d4da, roughness: 0.40, metalness: 0.25 });
-  const darkWallMat = new THREE.MeshStandardMaterial({ color: 0x1e2025, roughness: 0.56, metalness: 0.08 });
+  const darkWallMat = new THREE.MeshStandardMaterial({ color: 0x1e2025, roughness: 0.58, metalness: 0.08 });
   const darkRailMat = new THREE.MeshStandardMaterial({ color: 0x3b3f47, roughness: 0.42, metalness: 0.35 });
 
-  // Light compartment outer walls (North opaque, East opaque, South clear viewing acrylic — zero overlap at divX)
-  addWallSegment(THREE, group, divX, -hz, hx, -hz, 0, 1, wallH, 0.36, lightWallMat, lightRailMat, 0);
+  // Clean non-overlapping outer walls trimmed flush to the divider faces (zero corner Z-fighting)
+  const divHalf = 0.34;
+  addWallSegment(THREE, group, divX + divHalf, -hz, hx, -hz, 0, 1, wallH, 0.36, lightWallMat, lightRailMat, 0);
   addWallSegment(THREE, group, hx, -hz, hx, hz, -1, 0, wallH, 0.36, lightWallMat, lightRailMat, 0.72);
-  addWallSegment(THREE, group, hx, hz, divX, hz, 0, -1, wallH, 0.22, lightFrontGlassMat, lightRailMat, 0);
+  addWallSegment(THREE, group, hx, hz, divX + divHalf, hz, 0, -1, wallH, 0.22, lightFrontGlassMat, lightRailMat, 0);
 
-  // Dark compartment outer walls (North, West, South — clean butt joint at divX with no z-fighting)
-  addWallSegment(THREE, group, -hx, -hz, divX, -hz, 0, 1, wallH, 0.36, darkWallMat, darkRailMat, 0);
+  addWallSegment(THREE, group, -hx, -hz, divX - divHalf, -hz, 0, 1, wallH, 0.36, darkWallMat, darkRailMat, 0);
   addWallSegment(THREE, group, -hx, hz, -hx, -hz, 1, 0, wallH, 0.36, darkWallMat, darkRailMat, 0.72);
-  addWallSegment(THREE, group, divX, hz, -hx, hz, 0, -1, wallH, 0.36, darkWallMat, darkRailMat, 0);
+  addWallSegment(THREE, group, divX - divHalf, hz, -hx, hz, 0, -1, wallH, 0.36, darkWallMat, darkRailMat, 0);
 
-  // Dual-faced transition wall at x = -5.4 with framed doorway (z ∈ [-3.7, +3.7], height 4.1)
-  for (const [zMin, zMax] of [[-hz, -3.7], [3.7, hz]]) {
+  // Dual-faced transition wall at x = -5.4 with framed doorway (z ∈ [-3.7, +3.7], height 4.1).
+  // Panels span to ±(hz + 0.34) so outer walls butt cleanly into the side faces with zero coplanar overlap.
+  for (const [zMin, zMax] of [[-(hz + 0.34), -3.7], [3.7, hz + 0.34]]) {
     const segLen = zMax - zMin;
     const zMid = 0.5 * (zMin + zMax);
     const darkSide = new THREE.Mesh(new THREE.BoxGeometry(0.32, wallH, segLen), darkWallMat);
-    darkSide.position.set(divX - 0.16, wallH * 0.5, zMid);
+    darkSide.position.set(divX - 0.165, wallH * 0.5, zMid);
     darkSide.castShadow = true;
     darkSide.receiveShadow = true;
     group.add(darkSide);
     const lightSide = new THREE.Mesh(new THREE.BoxGeometry(0.32, wallH, segLen), lightWallMat);
-    lightSide.position.set(divX + 0.16, wallH * 0.5, zMid);
+    lightSide.position.set(divX + 0.165, wallH * 0.5, zMid);
     lightSide.castShadow = true;
     lightSide.receiveShadow = true;
     group.add(lightSide);
   }
   // Lintel above the mouse transition opening
   const lintelH = wallH - 4.1;
-  const lintelDark = new THREE.Mesh(new THREE.BoxGeometry(0.32, lintelH, 7.4), darkWallMat);
-  lintelDark.position.set(divX - 0.16, 4.1 + lintelH * 0.5, 0);
+  const lintelDark = new THREE.Mesh(new THREE.BoxGeometry(0.32, lintelH, 7.36), darkWallMat);
+  lintelDark.position.set(divX - 0.165, 4.1 + lintelH * 0.5, 0);
   lintelDark.castShadow = true;
   group.add(lintelDark);
-  const lintelLight = new THREE.Mesh(new THREE.BoxGeometry(0.32, lintelH, 7.4), lightWallMat);
-  lintelLight.position.set(divX + 0.16, 4.1 + lintelH * 0.5, 0);
+  const lintelLight = new THREE.Mesh(new THREE.BoxGeometry(0.32, lintelH, 7.36), lightWallMat);
+  lintelLight.position.set(divX + 0.165, 4.1 + lintelH * 0.5, 0);
   lintelLight.castShadow = true;
   group.add(lintelLight);
 
-  // Brushed doorway frame trim
+  // Single unified anodized divider top rail (zero light/dark rail clash)
   const frameMat = new THREE.MeshStandardMaterial({ color: 0x8e96a0, roughness: 0.34, metalness: 0.72 });
+  const dividerCap = new THREE.Mesh(new THREE.BoxGeometry(0.70, 0.14, hz * 2 + 0.76), frameMat);
+  dividerCap.position.set(divX, wallH + 0.05, 0);
+  group.add(dividerCap);
+
+  // Brushed doorway frame trim
   for (const jz of [-3.7, 3.7]) {
-    const post = new THREE.Mesh(new THREE.BoxGeometry(0.76, 4.2, 0.16), frameMat);
+    const post = new THREE.Mesh(new THREE.BoxGeometry(0.74, 4.2, 0.16), frameMat);
     post.position.set(divX, 2.1, jz);
     group.add(post);
   }
-  const sillTop = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.16, 7.56), frameMat);
+  const sillTop = new THREE.Mesh(new THREE.BoxGeometry(0.74, 0.16, 7.56), frameMat);
   sillTop.position.set(divX, 4.15, 0);
   group.add(sillTop);
 
-  // Translucent smoked cutaway acrylic canopy over the Dark compartment
-  // (conveys darkened shelter while keeping top-down/oblique mouse visibility clear!)
+  // Translucent smoked cutaway acrylic canopy seated cleanly ABOVE dark rails (zero Z-fighting!)
   const canopyMat = new THREE.MeshPhysicalMaterial({
     color: 0x16181d,
     roughness: 0.18,
     metalness: 0.06,
     transparent: true,
-    opacity: 0.32,
+    opacity: 0.28,
     clearcoat: 0.65,
     side: THREE.DoubleSide,
     depthWrite: false,
   });
-  const canopy = new THREE.Mesh(new THREE.BoxGeometry(darkW + 0.3, 0.16, hz * 2 + 0.3), canopyMat);
-  canopy.position.set(-hx + darkW * 0.5, wallH + 0.10, 0);
+  const canopy = new THREE.Mesh(new THREE.BoxGeometry(darkW + 0.24, 0.14, hz * 2 + 0.34), canopyMat);
+  canopy.position.set(-hx + darkW * 0.5 - 0.12, wallH + 0.24, 0);
   canopy.renderOrder = 14;
   group.add(canopy);
 
   return group;
 }
 
-function buildBarnesMazeVisual(THREE) {
+function buildBarnesMazeVisual(THREE, shared) {
   const group = new THREE.Group();
   group.name = 'arena-barnes-maze';
   const tableR = 16.0;
   const deckThick = 0.62;
   const dropY = -8.5;
 
-  // Recessed laboratory room floor below the Barnes table
-  group.add(createLabSubFloor(THREE, dropY, 140, 0x24272d));
-  const roomGrid = new THREE.GridHelper(104, 26, 0x373c45, 0x2d323a);
+  // Recessed laboratory room floor below the Barnes table (extends seamlessly into horizon fog)
+  group.add(createLabSubFloor(THREE, dropY, 260, 0x21252c));
+  const roomGrid = new THREE.GridHelper(112, 28, 0x353b45, 0x2a2f38);
   roomGrid.position.y = dropY + 0.02;
   group.add(roomGrid);
 
-  // Elevated circular white tabletop (top flush at y = 0.0)
+  // Elevated circular white anti-glare tabletop (top flush at y = 0.0)
   const tableMat = new THREE.MeshStandardMaterial({
-    color: 0xf0f1ee,
-    roughness: 0.80,
+    color: 0xf4f5f2,
+    roughnessMap: shared?.labFloorRoughnessMap || null,
+    normalMap: shared?.labFloorNormalMap || null,
+    normalScale: new THREE.Vector2(0.055, 0.055),
+    roughness: 0.82,
     metalness: 0.0,
   });
   const table = new THREE.Mesh(new THREE.CylinderGeometry(tableR, tableR, deckThick, 72), tableMat);
@@ -2559,14 +2669,28 @@ function buildBarnesMazeVisual(THREE) {
   table.castShadow = true;
   group.add(table);
 
+  // Subtle brushed aluminum tabletop apron collar
+  const apronMat = new THREE.MeshStandardMaterial({ color: 0xbcc2ca, roughness: 0.36, metalness: 0.58 });
+  const apron = new THREE.Mesh(new THREE.TorusGeometry(tableR + 0.02, 0.08, 8, 72), apronMat);
+  apron.rotation.x = Math.PI / 2;
+  apron.position.y = -0.06;
+  group.add(apron);
+
   // Subtle center start-ring & perimeter ring markings
   addFloorRing(THREE, group, 0, 0, 5.42, 5.54, 0x808992, 0.30, 0.012);
   addFloorRing(THREE, group, 0, 0, 11.45, 11.55, 0x9aa2aa, 0.22, 0.012);
 
-  // 18 evenly spaced circular perimeter escape holes
-  const holeDarkMat = new THREE.MeshStandardMaterial({ color: 0x101216, roughness: 0.96, metalness: 0.0 });
+  // 18 circular perimeter escape holes batched via InstancedMesh (54 draw calls -> 4 draw calls)
+  const holeDepthTex = createBarnesHoleDepthTexture(THREE);
+  const holeDarkMat = new THREE.MeshStandardMaterial({
+    color: holeDepthTex ? 0xffffff : 0x101216,
+    map: holeDepthTex,
+    roughness: 0.96,
+    metalness: 0.0,
+  });
+  const holeWellMat = new THREE.MeshStandardMaterial({ color: 0x0f1116, roughness: 0.96, metalness: 0.0 });
   const holeRimMat = new THREE.MeshStandardMaterial({ color: 0xd0d4d8, roughness: 0.55, metalness: 0.1 });
-  const escapeRimMat = new THREE.MeshStandardMaterial({ color: 0x5c8f73, roughness: 0.50, metalness: 0.15 });
+  const escapeRimMat = new THREE.MeshStandardMaterial({ color: 0x4f8e6b, roughness: 0.46, metalness: 0.18 });
   const holeDiscGeo = new THREE.CircleGeometry(BARNES_HOLE_RADIUS, 28);
   holeDiscGeo.rotateX(-Math.PI / 2);
   const holeRimGeo = new THREE.TorusGeometry(BARNES_HOLE_RADIUS + 0.04, 0.075, 10, 28);
@@ -2580,20 +2704,43 @@ function buildBarnesMazeVisual(THREE) {
     true
   );
 
-  for (const hole of BARNES_MAZE_HOLES) {
-    const disc = new THREE.Mesh(holeDiscGeo, holeDarkMat);
-    disc.position.set(hole.x, 0.010, hole.z);
-    disc.renderOrder = 3;
-    group.add(disc);
+  const totalHoles = BARNES_MAZE_HOLES.length;
+  const decoyHoles = BARNES_MAZE_HOLES.filter(h => !h.isEscape);
+  const holeDiscsInst = new THREE.InstancedMesh(holeDiscGeo, holeDarkMat, totalHoles);
+  holeDiscsInst.name = 'barnes-hole-discs';
+  holeDiscsInst.renderOrder = 3;
+  const decoyRimsInst = new THREE.InstancedMesh(holeRimGeo, holeRimMat, decoyHoles.length);
+  decoyRimsInst.name = 'barnes-decoy-hole-rims';
+  const holeWellsInst = new THREE.InstancedMesh(holeWellGeo, holeWellMat, totalHoles);
+  holeWellsInst.name = 'barnes-hole-wells';
 
-    const rim = new THREE.Mesh(holeRimGeo, hole.isEscape ? escapeRimMat : holeRimMat);
-    rim.position.set(hole.x, 0.015, hole.z);
-    group.add(rim);
+  const holeDummy = new THREE.Object3D();
+  let decoyIdx = 0;
+  for (let i = 0; i < totalHoles; i++) {
+    const hole = BARNES_MAZE_HOLES[i];
+    holeDummy.position.set(hole.x, 0.012, hole.z);
+    holeDummy.updateMatrix();
+    holeDiscsInst.setMatrixAt(i, holeDummy.matrix);
 
-    const well = new THREE.Mesh(holeWellGeo, holeDarkMat);
-    well.position.set(hole.x, -deckThick - 0.15, hole.z);
-    group.add(well);
+    holeDummy.position.set(hole.x, -deckThick - 0.15, hole.z);
+    holeDummy.updateMatrix();
+    holeWellsInst.setMatrixAt(i, holeDummy.matrix);
+
+    if (hole.isEscape) {
+      const escapeRim = new THREE.Mesh(holeRimGeo, escapeRimMat);
+      escapeRim.name = 'barnes-escape-hole-rim';
+      escapeRim.position.set(hole.x, 0.016, hole.z);
+      group.add(escapeRim);
+    } else {
+      holeDummy.position.set(hole.x, 0.016, hole.z);
+      holeDummy.updateMatrix();
+      decoyRimsInst.setMatrixAt(decoyIdx++, holeDummy.matrix);
+    }
   }
+  holeDiscsInst.instanceMatrix.needsUpdate = true;
+  decoyRimsInst.instanceMatrix.needsUpdate = true;
+  holeWellsInst.instanceMatrix.needsUpdate = true;
+  group.add(holeDiscsInst, decoyRimsInst, holeWellsInst);
 
   // Visible dark under-table escape box slung under Hole #0 (North, x=0, z=-13.6)
   const escapeBoxMat = new THREE.MeshStandardMaterial({ color: 0x262b33, roughness: 0.65, metalness: 0.18 });
@@ -2667,7 +2814,7 @@ function buildNovelObjectVisual(THREE, spec, shared) {
   const hz = spec.geometry.halfZ; // 15.6
   const wallH = 8.0;
 
-  group.add(createLabSubFloor(THREE, -0.35, 120, 0x1e2126));
+  group.add(createLabSubFloor(THREE, -0.35, 260, 0x1d2127));
 
   // Matte low-glare square floor deck (top flush at y = 0.0)
   const floorMat = new THREE.MeshPhysicalMaterial({
@@ -2676,7 +2823,7 @@ function buildNovelObjectVisual(THREE, spec, shared) {
     roughnessMap: shared?.labFloorRoughnessMap || null,
     normalMap: shared?.labFloorNormalMap || null,
     normalScale: new THREE.Vector2(0.055, 0.055),
-    roughness: 0.84,
+    roughness: 0.85,
     metalness: 0.0,
   });
   const deck = new THREE.Mesh(new THREE.BoxGeometry(hx * 2 + 0.8, 0.34, hz * 2 + 0.8), floorMat);
@@ -2692,14 +2839,14 @@ function buildNovelObjectVisual(THREE, spec, shared) {
   addFloorLine(THREE, group, -8.0, -8.0, -8.0, 8.0, 0.08, 0x7c848c, 0.22, 0.014);
   addFloorLine(THREE, group, 8.0, -8.0, 8.0, 8.0, 0.08, 0x7c848c, 0.22, 0.014);
 
-  // Matte light-gray acrylic outer walls (front wall slightly translucent so oblique view stays unobstructed)
+  // Matte light-gray acrylic outer walls (crystal-clear front viewing acrylic never washes out coats)
   const backWallMat = new THREE.MeshStandardMaterial({ color: 0xd9ddd9, roughness: 0.62, metalness: 0.02 });
   const frontGlassMat = new THREE.MeshPhysicalMaterial({
     color: 0xe4eef4,
-    roughness: 0.14,
+    roughness: 0.10,
     transparent: true,
-    opacity: 0.24,
-    clearcoat: 0.4,
+    opacity: 0.13,
+    clearcoat: 0.45,
     side: THREE.DoubleSide,
     depthWrite: false,
   });
@@ -2710,17 +2857,18 @@ function buildNovelObjectVisual(THREE, spec, shared) {
   addWallSegment(THREE, group, hx, -hz, hx, hz, -1, 0, wallH, 0.34, backWallMat, railMat);
   addWallSegment(THREE, group, hx, hz, -hx, hz, 0, -1, wallH, 0.22, frontGlassMat, railMat);
 
-  // Familiar Object (-6.4, -2.4): Weighted laboratory reagent bottle / cylindrical glass flask
+  // Familiar Object (-6.4, -2.4): Weighted laboratory borosilicate reagent bottle with teal solution
   const familiar = new THREE.Group();
   familiar.position.set(-6.4, 0, -2.4);
   const bottleBodyMat = new THREE.MeshPhysicalMaterial({
     color: 0x5c9db3,
-    roughness: 0.18,
-    metalness: 0.05,
-    clearcoat: 0.85,
-    clearcoatRoughness: 0.12,
+    roughness: 0.16,
+    metalness: 0.04,
+    clearcoat: 0.90,
+    clearcoatRoughness: 0.10,
   });
-  const bottleCapMat = new THREE.MeshStandardMaterial({ color: 0x24566a, roughness: 0.42, metalness: 0.15 });
+  const bottleCapMat = new THREE.MeshStandardMaterial({ color: 0x1e4d62, roughness: 0.40, metalness: 0.14 });
+  const bottleRingMat = new THREE.MeshStandardMaterial({ color: 0xdbe3e8, roughness: 0.45, metalness: 0.22 });
   const bottleBase = new THREE.Mesh(new THREE.CylinderGeometry(1.98, 2.02, 3.6, 28), bottleBodyMat);
   bottleBase.position.y = 1.8;
   bottleBase.castShadow = true;
@@ -2730,8 +2878,12 @@ function buildNovelObjectVisual(THREE, spec, shared) {
   bottleShoulder.position.y = 4.02;
   bottleShoulder.castShadow = true;
   familiar.add(bottleShoulder);
+  const bottleNeckRing = new THREE.Mesh(new THREE.TorusGeometry(1.16, 0.08, 8, 24), bottleRingMat);
+  bottleNeckRing.rotation.x = Math.PI / 2;
+  bottleNeckRing.position.y = 4.44;
+  familiar.add(bottleNeckRing);
   const bottleCap = new THREE.Mesh(new THREE.CylinderGeometry(1.22, 1.22, 0.92, 24), bottleCapMat);
-  bottleCap.position.y = 4.88;
+  bottleCap.position.y = 4.92;
   bottleCap.castShadow = true;
   familiar.add(bottleCap);
   // Subtle white measurement graduation bands
@@ -2795,17 +2947,17 @@ export function createArenaVisual(THREE, arenaSpec, context = {}) {
     case 'circular_open_field':
       return buildCircularOpenFieldVisual(THREE, arenaSpec, context);
     case 'elevated_plus_maze':
-      return buildElevatedPlusMazeVisual(THREE, arenaSpec);
+      return buildElevatedPlusMazeVisual(THREE, arenaSpec, context);
     case 'y_maze':
-      return buildYMazeVisual(THREE, arenaSpec);
+      return buildYMazeVisual(THREE, arenaSpec, context);
     case 't_maze':
-      return buildTMazeVisual(THREE, arenaSpec);
+      return buildTMazeVisual(THREE, arenaSpec, context);
     case 'three_chamber':
       return buildThreeChamberVisual(THREE, arenaSpec, context);
     case 'light_dark_box':
-      return buildLightDarkBoxVisual(THREE, arenaSpec);
+      return buildLightDarkBoxVisual(THREE, arenaSpec, context);
     case 'barnes_maze':
-      return buildBarnesMazeVisual(THREE);
+      return buildBarnesMazeVisual(THREE, context);
     case 'novel_object':
       return buildNovelObjectVisual(THREE, arenaSpec, context);
     default:

@@ -54,6 +54,10 @@ camera preserves your orbit angle while moving with the subject.
 - **Pause Simulation** freezes motion and contact solving. The camera and pose-skeleton
   overlay remain usable while paused.
 - **Playback Speed** supports slow motion down to 0.25×, up to 1.5×.
+- **Lighting Preset** (**Lighting → Lighting Preset**) switches between calibrated
+  studio looks (`Studio Daylight`, `Warm Lab`, `High Contrast`, `IR Night`, and
+  `CaLMS Monochrome`) while synchronizing key/rim shader light directions for
+  anisotropic fur and subsurface ear scattering.
 - **Quality Mode** changes pixel resolution and shadow resolution without changing
   exposure. **Post-Processing** applies ACES tone mapping and sRGB output encoding
   around the active orbit target so optional vignette, subtle macro depth-of-field,
@@ -134,6 +138,8 @@ const api = window.annolidTwoMice;
 api.getArenas();                // list all 10 neuroscience arena specs and semantic zones
 api.getArena();                 // active arena metadata
 api.setArena('elevated_plus_maze'); // switch arena by id, alias, or GUI label (throws RangeError if invalid)
+api.getLightingPresets();       // list available studio lighting preset names
+api.setLightingPreset('High Contrast'); // switch lighting preset live (throws RangeError if invalid)
 api.getActionSpec();            // joint names, ranges, neutral pose, gaits, command spec
 api.getObservation(1);          // arena, semantic zone, egocentric velocity, yaw rate, joint positions/targets,
                                 // foot contacts and slip, CPG phases, behavior state

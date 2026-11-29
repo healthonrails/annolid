@@ -619,3 +619,73 @@ def test_fly_brain_connectome_navigates_all_multi_arm_and_chamber_mazes_to_rewar
         assert metrics["reachedReward"] is True, (
             f"Fly-Brain connectome did not reach reward in {arena_id}: {metrics}"
         )
+
+
+def test_arena_atmosphere_metadata_and_instanced_apparatus_visuals():
+    result = _run_js(
+        """
+        import { THREE } from './annolid/gui/assets/threejs/annolid_threejs_runtime.js';
+        import {
+          ARENA_CATALOG,
+          getArenaSpec,
+          createArenaVisual,
+        } from './annolid/gui/assets/threejs/two_mice_arenas.js';
+
+        globalThis.document = {
+          createElement() {
+            return {
+              width: 0,
+              height: 0,
+              getContext() {
+                return new Proxy({}, {
+                  get(_t, key) {
+                    if (key === 'createRadialGradient' || key === 'createLinearGradient') {
+                      return () => ({ addColorStop() {} });
+                    }
+                    return () => {};
+                  },
+                });
+              },
+            };
+          },
+        };
+
+        const atmosphereValid = ARENA_CATALOG.every(
+          spec =>
+            spec.atmosphere
+            && Number.isFinite(spec.atmosphere.background)
+            && Number.isFinite(spec.atmosphere.fogColor)
+            && Number.isFinite(spec.atmosphere.fogDensity)
+            && spec.atmosphere.fogDensity >= 0
+        );
+
+        const threeChamber = createArenaVisual(THREE, getArenaSpec('three_chamber'), {});
+        let cupWireInstancedCount = 0;
+        threeChamber.traverse(node => {
+          if (node.isInstancedMesh && node.name === 'holding-cup-wire-bars') {
+            cupWireInstancedCount += node.count;
+          }
+        });
+
+        const barnes = createArenaVisual(THREE, getArenaSpec('barnes_maze'), {});
+        const barnesInstanced = {};
+        barnes.traverse(node => {
+          if (node.isInstancedMesh) {
+            barnesInstanced[node.name] = node.count;
+          }
+        });
+
+        console.log(JSON.stringify({
+          atmosphereValid,
+          cupWireInstancedCount,
+          barnesInstanced,
+        }));
+        """
+    )
+    assert result["atmosphereValid"] is True
+    assert result["cupWireInstancedCount"] == 36
+    assert result["barnesInstanced"] == {
+        "barnes-hole-discs": 18,
+        "barnes-decoy-hole-rims": 17,
+        "barnes-hole-wells": 18,
+    }
