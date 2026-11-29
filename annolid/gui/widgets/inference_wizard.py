@@ -147,6 +147,19 @@ class SelectModelPage(QtWidgets.QWizardPage):
                     self.yolo_quick_combo.addItem(f"Trained: {ckpt.display_name}", p)
             except Exception:
                 pass
+            try:
+                from annolid.services.model_zoo import discover_installed_zoo_weights
+
+                for st in discover_installed_zoo_weights(backend="yolo"):
+                    if st.primary_weight_path is None:
+                        continue
+                    p = str(st.primary_weight_path)
+                    if p in seen:
+                        continue
+                    seen.add(p)
+                    self.yolo_quick_combo.addItem(f"Model Zoo: {st.entry.name}", p)
+            except Exception:
+                pass
             if seen:
                 self.yolo_quick_combo.insertSeparator(self.yolo_quick_combo.count())
             for cfg in yolo_registry_weight_configs(include_yoloe=True):
@@ -1477,6 +1490,14 @@ class InferenceWizard(QtWidgets.QWizard):
 
         # Pre-fill if provided
         if model_path:
+            lowered_model = str(model_path).strip().lower()
+            if lowered_model.endswith(".pth"):
+                target_type = "dino_kpseg" if "kpseg" in lowered_model else "detectron2"
+                for btn in self.select_model_page.type_group.buttons():
+                    if btn.objectName() == target_type:
+                        btn.setChecked(True)
+                        self.select_model_page._on_type_changed(btn)
+                        break
             self.select_model_page.model_edit.setText(model_path)
         if video_path:
             self.select_videos_page.set_single_video(video_path)

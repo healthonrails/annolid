@@ -3,6 +3,7 @@ from __future__ import annotations
 from hashlib import sha256
 import hashlib
 import hmac
+import os
 from pathlib import Path
 import urllib.parse
 import urllib.request
@@ -95,6 +96,22 @@ def model_downloads_dir() -> Path:
     return annolid_workspace_dir() / "downloads"
 
 
+def pretrained_models_dir(models_dir: str | Path | None = None) -> Path:
+    """Return the shared local folder for pretrained and community Model Zoo checkpoints.
+
+    Precedence:
+      1) Explicit ``models_dir`` argument
+      2) ``ANNOLID_MODELS_DIR`` environment variable
+      3) ``~/.annolid/models``
+    """
+    if models_dir is not None and str(models_dir).strip():
+        return Path(models_dir).expanduser()
+    env_override = str(os.environ.get("ANNOLID_MODELS_DIR", "") or "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    return Path.home() / ".annolid" / "models"
+
+
 def candidate_model_paths(path_value: str | Path) -> list[Path]:
     raw = str(path_value or "").strip()
     if not raw:
@@ -104,6 +121,7 @@ def candidate_model_paths(path_value: str | Path) -> list[Path]:
     candidates: list[Path] = [path]
     if not path.is_absolute():
         candidates.append(annolid_workspace_dir() / path)
+        candidates.append(pretrained_models_dir() / path)
         try:
             candidates.append((Path.cwd() / path).resolve())
         except Exception:

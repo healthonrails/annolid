@@ -19,6 +19,7 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "Models",
         (
             "list-models",
+            "model-zoo",
             "dinov3-models",
             "train",
             "predict",
@@ -360,6 +361,10 @@ def _collect_root_command_help(
     command_help.setdefault(
         "runtime",
         "Inspect and install optional on-demand runtime packages and profiles.",
+    )
+    command_help.setdefault(
+        "model-zoo",
+        "Browse, download, install, and share pretrained models in ~/.annolid/models/.",
     )
     command_help.setdefault(
         "runs",
@@ -3027,6 +3032,12 @@ def _dispatch_operator_commands(argv: list[str]) -> Optional[int]:
     # annolid-run runtime ...
     if argv[0] == "runtime":
         return _cmd_runtime_cli(argv[1:])
+
+    # annolid-run model-zoo ...
+    if argv[0] == "model-zoo":
+        from annolid.services.model_zoo_cli import main as model_zoo_cli_main
+
+        return int(model_zoo_cli_main(argv[1:]))
 
     # annolid-run runs ...
     if argv[0] == "runs":

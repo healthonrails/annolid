@@ -91,6 +91,7 @@ kin = analyze_kinematics("trial_01_tracked.csv", fps=30.0, px_per_cm=12.5)
 
 ## Optional Next Layers
 
+- Pretrained models by behavioral paradigm & few-shot fine-tuning: [Pretrained Model Zoo](model_zoo.md)
 - Zone analysis and assay summaries: [Zone Analysis](zone_analysis.md)
 - Video depth estimation: [Video Depth Anything](video_depth_anything.md)
 - DINOv3 sparse-seed keypoint tracking: [DINOv3 Keypoint Tracking](dinov3_keypoint_tracking.md)

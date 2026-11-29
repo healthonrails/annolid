@@ -10,7 +10,7 @@
 
 Annolid brings image and video annotation, instance segmentation, multi-animal tracking, keypoint tracking, and behavior analysis into a desktop application with companion command-line tools. Start with a representative labeled frame, track or propagate annotations, review difficult moments, and export results for analysis.
 
-[User guide](https://annolid.com) · [Getting started](docs/getting_started.md) · [Tutorials](docs/tutorials.md) · [Report an issue](https://github.com/healthonrails/annolid/issues) · [YouTube](https://www.youtube.com/@annolid)
+[User guide](https://annolid.com) · [Getting started](docs/getting_started.md) · [Model Zoo](docs/model_zoo.md) · [Tutorials](docs/tutorials.md) · [Report an issue](https://github.com/healthonrails/annolid/issues) · [YouTube](https://www.youtube.com/@annolid)
 
 ![Annolid desktop interface for video annotation and instance segmentation](docs/imgs/annolid_ui.png)
 
@@ -202,6 +202,7 @@ See the [labeling guide](docs/labeling_guide.md) (what to label, shape choices, 
 
 | Workflow | Guide |
 | --- | --- |
+| Pretrained models by behavioral paradigm & few-shot fine-tuning | [Pretrained Model Zoo](docs/model_zoo.md) |
 | Behavior events, Timeline, and Flags | [Behavior labeling](docs/tutorials/behavior_timeline_flags_bot.md) |
 | Zones and assay summaries | [Zone Analysis](docs/zone_analysis.md) |
 | Sparse body-part tracking | [DINOv3](docs/dinov3_keypoint_tracking.md), [TAPNext ONNX](docs/tapnext.md), [CoWTracker](docs/cowtracker.md) |
@@ -270,7 +271,7 @@ If you use Annolid in your research, please cite:
 ## Additional Resources
 
 - **Example dataset (COCO format):** [Download from Google Drive](https://drive.google.com/file/d/1fUXCLnoJ5SwXg54mj0NBKGzidsV8ALVR/view?usp=sharing).
-- **Pretrained models:** Available in the [shared Google Drive folder](https://drive.google.com/drive/folders/1t1eXxoSN2irKRBJ8I7i3LHkjdGev7whF?usp=sharing).
+- **Pretrained Model Zoo & shared weights:** Browse by behavioral paradigm in the [Pretrained Model Zoo guide](docs/model_zoo.md), manage local checkpoints in `~/.annolid/models/` via `annolid-run model-zoo list` or **AI & Models → Pretrained Model Zoo…**, or open the [shared Google Drive folder](https://drive.google.com/drive/folders/1t1eXxoSN2irKRBJ8I7i3LHkjdGev7whF?usp=sharing).
 - **Feature requests & bug reports:** Open an issue at [github.com/healthonrails/annolid/issues](https://github.com/healthonrails/annolid/issues).
 - **Additional videos:** Visit the [Annolid YouTube channel](https://www.youtube.com/@annolid) for demonstrations and talks.
 

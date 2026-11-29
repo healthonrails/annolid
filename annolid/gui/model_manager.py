@@ -59,6 +59,7 @@ class AIModelManager(QtCore.QObject):
         self._missing_custom_weights_logged: Set[str] = set()
         self._custom_model_configs: List[ModelConfig] = self._load_custom_models()
         self._auto_discovered_configs: List[ModelConfig] = []
+        self._zoo_discovered_configs: List[ModelConfig] = []
         self._runtime_registry: List[ModelConfig] = get_runtime_model_registry(
             config=self._config,
             settings=self._settings,
@@ -103,15 +104,18 @@ class AIModelManager(QtCore.QObject):
 
     @property
     def custom_model_names(self) -> List[str]:
-        return [cfg.display_name for cfg in self._available_custom_models] + [
-            cfg.display_name for cfg in self._auto_discovered_configs
-        ]
+        return (
+            [cfg.display_name for cfg in self._available_custom_models]
+            + [cfg.display_name for cfg in self._auto_discovered_configs]
+            + [cfg.display_name for cfg in self._zoo_discovered_configs]
+        )
 
     @property
     def all_model_configs(self) -> List[ModelConfig]:
         return [
             *self._runtime_registry,
             *self._auto_discovered_configs,
+            *self._zoo_discovered_configs,
             *self._available_custom_models,
         ]
 
@@ -134,6 +138,7 @@ class AIModelManager(QtCore.QObject):
             return None
 
         self._discover_recent_runs()
+        self._discover_model_zoo_models()
         target_name: Optional[str] = None
         for cfg in self.all_model_configs:
             wf = str(getattr(cfg, "weight_file", "") or "").strip()
@@ -200,6 +205,7 @@ class AIModelManager(QtCore.QObject):
         combo = self._combo
         self._prune_missing_custom_models()
         self._discover_recent_runs()
+        self._discover_model_zoo_models()
         preserve = (
             target_selection
             or self._last_selection
@@ -238,7 +244,8 @@ class AIModelManager(QtCore.QObject):
                 if combo.findText(name) == -1:
                     self._add_model_combo_item(name)
 
-            for name in self.custom_model_names:
+            for cfg in self._available_custom_models:
+                name = cfg.display_name
                 if combo.findText(name) == -1:
                     self._add_model_combo_item(name)
 
@@ -619,9 +626,12 @@ class AIModelManager(QtCore.QObject):
 
         custom_names = {cfg.display_name for cfg in self._available_custom_models}
         discovered_names = {cfg.display_name for cfg in self._auto_discovered_configs}
+        zoo_names = {cfg.display_name for cfg in self._zoo_discovered_configs}
         for cfg in self.all_model_configs:
             if cfg.display_name in custom_names:
                 group = self.tr("Custom models")
+            elif cfg.display_name in zoo_names:
+                group = self.tr("Pretrained Model Zoo")
             elif cfg.display_name in discovered_names:
                 group = self.tr("Recent training runs")
             else:
@@ -855,3 +865,35 @@ class AIModelManager(QtCore.QObject):
         # Sort by modification time descending and keep top 5
         candidates.sort(key=lambda x: x[0], reverse=True)
         self._auto_discovered_configs = [cfg for _, cfg in candidates[:5]]
+
+    def _discover_model_zoo_models(self) -> None:
+        """Discover locally installed Model Zoo checkpoints in ``~/.annolid/models/``."""
+        try:
+            from annolid.services.model_zoo import discover_installed_zoo_weights
+
+            statuses = discover_installed_zoo_weights(include_builtin_managed=False)
+        except Exception:
+            self._zoo_discovered_configs = []
+            return
+
+        discovered: List[ModelConfig] = []
+        seen_weights: set[str] = set()
+        for st in statuses:
+            primary = st.primary_weight_path
+            if primary is None:
+                continue
+            weight_key = str(primary)
+            if weight_key in seen_weights:
+                continue
+            seen_weights.add(weight_key)
+            is_cutie = st.entry.backend == "cutie" or _is_cutie_checkpoint_file(primary)
+            identifier = f"cutie_custom:{weight_key}" if is_cutie else weight_key
+            display = f"Model Zoo: {st.entry.name}"
+            discovered.append(
+                ModelConfig(
+                    display_name=display,
+                    identifier=identifier,
+                    weight_file=weight_key,
+                )
+            )
+        self._zoo_discovered_configs = discovered

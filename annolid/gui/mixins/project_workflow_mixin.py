@@ -1278,8 +1278,13 @@ class ProjectWorkflowMixin:
             5000,
         )
 
-    def open_training_wizard(self) -> None:
-        """Open the training wizard for guided model training."""
+    def open_training_wizard(
+        self,
+        *,
+        initial_weights: Optional[str] = None,
+        initial_backend: Optional[str] = None,
+    ) -> None:
+        """Open the training wizard for guided model training or few-shot fine-tuning."""
         from annolid.gui.widgets.training_wizard import TrainingWizard
 
         dataset_path = None
@@ -1288,7 +1293,12 @@ class ProjectWorkflowMixin:
             if potential_yaml.exists():
                 dataset_path = str(potential_yaml)
 
-        wizard = TrainingWizard(dataset_path=dataset_path, parent=self)
+        wizard = TrainingWizard(
+            dataset_path=dataset_path,
+            initial_weights=initial_weights,
+            initial_backend=initial_backend,
+            parent=self,
+        )
         wizard.training_requested.connect(self._on_training_requested)
         if hasattr(self, "open_colab_studio"):
             wizard.colab_requested.connect(

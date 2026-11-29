@@ -767,6 +767,15 @@ class SelectBackendPage(QtWidgets.QWizardPage):
         checked = self.backend_group.checkedButton()
         return checked.objectName() if checked else "yolo"
 
+    def set_backend(self, backend: str) -> None:
+        normalized = str(backend or "").strip().lower()
+        if normalized in {"detectron2", "mask_rcnn", "maskrcnn"}:
+            normalized = "maskrcnn"
+        for button in self.backend_group.buttons():
+            if button.objectName().lower() == normalized:
+                button.setChecked(True)
+                return
+
 
 # ---------------------------
 # Page 3: Configure training
@@ -1816,6 +1825,8 @@ class TrainingWizard(QtWidgets.QWizard):
     def __init__(
         self,
         dataset_path: Optional[str] = None,
+        initial_weights: Optional[str] = None,
+        initial_backend: Optional[str] = None,
         parent: Optional[QtWidgets.QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -1846,6 +1857,19 @@ class TrainingWizard(QtWidgets.QWizard):
             else:
                 self.select_dataset_page.source_tabs.setCurrentIndex(0)
                 self.select_dataset_page.yolo_picker.setPath(dataset_path)
+
+        # Prefill backend and starting checkpoint (e.g. from Pretrained Model Zoo)
+        if initial_backend:
+            self.select_backend_page.set_backend(initial_backend)
+        if initial_weights and str(initial_weights).strip():
+            weight_str = str(initial_weights).strip()
+            backend_now = self.select_backend_page.get_backend()
+            if backend_now == "yolo":
+                select_or_insert_yolo_weight(
+                    self.configure_params_page.yolo_weights_combo,
+                    weight_str,
+                )
+                self.configure_params_page._apply_yolo_train_preset("small_dataset")
 
         # Buttons
         self.setButtonText(QtWidgets.QWizard.FinishButton, "Start Training")

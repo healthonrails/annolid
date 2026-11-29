@@ -8,6 +8,10 @@ the GUI and `annolid-run` CLI.
 
 - **Families**: `YOLO11` (`yolo11n/s/m/l/x`), `YOLO26` (`yolo26n/s/m/l/x`), and
   open-vocabulary `YOLOE` (`yoloe-11*`, `yoloe-26*`, plus prompt-free `*-pf.pt`).
+- **Pretrained Model Zoo**: Browse paradigm-specific pretrained weights and local
+  checkpoints in `~/.annolid/models/` via [Pretrained Model Zoo](model_zoo.md)
+  (`AI & Models -> Pretrained Model Zoo…` or `annolid-run model-zoo list`) to
+  run inference immediately or fine-tune with fewer labeled frames.
 - **Tasks**:
   - Detection (`yolo11s.pt`, `yolo26s.pt`)
   - Instance Segmentation (`yolo11s-seg.pt`, `yolo26s-seg.pt`)

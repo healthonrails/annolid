@@ -17,6 +17,7 @@
     <a href="getting_started/">Getting Started in 20 minutes</a>
     <a href="installation/">Install Annolid</a>
     <a href="workflows/">Follow core workflows</a>
+    <a href="model_zoo/">Pretrained Model Zoo</a>
     <a href="reporting_and_statistics/">Analysis &amp; Reporting Studio</a>
     <a href="two_mice_simulation/">Two-Mouse &amp; Fly-Brain 3D Simulation</a>
     <a href="simulation_flybody/">FlyBody 3D Simulation</a>

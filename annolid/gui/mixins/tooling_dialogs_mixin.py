@@ -511,6 +511,52 @@ class ToolingDialogsMixin:
         except Exception as exc:
             logger.debug("Could not open FastPose Studio: %s", exc)
 
+    def open_model_zoo(self) -> None:
+        """Open the non-modal Pretrained Model Zoo browser (~/.annolid/models)."""
+        try:
+            from annolid.gui.widgets.model_zoo_dialog import ModelZooDialog
+
+            dialog = getattr(self, "_model_zoo_dialog", None)
+            if dialog is None:
+                dialog = ModelZooDialog(parent=self)
+                ai_mgr = getattr(self, "ai_model_manager", None)
+                if ai_mgr is not None and hasattr(ai_mgr, "select_or_add_custom_model"):
+                    dialog.useModelRequested.connect(
+                        lambda weight_path,
+                        display_name: ai_mgr.select_or_add_custom_model(
+                            weight_path, display_name=display_name
+                        )
+                    )
+                open_infer = getattr(self, "open_inference_wizard", None)
+                if callable(open_infer):
+                    dialog.runInferenceRequested.connect(
+                        lambda weight_path: open_infer(model_path=weight_path)
+                    )
+                open_train = getattr(self, "open_training_wizard", None)
+                if callable(open_train):
+                    dialog.fineTuneRequested.connect(
+                        lambda weight_path, backend: open_train(
+                            initial_weights=weight_path,
+                            initial_backend=backend,
+                        )
+                    )
+                dialog.finished.connect(
+                    lambda *_: setattr(self, "_model_zoo_dialog", None)
+                )
+                dialog.destroyed.connect(
+                    lambda *_: setattr(self, "_model_zoo_dialog", None)
+                )
+                self._model_zoo_dialog = dialog
+            else:
+                dialog.refresh_catalog()
+
+            dialog.show()
+            dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
+            dialog.raise_()
+            dialog.activateWindow()
+        except Exception as exc:
+            logger.debug("Could not open Pretrained Model Zoo: %s", exc)
+
     def open_voice_studio(self, *, initial_tab: str = "voice") -> None:
         """Open the non-modal Voice & Narration Studio (TTS, Profiles, Audio Export, Batch SRT)."""
         try:

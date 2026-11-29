@@ -133,6 +133,26 @@ def populate_yolo_weight_combo(
                 seen_values.add(path_str.lower())
                 combo.addItem(f"Trained: {ckpt.display_name}", path_str)
 
+        try:
+            from annolid.services.model_zoo import discover_installed_zoo_weights
+
+            zoo_models = [
+                st
+                for st in discover_installed_zoo_weights(backend="yolo")
+                if st.primary_weight_path is not None
+                and str(st.primary_weight_path).lower() not in seen_values
+            ]
+        except Exception:
+            zoo_models = []
+        if zoo_models:
+            combo.insertSeparator(combo.count())
+            for st in zoo_models:
+                path_str = str(st.primary_weight_path)
+                if path_str.lower() in seen_values:
+                    continue
+                seen_values.add(path_str.lower())
+                combo.addItem(f"Model Zoo: {st.entry.name}", path_str)
+
     if default_weight:
         select_or_insert_yolo_weight(combo, default_weight)
 

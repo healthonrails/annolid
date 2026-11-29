@@ -700,6 +700,15 @@ class MenuController:
                 "tip": w.tr("Step-by-step training configuration wizard"),
             },
             {
+                "name": "model_zoo",
+                "text": w.tr("Pretrained Model &Zoo…"),
+                "slot": getattr(w, "open_model_zoo", lambda: None),
+                "tip": w.tr(
+                    "Browse, download, install, and share pretrained models by behavioral paradigm (~/.annolid/models)"
+                ),
+                "icon_name": "models",
+            },
+            {
                 "name": "training_dashboard",
                 "text": w.tr("Training &Monitor && Visualization…"),
                 "slot": w.open_training_dashboard,
@@ -1783,6 +1792,7 @@ class MenuController:
         ai_sections = [
             # Streamlined wizards first
             (
+                actions["model_zoo"],
                 actions["training_wizard"],
                 actions["training_dashboard"],
                 actions["inference_wizard"],

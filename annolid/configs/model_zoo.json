@@ -1,0 +1,403 @@
+{
+  "schema_version": "1.0",
+  "shared_drive_folder": "https://drive.google.com/drive/folders/1t1eXxoSN2irKRBJ8I7i3LHkjdGev7whF?usp=sharing",
+  "example_coco_dataset": "https://drive.google.com/file/d/1fUXCLnoJ5SwXg54mj0NBKGzidsV8ALVR/view?usp=sharing",
+  "models": [
+    {
+      "id": "open_field_holeboard_mouse_maskrcnn",
+      "name": "Open-Field & 6-Object Olfactory Holeboard (Mouse Mask R-CNN)",
+      "paradigm": "Open Field & Object Investigation",
+      "species": ["mouse"],
+      "camera_view": "top-down",
+      "task": "instance_segmentation",
+      "backend": "detectron2",
+      "classes": ["mouse", "object", "wall", "corner"],
+      "training_mode": "pretrained_ready",
+      "recommended_imgsz": 800,
+      "summary": "Pretrained Detectron2 Mask R-CNN (R50-FPN) checkpoint trained on the Annolid novelctrlk6_8 mouse open-field and 6-object olfactory holeboard dataset. Segments the mouse, arena walls, corners, and six circular odor-port objects directly or serves as a starting checkpoint for few-shot fine-tuning on similar top-down arenas.",
+      "fine_tune_guide": "For a new open-field or holeboard camera/lighting setup, either run zero-training 1-frame Cutie tracking or fine-tune YOLO11s-seg with 20–50 labeled frames via `annolid-run train yolo --data <dataset> --weights yolo11s-seg.pt --preset small_dataset` (or fine-tune this Detectron2 checkpoint with `annolid/configs/runs/detectron2_maskrcnn_finetune.yaml`).",
+      "artifacts": [
+        {
+          "file_name": "model_final.pth",
+          "url": "https://drive.google.com/file/d/16ElVOBTwYSCqHFE4eLDoghzPCZZeVnni/view?usp=sharing",
+          "mirror_url": "https://drive.google.com/drive/folders/1t1eXxoSN2irKRBJ8I7i3LHkjdGev7whF?usp=sharing",
+          "source_type": "google_drive",
+          "note": "Detectron2 R50-FPN Mask R-CNN weights hosted in the shared Annolid Google Drive folder (requires optional `gdown` extra for CLI/GUI download)."
+        }
+      ],
+      "dataset_url": "https://drive.google.com/file/d/1fUXCLnoJ5SwXg54mj0NBKGzidsV8ALVR/view?usp=sharing",
+      "folder_url": "https://drive.google.com/drive/folders/1t1eXxoSN2irKRBJ8I7i3LHkjdGev7whF?usp=sharing",
+      "preview_image": "docs/imgs/00002895_7.jpg",
+      "docs_path": "docs/model_zoo.md",
+      "license": "CC-BY-NC-4.0",
+      "citation": "Yang et al. (2023), Automated Behavioral Analysis Using Instance Segmentation (arXiv:2312.07723)",
+      "tags": ["open-field", "holeboard", "mouse", "object-investigation", "detectron2", "mask-rcnn", "novelctrlk6_8"]
+    },
+    {
+      "id": "cutie_sam3_bodyparts_vos",
+      "name": "Cutie Compact (SAM 3.1 + DINOv3 Distilled Body Parts & Multi-Animal)",
+      "paradigm": "Multi-Animal Body-Part Segmentation",
+      "species": ["mouse", "rat", "vole", "fly", "multi-species"],
+      "camera_view": "any",
+      "task": "body_part_segmentation",
+      "backend": "cutie",
+      "classes": ["head", "torso", "tail", "limbs", "whole_animal"],
+      "training_mode": "one_frame_seed",
+      "recommended_imgsz": 480,
+      "summary": "Compact 30.3 MB (15.8M-param) Cutie VOS checkpoint distilled from SAM 3.1 and DINOv3 ViT-L/16 for multi-animal whole-body and coarse/fine anatomical body-part tracking (head, torso, tail, paws, ears, implants). 4.4x smaller and 1.5x–2.7x faster than dense Cutie with stronger body-part J&F accuracy; works from 1 labeled seed frame with zero model training.",
+      "fine_tune_guide": "No training required: outline your animal(s) and anatomical sub-parts on 1 representative frame, select `Cutie (SAM3 Body Parts)` in the GUI toolbar, and click Predict. Add manual correction frames if huddling or occlusions cause drift.",
+      "artifacts": [
+        {
+          "file_name": "cutie-sam3-bodyparts.pth",
+          "url": "https://github.com/healthonrails/annolid/releases/download/v1.6.10/cutie-sam3-bodyparts.pth",
+          "sha256": "9327fe2eec8b7889b91a96c66dc23c8e40600fbf66e3e1ee41243e94f910299d",
+          "size_mb": 30.3,
+          "source_type": "github_release",
+          "relative_search_paths": [
+            "downloads/cutie-sam3-bodyparts.pth",
+            "annolid/segmentation/cutie_vos/weights/cutie-sam3-bodyparts.pth"
+          ],
+          "note": "SHA-256 verified compact Cutie checkpoint from Annolid v1.6.10 release."
+        }
+      ],
+      "preview_image": "docs/imgs/showcase/sim_body_part_segmentation.png",
+      "docs_path": "docs/body_part_segmentation.md",
+      "license": "CC-BY-NC-4.0",
+      "citation": "Yang & Cleland (2024), Annolid (arXiv:2403.18690); Cheng et al. (2023), Cutie",
+      "tags": ["cutie", "body-parts", "vos", "multi-animal", "mouse", "zero-training", "compact", "sam3", "dinov3"]
+    },
+    {
+      "id": "cutie_base_mega_vos",
+      "name": "Cutie Base Mega (1-Frame Multi-Animal & Social Tracking)",
+      "paradigm": "Resident-Intruder & Multi-Animal Social Tracking",
+      "species": ["mouse", "rat", "vole", "fly", "zebrafish", "multi-species"],
+      "camera_view": "any",
+      "task": "video_object_segmentation",
+      "backend": "cutie",
+      "classes": ["resident", "intruder", "mouse_1", "mouse_2", "vole_1", "vole_2"],
+      "training_mode": "one_frame_seed",
+      "recommended_imgsz": 480,
+      "summary": "Default upstream dense 35.0M-parameter Cutie Base Mega VOS checkpoint for multi-animal instance tracking across resident-intruder home cages, pair-bonding voles, four interacting mice, and multi-fly arenas. Tracks custom animals from a single labeled seed frame with zero training.",
+      "fine_tune_guide": "Label 1 clear seed frame with stable instance names (`resident`, `intruder`, `mouse_1`, ...), run Cutie tracking, inspect difficult overlap frames, and re-propagate from corrected seed frames. For large high-throughput cohorts, export verified tracks and fine-tune YOLO11s-seg.",
+      "artifacts": [
+        {
+          "file_name": "cutie-base-mega.pth",
+          "url": "https://github.com/hkchengrex/Cutie/releases/download/v1.0/cutie-base-mega.pth",
+          "mirror_url": "https://drive.google.com/file/d/1dWvG9D7fLX0jHshryNj72iT1L7kiMnHg/view?usp=sharing",
+          "md5": "a6071de6136982e396851903ab4c083a",
+          "size_mb": 133.9,
+          "source_type": "github_release",
+          "relative_search_paths": [
+            "downloads/cutie-base-mega.pth",
+            "annolid/segmentation/cutie_vos/weights/cutie-base-mega.pth",
+            "annolid/segmentation/cutie_vos/weights/cutie-base-mega.orig.pth"
+          ],
+          "note": "MD5-verified upstream Cutie Base Mega checkpoint with Annolid Google Drive mirror."
+        }
+      ],
+      "folder_url": "https://drive.google.com/drive/folders/1t1eXxoSN2irKRBJ8I7i3LHkjdGev7whF?usp=sharing",
+      "preview_image": "docs/imgs/showcase/mouse083_tracking_hero.png",
+      "video_demo_url": "https://youtu.be/PNbPA649r78",
+      "docs_path": "docs/tutorials/mouse083_resident_intruder_showcase.md",
+      "license": "MIT (upstream Cutie)",
+      "citation": "Cheng et al. (2023), Putting the Object Back into Video Object Segmentation",
+      "tags": ["cutie", "resident-intruder", "social", "home-cage", "vole", "mouse", "fly", "zero-training"]
+    },
+    {
+      "id": "videomt_vits_onnx_vos",
+      "name": "VideoMT ViT-Small (ONNX Video Instance Segmentation)",
+      "paradigm": "Resident-Intruder & Multi-Animal Social Tracking",
+      "species": ["mouse", "rat", "vole", "multi-species"],
+      "camera_view": "any",
+      "task": "video_object_segmentation",
+      "backend": "videomt",
+      "classes": ["any_seeded_instance"],
+      "training_mode": "one_frame_seed",
+      "recommended_imgsz": 640,
+      "summary": "Lightweight 93.1 MB ONNX video instance segmentation model (ViT-Small) that runs with ONNX Runtime without requiring PyTorch. Ideal for CPU-only lab workstations or fast multi-animal mask propagation from a manual seed frame.",
+      "fine_tune_guide": "Download into `~/.annolid/models/` (or `~/.annolid/workspace/downloads/`), select `VideoMT ViT-S (ONNX)` in the AI Model selector, label a seed frame, and run tracking.",
+      "artifacts": [
+        {
+          "file_name": "videomt_yt_2019_vit_small_52.8.onnx",
+          "url": "https://github.com/healthonrails/annolid/releases/download/v1.6.1/videomt_yt_2019_vit_small_52.8.onnx",
+          "sha256": "c1188db0999f2b0aaecd9f37b57c04cb82b1bb796e8c8765a0e67cc641486839",
+          "size_mb": 93.1,
+          "source_type": "github_release",
+          "relative_search_paths": [
+            "downloads/videomt_yt_2019_vit_small_52.8.onnx"
+          ],
+          "note": "SHA-256 verified ONNX export from Annolid v1.6.1 release."
+        }
+      ],
+      "preview_image": "docs/imgs/mutiple_animal_tracking.png",
+      "video_demo_url": "https://youtu.be/dZ-qsD8uu-U",
+      "docs_path": "docs/workflows.md",
+      "license": "Apache-2.0 (upstream VideoMT)",
+      "citation": "Norouzi et al. (2026), VidEoMT: Your ViT is Secretly Also a Video Segmentation Model",
+      "tags": ["videomt", "onnx", "cpu", "vos", "vole", "social", "occlusion", "zero-training"]
+    },
+    {
+      "id": "tapnext_onnx_point_tracker",
+      "name": "TAPNext (ONNX Sparse Body-Part & Keypoint Tracker)",
+      "paradigm": "Sparse Body-Part & Keypoint Tracking",
+      "species": ["mouse", "rat", "fly", "multi-species"],
+      "camera_view": "any",
+      "task": "point_tracking",
+      "backend": "tapnext",
+      "classes": ["snout", "left_ear", "right_ear", "neck", "tail_base", "paws"],
+      "training_mode": "one_frame_seed",
+      "recommended_imgsz": 256,
+      "summary": "Stateless ONNX point-tracking checkpoint for propagating user-placed anatomical keypoints (nose, ears, neck, tail base, paws, wing tips) across video clips without training a pose estimation network.",
+      "fine_tune_guide": "Place named point annotations on a sharp seed frame, select `TAPNext (ONNX)` in the GUI toolbar, and track a short segment first. For reusable pose models across many videos, export tracked frames and train `FastPose` or `YOLO26s-pose`.",
+      "artifacts": [
+        {
+          "file_name": "tapnext.onnx",
+          "url": "https://github.com/healthonrails/annolid/releases/download/v1.6.6/tapnext.onnx",
+          "sha256": "4fca0951802f0b745de254930c880938a74bf8b54b10786fc68d0ab4ba5c5300",
+          "size_mb": 938.7,
+          "source_type": "github_release",
+          "relative_search_paths": [
+            "downloads/tapnext.onnx"
+          ],
+          "note": "SHA-256 verified TAPNext ONNX checkpoint from Annolid v1.6.6 release."
+        }
+      ],
+      "preview_image": "docs/imgs/mouse_keypoints.png",
+      "docs_path": "docs/tapnext.md",
+      "license": "Apache-2.0 (upstream TAPNext)",
+      "citation": "Zholus et al. (2025), TAPNext: Tracking Any Point (TAP) as Next Token Prediction",
+      "tags": ["tapnext", "onnx", "keypoints", "pose", "body-parts", "point-tracking", "zero-training"]
+    },
+    {
+      "id": "groundingdino_swinb_onnx",
+      "name": "GroundingDINO Swin-B Quantized (ONNX Text-Prompted Detection)",
+      "paradigm": "Three-Chamber, Place Preference & Text-Prompted Seeding",
+      "species": ["mouse", "rat", "fly", "multi-species"],
+      "camera_view": "any",
+      "task": "object_detection",
+      "backend": "grounding_dino",
+      "classes": ["open_vocabulary_text_prompts"],
+      "training_mode": "zero_shot",
+      "recommended_imgsz": 800,
+      "summary": "Quantized Swin-B GroundingDINO ONNX model for zero-shot text-prompted bounding boxes and SAM mask seeding (e.g., `black mouse -> mouse_black, white mouse -> mouse_white, wire cup -> stimulus_cup`) across three-chamber, place preference, and novel object arenas.",
+      "fine_tune_guide": "Type comma-separated prompts with optional `query -> label` mappings in the GUI Text Prompt bar to bootstrap seed frames in seconds, then propagate with Cutie or export to fine-tune YOLO.",
+      "artifacts": [
+        {
+          "file_name": "groundingdino_swinb_cogcoor_quant.onnx",
+          "url": "https://github.com/healthonrails/annolid/releases/download/v1.1.3/groundingdino_swinb_cogcoor_quant.onnx",
+          "mirror_url": "https://drive.google.com/file/d/14M8FoeCBnvl2wAs7uTh7iKriV-fPO3J3/view?usp=sharing",
+          "md5": "b301409dadcd46c23271af8cf1ff364e",
+          "size_mb": 258.9,
+          "source_type": "github_release",
+          "relative_search_paths": [
+            "downloads/groundingdino_swinb_cogcoor_quant.onnx",
+            "annolid/detector/groundingdino_swinb_cogcoor_quant.onnx"
+          ],
+          "note": "MD5-verified ONNX checkpoint from Annolid v1.1.3 release with Google Drive mirror."
+        }
+      ],
+      "folder_url": "https://drive.google.com/drive/folders/1t1eXxoSN2irKRBJ8I7i3LHkjdGev7whF?usp=sharing",
+      "preview_image": "docs/imgs/example_segmentation.png",
+      "docs_path": "docs/workflows.md",
+      "license": "Apache-2.0 (upstream GroundingDINO)",
+      "citation": "Liu et al. (2023), Grounding DINO: Marrying DINO with Grounded Pre-Training",
+      "tags": ["grounding-dino", "text-prompt", "three-chamber", "place-preference", "zero-shot", "onnx"]
+    },
+    {
+      "id": "efficientvit_sam_l0_onnx",
+      "name": "EfficientViT-SAM L0 (ONNX Interactive AI-Polygon Seeding)",
+      "paradigm": "Three-Chamber, Place Preference & Text-Prompted Seeding",
+      "species": ["mouse", "rat", "vole", "fly", "multi-species"],
+      "camera_view": "any",
+      "task": "instance_segmentation",
+      "backend": "efficientvit_sam",
+      "classes": ["any_clicked_object_or_zone"],
+      "training_mode": "zero_shot",
+      "recommended_imgsz": 1024,
+      "summary": "Fast ONNX encoder + decoder pair for click-based AI-Polygon annotation in Annolid on CPU or GPU. Accelerates drawing tight polygons around animals, wire cups, chambers, and spatial zones on seed frames.",
+      "fine_tune_guide": "No training needed: enable AI-Polygon mode in the GUI and click inside any animal or arena feature to generate a clean LabelMe polygon.",
+      "artifacts": [
+        {
+          "file_name": "efficientvit_sam_l0_vit_h.encoder.onnx",
+          "url": "https://github.com/healthonrails/annolid/releases/download/v1.1.3/efficientvit_sam_l0_vit_h.encoder.onnx",
+          "size_mb": 117.4,
+          "source_type": "github_release",
+          "note": "ONNX image encoder from Annolid v1.1.3 release."
+        },
+        {
+          "file_name": "efficientvit_sam_l0_vit_h.decoder.onnx",
+          "url": "https://github.com/healthonrails/annolid/releases/download/v1.1.3/efficientvit_sam_l0_vit_h.decoder.onnx",
+          "size_mb": 15.7,
+          "source_type": "github_release",
+          "note": "ONNX mask decoder from Annolid v1.1.3 release."
+        }
+      ],
+      "preview_image": "docs/imgs/predicted_polygons.png",
+      "docs_path": "docs/labeling_guide.md",
+      "license": "Apache-2.0 (upstream EfficientViT-SAM)",
+      "citation": "Zhang et al. (2024), EfficientViT-SAM: Accelerated Segment Anything Model",
+      "tags": ["sam", "efficientvit", "onnx", "ai-polygon", "interactive", "zones", "zero-shot"]
+    },
+    {
+      "id": "countgd_dense_counting",
+      "name": "CountGD (Multi-Modal Dense Animal & Object Counting)",
+      "paradigm": "Dense Multi-Animal & Small-Object Counting",
+      "species": ["fly", "mouse", "zebrafish", "multi-species"],
+      "camera_view": "top-down",
+      "task": "object_detection",
+      "backend": "countgd",
+      "classes": ["open_vocabulary_and_visual_exemplars"],
+      "training_mode": "zero_shot",
+      "recommended_imgsz": 800,
+      "summary": "Multi-modal counting and detection checkpoint combining text prompts with optional visual exemplars for dense scenes such as multi-fly arenas, food pellets, pups, or repeated objects.",
+      "fine_tune_guide": "Toggle `Use CountGD` in the GUI Text Prompt toolbar and enter the target label (for example `drosophila` or `pellet`) to detect all instances at once.",
+      "artifacts": [
+        {
+          "file_name": "checkpoint_best_regular.pth",
+          "url": "https://github.com/healthonrails/annolid/releases/download/v1.2.0/checkpoint_best_regular.pth",
+          "size_mb": 1192.2,
+          "source_type": "github_release",
+          "relative_search_paths": [
+            "annolid/detector/countgd/checkpoints/checkpoint_best_regular.pth"
+          ],
+          "note": "CountGD checkpoint hosted on Annolid v1.2.0 release."
+        }
+      ],
+      "preview_image": "docs/imgs/annolid_ui.png",
+      "docs_path": "docs/workflows.md",
+      "license": "Research / upstream CountGD license",
+      "citation": "Amini-Naieni et al. (2024), CountGD: Multi-Modal Open-World Counting",
+      "tags": ["countgd", "counting", "drosophila", "dense", "zero-shot"]
+    },
+    {
+      "id": "mediar_microscopy_cell_seg",
+      "name": "MEDIAR Phase 1 & Phase 2 (Microscopy & Cell Instance Segmentation)",
+      "paradigm": "Microscopy, Large-Image & Cell Segmentation",
+      "species": ["cells", "tissue", "microscopy"],
+      "camera_view": "microscopy",
+      "task": "cell_segmentation",
+      "backend": "mediar",
+      "classes": ["cell"],
+      "training_mode": "pretrained_ready",
+      "recommended_imgsz": 512,
+      "summary": "Pretrained MEDIAR microscopy cell segmentation ensemble checkpoints (Phase 1 and Phase 2) for brightfield, fluorescence, and histological tissue images.",
+      "fine_tune_guide": "Use directly for cell mask generation or pair with Annolid's tiled large-image viewer and atlas overlay workflow for histology slides.",
+      "artifacts": [
+        {
+          "file_name": "from_phase1.pth",
+          "url": "https://drive.google.com/uc?id=168MtudjTMLoq9YGTyoD2Rjl_d3Gy6c_L",
+          "mirror_url": "https://drive.google.com/file/d/1A9ySwbt_QwEtpNtAPV1RcPOpt_tXhuPi/view?usp=sharing",
+          "md5": "e0ccb052828a9f05e21b2143939583c5",
+          "source_type": "google_drive",
+          "relative_search_paths": [
+            "annolid/segmentation/MEDIAR/weights/from_phase1.pth"
+          ],
+          "note": "MD5-verified MEDIAR Phase 1 checkpoint with mirror in shared Annolid Google Drive folder."
+        },
+        {
+          "file_name": "from_phase2.pth",
+          "url": "https://drive.google.com/uc?id=1JJ2-QKTCk-G7sp5ddkqcifMxgnyOrXjx",
+          "mirror_url": "https://drive.google.com/file/d/1Rs13OlLOInEo0yAzUtNLuuqqfN8r8LXd/view?usp=sharing",
+          "md5": "a595336926767afdf1ffb1baffd5ab7f",
+          "source_type": "google_drive",
+          "relative_search_paths": [
+            "annolid/segmentation/MEDIAR/weights/from_phase2.pth"
+          ],
+          "note": "MD5-verified MEDIAR Phase 2 checkpoint with mirror in shared Annolid Google Drive folder."
+        }
+      ],
+      "folder_url": "https://drive.google.com/drive/folders/1t1eXxoSN2irKRBJ8I7i3LHkjdGev7whF?usp=sharing",
+      "preview_image": "docs/imgs/threshold_based_segmentation.png",
+      "docs_path": "docs/large_image_guide.md",
+      "license": "MIT (upstream MEDIAR)",
+      "citation": "Lee et al. (2023), MEDIAR: Harmony of Data-Centric and Model-Centric for Multi-Modality Microscopy",
+      "tags": ["mediar", "microscopy", "cell-segmentation", "histology", "pretrained"]
+    },
+    {
+      "id": "yolo11s_seg_finetune_base",
+      "name": "YOLO11s-seg (Few-Shot Lab Instance Segmentation Base)",
+      "paradigm": "Few-Shot Lab Fine-Tuning & Real-Time Cohorts",
+      "species": ["mouse", "rat", "vole", "fly", "multi-species"],
+      "camera_view": "any",
+      "task": "instance_segmentation",
+      "backend": "yolo",
+      "classes": ["custom_lab_classes"],
+      "training_mode": "finetune_base",
+      "recommended_imgsz": 640,
+      "summary": "Recommended pretrained Ultralytics YOLO11s-seg base checkpoint for fast few-shot fine-tuning across open field, holeboard, thermal urine marking, digging, and real-time multi-camera cohorts. Works smoothly with 20–150 labeled frames or Sim-to-Real synthetic pretraining.",
+      "fine_tune_guide": "Fine-tune with Annolid's frozen-backbone small-dataset preset: `annolid-run train yolo --data /path/to/dataset --weights yolo11s-seg.pt --preset small_dataset` (or open AI & Models -> Training Wizard...).",
+      "artifacts": [
+        {
+          "file_name": "yolo11s-seg.pt",
+          "url": "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11s-seg.pt",
+          "size_mb": 19.7,
+          "source_type": "ultralytics",
+          "note": "Official Ultralytics YOLO11s-seg pretrained checkpoint (auto-cached in Annolid's Ultralytics cache or downloaded to ~/.annolid/models/)."
+        }
+      ],
+      "preview_image": "docs/imgs/showcase/sim_two_mice_arena.png",
+      "docs_path": "docs/yolo_workflow.md",
+      "license": "AGPL-3.0 (upstream Ultralytics)",
+      "citation": "Ultralytics YOLO11",
+      "tags": ["yolo", "yolo11", "finetune", "small-dataset", "realtime", "thermal", "open-field", "sim2real"]
+    },
+    {
+      "id": "yolo26s_pose_finetune_base",
+      "name": "YOLO26s-pose (Few-Shot Multi-Animal Pose Estimation Base)",
+      "paradigm": "Few-Shot Lab Fine-Tuning & Real-Time Cohorts",
+      "species": ["mouse", "rat", "fly", "multi-species"],
+      "camera_view": "any",
+      "task": "pose_estimation",
+      "backend": "yolo",
+      "classes": ["custom_animal_skeleton"],
+      "training_mode": "finetune_base",
+      "recommended_imgsz": 640,
+      "summary": "Recommended pretrained Ultralytics YOLO26s-pose checkpoint for multi-animal keypoint and skeleton fine-tuning across home-cage, elevated plus maze, and open-field cohorts (with bidirectional DeepLabCut / SLEAP / COCO pose interoperability).",
+      "fine_tune_guide": "Fine-tune from LabelMe, COCO, DeepLabCut, or SLEAP pose annotations: `annolid-run train yolo --data /path/to/pose_dataset --weights yolo26s-pose.pt --preset small_dataset`. For lightweight ONNX/INT8 pose models, see FastPose Studio.",
+      "artifacts": [
+        {
+          "file_name": "yolo26s-pose.pt",
+          "url": "https://docs.ultralytics.com/models/yolo26/",
+          "source_type": "ultralytics",
+          "note": "Downloaded automatically via Ultralytics runtime into Annolid's cache and copied to ~/.annolid/models/."
+        }
+      ],
+      "preview_image": "docs/imgs/showcase/sim_two_mice_pose.png",
+      "docs_path": "docs/pose_estimation_workflow.md",
+      "license": "AGPL-3.0 (upstream Ultralytics)",
+      "citation": "Ultralytics YOLO26",
+      "tags": ["yolo", "yolo26", "pose", "keypoints", "finetune", "dlc", "sleap", "sim2real"]
+    },
+    {
+      "id": "video_depth_anything_vits",
+      "name": "Video Depth Anything Small (Monocular Video Depth & 3D Lifting)",
+      "paradigm": "Monocular Depth & 3D Behavioral Lifting",
+      "species": ["mouse", "rat", "fly", "multi-species"],
+      "camera_view": "any",
+      "task": "depth_estimation",
+      "backend": "video_depth_anything",
+      "classes": ["dense_relative_depth"],
+      "training_mode": "zero_shot",
+      "recommended_imgsz": 518,
+      "summary": "Temporally consistent monocular video depth estimation checkpoint for quantifying rearing height, vertical exploration, 2D-to-3D pose lifting, and 3D point clouds from single-camera behavioral videos.",
+      "fine_tune_guide": "No training required: open View -> Video Depth Anything... in the GUI or prefetch with `annolid-run model-zoo download video_depth_anything_vits` (or `python -m annolid.depth.download_weights --model video_depth_anything_vits`).",
+      "artifacts": [
+        {
+          "file_name": "video_depth_anything_vits.pth",
+          "url": "https://huggingface.co/depth-anything/Video-Depth-Anything-Small/resolve/main/video_depth_anything_vits.pth",
+          "size_mb": 108.0,
+          "source_type": "huggingface",
+          "relative_search_paths": [
+            "annolid/depth/checkpoints/video_depth_anything_vits.pth"
+          ],
+          "note": "Hosted on Hugging Face Hub (`depth-anything/Video-Depth-Anything-Small`)."
+        }
+      ],
+      "preview_image": "docs/imgs/showcase/sim_flybody_3d.png",
+      "docs_path": "docs/video_depth_anything.md",
+      "license": "Apache-2.0 (upstream Video Depth Anything)",
+      "citation": "Chen et al. (2025), Video Depth Anything",
+      "tags": ["depth", "3d", "rearing", "monocular", "huggingface", "zero-shot"]
+    }
+  ]
+}
