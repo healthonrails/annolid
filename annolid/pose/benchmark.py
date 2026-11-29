@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
+import importlib.util
 import io
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -408,7 +409,11 @@ def run_pose_benchmark(
                     flush=True,
                 )
 
-            if res.onnx_path is not None and res.onnx_path.is_file():
+            if (
+                res.onnx_path is not None
+                and res.onnx_path.is_file()
+                and importlib.util.find_spec("onnxruntime") is not None
+            ):
                 onnx_size_mb = float(res.onnx_path.stat().st_size) / (1024.0 * 1024.0)
                 pred_ort = FastPosePredictor(
                     res.onnx_path, backend="onnx", device=device
@@ -661,7 +666,11 @@ def run_real_video_benchmark(
                 if kp_str:
                     print(f"     per-kp RMSE (px): {kp_str}", flush=True)
 
-            if res.onnx_path is not None and res.onnx_path.is_file():
+            if (
+                res.onnx_path is not None
+                and res.onnx_path.is_file()
+                and importlib.util.find_spec("onnxruntime") is not None
+            ):
                 onnx_size_mb = float(res.onnx_path.stat().st_size) / (1024.0 * 1024.0)
                 for prov_name, prov_label in [("cpu", "onnxruntime-cpu")] + (
                     [("coreml", "onnxruntime-coreml")] if has_coreml else []

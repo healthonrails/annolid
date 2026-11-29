@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 
@@ -46,6 +47,10 @@ from annolid.pose.temporal import (
     link_pose_tracks_hungarian,
     smooth_pose_dataset_temporal,
 )
+
+_HAS_ONNX = importlib.util.find_spec("onnx") is not None
+_HAS_ONNXRUNTIME = importlib.util.find_spec("onnxruntime") is not None
+_HAS_ONNX_STACK = _HAS_ONNX and _HAS_ONNXRUNTIME
 
 
 @pytest.mark.parametrize("mode", ["single", "multi"])
@@ -239,40 +244,53 @@ def test_fastpose_train_onnx_parity_and_cli_roundtrip(
     assert rc == 0
     train_out = json.loads(capsys.readouterr().out)
     assert Path(train_out["best_checkpoint"]).is_file()
-    assert Path(train_out["onnx_path"]).is_file()
-    assert onnx_metadata_path_for(train_out["onnx_path"]).is_file()
 
-    # Verify PyTorch-fused and ONNX Runtime produce matching outputs!
     pred_pt = FastPosePredictor(
         train_out["best_checkpoint"], backend="torch", device="cpu", score_threshold=0.0
     )
-    pred_ort = FastPosePredictor(
-        train_out["onnx_path"], backend="onnx", device="cpu", score_threshold=0.0
-    )
     first_img = next(p for p in sorted(ds_dir.glob("*.png")))
     res_pt = pred_pt.predict_image(first_img)
-    res_ort = pred_ort.predict_image(first_img)
-    assert len(res_pt) == len(res_ort) == 1
-    for kp_name in schema.keypoints:
-        p1 = res_pt[0].keypoints[kp_name]
-        p2 = res_ort[0].keypoints[kp_name]
-        assert abs(p1.x - p2.x) < 1e-2
-        assert abs(p1.y - p2.y) < 1e-2
+    assert len(res_pt) == 1
 
-    # Predict via CLI plugin (`annolid-run predict fast_pose`) using standalone ONNX!
-    pred_dir = tmp_path / "preds_onnx"
+    if _HAS_ONNX_STACK:
+        assert Path(train_out["onnx_path"]).is_file()
+        assert onnx_metadata_path_for(train_out["onnx_path"]).is_file()
+
+        # Verify PyTorch-fused and ONNX Runtime produce matching outputs!
+        pred_ort = FastPosePredictor(
+            train_out["onnx_path"], backend="onnx", device="cpu", score_threshold=0.0
+        )
+        res_ort = pred_ort.predict_image(first_img)
+        assert len(res_pt) == len(res_ort) == 1
+        for kp_name in schema.keypoints:
+            p1 = res_pt[0].keypoints[kp_name]
+            p2 = res_ort[0].keypoints[kp_name]
+            assert abs(p1.x - p2.x) < 1e-2
+            assert abs(p1.y - p2.y) < 1e-2
+        cli_weights = str(train_out["onnx_path"])
+        cli_backend = "onnx"
+        video_pred = pred_ort
+    else:
+        if not _HAS_ONNX:
+            assert train_out["onnx_path"] is None
+        cli_weights = str(train_out["best_checkpoint"])
+        cli_backend = "torch"
+        video_pred = pred_pt
+
+    # Predict via CLI plugin (`annolid-run predict fast_pose`)
+    pred_dir = tmp_path / "preds_cli"
     rc_p = cli_main(
         [
             "predict",
             "fast_pose",
             "--weights",
-            str(train_out["onnx_path"]),
+            cli_weights,
             "--input",
             str(ds_dir),
             "--out",
             str(pred_dir),
             "--backend",
-            "onnx",
+            cli_backend,
             "--device",
             "cpu",
             "--json",
@@ -292,7 +310,7 @@ def test_fastpose_train_onnx_parity_and_cli_roundtrip(
     for _ in range(4):
         writer.write(np.full((128, 128, 3), 120, dtype=np.uint8))
     writer.release()
-    vid_out = pred_ort.predict_video(vid_path, tmp_path / "vid_preds", batch_size=2)
+    vid_out = video_pred.predict_video(vid_path, tmp_path / "vid_preds", batch_size=2)
     assert vid_out["frames_processed"] == 4
 
 
@@ -309,8 +327,9 @@ def test_fastpose_multi_animal_and_benchmark_smoke(tmp_path: Path) -> None:
         device="cpu",
         seed=5,
     )
-    # Expect SLEAP-TopDown + FastPose-nano (pytorch-fused) + FastPose-nano (onnxruntime)
-    assert len(report.entries) == 3
+    # Expect SLEAP-TopDown + FastPose-nano (pytorch-fused) [+ FastPose-nano (onnxruntime) when ONNX stack is installed]
+    expected_entries = 3 if _HAS_ONNX_STACK else 2
+    assert len(report.entries) == expected_entries
     md = format_benchmark_markdown(report)
     assert "Annolid FastPose-nano" in md
     assert "SLEAP-TopDown-UNet" in md
@@ -318,12 +337,14 @@ def test_fastpose_multi_animal_and_benchmark_smoke(tmp_path: Path) -> None:
     assert (bench_dir / "benchmark_report.csv").is_file()
     assert (bench_dir / "benchmark_report.md").is_file()
 
-    # Also verify standalone export_fastpose_onnx on multi-animal checkpoint
+    # Also verify standalone export_fastpose_onnx on multi-animal checkpoint when ONNX stack is available
     ckpt = bench_dir / "multi_mouse" / "fastpose_nano" / "best.pt"
-    re_onnx = export_fastpose_onnx(ckpt, tmp_path / "multi_reexport.onnx")
-    assert re_onnx.is_file()
-    pred = FastPosePredictor(re_onnx, backend="onnx", device="cpu")
-    assert pred.mode == "multi"
+    assert ckpt.is_file()
+    if _HAS_ONNX_STACK:
+        re_onnx = export_fastpose_onnx(ckpt, tmp_path / "multi_reexport.onnx")
+        assert re_onnx.is_file()
+        pred = FastPosePredictor(re_onnx, backend="onnx", device="cpu")
+        assert pred.mode == "multi"
 
 
 def test_fastpose_v2_resnet18_fusion_rectangular_and_flip_tta(tmp_path: Path) -> None:
@@ -580,7 +601,6 @@ def test_cpu_optimized_backbones_fusion_and_int8_onnx_export(
         },
         ckpt,
     )
-    export_fastpose_onnx(ckpt, onnx_fp32)
     pred_cpu = FastPosePredictor(
         ckpt, backend="torch", device="cpu", score_threshold=0.0
     )
@@ -588,7 +608,12 @@ def test_cpu_optimized_backbones_fusion_and_int8_onnx_export(
     img = np.full((128, 128, 3), 110, dtype=np.uint8)
     assert len(pred_cpu.predict_image(img)) == 1
 
-    if backbone == "shufflenet_v2":
+    if _HAS_ONNX:
+        export_fastpose_onnx(ckpt, onnx_fp32)
+        assert onnx_fp32.is_file()
+        assert onnx_metadata_path_for(onnx_fp32).is_file()
+
+    if _HAS_ONNX_STACK and backbone == "shufflenet_v2":
         int8_p = quantize_fastpose_onnx_int8(
             onnx_fp32,
             calibration_images_rgb=[img, np.full((128, 128, 3), 140, dtype=np.uint8)],
@@ -686,41 +711,46 @@ def test_ablation_toggles_selective_int8_and_dlc_baseline(tmp_path: Path) -> Non
     )
     assert loss_fn.bone_weight == 0.0
 
-    # 3. Selective QDQ INT8 quantization excludes Hardswish / output heads
-    mv3_cfg = FastPoseConfig(
-        num_keypoints=5,
-        mode="single",
-        variant="nano",
-        input_size=(128, 128),
-        keypoint_names=("a", "b", "c", "d", "e"),
-        backbone="mobilenet_v3_small",
-        pretrained=False,
-    )
-    mv3 = FastPoseNet(mv3_cfg).eval()
-    ckpt = tmp_path / "mv3.pt"
-    onnx_p = tmp_path / "mv3.onnx"
-    torch.save(
-        {
-            "format": "annolid_fastpose_v2",
-            "config": mv3_cfg.to_dict(),
-            "schema": {"version": "1.0", "keypoints": list(mv3_cfg.keypoint_names)},
-            "model_state": mv3.state_dict(),
-        },
-        ckpt,
-    )
-    export_fastpose_onnx(ckpt, onnx_p)
-    img = np.full((128, 128, 3), 120, dtype=np.uint8)
-    sel_int8 = quantize_fastpose_onnx_int8(
-        onnx_p,
-        tmp_path / "mv3_sel_int8.onnx",
-        calibration_images_rgb=[img, np.full((128, 128, 3), 160, dtype=np.uint8)],
-        exclude_sensitive_ops=True,
-    )
-    assert sel_int8.is_file()
-    pred_sel = FastPosePredictor(
-        sel_int8, backend="onnx", device="cpu", ort_provider="cpu", score_threshold=0.0
-    )
-    assert len(pred_sel.predict_image(img)) == 1
+    # 3. Selective QDQ INT8 quantization excludes Hardswish / output heads (when ONNX stack installed)
+    if _HAS_ONNX_STACK:
+        mv3_cfg = FastPoseConfig(
+            num_keypoints=5,
+            mode="single",
+            variant="nano",
+            input_size=(128, 128),
+            keypoint_names=("a", "b", "c", "d", "e"),
+            backbone="mobilenet_v3_small",
+            pretrained=False,
+        )
+        mv3 = FastPoseNet(mv3_cfg).eval()
+        ckpt = tmp_path / "mv3.pt"
+        onnx_p = tmp_path / "mv3.onnx"
+        torch.save(
+            {
+                "format": "annolid_fastpose_v2",
+                "config": mv3_cfg.to_dict(),
+                "schema": {"version": "1.0", "keypoints": list(mv3_cfg.keypoint_names)},
+                "model_state": mv3.state_dict(),
+            },
+            ckpt,
+        )
+        export_fastpose_onnx(ckpt, onnx_p)
+        img = np.full((128, 128, 3), 120, dtype=np.uint8)
+        sel_int8 = quantize_fastpose_onnx_int8(
+            onnx_p,
+            tmp_path / "mv3_sel_int8.onnx",
+            calibration_images_rgb=[img, np.full((128, 128, 3), 160, dtype=np.uint8)],
+            exclude_sensitive_ops=True,
+        )
+        assert sel_int8.is_file()
+        pred_sel = FastPosePredictor(
+            sel_int8,
+            backend="onnx",
+            device="cpu",
+            ort_provider="cpu",
+            score_threshold=0.0,
+        )
+        assert len(pred_sel.predict_image(img)) == 1
 
     # 4. DLCResNet50Pose forward output shapes (stride-4 hm + locref)
     dlc = DLCResNet50Pose(num_keypoints=5, pretrained=False).eval()
@@ -728,3 +758,21 @@ def test_ablation_toggles_selective_int8_and_dlc_baseline(tmp_path: Path) -> Non
         hm, loc = dlc(torch.randn(1, 3, 128, 128))
     assert hm.shape == (1, 5, 32, 32)
     assert loc.shape == (1, 10, 32, 32)
+
+
+def test_fastpose_cli_help_sections_render_cleanly(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from annolid.engine.cli import main as cli_main
+
+    assert cli_main(["help", "train", "fast_pose"]) == 0
+    train_help = capsys.readouterr().out
+    assert "Required inputs:" in train_help
+    assert "Model and features:" in train_help
+    assert "--backbone" in train_help
+
+    assert cli_main(["help", "predict", "fast_pose"]) == 0
+    predict_help = capsys.readouterr().out
+    assert "Required inputs:" in predict_help
+    assert "Inference controls:" in predict_help
+    assert "--temporal-smooth" in predict_help

@@ -19,6 +19,89 @@ class FastPosePlugin(ModelPluginBase):
     )
     required_capabilities = ("ml",)
     train_required_capabilities = ("training",)
+    train_help_sections = (
+        (
+            "Required inputs",
+            ("--data",),
+        ),
+        (
+            "Outputs and run location",
+            (
+                "--output",
+                "--runs-root",
+                "--run-name",
+            ),
+        ),
+        (
+            "Model and features",
+            (
+                "--pose-schema",
+                "--variant",
+                "--backbone",
+                "--pretrained",
+                "--mode",
+                "--input-size",
+            ),
+        ),
+        (
+            "Training controls",
+            (
+                "--epochs",
+                "--batch",
+                "--lr",
+                "--device",
+                "--seed",
+            ),
+        ),
+        (
+            "Export and reporting",
+            (
+                "--no-onnx",
+                "--json",
+            ),
+        ),
+    )
+    predict_help_sections = (
+        (
+            "Required inputs",
+            (
+                "--weights",
+                "--input",
+            ),
+        ),
+        (
+            "Outputs and run location",
+            ("--out",),
+        ),
+        (
+            "Model and runtime",
+            (
+                "--backend",
+                "--device",
+                "--batch",
+            ),
+        ),
+        (
+            "Inference controls",
+            (
+                "--score-threshold",
+                "--center-threshold",
+                "--flip-tta",
+                "--temporal-smooth",
+                "--max-frames",
+            ),
+        ),
+        (
+            "Saving and reporting",
+            ("--json",),
+        ),
+    )
+    train_examples = (
+        "annolid-run train fast_pose --data ./dataset --output ./run_fastpose --backbone resnet18 --pretrained --epochs 35",
+    )
+    predict_examples = (
+        "annolid-run predict fast_pose --weights ./run_fastpose/best.pt --input ./video.mp4 --out ./preds --temporal-smooth",
+    )
 
     def add_train_args(self, parser: argparse.ArgumentParser) -> None:
         parser.add_argument(
