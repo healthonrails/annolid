@@ -935,7 +935,8 @@ class Canvas(
                 pos = self.intersectionPoint(self.current[-1], adjoining_pos)
             elif (
                 self.snapping
-                and len(self.current) > 1
+                and len(self.current) > 2
+                and Shape._distinct_point_count(self.current.points) >= 3
                 and self.createMode == "polygon"
                 and self.closeEnough(adjoining_pos, self.current[0])
             ):
@@ -1219,8 +1220,21 @@ class Canvas(
                         close_target = self._polygon_close_target(clamped_pos)
                         if close_target is not None:
                             clamped_pos = close_target
+                        elif self.current.points and (
+                            clamped_pos == self.current[-1]
+                            or (
+                                len(self.current.points) < 3
+                                and clamped_pos == self.current[0]
+                            )
+                        ):
+                            return
+                        before_count = len(self.current.points)
                         self.current.addPoint(clamped_pos)
-                        if close_target is None and adjoining_feature is not None:
+                        if (
+                            close_target is None
+                            and adjoining_feature is not None
+                            and len(self.current.points) > before_count
+                        ):
                             self._shared_link_adjoining_point(
                                 self.current,
                                 len(self.current.points) - 1,
@@ -1516,8 +1530,12 @@ class Canvas(
             return False
         if self.createMode == "polygonSAM":
             return len(self.current) > 0
+        if self.createMode == "polygon":
+            return (
+                len(self.current) > 2
+                and Shape._distinct_point_count(self.current.points) >= 3
+            )
         if self.createMode in [
-            "polygon",
             "linestrip",
             "ai_polygon",
             "ai_mask",
@@ -1530,8 +1548,14 @@ class Canvas(
         """Remove redundant trailing point introduced by double-click press flow."""
         if self.current is None or len(self.current) <= 1:
             return
-        if self.createMode == "polygon" and len(self.current) > 3:
-            self.current.popPoint()
+        if self.createMode == "polygon":
+            if len(self.current) > 3:
+                self.current.popPoint()
+                return
+            if len(self.current) >= 2 and self.closeEnough(
+                self.current[-1], self.current[-2]
+            ):
+                self.current.popPoint()
             return
         if self.createMode in ["linestrip", "ai_polygon", "ai_mask", "grounding_sam"]:
             last_point = self.current[-1]
@@ -2170,6 +2194,17 @@ class Canvas(
         if self.current is None:
             logger.warning("finalise called without an active shape; ignoring.")
             return
+        if self.createMode == "polygon" and (
+            len(getattr(self.current, "points", []) or []) < 3
+            or Shape._distinct_point_count(self.current.points) < 3
+        ):
+            logger.warning(
+                "Polygon requires at least 3 distinct points before closing; "
+                "keep adding points or press Esc to cancel."
+            )
+            if getattr(self.current, "isClosed", lambda: False)():
+                self.current.setOpen()
+            return
         if self.createMode == "rectangle":
             self.current.close()
             rect_shape = self.current
@@ -2316,7 +2351,8 @@ class Canvas(
     def _polygon_close_target(self, pos):
         if self.current is None or self.createMode != "polygon":
             return None
-        if len(getattr(self.current, "points", []) or []) < 2:
+        points = getattr(self.current, "points", []) or []
+        if len(points) < 3 or Shape._distinct_point_count(points) < 3:
             return None
         if pos is None:
             return None

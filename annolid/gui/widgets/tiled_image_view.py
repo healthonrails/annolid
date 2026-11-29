@@ -2510,7 +2510,11 @@ class TiledImageView(
         if str(self.createMode or "").lower() != "polygon":
             return None
         points = list(getattr(self.current, "points", []) or [])
-        if len(points) < 2 or scene_pos is None:
+        if (
+            len(points) < 3
+            or Shape._distinct_point_count(points) < 3
+            or scene_pos is None
+        ):
             return None
         first_point = QtCore.QPointF(points[0])
         if self._close_enough(scene_pos, first_point):
@@ -2527,7 +2531,10 @@ class TiledImageView(
             if self._adjoining_default_point_pending and self.current.points:
                 self.current.popPoint()
                 self._adjoining_default_point_pending = False
-            if len(self.current.points) < 3:
+            if (
+                len(self.current.points) < 3
+                or Shape._distinct_point_count(self.current.points) < 3
+            ):
                 return
             self.current.close()
         elif mode in {"line", "rectangle", "circle"}:
@@ -4133,7 +4140,20 @@ class TiledImageView(
                         current_index = len(self.current.points) - 1
                         self._adjoining_default_point_pending = False
                     else:
+                        if self.current.points and (
+                            snapped_scene_pos == self.current.points[-1]
+                            or (
+                                len(self.current.points) < 3
+                                and snapped_scene_pos == self.current.points[0]
+                            )
+                        ):
+                            event.accept()
+                            return
+                        before_count = len(self.current.points)
                         self.current.addPoint(QtCore.QPointF(snapped_scene_pos))
+                        if len(self.current.points) <= before_count:
+                            event.accept()
+                            return
                         current_index = len(self.current.points) - 1
                     if adjoining_feature is not None and adjoining_source is not None:
                         self._shared_link_adjoining_point(

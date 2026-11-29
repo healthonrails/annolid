@@ -753,3 +753,85 @@ def test_keypoints_ungrouped_points_merged_into_one_annotation(tmp_path: Path) -
     for name in ("nose", "leftear", "rightear", "tailbase"):
         idx = kp_names.index(name)
         assert kps[idx * 3 + 2] == 2.0, f"Keypoint '{name}' should be visible (v=2)"
+
+
+def test_labelme2coco_skips_and_warns_on_two_point_and_degenerate_polygons(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import logging
+
+    pytest.importorskip("pycocotools.mask")
+
+    src = tmp_path / "labelme_pitfalls"
+    out = tmp_path / "coco_out"
+    src.mkdir()
+
+    image_path = src / "frame_0001.png"
+    Image.new("RGB", (120, 100), color=(0, 0, 0)).save(image_path)
+    payload = {
+        "version": "5.5.0",
+        "imagePath": image_path.name,
+        "imageHeight": 100,
+        "imageWidth": 120,
+        "shapes": [
+            {
+                "label": "mouse",
+                "shape_type": "polygon",
+                "points": [[10, 20], [45, 20], [45, 55], [10, 55]],
+                "group_id": None,
+            },
+            {
+                "label": "object",
+                "shape_type": "polygon",
+                "points": [[55, 25], [85, 25], [85, 55], [55, 55]],
+                "group_id": None,
+            },
+            {
+                "label": "interaction",
+                "shape_type": "rectangle",
+                "points": [[8, 18], [88, 58]],
+                "group_id": None,
+            },
+            {
+                "label": "bad_two_point",
+                "shape_type": "polygon",
+                "points": [[15, 15], [16, 16]],
+                "group_id": None,
+            },
+            {
+                "label": "bad_dup_vertex",
+                "shape_type": "polygon",
+                "points": [[5, 5], [20, 5], [20, 5]],
+                "group_id": None,
+            },
+        ],
+    }
+    (src / "frame_0001.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    monkeypatch.setattr(labelme2coco.logger, "handlers", [caplog.handler])
+    with caplog.at_level(logging.WARNING, logger=labelme2coco.logger.name):
+        list(
+            labelme2coco.convert(
+                str(src),
+                str(out),
+                labels_file=None,
+                train_valid_split=1.0,
+                output_mode="segmentation",
+            )
+        )
+
+    train_data = json.loads(
+        (out / "train" / "annotations.json").read_text(encoding="utf-8")
+    )
+    id_to_name = {cat["id"]: cat["name"] for cat in train_data["categories"]}
+    exported_labels = sorted(
+        id_to_name[ann["category_id"]] for ann in train_data["annotations"]
+    )
+    assert exported_labels == ["interaction", "mouse", "object"]
+
+    warnings = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "bad_two_point" in warnings
+    assert "bad_dup_vertex" in warnings
+    assert "at least 3 distinct vertices" in warnings

@@ -331,8 +331,22 @@ class Shape(object):
     def markPolygonManual(self) -> bool:
         return mark_polygon_shape_manual(self)
 
+    @staticmethod
+    def _distinct_point_count(points) -> int:
+        distinct = set()
+        for pt in points or []:
+            if hasattr(pt, "x") and hasattr(pt, "y") and callable(pt.x):
+                distinct.add((round(float(pt.x()), 6), round(float(pt.y()), 6)))
+            elif isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                distinct.add((round(float(pt[0]), 6), round(float(pt[1]), 6)))
+        return len(distinct)
+
     def addPoint(self, point, label=1):
         if self.points and point == self.points[0]:
+            if self.shape_type == "polygon" and (
+                len(self.points) < 3 or self._distinct_point_count(self.points) < 3
+            ):
+                return
             self.close()
         else:
             self.points.append(point)

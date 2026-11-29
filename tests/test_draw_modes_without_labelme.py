@@ -1961,3 +1961,173 @@ def test_window_close_runs_cleanup_once(monkeypatch) -> None:
     finally:
         if window.isVisible():
             window.close()
+
+
+def test_shape_add_point_refuses_to_close_polygon_with_fewer_than_three_vertices() -> (
+    None
+):
+    _ensure_qapp()
+
+    from annolid.gui.shape import Shape
+
+    shape = Shape(shape_type="polygon")
+    p0 = QtCore.QPointF(20.0, 20.0)
+    p1 = QtCore.QPointF(60.0, 20.0)
+    p2 = QtCore.QPointF(60.0, 60.0)
+
+    shape.addPoint(p0)
+    shape.addPoint(p0)
+    assert not shape.isClosed()
+    assert len(shape.points) == 1
+
+    shape.addPoint(p1)
+    shape.addPoint(p0)
+    assert not shape.isClosed()
+    assert len(shape.points) == 2
+
+    shape.addPoint(p2)
+    shape.addPoint(p0)
+    assert shape.isClosed()
+    assert len(shape.points) == 3
+
+
+def test_canvas_polygon_triple_click_and_two_point_close_are_rejected() -> None:
+    _ensure_qapp()
+
+    from annolid.gui.widgets.canvas import Canvas
+
+    canvas = Canvas()
+    try:
+        canvas.pixmap = QtGui.QPixmap(200, 200)
+        canvas.pixmap.fill(QtCore.Qt.white)
+        canvas.resize(640, 480)
+        canvas.mode = canvas.CREATE
+        canvas.createMode = "polygon"
+
+        def _press(x: float, y: float) -> None:
+            local_pos = canvas.offsetToCenter() + QtCore.QPointF(x, y)
+            ev = QtGui.QMouseEvent(
+                QtCore.QEvent.MouseButtonPress,
+                local_pos,
+                local_pos,
+                QtCore.Qt.LeftButton,
+                QtCore.Qt.LeftButton,
+                QtCore.Qt.NoModifier,
+            )
+            canvas.mousePressEvent(ev)
+
+        # Simulate triple-clicking on the same spot while in Polygon mode.
+        _press(50.0, 50.0)
+        canvas.mouseDoubleClickEvent(None)
+        _press(50.0, 50.0)
+        assert canvas.shapes == []
+        assert canvas.current is not None
+        assert not canvas.current.isClosed()
+        assert len(canvas.current.points) == 1
+
+        # Add a second distinct vertex, then click back near the first vertex.
+        _press(100.0, 50.0)
+        assert canvas._polygon_close_target(QtCore.QPointF(51.0, 51.0)) is None
+        _press(50.0, 50.0)
+        assert canvas.shapes == []
+        assert canvas.current is not None
+        assert not canvas.current.isClosed()
+        assert len(canvas.current.points) == 2
+
+        # Duplicate click on the latest vertex does not fabricate a 3rd vertex.
+        _press(100.0, 50.0)
+        assert len(canvas.current.points) == 2
+        assert canvas.shapes == []
+
+        # Adding a 3rd distinct vertex then clicking near the first closes cleanly.
+        _press(100.0, 110.0)
+        assert canvas._polygon_close_target(QtCore.QPointF(51.0, 51.0)) is not None
+        _press(51.0, 51.0)
+        assert canvas.current is None
+        assert len(canvas.shapes) == 1
+        assert canvas.shapes[0].isClosed() is True
+        assert len(canvas.shapes[0].points) == 3
+    finally:
+        canvas.close()
+
+
+def test_canvas_polygon_double_click_and_finalise_reject_degenerate_vertices() -> None:
+    _ensure_qapp()
+
+    from annolid.gui.shape import Shape
+    from annolid.gui.widgets.canvas import Canvas
+
+    canvas = Canvas()
+    try:
+        image = QtGui.QImage(120, 90, QtGui.QImage.Format_RGB32)
+        image.fill(QtGui.QColor(20, 30, 40))
+        canvas.loadPixmap(QtGui.QPixmap.fromImage(image))
+        canvas.mode = canvas.CREATE
+        canvas.createMode = "polygon"
+
+        # 2 distinct vertices with a near-duplicate trailing click before double-click.
+        shape = Shape(shape_type="polygon")
+        shape.addPoint(QtCore.QPointF(10.0, 10.0))
+        shape.addPoint(QtCore.QPointF(40.0, 10.0))
+        shape.addPoint(QtCore.QPointF(40.2, 10.1))
+        canvas.current = shape
+
+        canvas.mouseDoubleClickEvent(None)
+        assert canvas.shapes == []
+        assert canvas.current is not None
+        assert len(canvas.current.points) == 2
+
+        # Direct finalise() call with <3 distinct points refuses to commit.
+        canvas.finalise()
+        assert canvas.shapes == []
+        assert canvas.current is not None
+        assert not canvas.current.isClosed()
+
+        # Duplicate 3rd vertex also rejected by finalise().
+        canvas.current.addPoint(QtCore.QPointF(40.0, 10.0))
+        canvas.finalise()
+        assert canvas.shapes == []
+        assert canvas.current is not None
+    finally:
+        canvas.close()
+
+
+def test_tiled_image_view_polygon_rejects_two_point_and_duplicate_close() -> None:
+    _ensure_qapp()
+
+    from annolid.gui.shape import Shape
+    from annolid.gui.widgets.tiled_image_view import TiledImageView
+
+    view = TiledImageView()
+    try:
+        view.resize(320, 240)
+        view.setSceneRect(QtCore.QRectF(0.0, 0.0, 200.0, 200.0))
+        view._content_size = (200, 200)
+        view.setEditing(False)
+        view.createMode = "polygon"
+
+        shape = Shape(shape_type="polygon")
+        shape.addPoint(QtCore.QPointF(20.0, 20.0))
+        shape.addPoint(QtCore.QPointF(80.0, 20.0))
+        view.current = shape
+
+        assert view._polygon_close_target(QtCore.QPointF(21.0, 21.0)) is None
+        view.finalise()
+        assert view._shapes == []
+        assert view.current is not None
+
+        # Duplicate 3rd vertex cannot satisfy distinct-vertex requirement.
+        shape.addPoint(QtCore.QPointF(80.0, 20.0))
+        assert view._polygon_close_target(QtCore.QPointF(21.0, 21.0)) is None
+        view.finalise()
+        assert view._shapes == []
+        assert view.current is not None
+
+        # Adding a genuine 3rd distinct vertex enables closing.
+        shape.addPoint(QtCore.QPointF(80.0, 80.0))
+        assert view._polygon_close_target(QtCore.QPointF(21.0, 21.0)) is not None
+        view.finalise()
+        assert len(view._shapes) == 1
+        assert view._shapes[0].isClosed() is True
+    finally:
+        view.close()

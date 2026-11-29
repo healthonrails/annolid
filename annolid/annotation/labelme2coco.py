@@ -215,7 +215,8 @@ def _shape_to_polygon_points(
     if shape_type in {"polygon", "oriented_rectangle"}:
         poly = [_pt(p) for p in points]
         out = [[x, y] for x, y in poly if x is not None and y is not None]  # type: ignore[misc]
-        return out if len(out) >= 3 else None
+        distinct = {(round(x, 6), round(y, 6)) for x, y in out}
+        return out if len(out) >= 3 and len(distinct) >= 3 else None
 
     if shape_type == "rectangle" and len(points) >= 2:
         p1, p2 = _pt(points[0]), _pt(points[1])
@@ -262,6 +263,28 @@ def _shape_to_polygon_points(
         ]
 
     return None
+
+
+def _warn_skipped_polygon(
+    shape: Dict[str, object],
+    *,
+    json_path: Path,
+) -> None:
+    shape_type = str(shape.get("shape_type") or "polygon").lower().strip()
+    if shape_type not in {"polygon", "oriented_rectangle"}:
+        return
+    raw_points = shape.get("points")
+    point_count = len(raw_points) if isinstance(raw_points, list) else 0
+    label_name = str(shape.get("label") or "").strip() or "<unlabeled>"
+    logger.warning(
+        "Skipping invalid %s shape '%s' in %s (%d point(s)): polygons require at least "
+        "3 distinct vertices for COCO export. Use 'point' mode for single-point landmarks "
+        "or redraw the polygon.",
+        shape_type,
+        label_name,
+        json_path.name,
+        point_count,
+    )
 
 
 def _shape_point(shape: Dict[str, object]) -> Optional[Tuple[float, float]]:
@@ -683,6 +706,7 @@ def convert(
                         radius_ratio=float(radius_ratio),
                     )
                     if poly is None:
+                        _warn_skipped_polygon(shape, json_path=json_path)
                         continue
                     flat = _poly_flat(poly)
                     if flat is not None:
@@ -827,6 +851,7 @@ def convert(
                         radius_ratio=float(radius_ratio),
                     )
                     if poly is None:
+                        _warn_skipped_polygon(shape, json_path=json_path)
                         continue
                     flat = _poly_flat(poly)
                     if flat is not None:
