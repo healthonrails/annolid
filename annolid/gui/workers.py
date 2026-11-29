@@ -1620,6 +1620,7 @@ class PerceptionProcessWorker(QtCore.QThread):
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._perception = None
         self._shutdown_requested = threading.Event()
+        self._state_lock = threading.Lock()
 
     def run(self):
         try:
@@ -1627,9 +1628,13 @@ class PerceptionProcessWorker(QtCore.QThread):
             # Permission should be requested in the main app process.
             if sys.platform == "darwin":
                 os.environ.setdefault("OPENCV_AVFOUNDATION_SKIP_AUTH", "1")
-            self._loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self._loop)
-            self._loop.run_until_complete(self._run_main())
+            if self._shutdown_requested.is_set():
+                return
+            loop = asyncio.new_event_loop()
+            with self._state_lock:
+                self._loop = loop
+            asyncio.set_event_loop(loop)
+            loop.run_until_complete(self._run_main())
         except Exception as exc:
             logger.error("Realtime perception worker error: %s", exc, exc_info=True)
             self.error.emit(str(exc))
@@ -1638,42 +1643,63 @@ class PerceptionProcessWorker(QtCore.QThread):
                 asyncio.set_event_loop(None)
             except Exception:
                 pass
-            if self._loop is not None:
-                if not self._loop.is_closed():
-                    self._loop.close()
-            self._loop = None
-            self._perception = None
+            with self._state_lock:
+                loop = self._loop
+                self._loop = None
+                self._perception = None
+            if loop is not None and not loop.is_closed():
+                loop.close()
             self.stopped.emit()
 
     async def _run_main(self):
         from annolid.realtime.perception import PerceptionProcess
 
-        try:
-            self._perception = PerceptionProcess(self.config)
-        except Exception:
-            self._perception = None
-            raise
+        if self._shutdown_requested.is_set():
+            return
 
         try:
-            await self._perception.run()
+            perception = PerceptionProcess(self.config)
+        except Exception:
+            with self._state_lock:
+                self._perception = None
+            raise
+
+        with self._state_lock:
+            self._perception = perception
+            stop_now = self._shutdown_requested.is_set()
+
+        if stop_now:
+            perception.request_stop()
+            try:
+                await perception.shutdown()
+            except Exception as exc:
+                logger.error("Error during early perception shutdown: %s", exc)
+            return
+
+        try:
+            await perception.run()
         finally:
             # Ensure resources are released even if run() exits unexpectedly.
             try:
-                await self._perception.shutdown()
+                await perception.shutdown()
             except Exception as exc:
                 logger.error("Error during perception shutdown: %s", exc, exc_info=True)
 
     def request_stop(self):
-        """Signal the perception loop to terminate."""
-        if self._shutdown_requested.is_set():
-            return
-
+        """Signal the perception loop to terminate promptly (idempotent & race-safe)."""
         self._shutdown_requested.set()
-        loop = self._loop
-        perception = self._perception
-        if loop and loop.is_running() and perception:
-            # Promptly break the run loop from the GUI thread.
-            loop.call_soon_threadsafe(perception.request_stop)
+        with self._state_lock:
+            loop = self._loop
+            perception = self._perception
+        if perception is None:
+            return
+        if loop is not None and not loop.is_closed() and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(perception.request_stop)
+            except RuntimeError:
+                perception.request_stop()
+        else:
+            perception.request_stop()
 
 
 class RealtimeSubscriberWorker(QtCore.QThread):
@@ -1686,34 +1712,46 @@ class RealtimeSubscriberWorker(QtCore.QThread):
     status_received = Signal(dict)
     error = Signal(str)
 
-    def __init__(self, address: str, parent=None):
+    def __init__(
+        self,
+        address: str,
+        parent=None,
+        *,
+        rcvhwm: int = 16,
+        context: Optional[Any] = None,
+    ):
         super().__init__(parent)
         self.address = address
+        self._rcvhwm = max(4, int(rcvhwm))
+        self._stop_event = threading.Event()
         self._running = False
+        self._shared_context = context
+        self._owns_context = context is None
         self._context: Optional[Any] = None
         self._socket: Optional[Any] = None
-        self._detections: Dict[Tuple[str, Optional[float]], List[dict]] = {}
+        self._detections: Dict[Tuple[str, str, Optional[float]], List[dict]] = {}
 
-    def _make_key(self, frame_index, capture_timestamp):
+    def _make_key(self, frame_index, capture_timestamp, camera_id=None):
+        cam = str(camera_id or "")
         if frame_index is not None:
             try:
-                return ("idx", float(frame_index))
+                return (cam, "idx", float(frame_index))
             except (TypeError, ValueError):
                 pass
         if capture_timestamp is not None:
             try:
-                return ("ts", round(float(capture_timestamp), 3))
+                return (cam, "ts", round(float(capture_timestamp), 3))
             except (TypeError, ValueError):
                 pass
-        return ("na", None)
+        return (cam, "na", None)
 
     def _prune_detections(self, max_entries: int = 256):
         if len(self._detections) <= max_entries:
             return
         keys = sorted(
             self._detections.keys(),
-            key=lambda item: item[1]
-            if isinstance(item[1], (int, float))
+            key=lambda item: item[2]
+            if isinstance(item[2], (int, float))
             else float("inf"),
         )
         for key in keys[: len(self._detections) - max_entries]:
@@ -1730,15 +1768,16 @@ class RealtimeSubscriberWorker(QtCore.QThread):
             finally:
                 self._socket = None
         if self._context is not None:
-            try:
-                self._context.term()
-            except Exception:
-                pass
-            finally:
-                self._context = None
+            if self._owns_context:
+                try:
+                    self._context.term()
+                except Exception:
+                    pass
+            self._context = None
 
     def stop(self):
         self._running = False
+        self._stop_event.set()
 
     def run(self):
         if zmq is None:
@@ -1750,12 +1789,22 @@ class RealtimeSubscriberWorker(QtCore.QThread):
             self.error.emit(msg)
             return
 
+        self._stop_event.clear()
         self._running = True
         self._detections = {}
 
         try:
-            self._context = zmq.Context()
+            self._context = (
+                self._shared_context
+                if self._shared_context is not None
+                else zmq.Context()
+            )
             self._socket = self._context.socket(zmq.SUB)
+            self._socket.setsockopt(zmq.LINGER, 0)
+            try:
+                self._socket.setsockopt(zmq.RCVHWM, self._rcvhwm)
+            except Exception:
+                pass
             self._socket.connect(self.address)
             for topic in ("frames", "detections", "status"):
                 self._socket.setsockopt_string(zmq.SUBSCRIBE, topic)
@@ -1763,11 +1812,11 @@ class RealtimeSubscriberWorker(QtCore.QThread):
             poller = zmq.Poller()
             poller.register(self._socket, zmq.POLLIN)
 
-            while self._running:
+            while self._running and not self._stop_event.is_set():
                 try:
                     events = dict(poller.poll(timeout=100))
                 except zmq.error.ZMQError as exc:
-                    if self._running:
+                    if self._running and not self._stop_event.is_set():
                         logger.error(
                             "Realtime subscriber poll error: %s", exc, exc_info=True
                         )
@@ -1777,28 +1826,42 @@ class RealtimeSubscriberWorker(QtCore.QThread):
                 if self._socket not in events:
                     continue
 
-                try:
-                    parts = self._socket.recv_multipart()
-                except zmq.error.ZMQError as exc:
-                    if self._running:
-                        logger.error(
-                            "Realtime subscriber recv error: %s", exc, exc_info=True
-                        )
-                        self.error.emit(str(exc))
-                    break
+                latest_frame_parts = None
+                drained = 0
+                while self._running and not self._stop_event.is_set() and drained < 32:
+                    try:
+                        parts = self._socket.recv_multipart(flags=zmq.NOBLOCK)
+                    except zmq.Again:
+                        break
+                    except zmq.error.ZMQError as exc:
+                        if self._running and not self._stop_event.is_set():
+                            logger.error(
+                                "Realtime subscriber recv error: %s",
+                                exc,
+                                exc_info=True,
+                            )
+                            self.error.emit(str(exc))
+                        latest_frame_parts = None
+                        self._running = False
+                        break
 
-                if not parts:
-                    continue
+                    drained += 1
+                    if not parts:
+                        continue
 
-                topic = parts[0].decode(errors="ignore")
+                    topic = parts[0].decode(errors="ignore")
+                    if topic == "detections":
+                        self._handle_detection(parts)
+                    elif topic == "frames":
+                        # Keep only the newest queued frame in a burst to avoid UI lag.
+                        latest_frame_parts = parts
+                    elif topic == "status":
+                        self._handle_status(parts)
 
-                if topic == "detections":
-                    self._handle_detection(parts)
-                elif topic == "frames":
-                    self._handle_frame(parts)
-                elif topic == "status":
-                    self._handle_status(parts)
+                if latest_frame_parts is not None and self._running:
+                    self._handle_frame(latest_frame_parts)
         finally:
+            self._running = False
             self._close()
 
     def _handle_detection(self, parts):
@@ -1812,7 +1875,9 @@ class RealtimeSubscriberWorker(QtCore.QThread):
 
         metadata = payload.get("metadata") or {}
         key = self._make_key(
-            metadata.get("frame_index"), metadata.get("capture_timestamp")
+            metadata.get("frame_index"),
+            metadata.get("capture_timestamp"),
+            metadata.get("camera_id"),
         )
         self._detections.setdefault(key, []).append(payload)
         self._prune_detections()
@@ -1828,21 +1893,27 @@ class RealtimeSubscriberWorker(QtCore.QThread):
         frame_bytes = parts[2]
         qimage = None
         if frame_bytes:
-            np_buffer = np.frombuffer(frame_bytes, dtype=np.uint8)
-            frame = cv2.imdecode(np_buffer, cv2.IMREAD_COLOR)
-            if frame is not None:
-                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                height, width, channels = frame_rgb.shape
-                qimage = QtGui.QImage(
-                    frame_rgb.data,
-                    width,
-                    height,
-                    channels * width,
-                    QtGui.QImage.Format_RGB888,
-                ).copy()
+            try:
+                np_buffer = np.frombuffer(frame_bytes, dtype=np.uint8)
+                frame = cv2.imdecode(np_buffer, cv2.IMREAD_COLOR)
+                if frame is not None and frame.size > 0:
+                    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    height, width, channels = frame_rgb.shape
+                    qimage = QtGui.QImage(
+                        frame_rgb.data,
+                        width,
+                        height,
+                        channels * width,
+                        QtGui.QImage.Format_RGB888,
+                    ).copy()
+            except Exception as exc:
+                logger.debug("Failed to decode realtime frame bytes: %s", exc)
+                qimage = None
 
         key = self._make_key(
-            metadata.get("frame_index"), metadata.get("capture_timestamp")
+            metadata.get("frame_index"),
+            metadata.get("capture_timestamp"),
+            metadata.get("camera_id"),
         )
         detections = self._detections.pop(key, [])
         self.frame_received.emit(qimage, metadata, detections)

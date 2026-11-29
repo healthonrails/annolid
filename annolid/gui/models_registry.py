@@ -206,6 +206,30 @@ def get_runtime_model_registry(
     return resolved
 
 
+def is_realtime_compatible_model(model: ModelConfig) -> bool:
+    """Return True for models supported by ``annolid.realtime.perception``."""
+    identifier = str(model.identifier or "").strip().lower()
+    weight_file = str(model.weight_file or "").strip().lower()
+    if identifier.startswith("mediapipe_") or "mediapipe" in weight_file:
+        return True
+    if "yolo" in identifier or "yolo" in weight_file:
+        return True
+    return False
+
+
+def get_realtime_model_registry(
+    *,
+    config: Optional[Dict[str, Any]] = None,
+    settings: Any = None,
+) -> List[ModelConfig]:
+    """Return only realtime-compatible model presets (YOLO/YOLOE and MediaPipe)."""
+    return [
+        model
+        for model in get_runtime_model_registry(config=config, settings=settings)
+        if is_realtime_compatible_model(model)
+    ]
+
+
 def validate_model_registry_entries(
     registry: Iterable[ModelConfig],
 ) -> Tuple[bool, List[str], List[str]]:

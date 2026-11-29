@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import json
 import os
@@ -15,7 +16,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 from annolid.datasets.labelme_collection import default_label_index_path
 from annolid.gui.models_registry import (
     get_model_unavailable_reason,
-    get_runtime_model_registry,
+    get_realtime_model_registry,
 )
 from annolid.gui.realtime_launch import (
     build_realtime_launch_payload,
@@ -647,6 +648,16 @@ class AIChatActionsMixin:
             )
             self.status_label.setText(f"Bot action failed: {exc}")
 
+    @staticmethod
+    def _resolve_host_realtime_manager(host: Any) -> Any:
+        manager = getattr(host, "realtime_manager", None)
+        if manager is None and host is not None:
+            ensure_fn = getattr(host, "ensure_realtime_manager", None)
+            if callable(ensure_fn):
+                with contextlib.suppress(Exception):
+                    manager = ensure_fn()
+        return manager
+
     @QtCore.Slot(
         str,
         str,
@@ -682,7 +693,7 @@ class AIChatActionsMixin:
             host_video = str(getattr(host, "video_file", "") or "").strip()
             if host_video and Path(host_video).exists():
                 resolved_camera_source = host_video
-        manager = getattr(host, "realtime_manager", None)
+        manager = self._resolve_host_realtime_manager(host)
         if manager is None:
             self._set_bot_action_result(
                 "start_realtime_stream",
@@ -802,6 +813,8 @@ class AIChatActionsMixin:
                     3600.0, safe_detection_segment_min_duration_sec + 1.0
                 )
 
+            safe_viewer_only = _as_bool(start_options.get("viewer_only", False), False)
+
             realtime_config, extras = build_realtime_launch_payload(
                 camera_source=resolved_camera_source,
                 model_name=model_name,
@@ -814,6 +827,7 @@ class AIChatActionsMixin:
                 blink_ear_threshold=blink_ear_threshold,
                 blink_min_consecutive_frames=blink_min_consecutive_frames,
                 rtsp_transport=rtsp_transport,
+                viewer_only=safe_viewer_only,
                 bot_report_enabled=safe_bot_report_enabled,
                 bot_report_interval_sec=safe_bot_report_interval_sec,
                 bot_watch_labels=safe_bot_watch_labels_csv,
@@ -828,17 +842,33 @@ class AIChatActionsMixin:
                 detection_segment_max_duration_sec=safe_detection_segment_max_duration_sec,
                 suppress_control_dock=True,
             )
-            model_weight = resolve_realtime_model_weight(model_name)
+            model_weight = (
+                "viewer_only"
+                if safe_viewer_only and not str(model_name or "").strip()
+                else resolve_realtime_model_weight(model_name)
+            )
             camera_value = realtime_config.camera_index
 
             start_handler = getattr(manager, "_handle_realtime_start_request", None)
             if callable(start_handler):
-                start_handler(realtime_config, extras)
+                started = start_handler(realtime_config, extras)
+                if started is False:
+                    err_msg = (
+                        str(getattr(manager, "_last_start_error", "") or "").strip()
+                        or "Realtime stream failed to start."
+                    )
+                    raise RuntimeError(err_msg)
             else:
                 starter = getattr(manager, "start_realtime_inference", None)
                 if not callable(starter):
                     raise RuntimeError("Realtime start API is unavailable.")
                 starter(realtime_config, extras)
+
+            control_widget = getattr(manager, "realtime_control_widget", None)
+            sync_fn = getattr(control_widget, "sync_from_launch", None)
+            if callable(sync_fn):
+                with contextlib.suppress(Exception):
+                    sync_fn(realtime_config, extras)
 
             self._set_bot_action_result(
                 "start_realtime_stream",
@@ -847,6 +877,7 @@ class AIChatActionsMixin:
                     "model_name": model_weight,
                     "camera_source": _safe_stream_source_for_bot(str(camera_value)),
                     "viewer_type": str(extras["viewer_type"]),
+                    "viewer_only": bool(realtime_config.viewer_only),
                     "rtsp_transport": str(rtsp_transport or "auto"),
                     "classify_eye_blinks": bool(classify_eye_blinks),
                     "bot_report_enabled": bool(extras.get("bot_report_enabled", False)),
@@ -868,7 +899,8 @@ class AIChatActionsMixin:
                 },
             )
             self.status_label.setText(
-                f"Realtime started with {model_weight} on source {camera_value}."
+                f"Realtime started with {model_weight} on source "
+                f"{_safe_stream_source_for_bot(str(camera_value))}."
             )
         except Exception as exc:
             self._set_bot_action_result(
@@ -880,7 +912,7 @@ class AIChatActionsMixin:
     @QtCore.Slot()
     def bot_get_realtime_status(self) -> None:
         host = self.host_window_widget or self.window()
-        manager = getattr(host, "realtime_manager", None)
+        manager = self._resolve_host_realtime_manager(host)
         if manager is None:
             self._set_bot_action_result(
                 "get_realtime_status",
@@ -923,7 +955,7 @@ class AIChatActionsMixin:
         host = self.host_window_widget or self.window()
         settings = getattr(host, "settings", None)
         config = getattr(host, "_config", None)
-        for item in get_runtime_model_registry(config=config, settings=settings):
+        for item in get_realtime_model_registry(config=config, settings=settings):
             unavailable_reason = get_model_unavailable_reason(item)
             models.append(
                 {
@@ -942,7 +974,7 @@ class AIChatActionsMixin:
     @QtCore.Slot()
     def bot_list_realtime_logs(self) -> None:
         host = self.host_window_widget or self.window()
-        manager = getattr(host, "realtime_manager", None)
+        manager = self._resolve_host_realtime_manager(host)
         if manager is None:
             self._set_bot_action_result(
                 "list_realtime_logs",

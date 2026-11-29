@@ -1,22 +1,20 @@
 from __future__ import annotations
 
-import contextlib
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import socket
-import threading
 import tempfile
+import threading
 import time
-from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 import cv2
 import numpy as np
-from pycocotools import mask as maskUtils  # type: ignore
 from qtpy import QtCore, QtGui, QtWidgets
 
 try:
@@ -30,48 +28,85 @@ except ModuleNotFoundError:  # pragma: no cover - optional dependency guard
             )
 
 
-from annolid.gui.widgets.bot_explain import _resolve_chat_widget
-from annolid.gui.workers import PerceptionProcessWorker, RealtimeSubscriberWorker
-from annolid.gui.shape import Shape, MaskShape
 from annolid.core.agent.config import load_config
 from annolid.core.agent.tools.google_auth import GoogleOAuthHelper
 from annolid.core.agent.tools.google_drive import GoogleDriveTool
-from annolid.utils.logger import logger
+from annolid.gui.realtime_launch import (
+    _normalize_rtsp_source,
+    parse_camera_source,
+)
+from annolid.gui.shape import MaskShape, Shape
+from annolid.gui.widgets.bot_explain import _resolve_chat_widget
+from annolid.gui.workers import PerceptionProcessWorker, RealtimeSubscriberWorker
+from annolid.realtime.processing import (
+    EyeBlinkClassifier,
+    RealtimeBotReportThrottle,
+    format_realtime_status_event,
+)
+from annolid.realtime.sources import redact_stream_url_credentials
 from annolid.utils.log_paths import resolve_annolid_realtime_logs_root
+from annolid.utils.logger import logger
 
 if TYPE_CHECKING:
     from annolid.realtime.config import Config as RealtimeConfig
 
 
+def _json_default(value: Any) -> Any:
+    """Serialize numpy scalars/arrays and Paths safely for NDJSON logs."""
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, Path):
+        return str(value)
+    return str(value)
+
+
 class RealtimeManager(QtCore.QObject):
-    """Encapsulates realtime inference dialog, workers, and overlays."""
+    """Encapsulates realtime inference dock, workers, telemetry, and overlays."""
+
+    _google_auth_refresh_requested = QtCore.Signal()
+    _google_auth_status_ready = QtCore.Signal(str)
+    _gdrive_upload_finished = QtCore.Signal(str, bool, str)
+    _source_probe_finished = QtCore.Signal(bool, str)
 
     def __init__(self, window) -> None:
         super().__init__(window)
         self.window = window
+        self._disposed = False
+        self.destroyed.connect(self._mark_disposed)
         self.realtime_perception_worker = None
         self.realtime_subscriber_worker = None
         self._multi_camera_workers: Dict[str, Dict[str, Any]] = {}
+        self._active_display_camera_id = ""
         self.realtime_running = False
-        self._realtime_connect_address = None
+        self._stopping = False
+        self._handling_error = False
+        self._last_start_error = ""
+        self._stop_watchdog_timer: Optional[QtCore.QTimer] = None
+        self._stop_watchdog_deadline = 0.0
+        self._realtime_connect_address: Optional[str] = None
         self._realtime_shapes: List[Shape] = []
         self.realtime_log_enabled = False
         self.realtime_log_fp = None
-        self.realtime_log_path = None
+        self.realtime_log_path: Optional[Path] = None
         self._realtime_log_last_flush_ts = 0.0
         self._realtime_log_flush_interval_sec = 1.0
+
+        # Blink classifier (delegated to pure-NumPy helper while keeping legacy attributes)
+        self._blink_classifier = EyeBlinkClassifier()
         self._classify_eye_blinks = False
         self._blink_ear_threshold = 0.21
         self._blink_min_consecutive_frames = 2
-        self._blink_state: Dict[str, Any] = {
-            "closed_frames": 0,
-            "blink_count": 0,
-            "eyes_closed": False,
-        }
+        self._blink_state = self._blink_classifier.state
+
         self._last_realtime_model_name = ""
         self._last_realtime_camera_source = ""
         self._last_realtime_viewer_type = ""
         self._last_realtime_rtsp_transport = "auto"
+
+        # Bot digest throttling
+        self._bot_throttle = RealtimeBotReportThrottle()
         self._bot_report_enabled = False
         self._bot_report_interval_sec = 5.0
         self._bot_watch_labels: set[str] = set()
@@ -86,12 +121,23 @@ class RealtimeManager(QtCore.QObject):
         self._bot_report_signature_ts = 0.0
         self._bot_report_dedup_window_sec = 20.0
         self._bot_event_log_fp = None
-        self._bot_event_log_path = None
+        self._bot_event_log_path: Optional[Path] = None
+
+        # Cloud upload state
         self._gdrive_auto_upload_enabled = False
         self._gdrive_auto_upload_delay_sec = 5.0
         self._gdrive_auto_upload_remote_folder = "annolid/realtime_detect"
         self._gdrive_auto_upload_skip_if_exists = True
         self._gdrive_pending_uploads: set[str] = set()
+        self._gdrive_lock = threading.Lock()
+        self._probe_in_flight = False
+
+        # Connect internal thread-marshalling signals
+        self._google_auth_refresh_requested.connect(self._check_google_auth_status)
+        self._google_auth_status_ready.connect(self._on_google_auth_status_ready)
+        self._gdrive_upload_finished.connect(self._on_gdrive_upload_finished)
+        self._source_probe_finished.connect(self._on_source_probe_finished)
+        self._auth_check_in_flight = False
 
         # Dock + control widget
         self.realtime_control_dock = QtWidgets.QDockWidget(
@@ -114,13 +160,33 @@ class RealtimeManager(QtCore.QObject):
         self.realtime_control_widget.google_auth_login_requested.connect(
             self._start_google_auth_login
         )
+        if hasattr(self.realtime_control_widget, "probe_source_requested"):
+            self.realtime_control_widget.probe_source_requested.connect(
+                self._start_source_probe
+            )
+        if hasattr(self.realtime_control_widget, "eye_control_toggled"):
+            self.realtime_control_widget.eye_control_toggled.connect(
+                self._on_live_eye_control_toggled
+            )
+        if hasattr(self.realtime_control_widget, "hand_control_toggled"):
+            self.realtime_control_widget.hand_control_toggled.connect(
+                self._on_live_hand_control_toggled
+            )
+        if hasattr(self.realtime_control_widget, "open_output_folder_requested"):
+            self.realtime_control_widget.open_output_folder_requested.connect(
+                self._open_realtime_output_folder
+            )
+        if hasattr(self.realtime_control_widget, "active_camera_changed"):
+            self.realtime_control_widget.active_camera_changed.connect(
+                self.set_active_display_camera
+            )
+
         self.realtime_control_dock.setWidget(self.realtime_control_widget)
         self.realtime_control_dock.setFeatures(
             QtWidgets.QDockWidget.DockWidgetMovable
             | QtWidgets.QDockWidget.DockWidgetClosable
             | QtWidgets.QDockWidget.DockWidgetFloatable
         )
-        # We don't add it to the window yet; show_control_dialog will handle it.
         self.realtime_control_dock.hide()
         self.realtime_control_widget.set_status_text(window.tr("Realtime idle."))
 
@@ -128,6 +194,27 @@ class RealtimeManager(QtCore.QObject):
             self._on_dock_visibility_changed
         )
         self._check_google_auth_status()
+
+    def _mark_disposed(self) -> None:
+        self._disposed = True
+        timer = getattr(self, "_stop_watchdog_timer", None)
+        if timer is not None:
+            with contextlib.suppress(Exception):
+                timer.stop()
+
+    def _safe_emit(self, signal: Any, *args: Any) -> bool:
+        """Emit a Qt signal from any thread without raising if QObject was destroyed."""
+        if getattr(self, "_disposed", False):
+            return False
+        try:
+            signal.emit(*args)
+            return True
+        except RuntimeError:
+            return False
+
+    def set_active_display_camera(self, camera_id: str) -> None:
+        """Select which camera renders onto the active canvas during multi-camera sessions."""
+        self._active_display_camera_id = str(camera_id or "").strip()
 
     def _on_dock_visibility_changed(self, visible: bool) -> None:
         """Handle dock visibility changes to restore layout when closed."""
@@ -137,7 +224,6 @@ class RealtimeManager(QtCore.QObject):
     # ------------------------------------------------------------------ UI helpers
     def show_control_dialog(self) -> None:
         """Show the realtime control dock and hide other docks for focus."""
-        # Ensure it's docked on the right side.
         self.window.addDockWidget(
             QtCore.Qt.RightDockWidgetArea, self.realtime_control_dock
         )
@@ -150,13 +236,116 @@ class RealtimeManager(QtCore.QObject):
 
         self.realtime_control_dock.raise_()
 
+    def _on_live_eye_control_toggled(self, enabled: bool) -> None:
+        viewer = self._active_realtime_threejs_viewer()
+        if viewer is not None and hasattr(viewer, "set_eye_control"):
+            with contextlib.suppress(Exception):
+                viewer.set_eye_control(bool(enabled))
+
+    def _on_live_hand_control_toggled(self, enabled: bool) -> None:
+        viewer = self._active_realtime_threejs_viewer()
+        if viewer is not None and hasattr(viewer, "set_hand_control"):
+            with contextlib.suppress(Exception):
+                viewer.set_hand_control(bool(enabled))
+
+    def _open_realtime_output_folder(self, hint_path: str = "") -> None:
+        target: Optional[Path] = None
+        for candidate in (
+            hint_path,
+            str(self.realtime_log_path.parent) if self.realtime_log_path else "",
+            str(resolve_annolid_realtime_logs_root()),
+        ):
+            text = str(candidate or "").strip()
+            if not text:
+                continue
+            path = Path(text).expanduser()
+            if path.suffix and not path.is_dir():
+                path = path.parent
+            target = path
+            break
+
+        if target is None:
+            return
+        with contextlib.suppress(Exception):
+            target.mkdir(parents=True, exist_ok=True)
+            QtGui.QDesktopServices.openUrl(
+                QtCore.QUrl.fromLocalFile(str(target.resolve()))
+            )
+
+    # ------------------------------------------------------------------ Source probe
+    def _start_source_probe(self, camera_source: str, rtsp_transport: str) -> None:
+        if self._probe_in_flight:
+            return
+        self._probe_in_flight = True
+
+        def _worker() -> None:
+            ok, summary = self._probe_camera_source_sync(camera_source, rtsp_transport)
+            self._safe_emit(self._source_probe_finished, ok, summary)
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+
+    @staticmethod
+    def _probe_camera_source_sync(
+        camera_source: str, rtsp_transport: str = "auto", timeout_sec: float = 3.0
+    ) -> Tuple[bool, str]:
+        source = parse_camera_source(camera_source)
+        source = _normalize_rtsp_source(source, rtsp_transport=rtsp_transport)
+        safe_source = redact_stream_url_credentials(source)
+        cap = None
+        try:
+            cap = cv2.VideoCapture()
+            with contextlib.suppress(Exception):
+                open_prop = getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", None)
+                if isinstance(open_prop, int):
+                    cap.set(open_prop, float(timeout_sec) * 1000.0)
+                read_prop = getattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC", None)
+                if isinstance(read_prop, int):
+                    cap.set(read_prop, float(timeout_sec) * 1000.0)
+
+            if not cap.open(source):
+                return False, f"Unable to open source: {safe_source}"
+
+            deadline = time.monotonic() + max(0.5, float(timeout_sec))
+            frame = None
+            for _ in range(5):
+                if time.monotonic() > deadline:
+                    break
+                ret, candidate = cap.read()
+                if ret and candidate is not None and candidate.size > 0:
+                    frame = candidate
+                    break
+                time.sleep(0.05)
+
+            if frame is None:
+                return (
+                    False,
+                    f"Opened {safe_source}, but no frame received before timeout.",
+                )
+
+            h, w = int(frame.shape[0]), int(frame.shape[1])
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            fps_text = f" @ {fps:.1f} fps" if fps > 0 else ""
+            return True, f"Source OK: {w}×{h}{fps_text}"
+        except Exception as exc:
+            return False, f"Source probe failed: {exc}"
+        finally:
+            if cap is not None:
+                with contextlib.suppress(Exception):
+                    cap.release()
+
+    @QtCore.Slot(bool, str)
+    def _on_source_probe_finished(self, ok: bool, summary: str) -> None:
+        self._probe_in_flight = False
+        if getattr(self, "_disposed", False):
+            return
+        set_probe = getattr(self.realtime_control_widget, "set_probe_result", None)
+        if callable(set_probe):
+            set_probe(ok, summary)
+        self.window.statusBar().showMessage(summary)
+
     # ------------------------------------------------------------------ Start/Stop
-    def _handle_realtime_start_request(
-        self,
-        realtime_config: "RealtimeConfig",
-        extras: Dict[str, Any],
-    ):
-        # Reap stale worker references from a prior session before checking start preconditions.
+    def _reap_finished_workers(self) -> None:
         if (
             self.realtime_perception_worker is not None
             and self.realtime_perception_worker.isFinished()
@@ -167,13 +356,37 @@ class RealtimeManager(QtCore.QObject):
             and self.realtime_subscriber_worker.isFinished()
         ):
             self.realtime_subscriber_worker = None
+        for camera_id in list(self._multi_camera_workers.keys()):
+            session = self._multi_camera_workers.get(camera_id) or {}
+            perc = session.get("perception")
+            sub = session.get("subscriber")
+            if perc is not None and perc.isFinished():
+                session["perception"] = None
+            if sub is not None and sub.isFinished():
+                session["subscriber"] = None
+            if session.get("perception") is None and session.get("subscriber") is None:
+                self._multi_camera_workers.pop(camera_id, None)
+
+    def _handle_realtime_start_request(
+        self,
+        realtime_config: "RealtimeConfig",
+        extras: Dict[str, Any],
+    ) -> bool:
+        self._last_start_error = ""
+        self._handling_error = False
+        self._stopping = False
+        self._reap_finished_workers()
+
         if not bool(extras.get("suppress_control_dock", False)):
             self.show_control_dialog()
+
         multi_camera_sessions = extras.get("multi_camera_sessions")
         if multi_camera_sessions:
             try:
                 self.start_multi_camera_realtime_inference(list(multi_camera_sessions))
+                return True
             except Exception as exc:
+                self._last_start_error = str(exc)
                 logger.error(
                     "Failed to start realtime multi-camera inference: %s",
                     exc,
@@ -186,35 +399,38 @@ class RealtimeManager(QtCore.QObject):
                     % str(exc),
                 )
                 self.realtime_control_widget.set_running(False)
-                self.realtime_control_widget.set_status_text(
-                    self.window.tr("Failed to start multi-camera realtime.")
+                self._set_widget_state(
+                    "error",
+                    self.window.tr("Failed to start multi-camera realtime."),
                 )
-            return
-        if self.realtime_perception_worker is not None:
+                return False
+
+        if self.realtime_perception_worker is not None or self._multi_camera_workers:
+            self._last_start_error = "A realtime session is already running."
             QtWidgets.QMessageBox.information(
                 self.window,
                 self.window.tr("Realtime Inference"),
                 self.window.tr("A realtime session is already running."),
             )
-            self.realtime_control_widget.set_running(False)
+            self.realtime_control_widget.set_running(True)
             self.realtime_control_widget.set_status_text(
                 self.window.tr("Realtime session already running.")
             )
-            return
+            return False
 
         publisher = realtime_config.publisher_address
         if publisher:
             try:
                 host, port = self._resolve_tcp_endpoint(publisher)
                 if self._is_tcp_port_in_use(host, port):
-                    # Fast stop/start can race with socket teardown; wait briefly.
                     if not self._wait_for_tcp_port_release(host, port, timeout_sec=6.0):
                         raise RuntimeError(
                             self.window.tr(
                                 "Publisher port %1 is already in use."
                             ).replace("%1", str(port))
                         )
-            except RuntimeError:
+            except RuntimeError as exc:
+                self._last_start_error = str(exc)
                 message = self.window.tr(
                     "Publisher address %1 is already in use."
                 ).replace("%1", publisher)
@@ -224,14 +440,16 @@ class RealtimeManager(QtCore.QObject):
                     message,
                 )
                 self.realtime_control_widget.set_running(False)
-                self.realtime_control_widget.set_status_text(message)
-                return
+                self._set_widget_state("error", message)
+                return False
             except Exception:
                 pass
 
         try:
             self.start_realtime_inference(realtime_config, extras)
+            return True
         except Exception as exc:
+            self._last_start_error = str(exc)
             logger.error("Failed to start realtime inference: %s", exc, exc_info=True)
             self.realtime_running = False
             QtWidgets.QMessageBox.critical(
@@ -240,82 +458,60 @@ class RealtimeManager(QtCore.QObject):
                 self.window.tr("Unable to start realtime inference: %s") % str(exc),
             )
             self.realtime_control_widget.set_running(False)
-            self.realtime_control_widget.set_status_text(
-                self.window.tr("Failed to start realtime inference.")
+            self._set_widget_state(
+                "error",
+                self.window.tr("Failed to start realtime inference."),
             )
+            return False
 
-    def start_realtime_inference(
+    def _configure_session_options(
         self, realtime_config: "RealtimeConfig", extras: Dict[str, Any]
-    ):
-        resolved_model = self._resolve_model_path(realtime_config.model_base_name)
-        if resolved_model is not None and self._validate_model_file(resolved_model):
-            realtime_config.model_base_name = str(resolved_model)
-        else:
-            # Let Ultralytics handle downloading the model automatically.
-            logger.info(
-                "Realtime model %s not found locally or failed validation; "
-                "allowing Ultralytics to download it automatically.",
-                realtime_config.model_base_name,
-            )
-
-        self.realtime_control_widget.set_running(True)
-        self._realtime_connect_address = extras.get(
-            "subscriber_address", "tcp://127.0.0.1:5555"
-        )
-        self._last_realtime_model_name = str(realtime_config.model_base_name or "")
-        self._last_realtime_camera_source = str(realtime_config.camera_index or "")
-        self._last_realtime_viewer_type = str(extras.get("viewer_type", ""))
-        self._last_realtime_rtsp_transport = str(
-            extras.get("rtsp_transport", "auto") or "auto"
-        )
-
-        self.realtime_running = True
-        self._realtime_shapes = []
+    ) -> None:
+        viewer_only = bool(getattr(realtime_config, "viewer_only", False))
         self.realtime_log_fp = None
         self.realtime_log_path = None
         self._realtime_log_last_flush_ts = 0.0
-        self.realtime_log_enabled = bool(extras.get("log_enabled", False))
-        self._classify_eye_blinks = bool(extras.get("classify_eye_blinks", False))
-        self._blink_ear_threshold = float(extras.get("blink_ear_threshold", 0.21))
-        self._blink_ear_threshold = max(0.05, min(0.6, self._blink_ear_threshold))
-        self._blink_min_consecutive_frames = int(
-            extras.get("blink_min_consecutive_frames", 2)
+        self.realtime_log_enabled = (
+            False if viewer_only else bool(extras.get("log_enabled", False))
         )
-        self._blink_min_consecutive_frames = max(
-            1, min(30, self._blink_min_consecutive_frames)
+
+        classify_blinks = (
+            False if viewer_only else bool(extras.get("classify_eye_blinks", False))
         )
-        self._blink_state = {
-            "closed_frames": 0,
-            "blink_count": 0,
-            "eyes_closed": False,
-        }
-        self._bot_report_enabled = bool(extras.get("bot_report_enabled", False))
-        try:
-            self._bot_report_interval_sec = max(
-                1.0, float(extras.get("bot_report_interval_sec", 5.0))
-            )
-        except Exception:
-            self._bot_report_interval_sec = 5.0
-        self._bot_watch_labels = self._normalize_bot_watch_labels(
-            extras.get("bot_watch_labels", [])
+        ear_threshold = max(
+            0.05, min(0.6, float(extras.get("blink_ear_threshold", 0.21)))
         )
-        self._bot_email_report = bool(extras.get("bot_email_report", False))
-        self._bot_email_to = str(extras.get("bot_email_to", "") or "").strip()
-        try:
-            self._bot_email_min_interval_sec = max(
-                10.0,
-                float(extras.get("bot_email_min_interval_sec", 60.0) or 60.0),
-            )
-        except Exception:
-            self._bot_email_min_interval_sec = 60.0
-        self._bot_last_report_ts = 0.0
-        self._bot_last_email_request_ts = 0.0
-        self._bot_last_attempt_ts = 0.0
-        self._bot_last_busy_log_ts = 0.0
-        self._bot_report_signature = ""
-        self._bot_report_signature_ts = 0.0
-        self._gdrive_auto_upload_enabled = bool(
-            extras.get("gdrive_auto_upload_enabled", False)
+        min_frames = max(1, min(30, int(extras.get("blink_min_consecutive_frames", 2))))
+        self._blink_classifier.configure(
+            enabled=classify_blinks,
+            ear_threshold=ear_threshold,
+            min_consecutive_frames=min_frames,
+        )
+        self._classify_eye_blinks = self._blink_classifier.enabled
+        self._blink_ear_threshold = self._blink_classifier.ear_threshold
+        self._blink_min_consecutive_frames = (
+            self._blink_classifier.min_consecutive_frames
+        )
+        self._blink_state = self._blink_classifier.state
+
+        self._bot_throttle.configure(
+            enabled=False
+            if viewer_only
+            else bool(extras.get("bot_report_enabled", False)),
+            interval_sec=extras.get("bot_report_interval_sec", 5.0),
+            watch_labels=extras.get("bot_watch_labels", []),
+            email_report=False
+            if viewer_only
+            else bool(extras.get("bot_email_report", False)),
+            email_to=str(extras.get("bot_email_to", "") or "").strip(),
+            email_min_interval_sec=extras.get("bot_email_min_interval_sec", 60.0),
+        )
+        self._sync_bot_legacy_attrs()
+
+        self._gdrive_auto_upload_enabled = (
+            False
+            if viewer_only
+            else bool(extras.get("gdrive_auto_upload_enabled", False))
         )
         self._gdrive_auto_upload_delay_sec = max(
             0.0, float(extras.get("gdrive_auto_upload_delay_sec", 5.0) or 5.0)
@@ -328,30 +524,89 @@ class RealtimeManager(QtCore.QObject):
             extras.get("gdrive_auto_upload_skip_if_exists", True)
         )
 
-        if self._bot_report_enabled:
-            if self._bot_email_report and not self._bot_email_to:
+        if self._bot_throttle.enabled:
+            if self._bot_throttle.email_report and not self._bot_throttle.email_to:
                 logger.warning(
                     "Realtime bot email reporting is enabled but no recipient is set."
                 )
             labels_text = (
-                ", ".join(sorted(self._bot_watch_labels))
-                if self._bot_watch_labels
+                ", ".join(sorted(self._bot_throttle.watch_labels))
+                if self._bot_throttle.watch_labels
                 else "(any detection)"
             )
             logger.info(
                 "Realtime bot reporting enabled: interval=%ss labels=%s email=%s recipient=%s email_min_interval=%ss",
-                int(self._bot_report_interval_sec),
+                int(self._bot_throttle.interval_sec),
                 labels_text,
-                "on" if self._bot_email_report else "off",
-                self._bot_email_to or "(none)",
-                int(self._bot_email_min_interval_sec),
+                "on" if self._bot_throttle.email_report else "off",
+                self._bot_throttle.email_to or "(none)",
+                int(self._bot_throttle.email_min_interval_sec),
             )
             self._open_bot_event_log()
 
-        status_message = (
-            self.window.tr("Realtime inference starting with %s")
-            % realtime_config.model_base_name
+    def _sync_bot_legacy_attrs(self) -> None:
+        t = self._bot_throttle
+        self._bot_report_enabled = t.enabled
+        self._bot_report_interval_sec = t.interval_sec
+        self._bot_watch_labels = t.watch_labels
+        self._bot_email_report = t.email_report
+        self._bot_email_to = t.email_to
+        self._bot_email_min_interval_sec = t.email_min_interval_sec
+        self._bot_last_report_ts = t.last_report_ts
+        self._bot_last_email_request_ts = t.last_email_request_ts
+        self._bot_last_attempt_ts = t.last_attempt_ts
+        self._bot_last_busy_log_ts = t.last_busy_log_ts
+        self._bot_report_signature = t.report_signature
+        self._bot_report_signature_ts = t.report_signature_ts
+
+    def _resolve_model_for_config(self, realtime_config: "RealtimeConfig") -> None:
+        if bool(getattr(realtime_config, "viewer_only", False)):
+            return
+        model_ref = str(realtime_config.model_base_name or "").strip()
+        if "mediapipe" in model_ref.lower():
+            return
+        resolved_model = self._resolve_model_path(model_ref)
+        if resolved_model is not None and self._validate_model_file(resolved_model):
+            realtime_config.model_base_name = str(resolved_model)
+        else:
+            logger.info(
+                "Realtime model %s not found locally or failed validation; "
+                "allowing Ultralytics to resolve it.",
+                realtime_config.model_base_name,
+            )
+
+    def start_realtime_inference(
+        self, realtime_config: "RealtimeConfig", extras: Dict[str, Any]
+    ) -> None:
+        self._resolve_model_for_config(realtime_config)
+
+        reset_tel = getattr(self.realtime_control_widget, "reset_telemetry", None)
+        if callable(reset_tel):
+            reset_tel()
+        self.realtime_control_widget.set_running(True)
+        self._realtime_connect_address = extras.get(
+            "subscriber_address", "tcp://127.0.0.1:5555"
         )
+        self._last_realtime_model_name = str(realtime_config.model_base_name or "")
+        self._last_realtime_camera_source = str(realtime_config.camera_index or "")
+        self._last_realtime_viewer_type = str(extras.get("viewer_type", ""))
+        self._last_realtime_rtsp_transport = str(
+            extras.get("rtsp_transport", "auto") or "auto"
+        )
+
+        self.realtime_running = True
+        self._stopping = False
+        self._handling_error = False
+        self._realtime_shapes = []
+        self._configure_session_options(realtime_config, extras)
+
+        if getattr(realtime_config, "viewer_only", False):
+            status_message = self.window.tr("Realtime viewer starting…")
+        else:
+            status_message = (
+                self.window.tr("Realtime inference starting with %s")
+                % realtime_config.model_base_name
+            )
 
         if self.realtime_log_enabled:
             try:
@@ -369,12 +624,9 @@ class RealtimeManager(QtCore.QObject):
                 self.realtime_log_path = None
                 self.realtime_log_enabled = False
                 status_message += self.window.tr(" (logging disabled)")
-        else:
-            self.realtime_log_fp = None
-            self.realtime_log_path = None
 
         self.window.statusBar().showMessage(status_message)
-        self.realtime_control_widget.set_status_text(status_message)
+        self._set_widget_state("starting", status_message)
 
         self.realtime_perception_worker = PerceptionProcessWorker(
             config=realtime_config,
@@ -402,6 +654,7 @@ class RealtimeManager(QtCore.QObject):
         """Start one perception/subscriber worker pair per configured camera."""
         if not sessions:
             raise ValueError("No realtime camera sessions were provided.")
+        self._reap_finished_workers()
         if self.realtime_perception_worker is not None or self._multi_camera_workers:
             raise RuntimeError("A realtime session is already running.")
 
@@ -420,66 +673,143 @@ class RealtimeManager(QtCore.QObject):
             ) and not self._wait_for_tcp_port_release(host, port, timeout_sec=6.0):
                 raise RuntimeError(f"Publisher port {port} is already in use.")
 
-        self.show_control_dialog()
+        first_cfg, first_extras = sessions[0]
+        if not bool((first_extras or {}).get("suppress_control_dock", False)):
+            self.show_control_dialog()
+
+        reset_tel = getattr(self.realtime_control_widget, "reset_telemetry", None)
+        if callable(reset_tel):
+            reset_tel()
         self.realtime_control_widget.set_running(True)
         self.realtime_running = True
+        self._stopping = False
+        self._handling_error = False
         self._multi_camera_workers = {}
         self._realtime_shapes = []
         self._realtime_connect_address = None
+        self._configure_session_options(first_cfg, first_extras or {})
 
-        for idx, (realtime_config, extras) in enumerate(sessions):
-            camera_id = str(
-                extras.get("camera_id")
-                or getattr(realtime_config, "camera_id", "")
-                or f"camera{idx}"
-            )
-            realtime_config.camera_id = camera_id
-            resolved_model = self._resolve_model_path(realtime_config.model_base_name)
-            if resolved_model is not None and self._validate_model_file(resolved_model):
-                realtime_config.model_base_name = str(resolved_model)
-
-            subscriber_address = str(
-                extras.get("subscriber_address") or "tcp://127.0.0.1:5555"
-            )
-            perception_worker = PerceptionProcessWorker(
-                config=realtime_config,
-                parent=self.window,
-            )
-            subscriber_worker = RealtimeSubscriberWorker(subscriber_address)
-            perception_worker.error.connect(self._on_realtime_error)
-            perception_worker.stopped.connect(
-                lambda camera_id=camera_id: self._on_multi_camera_worker_stopped(
-                    camera_id
+        started_sessions: List[Dict[str, Any]] = []
+        try:
+            for idx, (realtime_config, extras) in enumerate(sessions):
+                camera_id = str(
+                    extras.get("camera_id")
+                    or getattr(realtime_config, "camera_id", "")
+                    or f"camera{idx}"
                 )
-            )
-            subscriber_worker.frame_received.connect(self._on_realtime_frame)
-            subscriber_worker.status_received.connect(self._on_realtime_status)
-            subscriber_worker.error.connect(self._on_realtime_error)
-            self._multi_camera_workers[camera_id] = {
-                "perception": perception_worker,
-                "subscriber": subscriber_worker,
-                "config": realtime_config,
-                "extras": dict(extras or {}),
-            }
+                realtime_config.camera_id = camera_id
+                self._resolve_model_for_config(realtime_config)
 
-        for session in self._multi_camera_workers.values():
-            session["perception"].start()
-            session["subscriber"].start()
+                subscriber_address = str(
+                    extras.get("subscriber_address") or "tcp://127.0.0.1:5555"
+                )
+                perception_worker = PerceptionProcessWorker(
+                    config=realtime_config,
+                    parent=self.window,
+                )
+                subscriber_worker = RealtimeSubscriberWorker(subscriber_address)
+                perception_worker.error.connect(self._on_realtime_error)
+                perception_worker.stopped.connect(
+                    lambda camera_id=camera_id: self._on_multi_camera_worker_stopped(
+                        camera_id
+                    )
+                )
+                subscriber_worker.frame_received.connect(self._on_realtime_frame)
+                subscriber_worker.status_received.connect(self._on_realtime_status)
+                subscriber_worker.error.connect(self._on_realtime_error)
+                entry = {
+                    "perception": perception_worker,
+                    "subscriber": subscriber_worker,
+                    "config": realtime_config,
+                    "extras": dict(extras or {}),
+                }
+                self._multi_camera_workers[camera_id] = entry
+                started_sessions.append(entry)
 
+            for session in started_sessions:
+                session["perception"].start()
+                session["subscriber"].start()
+        except Exception:
+            for session in started_sessions:
+                with contextlib.suppress(Exception):
+                    session["subscriber"].stop()
+                    session["subscriber"].wait(500)
+                with contextlib.suppress(Exception):
+                    session["perception"].request_stop()
+                    session["perception"].wait(1000)
+            self._multi_camera_workers.clear()
+            self.realtime_running = False
+            raise
+
+        self._activate_realtime_viewer(
+            str((first_extras or {}).get("viewer_type", "pyqt")),
+            first_extras or {},
+        )
+        camera_ids = list(self._multi_camera_workers.keys())
+        self._active_display_camera_id = camera_ids[0] if camera_ids else ""
+        set_cams = getattr(self.realtime_control_widget, "set_cameras", None)
+        if callable(set_cams):
+            set_cams(camera_ids)
         self._last_realtime_model_name = ", ".join(
             str(cfg.model_base_name or "") for cfg, _extras in sessions
         )
         self._last_realtime_camera_source = ", ".join(
-            f"{getattr(cfg, 'camera_id', 'camera')}: {cfg.camera_index}"
+            f"{getattr(cfg, 'camera_id', 'camera')}: {redact_stream_url_credentials(cfg.camera_index)}"
             for cfg, _extras in sessions
         )
         message = self.window.tr(
             "Realtime multi-camera inference started: %d cameras"
         ) % len(sessions)
         self.window.statusBar().showMessage(message)
-        self.realtime_control_widget.set_status_text(message)
+        self._set_widget_state("starting", message)
 
-    def stop_realtime_inference(self):
+    def _wait_worker_responsive(self, worker: Any, timeout_ms: int = 2000) -> bool:
+        """Wait for a QThread to finish while pumping Qt events in short slices."""
+        deadline = time.monotonic() + max(0.05, float(timeout_ms) / 1000.0)
+        app = QtWidgets.QApplication.instance()
+        while time.monotonic() < deadline:
+            if worker.wait(50):
+                return True
+            if app is not None:
+                app.processEvents(QtCore.QEventLoop.ExcludeUserInputEvents, 25)
+        return bool(worker.isFinished())
+
+    def _start_stop_watchdog(self, timeout_sec: float = 8.0) -> None:
+        self._stop_watchdog_deadline = time.monotonic() + max(1.0, float(timeout_sec))
+        timer = getattr(self, "_stop_watchdog_timer", None)
+        if timer is None:
+            timer = QtCore.QTimer(self)
+            timer.setInterval(200)
+            timer.timeout.connect(self._poll_stop_watchdog)
+            self._stop_watchdog_timer = timer
+        timer.start()
+
+    def _poll_stop_watchdog(self) -> None:
+        timer = getattr(self, "_stop_watchdog_timer", None)
+        worker = self.realtime_perception_worker
+        if worker is None or worker.isFinished():
+            if timer is not None:
+                timer.stop()
+            self.realtime_perception_worker = None
+            self._finalize_realtime_shutdown()
+            return
+        if time.monotonic() >= float(getattr(self, "_stop_watchdog_deadline", 0.0)):
+            if timer is not None:
+                timer.stop()
+            logger.warning(
+                "Realtime worker did not finish before watchdog timeout; unlocking UI controls."
+            )
+            self._stopping = False
+            self.realtime_running = False
+            self.realtime_control_widget.set_running(False)
+            self._set_widget_state(
+                "error",
+                self.window.tr(
+                    "Camera/stream teardown timed out; worker is releasing in background."
+                ),
+            )
+
+    def stop_realtime_inference(self, wait_timeout_ms: int = 2000) -> None:
         if self._multi_camera_workers:
             self._stop_multi_camera_realtime_inference()
             return
@@ -490,6 +820,7 @@ class RealtimeManager(QtCore.QObject):
             )
             return
 
+        self._stopping = True
         self.realtime_control_widget.set_stopping()
         self.realtime_control_widget.set_status_text(
             self.window.tr("Stopping realtime inference…")
@@ -502,35 +833,45 @@ class RealtimeManager(QtCore.QObject):
         worker = self.realtime_perception_worker
         if worker is not None:
             worker.request_stop()
-            if not worker.wait(5000):  # Give publisher/socket teardown enough time.
+            if not self._wait_worker_responsive(worker, timeout_ms=wait_timeout_ms):
                 logger.warning(
-                    "Realtime perception worker did not stop gracefully in time."
+                    "Realtime perception worker still stopping; starting background watchdog."
                 )
                 message = self.window.tr(
-                    "Realtime is still stopping. Please wait a moment before restart."
+                    "Stopping realtime… waiting for camera/stream to release."
                 )
                 self.window.statusBar().showMessage(message)
                 self.realtime_control_widget.set_status_text(message)
+                self._start_stop_watchdog()
                 return
             self.realtime_perception_worker = None
 
         self._finalize_realtime_shutdown()
 
     def _stop_multi_camera_realtime_inference(self) -> None:
+        self._stopping = True
         self.realtime_control_widget.set_stopping()
         self.realtime_control_widget.set_status_text(
             self.window.tr("Stopping realtime multi-camera inference…")
         )
-        for camera_id, session in list(self._multi_camera_workers.items()):
+        # Signal all workers to stop first so they shut down in parallel.
+        for session in list(self._multi_camera_workers.values()):
             subscriber = session.get("subscriber")
             if subscriber is not None:
                 with contextlib.suppress(Exception):
                     subscriber.stop()
-                    subscriber.wait(500)
             worker = session.get("perception")
             if worker is not None:
                 with contextlib.suppress(Exception):
                     worker.request_stop()
+
+        for camera_id, session in list(self._multi_camera_workers.items()):
+            subscriber = session.get("subscriber")
+            if subscriber is not None:
+                with contextlib.suppress(Exception):
+                    subscriber.wait(500)
+            worker = session.get("perception")
+            if worker is not None:
                 if not worker.wait(5000):
                     logger.warning(
                         "Realtime perception worker for %s did not stop gracefully.",
@@ -540,6 +881,13 @@ class RealtimeManager(QtCore.QObject):
         self._finalize_realtime_shutdown()
 
     # ------------------------------------------------------------------ Helpers
+    def _set_widget_state(self, state: str, message: Optional[str] = None) -> None:
+        setter = getattr(self.realtime_control_widget, "set_runtime_state", None)
+        if callable(setter):
+            setter(state, message)
+        elif message is not None:
+            self.realtime_control_widget.set_status_text(message)
+
     def _prepare_realtime_log_path(self, requested_path: str) -> Path:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         if requested_path:
@@ -571,7 +919,7 @@ class RealtimeManager(QtCore.QObject):
         with contextlib.closing(
             socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         ) as sock:
-            sock.settimeout(0.3)
+            sock.settimeout(0.2)
             return sock.connect_ex((host, port)) == 0
 
     def _wait_for_tcp_port_release(
@@ -579,6 +927,7 @@ class RealtimeManager(QtCore.QObject):
     ) -> bool:
         deadline = time.monotonic() + max(0.5, float(timeout_sec))
         shown_waiting = False
+        app = QtWidgets.QApplication.instance()
         while time.monotonic() < deadline:
             if not self._is_tcp_port_in_use(host, port):
                 return True
@@ -589,7 +938,9 @@ class RealtimeManager(QtCore.QObject):
                 self.window.statusBar().showMessage(msg)
                 self.realtime_control_widget.set_status_text(msg)
                 shown_waiting = True
-            time.sleep(0.2)
+            if app is not None:
+                app.processEvents(QtCore.QEventLoop.ExcludeUserInputEvents, 50)
+            time.sleep(0.1)
         return not self._is_tcp_port_in_use(host, port)
 
     def _activate_realtime_viewer(
@@ -632,34 +983,42 @@ class RealtimeManager(QtCore.QObject):
             self.window._set_active_view("canvas")
 
     def _resolve_model_path(self, model_name: str) -> Optional[Path]:
-        """Find a local model file to avoid network downloads."""
+        """Find a local model file or bundle directory to avoid network downloads."""
         name = str(model_name or "").strip()
         if not name:
             return None
-        candidate_paths = []
-        p = Path(name).expanduser()
-        candidate_paths.append(p)
-        candidate_paths.append(Path.cwd() / name)
-        # Common Ultralytics/torch cache paths.
         from annolid.yolo import get_ultralytics_weights_cache_dir
 
         home = Path.home()
-        candidate_paths.append(get_ultralytics_weights_cache_dir() / name)
-        candidate_paths.append(home / ".cache" / "ultralytics" / name)
-        candidate_paths.append(home / ".cache" / "torch" / "hub" / "checkpoints" / name)
+        candidate_paths = [
+            Path(name).expanduser(),
+            Path.cwd() / name,
+            get_ultralytics_weights_cache_dir() / name,
+            home / ".cache" / "ultralytics" / name,
+            home / ".cache" / "torch" / "hub" / "checkpoints" / name,
+        ]
         for path in candidate_paths:
             if path.exists():
                 return path
         return None
 
     def _validate_model_file(self, path: Path) -> bool:
-        """Basic sanity checks to catch empty/corrupt checkpoint files."""
+        """Validate model checkpoint files as well as .mlpackage/OpenVINO directories."""
         try:
             if not path.exists():
                 return False
-            if path.stat().st_size < 100_000:  # heuristically too small
-                return False
-            return True
+            if path.is_dir():
+                if path.suffix.lower() == ".mlpackage":
+                    return (path / "Manifest.json").is_file() or any(
+                        path.rglob("*.mlmodel")
+                    )
+                if any(path.glob("*.xml")) and any(path.glob("*.bin")):
+                    return True
+                return any(
+                    child.is_file() and child.stat().st_size >= 100_000
+                    for child in path.rglob("*")
+                )
+            return path.stat().st_size >= 100_000
         except Exception:
             return False
 
@@ -671,6 +1030,8 @@ class RealtimeManager(QtCore.QObject):
 
         try:
             if encoding in {"coco_rle", "rle"}:
+                from pycocotools import mask as maskUtils  # type: ignore
+
                 counts = mask_data.get("counts")
                 if counts is None:
                     return None
@@ -714,80 +1075,54 @@ class RealtimeManager(QtCore.QObject):
 
         return None
 
+    # ------------------------------------------------------------------ Bot digest helpers
     @staticmethod
     def _normalize_bot_watch_labels(watch_labels: Any) -> set[str]:
-        source = watch_labels
-        normalized: set[str] = set()
-        if isinstance(source, str):
-            values = [p.strip() for p in source.split(",") if p.strip()]
-        elif isinstance(source, list):
-            values = [str(v).strip() for v in source if str(v).strip()]
-        else:
-            values = []
-        for value in values:
-            normalized.add(value.lower())
-        return normalized
+        return RealtimeBotReportThrottle.normalize_watch_labels(watch_labels)
 
     @staticmethod
     def _detection_label(detection: Dict[str, Any]) -> str:
-        return str(detection.get("behavior", "") or "").strip()
+        return RealtimeBotReportThrottle.detection_label(detection)
+
+    def _get_bot_throttle(self) -> RealtimeBotReportThrottle:
+        throttle = getattr(self, "_bot_throttle", None)
+        if throttle is None:
+            throttle = RealtimeBotReportThrottle()
+            throttle.enabled = bool(getattr(self, "_bot_report_enabled", False))
+            throttle.interval_sec = float(
+                getattr(self, "_bot_report_interval_sec", 5.0)
+            )
+            throttle.watch_labels = set(getattr(self, "_bot_watch_labels", set()))
+            throttle.email_report = bool(getattr(self, "_bot_email_report", False))
+            throttle.email_to = str(getattr(self, "_bot_email_to", "") or "")
+            throttle.email_min_interval_sec = float(
+                getattr(self, "_bot_email_min_interval_sec", 60.0)
+            )
+            self._bot_throttle = throttle
+        return throttle
 
     def _filter_bot_report_detections(
         self, detections: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
-        if not detections:
-            return []
-        if not self._bot_watch_labels:
-            return list(detections)
-        matched: List[Dict[str, Any]] = []
-        for detection in detections:
-            label = self._detection_label(detection).lower()
-            if not label:
-                continue
-            if label in self._bot_watch_labels or any(
-                label.startswith(f"{watched}_") for watched in self._bot_watch_labels
-            ):
-                matched.append(detection)
-        return matched
+        return self._get_bot_throttle().filter_detections(detections)
 
     def _build_detection_signature(self, detections: List[Dict[str, Any]]) -> str:
-        if not detections:
-            return ""
-        labels = [self._detection_label(d).lower() or "unknown" for d in detections]
-        counts = Counter(labels)
-        pairs = [f"{label}:{count}" for label, count in sorted(counts.items())]
-        return "|".join(pairs)
+        return self._get_bot_throttle().build_signature(detections)
 
     def _should_send_bot_report(
         self, now_ts: float, detections: List[Dict[str, Any]]
     ) -> bool:
-        if not self._bot_report_enabled:
-            return False
-        if not detections:
-            return False
-        if now_ts - self._bot_last_report_ts < self._bot_report_interval_sec:
-            return False
-        if now_ts - self._bot_last_attempt_ts < 1.0:
-            return False
-        signature = self._build_detection_signature(detections)
-        if (
-            signature
-            and signature == self._bot_report_signature
-            and now_ts - self._bot_report_signature_ts
-            < self._bot_report_dedup_window_sec
-        ):
-            return False
-        return True
+        return self._get_bot_throttle().should_send(now_ts, detections)
 
     def _save_bot_report_frame(self, qimage, frame_index: object) -> Optional[str]:
         if qimage is None:
             return None
+        temp_path = ""
         try:
             suffix = f"_frame{frame_index}" if frame_index is not None else ""
             fd, temp_path = tempfile.mkstemp(
                 prefix=f"annolid_bot_realtime{suffix}_", suffix=".jpg"
             )
-            Path(temp_path).unlink(missing_ok=True)
             try:
                 if fd >= 0:
                     os.close(fd)
@@ -795,7 +1130,11 @@ class RealtimeManager(QtCore.QObject):
                 pass
             if qimage.save(temp_path, "JPG", 85):
                 return temp_path
+            Path(temp_path).unlink(missing_ok=True)
         except Exception as exc:
+            if temp_path:
+                with contextlib.suppress(Exception):
+                    Path(temp_path).unlink(missing_ok=True)
             logger.debug("Failed to save bot report frame: %s", exc, exc_info=True)
         return None
 
@@ -803,7 +1142,7 @@ class RealtimeManager(QtCore.QObject):
         self,
         metadata: Dict[str, Any],
         detections: List[Dict[str, Any]],
-        image_path: Optional[str],
+        qimage: Any,
         *,
         request_email: bool,
     ) -> bool:
@@ -819,13 +1158,16 @@ class RealtimeManager(QtCore.QObject):
                 },
             )
             return False
+
+        throttle = self._get_bot_throttle()
         if bool(getattr(widget, "is_streaming_chat", False)):
             now_ts = time.time()
-            if now_ts - self._bot_last_busy_log_ts >= 10.0:
+            if now_ts - throttle.last_busy_log_ts >= 10.0:
                 logger.info(
                     "Annolid Bot is busy; deferring realtime report (matched=%d).",
                     len(detections),
                 )
+                throttle.last_busy_log_ts = now_ts
                 self._bot_last_busy_log_ts = now_ts
             self._write_bot_event_log(
                 "bot_busy",
@@ -848,35 +1190,23 @@ class RealtimeManager(QtCore.QObject):
             )
             return False
 
-        labels = [self._detection_label(d).lower() or "unknown" for d in detections]
-        counts = Counter(labels)
-        summary_items = [f"{label}: {count}" for label, count in counts.most_common(8)]
         frame_index = metadata.get("frame_index")
-        frame_ts = metadata.get("timestamp") or time.time()
-        prompt = (
-            "Realtime detection digest.\n"
-            f"Frame: {frame_index if frame_index is not None else '?'}\n"
-            f"Timestamp: {frame_ts}\n"
-            f"Matched detections: {len(detections)}\n"
-            f"Labels: {', '.join(summary_items) if summary_items else 'none'}\n\n"
-            "Please analyze recent activity and write a concise report with notable events,"
-            " possible behavior interpretation, and recommended follow-up checks.\n"
-            "If tool calls are available, you may use them."
+        image_path = (
+            qimage
+            if isinstance(qimage, str)
+            else self._save_bot_report_frame(qimage, frame_index)
         )
-        if request_email:
-            to_hint = self._bot_email_to or "configured recipient"
-            prompt += (
-                f"\nAfter analysis, call the `email` tool to send the report to {to_hint}."
-                "\nUse subject: Realtime detection report."
-                "\nIn your chat reply, confirm whether email tool call succeeded."
-            )
+        prompt, counts = throttle.build_prompt(
+            metadata, detections, request_email=request_email
+        )
 
+        image_registered = False
         try:
             if image_path and callable(set_image_path):
                 set_image_path(image_path)
                 if callable(register_temp_image):
                     register_temp_image(image_path)
-                # Keep default mode so agent tooling (e.g. email) remains available.
+                    image_registered = True
                 if callable(set_chat_mode):
                     set_chat_mode("default")
             prompt_input.setPlainText(prompt)
@@ -890,11 +1220,14 @@ class RealtimeManager(QtCore.QObject):
                     "labels": dict(counts),
                     "image_attached": bool(image_path),
                     "email_requested": bool(request_email),
-                    "email_to": self._bot_email_to,
+                    "email_to": throttle.email_to,
                 },
             )
             return True
         except Exception as exc:
+            if image_path and not image_registered and not isinstance(qimage, str):
+                with contextlib.suppress(Exception):
+                    Path(image_path).unlink(missing_ok=True)
             logger.debug(
                 "Failed to send realtime report to bot: %s", exc, exc_info=True
             )
@@ -927,7 +1260,7 @@ class RealtimeManager(QtCore.QObject):
             self._bot_event_log_path = None
 
     def _write_bot_event_log(self, event: str, payload: Dict[str, Any]) -> None:
-        fp = self._bot_event_log_fp
+        fp = getattr(self, "_bot_event_log_fp", None)
         if fp is None:
             return
         try:
@@ -936,11 +1269,27 @@ class RealtimeManager(QtCore.QObject):
                 "event": str(event or "").strip(),
                 "payload": payload or {},
             }
-            json.dump(entry, fp)
+            json.dump(entry, fp, default=_json_default)
             fp.write("\n")
             fp.flush()
         except Exception:
             pass
+
+    # ------------------------------------------------------------------ Shape conversion
+    @staticmethod
+    def _extract_2d_keypoints(keypoints: Any) -> Optional[np.ndarray]:
+        """Normalize (N, 2), (N, 3) [x, y, vis/z], or flat [x0, y0, ...] keypoints to (N, 2)."""
+        try:
+            arr = np.asarray(keypoints, dtype=np.float32)
+        except Exception:
+            return None
+        if arr.size == 0:
+            return None
+        if arr.ndim == 2 and arr.shape[1] >= 2:
+            return arr[:, :2]
+        if arr.ndim == 1 and arr.size % 2 == 0:
+            return arr.reshape(-1, 2)
+        return None
 
     def _convert_detections_to_shapes(
         self, detections: List[dict], width: int, height: int
@@ -1045,13 +1394,8 @@ class RealtimeManager(QtCore.QObject):
             )
             keypoints_are_pixels = keypoints_pixels is not None
             if keypoints:
-                try:
-                    kp_array = np.array(keypoints, dtype=np.float32).reshape(-1, 2)
-                except ValueError:
-                    kp_array = np.array(keypoints, dtype=np.float32)
-                    if kp_array.ndim == 1:
-                        kp_array = kp_array.reshape(-1, 2)
-                if kp_array.size > 0 and kp_array.shape[1] == 2:
+                kp_array = self._extract_2d_keypoints(keypoints)
+                if kp_array is not None and kp_array.size > 0:
                     points_shape = Shape(
                         label=f"{label}_keypoints",
                         shape_type="points",
@@ -1077,95 +1421,27 @@ class RealtimeManager(QtCore.QObject):
 
         return shapes
 
-    @staticmethod
-    def _point_from_keypoints(keypoints: Any, idx: int) -> Optional[np.ndarray]:
-        if not isinstance(keypoints, list):
-            return None
-        if idx < 0 or idx >= len(keypoints):
-            return None
-        point = keypoints[idx]
-        if not isinstance(point, (list, tuple)) or len(point) < 2:
-            return None
-        try:
-            return np.array([float(point[0]), float(point[1])], dtype=np.float32)
-        except Exception:
-            return None
-
-    @staticmethod
-    def _eye_aspect_ratio(
-        p1: np.ndarray,
-        p2: np.ndarray,
-        p3: np.ndarray,
-        p4: np.ndarray,
-        p5: np.ndarray,
-        p6: np.ndarray,
-    ) -> float:
-        horiz = float(np.linalg.norm(p1 - p4))
-        if horiz <= 1e-6:
-            return 0.0
-        vert = float(np.linalg.norm(p2 - p6) + np.linalg.norm(p3 - p5))
-        return vert / (2.0 * horiz)
+    # ------------------------------------------------------------------ Blink wrappers
+    def _get_blink_classifier(self) -> EyeBlinkClassifier:
+        classifier = getattr(self, "_blink_classifier", None)
+        if classifier is None:
+            classifier = EyeBlinkClassifier(
+                enabled=bool(getattr(self, "_classify_eye_blinks", False)),
+                ear_threshold=float(getattr(self, "_blink_ear_threshold", 0.21)),
+                min_consecutive_frames=int(
+                    getattr(self, "_blink_min_consecutive_frames", 2)
+                ),
+            )
+            self._blink_classifier = classifier
+        return classifier
 
     def _classify_eye_blink(self, detection: Dict[str, Any]) -> Dict[str, Any]:
-        keypoints = detection.get("keypoints_pixels") or detection.get("keypoints")
-        if not isinstance(keypoints, list) or len(keypoints) < 388:
-            return detection
-
-        # MediaPipe face mesh indices for EAR computation.
-        right_idx = (33, 160, 158, 133, 153, 144)
-        left_idx = (362, 385, 387, 263, 373, 380)
-        right_pts = [self._point_from_keypoints(keypoints, idx) for idx in right_idx]
-        left_pts = [self._point_from_keypoints(keypoints, idx) for idx in left_idx]
-        if any(pt is None for pt in right_pts) or any(pt is None for pt in left_pts):
-            return detection
-
-        right_ear = self._eye_aspect_ratio(*right_pts)  # type: ignore[arg-type]
-        left_ear = self._eye_aspect_ratio(*left_pts)  # type: ignore[arg-type]
-        ear = float((right_ear + left_ear) / 2.0)
-
-        closed = ear < float(self._blink_ear_threshold)
-        state = self._blink_state
-        behavior = "eyes_open"
-        if closed:
-            state["closed_frames"] = int(state.get("closed_frames", 0)) + 1
-            state["eyes_closed"] = True
-            behavior = "eyes_closed"
-        else:
-            was_closed = bool(state.get("eyes_closed", False))
-            closed_frames = int(state.get("closed_frames", 0))
-            if was_closed and closed_frames >= int(self._blink_min_consecutive_frames):
-                state["blink_count"] = int(state.get("blink_count", 0)) + 1
-                behavior = "eye_blink"
-            state["closed_frames"] = 0
-            state["eyes_closed"] = False
-
-        updated = dict(detection)
-        updated["behavior"] = behavior
-        metadata = dict(updated.get("metadata") or {})
-        metadata["eye_aspect_ratio"] = ear
-        metadata["eyes_closed"] = bool(closed)
-        metadata["blink_count"] = int(state.get("blink_count", 0))
-        metadata["blink_ear_threshold"] = float(self._blink_ear_threshold)
-        updated["metadata"] = metadata
-        return updated
+        return self._get_blink_classifier().classify_detection(detection)
 
     def _apply_behavior_classification(self, detections: List[dict]) -> List[dict]:
-        if not self._classify_eye_blinks:
+        if not bool(getattr(self, "_classify_eye_blinks", False)):
             return list(detections or [])
-        transformed: List[dict] = []
-        for detection in detections or []:
-            payload = dict(detection or {})
-            label = str(payload.get("behavior", "") or "").lower()
-            keypoint_labels = payload.get("keypoint_labels") or []
-            is_face = "face" in label or (
-                isinstance(keypoint_labels, list)
-                and bool(keypoint_labels)
-                and str(keypoint_labels[0]).startswith("face_")
-            )
-            if is_face:
-                payload = self._classify_eye_blink(payload)
-            transformed.append(payload)
-        return transformed
+        return self._get_blink_classifier().apply(detections)
 
     def _active_realtime_threejs_viewer(self):
         threejs_manager = getattr(self.window, "threejs_manager", None)
@@ -1184,23 +1460,35 @@ class RealtimeManager(QtCore.QObject):
 
     # ------------------------------------------------------------------ slots
     @QtCore.Slot(object, dict, list)
-    def _on_realtime_frame(self, qimage, metadata, detections):
+    def _on_realtime_frame(self, qimage, metadata, detections) -> None:
         if not self.realtime_running:
             return
 
+        metadata = metadata if isinstance(metadata, dict) else {}
+        camera_id = str(metadata.get("camera_id") or "camera0")
         effective_detections = self._apply_behavior_classification(detections)
         matched_bot_detections = self._filter_bot_report_detections(
             effective_detections
         )
-        shapes = []
+
+        # In multi-camera sessions, render only the selected display camera to avoid canvas strobe
+        # while still logging and bot-reporting detections from every camera.
+        multi_workers = getattr(self, "_multi_camera_workers", None) or {}
+        active_cam = str(getattr(self, "_active_display_camera_id", "") or "").strip()
+        should_render = (
+            len(multi_workers) <= 1 or not active_cam or camera_id == active_cam
+        )
+
+        shapes: List[Shape] = []
         threejs_viewer = self._active_realtime_threejs_viewer()
-        if qimage is not None:
-            width = int(qimage.width())
-            height = int(qimage.height())
-            shapes = self._convert_detections_to_shapes(
-                effective_detections, width, height
-            )
-            if threejs_viewer is None:
+
+        if should_render:
+            if qimage is not None and threejs_viewer is None:
+                width = int(qimage.width())
+                height = int(qimage.height())
+                shapes = self._convert_detections_to_shapes(
+                    effective_detections, width, height
+                )
                 if not qimage.isNull():
                     self.window.image = qimage.copy()
                     self.window._active_image_view = "canvas"
@@ -1211,13 +1499,15 @@ class RealtimeManager(QtCore.QObject):
                     paint_canvas()
                 if hasattr(self.window.canvas, "setRealtimeShapes"):
                     self.window.canvas.setRealtimeShapes(shapes)
-            self._realtime_shapes = shapes
-        else:
-            # Metadata-only update (e.g. for Eye Control in Three.js)
-            self._realtime_shapes = []
-
-        if threejs_viewer is not None:
-            threejs_viewer.update_realtime_data(qimage, effective_detections)
+                self.window.canvas.update()
+                self._realtime_shapes = shapes
+            elif threejs_viewer is not None:
+                self._realtime_shapes = []
+                threejs_viewer.update_realtime_data(qimage, effective_detections)
+            else:
+                self._realtime_shapes = []
+                if hasattr(self.window.canvas, "setRealtimeShapes"):
+                    self.window.canvas.setRealtimeShapes([])
 
         if self.realtime_log_fp:
             try:
@@ -1227,7 +1517,7 @@ class RealtimeManager(QtCore.QObject):
                     "frame_metadata": metadata,
                     "detections": effective_detections,
                 }
-                json.dump(record, self.realtime_log_fp)
+                json.dump(record, self.realtime_log_fp, default=_json_default)
                 self.realtime_log_fp.write("\n")
                 if (
                     now_ts - self._realtime_log_last_flush_ts
@@ -1248,55 +1538,72 @@ class RealtimeManager(QtCore.QObject):
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 "Realtime detections for camera %s frame %s: %d",
-                metadata.get("camera_id", "camera0"),
+                camera_id,
                 metadata.get("frame_index"),
                 len(effective_detections),
             )
 
-        self.window.canvas.update()
-
         frame_index = metadata.get("frame_index")
-        camera_id = str(metadata.get("camera_id") or "camera0")
-        detection_count = len(shapes)
-        self.window.statusBar().showMessage(
-            self.window.tr("Realtime %s frame %s — detections: %d")
-            % (
-                camera_id,
-                frame_index if frame_index is not None else "?",
-                detection_count,
-            )
-        )
-        self.realtime_control_widget.set_status_text(
-            self.window.tr("%s frame %s — detections: %d")
-            % (
-                camera_id,
-                frame_index if frame_index is not None else "?",
-                detection_count,
-            )
-        )
+        viewer_only = bool(metadata.get("viewer_only", False))
+        detection_count = len(effective_detections)
+
+        if should_render:
+            if viewer_only:
+                bar_msg = self.window.tr("Realtime viewer %s frame %s") % (
+                    camera_id,
+                    frame_index if frame_index is not None else "?",
+                )
+                dock_msg = self.window.tr("%s frame %s (view only)") % (
+                    camera_id,
+                    frame_index if frame_index is not None else "?",
+                )
+            else:
+                bar_msg = self.window.tr("Realtime %s frame %s — detections: %d") % (
+                    camera_id,
+                    frame_index if frame_index is not None else "?",
+                    detection_count,
+                )
+                dock_msg = self.window.tr("%s frame %s — detections: %d") % (
+                    camera_id,
+                    frame_index if frame_index is not None else "?",
+                    detection_count,
+                )
+
+            self.window.statusBar().showMessage(bar_msg)
+            self.realtime_control_widget.set_status_text(dock_msg)
+
+            update_tel = getattr(self.realtime_control_widget, "update_telemetry", None)
+            if callable(update_tel):
+                inf_ms = metadata.get("inference_ms")
+                src = str(metadata.get("source") or "").upper() or None
+                update_tel(
+                    latency_ms=f"{float(inf_ms):.1f}" if inf_ms is not None else None,
+                    detections=detection_count,
+                    source_state=src,
+                )
+            set_state = getattr(self.realtime_control_widget, "set_runtime_state", None)
+            if callable(set_state):
+                set_state("running")
 
         now_ts = time.time()
-        if self._should_send_bot_report(now_ts, matched_bot_detections):
+        throttle = self._get_bot_throttle()
+        if throttle.should_send(now_ts, matched_bot_detections):
+            throttle.mark_attempt(now_ts)
             self._bot_last_attempt_ts = now_ts
-            image_path = self._save_bot_report_frame(qimage, frame_index)
-            request_email = bool(self._bot_email_report) and (
-                now_ts - self._bot_last_email_request_ts
-                >= self._bot_email_min_interval_sec
-            )
+            request_email = throttle.should_request_email(now_ts)
             sent = self._send_detection_report_to_bot(
-                metadata if isinstance(metadata, dict) else {},
+                metadata,
                 matched_bot_detections,
-                image_path,
+                qimage,
                 request_email=request_email,
             )
             if sent:
-                self._bot_last_report_ts = now_ts
-                self._bot_report_signature = self._build_detection_signature(
-                    matched_bot_detections
+                throttle.mark_sent(
+                    now_ts,
+                    matched_bot_detections,
+                    email_requested=request_email,
                 )
-                self._bot_report_signature_ts = now_ts
-                if request_email:
-                    self._bot_last_email_request_ts = now_ts
+                self._sync_bot_legacy_attrs()
                 logger.info(
                     "Realtime report sent to Annolid Bot (frame=%s matched=%d).",
                     frame_index if frame_index is not None else "?",
@@ -1304,96 +1611,74 @@ class RealtimeManager(QtCore.QObject):
                 )
 
     @QtCore.Slot(dict)
-    def _on_realtime_status(self, status):
+    def _on_realtime_status(self, status) -> None:
         if not isinstance(status, dict):
             return
-        event_name = status.get("event") or "status"
-        camera_id = str(status.get("camera_id") or "").strip()
-        if str(event_name) == "detection_segment_saved":
+
+        event_name = str(status.get("event") or "status")
+        if event_name == "detection_segment_saved":
             saved_path = str(status.get("path") or "").strip()
             if saved_path and self._gdrive_auto_upload_enabled:
                 self._schedule_gdrive_upload(saved_path)
-        source = str(status.get("source") or "").strip()
-        reason = str(status.get("reason") or "").strip()
-        error = str(status.get("error") or "").strip()
-        cooldown = status.get("cooldown_sec")
-        misses = status.get("misses")
-        event_name = str(event_name)
-        if event_name in {
-            "reconnect_remote_attempt",
-            "reconnect_local_attempt",
-            "reconnect_attempt",
-        }:
-            if event_name == "reconnect_remote_attempt":
-                message = self.window.tr("Realtime reconnect: trying remote source")
-            elif event_name == "reconnect_local_attempt":
-                message = self.window.tr("Realtime reconnect: trying local source")
-            else:
-                message = self.window.tr("Realtime reconnect: attempting recovery")
-            details: List[str] = []
-            if source:
-                details.append(f"source={source}")
-            if reason:
-                details.append(f"reason={reason}")
-            if misses is not None:
-                details.append(f"misses={misses}")
-            if cooldown is not None:
-                details.append(f"cooldown={cooldown}s")
-            if details:
-                message += " (" + ", ".join(details) + ")"
-        elif event_name in {"reconnect_remote_success", "reconnect_local_success"}:
-            if event_name == "reconnect_remote_success":
-                message = self.window.tr("Realtime reconnect: remote source recovered")
-            else:
-                message = self.window.tr("Realtime reconnect: local source recovered")
-            if source:
-                message += f" [{source}]"
-        elif event_name in {"reconnect_remote_failed", "reconnect_local_failed"}:
-            if event_name == "reconnect_remote_failed":
-                message = self.window.tr("Realtime reconnect: remote source failed")
-            else:
-                message = self.window.tr("Realtime reconnect: local source failed")
-            details: List[str] = []
-            if source:
-                details.append(f"source={source}")
-            if error:
-                details.append(f"error={error}")
-            if cooldown is not None:
-                details.append(f"retry_after={cooldown}s")
-            if details:
-                message += " (" + ", ".join(details) + ")"
-        else:
-            message = self.window.tr("Realtime %s: %s") % (
-                event_name,
-                status.get("recording_state", status.get("message", "")),
-            )
-        if camera_id:
-            message = f"[{camera_id}] {message}"
+
+        message, telemetry = format_realtime_status_event(status)
         self.window.statusBar().showMessage(message)
         self.realtime_control_widget.set_status_text(message)
 
+        update_tel = getattr(self.realtime_control_widget, "update_telemetry", None)
+        if callable(update_tel):
+            if event_name == "performance_report":
+                update_tel(
+                    fps=telemetry.get("fps"),
+                    latency_ms=telemetry.get("latency_ms"),
+                    source_state=telemetry.get("source_state") or None,
+                )
+            elif event_name == "detection_segment_saved":
+                update_tel(increment_segments=True)
+            elif telemetry.get("source_state"):
+                update_tel(source_state=telemetry.get("source_state"))
+
+        state = telemetry.get("state")
+        if state:
+            self._set_widget_state(str(state))
+
+    # ------------------------------------------------------------------ Google Drive auth & async upload
+    @QtCore.Slot()
     def _check_google_auth_status(self) -> None:
-        try:
-            cfg = load_config()
-            credentials_file = str(cfg.tools.google_auth.credentials_file or "").strip()
-            token_file = str(cfg.tools.google_auth.token_file or "").strip()
-            ready, reason = GoogleOAuthHelper.preflight(
-                credentials_file=credentials_file,
-                token_file=token_file,
-                allow_interactive_auth=True,
-            )
-            if ready:
-                self.realtime_control_widget.set_google_auth_status(
+        if getattr(self, "_auth_check_in_flight", False):
+            return
+        self._auth_check_in_flight = True
+
+        def _worker() -> None:
+            try:
+                cfg = load_config()
+                credentials_file = str(
+                    cfg.tools.google_auth.credentials_file or ""
+                ).strip()
+                token_file = str(cfg.tools.google_auth.token_file or "").strip()
+                ready, reason = GoogleOAuthHelper.preflight(
+                    credentials_file=credentials_file,
+                    token_file=token_file,
+                    allow_interactive_auth=True,
+                )
+                status = (
                     "Google auth: ready"
+                    if ready
+                    else f"Google auth: not ready ({reason})"
                 )
-            else:
-                self.realtime_control_widget.set_google_auth_status(
-                    f"Google auth: not ready ({reason})"
-                )
-        except Exception as exc:
-            self.realtime_control_widget.set_google_auth_status(
-                f"Google auth: check failed ({exc})"
-            )
+            except Exception as exc:
+                status = f"Google auth: check failed ({exc})"
+            self._safe_emit(self._google_auth_status_ready, status)
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+
+    @QtCore.Slot(str)
+    def _on_google_auth_status_ready(self, status_text: str) -> None:
+        self._auth_check_in_flight = False
+        if getattr(self, "_disposed", False):
+            return
+        self.realtime_control_widget.set_google_auth_status(status_text)
 
     def _start_google_auth_login(self) -> None:
         def _worker() -> None:
@@ -1413,10 +1698,8 @@ class RealtimeManager(QtCore.QObject):
             except Exception as exc:
                 logger.error("Google auth login failed: %s", exc, exc_info=True)
             finally:
-                QtCore.QTimer.singleShot(
-                    0,
-                    self._check_google_auth_status,
-                )
+                # Signal marshals cleanly onto the GUI thread owning self.
+                self._safe_emit(self._google_auth_refresh_requested)
 
         self.realtime_control_widget.set_google_auth_status(
             "Google auth: login in progress…"
@@ -1426,17 +1709,34 @@ class RealtimeManager(QtCore.QObject):
 
     def _schedule_gdrive_upload(self, saved_path: str) -> None:
         key = str(saved_path).strip()
-        if not key or key in self._gdrive_pending_uploads:
+        if not key:
             return
-        self._gdrive_pending_uploads.add(key)
+        with self._gdrive_lock:
+            if key in self._gdrive_pending_uploads:
+                return
+            self._gdrive_pending_uploads.add(key)
+
         delay_ms = int(max(0.0, self._gdrive_auto_upload_delay_sec) * 1000.0)
+        remote_folder = self._gdrive_auto_upload_remote_folder
+        skip_if_exists = self._gdrive_auto_upload_skip_if_exists
 
-        def _run() -> None:
-            self._upload_segment_to_gdrive(key)
+        def _launch_upload_thread() -> None:
+            if getattr(self, "_disposed", False):
+                with self._gdrive_lock:
+                    self._gdrive_pending_uploads.discard(key)
+                return
+            thread = threading.Thread(
+                target=self._upload_segment_to_gdrive_worker,
+                args=(key, remote_folder, skip_if_exists),
+                daemon=True,
+            )
+            thread.start()
 
-        QtCore.QTimer.singleShot(delay_ms, _run)
+        QtCore.QTimer.singleShot(delay_ms, self, _launch_upload_thread)
 
-    def _upload_segment_to_gdrive(self, saved_path: str) -> None:
+    def _upload_segment_to_gdrive_worker(
+        self, saved_path: str, remote_folder: str, skip_if_exists: bool
+    ) -> None:
         try:
             cfg = load_config()
             tool = GoogleDriveTool(
@@ -1453,37 +1753,72 @@ class RealtimeManager(QtCore.QObject):
                 tool.execute(
                     action="upload_file",
                     local_path=saved_path,
-                    remote_folder_path=self._gdrive_auto_upload_remote_folder,
-                    skip_if_exists=self._gdrive_auto_upload_skip_if_exists,
+                    remote_folder_path=remote_folder,
+                    skip_if_exists=skip_if_exists,
                 )
             )
             logger.info("Realtime segment Drive upload result: %s", result)
-            self.window.statusBar().showMessage(
-                self.window.tr("Realtime upload result: %s") % (str(result)[:200],)
+            self._safe_emit(
+                self._gdrive_upload_finished, saved_path, True, str(result)[:200]
             )
         except Exception as exc:
             logger.error("Realtime segment Drive upload failed: %s", exc, exc_info=True)
+            self._safe_emit(self._gdrive_upload_finished, saved_path, False, str(exc))
+        finally:
+            with self._gdrive_lock:
+                self._gdrive_pending_uploads.discard(str(saved_path).strip())
+
+    def _upload_segment_to_gdrive(self, saved_path: str) -> None:
+        """Backward-compatible helper that launches the upload asynchronously."""
+        key = str(saved_path).strip()
+        if not key:
+            return
+        thread = threading.Thread(
+            target=self._upload_segment_to_gdrive_worker,
+            args=(
+                key,
+                self._gdrive_auto_upload_remote_folder,
+                self._gdrive_auto_upload_skip_if_exists,
+            ),
+            daemon=True,
+        )
+        thread.start()
+
+    @QtCore.Slot(str, bool, str)
+    def _on_gdrive_upload_finished(
+        self, _saved_path: str, ok: bool, detail: str
+    ) -> None:
+        if getattr(self, "_disposed", False):
+            return
+        if ok:
             self.window.statusBar().showMessage(
-                self.window.tr("Realtime upload failed: %s") % str(exc)
+                self.window.tr("Realtime upload result: %s") % detail
+            )
+        else:
+            self.window.statusBar().showMessage(
+                self.window.tr("Realtime upload failed: %s") % detail
+            )
+
+    # ------------------------------------------------------------------ Error & stop slots
+    @QtCore.Slot(str)
+    def _on_realtime_error(self, message: str) -> None:
+        logger.error("Realtime error: %s", message)
+        if self._handling_error or self._stopping:
+            return
+        self._handling_error = True
+        self._set_widget_state("error", self.window.tr("Realtime error: %s") % message)
+        try:
+            QtWidgets.QMessageBox.critical(
+                self.window,
+                self.window.tr("Realtime Inference Error"),
+                str(message),
             )
         finally:
-            self._gdrive_pending_uploads.discard(str(saved_path).strip())
-
-    @QtCore.Slot(str)
-    def _on_realtime_error(self, message: str):
-        logger.error("Realtime error: %s", message)
-        self.realtime_control_widget.set_status_text(
-            self.window.tr("Realtime error: %s") % message
-        )
-        QtWidgets.QMessageBox.critical(
-            self.window,
-            self.window.tr("Realtime Inference Error"),
-            str(message),
-        )
-        self.stop_realtime_inference()
+            self.stop_realtime_inference()
+            self._handling_error = False
 
     @QtCore.Slot()
-    def _on_realtime_stopped(self):
+    def _on_realtime_stopped(self) -> None:
         self.realtime_perception_worker = None
         self._finalize_realtime_shutdown()
 
@@ -1491,6 +1826,12 @@ class RealtimeManager(QtCore.QObject):
         session = self._multi_camera_workers.get(str(camera_id))
         if session is not None:
             session["perception"] = None
+            subscriber = session.get("subscriber")
+            if subscriber is not None:
+                with contextlib.suppress(Exception):
+                    subscriber.stop()
+                    subscriber.wait(500)
+                session["subscriber"] = None
         if self._multi_camera_workers and all(
             item.get("perception") is None
             for item in self._multi_camera_workers.values()
@@ -1499,13 +1840,17 @@ class RealtimeManager(QtCore.QObject):
             self._finalize_realtime_shutdown()
 
     # ------------------------------------------------------------------ teardown
-    def _shutdown_realtime_subscriber(self):
+    def _shutdown_realtime_subscriber(self) -> None:
         if self.realtime_subscriber_worker is not None:
             self.realtime_subscriber_worker.stop()
             self.realtime_subscriber_worker.wait(500)
             self.realtime_subscriber_worker = None
 
-    def _finalize_realtime_shutdown(self):
+    def _finalize_realtime_shutdown(self) -> None:
+        timer = getattr(self, "_stop_watchdog_timer", None)
+        if timer is not None:
+            with contextlib.suppress(Exception):
+                timer.stop()
         self._shutdown_realtime_subscriber()
         for session in list(self._multi_camera_workers.values()):
             subscriber = session.get("subscriber")
@@ -1514,20 +1859,16 @@ class RealtimeManager(QtCore.QObject):
                     subscriber.stop()
                     subscriber.wait(500)
         self._multi_camera_workers.clear()
+        self._active_display_camera_id = ""
         self.realtime_running = False
+        self._stopping = False
         self.realtime_perception_worker = None
+        self._blink_classifier.configure(enabled=False)
         self._classify_eye_blinks = False
-        self._bot_report_enabled = False
-        self._bot_watch_labels = set()
-        self._bot_email_report = False
-        self._bot_email_to = ""
-        self._bot_email_min_interval_sec = 60.0
-        self._bot_last_report_ts = 0.0
-        self._bot_last_email_request_ts = 0.0
-        self._bot_last_attempt_ts = 0.0
-        self._bot_last_busy_log_ts = 0.0
-        self._bot_report_signature = ""
-        self._bot_report_signature_ts = 0.0
+        self._blink_state = self._blink_classifier.state
+        self._bot_throttle.reset()
+        self._sync_bot_legacy_attrs()
+
         if self._bot_event_log_fp:
             with contextlib.suppress(Exception):
                 self._bot_event_log_fp.flush()
@@ -1548,7 +1889,6 @@ class RealtimeManager(QtCore.QObject):
         message = self.window.tr("Realtime inference stopped.")
         self.window.statusBar().showMessage(message)
         self.realtime_control_widget.set_status_text(message)
-        # Restore persisted shapes for the current frame.
         try:
             self.window.loadPredictShapes(
                 getattr(self.window, "frame_number", 0),
