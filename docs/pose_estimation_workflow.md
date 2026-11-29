@@ -4,7 +4,7 @@ Annolid provides an end-to-end pose estimation workflow spanning visual-diversit
 
 For bidirectional format conversion with DeepLabCut, Lightning Pose, SLEAP (`.slp`, `.pkg.slp`, `.analysis.h5`), SimBA, `movement`, and COCO Keypoints, see [DeepLabCut, SLEAP & Pose Interoperability](pose_interoperability.md).
 
-For the Annolid FastPose v2.1 architecture, controlled ablations, and Apple Silicon hardware benchmarks, see [`paper/annolid_fastpose/annolid_fastpose.md`](https://github.com/healthonrails/annolid/blob/main/paper/annolid_fastpose/annolid_fastpose.md). In the GUI, open **AI & Models → FastPose Studio (Train, Infer & Reports)…** (or click **FastPose Studio…** inside the Pose Estimation Workbench) for end-to-end training with live curves, ONNX/INT8 export, video inference & temporal tracking, head-to-head benchmarking, and HTML/Markdown/CSV results reports.
+For the Annolid FastPose v2.1 architecture, controlled ablations, and Apple Silicon hardware benchmarks, see [`paper/annolid_fastpose/annolid_fastpose.md`](https://github.com/healthonrails/annolid/blob/main/paper/annolid_fastpose/annolid_fastpose.md). For a guided walkthrough with screenshots on a generated dataset, see the [FastPose Studio Tutorial (Train, Infer, Process & Reports)](tutorials/fastpose_studio_tutorial.md). In the GUI, open **AI & Models → FastPose Studio (Train, Infer & Reports)…** (or click **FastPose Studio…** inside the Pose Estimation Workbench) for end-to-end training with live curves, ONNX/INT8 export, video inference & temporal tracking, head-to-head benchmarking, and HTML/Markdown/CSV results reports.
 
 ---
 
