@@ -64,10 +64,17 @@ class BpodStateMachine:
         """
         Closes the serial connection to the Bpod State Machine.
         """
-        if self.ser:
-            self.send_command("Z")  # Disconnect command
-            self.ser.close()
-            self.ser = None
+        ser = self.ser
+        if ser:
+            try:
+                self.send_command("Z")  # Disconnect command
+            except Exception:
+                pass
+            finally:
+                try:
+                    ser.close()
+                finally:
+                    self.ser = None
 
     def send_command(self, command, data=None):
         """
@@ -78,12 +85,13 @@ class BpodStateMachine:
             data (bytes, optional): The data to send after the command byte. Defaults to None.
 
         Raises:
-            Exception: If not connected to the Bpod.
+            RuntimeError: If not connected to the Bpod.
         """
         if not self.ser:
-            raise Exception("Not connected to Bpod State Machine.")
+            raise RuntimeError("Not connected to Bpod State Machine.")
 
-        self.ser.write(command.encode())  # Convert command to bytes
+        if command:
+            self.ser.write(command.encode())  # Convert command to bytes
 
         if data:
             self.ser.write(data)
@@ -99,23 +107,38 @@ class BpodStateMachine:
             bytes: The received bytes.
 
         Raises:
-            Exception: If not connected to the Bpod.
+            RuntimeError: If not connected to the Bpod.
         """
         if not self.ser:
-            raise Exception("Not connected to Bpod State Machine.")
+            raise RuntimeError("Not connected to Bpod State Machine.")
         return self.ser.read(size)
+
+    def _read_exact(self, size: int, context: str = "Bpod response") -> bytes:
+        data = self.read_response(size)
+        if not data or len(data) < size:
+            raise TimeoutError(
+                f"Timed out waiting for {context} (expected {size} byte(s), got {len(data or b'')})."
+            )
+        return data
+
+    def _require_hardware_config(self) -> dict:
+        if self.hardware_config is None:
+            raise RuntimeError(
+                "Hardware configuration not retrieved. Call get_hardware_config() first."
+            )
+        return self.hardware_config
 
     def handshake(self):
         """
         Performs a handshake with the Bpod to confirm a valid connection.
 
         Raises:
-            Exception: If the handshake fails.
+            RuntimeError: If the handshake fails or times out.
         """
         self.send_command("6")  # Handshake
-        response = self.read_response()
-        if response and response[0] != 53:  # ASCII '5'
-            raise Exception("Handshake failed.")
+        response = self._read_exact(1, "handshake response")
+        if response[0] != 53:  # ASCII '5'
+            raise RuntimeError(f"Handshake failed (unexpected byte {response[0]}).")
         # Clear potential extra discovery byte:
         self.ser.reset_input_buffer()
 
@@ -127,8 +150,8 @@ class BpodStateMachine:
             tuple: A tuple containing the firmware version (int) and machine type (int).
         """
         self.send_command("F")
-        firmware_bytes = self.read_response(2)
-        machine_type_bytes = self.read_response(2)
+        firmware_bytes = self._read_exact(2, "firmware version")
+        machine_type_bytes = self._read_exact(2, "machine type")
         self.firmware_version = struct.unpack("<H", firmware_bytes)[0]
         self.machine_type = struct.unpack("<H", machine_type_bytes)[0]
         return self.firmware_version, self.machine_type
@@ -136,9 +159,9 @@ class BpodStateMachine:
     def reset_session_clock(self):
         """Resets the session clock on the Bpod."""
         self.send_command("*")
-        response = self.read_response()
-        if response and response[0] != 1:
-            raise Exception("Session clock reset failed")  # Add exception
+        response = self._read_exact(1, "session clock reset acknowledgement")
+        if response[0] != 1:
+            raise RuntimeError("Session clock reset failed.")
 
     def get_timestamp_transmission_scheme(self):
         """
@@ -148,7 +171,7 @@ class BpodStateMachine:
             int: The timestamp transmission scheme (0 for post-trial, 1 for live).
         """
         self.send_command("G")
-        scheme_byte = self.read_response()
+        scheme_byte = self._read_exact(1, "timestamp transmission scheme")
         self.timestamp_transmission_scheme = scheme_byte[0]
         return self.timestamp_transmission_scheme
 
@@ -261,9 +284,9 @@ class BpodStateMachine:
         data = b"%" + bytes(event_allocation)  # % is the command code
         self.send_command("", data=data)
 
-        response = self.read_response()  # Confirmation byte
-        if response and response[0] != 1:
-            raise Exception("Setting module event allocation failed.")
+        response = self._read_exact(1, "module event allocation acknowledgement")
+        if response[0] != 1:
+            raise RuntimeError("Setting module event allocation failed.")
 
     def set_input_channel_states(self, channel_states):
         """
@@ -275,25 +298,25 @@ class BpodStateMachine:
             The length must match the 'nInputs' value from the hardware config.
 
         Raises:
-            Exception: If 'nInputs' is not available, or if the length of `channel_states` is incorrect.
+            RuntimeError: If 'nInputs' is not available, or if the length of `channel_states` is incorrect.
         """
-
-        if self.hardware_config is None or "nInputs" not in self.hardware_config:
-            raise Exception(
-                "Hardware configuration not retrieved. Call get_hardware_config() first."
+        hw_cfg = self._require_hardware_config()
+        if "nInputs" not in hw_cfg:
+            raise RuntimeError(
+                "Hardware configuration missing 'nInputs'. Call get_hardware_config() first."
             )
 
-        n_inputs = self.hardware_config["nInputs"]
+        n_inputs = hw_cfg["nInputs"]
         if len(channel_states) != n_inputs:
-            raise Exception(
+            raise ValueError(
                 f"Length of channel_states ({len(channel_states)}) does not match nInputs ({n_inputs})"
             )
 
         data = b"E" + bytes(channel_states)  # Command code plus states
         self.send_command("", data=data)
-        response = self.read_response()
-        if response and response[0] != 1:
-            raise Exception("Setting input channel states failed.")
+        response = self._read_exact(1, "input channel states acknowledgement")
+        if response[0] != 1:
+            raise RuntimeError("Setting input channel states failed.")
 
     def set_module_relay(self, module_number, state):
         """
@@ -326,14 +349,10 @@ class BpodStateMachine:
             ValueError: If output_channel or sync_mode is invalid.
         """
 
-        # Correct index check
-        if (
-            not 0
-            <= output_channel
-            < len(self.hardware_config["outputDescriptionArray"])
-        ):
+        hw_cfg = self._require_hardware_config()
+        if not 0 <= output_channel < len(hw_cfg["outputDescriptionArray"]):
             raise ValueError(
-                f"Invalid output channel. Must be between 0 and {len(self.hardware_config['outputDescriptionArray']) - 1}"
+                f"Invalid output channel. Must be between 0 and {len(hw_cfg['outputDescriptionArray']) - 1}"
             )
 
         if sync_mode not in [0, 1]:
@@ -341,9 +360,9 @@ class BpodStateMachine:
 
         data = b"K" + bytes([output_channel, sync_mode])
         self.send_command("", data=data)
-        response = self.read_response()
-        if response and response[0] != 1:
-            raise Exception("Setting state sync channel failed.")
+        response = self._read_exact(1, "state sync channel acknowledgement")
+        if response[0] != 1:
+            raise RuntimeError("Setting state sync channel failed.")
 
     def override_digital_output(self, channel_index, new_state):
         """
@@ -356,7 +375,8 @@ class BpodStateMachine:
         Raises:
             ValueError: If the channel index is out of range.
         """
-        if not 0 <= channel_index < len(self.hardware_config["outputDescriptionArray"]):
+        hw_cfg = self._require_hardware_config()
+        if not 0 <= channel_index < len(hw_cfg["outputDescriptionArray"]):
             raise ValueError("Invalid output channel index.")
 
         # 'O' is the command code
@@ -376,13 +396,14 @@ class BpodStateMachine:
         Raises:
             ValueError: if channel_index is out of range.
         """
-        if not 0 <= channel_index < len(self.hardware_config["inputDescriptionArray"]):
+        hw_cfg = self._require_hardware_config()
+        if not 0 <= channel_index < len(hw_cfg["inputDescriptionArray"]):
             raise ValueError("Invalid input channel index.")
 
         data = b"I" + bytes([channel_index])  # Command code and channel index
         self.send_command("", data=data)
 
-        state = self.read_response()[0]
+        state = self._read_exact(1, "digital input state")[0]
         return state
 
     def send_message_to_module(self, module_index, message):
@@ -435,9 +456,9 @@ class BpodStateMachine:
             data += bytes([message_index, message_length]) + message  # Add each message
 
         self.send_command("", data=data)
-        response = self.read_response()
-        if response and response[0] != 1:
-            raise Exception("Storing serial messages failed.")
+        response = self._read_exact(1, "store serial messages acknowledgement")
+        if response[0] != 1:
+            raise RuntimeError("Storing serial messages failed.")
 
     def clear_serial_message_libraries(self):
         """
@@ -445,9 +466,9 @@ class BpodStateMachine:
         Restores each message to default (a message of length 1, value=index).
         """
         self.send_command(">")
-        response = self.read_response()
-        if response and response[0] != 1:
-            raise Exception("Clearing message libraries failed.")
+        response = self._read_exact(1, "clear message libraries acknowledgement")
+        if response[0] != 1:
+            raise RuntimeError("Clearing message libraries failed.")
 
     def send_stored_message(self, module_index, message_index):
         """
@@ -537,56 +558,53 @@ class BpodStateMachine:
         self.send_command("R")
 
         # Get confirmation byte (if a new state machine was sent)
-        confirmation = self.read_response()  # May need to adapt to handle both cases
-        # Check if the new state machine upload was successful
-        if confirmation and confirmation[0] != 1:
-            # Handle failure appropriately
-            raise Exception("Uploading of new state machine failed")
+        confirmation = self._read_exact(1, "state machine confirmation")
+        if confirmation[0] != 1:
+            raise RuntimeError("Uploading of new state machine failed.")
 
-        trial_start_timestamp = struct.unpack("<Q", self.read_response(8))[
-            0
-        ]  # 64-bit unsigned int
+        trial_start_timestamp = struct.unpack(
+            "<Q", self._read_exact(8, "trial start timestamp")
+        )[0]  # 64-bit unsigned int
 
         trial_events = []
         while True:  # Main trial running loop
-            op_code = self.read_response()[0]
+            event_codes = []
+            op_code = self._read_exact(1, "trial op code")[0]
             if op_code == 1:  # Event code
-                n_events = self.read_response()[0]
-                event_codes = []
+                n_events = self._read_exact(1, "event count")[0]
                 timestamps = []
                 for _ in range(n_events):
-                    event_code = self.read_response()[0]
+                    event_code = self._read_exact(1, "event code")[0]
                     event_codes.append(event_code)
                     if self.timestamp_transmission_scheme == 1:  # Live timestamps
-                        timestamp = struct.unpack("<I", self.read_response(4))[
-                            0
-                        ]  # 32 bit int
+                        timestamp = struct.unpack(
+                            "<I", self._read_exact(4, "live event timestamp")
+                        )[0]  # 32 bit int
                         timestamps.append(timestamp)
 
                 trial_events.append((event_codes, timestamps))  # Store as tuple
 
             elif op_code == 2:  # Soft code
-                soft_code = self.read_response()[0]  # Get soft code
-                # Handle soft code here... (e.g., logging, updating UI)
-                print(f"Soft code received: {soft_code}")
+                soft_code = self._read_exact(1, "soft code")[0]
+                logging.getLogger(__name__).debug("Soft code received: %s", soft_code)
 
             if event_codes and event_codes[-1] == 255:  # Exit state
-                n_cycles_completed = struct.unpack("<I", self.read_response(4))[
-                    0
-                ]  # 32-bit
-                trial_end_timestamp = struct.unpack("<Q", self.read_response(8))[
-                    0
-                ]  # 64-bit
+                n_cycles_completed = struct.unpack(
+                    "<I", self._read_exact(4, "completed cycles")
+                )[0]  # 32-bit
+                trial_end_timestamp = struct.unpack(
+                    "<Q", self._read_exact(8, "trial end timestamp")
+                )[0]  # 64-bit
 
                 post_trial_timestamps = []
                 if self.timestamp_transmission_scheme == 0:  # Post trial
-                    n_timestamps = struct.unpack("<H", self.read_response(2))[
-                        0
-                    ]  # 16-bit
+                    n_timestamps = struct.unpack(
+                        "<H", self._read_exact(2, "post-trial timestamp count")
+                    )[0]  # 16-bit
                     for _ in range(n_timestamps):
-                        timestamp = struct.unpack("<I", self.read_response(4))[
-                            0
-                        ]  # 32 bit int
+                        timestamp = struct.unpack(
+                            "<I", self._read_exact(4, "post-trial timestamp")
+                        )[0]  # 32 bit int
                         post_trial_timestamps.append(timestamp)
 
                 return (

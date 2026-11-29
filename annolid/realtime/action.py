@@ -1,164 +1,256 @@
-import zmq
-import serial
-import time
-import logging
+from __future__ import annotations
+
+import argparse
+import contextlib
 import json
-from typing import Optional, Dict, Callable
+import logging
+import time
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, Optional
+
+import zmq
 
 from annolid.utils.logger import logger
+
+try:
+    import serial  # type: ignore
+except ModuleNotFoundError:  # pragma: no cover - optional dependency
+
+    class _MissingPySerial:
+        def __init__(self, *_args, **_kwargs):
+            raise ModuleNotFoundError(
+                "Optional dependency 'pyserial' is required for serial hardware actions. "
+                "Install it with `pip install pyserial` or pass dry_run=True."
+            )
+
+    serial = SimpleNamespace(Serial=_MissingPySerial, SerialException=Exception)
 
 
 class ActionProcess:
     """
     A standalone process for controlling hardware (e.g., Bpod) via serial communication.
 
-    This module listens for JSON commands on a ZeroMQ PULL socket and translates them
-    into specific byte sequences sent over a serial port. It is designed to be simple,
-    robust, and completely decoupled from the experimental logic.
+    Listens for JSON commands on a ZeroMQ PULL socket and translates them into
+    byte sequences sent over a serial port (or logged in ``dry_run`` mode).
     """
 
-    def __init__(self, command_address: str, serial_port: str, baud_rate: int = 115200):
-        """
-        Initializes the ActionProcess and attempts to connect to the serial device.
-
-        Args:
-            command_address (str): The ZMQ address to bind and listen for commands on (e.g., "tcp://*:5556").
-            serial_port (str): The name of the serial port (e.g., '/dev/tty.usbmodem123' or 'COM3').
-            baud_rate (int): The baud rate for the serial connection.
-        """
+    def __init__(
+        self,
+        command_address: str,
+        serial_port: str,
+        baud_rate: int = 115200,
+        *,
+        dry_run: bool = False,
+        poll_timeout_ms: int = 100,
+        action_bytes: Optional[Dict[str, bytes]] = None,
+        context: Optional[zmq.Context] = None,
+    ):
         self.command_address = command_address
         self.serial_port = serial_port
-        self.baud_rate = baud_rate
-
-        self.context: Optional[zmq.Context] = None
-        self.command_receiver: Optional[zmq.Socket] = None
-        self.hardware_device: Optional[serial.Serial] = None
-
-        self.running = True
-
-        # --- Command Mapping for Extensibility ---
-        # Maps command strings to handler methods. Easy to add new actions.
-        self.command_map: Dict[str, Callable] = {
-            "trigger_reward_valve": self._handle_trigger_reward
+        self.baud_rate = int(baud_rate)
+        self.dry_run = bool(dry_run)
+        self.poll_timeout_ms = max(10, int(poll_timeout_ms))
+        self.action_bytes: Dict[str, bytes] = {
+            "trigger_reward_valve": b"A",
+            **(dict(action_bytes) if action_bytes else {}),
         }
 
-    def _setup(self):
-        """Initializes ZMQ socket and connects to the serial device."""
+        self._owns_context = context is None
+        self.context: Optional[zmq.Context] = context
+        self.command_receiver: Optional[zmq.Socket] = None
+        self.hardware_device: Optional[Any] = None
+        self.executed_commands: list[Dict[str, Any]] = []
+        self.running = True
+
+        self.command_map: Dict[str, Callable[[Dict[str, Any]], None]] = {
+            "trigger_reward_valve": self._handle_trigger_reward,
+        }
+
+    def register_action(
+        self, action_name: str, handler: Callable[[Dict[str, Any]], None]
+    ) -> None:
+        """Register or override a handler for a named command."""
+        self.command_map[str(action_name)] = handler
+
+    def request_stop(self) -> None:
+        """Request prompt shutdown of the action loop."""
+        self.running = False
+
+    def _setup(self) -> bool:
+        """Initialize ZMQ socket and connect to the serial device (unless dry-run)."""
         logger.info("Setting up ActionProcess...")
 
-        # 1. Set up ZMQ PULL socket to receive commands
-        self.context = zmq.Context()
+        if not self.dry_run:
+            try:
+                self.hardware_device = serial.Serial(
+                    port=self.serial_port, baudrate=self.baud_rate, timeout=1
+                )
+                time.sleep(0.2)
+                logger.info(f"Successfully connected to hardware on {self.serial_port}")
+            except Exception as e:
+                logger.critical(
+                    f"FATAL: Could not connect to hardware on '{self.serial_port}'. "
+                    f"Please check the port and permissions. Error: {e}"
+                )
+                self.hardware_device = None
+                return False
+        else:
+            logger.info("ActionProcess running in dry-run mode (no serial hardware).")
+
+        if self.context is None:
+            self.context = zmq.Context()
         self.command_receiver = self.context.socket(zmq.PULL)
+        self.command_receiver.setsockopt(zmq.LINGER, 0)
         self.command_receiver.bind(self.command_address)
         logger.info(f"ZMQ command receiver bound to {self.command_address}")
+        return True
 
-        # 2. Connect to the serial hardware device
+    def dispatch_command(self, command_msg: Dict[str, Any]) -> bool:
+        """Dispatch a single decoded command dictionary."""
+        if not isinstance(command_msg, dict):
+            logger.warning("Ignoring non-dict action command payload.")
+            return False
+        action_name = str(command_msg.get("action") or "").strip()
+        handler = self.command_map.get(action_name)
+        if handler is not None:
+            handler(command_msg)
+            self.executed_commands.append(dict(command_msg))
+            return True
+        if action_name in self.action_bytes:
+            self._write_hardware_bytes(self.action_bytes[action_name], action_name)
+            self.executed_commands.append(dict(command_msg))
+            return True
+        logger.warning(f"Received unknown command: '{action_name}'")
+        return False
+
+    def run(self) -> None:
+        """Main execution loop. Polls for commands and executes them."""
         try:
-            self.hardware_device = serial.Serial(
-                port=self.serial_port, baudrate=self.baud_rate, timeout=1
-            )
-            # Wait a moment for the serial port to initialize
-            time.sleep(2)
-            logger.info(f"Successfully connected to hardware on {self.serial_port}")
-        except serial.SerialException as e:
-            logger.critical(
-                f"FATAL: Could not connect to hardware on '{self.serial_port}'. "
-                f"Please check the port and permissions. Error: {e}"
-            )
-            # Setting this to None will prevent the run loop from starting.
-            self.hardware_device = None
-
-    def run(self):
-        """Main execution loop. Waits for commands and executes them."""
-        self._setup()
-
-        if not self.hardware_device:
-            logger.error(
-                "Cannot start run loop because hardware is not connected. Shutting down."
-            )
-            self._cleanup()
-            return
-
-        logger.info("Action process started. Waiting for commands...")
-        while self.running:
-            try:
-                # Blocking wait for a command from the Decision module.
-                # This is efficient as the process does nothing else.
-                command_msg = self.command_receiver.recv_json()
-
-                action_name = command_msg.get("action")
-                handler = self.command_map.get(action_name)
-
-                if handler:
-                    handler(command_msg)
-                else:
-                    logger.warning(f"Received unknown command: '{action_name}'")
-
-            except json.JSONDecodeError:
-                logger.warning("Received invalid (non-JSON) message.")
-            except KeyboardInterrupt:
-                logger.info("Keyboard interrupt received. Shutting down...")
-                self.running = False
-            except Exception as e:
+            if not self._setup():
                 logger.error(
-                    f"An error occurred in the action loop: {e}", exc_info=True
+                    "Cannot start run loop because hardware is not connected. Shutting down."
                 )
+                return
 
-        self._cleanup()
+            assert self.command_receiver is not None
+            poller = zmq.Poller()
+            poller.register(self.command_receiver, zmq.POLLIN)
 
-    # --- Command Handler Methods ---
+            logger.info("Action process started. Waiting for commands...")
+            while self.running:
+                try:
+                    events = dict(poller.poll(timeout=self.poll_timeout_ms))
+                    if self.command_receiver not in events:
+                        continue
+                    command_msg = self.command_receiver.recv_json(flags=zmq.NOBLOCK)
+                    self.dispatch_command(command_msg)
+                except zmq.Again:
+                    continue
+                except json.JSONDecodeError:
+                    logger.warning("Received invalid (non-JSON) message.")
+                except KeyboardInterrupt:
+                    logger.info("Keyboard interrupt received. Shutting down...")
+                    self.running = False
+                except Exception as e:
+                    logger.error(
+                        f"An error occurred in the action loop: {e}", exc_info=True
+                    )
+        finally:
+            self._cleanup()
 
-    def _handle_trigger_reward(self, command: dict):
-        """
-        Handles the 'trigger_reward_valve' command.
-
-        This translates the abstract command into a specific byte that the Bpod
-        state machine is programmed to understand.
-        """
-        # Example: The Bpod protocol is set up so that receiving the byte 'A' (ASCII 65)
-        # triggers the state transition that opens the reward valve.
-        reward_byte = b"A"
+    def _write_hardware_bytes(self, payload: bytes, action_name: str) -> None:
+        if self.dry_run:
+            logger.info(
+                "[dry-run] Would send command bytes %r for action: %s",
+                payload,
+                action_name,
+            )
+            return
+        if self.hardware_device is None or not getattr(
+            self.hardware_device, "is_open", True
+        ):
+            logger.error(
+                "Serial hardware device is not open; dropping action '%s'.",
+                action_name,
+            )
+            return
         logger.info(
-            f"Sending command byte '{reward_byte.decode()}' to hardware for action: {command['action']}"
+            "Sending command bytes %r to hardware for action: %s",
+            payload,
+            action_name,
         )
-        self.hardware_device.write(reward_byte)
+        self.hardware_device.write(payload)
 
-    def _cleanup(self):
+    def _handle_trigger_reward(self, command: Dict[str, Any]) -> None:
+        """Translate 'trigger_reward_valve' into the configured serial byte sequence."""
+        reward_byte = self.action_bytes.get("trigger_reward_valve", b"A")
+        self._write_hardware_bytes(reward_byte, str(command.get("action") or ""))
+
+    def _cleanup(self) -> None:
         """Closes all open resources."""
         logger.info("Cleaning up action process resources...")
-        if self.hardware_device and self.hardware_device.is_open:
-            self.hardware_device.close()
-        if self.command_receiver and not self.command_receiver.closed:
-            self.command_receiver.close()
-        if self.context and not self.context.closed:
-            self.context.term()
+        if self.hardware_device is not None:
+            with contextlib.suppress(Exception):
+                if getattr(self.hardware_device, "is_open", True):
+                    self.hardware_device.close()
+            self.hardware_device = None
+        if self.command_receiver is not None and not self.command_receiver.closed:
+            with contextlib.suppress(Exception):
+                self.command_receiver.setsockopt(zmq.LINGER, 0)
+            with contextlib.suppress(Exception):
+                self.command_receiver.close(0)
+            self.command_receiver = None
+        if self.context is not None and not self.context.closed:
+            if self._owns_context:
+                with contextlib.suppress(Exception):
+                    self.context.term()
+                self.context = None
         logger.info("Cleanup complete.")
 
 
-def main():
-    """Example of how to launch the ActionProcess."""
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Closed-loop hardware action listener over ZeroMQ."
+    )
+    parser.add_argument(
+        "--command-address",
+        default="tcp://127.0.0.1:5556",
+        help="ZMQ PULL bind address (default loopback).",
+    )
+    parser.add_argument(
+        "--serial-port",
+        default="/dev/tty.usbmodemX00000000",
+        help="Hardware serial port path.",
+    )
+    parser.add_argument("--baud-rate", type=int, default=115200)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Log commands without opening a serial device.",
+    )
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> None:
+    """Launch the ActionProcess from CLI arguments."""
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(levelname)s - [%(name)s] - %(message)s",
     )
-
-    # Default to loopback so hardware triggers are never exposed to LAN peers.
-    COMMAND_ADDRESS = "tcp://127.0.0.1:5556"
-
-    # This must be the correct serial port for the Bpod device.
-    # On macOS: /dev/tty.usbmodem...
-    # On Linux: /dev/ttyACM0
-    # On Windows: COM3
-    SERIAL_PORT = "/dev/tty.usbmodemX00000000"
-
-    action_process = ActionProcess(COMMAND_ADDRESS, SERIAL_PORT)
+    args = build_parser().parse_args(argv)
+    action_process = ActionProcess(
+        args.command_address,
+        args.serial_port,
+        baud_rate=args.baud_rate,
+        dry_run=bool(args.dry_run),
+    )
 
     try:
         action_process.run()
     except KeyboardInterrupt:
         logger.info("Main function caught KeyboardInterrupt.")
     finally:
-        action_process.running = False
+        action_process.request_stop()
 
 
 if __name__ == "__main__":

@@ -4,12 +4,15 @@ from typing import List, Dict, Any, Optional
 from dataclasses import dataclass, field
 import urllib.parse
 import urllib.request
-from pathlib import Path
+import os
 import subprocess
 import sys
 import importlib.util
+import tempfile
+from pathlib import Path
 
 from annolid.utils.logger import logger
+from annolid.utils.model_assets import model_downloads_dir
 
 
 @dataclass
@@ -295,22 +298,34 @@ class MediaPipeEngine:
         return importlib.util.find_spec("mediapipe") is not None
 
     @staticmethod
-    def install():
-        """Install MediaPipe using pip."""
+    def install(timeout_sec: float = 180.0):
+        """Install MediaPipe using pip with a bounded subprocess timeout."""
         logger.info("Attempting to install MediaPipe...")
         try:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "mediapipe"])
+            subprocess.check_call(
+                [sys.executable, "-m", "pip", "install", "mediapipe"],
+                timeout=max(10.0, float(timeout_sec)),
+            )
             logger.info("MediaPipe installed successfully.")
             return True
-        except subprocess.CalledProcessError as e:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             logger.error(f"Failed to install MediaPipe: {e}")
             return False
 
-    def _ensure_model_exists(self) -> Path:
-        """Download the .task model file if it doesn't exist."""
-        models_dir = Path(__file__).parent / "models"
-        models_dir.mkdir(exist_ok=True)
+    @staticmethod
+    def _resolve_writable_models_dir(bundled_dir: Path) -> Path:
+        try:
+            bundled_dir.mkdir(parents=True, exist_ok=True)
+            if os.access(bundled_dir, os.W_OK):
+                return bundled_dir
+        except OSError:
+            pass
+        fallback_dir = model_downloads_dir() / "mediapipe"
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        return fallback_dir
 
+    def _ensure_model_exists(self) -> Path:
+        """Return an existing .task model or download atomically to a writable cache."""
         if "hands" in self.model_identifier:
             model_name = "hand_landmarker.task"
         elif "face" in self.model_identifier:
@@ -318,9 +333,15 @@ class MediaPipeEngine:
         else:
             model_name = "pose_landmarker_heavy.task"
 
-        local_path = models_dir / model_name
+        bundled_dir = Path(__file__).parent / "models"
+        bundled_path = bundled_dir / model_name
+        if bundled_path.is_file():
+            return bundled_path
 
-        if not local_path.exists():
+        cache_dir = self._resolve_writable_models_dir(bundled_dir)
+        local_path = cache_dir / model_name
+
+        if not local_path.is_file():
             url = self.MODEL_URLS.get(
                 self.model_identifier, self.MODEL_URLS["mediapipe_pose"]
             )
@@ -328,23 +349,37 @@ class MediaPipeEngine:
             if parsed.scheme.lower() != "https" or not parsed.hostname:
                 raise ValueError(f"Unsupported MediaPipe model URL: {url!r}")
             logger.info("Downloading MediaPipe model from %s to %s", url, local_path)
-            part_path = local_path.with_name(f".{local_path.name}.part")
+            max_download_bytes = 256 * 1024 * 1024
             req = urllib.request.Request(  # noqa: S310 - scheme validated above
                 url,
                 headers={"User-Agent": "Annolid-MediaPipe/1.0"},
             )
+            tmp_path: Optional[Path] = None
             try:
-                with urllib.request.urlopen(req, timeout=120.0) as resp:  # noqa: S310
-                    with part_path.open("wb") as out_fh:
+                with tempfile.NamedTemporaryFile(
+                    dir=cache_dir,
+                    prefix=f".{model_name}.",
+                    suffix=".part",
+                    delete=False,
+                ) as out_fh:
+                    tmp_path = Path(out_fh.name)
+                    downloaded = 0
+                    with urllib.request.urlopen(req, timeout=120.0) as resp:  # noqa: S310
                         while True:
                             chunk = resp.read(1024 * 1024)
                             if not chunk:
                                 break
+                            downloaded += len(chunk)
+                            if downloaded > max_download_bytes:
+                                raise ValueError(
+                                    f"MediaPipe model download exceeded {max_download_bytes} bytes limit."
+                                )
                             out_fh.write(chunk)
-                part_path.replace(local_path)
-            except Exception:
-                part_path.unlink(missing_ok=True)
-                raise
+                os.replace(tmp_path, local_path)
+                tmp_path = None
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
 
         return local_path
 
@@ -374,7 +409,12 @@ class MediaPipeEngine:
                 }
 
                 # Get handedness
-                if hasattr(results, "handedness") and i < len(results.handedness):
+                if (
+                    hasattr(results, "handedness")
+                    and results.handedness
+                    and i < len(results.handedness)
+                    and results.handedness[i]
+                ):
                     hand_info["label"] = results.handedness[i][
                         0
                     ].category_name  # "Left" or "Right"
