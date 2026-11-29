@@ -315,14 +315,23 @@ export class MouseLimbCPG {
     this.phases = next;
 
     // Proprioceptive lift-off reflex (extension/slip-triggered swing onset):
-    // a late-stance limb that has reached its reach limit starts its swing.
+    // a late-stance limb that has reached its reach limit starts its swing,
+    // except during a lateral-sequence walk when lifting it would drop grounded
+    // support below two stance limbs (load-bearing inhibition).
     if (f > 0 && Array.isArray(liftOff)) {
+      let stanceCount = 0;
+      for (let i = 0; i < MOUSE_LIMBS.length; i++) {
+        if (this.isStance(i)) stanceCount += 1;
+      }
+      const minStanceAfterReflex = this.gait === 'walk' ? 2 : 0;
       for (let i = 0; i < MOUSE_LIMBS.length; i++) {
         if (!liftOff[i] || !this.isStance(i)) continue;
+        if (stanceCount - 1 < minStanceAfterReflex) continue;
         const stanceProgress = (this.phases[i] - (1 - this.duty)) / this.duty;
         if (stanceProgress > 0.55) {
           this.phases[i] = 0;
           this.reflexCount += 1;
+          stanceCount -= 1;
         }
       }
     }

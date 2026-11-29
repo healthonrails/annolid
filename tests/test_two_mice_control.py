@@ -229,6 +229,39 @@ def test_lift_off_reflex_only_triggers_in_late_stance():
     assert phases[3] > 0.9  # RH: no reflex requested
 
 
+def test_walk_lift_off_reflex_preserves_minimum_two_stance_limbs():
+    result = run_control(
+        """
+        const twoStance = new C.MouseLimbCPG({ gait: 'walk' });
+        // LF and RH are in swing (< 0.30); only RF and LH are grounded.
+        twoStance.phases = [0.02, 0.52, 0.77, 0.27];
+        twoStance.step(1 / 120, { frequencyHz: 3, liftOff: [false, false, true, false] });
+        const twoStanceCount = C.MOUSE_LIMBS.filter((_, i) => twoStance.isStance(i)).length;
+
+        const threeStance = new C.MouseLimbCPG({ gait: 'walk' });
+        // Only LF is in swing; RF, LH, and RH are all grounded, so LH may lift off.
+        threeStance.phases = [0.10, 0.60, 0.85, 0.35];
+        threeStance.step(1 / 120, { frequencyHz: 3, liftOff: [false, false, true, false] });
+        const threeStanceCount = C.MOUSE_LIMBS.filter((_, i) => threeStance.isStance(i)).length;
+
+        console.log(JSON.stringify({
+          twoStanceCount,
+          twoStanceReflex: twoStance.reflexCount,
+          twoStanceLH: twoStance.phases[2],
+          threeStanceCount,
+          threeStanceReflex: threeStance.reflexCount,
+          threeStanceLH: threeStance.phases[2],
+        }));
+        """
+    )
+    assert result["twoStanceCount"] == 2
+    assert result["twoStanceReflex"] == 0
+    assert result["twoStanceLH"] > 0.77
+    assert result["threeStanceCount"] == 2
+    assert result["threeStanceReflex"] == 1
+    assert result["threeStanceLH"] == 0
+
+
 def test_action_spec_decoder_and_commands_are_bounded_and_deterministic():
     result = run_control(
         """
