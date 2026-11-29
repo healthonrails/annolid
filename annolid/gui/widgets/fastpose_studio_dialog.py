@@ -43,6 +43,7 @@ from annolid.services.fastpose_studio import (
     detect_fastpose_hardware_summary,
     discover_fastpose_models,
     export_and_quantize_fastpose_model,
+    generate_fastpose_demo_dataset,
     generate_fastpose_results_report,
     inspect_fastpose_checkpoint,
     inspect_fastpose_source,
@@ -259,6 +260,12 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         self.inspect_src_btn = QtWidgets.QPushButton("Inspect Source")
         self.inspect_src_btn.clicked.connect(self._run_inspect_source)
         r_src.addWidget(self.inspect_src_btn)
+        self.gen_demo_btn = QtWidgets.QPushButton("Generate Demo Dataset…")
+        self.gen_demo_btn.setToolTip(
+            "Create a ready-to-train synthetic mouse pose dataset + demo video clip in one click"
+        )
+        self.gen_demo_btn.clicked.connect(self._run_generate_demo_dataset)
+        r_src.addWidget(self.gen_demo_btn)
         src_v.addLayout(r_src)
 
         r_out, self.train_out_edit = self._build_path_row(
@@ -270,15 +277,15 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         src_v.addLayout(r_out)
 
         self.train_source_info_label = QtWidgets.QLabel(
-            "Select a pose dataset folder or annotated video and click 'Inspect Source' to auto-detect mode, resolution, and orientation."
+            "Select a pose dataset folder or annotated video (or click 'Generate Demo Dataset…') and click 'Inspect Source' to auto-detect mode, resolution, and orientation."
         )
         self.train_source_info_label.setWordWrap(True)
-        self.train_source_info_label.setStyleSheet("color: #475569;")
+        self.train_source_info_label.setProperty("muted", True)
         src_v.addWidget(self.train_source_info_label)
         layout.addWidget(src_box)
 
         # Hardware preset + Model hyperparameters
-        cfg_box = QtWidgets.QGroupBox("Model & Training Configuration")
+        cfg_box = QtWidgets.QGroupBox("Model && Training Configuration")
         cfg_v = QtWidgets.QVBoxLayout(cfg_box)
 
         preset_row = QtWidgets.QHBoxLayout()
@@ -440,9 +447,19 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         self.train_goto_report_btn = QtWidgets.QPushButton("Generate Report →")
         self.train_goto_report_btn.setEnabled(False)
         self.train_goto_report_btn.clicked.connect(lambda: self.select_tab("report"))
+        self.train_open_dir_btn = QtWidgets.QPushButton("Open Run Folder")
+        self.train_open_dir_btn.setEnabled(False)
+        self.train_open_dir_btn.clicked.connect(
+            lambda: self._open_local_path(
+                self._last_train_outcome.output_dir
+                if self._last_train_outcome is not None
+                else ""
+            )
+        )
         btn_row.addWidget(self.train_start_btn)
         btn_row.addWidget(self.train_use_in_infer_btn)
         btn_row.addWidget(self.train_goto_report_btn)
+        btn_row.addWidget(self.train_open_dir_btn)
         btn_row.addStretch(1)
         layout.addLayout(btn_row)
 
@@ -452,12 +469,12 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
             title="Live Loss Curves (Train / Val)",
             empty_text="Start training to watch live loss curves.",
         )
-        self.loss_chart.setMinimumHeight(185)
+        self.loss_chart.setMinimumHeight(165)
         self.rmse_chart = TrainingCurvePlotWidget(
             title="Validation RMSE (px)",
             empty_text="Validation RMSE updates at each eval epoch.",
         )
-        self.rmse_chart.setMinimumHeight(185)
+        self.rmse_chart.setMinimumHeight(165)
         charts_row.addWidget(self.loss_chart, 1)
         charts_row.addWidget(self.rmse_chart, 1)
         layout.addLayout(charts_row)
@@ -507,11 +524,11 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
             "Select a trained .pt or .onnx FastPose checkpoint."
         )
         self.infer_model_info_label.setWordWrap(True)
-        self.infer_model_info_label.setStyleSheet("color: #475569;")
+        self.infer_model_info_label.setProperty("muted", True)
         mv.addWidget(self.infer_model_info_label)
         layout.addWidget(model_box)
 
-        io_box = QtWidgets.QGroupBox("Input & Output Targets")
+        io_box = QtWidgets.QGroupBox("Input && Output Targets")
         iov = QtWidgets.QVBoxLayout(io_box)
         r_in, self.infer_input_edit = self._build_path_row(
             "Input Video / Folder:",
@@ -533,7 +550,7 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         iov.addLayout(r_gt)
         layout.addWidget(io_box)
 
-        rt_box = QtWidgets.QGroupBox("Runtime, Tracking & Downstream Outputs")
+        rt_box = QtWidgets.QGroupBox("Runtime, Tracking && Downstream Outputs")
         rtv = QtWidgets.QVBoxLayout(rt_box)
         grid = QtWidgets.QGridLayout()
 
@@ -648,9 +665,19 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         self.infer_open_report_btn = QtWidgets.QPushButton("Build Results Report →")
         self.infer_open_report_btn.setEnabled(False)
         self.infer_open_report_btn.clicked.connect(lambda: self.select_tab("report"))
+        self.infer_open_dir_btn = QtWidgets.QPushButton("Open Output Folder")
+        self.infer_open_dir_btn.setEnabled(False)
+        self.infer_open_dir_btn.clicked.connect(
+            lambda: self._open_local_path(
+                self._last_infer_outcome.output_dir
+                if self._last_infer_outcome is not None
+                else ""
+            )
+        )
         act_row.addWidget(self.infer_run_btn)
         act_row.addWidget(self.infer_load_canvas_btn)
         act_row.addWidget(self.infer_open_report_btn)
+        act_row.addWidget(self.infer_open_dir_btn)
         act_row.addStretch(1)
         layout.addLayout(act_row)
 
@@ -672,7 +699,7 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         layout.setSpacing(8)
 
         # A. Export & Quantize
-        exp_box = QtWidgets.QGroupBox("A. Export Fused ONNX FP32 & Static QDQ INT8")
+        exp_box = QtWidgets.QGroupBox("A. Export Fused ONNX FP32 && Static QDQ INT8")
         ev = QtWidgets.QVBoxLayout(exp_box)
         r_ec, self.exp_ckpt_edit = self._build_path_row(
             "Checkpoint (.pt/.onnx):",
@@ -709,7 +736,7 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
 
         # B. Post-Process Existing Pose Outputs
         proc_box = QtWidgets.QGroupBox(
-            "B. Post-Process Pose Predictions (Track, Smooth, Clean & Render)"
+            "B. Post-Process Pose Predictions (Track, Smooth, Clean && Render)"
         )
         pv = QtWidgets.QVBoxLayout(proc_box)
         r_ps, self.proc_src_edit = self._build_path_row(
@@ -936,8 +963,18 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         self.rep_open_html_btn = QtWidgets.QPushButton("Open HTML Report")
         self.rep_open_html_btn.setEnabled(False)
         self.rep_open_html_btn.clicked.connect(self._open_report_html)
+        self.rep_open_dir_btn = QtWidgets.QPushButton("Open Folder")
+        self.rep_open_dir_btn.setEnabled(False)
+        self.rep_open_dir_btn.clicked.connect(
+            lambda: self._open_local_path(
+                self._last_report_outcome.output_dir
+                if self._last_report_outcome is not None
+                else ""
+            )
+        )
         opts.addWidget(self.rep_generate_btn)
         opts.addWidget(self.rep_open_html_btn)
+        opts.addWidget(self.rep_open_dir_btn)
         iv.addLayout(opts)
         layout.addWidget(in_box)
 
@@ -946,7 +983,8 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         )
         self.rep_kpi_label.setWordWrap(True)
         self.rep_kpi_label.setStyleSheet(
-            "background: #f0fdfa; border: 1px solid #99f6e4; border-radius: 6px; padding: 8px; font-weight: 600;"
+            "background: #f0fdfa; color: #0f172a; border: 1px solid #0d9488; "
+            "border-radius: 6px; padding: 8px 10px; font-weight: 600;"
         )
         layout.addWidget(self.rep_kpi_label)
 
@@ -1221,7 +1259,9 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
             )
 
     def _on_worker_finished(self, task_name: str, result: Any) -> None:
-        if task_name == "inspect_source":
+        if task_name == "demo_dataset":
+            self._populate_demo_dataset(result)
+        elif task_name == "inspect_source":
             self._populate_source_summary(result)
         elif task_name == "train":
             self._populate_train_outcome(result)
@@ -1239,6 +1279,65 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
     # ------------------------------------------------------------------
     # Job Launchers & Result Populators
     # ------------------------------------------------------------------
+    def _open_local_path(self, path_str: str) -> None:
+        raw = str(path_str or "").strip()
+        if raw and Path(raw).exists():
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(raw))
+
+    def _run_generate_demo_dataset(self) -> None:
+        choice, ok = QtWidgets.QInputDialog.getItem(
+            self,
+            "Generate Synthetic Demo Dataset",
+            "Choose a synthetic pose scenario:",
+            [
+                "Single Mouse (48 frames, 256x256 + demo_clip.mp4)",
+                "Multi-Mouse (48 frames, 2 interacting mice + demo_clip.mp4)",
+            ],
+            0,
+            False,
+        )
+        if not ok:
+            return
+        multi = choice.lower().startswith("multi")
+        out_dir = QtWidgets.QFileDialog.getExistingDirectory(
+            self,
+            "Select Folder for Generated Demo Dataset",
+            self.train_src_edit.text().strip() or str(Path.home()),
+        )
+        if not out_dir:
+            return
+        target = Path(out_dir) / (
+            "fastpose_demo_multi" if multi else "fastpose_demo_single"
+        )
+
+        def _job(_progress, _cancel):
+            return generate_fastpose_demo_dataset(
+                target, multi_animal=multi, num_frames=48, image_size=(256, 256)
+            )
+
+        self._start_job("demo_dataset", _job)
+
+    def _populate_demo_dataset(self, info: Dict[str, Any]) -> None:
+        ds_dir = str(info.get("dataset_dir") or "")
+        vid_p = str(info.get("video_path") or "")
+        ps_p = str(info.get("pose_schema_path") or "")
+        if ds_dir:
+            self.train_src_edit.setText(ds_dir)
+            self.infer_gt_edit.setText(ds_dir)
+            self.rep_gt_edit.setText(ds_dir)
+        if vid_p:
+            self.infer_input_edit.setText(vid_p)
+            self.proc_vid_edit.setText(vid_p)
+            self.exp_calib_edit.setText(vid_p)
+        if ps_p:
+            self.pose_schema_edit.setText(ps_p)
+        mode_lbl = "multi-animal" if info.get("multi_animal") else "single-animal"
+        self.train_source_info_label.setText(
+            f"Generated {mode_lbl} demo dataset ({info.get('num_frames')} frames, "
+            f"{info.get('num_negative_frames')} negative) at {ds_dir}"
+        )
+        self.status_label.setText(f"Demo dataset ready: {ds_dir}")
+
     def _run_inspect_source(self) -> None:
         src = self.train_src_edit.text().strip()
         if not src:
@@ -1364,6 +1463,7 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
             self.rep_out_dir_edit.setText(str(Path(outcome.output_dir) / "report"))
         self.train_use_in_infer_btn.setEnabled(True)
         self.train_goto_report_btn.setEnabled(True)
+        self.train_open_dir_btn.setEnabled(True)
         self.refresh_discovered_models()
         self.status_label.setText(
             f"Training {tag.lower()}: {outcome.backbone} ({outcome.mode}) saved to {outcome.output_dir}"
@@ -1449,6 +1549,7 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
             self.rep_out_dir_edit.setText(str(Path(outcome.output_dir) / "report"))
         self.infer_load_canvas_btn.setEnabled(True)
         self.infer_open_report_btn.setEnabled(True)
+        self.infer_open_dir_btn.setEnabled(True)
         self.status_label.setText(
             f"Inference complete: {outcome.frames_processed} frames ({outcome.fps:.1f} FPS)."
         )
@@ -1590,6 +1691,7 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
             ]
             for c_i, txt in enumerate(vals):
                 self.bench_table.setItem(r_i, c_i, QtWidgets.QTableWidgetItem(txt))
+        self.bench_table.resizeColumnsToContents()
         self.rep_bench_json_edit.setText(outcome.report_json_path)
         self.process_log.appendPlainText(
             f"Benchmark complete ({len(outcome.entries)} entries) -> {outcome.report_md_path}"
@@ -1627,18 +1729,29 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
     def _populate_report_outcome(self, outcome: Any) -> None:
         self._last_report_outcome = outcome
         k = outcome.kpis
+
+        def _fmt(v: Any, digits: int = 2, suffix: str = "") -> str:
+            if v is None:
+                return "n/a"
+            try:
+                return f"{float(v):.{digits}f}{suffix}"
+            except Exception:
+                return str(v)
+
         self.rep_kpi_label.setText(
             f"Backbone: {k.get('backbone')} ({k.get('mode')})  |  "
-            f"FPS: {k.get('inference_fps') or 'n/a'}  |  "
-            f"RMSE: {k.get('rmse_px') or 'n/a'} px  |  "
-            f"OKS mAP: {k.get('oks_map') if k.get('oks_map') is not None else 'n/a'}  |  "
-            f"AP50: {k.get('oks_ap50') if k.get('oks_ap50') is not None else 'n/a'}"
+            f"FPS: {_fmt(k.get('inference_fps'), 1)}  |  "
+            f"RMSE: {_fmt(k.get('rmse_px'), 2, ' px')}  |  "
+            f"p50/p95: {_fmt(k.get('p50_px'), 2)} / {_fmt(k.get('p95_px'), 2)} px  |  "
+            f"OKS mAP: {_fmt(k.get('oks_map'), 3)}  |  "
+            f"AP50: {_fmt(k.get('oks_ap50'), 3)}"
         )
         if hasattr(self.rep_preview, "setMarkdown"):
             self.rep_preview.setMarkdown(outcome.markdown_preview)
         else:
             self.rep_preview.setPlainText(outcome.markdown_preview)
         self.rep_open_html_btn.setEnabled(Path(outcome.html_path).is_file())
+        self.rep_open_dir_btn.setEnabled(Path(outcome.output_dir).is_dir())
         self.status_label.setText(f"Report exported: {outcome.html_path}")
 
     def _open_report_html(self) -> None:

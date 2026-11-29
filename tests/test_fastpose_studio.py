@@ -411,6 +411,26 @@ def test_fastpose_studio_dialog_headless_ui_and_workbench_wiring(
         dlg.openPoseWorkbenchRequested.connect(sig_tabs.append)
         st.open_workbench_btn.click()
         assert sig_tabs == ["eval"]
+
+        # Verify demo dataset helper populates paths cleanly and QGroupBox titles escape '&'
+        from annolid.services.fastpose_studio import generate_fastpose_demo_dataset
+
+        demo = generate_fastpose_demo_dataset(
+            tmp_path / "demo_gen",
+            multi_animal=False,
+            num_frames=16,
+            image_size=(128, 128),
+        )
+        assert Path(demo["dataset_dir"]).is_dir()
+        assert demo["video_path"] and Path(demo["video_path"]).is_file()
+        st._populate_demo_dataset(demo)
+        assert st.train_src_edit.text().strip() == demo["dataset_dir"]
+        assert st.infer_input_edit.text().strip() == demo["video_path"]
+        for gb in dlg.findChildren(QtWidgets.QGroupBox):
+            title = gb.title()
+            assert " & " not in title, (
+                f"Unescaped '&' mnemonic in QGroupBox title: {title!r}"
+            )
     finally:
         dlg.close()
 

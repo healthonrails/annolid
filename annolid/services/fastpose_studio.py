@@ -48,6 +48,7 @@ __all__ = [
     "FastPoseStudioReportRequest",
     "FastPoseStudioReportOutcome",
     "detect_fastpose_hardware_summary",
+    "generate_fastpose_demo_dataset",
     "inspect_fastpose_source",
     "inspect_fastpose_checkpoint",
     "discover_fastpose_models",
@@ -535,6 +536,70 @@ def _sample_native_hw(samples: Sequence[Any]) -> Optional[Tuple[int, int]]:
     return None
 
 
+def generate_fastpose_demo_dataset(
+    output_dir: str | Path,
+    *,
+    multi_animal: bool = False,
+    num_frames: int = 48,
+    image_size: Tuple[int, int] = (256, 256),
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Generate a synthetic pose dataset + matching demo `.mp4` video for quick end-to-end tutorials."""
+    import cv2
+
+    from annolid.pose.synthetic import (
+        SyntheticPoseDatasetSpec,
+        generate_synthetic_pose_dataset,
+    )
+
+    out_root = Path(output_dir).expanduser().resolve()
+    ds_dir = out_root / "dataset"
+    out_root.mkdir(parents=True, exist_ok=True)
+    art = generate_synthetic_pose_dataset(
+        ds_dir,
+        SyntheticPoseDatasetSpec(
+            num_frames=max(16, int(num_frames)),
+            image_size=(int(image_size[0]), int(image_size[1])),
+            min_animals=2 if multi_animal else 1,
+            max_animals=2 if multi_animal else 1,
+            negative_fraction=0.08,
+            allow_close_interaction=bool(multi_animal),
+            seed=int(seed),
+            dataset_name="demo_multi_mouse" if multi_animal else "demo_single_mouse",
+        ),
+    )
+
+    # Also stitch the last 16 rendered frames into a real .mp4 clip for Tab 2 video inference!
+    img_paths = sorted(ds_dir.glob("*.png"))
+    clip_frames = img_paths[-min(16, len(img_paths)) :]
+    video_path = out_root / "demo_clip.mp4"
+    if clip_frames:
+        first = cv2.imread(str(clip_frames[0]), cv2.IMREAD_COLOR)
+        if first is not None:
+            h, w = first.shape[:2]
+            writer = cv2.VideoWriter(
+                str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 20.0, (w, h)
+            )
+            try:
+                for p in clip_frames:
+                    bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
+                    if bgr is not None:
+                        writer.write(bgr)
+            finally:
+                writer.release()
+
+    return {
+        "output_dir": str(out_root),
+        "dataset_dir": str(ds_dir),
+        "video_path": str(video_path) if video_path.is_file() else None,
+        "pose_schema_path": str(art.pose_schema_path),
+        "num_frames": int(art.num_frames),
+        "num_negative_frames": int(art.num_negative_frames),
+        "multi_animal": bool(multi_animal),
+        "image_size": [int(image_size[0]), int(image_size[1])],
+    }
+
+
 def inspect_fastpose_source(
     source_path: str | Path,
     *,
@@ -715,22 +780,35 @@ def discover_fastpose_models(
     """Discover trained FastPose `.pt` / `.onnx` checkpoints under runs roots."""
     roots: List[Path] = []
     seen_roots: set[str] = set()
-    candidates_roots: List[str | Path] = [shared_runs_root(), *extra_roots]
+    candidates_roots: List[str | Path] = []
+    try:
+        candidates_roots.append(shared_runs_root())
+    except OSError:
+        pass
+    candidates_roots.extend(extra_roots)
     for root in candidates_roots:
         if not root:
             continue
-        rp = Path(root).expanduser().resolve()
+        try:
+            rp = Path(root).expanduser().resolve()
+            is_dir = rp.is_dir()
+        except OSError:
+            continue
         key = str(rp)
-        if rp.is_dir() and key not in seen_roots:
+        if is_dir and key not in seen_roots:
             seen_roots.add(key)
             roots.append(rp)
 
     found: List[Tuple[float, Path]] = []
     seen_files: set[str] = set()
     for root in roots:
-        # Look for FastPose train_summary.json or *.fastpose.json up to 3 levels deep.
+        # Look for FastPose train_summary.json or *.fastpose.json safely (skip unreadable dirs).
         for pattern in ("train_summary.json", "*.fastpose.json"):
-            for match in root.rglob(pattern):
+            try:
+                matches = list(root.rglob(pattern))
+            except OSError:
+                continue
+            for match in matches:
                 parent = match.parent
                 if pattern == "train_summary.json":
                     try:
@@ -1675,10 +1753,10 @@ def _render_benchmark_bar_svg(entries: Sequence[Mapping[str, Any]]) -> str:
         return ""
     max_fps = max(float(e.get("fps_b1") or 0.0) for e in rows) or 1.0
     row_h = 26
-    width = 660
+    width = 680
     height = 38 + len(rows) * row_h + 14
-    label_w = 240
-    bar_max_w = width - label_w - 110
+    label_w = 275
+    bar_max_w = width - label_w - 125
 
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
@@ -1691,14 +1769,17 @@ def _render_benchmark_bar_svg(entries: Sequence[Mapping[str, Any]]) -> str:
         y = 34 + i * row_h
         fps = float(e.get("fps_b1") or 0.0)
         bw = max(2.0, (fps / max_fps) * bar_max_w)
-        name = _html.escape(f"{e.get('model_name', '')} [{e.get('backend', '')}]")
-        color = "#0d9488" if "fastpose" in name.lower() else "#64748b"
+        raw_name = f"{e.get('model_name', '')} [{e.get('backend', '')}]"
+        if len(raw_name) > 42:
+            raw_name = raw_name[:41] + "…"
+        name = _html.escape(raw_name)
+        color = "#0d9488" if "fastpose" in raw_name.lower() else "#64748b"
         ap50 = e.get("oks_ap50")
         lbl_r = f"{fps:.1f} FPS" + (
             f" (AP50 {float(ap50):.2f})" if ap50 is not None else ""
         )
         parts.append(
-            f'<text x="{label_w - 8}" y="{y + 14}" text-anchor="end" font-size="10" fill="#334155">{name[:36]}</text>'
+            f'<text x="{label_w - 8}" y="{y + 14}" text-anchor="end" font-size="10" fill="#334155">{name}</text>'
             f'<rect x="{label_w}" y="{y + 2}" width="{bw:.1f}" height="16" rx="3" fill="{color}"/>'
             f'<text x="{label_w + bw + 6:.1f}" y="{y + 14}" font-size="10" fill="#0f172a">{lbl_r}</text>'
         )
