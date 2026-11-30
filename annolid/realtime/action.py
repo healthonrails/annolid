@@ -44,12 +44,18 @@ class ActionProcess:
         poll_timeout_ms: int = 100,
         action_bytes: Optional[Dict[str, bytes]] = None,
         context: Optional[zmq.Context] = None,
+        max_executed_history: int = 1000,
+        max_command_age_sec: Optional[float] = 10.0,
     ):
         self.command_address = command_address
         self.serial_port = serial_port
         self.baud_rate = int(baud_rate)
         self.dry_run = bool(dry_run)
         self.poll_timeout_ms = max(10, int(poll_timeout_ms))
+        self.max_executed_history = max(1, int(max_executed_history))
+        self.max_command_age_sec = (
+            float(max_command_age_sec) if max_command_age_sec is not None else None
+        )
         self.action_bytes: Dict[str, bytes] = {
             "trigger_reward_valve": b"A",
             **(dict(action_bytes) if action_bytes else {}),
@@ -62,7 +68,7 @@ class ActionProcess:
         self.executed_commands: list[Dict[str, Any]] = []
         self.running = True
 
-        self.command_map: Dict[str, Callable[[Dict[str, Any]], None]] = {
+        self.command_map: Dict[str, Callable[[Dict[str, Any]], Any]] = {
             "trigger_reward_valve": self._handle_trigger_reward,
         }
 
@@ -105,20 +111,45 @@ class ActionProcess:
         logger.info(f"ZMQ command receiver bound to {self.command_address}")
         return True
 
+    def _record_executed_command(self, command_msg: Dict[str, Any]) -> None:
+        self.executed_commands.append(dict(command_msg))
+        overflow = len(self.executed_commands) - self.max_executed_history
+        if overflow > 0:
+            del self.executed_commands[:overflow]
+
     def dispatch_command(self, command_msg: Dict[str, Any]) -> bool:
         """Dispatch a single decoded command dictionary."""
         if not isinstance(command_msg, dict):
             logger.warning("Ignoring non-dict action command payload.")
             return False
+        if self.max_command_age_sec is not None and "timestamp" in command_msg:
+            try:
+                cmd_ts = float(command_msg["timestamp"])
+                age = time.time() - cmd_ts
+                if age > self.max_command_age_sec:
+                    logger.warning(
+                        "Dropping stale action command '%s' (age=%.2fs > %.2fs).",
+                        command_msg.get("action"),
+                        age,
+                        self.max_command_age_sec,
+                    )
+                    return False
+            except (TypeError, ValueError):
+                pass
         action_name = str(command_msg.get("action") or "").strip()
         handler = self.command_map.get(action_name)
         if handler is not None:
-            handler(command_msg)
-            self.executed_commands.append(dict(command_msg))
+            result = handler(command_msg)
+            if result is False:
+                return False
+            self._record_executed_command(command_msg)
             return True
         if action_name in self.action_bytes:
-            self._write_hardware_bytes(self.action_bytes[action_name], action_name)
-            self.executed_commands.append(dict(command_msg))
+            if not self._write_hardware_bytes(
+                self.action_bytes[action_name], action_name
+            ):
+                return False
+            self._record_executed_command(command_msg)
             return True
         logger.warning(f"Received unknown command: '{action_name}'")
         return False
@@ -158,14 +189,14 @@ class ActionProcess:
         finally:
             self._cleanup()
 
-    def _write_hardware_bytes(self, payload: bytes, action_name: str) -> None:
+    def _write_hardware_bytes(self, payload: bytes, action_name: str) -> bool:
         if self.dry_run:
             logger.info(
                 "[dry-run] Would send command bytes %r for action: %s",
                 payload,
                 action_name,
             )
-            return
+            return True
         if self.hardware_device is None or not getattr(
             self.hardware_device, "is_open", True
         ):
@@ -173,18 +204,19 @@ class ActionProcess:
                 "Serial hardware device is not open; dropping action '%s'.",
                 action_name,
             )
-            return
+            return False
         logger.info(
             "Sending command bytes %r to hardware for action: %s",
             payload,
             action_name,
         )
         self.hardware_device.write(payload)
+        return True
 
-    def _handle_trigger_reward(self, command: Dict[str, Any]) -> None:
+    def _handle_trigger_reward(self, command: Dict[str, Any]) -> bool:
         """Translate 'trigger_reward_valve' into the configured serial byte sequence."""
         reward_byte = self.action_bytes.get("trigger_reward_valve", b"A")
-        self._write_hardware_bytes(reward_byte, str(command.get("action") or ""))
+        return self._write_hardware_bytes(reward_byte, str(command.get("action") or ""))
 
     def _cleanup(self) -> None:
         """Closes all open resources."""

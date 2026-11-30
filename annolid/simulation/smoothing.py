@@ -60,9 +60,13 @@ def smooth_pose_frames(
             kalman_measurement_noise=float(kalman_measurement_noise),
         )
         for label in labels:
+            prev_frame_idx: int | None = None
             for item in mutable:
                 if label not in item["points"]:
                     continue
+                curr_frame_idx = int(item["frame"].frame_index)
+                if prev_frame_idx is not None and curr_frame_idx != prev_frame_idx + 1:
+                    smoother.reset_label(label)
                 coord = item["points"][label]
                 score = float(item["scores"].get(label, 1.0))
                 item["points"][label] = smoother.smooth(
@@ -71,6 +75,7 @@ def smooth_pose_frames(
                     score=score,
                     mask_ok=True,
                 )
+                prev_frame_idx = curr_frame_idx
 
     return [
         replace(

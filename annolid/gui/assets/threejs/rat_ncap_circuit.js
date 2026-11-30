@@ -410,7 +410,7 @@ export function classifyQuadrupedGait(speedMps, phaseOffsetsRelFR, stanceFractio
   if (lrForeSync < 0.23 && lrHindSync < 0.25) return 'bound';
 
   const diagSync = 0.5 * (circDist(pHL, 0.0) + circDist(pHR, pFL));
-  if (lrForeSync >= 0.26 && diagSync < 0.24 && stanceFraction < 0.72) return 'trot';
+  if (lrForeSync >= 0.26 && diagSync < 0.18 && stanceFraction < 0.72) return 'trot';
   return 'walk';
 }
 

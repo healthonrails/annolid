@@ -538,18 +538,20 @@ class CameraSource:
         return candidates
 
     async def get_frame(self) -> Optional[Tuple[np.ndarray, Dict[str, Any]]]:
-        """Read frame from camera."""
-        if not self.cap or not self.cap.isOpened():
-            return None
-
+        """Read frame from camera safely serialized with disconnect/recover."""
+        should_recover = False
         try:
-            ret, frame = await asyncio.to_thread(self.cap.read)
-            if not ret or frame is None:
-                source = self.config.camera_index
-                if isinstance(source, str) and Path(source).is_file():
-                    logger.debug("Local video EOF reached, looping...")
-                    await asyncio.to_thread(self.cap.set, cv2.CAP_PROP_POS_FRAMES, 0)
-                    ret, frame = await asyncio.to_thread(self.cap.read)
+            async with self._lock:
+                cap = self.cap
+                if not cap or not cap.isOpened():
+                    return None
+                ret, frame = await asyncio.to_thread(cap.read)
+                if not ret or frame is None:
+                    source = self.config.camera_index
+                    if isinstance(source, str) and Path(source).is_file():
+                        logger.debug("Local video EOF reached, looping...")
+                        await asyncio.to_thread(cap.set, cv2.CAP_PROP_POS_FRAMES, 0)
+                        ret, frame = await asyncio.to_thread(cap.read)
 
             if ret and frame is not None:
                 self._consecutive_read_failures = 0
@@ -561,14 +563,16 @@ class CameraSource:
             self._consecutive_read_failures += 1
             if self._is_network_stream_source(self.config.camera_index):
                 if self._consecutive_read_failures >= 3:
-                    await self.recover_connection()
-            return None
+                    should_recover = True
         except Exception as e:
             logger.error(f"Frame read error: {e}")
             self._consecutive_read_failures += 1
             if self._is_network_stream_source(self.config.camera_index):
-                await self.recover_connection()
-            return None
+                should_recover = True
+
+        if should_recover:
+            await self.recover_connection()
+        return None
 
     async def recover_connection(self, *, force: bool = False) -> bool:
         """Attempt to recover an unstable network stream capture in-place."""
@@ -609,7 +613,7 @@ class CameraSource:
                 self.last_error = str(exc)
                 return False
 
-    async def disconnect(self) -> None:
+    async def disconnect(self, *, reset_backoff: bool = True) -> None:
         """Release camera resources."""
         async with self._lock:
             if self.cap:
@@ -617,8 +621,9 @@ class CameraSource:
                 self.cap = None
                 logger.info("Camera released")
         self._consecutive_read_failures = 0
-        self._stream_reconnect_attempts = 0
-        self._next_stream_reconnect_time = 0.0
+        if reset_backoff:
+            self._stream_reconnect_attempts = 0
+            self._next_stream_reconnect_time = 0.0
 
 
 class SourceState(Enum):
@@ -656,7 +661,7 @@ class HybridVideoSource:
         self._next_local_reconnect_time = 0.0
         self._prefer_local_only = self._is_explicit_local_source(config.camera_index)
         self._state_lock = asyncio.Lock()
-        self._status_events: deque = deque()
+        self._status_events: deque = deque(maxlen=256)
 
     def _emit_status(self, event: str, **payload: Any) -> None:
         sanitized_payload = dict(payload)
@@ -867,7 +872,10 @@ class HybridVideoSource:
                 misses,
             )
             self._consecutive_local_misses = 0
-            await self.local.disconnect()
+            try:
+                await self.local.disconnect(reset_backoff=False)
+            except TypeError:
+                await self.local.disconnect()
             async with self._state_lock:
                 self.state = SourceState.DISCONNECTED
 

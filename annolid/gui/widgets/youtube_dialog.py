@@ -1,15 +1,75 @@
 from __future__ import annotations
 
+import contextlib
 import importlib
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
-from qtpy import QtCore, QtWidgets
+from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.gui.cursor_utils import set_widget_busy_cursor
+from annolid.gui.qt_threads import configure_worker_thread_stack
 from annolid.data.videos import download_youtube_video
+
+_RETIRING_YOUTUBE_WORKERS: List[QtCore.QThread] = []
+
+
+class _YouTubeDownloadWorker(QtCore.QThread):
+    """Background worker for optional yt-dlp installation and YouTube download."""
+
+    status_changed = QtCore.Signal(str)
+    succeeded = QtCore.Signal(object)  # Path
+    failed = QtCore.Signal(str)
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        install_yt_dlp: bool = False,
+        parent: Optional[QtCore.QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        configure_worker_thread_stack(self)
+        self._url = str(url)
+        self._install_yt_dlp = bool(install_yt_dlp)
+
+    def run(self) -> None:
+        try:
+            if self._install_yt_dlp:
+                if getattr(sys, "frozen", False):
+                    raise RuntimeError(
+                        "Cannot auto-install 'yt-dlp' inside a frozen desktop bundle. "
+                        "Install yt-dlp in a Python environment or download the video externally."
+                    )
+                python_executable = sys.executable or "python"
+                self.status_changed.emit("Installing yt-dlp...")
+                try:
+                    subprocess.check_call(
+                        [python_executable, "-m", "pip", "install", "yt-dlp"],
+                        timeout=300,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError("Timed out while installing yt-dlp.") from exc
+                except subprocess.CalledProcessError as exc:
+                    raise RuntimeError(
+                        f"Failed to install yt-dlp (pip exit code {exc.returncode})."
+                    ) from exc
+
+                importlib.invalidate_caches()
+                try:
+                    importlib.import_module("yt_dlp")
+                except ImportError as exc:  # pragma: no cover - defensive path
+                    raise RuntimeError(
+                        "yt-dlp installation completed but the module is unavailable."
+                    ) from exc
+
+            self.status_changed.emit("Downloading YouTube video...")
+            downloaded_path = download_youtube_video(self._url)
+            self.succeeded.emit(downloaded_path)
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 class YouTubeVideoDialog(QtWidgets.QDialog):
@@ -24,6 +84,7 @@ class YouTubeVideoDialog(QtWidgets.QDialog):
         self.resize(500, 160)
 
         self.downloaded_path = None
+        self._worker: Optional[_YouTubeDownloadWorker] = None
 
         self._description_label = QtWidgets.QLabel(
             self.tr(
@@ -71,13 +132,21 @@ class YouTubeVideoDialog(QtWidgets.QDialog):
         self.status_label.setStyleSheet(f"color: {color};")
         self.status_label.setText(message)
 
-    def _ensure_yt_dlp_installed(self) -> None:
-        """Ensure the `yt-dlp` dependency is available."""
+    def _check_yt_dlp_install_needed(self) -> bool:
+        """Return True if yt-dlp needs installation after user consent; raise if declined."""
         try:
             importlib.import_module("yt_dlp")
-            return
+            return False
         except ImportError:
             pass
+
+        if getattr(sys, "frozen", False):
+            raise RuntimeError(
+                self.tr(
+                    "The 'yt-dlp' package is required for YouTube downloads and cannot be "
+                    "installed automatically inside a packaged desktop bundle."
+                )
+            )
 
         answer = QtWidgets.QMessageBox.question(
             self,
@@ -93,30 +162,14 @@ class YouTubeVideoDialog(QtWidgets.QDialog):
             raise RuntimeError(
                 self.tr("YouTube download cancelled because 'yt-dlp' is not installed.")
             )
-
-        python_executable = sys.executable or "python"
-        self._set_status(self.tr("Installing yt-dlp..."))
-        set_widget_busy_cursor(self, True)
-        try:
-            subprocess.check_call([python_executable, "-m", "pip", "install", "yt-dlp"])
-        except subprocess.CalledProcessError as exc:
-            raise RuntimeError(
-                self.tr("Failed to install yt-dlp (pip exit code %d).") % exc.returncode
-            ) from exc
-        finally:
-            set_widget_busy_cursor(self, False)
-
-        importlib.invalidate_caches()
-        try:
-            importlib.import_module("yt_dlp")
-        except ImportError as exc:  # pragma: no cover - defensive path
-            raise RuntimeError(
-                self.tr("yt-dlp installation completed but the module is unavailable.")
-            ) from exc
+        return True
 
     @QtCore.Slot()
     def _handle_download(self) -> None:
-        """Trigger download of the specified YouTube URL."""
+        """Trigger asynchronous download of the specified YouTube URL."""
+        if self._worker is not None and self._worker.isRunning():
+            return
+
         url = self.url_edit.text().strip()
         if not url:
             QtWidgets.QMessageBox.warning(
@@ -127,11 +180,8 @@ class YouTubeVideoDialog(QtWidgets.QDialog):
             self.url_edit.setFocus()
             return
 
-        if self.ok_button is not None:
-            self.ok_button.setEnabled(False)
-
         try:
-            self._ensure_yt_dlp_installed()
+            install_yt_dlp = self._check_yt_dlp_install_needed()
         except RuntimeError as exc:
             self._set_status(str(exc), error=True)
             QtWidgets.QMessageBox.critical(
@@ -139,32 +189,29 @@ class YouTubeVideoDialog(QtWidgets.QDialog):
                 self.tr("YouTube Download"),
                 str(exc),
             )
-            if self.ok_button is not None:
-                self.ok_button.setEnabled(True)
             return
 
-        self._set_status(self.tr("Downloading YouTube video..."))
-
-        downloaded_path: Optional[Path] = None
+        if self.ok_button is not None:
+            self.ok_button.setEnabled(False)
+        self.url_edit.setEnabled(False)
+        self._set_status(
+            self.tr("Installing yt-dlp...")
+            if install_yt_dlp
+            else self.tr("Downloading YouTube video...")
+        )
         set_widget_busy_cursor(self, True)
-        try:
-            downloaded_path = download_youtube_video(url)
-        except Exception as exc:  # pragma: no cover - pass error upstream to UI
-            self._set_status(str(exc), error=True)
-            QtWidgets.QMessageBox.critical(
-                self,
-                self.tr("YouTube Download"),
-                self.tr("Failed to download the video:\n%s") % exc,
-            )
-        finally:
-            set_widget_busy_cursor(self, False)
-            if self.ok_button is not None:
-                self.ok_button.setEnabled(True)
 
-        if not downloaded_path:
-            return
+        worker = _YouTubeDownloadWorker(url, install_yt_dlp=install_yt_dlp, parent=self)
+        self._worker = worker
+        worker.status_changed.connect(lambda msg: self._set_status(msg))
+        worker.succeeded.connect(self._on_download_succeeded)
+        worker.failed.connect(self._on_download_failed)
+        worker.finished.connect(self._on_worker_finished)
+        worker.start()
 
-        if not downloaded_path.exists():
+    def _on_download_succeeded(self, downloaded_path: object) -> None:
+        path = Path(downloaded_path) if downloaded_path else None
+        if path is None or not path.exists():
             self._set_status(
                 self.tr("Download completed but the video file is missing."), error=True
             )
@@ -174,7 +221,48 @@ class YouTubeVideoDialog(QtWidgets.QDialog):
                 self.tr("Download completed but the video file is missing."),
             )
             return
-
-        self.downloaded_path = downloaded_path
+        self.downloaded_path = path
         self._set_status(self.tr("Download complete."))
         self.accept()
+
+    def _on_download_failed(self, error_text: str) -> None:
+        self._set_status(error_text, error=True)
+        QtWidgets.QMessageBox.critical(
+            self,
+            self.tr("YouTube Download"),
+            self.tr("Failed to download the video:\n%s") % error_text,
+        )
+
+    def _on_worker_finished(self) -> None:
+        set_widget_busy_cursor(self, False)
+        if self.ok_button is not None:
+            self.ok_button.setEnabled(True)
+        self.url_edit.setEnabled(True)
+        if self._worker is not None:
+            self._worker.deleteLater()
+            self._worker = None
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
+        worker = self._worker
+        self._worker = None
+        if worker is not None:
+            for sig_name in ("status_changed", "succeeded", "failed", "finished"):
+                sig = getattr(worker, sig_name, None)
+                if sig is not None:
+                    with contextlib.suppress(Exception):
+                        sig.disconnect()
+            if worker.isRunning():
+                if not worker.wait(1000):
+                    worker.setParent(None)
+                    _RETIRING_YOUTUBE_WORKERS.append(worker)
+
+                    def _drop(w: QtCore.QThread = worker) -> None:
+                        with contextlib.suppress(ValueError):
+                            _RETIRING_YOUTUBE_WORKERS.remove(w)
+                        with contextlib.suppress(Exception):
+                            w.deleteLater()
+
+                    with contextlib.suppress(Exception):
+                        worker.finished.connect(_drop)
+        set_widget_busy_cursor(self, False)
+        super().closeEvent(event)

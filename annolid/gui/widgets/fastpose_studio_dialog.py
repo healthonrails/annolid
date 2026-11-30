@@ -19,6 +19,7 @@ Tabs:
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 import threading
 from typing import Any, Callable, Dict, List, Optional
@@ -1761,9 +1762,35 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         QtGui.QDesktopServices.openUrl(url)
 
     def shutdown_workers(self, timeout_ms: int = 3000) -> None:
-        if self._active_worker is not None and self._active_worker.isRunning():
-            self._active_worker.request_cancel()
-            self._active_worker.wait(timeout_ms)
+        worker = self._active_worker
+        self._active_worker = None
+        if worker is None:
+            return
+        for sig, slot in (
+            (worker.progressUpdated, self._on_worker_progress),
+            (worker.finishedResult, self._on_worker_finished),
+            (worker.failed, self._on_worker_failed),
+            (worker.finished, self._on_worker_cleanup),
+        ):
+            with contextlib.suppress(Exception):
+                sig.disconnect(slot)
+        if worker.isRunning():
+            worker.request_cancel()
+            if not worker.wait(timeout_ms):
+                worker.setParent(None)
+                _RETIRING_FASTPOSE_WORKERS.append(worker)
+
+                def _drop(w: QtCore.QThread = worker) -> None:
+                    with contextlib.suppress(ValueError):
+                        _RETIRING_FASTPOSE_WORKERS.remove(w)
+                    with contextlib.suppress(Exception):
+                        w.deleteLater()
+
+                with contextlib.suppress(Exception):
+                    worker.finished.connect(_drop)
+
+
+_RETIRING_FASTPOSE_WORKERS: List[QtCore.QThread] = []
 
 
 class FastPoseStudioDialog(QtWidgets.QDialog):

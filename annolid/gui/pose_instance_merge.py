@@ -18,7 +18,6 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
 from annolid.annotation.keypoint_visibility import (
-    KeypointVisibility,
     keypoint_visibility_from_shape_object,
 )
 from annolid.annotation.pose_schema import PoseSchema
@@ -219,14 +218,20 @@ def group_pose_instance_shapes(
     shapes: Sequence[Any],
     *,
     pose_schema: PoseSchema | None = None,
+    candidate_labels: Iterable[str] | None = None,
 ) -> list[PoseInstanceGroup]:
     """Group point shapes on a frame into ordered pose instances."""
-    candidate_labels = {
+    resolved_candidates = {
         str(getattr(s, "label", "") or "").strip()
         for s in shapes
         if str(getattr(s, "shape_type", "") or "").lower() != "point"
     }
-    candidate_labels.discard("")
+    if candidate_labels is not None:
+        for lbl in candidate_labels:
+            text = str(lbl or "").strip()
+            if text:
+                resolved_candidates.add(text)
+    resolved_candidates.discard("")
     known_kps_lower = _known_keypoints_lower(pose_schema)
 
     ordered_keys: list[tuple[str, str | None]] = []
@@ -237,7 +242,7 @@ def group_pose_instance_shapes(
 
     for shape in shapes:
         resolved = _resolve_point_shape(
-            shape, candidate_labels, known_kps_lower, pose_schema
+            shape, resolved_candidates, known_kps_lower, pose_schema
         )
         if resolved is None:
             continue
@@ -294,6 +299,7 @@ def _retarget_shape_to_survivor(
         cloned.label = keypoint_label
     cloned.group_id = survivor_group_id
 
+    updated_any_meta = False
     for attr in ("flags", "other_data"):
         container = getattr(cloned, attr, None)
         if isinstance(container, dict):
@@ -301,7 +307,27 @@ def _retarget_shape_to_survivor(
             for key in ("instance_label", "parent_instance", "instance_name"):
                 if key in updated:
                     updated[key] = survivor_inst_label
+                    updated_any_meta = True
             setattr(cloned, attr, updated)
+
+    if (
+        not delimiter
+        and survivor_group_id in (None, "")
+        and survivor_inst_label
+        and survivor_inst_label != "object"
+        and not updated_any_meta
+    ):
+        other_data = getattr(cloned, "other_data", None)
+        if isinstance(other_data, dict):
+            updated = dict(other_data)
+            updated["instance_label"] = survivor_inst_label
+            setattr(cloned, "other_data", updated)
+        else:
+            flags = getattr(cloned, "flags", None)
+            if isinstance(flags, dict):
+                updated = dict(flags)
+                updated["instance_label"] = survivor_inst_label
+                setattr(cloned, "flags", updated)
 
     # Copy visual styling from reference survivor when available.
     if reference_survivor is not None:
@@ -392,9 +418,7 @@ def merge_pose_instance_shapes(
         should_adopt = False
         if existing is None:
             should_adopt = True
-        elif existing[1] == int(KeypointVisibility.OCCLUDED) and donor_vis == int(
-            KeypointVisibility.VISIBLE
-        ):
+        elif donor_vis > existing[1]:
             should_adopt = True
             replaced_survivor_ids.add(id(existing[0]))
 

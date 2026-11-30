@@ -427,8 +427,8 @@ class SelectVideosPage(QtWidgets.QWizardPage):
         self.input_stack.setCurrentIndex(idx)
         self.completeChanged.emit()
 
-    def _toggle_segment_options(self, state: int) -> None:
-        self.segment_container.setVisible(state != Qt.Checked)
+    def _toggle_segment_options(self, _state: int = 0) -> None:
+        self.segment_container.setVisible(not self.full_video_check.isChecked())
 
     def _browse_single_video(self) -> None:
         path, _ = QtWidgets.QFileDialog.getOpenFileName(

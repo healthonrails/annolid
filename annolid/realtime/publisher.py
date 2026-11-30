@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from typing import Any, Dict, Optional
 
 import cv2
@@ -33,6 +34,7 @@ class DetectionPublisher:
         with contextlib.suppress(Exception):
             self.socket.setsockopt(zmq.SNDHWM, max(4, int(sndhwm)))
         self._bound = False
+        self._send_lock = asyncio.Lock()
 
     async def bind(self) -> None:
         """Bind the publisher to the address with retries."""
@@ -42,7 +44,8 @@ class DetectionPublisher:
         last_exc = None
         for attempt in range(3):
             try:
-                await asyncio.to_thread(self.socket.bind, self.address)
+                # libzmq sockets are not thread-safe; bind directly on the event-loop thread.
+                self.socket.bind(self.address)
                 self._bound = True
                 logger.info(f"Detection publisher bound to {self.address}")
                 return
@@ -58,6 +61,17 @@ class DetectionPublisher:
         if last_exc:
             raise last_exc
 
+    async def _send_topic_json(self, topic: str, payload: Dict[str, Any]) -> None:
+        async with self._send_lock:
+            if self.socket is None:
+                return
+            if hasattr(self.socket, "send_multipart"):
+                encoded = json.dumps(payload).encode("utf-8")
+                await self.socket.send_multipart([topic.encode("utf-8"), encoded])
+            else:
+                await self.socket.send_string(topic, flags=zmq.SNDMORE)
+                await self.socket.send_json(payload)
+
     async def publish_detection(self, detection: DetectionResult) -> None:
         """Publish a detection result."""
         if self.socket is None:
@@ -67,8 +81,7 @@ class DetectionPublisher:
             metadata = dict(payload.get("metadata") or {})
             metadata.setdefault("camera_id", self.camera_id)
             payload["metadata"] = metadata
-            await self.socket.send_string("detections", flags=zmq.SNDMORE)
-            await self.socket.send_json(payload)
+            await self._send_topic_json("detections", payload)
         except Exception as e:
             logger.error(f"Failed to publish detection: {e}")
 
@@ -79,8 +92,7 @@ class DetectionPublisher:
         try:
             payload = dict(status or {})
             payload.setdefault("camera_id", self.camera_id)
-            await self.socket.send_string("status", flags=zmq.SNDMORE)
-            await self.socket.send_json(payload)
+            await self._send_topic_json("status", payload)
         except Exception as e:
             logger.error(f"Failed to publish status: {e}")
 
@@ -126,9 +138,18 @@ class DetectionPublisher:
             else:
                 payload_metadata["skip_frame"] = True
 
-            await self.socket.send_string("frames", flags=zmq.SNDMORE)
-            await self.socket.send_json(payload_metadata, flags=zmq.SNDMORE)
-            await self.socket.send(buffer_bytes)
+            async with self._send_lock:
+                if self.socket is None:
+                    return
+                if hasattr(self.socket, "send_multipart"):
+                    meta_bytes = json.dumps(payload_metadata).encode("utf-8")
+                    await self.socket.send_multipart(
+                        [b"frames", meta_bytes, buffer_bytes]
+                    )
+                else:
+                    await self.socket.send_string("frames", flags=zmq.SNDMORE)
+                    await self.socket.send_json(payload_metadata, flags=zmq.SNDMORE)
+                    await self.socket.send(buffer_bytes)
         except Exception as e:
             logger.error(f"Failed to publish frame: {e}")
 

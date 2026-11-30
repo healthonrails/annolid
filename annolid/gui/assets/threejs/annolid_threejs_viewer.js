@@ -5447,6 +5447,7 @@ async function boot() {
         environment: payload.environment || null,
       });
       const shouldReloadMesh = nextMeshKey !== simulationMeshKey;
+      stopSimulationPlayback();
       const shouldReloadEnvironment = nextEnvironmentKey !== simulationEnvironmentKey;
       if (shouldReloadEnvironment) {
         clearGroupAndDispose(simulationEnvironmentRoot);
@@ -5454,6 +5455,9 @@ async function boot() {
       }
       if (shouldReloadMesh) {
         simulationRatLoadSeq += 1;
+        if (simulationRatModel && typeof simulationRatModel.dispose === "function") {
+          simulationRatModel.dispose();
+        }
         simulationRatModel = null;
         simulationRatPrevRootPos = null;
         simulationRatTrailCache = new Map();
@@ -5552,7 +5556,12 @@ async function boot() {
             worldScale,
           }))
           .then((ratModel) => {
-            if (reqSeq !== simulationRatLoadSeq) return;
+            if (reqSeq !== simulationRatLoadSeq) {
+              if (ratModel && typeof ratModel.dispose === "function") {
+                ratModel.dispose();
+              }
+              return;
+            }
             simulationRatModel = ratModel;
             if (simulationRatCoat && ratModel.coatId !== simulationRatCoat) {
               ratModel.setCoat(simulationRatCoat);
@@ -6245,12 +6254,12 @@ async function boot() {
         img.src = `data:image/jpeg;base64,${base64Frame}`;
       }
 
-      // 2. Update Poses and Hands
-      clearGroupAndDispose(poseKeypoints);
+      // 2. Update Poses and Hands (keep shared overlay geometries & cached materials alive)
+      poseKeypoints.clear();
       clearGroupAndDispose(poseSkeleton);
       clearGroupAndDispose(behaviorLabels);
       clearGroupAndDispose(irisGroup);
-      clearGroupAndDispose(handGroup);
+      handGroup.clear();
 
       if (Array.isArray(detections) && detections.length > 0) {
         detections.forEach((det, detIdx) => {
@@ -6387,35 +6396,40 @@ async function boot() {
 
               // Draw hand landmarks
               const mat = getCachedBasicMaterial(color, 0.7);
+              const pinchMat = getCachedBasicMaterial(color, 1.0);
+              const landmarks = Array.isArray(hand.landmarks) ? hand.landmarks : [];
 
-              hand.landmarks.forEach((kp, idx) => {
+              landmarks.forEach((kp, idx) => {
                 // Only draw tips for less clutter
                 if (idx % 4 !== 0 && idx !== 0) return;
 
                 const x = (kp[0] - 0.5) * (aspect * 10);
                 const y = -(kp[1] - 0.5) * 10;
-                const mesh = new THREE.Mesh(handSphereGeometry, mat);
+                const isPinchTip = isPinching && (idx === 4 || idx === 8);
+                const mesh = new THREE.Mesh(
+                  handSphereGeometry,
+                  isPinchTip ? pinchMat : mat
+                );
                 mesh.position.set(x, y, overlayZ + 0.01);
-                handGroup.add(mesh);
-
-                // Pinch visual
-                if (isPinching && (idx === 4 || idx === 8)) {
+                if (isPinchTip) {
                   mesh.scale.set(1.5, 1.5, 1.5);
-                  mesh.material.opacity = 1.0;
                 }
+                handGroup.add(mesh);
               });
 
               // Track pinches for interaction
-              const p4 = hand.landmarks[4];
-              const p8 = hand.landmarks[8];
-              const pinchCenter = [
-                (p4[0] + p8[0]) / 2,
-                (p4[1] + p8[1]) / 2
-              ];
+              if (landmarks.length > 8 && landmarks[4] && landmarks[8]) {
+                const p4 = landmarks[4];
+                const p8 = landmarks[8];
+                const pinchCenter = [
+                  (p4[0] + p8[0]) / 2,
+                  (p4[1] + p8[1]) / 2
+                ];
 
-              if (isPinching) {
-                if (hand.label === "Left") leftPinch = pinchCenter;
-                else rightPinch = pinchCenter;
+                if (isPinching) {
+                  if (hand.label === "Left") leftPinch = pinchCenter;
+                  else rightPinch = pinchCenter;
+                }
               }
             });
 
@@ -6437,7 +6451,8 @@ async function boot() {
                 if (window.__prevHandDist !== undefined) {
                   const delta = dist - window.__prevHandDist;
                   const zoomSpeed = 15;
-                  camera.position.multiplyScalar(1 - delta * zoomSpeed);
+                  const zoomFactor = Math.max(0.2, Math.min(2.5, 1 - delta * zoomSpeed));
+                  camera.position.multiplyScalar(zoomFactor);
                 }
                 window.__prevHandDist = dist;
                 window.__prevLeftPinch = null;
@@ -6629,6 +6644,7 @@ async function boot() {
 
     const disposeViewer = () => {
       stopVolumeSlicePlayback();
+      stopSimulationPlayback();
       stopMoveDrag();
       hideAtlasRegionTooltip();
       canvas.removeEventListener("pointerdown", startMoveDrag);
@@ -6649,6 +6665,15 @@ async function boot() {
       }
       controls.enabled = false;
       controls.dispose();
+      if (simulationRatModel) {
+        if (typeof simulationRatModel.dispose === "function") {
+          simulationRatModel.dispose();
+        }
+        simulationRatModel = null;
+      }
+      clearGroupAndDispose(simulationRatRoot);
+      clearGroupAndDispose(simulationVolumeRoot);
+      clearGroupAndDispose(atlasMeshRoot);
       clearGroupAndDispose(poseKeypoints);
       clearGroupAndDispose(poseSkeleton);
       clearGroupAndDispose(behaviorLabels);

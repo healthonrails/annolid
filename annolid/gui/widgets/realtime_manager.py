@@ -28,9 +28,8 @@ except ModuleNotFoundError:  # pragma: no cover - optional dependency guard
             )
 
 
-from annolid.core.agent.config import load_config
-from annolid.core.agent.tools.google_auth import GoogleOAuthHelper
-from annolid.core.agent.tools.google_drive import GoogleDriveTool
+from annolid.infrastructure.agent_config import load_agent_config as load_config
+from annolid.services.realtime_cloud import GoogleDriveTool, GoogleOAuthHelper
 from annolid.gui.realtime_launch import (
     _normalize_rtsp_source,
     parse_camera_source,
@@ -77,6 +76,7 @@ class RealtimeManager(QtCore.QObject):
         self.destroyed.connect(self._mark_disposed)
         self.realtime_perception_worker = None
         self.realtime_subscriber_worker = None
+        self._retiring_workers: List[Any] = []
         self._multi_camera_workers: Dict[str, Dict[str, Any]] = {}
         self._active_display_camera_id = ""
         self.realtime_running = False
@@ -95,6 +95,7 @@ class RealtimeManager(QtCore.QObject):
 
         # Blink classifier (delegated to pure-NumPy helper while keeping legacy attributes)
         self._blink_classifier = EyeBlinkClassifier()
+        self._blink_classifiers: Dict[str, EyeBlinkClassifier] = {}
         self._classify_eye_blinks = False
         self._blink_ear_threshold = 0.21
         self._blink_min_consecutive_frames = 2
@@ -138,6 +139,7 @@ class RealtimeManager(QtCore.QObject):
         self._gdrive_upload_finished.connect(self._on_gdrive_upload_finished)
         self._source_probe_finished.connect(self._on_source_probe_finished)
         self._auth_check_in_flight = False
+        self._auth_login_in_flight = False
 
         # Dock + control widget
         self.realtime_control_dock = QtWidgets.QDockWidget(
@@ -345,7 +347,95 @@ class RealtimeManager(QtCore.QObject):
         self.window.statusBar().showMessage(summary)
 
     # ------------------------------------------------------------------ Start/Stop
+    def _retire_worker(self, worker: Any) -> None:
+        """Keep a still-running QThread alive until its finished signal fires."""
+        if worker is None:
+            return
+        is_running = getattr(worker, "isRunning", None)
+        if callable(is_running):
+            try:
+                if not is_running():
+                    return
+            except Exception:
+                return
+        else:
+            return
+
+        if not hasattr(self, "_retiring_workers") or self._retiring_workers is None:
+            self._retiring_workers = []
+        if worker in self._retiring_workers:
+            return
+
+        for sig_name, slot in (
+            ("frame_received", self._on_realtime_frame),
+            ("status_received", self._on_realtime_status),
+            ("error", self._on_realtime_error),
+            ("stopped", self._on_realtime_stopped),
+        ):
+            sig = getattr(worker, sig_name, None)
+            if sig is not None:
+                with contextlib.suppress(Exception):
+                    sig.disconnect(slot)
+
+        self._retiring_workers.append(worker)
+
+        def _cleanup_retired(w=worker) -> None:
+            with contextlib.suppress(ValueError):
+                self._retiring_workers.remove(w)
+            delete_later = getattr(w, "deleteLater", None)
+            if callable(delete_later):
+                with contextlib.suppress(Exception):
+                    delete_later()
+
+        finished_sig = getattr(worker, "finished", None)
+        if finished_sig is not None:
+            with contextlib.suppress(Exception):
+                finished_sig.connect(_cleanup_retired)
+
+    def _open_realtime_ndjson_log(self, extras: Dict[str, Any]) -> str:
+        """Open the session NDJSON log if enabled and return status suffix."""
+        if not self.realtime_log_enabled:
+            return ""
+        try:
+            log_path = self._prepare_realtime_log_path(
+                str((extras or {}).get("log_path", "") or "")
+            )
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            self.realtime_log_fp = open(log_path, "a", encoding="utf-8")
+            self.realtime_log_path = log_path
+            logger.info("Realtime detections will be logged to %s", log_path)
+            return f" (logging to {log_path})"
+        except Exception as exc:
+            logger.error("Failed to open realtime NDJSON log: %s", exc, exc_info=True)
+            self.realtime_log_fp = None
+            self.realtime_log_path = None
+            self.realtime_log_enabled = False
+            return self.window.tr(" (logging disabled)")
+
+    def _close_session_logs(self) -> None:
+        bot_fp = getattr(self, "_bot_event_log_fp", None)
+        if bot_fp:
+            with contextlib.suppress(Exception):
+                bot_fp.flush()
+                bot_fp.close()
+            self._bot_event_log_fp = None
+            self._bot_event_log_path = None
+        rt_fp = getattr(self, "realtime_log_fp", None)
+        if rt_fp:
+            with contextlib.suppress(Exception):
+                rt_fp.flush()
+                rt_fp.close()
+            self.realtime_log_fp = None
+            self.realtime_log_path = None
+        self._realtime_log_last_flush_ts = 0.0
+
     def _reap_finished_workers(self) -> None:
+        if hasattr(self, "_retiring_workers") and self._retiring_workers:
+            self._retiring_workers = [
+                w
+                for w in self._retiring_workers
+                if not (callable(getattr(w, "isFinished", None)) and w.isFinished())
+            ]
         if (
             self.realtime_perception_worker is not None
             and self.realtime_perception_worker.isFinished()
@@ -487,6 +577,7 @@ class RealtimeManager(QtCore.QObject):
             ear_threshold=ear_threshold,
             min_consecutive_frames=min_frames,
         )
+        self._blink_classifiers = {}
         self._classify_eye_blinks = self._blink_classifier.enabled
         self._blink_ear_threshold = self._blink_classifier.ear_threshold
         self._blink_min_consecutive_frames = (
@@ -608,22 +699,7 @@ class RealtimeManager(QtCore.QObject):
                 % realtime_config.model_base_name
             )
 
-        if self.realtime_log_enabled:
-            try:
-                log_path = self._prepare_realtime_log_path(extras.get("log_path", ""))
-                log_path.parent.mkdir(parents=True, exist_ok=True)
-                self.realtime_log_fp = open(log_path, "a", encoding="utf-8")
-                self.realtime_log_path = log_path
-                logger.info("Realtime detections will be logged to %s", log_path)
-                status_message += f" (logging to {log_path})"
-            except Exception as exc:
-                logger.error(
-                    "Failed to open realtime NDJSON log: %s", exc, exc_info=True
-                )
-                self.realtime_log_fp = None
-                self.realtime_log_path = None
-                self.realtime_log_enabled = False
-                status_message += self.window.tr(" (logging disabled)")
+        status_message += self._open_realtime_ndjson_log(extras)
 
         self.window.statusBar().showMessage(status_message)
         self._set_widget_state("starting", status_message)
@@ -688,6 +764,7 @@ class RealtimeManager(QtCore.QObject):
         self._realtime_shapes = []
         self._realtime_connect_address = None
         self._configure_session_options(first_cfg, first_extras or {})
+        log_suffix = self._open_realtime_ndjson_log(first_extras or {})
 
         started_sessions: List[Dict[str, Any]] = []
         try:
@@ -710,8 +787,9 @@ class RealtimeManager(QtCore.QObject):
                 subscriber_worker = RealtimeSubscriberWorker(subscriber_address)
                 perception_worker.error.connect(self._on_realtime_error)
                 perception_worker.stopped.connect(
-                    lambda camera_id=camera_id: self._on_multi_camera_worker_stopped(
-                        camera_id
+                    lambda camera_id=camera_id,
+                    pw=perception_worker: self._on_multi_camera_worker_stopped(
+                        camera_id, pw
                     )
                 )
                 subscriber_worker.frame_received.connect(self._on_realtime_frame)
@@ -731,14 +809,21 @@ class RealtimeManager(QtCore.QObject):
                 session["subscriber"].start()
         except Exception:
             for session in started_sessions:
-                with contextlib.suppress(Exception):
-                    session["subscriber"].stop()
-                    session["subscriber"].wait(500)
-                with contextlib.suppress(Exception):
-                    session["perception"].request_stop()
-                    session["perception"].wait(1000)
+                sub = session.get("subscriber")
+                if sub is not None:
+                    with contextlib.suppress(Exception):
+                        sub.stop()
+                        if not sub.wait(500):
+                            self._retire_worker(sub)
+                perc = session.get("perception")
+                if perc is not None:
+                    with contextlib.suppress(Exception):
+                        perc.request_stop()
+                        if not perc.wait(1000):
+                            self._retire_worker(perc)
             self._multi_camera_workers.clear()
             self.realtime_running = False
+            self._close_session_logs()
             raise
 
         self._activate_realtime_viewer(
@@ -757,9 +842,10 @@ class RealtimeManager(QtCore.QObject):
             f"{getattr(cfg, 'camera_id', 'camera')}: {redact_stream_url_credentials(cfg.camera_index)}"
             for cfg, _extras in sessions
         )
-        message = self.window.tr(
-            "Realtime multi-camera inference started: %d cameras"
-        ) % len(sessions)
+        message = (
+            self.window.tr("Realtime multi-camera inference started: %d cameras")
+            % len(sessions)
+        ) + log_suffix
         self.window.statusBar().showMessage(message)
         self._set_widget_state("starting", message)
 
@@ -799,8 +885,15 @@ class RealtimeManager(QtCore.QObject):
             logger.warning(
                 "Realtime worker did not finish before watchdog timeout; unlocking UI controls."
             )
+            self._retire_worker(worker)
+            self.realtime_perception_worker = None
+            self._close_session_logs()
             self._stopping = False
             self.realtime_running = False
+            canvas = getattr(self.window, "canvas", None)
+            if canvas is not None and hasattr(canvas, "setRealtimeShapes"):
+                canvas.setRealtimeShapes([])
+            self._realtime_shapes = []
             self.realtime_control_widget.set_running(False)
             self._set_widget_state(
                 "error",
@@ -865,18 +958,25 @@ class RealtimeManager(QtCore.QObject):
                 with contextlib.suppress(Exception):
                     worker.request_stop()
 
+        deadline = time.monotonic() + 2.0
         for camera_id, session in list(self._multi_camera_workers.items()):
             subscriber = session.get("subscriber")
             if subscriber is not None:
+                remaining_ms = max(50, int((deadline - time.monotonic()) * 1000))
                 with contextlib.suppress(Exception):
-                    subscriber.wait(500)
+                    if not self._wait_worker_responsive(
+                        subscriber, timeout_ms=min(500, remaining_ms)
+                    ):
+                        self._retire_worker(subscriber)
             worker = session.get("perception")
             if worker is not None:
-                if not worker.wait(5000):
+                remaining_ms = max(50, int((deadline - time.monotonic()) * 1000))
+                if not self._wait_worker_responsive(worker, timeout_ms=remaining_ms):
                     logger.warning(
-                        "Realtime perception worker for %s did not stop gracefully.",
+                        "Realtime perception worker for %s did not stop gracefully; retiring in background.",
                         camera_id,
                     )
+                    self._retire_worker(worker)
         self._multi_camera_workers.clear()
         self._finalize_realtime_shutdown()
 
@@ -1422,7 +1522,28 @@ class RealtimeManager(QtCore.QObject):
         return shapes
 
     # ------------------------------------------------------------------ Blink wrappers
-    def _get_blink_classifier(self) -> EyeBlinkClassifier:
+    def _get_blink_classifier(
+        self, camera_id: Optional[str] = None
+    ) -> EyeBlinkClassifier:
+        cam_key = str(camera_id or "").strip()
+        multi_workers = getattr(self, "_multi_camera_workers", None) or {}
+        if cam_key and len(multi_workers) > 1:
+            classifiers = getattr(self, "_blink_classifiers", None)
+            if classifiers is None:
+                classifiers = {}
+                self._blink_classifiers = classifiers
+            cam_clf = classifiers.get(cam_key)
+            if cam_clf is None:
+                cam_clf = EyeBlinkClassifier(
+                    enabled=bool(getattr(self, "_classify_eye_blinks", False)),
+                    ear_threshold=float(getattr(self, "_blink_ear_threshold", 0.21)),
+                    min_consecutive_frames=int(
+                        getattr(self, "_blink_min_consecutive_frames", 2)
+                    ),
+                )
+                classifiers[cam_key] = cam_clf
+            return cam_clf
+
         classifier = getattr(self, "_blink_classifier", None)
         if classifier is None:
             classifier = EyeBlinkClassifier(
@@ -1435,13 +1556,19 @@ class RealtimeManager(QtCore.QObject):
             self._blink_classifier = classifier
         return classifier
 
-    def _classify_eye_blink(self, detection: Dict[str, Any]) -> Dict[str, Any]:
-        return self._get_blink_classifier().classify_detection(detection)
+    def _classify_eye_blink(
+        self, detection: Dict[str, Any], camera_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        return self._get_blink_classifier(camera_id=camera_id).classify_detection(
+            detection
+        )
 
-    def _apply_behavior_classification(self, detections: List[dict]) -> List[dict]:
+    def _apply_behavior_classification(
+        self, detections: List[dict], camera_id: Optional[str] = None
+    ) -> List[dict]:
         if not bool(getattr(self, "_classify_eye_blinks", False)):
             return list(detections or [])
-        return self._get_blink_classifier().apply(detections)
+        return self._get_blink_classifier(camera_id=camera_id).apply(detections)
 
     def _active_realtime_threejs_viewer(self):
         threejs_manager = getattr(self.window, "threejs_manager", None)
@@ -1466,7 +1593,9 @@ class RealtimeManager(QtCore.QObject):
 
         metadata = metadata if isinstance(metadata, dict) else {}
         camera_id = str(metadata.get("camera_id") or "camera0")
-        effective_detections = self._apply_behavior_classification(detections)
+        effective_detections = self._apply_behavior_classification(
+            detections, camera_id=camera_id
+        )
         matched_bot_detections = self._filter_bot_report_detections(
             effective_detections
         )
@@ -1681,6 +1810,10 @@ class RealtimeManager(QtCore.QObject):
         self.realtime_control_widget.set_google_auth_status(status_text)
 
     def _start_google_auth_login(self) -> None:
+        if getattr(self, "_auth_login_in_flight", False):
+            return
+        self._auth_login_in_flight = True
+
         def _worker() -> None:
             try:
                 cfg = load_config()
@@ -1698,6 +1831,7 @@ class RealtimeManager(QtCore.QObject):
             except Exception as exc:
                 logger.error("Google auth login failed: %s", exc, exc_info=True)
             finally:
+                self._auth_login_in_flight = False
                 # Signal marshals cleanly onto the GUI thread owning self.
                 self._safe_emit(self._google_auth_refresh_requested)
 
@@ -1819,18 +1953,41 @@ class RealtimeManager(QtCore.QObject):
 
     @QtCore.Slot()
     def _on_realtime_stopped(self) -> None:
+        sender = self.sender()
+        if (
+            sender is not None
+            and self.realtime_perception_worker is not None
+            and sender is not self.realtime_perception_worker
+        ):
+            return
+        if (
+            sender is not None
+            and self.realtime_perception_worker is None
+            and self.realtime_running
+        ):
+            return
         self.realtime_perception_worker = None
         self._finalize_realtime_shutdown()
 
-    def _on_multi_camera_worker_stopped(self, camera_id: str) -> None:
+    def _on_multi_camera_worker_stopped(
+        self, camera_id: str, worker: Any = None
+    ) -> None:
         session = self._multi_camera_workers.get(str(camera_id))
         if session is not None:
+            current_worker = session.get("perception")
+            if (
+                worker is not None
+                and current_worker is not None
+                and worker is not current_worker
+            ):
+                return
             session["perception"] = None
             subscriber = session.get("subscriber")
             if subscriber is not None:
                 with contextlib.suppress(Exception):
                     subscriber.stop()
-                    subscriber.wait(500)
+                    if not subscriber.wait(500):
+                        self._retire_worker(subscriber)
                 session["subscriber"] = None
         if self._multi_camera_workers and all(
             item.get("perception") is None
@@ -1842,9 +1999,11 @@ class RealtimeManager(QtCore.QObject):
     # ------------------------------------------------------------------ teardown
     def _shutdown_realtime_subscriber(self) -> None:
         if self.realtime_subscriber_worker is not None:
-            self.realtime_subscriber_worker.stop()
-            self.realtime_subscriber_worker.wait(500)
+            sub = self.realtime_subscriber_worker
             self.realtime_subscriber_worker = None
+            sub.stop()
+            if not sub.wait(500):
+                self._retire_worker(sub)
 
     def _finalize_realtime_shutdown(self) -> None:
         timer = getattr(self, "_stop_watchdog_timer", None)
@@ -1857,35 +2016,25 @@ class RealtimeManager(QtCore.QObject):
             if subscriber is not None:
                 with contextlib.suppress(Exception):
                     subscriber.stop()
-                    subscriber.wait(500)
+                    if not subscriber.wait(500):
+                        self._retire_worker(subscriber)
         self._multi_camera_workers.clear()
         self._active_display_camera_id = ""
         self.realtime_running = False
         self._stopping = False
         self.realtime_perception_worker = None
         self._blink_classifier.configure(enabled=False)
+        self._blink_classifiers = {}
         self._classify_eye_blinks = False
         self._blink_state = self._blink_classifier.state
         self._bot_throttle.reset()
         self._sync_bot_legacy_attrs()
 
-        if self._bot_event_log_fp:
-            with contextlib.suppress(Exception):
-                self._bot_event_log_fp.flush()
-                self._bot_event_log_fp.close()
-            self._bot_event_log_fp = None
-            self._bot_event_log_path = None
+        self._close_session_logs()
         self.realtime_control_widget.set_running(False)
         if hasattr(self.window.canvas, "setRealtimeShapes"):
             self.window.canvas.setRealtimeShapes([])
         self._realtime_shapes = []
-        if self.realtime_log_fp:
-            with contextlib.suppress(Exception):
-                self.realtime_log_fp.flush()
-                self.realtime_log_fp.close()
-            self.realtime_log_fp = None
-            self.realtime_log_path = None
-        self._realtime_log_last_flush_ts = 0.0
         message = self.window.tr("Realtime inference stopped.")
         self.window.statusBar().showMessage(message)
         self.realtime_control_widget.set_status_text(message)

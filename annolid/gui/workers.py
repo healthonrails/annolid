@@ -13,7 +13,10 @@ from collections import deque
 from collections import OrderedDict
 from pathlib import Path
 from threading import Lock
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    import torch as _torch_typing
 
 import cv2
 import numpy as np
@@ -49,10 +52,22 @@ try:
 except ImportError:  # Optional dependency
     qimage2ndarray = None
 
-try:
-    import torch
-except ImportError:  # PyTorch is optional for lighter desktop bundles
-    torch = None
+_TORCH_UNSET = object()
+torch: Any = _TORCH_UNSET
+
+
+def _get_torch() -> Any:
+    """Lazily import torch when needed while honoring monkeypatched ``workers.torch``."""
+    global torch
+    if torch is not _TORCH_UNSET:
+        return torch
+    try:
+        import torch as _torch
+    except ImportError:  # PyTorch is optional for lighter desktop bundles
+        torch = None
+    else:
+        torch = _torch
+    return torch
 
 
 def _array_to_qimage(frame: np.ndarray) -> QtGui.QImage:
@@ -176,15 +191,18 @@ class TrackAllWorker(QThread):
 
     def select_device(self):
         """Select the appropriate device (CUDA, MPS, or CPU)."""
-        if torch is None:
+        torch_mod = _get_torch()
+        if torch_mod is None:
             raise RuntimeError(
                 "PyTorch is required for tracking. Install torch to enable this feature."
             )
-        if torch.cuda.is_available():
-            return torch.device("cuda:0")
-        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            return torch.device("mps")
-        return torch.device("cpu")
+        if torch_mod.cuda.is_available():
+            return torch_mod.device("cuda:0")
+        elif (
+            hasattr(torch_mod.backends, "mps") and torch_mod.backends.mps.is_available()
+        ):
+            return torch_mod.device("mps")
+        return torch_mod.device("cpu")
 
     def _process_segments_for_video(
         self,
@@ -341,26 +359,30 @@ class TrackAllWorker(QThread):
                 processor.cutie_processor = None
             del processor
         gc.collect()
-        if torch is None:
+        torch_mod = _get_torch()
+        if torch_mod is None:
             return
-        clear_device_cache(torch_module=torch, device=device)
+        clear_device_cache(torch_module=torch_mod, device=device)
 
     def log_gpu_memory(self, video_name, stage):
         """Log device memory usage."""
-        if torch is None:
+        torch_mod = _get_torch()
+        if torch_mod is None:
             self.logger.info(
                 f"No PyTorch runtime available ({stage} - {video_name}): Running on CPU"
             )
             return
-        if torch.cuda.is_available():
-            allocated = torch.cuda.memory_allocated() / 1024**2
-            reserved = torch.cuda.memory_reserved() / 1024**2
+        if torch_mod.cuda.is_available():
+            allocated = torch_mod.cuda.memory_allocated() / 1024**2
+            reserved = torch_mod.cuda.memory_reserved() / 1024**2
             self.logger.info(
                 f"GPU Memory (CUDA - {stage} - {video_name}): "
                 f"Allocated: {allocated:.2f} MB, Reserved: {reserved:.2f} MB"
             )
-        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            allocated = torch.mps.current_allocated_memory() / 1024**2
+        elif (
+            hasattr(torch_mod.backends, "mps") and torch_mod.backends.mps.is_available()
+        ):
+            allocated = torch_mod.mps.current_allocated_memory() / 1024**2
             self.logger.info(
                 f"GPU Memory (MPS - {stage} - {video_name}): "
                 f"Allocated: {allocated:.2f} MB"
@@ -392,7 +414,9 @@ class TrackAllWorker(QThread):
 
         candidate_devices = [self.select_device()]
         if candidate_devices[0].type == "cuda":
-            candidate_devices.append(torch.device("cpu"))
+            torch_mod = _get_torch()
+            if torch_mod is not None:
+                candidate_devices.append(torch_mod.device("cpu"))
 
         result = False
         final_error = None
@@ -451,11 +475,12 @@ class TrackAllWorker(QThread):
         video_path: Path,
         idx: int,
         total_videos: int,
-        device: torch.device,
+        device: "_torch_typing.device",
         output_folder: Path,
     ) -> bool:
         """Run the single-video pipeline on a specific device."""
-        if torch is None:
+        torch_mod = _get_torch()
+        if torch_mod is None:
             raise RuntimeError(
                 "PyTorch is required for tracking. Install torch to enable this feature."
             )
@@ -573,7 +598,7 @@ class TrackAllWorker(QThread):
                 f"Processing {video_name} from frame {start_frame} to {end_frame}"
             )
 
-            with torch.no_grad():
+            with torch_mod.no_grad():
                 message = run_tracking_video_frames(
                     processor=processor,
                     start_frame=start_frame,
@@ -627,7 +652,7 @@ class TrackAllWorker(QThread):
 
     def run(self):
         """Process videos sequentially, ensuring one processor per video."""
-        if torch is None:
+        if _get_torch() is None:
             msg = "Track All requires PyTorch. Install torch to enable tracking."
             self.error.emit(msg)
             self.logger.error(msg)
@@ -1860,6 +1885,10 @@ class RealtimeSubscriberWorker(QtCore.QThread):
 
                 if latest_frame_parts is not None and self._running:
                     self._handle_frame(latest_frame_parts)
+        except Exception as exc:
+            if self._running and not self._stop_event.is_set():
+                logger.error("Realtime subscriber error: %s", exc, exc_info=True)
+                self.error.emit(str(exc))
         finally:
             self._running = False
             self._close()

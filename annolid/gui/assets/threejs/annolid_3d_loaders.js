@@ -417,6 +417,7 @@ export function parsePLYBuffer(arrayBuffer) {
         cursor += avail;
       } else if (elem.name === "face") {
         const avail = Math.min(elem.count, Math.max(0, bodyLines.length - cursor));
+        const vertexCount = positions ? Math.floor(positions.length / 3) : 0;
         const triIndices = [];
         for (let r = 0; r < avail; r++) {
           const toks = bodyLines[cursor + r].split(/\s+/);
@@ -426,7 +427,13 @@ export function parsePLYBuffer(arrayBuffer) {
             for (let k = 1; k < nVert - 1; k++) {
               const i1 = parseInt(toks[1 + k], 10);
               const i2 = parseInt(toks[2 + k], 10);
-              triIndices.push(i0, i1, i2);
+              if (
+                Number.isInteger(i0) && Number.isInteger(i1) && Number.isInteger(i2) &&
+                i0 >= 0 && i1 >= 0 && i2 >= 0 &&
+                i0 < vertexCount && i1 < vertexCount && i2 < vertexCount
+              ) {
+                triIndices.push(i0, i1, i2);
+              }
             }
           }
         }
@@ -523,18 +530,28 @@ export function parsePLYBuffer(arrayBuffer) {
               }
               const listLen = cSpec.read(dv, pos, le);
               pos += cSpec.size;
+              if (!Number.isInteger(listLen) || listLen < 0) {
+                throw new Error(`Invalid negative binary PLY list length (${listLen}) in '${elem.name}'.`);
+              }
               if (pos + listLen * iSpec.size > total) {
                 throw new Error(`Truncated binary PLY list payload in '${elem.name}'.`);
               }
               const isFaceIdx =
                 elem.name === "face" &&
                 (p.name === "vertex_indices" || p.name === "vertex_index");
+              const vertexCount = positions ? Math.floor(positions.length / 3) : 0;
               if (isFaceIdx && listLen >= 3) {
                 const i0 = iSpec.read(dv, pos, le);
                 for (let k = 1; k < listLen - 1; k++) {
                   const i1 = iSpec.read(dv, pos + k * iSpec.size, le);
                   const i2 = iSpec.read(dv, pos + (k + 1) * iSpec.size, le);
-                  triIndices.push(i0, i1, i2);
+                  if (
+                    Number.isInteger(i0) && Number.isInteger(i1) && Number.isInteger(i2) &&
+                    i0 >= 0 && i1 >= 0 && i2 >= 0 &&
+                    i0 < vertexCount && i1 < vertexCount && i2 < vertexCount
+                  ) {
+                    triIndices.push(i0, i1, i2);
+                  }
                 }
               }
               pos += listLen * iSpec.size;

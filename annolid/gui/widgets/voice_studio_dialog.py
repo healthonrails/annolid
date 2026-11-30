@@ -11,11 +11,13 @@ Provides a single, easy-to-use workspace for:
 from __future__ import annotations
 
 from pathlib import Path
+import contextlib
 import threading
-from typing import Any, Callable, Optional
+from typing import Any, Callable, List, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
 
+from annolid.gui.qt_threads import configure_worker_thread_stack
 from annolid.gui.widgets.tts_controls import TtsControlsWidget
 from annolid.services.voice_service import (
     DEFAULT_TEST_SAMPLE_TEXT,
@@ -74,6 +76,9 @@ class _VoiceJobWorker(QtCore.QObject):
             self.failed.emit(str(exc))
         finally:
             self.finished.emit()
+
+
+_RETIRING_VOICE_THREADS: List[QtCore.QThread] = []
 
 
 class VoiceStudioWidget(QtWidgets.QWidget):
@@ -476,6 +481,7 @@ class VoiceStudioWidget(QtWidgets.QWidget):
         self.status_label.setText("Running voice synthesis…")
 
         thread = QtCore.QThread(self)
+        configure_worker_thread_stack(thread)
         worker = _VoiceJobWorker(fn)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -490,6 +496,42 @@ class VoiceStudioWidget(QtWidgets.QWidget):
         self._job_thread = thread
         self._job_worker = worker
         thread.start()
+
+    def shutdown_workers(self, timeout_ms: int = 2000) -> None:
+        """Stop audio playback and cleanly wait for or detach active background threads."""
+        with contextlib.suppress(Exception):
+            self.tts_controls.shutdown_workers(timeout_ms=timeout_ms)
+        if self._job_worker is not None:
+            self._job_worker.cancel()
+        with contextlib.suppress(Exception):
+            from annolid.utils.audio_playback import stop_audio_playback
+
+            stop_audio_playback()
+        thread = self._job_thread
+        worker = self._job_worker
+        self._job_thread = None
+        self._job_worker = None
+        if worker is not None:
+            for sig, slot in (
+                (worker.progress, self._on_job_progress),
+                (worker.succeeded, self._on_job_succeeded),
+                (worker.failed, self._on_job_failed),
+                (worker.finished, self._on_job_finished),
+            ):
+                with contextlib.suppress(Exception):
+                    sig.disconnect(slot)
+        if thread is not None and thread.isRunning():
+            thread.quit()
+            if not thread.wait(timeout_ms):
+                thread.setParent(None)
+                _RETIRING_VOICE_THREADS.append(thread)
+
+                def _drop(t=thread) -> None:
+                    with contextlib.suppress(ValueError):
+                        _RETIRING_VOICE_THREADS.remove(t)
+
+                with contextlib.suppress(Exception):
+                    thread.finished.connect(_drop)
 
     def _cancel_active_job(self) -> None:
         if self._job_worker is not None:
@@ -656,3 +698,7 @@ class VoiceStudioDialog(QtWidgets.QDialog):
         self.studio = VoiceStudioWidget(self)
         self.studio.select_tab(initial_tab)
         layout.addWidget(self.studio)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
+        self.studio.shutdown_workers()
+        super().closeEvent(event)

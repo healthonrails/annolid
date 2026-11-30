@@ -13,12 +13,16 @@ canvas (including live canvas pose rendering controls and double-click frame see
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, List, Optional
 
 from qtpy import QtCore, QtWidgets
 
 from annolid.annotation.pose_schema import find_pose_schema_in_dir
+from annolid.gui.qt_threads import configure_worker_thread_stack
+
+_RETIRING_WORKBENCH_WORKERS: List[QtCore.QThread] = []
 
 
 class _PoseWorkbenchWorker(QtCore.QThread):
@@ -34,6 +38,7 @@ class _PoseWorkbenchWorker(QtCore.QThread):
         parent: Optional[QtCore.QObject] = None,
     ) -> None:
         super().__init__(parent)
+        configure_worker_thread_stack(self)
         self._task_name = str(task_name)
         self._fn = fn
 
@@ -1727,8 +1732,29 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         self._start_job("swap_pose", _job)
 
     def shutdown_workers(self, timeout_ms: int = 3000) -> None:
-        if self._active_worker is not None and self._active_worker.isRunning():
-            self._active_worker.wait(timeout_ms)
+        worker = self._active_worker
+        self._active_worker = None
+        if worker is None:
+            return
+        for sig, slot in (
+            (worker.finishedResult, self._on_worker_finished),
+            (worker.failed, self._on_worker_failed),
+            (worker.finished, self._on_worker_cleanup),
+        ):
+            with contextlib.suppress(Exception):
+                sig.disconnect(slot)
+        if worker.isRunning() and not worker.wait(timeout_ms):
+            worker.setParent(None)
+            _RETIRING_WORKBENCH_WORKERS.append(worker)
+
+            def _drop(w: QtCore.QThread = worker) -> None:
+                with contextlib.suppress(ValueError):
+                    _RETIRING_WORKBENCH_WORKERS.remove(w)
+                with contextlib.suppress(Exception):
+                    w.deleteLater()
+
+            with contextlib.suppress(Exception):
+                worker.finished.connect(_drop)
 
 
 class PoseWorkbenchDialog(QtWidgets.QDialog):

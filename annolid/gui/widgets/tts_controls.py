@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import contextlib
 import datetime
 import os
 from pathlib import Path
-from typing import Dict, Mapping, Optional
+from typing import Dict, List, Mapping, Optional
 
 import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import Signal
+
+from annolid.gui.qt_threads import configure_worker_thread_stack
 from qtpy.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -56,6 +59,7 @@ from annolid.utils.tts_settings import (
 
 
 _DISABLE_VALUES = {"1", "true", "yes", "on"}
+_RETIRING_TTS_THREADS: List[QtCore.QThread] = []
 
 
 def _audio_disabled_by_env() -> bool:
@@ -190,6 +194,7 @@ class VoicePromptRecorderDialog(QtWidgets.QDialog):
         sample_rate = int(self.sample_rate_spin.value())
 
         thread = QtCore.QThread(self)
+        configure_worker_thread_stack(thread)
         worker = _VoicePromptRecordWorker(
             duration_s=duration_s,
             sample_rate=sample_rate,
@@ -918,6 +923,12 @@ class TtsControlsWidget(QWidget):
             self._refresh_status_badge(override_text="Preview stopped.")
             return
 
+        if self._preview_thread is not None and self._preview_thread.isRunning():
+            self._refresh_status_badge(
+                override_text="Previous preview is still finishing…", warn=True
+            )
+            return
+
         from annolid.services.voice_service import DEFAULT_TEST_SAMPLE_TEXT
 
         self._previewing = True
@@ -925,6 +936,7 @@ class TtsControlsWidget(QWidget):
         self._refresh_status_badge(override_text="Synthesizing voice preview…")
 
         thread = QtCore.QThread(self)
+        configure_worker_thread_stack(thread)
         worker = _VoicePreviewWorker(
             text=DEFAULT_TEST_SAMPLE_TEXT,
             settings=self.current_settings(),
@@ -938,6 +950,33 @@ class TtsControlsWidget(QWidget):
         self._preview_thread = thread
         self._preview_worker = worker
         thread.start()
+
+    def shutdown_workers(self, timeout_ms: int = 1500) -> None:
+        """Stop any active preview playback and wait for or detach the preview thread."""
+        with contextlib.suppress(Exception):
+            from annolid.utils.audio_playback import stop_audio_playback
+
+            stop_audio_playback()
+        self._previewing = False
+        thread = self._preview_thread
+        worker = self._preview_worker
+        self._preview_thread = None
+        self._preview_worker = None
+        if worker is not None:
+            with contextlib.suppress(Exception):
+                worker.finished.disconnect(self._on_preview_finished)
+        if thread is not None and thread.isRunning():
+            thread.quit()
+            if not thread.wait(timeout_ms):
+                thread.setParent(None)
+                _RETIRING_TTS_THREADS.append(thread)
+
+                def _drop(t=thread) -> None:
+                    with contextlib.suppress(ValueError):
+                        _RETIRING_TTS_THREADS.remove(t)
+
+                with contextlib.suppress(Exception):
+                    thread.finished.connect(_drop)
 
     @QtCore.Slot(str, str)
     def _on_preview_finished(self, status: str, error: str) -> None:

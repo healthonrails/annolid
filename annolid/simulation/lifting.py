@@ -664,6 +664,15 @@ def enforce_anatomical_skeleton_constraints(
         if t_weight > 0.0 and n_frames >= 3:
             smoothed = [{k: v.copy() for k, v in m.items()} for m in curr_pts]
             for f_idx in range(1, n_frames - 1):
+                if (
+                    int(frames_3d[f_idx].frame_index)
+                    - int(frames_3d[f_idx - 1].frame_index)
+                    != 1
+                    or int(frames_3d[f_idx + 1].frame_index)
+                    - int(frames_3d[f_idx].frame_index)
+                    != 1
+                ):
+                    continue
                 for label in curr_pts[f_idx]:
                     if label in curr_pts[f_idx - 1] and label in curr_pts[f_idx + 1]:
                         midpoint = 0.5 * (

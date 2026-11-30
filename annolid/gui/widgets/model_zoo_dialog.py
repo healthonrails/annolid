@@ -6,9 +6,11 @@ pretrained weights without retraining or fine-tune with fewer annotated frames.
 
 from __future__ import annotations
 
+import contextlib
+import html
 from pathlib import Path
 import threading
-from typing import Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import urllib.parse
 
 from qtpy import QtCore, QtGui, QtWidgets
@@ -52,10 +54,15 @@ def _open_local_folder(path: Path) -> bool:
     )
 
 
+_RETIRING_ZOO_WORKERS: List[QtCore.QThread] = []
+
+
 class _ModelZooDownloadWorker(QtCore.QThread):
     """Background downloader for Model Zoo checkpoints with cooperative cancel."""
 
-    progress = Signal(int, int, str)  # bytes_done, total_bytes (-1 if unknown), message
+    progress = Signal(
+        object, object, str
+    )  # bytes_done, total_bytes (-1 if unknown), message
     succeeded = Signal(object)  # ModelDownloadResult
     failed = Signal(str)
 
@@ -95,6 +102,31 @@ class _ModelZooDownloadWorker(QtCore.QThread):
     ) -> None:
         total = int(total_bytes) if total_bytes is not None else -1
         self.progress.emit(int(bytes_done), total, str(message))
+
+
+class _ModelZooTaskWorker(QtCore.QThread):
+    """Background worker for local checkpoint install and shareable bundle export."""
+
+    succeeded = Signal(str, object)  # kind, result
+    failed = Signal(str, str)  # kind, error
+
+    def __init__(
+        self,
+        kind: str,
+        fn: Callable[[], Any],
+        *,
+        parent: Optional[QtCore.QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        configure_worker_thread_stack(self)
+        self._kind = str(kind)
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            self.succeeded.emit(self._kind, self._fn())
+        except Exception as exc:
+            self.failed.emit(self._kind, str(exc))
 
 
 class _InstallOrExportModelDialog(QtWidgets.QDialog):
@@ -310,6 +342,7 @@ class ModelZooDialog(QtWidgets.QDialog):
         self._statuses: List[ModelZooStatus] = []
         self._status_by_id: Dict[str, ModelZooStatus] = {}
         self._download_worker: Optional[_ModelZooDownloadWorker] = None
+        self._task_worker: Optional[_ModelZooTaskWorker] = None
 
         self.setWindowTitle("Annolid Pretrained Model Zoo")
         self.resize(1040, 680)
@@ -324,7 +357,7 @@ class ModelZooDialog(QtWidgets.QDialog):
         header_row = QtWidgets.QHBoxLayout()
         models_path = get_pretrained_models_dir(self._models_dir, create=False)
         self.folder_label = QtWidgets.QLabel(
-            f"<b>Shared Pretrained Models Folder:</b> <code>{models_path}</code>"
+            f"<b>Shared Pretrained Models Folder:</b> <code>{html.escape(str(models_path))}</code>"
         )
         self.folder_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         header_row.addWidget(self.folder_label, 1)
@@ -646,10 +679,13 @@ class ModelZooDialog(QtWidgets.QDialog):
         self.title_label.setText(e.name)
         if st.installed:
             self.status_badge.setText(
-                f"<b>Status:</b> Installed ({st.total_size_mb:.1f} MB) — <code>{st.primary_weight_path}</code>"
+                f"<b>Status:</b> Installed ({st.total_size_mb:.1f} MB) — "
+                f"<code>{html.escape(str(st.primary_weight_path))}</code>"
             )
         else:
-            self.status_badge.setText(f"<b>Status:</b> {st.location_hint}")
+            self.status_badge.setText(
+                f"<b>Status:</b> {html.escape(str(st.location_hint))}"
+            )
 
         preview_path = resolve_preview_image_path(e)
         if preview_path is not None:
@@ -665,26 +701,32 @@ class ModelZooDialog(QtWidgets.QDialog):
         else:
             self.preview_label.setVisible(False)
 
-        classes_text = ", ".join(e.classes) if e.classes else "—"
-        species_text = ", ".join(e.species) if e.species else "—"
+        classes_text = html.escape(", ".join(e.classes)) if e.classes else "—"
+        species_text = html.escape(", ".join(e.species)) if e.species else "—"
         meta_lines = [
-            f"<b>ID:</b> <code>{e.id}</code> &nbsp;|&nbsp; <b>Origin:</b> {e.origin}",
-            f"<b>Paradigm:</b> {e.paradigm}",
-            f"<b>Species:</b> {species_text} &nbsp;|&nbsp; <b>Camera:</b> {e.camera_view}",
-            f"<b>Task:</b> {e.task} &nbsp;|&nbsp; <b>Backend:</b> {e.backend} &nbsp;|&nbsp; <b>Mode:</b> {e.training_mode}",
+            f"<b>ID:</b> <code>{html.escape(str(e.id))}</code> &nbsp;|&nbsp; "
+            f"<b>Origin:</b> {html.escape(str(e.origin))}",
+            f"<b>Paradigm:</b> {html.escape(str(e.paradigm))}",
+            f"<b>Species:</b> {species_text} &nbsp;|&nbsp; "
+            f"<b>Camera:</b> {html.escape(str(e.camera_view))}",
+            f"<b>Task:</b> {html.escape(str(e.task))} &nbsp;|&nbsp; "
+            f"<b>Backend:</b> {html.escape(str(e.backend))} &nbsp;|&nbsp; "
+            f"<b>Mode:</b> {html.escape(str(e.training_mode))}",
             f"<b>Classes / Keypoints:</b> {classes_text}",
         ]
         if e.recommended_imgsz:
-            meta_lines.append(f"<b>Recommended Image Size:</b> {e.recommended_imgsz}px")
+            meta_lines.append(
+                f"<b>Recommended Image Size:</b> {int(e.recommended_imgsz)}px"
+            )
         if e.license:
-            meta_lines.append(f"<b>License:</b> {e.license}")
+            meta_lines.append(f"<b>License:</b> {html.escape(str(e.license))}")
         self.meta_label.setText("<br>".join(meta_lines))
 
         self.summary_label.setText(
-            f"<b>Description:</b> {e.summary}" if e.summary else ""
+            f"<b>Description:</b> {html.escape(str(e.summary))}" if e.summary else ""
         )
         self.finetune_label.setText(
-            f"<b>Usage & Few-Shot Fine-Tuning:</b> {e.fine_tune_guide}"
+            f"<b>Usage & Few-Shot Fine-Tuning:</b> {html.escape(str(e.fine_tune_guide))}"
             if e.fine_tune_guide
             else ""
         )
@@ -799,14 +841,16 @@ class ModelZooDialog(QtWidgets.QDialog):
             self._download_worker.request_cancel()
 
     def _on_download_progress(
-        self, bytes_done: int, total_bytes: int, message: str
+        self, bytes_done: object, total_bytes: object, message: str
     ) -> None:
-        if total_bytes > 0:
+        done_int = int(bytes_done or 0)
+        total_int = int(total_bytes if total_bytes is not None else -1)
+        if total_int > 0:
             self.progress_bar.setRange(0, 100)
-            pct = max(0, min(100, int((bytes_done * 100) / total_bytes)))
+            pct = max(0, min(100, int((done_int * 100) / total_int)))
             self.progress_bar.setValue(pct)
-            done_mb = bytes_done / (1024.0 * 1024.0)
-            tot_mb = total_bytes / (1024.0 * 1024.0)
+            done_mb = done_int / (1024.0 * 1024.0)
+            tot_mb = total_int / (1024.0 * 1024.0)
             self.progress_status.setText(f"{message} ({done_mb:.1f} / {tot_mb:.1f} MB)")
         else:
             self.progress_bar.setRange(0, 0)
@@ -834,13 +878,76 @@ class ModelZooDialog(QtWidgets.QDialog):
         self._download_worker = None
         self._update_details()
 
+    def _start_background_task(
+        self, kind: str, status_text: str, fn: Callable[[], Any]
+    ) -> None:
+        if self._task_worker is not None and self._task_worker.isRunning():
+            QtWidgets.QMessageBox.information(
+                self,
+                "Operation In Progress",
+                "Another install or export operation is currently running.",
+            )
+            return
+        worker = _ModelZooTaskWorker(kind, fn, parent=self)
+        self._task_worker = worker
+        worker.succeeded.connect(self._on_task_succeeded)
+        worker.failed.connect(self._on_task_failed)
+        worker.finished.connect(self._on_task_finished)
+        self.install_local_btn.setEnabled(False)
+        self.export_bundle_btn.setEnabled(False)
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setVisible(True)
+        self.progress_status.setText(status_text)
+        worker.start()
+
+    def _on_task_succeeded(self, kind: str, result: object) -> None:
+        if kind == "install" and isinstance(result, ModelZooStatus):
+            self.progress_status.setText(
+                f"Installed '{result.entry.name}' to {result.primary_weight_path}"
+            )
+            self.refresh_catalog(select_id=result.entry.id)
+        elif kind == "export" and isinstance(result, dict):
+            self.progress_status.setText(
+                f"Exported bundle '{result.get('entry_id', '')}' to {result.get('bundle_dir', '')}"
+            )
+            QtWidgets.QMessageBox.information(
+                self,
+                "Model Zoo Bundle Exported",
+                f"Exported shareable bundle '{result['entry_id']}' to:\n{result['bundle_dir']}\n\n"
+                f"Share this folder via Google Drive, Hugging Face, Zenodo, or GitHub Releases.",
+            )
+
+    def _on_task_failed(self, kind: str, error_text: str) -> None:
+        if kind == "install":
+            self.progress_status.setText(f"Install failed: {error_text}")
+            QtWidgets.QMessageBox.warning(
+                self, "Install Failed", f"Could not install model:\n\n{error_text}"
+            )
+        else:
+            self.progress_status.setText(f"Export failed: {error_text}")
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Export Failed",
+                f"Could not export Model Zoo bundle:\n\n{error_text}",
+            )
+
+    def _on_task_finished(self) -> None:
+        self.install_local_btn.setEnabled(True)
+        self.export_bundle_btn.setEnabled(True)
+        if self._download_worker is None or not self._download_worker.isRunning():
+            self.progress_bar.setVisible(False)
+        self._task_worker = None
+
     def _on_install_local(self) -> None:
         dlg = _InstallOrExportModelDialog(mode="install", parent=self)
         if not dlg.exec_():
             return
         vals = dlg.values()
-        try:
-            st = install_local_model(
+        models_dir = self._models_dir
+        self._start_background_task(
+            "install",
+            "Installing local checkpoint into pretrained models folder…",
+            lambda: install_local_model(
                 str(vals["source"]),
                 name=vals["name"],  # type: ignore[arg-type]
                 paradigm=str(vals["paradigm"]),
@@ -850,25 +957,19 @@ class ModelZooDialog(QtWidgets.QDialog):
                 summary=str(vals["summary"]),
                 preview_image=vals["preview_image"],  # type: ignore[arg-type]
                 copy=bool(vals["copy_or_include"]),
-                models_dir=self._models_dir,
-            )
-        except Exception as exc:
-            QtWidgets.QMessageBox.warning(
-                self, "Install Failed", f"Could not install model:\n\n{exc}"
-            )
-            return
-        self.progress_status.setText(
-            f"Installed '{st.entry.name}' to {st.primary_weight_path}"
+                models_dir=models_dir,
+            ),
         )
-        self.refresh_catalog(select_id=st.entry.id)
 
     def _on_export_bundle(self) -> None:
         dlg = _InstallOrExportModelDialog(mode="export", parent=self)
         if not dlg.exec_():
             return
         vals = dlg.values()
-        try:
-            res = export_model_bundle(
+        self._start_background_task(
+            "export",
+            "Exporting shareable Model Zoo bundle…",
+            lambda: export_model_bundle(
                 str(vals["source"]),
                 str(vals["output"]),
                 name=vals["name"],  # type: ignore[arg-type]
@@ -879,17 +980,7 @@ class ModelZooDialog(QtWidgets.QDialog):
                 summary=str(vals["summary"]),
                 preview_image=vals["preview_image"],  # type: ignore[arg-type]
                 include_weights=bool(vals["copy_or_include"]),
-            )
-        except Exception as exc:
-            QtWidgets.QMessageBox.warning(
-                self, "Export Failed", f"Could not export Model Zoo bundle:\n\n{exc}"
-            )
-            return
-        QtWidgets.QMessageBox.information(
-            self,
-            "Model Zoo Bundle Exported",
-            f"Exported shareable bundle '{res['entry_id']}' to:\n{res['bundle_dir']}\n\n"
-            f"Share this folder via Google Drive, Hugging Face, Zenodo, or GitHub Releases.",
+            ),
         )
 
     def _on_use_in_toolbar(self) -> None:
@@ -935,8 +1026,48 @@ class ModelZooDialog(QtWidgets.QDialog):
         self.progress_status.setText(f"Removed local copy of '{st.entry.id}'.")
         self.refresh_catalog()
 
+    def _retire_running_worker(self, worker: Optional[QtCore.QThread]) -> None:
+        if worker is None or not worker.isRunning():
+            return
+        worker.setParent(None)
+        _RETIRING_ZOO_WORKERS.append(worker)
+
+        def _drop(w: QtCore.QThread = worker) -> None:
+            with contextlib.suppress(ValueError):
+                _RETIRING_ZOO_WORKERS.remove(w)
+            with contextlib.suppress(Exception):
+                w.deleteLater()
+
+        with contextlib.suppress(Exception):
+            worker.finished.connect(_drop)
+
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
-        if self._download_worker is not None and self._download_worker.isRunning():
-            self._download_worker.request_cancel()
-            self._download_worker.wait(1500)
+        dl = self._download_worker
+        self._download_worker = None
+        if dl is not None:
+            for sig, slot in (
+                (dl.progress, self._on_download_progress),
+                (dl.succeeded, self._on_download_succeeded),
+                (dl.failed, self._on_download_failed),
+                (dl.finished, self._on_download_finished),
+            ):
+                with contextlib.suppress(Exception):
+                    sig.disconnect(slot)
+            if dl.isRunning():
+                dl.request_cancel()
+                if not dl.wait(1500):
+                    self._retire_running_worker(dl)
+        task = self._task_worker
+        self._task_worker = None
+        if task is not None:
+            for sig, slot in (
+                (task.succeeded, self._on_task_succeeded),
+                (task.failed, self._on_task_failed),
+                (task.finished, self._on_task_finished),
+            ):
+                with contextlib.suppress(Exception):
+                    sig.disconnect(slot)
+            if task.isRunning():
+                if not task.wait(1500):
+                    self._retire_running_worker(task)
         super().closeEvent(event)

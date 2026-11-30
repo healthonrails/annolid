@@ -183,16 +183,22 @@ class BpodStateMachine:
             dict: A dictionary containing the hardware configuration parameters.
         """
         self.send_command("H")
-        max_states = struct.unpack("<H", self.read_response(2))[0]
-        timer_period = struct.unpack("<H", self.read_response(2))[0]
-        max_serial_events = self.read_response()[0]
-        n_global_timers = self.read_response()[0]
-        n_global_counters = self.read_response()[0]
-        n_conditions = self.read_response()[0]
-        n_inputs = self.read_response()[0]
-        input_description_array = self.read_response(n_inputs)
-        n_outputs = self.read_response()[0]
-        output_description_array = self.read_response(n_outputs)
+        max_states = struct.unpack("<H", self._read_exact(2, "max states"))[0]
+        timer_period = struct.unpack("<H", self._read_exact(2, "timer period"))[0]
+        max_serial_events = self._read_exact(1, "max serial events")[0]
+        n_global_timers = self._read_exact(1, "global timer count")[0]
+        n_global_counters = self._read_exact(1, "global counter count")[0]
+        n_conditions = self._read_exact(1, "condition count")[0]
+        n_inputs = self._read_exact(1, "input count")[0]
+        input_description_array = (
+            self._read_exact(n_inputs, "input description array") if n_inputs else b""
+        )
+        n_outputs = self._read_exact(1, "output count")[0]
+        output_description_array = (
+            self._read_exact(n_outputs, "output description array")
+            if n_outputs
+            else b""
+        )
 
         self.hardware_config = {
             "MaxStates": max_states,
@@ -229,34 +235,47 @@ class BpodStateMachine:
         # Iterate through potential module connection points:
         for _ in range(self.n_modules):  # Iterate up to n_modules
             # Check each for a connected module.
-            module_connected = self.read_response()[0]
+            module_connected = self._read_exact(1, "module connected flag")[0]
 
             if module_connected == 1:
                 module_data = {}
                 module_data["moduleFirmwareVersion"] = struct.unpack(
-                    "<I", self.read_response(4)
+                    "<I", self._read_exact(4, "module firmware version")
                 )[0]
-                module_name_length = self.read_response()[0]
-                module_data["moduleName"] = self.read_response(
-                    module_name_length
-                ).decode()  # Decode bytes to string
-                more_info_follows = self.read_response()[0]
+                module_name_length = self._read_exact(1, "module name length")[0]
+                module_data["moduleName"] = (
+                    self._read_exact(module_name_length, "module name").decode()
+                    if module_name_length
+                    else ""
+                )
+                more_info_follows = self._read_exact(1, "module more info flag")[0]
 
                 while more_info_follows == 1:
                     # Info type is a single ASCII character.
-                    info_type = self.read_response().decode()
+                    info_type = self._read_exact(1, "module info type").decode()
                     if info_type == "#":
                         # Requested number of events.
-                        module_data["nEvents"] = self.read_response()[0]
+                        module_data["nEvents"] = self._read_exact(
+                            1, "module event count"
+                        )[0]
                     elif info_type == "E":
-                        n_event_names = self.read_response()[0]
+                        n_event_names = self._read_exact(1, "module event name count")[
+                            0
+                        ]
                         module_data["eventNames"] = []
                         for _ in range(n_event_names):
-                            event_name_length = self.read_response()[0]
-                            # Decode to string.
-                            event_name = self.read_response(event_name_length).decode()
+                            event_name_length = self._read_exact(
+                                1, "module event name length"
+                            )[0]
+                            event_name = (
+                                self._read_exact(
+                                    event_name_length, "module event name"
+                                ).decode()
+                                if event_name_length
+                                else ""
+                            )
                             module_data["eventNames"].append(event_name)
-                    more_info_follows = self.read_response()[0]
+                    more_info_follows = self._read_exact(1, "module more info flag")[0]
                 module_info.append(module_data)  # append to list
             else:
                 # Placeholder for a potentially missing module:
@@ -501,8 +520,8 @@ class BpodStateMachine:
         """
         data = b"S" + bytes([soft_code])  # 'S' is the command
         self.send_command("", data=data)
-        op_code = self.read_response()[0]  # Should be 2
-        echoed_code = self.read_response()[0]
+        op_code = self._read_exact(1, "echo op code")[0]  # Should be 2
+        echoed_code = self._read_exact(1, "echoed soft code")[0]
 
         if op_code != 2:
             raise Exception("Echo soft code failed")
@@ -544,28 +563,8 @@ class BpodStateMachine:
 
         self.send_command("", data=data)  # No immediate confirmation for 'C'
 
-    def run_state_machine(self):
-        """
-        Runs the state machine on the Bpod.
-
-
-        Returns:
-            tuple:  A tuple containing trial start timestamp, list of (event_codes, timestamps),
-                    number of cycles completed, trial end timestamp, and post-trial timestamps
-                    (if applicable).
-
-        """
-        self.send_command("R")
-
-        # Get confirmation byte (if a new state machine was sent)
-        confirmation = self._read_exact(1, "state machine confirmation")
-        if confirmation[0] != 1:
-            raise RuntimeError("Uploading of new state machine failed.")
-
-        trial_start_timestamp = struct.unpack(
-            "<Q", self._read_exact(8, "trial start timestamp")
-        )[0]  # 64-bit unsigned int
-
+    def _read_trial_events(self, trial_start_timestamp=None):
+        """Read Bpod trial opcodes until exit event (255) and return trial payload."""
         trial_events = []
         while True:  # Main trial running loop
             event_codes = []
@@ -615,16 +614,37 @@ class BpodStateMachine:
                     post_trial_timestamps,
                 )
 
+    def run_state_machine(self):
+        """
+        Runs the state machine on the Bpod.
+
+
+        Returns:
+            tuple:  A tuple containing trial start timestamp, list of (event_codes, timestamps),
+                    number of cycles completed, trial end timestamp, and post-trial timestamps
+                    (if applicable).
+
+        """
+        self.send_command("R")
+
+        # Get confirmation byte (if a new state machine was sent)
+        confirmation = self._read_exact(1, "state machine confirmation")
+        if confirmation[0] != 1:
+            raise RuntimeError("Uploading of new state machine failed.")
+
+        trial_start_timestamp = struct.unpack(
+            "<Q", self._read_exact(8, "trial start timestamp")
+        )[0]  # 64-bit unsigned int
+
+        return self._read_trial_events(trial_start_timestamp=trial_start_timestamp)
+
     def force_exit_state_machine(self):
         """
         Force-exits the currently running state machine and returns partial trial data.
-        The returned data format is the same as run_state_machine().
+        Does NOT send 'R' (which would start a new trial).
         """
-
         self.send_command("X")
-        return (
-            self.run_state_machine()
-        )  # Data returned in the same format as regular run
+        return self._read_trial_events(trial_start_timestamp=None)
 
 
 class BpodController:

@@ -283,6 +283,7 @@ export class RatV2SkinnedModel {
     const initialTex = this.texturesByCoat[this.coatId] || Object.values(this.texturesByCoat)[0] || null;
     const coatProfile = RAT_COAT_PROFILES[this.coatId] || RAT_COAT_PROFILES.black_hooded;
     const furNormalMap = createFurMicroNormalMap(THREE);
+    this._furNormalMap = furNormalMap;
     const sheenHex = this.coatId === 'black_hooded' ? 0x3b3d44 : coatProfile.bodyColor;
     this.skinMaterial = new THREE.MeshPhysicalMaterial({
       map: initialTex,
@@ -427,10 +428,11 @@ export class RatV2SkinnedModel {
     // Soft radial ground contact shadow beneath the rat torso
     const shadowGeo = new THREE.PlaneGeometry(2.75, 1.35);
     shadowGeo.rotateX(-Math.PI / 2);
+    this._contactShadowTex = createSoftShadowTexture(THREE);
     this.contactShadow = new THREE.Mesh(
       shadowGeo,
       new THREE.MeshBasicMaterial({
-        map: createSoftShadowTexture(THREE),
+        map: this._contactShadowTex,
         transparent: true,
         depthWrite: false,
       })
@@ -858,6 +860,40 @@ export class RatV2SkinnedModel {
       out[kpName] = wp;
     }
     return out;
+  }
+
+  dispose() {
+    this.skinnedMesh?.geometry?.dispose?.();
+    this.skinMaterial?.dispose?.();
+    this.segmentationMaterial?.dispose?.();
+    this._furNormalMap?.dispose?.();
+    this._furNormalMap = null;
+    this._contactShadowTex?.dispose?.();
+    this._contactShadowTex = null;
+    if (this.contactShadow) {
+      this.contactShadow.geometry?.dispose?.();
+      this.contactShadow.material?.dispose?.();
+    }
+    if (this.texturesByCoat && typeof this.texturesByCoat === 'object') {
+      for (const tex of Object.values(this.texturesByCoat)) {
+        tex?.dispose?.();
+      }
+      this.texturesByCoat = {};
+    }
+    if (this.keypointMarkers) {
+      for (const dot of this.keypointMarkers.children) {
+        dot.geometry?.dispose?.();
+        dot.material?.dispose?.();
+      }
+      this.keypointMarkers.clear();
+    }
+    if (this.muscleMarkers && typeof this.muscleMarkers === 'object') {
+      for (const sphere of Object.values(this.muscleMarkers)) {
+        sphere?.geometry?.dispose?.();
+        sphere?.material?.dispose?.();
+      }
+      this.muscleMarkers = {};
+    }
   }
 }
 

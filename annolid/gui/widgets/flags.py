@@ -104,15 +104,43 @@ class FlagTable(QTableWidget):
         self._update_row_order()
 
     def _update_row_order(self):
+        if len(self._row_order) != self.rowCount():
+            return
+        if self._row_order == list(range(self.rowCount())):
+            return
+        snapshot = []
+        for old_idx in self._row_order:
+            name_widget = self.cellWidget(old_idx, self.COLUMN_NAME)
+            checkbox = self.cellWidget(old_idx, self.COLUMN_ACTIVE)
+            name_text = (
+                name_widget.text()
+                if isinstance(name_widget, QtWidgets.QLineEdit)
+                else ""
+            )
+            is_checked = (
+                checkbox.isChecked() if isinstance(checkbox, QCheckBox) else False
+            )
+            snapshot.append((name_text, is_checked))
+
         self.blockSignals(True)
         try:
-            for new_idx, old_idx in enumerate(self._row_order):
-                if new_idx != old_idx:
-                    for col in range(self.columnCount()):
-                        widget = self.cellWidget(old_idx, col)
-                        if widget:
-                            self.removeCellWidget(old_idx, col)
-                            self.setCellWidget(new_idx, col, widget)
+            for new_idx, (name_text, is_checked) in enumerate(snapshot):
+                name_widget = self.cellWidget(new_idx, self.COLUMN_NAME)
+                if isinstance(name_widget, QtWidgets.QLineEdit):
+                    name_widget.blockSignals(True)
+                    name_widget.setText(name_text)
+                    name_widget.blockSignals(False)
+                checkbox = self.cellWidget(new_idx, self.COLUMN_ACTIVE)
+                if isinstance(checkbox, QCheckBox):
+                    checkbox.blockSignals(True)
+                    checkbox.setChecked(is_checked)
+                    checkbox.blockSignals(False)
+                    self._update_checkbox_icon(checkbox, is_checked)
+                for col in (self.COLUMN_START, self.COLUMN_END):
+                    btn = self.cellWidget(new_idx, col)
+                    if btn is not None:
+                        btn.setProperty("row", new_idx)
+            self._row_order = list(range(self.rowCount()))
         finally:
             self.blockSignals(False)
 
@@ -148,7 +176,7 @@ class FlagTable(QTableWidget):
         checkbox = QCheckBox()
         checkbox.setChecked(value)
         checkbox.stateChanged.connect(
-            lambda state: self._update_checkbox_icon(checkbox, state == Qt.Checked)
+            lambda _state, cb=checkbox: self._update_checkbox_icon(cb, cb.isChecked())
         )
         self.setCellWidget(row, self.COLUMN_ACTIVE, checkbox)
 

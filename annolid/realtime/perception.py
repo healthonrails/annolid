@@ -843,6 +843,22 @@ class PerceptionProcess:
         cleanup_errors = []
         with contextlib.suppress(Exception):
             self.segment_recorder.close()
+        completed_segments = []
+        with contextlib.suppress(Exception):
+            completed_segments = self.segment_recorder.pop_completed_segments()
+        for segment in completed_segments:
+            try:
+                await self.publisher.publish_status(
+                    {
+                        "event": "detection_segment_saved",
+                        "path": str(segment.get("path") or ""),
+                        "duration_sec": float(segment.get("duration_sec") or 0.0),
+                        "labels": list(segment.get("labels") or []),
+                        "timestamp": float(segment.get("timestamp") or time.time()),
+                    }
+                )
+            except Exception as e:
+                logger.warning("Failed to publish final segment status: %s", e)
         try:
             await self.video_source.cleanup()
         except Exception as e:

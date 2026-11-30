@@ -63,6 +63,10 @@ class DecisionProcess:
         self.perception_sub.setsockopt(zmq.LINGER, 0)
         self.action_push: zmq.asyncio.Socket = self.context.socket(zmq.PUSH)
         self.action_push.setsockopt(zmq.LINGER, 0)
+        with contextlib.suppress(Exception):
+            self.action_push.setsockopt(zmq.SNDHWM, 8)
+        with contextlib.suppress(Exception):
+            self.action_push.setsockopt(zmq.IMMEDIATE, 1)
 
         now = time.monotonic()
         self.state: TrialState = TrialState.INTER_TRIAL_INTERVAL
@@ -88,10 +92,10 @@ class DecisionProcess:
 
     async def run(self) -> None:
         """Main execution loop for the decision process."""
-        await self._setup()
-        logger.info(f"Decision process started. Current state: {self.state.name}")
-
         try:
+            await self._setup()
+            logger.info(f"Decision process started. Current state: {self.state.name}")
+
             while self.running:
                 try:
                     await self.process_state_logic()
@@ -146,20 +150,28 @@ class DecisionProcess:
         elif self.state == TrialState.TIMEOUT:
             await self._transition_to(TrialState.INTER_TRIAL_INTERVAL, now=current_time)
 
+    @staticmethod
+    def _parse_confidence(detection: Dict[str, Any]) -> Optional[float]:
+        import math
+
+        raw = detection.get("confidence", 1.0)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) else None
+
     def _matches_detection(self, detection: Dict[str, Any]) -> bool:
         behavior = str(detection.get("behavior") or "").strip()
         if not behavior or behavior.lower() != self.target_behavior.lower():
             return False
-        try:
-            confidence = float(detection.get("confidence", 1.0))
-        except (TypeError, ValueError):
-            confidence = 0.0
-        if confidence < self.min_confidence:
+        confidence = self._parse_confidence(detection)
+        if confidence is None or confidence < self.min_confidence:
             return False
         if self.camera_id:
             metadata = detection.get("metadata") or {}
             det_camera = str(metadata.get("camera_id") or "").strip()
-            if det_camera and det_camera != self.camera_id:
+            if det_camera != self.camera_id:
                 return False
         return True
 
@@ -172,12 +184,15 @@ class DecisionProcess:
         if not self._matches_detection(detection):
             return False
 
+        confidence = self._parse_confidence(detection)
+        if confidence is None:
+            return False
         logger.info(f"Target behavior '{self.target_behavior}' detected!")
         command = {
             "action": "trigger_reward_valve",
             "duration_ms": self.reward_duration_ms,
             "behavior": str(detection.get("behavior") or self.target_behavior),
-            "confidence": float(detection.get("confidence", 1.0)),
+            "confidence": confidence,
             "timestamp": time.time(),
         }
         await self.action_push.send_json(command)

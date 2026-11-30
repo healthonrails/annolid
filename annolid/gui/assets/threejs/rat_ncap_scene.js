@@ -196,15 +196,29 @@ let treadmillScroll = 0;
 
 function rebuildArena(arenaId, bumpCm = 0) {
   activeArena = String(arenaId || 'treadmill').toLowerCase();
+  const disposedMaterials = new Set();
+  const disposedTextures = new Set();
   while (arenaGroup.children.length > 0) {
     const ch = arenaGroup.children.pop();
     ch.traverse?.(node => {
       node.geometry?.dispose?.();
       if (node.material) {
-        (Array.isArray(node.material) ? node.material : [node.material]).forEach(m => m.dispose?.());
+        (Array.isArray(node.material) ? node.material : [node.material]).forEach(m => {
+          if (!m) return;
+          if (m.map && !disposedTextures.has(m.map)) {
+            disposedTextures.add(m.map);
+            m.map.dispose?.();
+          }
+          if (!disposedMaterials.has(m)) {
+            disposedMaterials.add(m);
+            m.dispose?.();
+          }
+        });
       }
     });
   }
+  floorTex = null;
+  floorMesh = null;
 
   const bumpM = Math.max(0, Number(bumpCm) || 0) * 0.01;
   const size = 24;
@@ -233,15 +247,17 @@ function rebuildArena(arenaId, bumpCm = 0) {
   floorMesh.receiveShadow = true;
   arenaGroup.add(floorMesh);
 
-  const wallMat = new THREE.MeshPhysicalMaterial({
-    color: 0xdce4ee,
-    roughness: 0.22,
-    metalness: 0.04,
-    transparent: true,
-    opacity: 0.26,
-  });
+  const createWallMat = () =>
+    new THREE.MeshPhysicalMaterial({
+      color: 0xdce4ee,
+      roughness: 0.22,
+      metalness: 0.04,
+      transparent: true,
+      opacity: 0.26,
+    });
 
   if (activeArena === 'open_field') {
+    const wallMat = createWallMat();
     const half = 6.2;
     const h = 1.6;
     const thick = 0.12;
@@ -257,6 +273,7 @@ function rebuildArena(arenaId, bumpCm = 0) {
       arenaGroup.add(wall);
     }
   } else if (activeArena === 'circular_open_field') {
+    const wallMat = createWallMat();
     const wall = new THREE.Mesh(new THREE.CylinderGeometry(6.2, 6.2, 1.6, 48, 1, true), wallMat);
     wall.position.y = 0.8;
     wall.material.side = THREE.DoubleSide;
@@ -827,10 +844,11 @@ wireControls();
 
 const clock = new THREE.Clock();
 let simAccum = 0;
+let animationFrameId = 0;
 
 function animate() {
   if (!DATASET_CAPTURE) {
-    requestAnimationFrame(animate);
+    animationFrameId = requestAnimationFrame(animate);
     const frameDt = Math.min(clock.getDelta(), 0.1);
     if (!uiState.paused && !document.hidden) {
       simAccum += frameDt;
@@ -925,3 +943,43 @@ initScene().catch(err => {
     statusEl.textContent = `Could not load Rat v2 3D model: ${err?.message || err}`;
   }
 });
+
+window.addEventListener(
+  'pagehide',
+  () => {
+    if (animationFrameId) {
+      cancelAnimationFrame(animationFrameId);
+      animationFrameId = 0;
+    }
+    controls?.dispose?.();
+    if (typeof segRenderTarget !== 'undefined' && segRenderTarget) {
+      segRenderTarget.dispose?.();
+    }
+    if (scene?.environment) {
+      scene.environment.dispose?.();
+    }
+    const disposedMaterials = new Set();
+    const disposedTextures = new Set();
+    while (arenaGroup.children.length > 0) {
+      const ch = arenaGroup.children.pop();
+      ch.traverse?.(node => {
+        node.geometry?.dispose?.();
+        if (node.material) {
+          (Array.isArray(node.material) ? node.material : [node.material]).forEach(m => {
+            if (!m) return;
+            if (m.map && !disposedTextures.has(m.map)) {
+              disposedTextures.add(m.map);
+              m.map.dispose?.();
+            }
+            if (!disposedMaterials.has(m)) {
+              disposedMaterials.add(m);
+              m.dispose?.();
+            }
+          });
+        }
+      });
+    }
+    rat?.dispose?.();
+  },
+  { once: true }
+);

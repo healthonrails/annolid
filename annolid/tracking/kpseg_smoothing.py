@@ -99,6 +99,15 @@ class KeypointSmoother:
         self._one_euro_state.clear()
         self._kalman_state.clear()
 
+    def reset_label(self, label: str) -> None:
+        """Reset smoothing state for a single keypoint/channel label."""
+        self._ema_state.pop(label, None)
+        pair = self._one_euro_state.pop(label, None)
+        if pair is not None:
+            pair[0].reset()
+            pair[1].reset()
+        self._kalman_state.pop(label, None)
+
     def _ensure_one_euro(self, key: str) -> Tuple[_OneEuroFilter, _OneEuroFilter]:
         state = self._one_euro_state.get(key)
         if state is not None:

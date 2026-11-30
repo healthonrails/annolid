@@ -5,11 +5,6 @@ from qtpy.QtWidgets import QApplication, QDialog, QVBoxLayout, QLabel, QPushButt
 from annolid.utils.devices import get_device
 from annolid.version import get_version
 
-try:
-    import torch
-except ImportError:
-    torch = None
-
 
 def get_annolid_version():
     return get_version()
@@ -19,7 +14,7 @@ def get_conda_version():
     # Retrieve Conda version using subprocess
     try:
         result = subprocess.check_output(
-            ["conda", "--version"], universal_newlines=True
+            ["conda", "--version"], universal_newlines=True, timeout=5
         )
         return result.strip()
     except Exception:
@@ -30,11 +25,16 @@ def get_conda_env():
     # Retrieve Conda environment name using subprocess
     try:
         result = subprocess.check_output(
-            ["conda", "info", "--envs"], universal_newlines=True
+            ["conda", "info", "--envs"], universal_newlines=True, timeout=5
         )
         env_lines = result.strip().split("\n")
         current_env_line = [line for line in env_lines if "*" in line][0]
-        return current_env_line.split()[1]
+        parts = current_env_line.split()
+        if not parts:
+            return "N/A"
+        if parts[0] != "*":
+            return parts[0]
+        return parts[1] if len(parts) > 1 else "N/A"
     except Exception:
         return "N/A"
 
@@ -53,7 +53,12 @@ class SystemInfoDialog(QDialog):
         # Application-specific information
         annolid_version_label = QLabel(f"AnnoLid Version: {get_annolid_version()}")
         device_label = QLabel(f"Device: {get_device()}")
-        pytorch_version = torch.__version__ if torch is not None else "not installed"
+        try:
+            import torch  # type: ignore
+
+            pytorch_version = torch.__version__
+        except ImportError:
+            pytorch_version = "not installed"
         pytorch_version_label = QLabel(f"PyTorch Version: {pytorch_version}")
 
         # Python, Conda, and environment information
