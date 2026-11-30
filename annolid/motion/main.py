@@ -60,23 +60,26 @@ class VideoFrameDataset(IterableDataset):
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
-        cv2.destroyAllWindows()
         self.close()
 
 
 def viz(img, flo):
-    img = img[0].permute(1, 2, 0).cpu().numpy()
-    flo = flo[0].permute(1, 2, 0).cpu().numpy()
+    img_np = np.clip(img[0].permute(1, 2, 0).detach().cpu().numpy(), 0, 255).astype(
+        np.uint8
+    )
+    img_bgr = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
+    flo_np = flo[0].permute(1, 2, 0).detach().cpu().numpy()
 
-    # map flow to rgb image
-    flo = flow_viz.flow_to_image(flo)
-    img_flo = np.concatenate([img, flo], axis=0)
+    # Map flow to BGR image matching OpenCV's imshow color order.
+    flo_bgr = flow_viz.flow_to_image(flo_np, convert_to_bgr=True)
+    img_flo = np.concatenate([img_bgr, flo_bgr], axis=0)
     cv2.imshow("Flow", img_flo)
+    return cv2.waitKey(1) & 0xFF
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--video_path", default=None, help="video path")
+    parser.add_argument("--video_path", required=True, help="video path")
     parser.add_argument(
         "--model", default="weights/raft-things.pth", help="restore checkpoint"
     )
@@ -110,20 +113,23 @@ def main():
     try:
         with torch.inference_mode():
             for image1, image2 in loader:
-                image1 = image1.permute(0, 3, 1, 2).float()
-                image2 = image2.permute(0, 3, 1, 2).float()
-
-                image1 = image1.to(DEVICE)
-                image2 = image2.to(DEVICE)
-                padder = InputPadder(image1.shape)
-                image1, image2 = padder.pad(image1, image2)
-                flow_low, flow_up = model(image1, image2, iters=20, test_mode=True)
-                viz(image1, flow_up)
+                image1_raw = image1.permute(0, 3, 1, 2).float().to(DEVICE)
+                image2_raw = image2.permute(0, 3, 1, 2).float().to(DEVICE)
+                padder = InputPadder(image1_raw.shape)
+                image1_pad, image2_pad = padder.pad(image1_raw, image2_raw)
+                _flow_low, flow_up = model(
+                    image1_pad, image2_pad, iters=20, test_mode=True
+                )
+                flow_up = padder.unpad(flow_up)
+                key = viz(image1_raw, flow_up)
                 if counter % 10 == 0:
                     print(flow_up)
+                if key == 27:
+                    break
                 counter += 1
     finally:
         video_dataset.close()
+        cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":

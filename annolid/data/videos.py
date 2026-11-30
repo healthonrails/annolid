@@ -725,6 +725,11 @@ def extract_frames(
 
         hsv = np.zeros_like(old_frame)
         hsv[..., 1] = 255
+        old_mask = (
+            subtractor.apply(old_frame)
+            if (algo == "flow" and num_frames != -1)
+            else None
+        )
 
         # keeped frame index
         ki = 0
@@ -754,7 +759,8 @@ def extract_frames(
                 continue
             if algo == "flow" and num_frames != -1:
                 mask = subtractor.apply(frame)
-                old_mask = subtractor.apply(old_frame)
+                if old_mask is None:
+                    old_mask = mask
 
                 out_frame = cv2.bitwise_and(frame, frame, mask=mask)
                 old_out_frame = cv2.bitwise_and(old_frame, old_frame, mask=old_mask)
@@ -768,11 +774,18 @@ def extract_frames(
 
                     if show_flow:
                         mag, ang = cv2.cartToPolar(flow[..., 0], flow[..., 1])
-                        hsv[..., 0] = ang * 180 / np.pi / 2
+                        hsv[..., 0] = np.clip(ang * 180.0 / np.pi / 2.0, 0, 179)
                         hsv[..., 2] = cv2.normalize(mag, None, 0, 255, cv2.NORM_MINMAX)
                         rgb = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+                    else:
+                        mag = np.hypot(flow[..., 0], flow[..., 1])
 
-                    q_score = int(np.abs(np.sum(flow.reshape(-1))))
+                    finite_mag = mag[np.isfinite(mag)]
+                    q_score = (
+                        int(round(float(np.sum(finite_mag, dtype=np.float64))))
+                        if finite_mag.size > 0
+                        else 0
+                    )
                     progress_msg = f"processing frame {frame_number}, the diff to prev frame is {q_score}."
 
                     if len(keeped_frames) < num_frames:
@@ -792,6 +805,7 @@ def extract_frames(
                     )
 
                 old_frame = frame
+                old_mask = mask
             if show_flow:
                 key = cv2.waitKey(1)
                 if key == 27:

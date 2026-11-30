@@ -755,8 +755,9 @@ def select_flow_frame_indices(
                 flow = cv2.calcOpticalFlowFarneback(
                     prev_gray, gray, None, 0.5, 3, 13, 2, 5, 1.1, 0
                 )
-                mag = np.sqrt(flow[..., 0] ** 2 + flow[..., 1] ** 2)
-                score = float(np.mean(mag))
+                mag = np.hypot(flow[..., 0], flow[..., 1])
+                finite_mag = mag[np.isfinite(mag)]
+                score = float(np.mean(finite_mag)) if finite_mag.size > 0 else 0.0
             else:
                 score = 0.0
             prev_gray = gray

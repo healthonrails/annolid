@@ -8,6 +8,7 @@ from qtpy import QtCore
 from annolid.gui.widgets.optical_flow_tool import OpticalFlowTool
 from annolid.motion.optical_flow import (
     OpticalFlowPreferences,
+    coerce_bool,
     normalize_optical_flow_backend,
 )
 from annolid.utils.logger import logger
@@ -110,6 +111,12 @@ class OpticalFlowManager(QtCore.QObject):
                 )
                 self._preferences = loaded
                 loaded.apply_to_target(self)
+                raw_compute = settings.value(
+                    "optical_flow/compute", self.compute_optical_flow
+                )
+                self.compute_optical_flow = coerce_bool(
+                    raw_compute, self.compute_optical_flow
+                )
             except Exception:
                 logger.warning(
                     "Failed to load persisted optical-flow settings; using defaults.",
@@ -121,7 +128,13 @@ class OpticalFlowManager(QtCore.QObject):
         self.optical_flow_backend = normalize_optical_flow_backend(backend)
         self._preferences.backend = self.optical_flow_backend
         self._apply_to_window()
+        settings = getattr(self.window, "settings", None)
+        if isinstance(settings, QtCore.QSettings):
+            settings.setValue("optical_flow/backend", self.optical_flow_backend)
 
     def set_compute_optical_flow(self, enabled: bool) -> None:
         self.compute_optical_flow = bool(enabled)
         self._apply_to_window()
+        settings = getattr(self.window, "settings", None)
+        if isinstance(settings, QtCore.QSettings):
+            settings.setValue("optical_flow/compute", self.compute_optical_flow)

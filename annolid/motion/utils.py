@@ -8,7 +8,6 @@ https://github.com/princeton-vl/RAFT/blob/master/core/utils.py
 import torch
 import torch.nn.functional as F
 import numpy as np
-from scipy import interpolate
 
 
 class InputPadder:
@@ -38,6 +37,8 @@ class InputPadder:
 
 
 def forward_interpolate(flow):
+    from scipy import interpolate
+
     flow = flow.detach().cpu().numpy()
     dx, dy = flow[0], flow[1]
 

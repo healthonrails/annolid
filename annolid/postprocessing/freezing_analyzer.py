@@ -13,7 +13,13 @@ import numpy as np
 import pandas as pd
 import pycocotools.mask as mask_util
 
+from annolid.motion.optical_flow import (
+    compute_mask_motion_index,
+    compute_optical_flow_field,
+    normalize_optical_flow_backend,
+)
 from annolid.utils import draw
+from annolid.utils.devices import clear_device_cache
 
 logger = logging.getLogger(__name__)
 
@@ -98,11 +104,22 @@ class FreezingAnalyzer:
         iou_threshold: float = 0.9,
         motion_threshold: float = 0.12,
         target_instance: str = "Mouse",
+        *,
+        flow_backend: str = "farneback",
+        flow_scale: float = 1.0,
+        flow_max_dim: Optional[int] = None,
     ):
         self.video_file = str(video_file) if video_file is not None else ""
         self.iou_threshold = float(iou_threshold)
         self.motion_threshold = float(motion_threshold)
         self.target_instance = target_instance
+        self.flow_backend = normalize_optical_flow_backend(flow_backend)
+        self.flow_scale = float(flow_scale) if float(flow_scale) > 0.0 else 1.0
+        self.flow_max_dim = (
+            int(flow_max_dim)
+            if (flow_max_dim is not None and int(flow_max_dim) > 0)
+            else None
+        )
         self.tracking_results_name = (
             str(tracking_results) if tracking_results is not None else None
         )
@@ -135,9 +152,14 @@ class FreezingAnalyzer:
         if not valid_mask.any():
             return {}
         valid_df = df.loc[valid_mask]
+        has_inst = "instance_name" in valid_df.columns
         for frame_idx, group_df in valid_df.groupby(
             frame_nums.loc[valid_mask].astype(int), sort=False
         ):
+            if has_inst:
+                group_df = group_df.dropna(subset=["instance_name"]).drop_duplicates(
+                    subset=["instance_name"], keep="last"
+                )
             groups[int(frame_idx)] = group_df
         return groups
 
@@ -161,30 +183,84 @@ class FreezingAnalyzer:
             model.eval()
         return model
 
-    def motion(self, prev: np.ndarray, cur: np.ndarray, deep: bool = False):
+    def motion(
+        self,
+        prev: np.ndarray,
+        cur: np.ndarray,
+        deep: bool = False,
+        *,
+        device: Optional[str] = None,
+    ) -> np.ndarray:
         if self.motion_model is not None and deep:
             import torch
 
             try:
-                device = next(self.motion_model.parameters()).device
+                model_device = next(self.motion_model.parameters()).device
             except StopIteration:
-                device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-            moving_image = torch.from_numpy(prev).unsqueeze(0).unsqueeze(0)
-            input_fixed = torch.from_numpy(cur).unsqueeze(0).unsqueeze(0)
-            input_moving = moving_image.to(device).float()
-            input_fixed = input_fixed.to(device).float()
-            with torch.inference_mode():
-                _warp, flow = self.motion_model(input_moving, input_fixed)
+                model_device = torch.device(
+                    "cuda" if torch.cuda.is_available() else "cpu"
+                )
+            prev_c = np.ascontiguousarray(prev)
+            cur_c = np.ascontiguousarray(cur)
+            moving_image = torch.from_numpy(prev_c).unsqueeze(0).unsqueeze(0).float()
+            fixed_image = torch.from_numpy(cur_c).unsqueeze(0).unsqueeze(0).float()
+
+            def _infer_on(target_device: torch.device) -> torch.Tensor:
+                with torch.inference_mode():
+                    _warp, out_flow = self.motion_model(
+                        moving_image.to(target_device),
+                        fixed_image.to(target_device),
+                    )
+                return out_flow
+
+            try:
+                flow = _infer_on(model_device)
+            except Exception as exc:
+                if model_device.type == "cpu":
+                    raise
+                clear_device_cache(torch_module=torch, device=model_device)
+                cpu_device = torch.device("cpu")
+                warning = (
+                    f"Deep motion model failed on {model_device} ({exc}); "
+                    "retrying on CPU."
+                )
+                logger.warning(warning)
+                if warning not in self.warnings:
+                    self.warnings.append(warning)
+                self.motion_model.to(cpu_device)
+                flow = _infer_on(cpu_device)
+
             flow_np = flow.detach().cpu().squeeze(0).permute(1, 2, 0).numpy()
             if flow_np.shape[:2] != prev.shape[:2]:
+                src_h, src_w = flow_np.shape[:2]
+                dst_h, dst_w = prev.shape[:2]
                 flow_np = cv2.resize(
                     flow_np,
-                    (prev.shape[1], prev.shape[0]),
+                    (dst_w, dst_h),
                     interpolation=cv2.INTER_LINEAR,
                 )
-            return np.rint(flow_np)
+                if src_h > 0 and src_w > 0:
+                    # SpatialTransformer deformation field is ordered (dy, dx).
+                    flow_np[..., 0] *= float(dst_h) / float(src_h)
+                    flow_np[..., 1] *= float(dst_w) / float(src_w)
+            if not np.isfinite(flow_np).all():
+                flow_np = np.nan_to_num(flow_np, nan=0.0, posinf=0.0, neginf=0.0)
+            return np.rint(flow_np).astype(np.float32, copy=False)
 
-        return cv2.calcOpticalFlowFarneback(prev, cur, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+        return compute_optical_flow_field(
+            prev,
+            cur,
+            scale=self.flow_scale,
+            max_dim=self.flow_max_dim,
+            backend=self.flow_backend,
+            torch_device=device,
+            farneback_pyr_scale=0.5,
+            farneback_levels=3,
+            farneback_winsize=15,
+            farneback_iterations=3,
+            farneback_poly_n=5,
+            farneback_poly_sigma=1.2,
+        )
 
     def _frame_from_video(self, video):
         while video.isOpened():
@@ -201,9 +277,16 @@ class FreezingAnalyzer:
         width: int,
         height: int,
         video_suffix: str = "results",
+        *,
+        output_path: Optional[str | Path] = None,
     ):
-        video_name = f"{os.path.splitext(str(video_file))[0]}_{video_suffix}.mp4"
-        self.last_motion_video_path = Path(video_name)
+        video_name = (
+            str(output_path)
+            if output_path is not None
+            else f"{os.path.splitext(str(video_file))[0]}_{video_suffix}.mp4"
+        )
+        if output_path is None:
+            self.last_motion_video_path = Path(video_name)
         fps_safe = (
             float(target_fps)
             if math.isfinite(float(target_fps)) and float(target_fps) > 0
@@ -260,6 +343,9 @@ class FreezingAnalyzer:
             raise RuntimeError(f"Unable to open video file: {self.video_file}")
 
         video_writer = None
+        target_video_path: Optional[Path] = None
+        tmp_video_path: Optional[Path] = None
+        completed_cleanly = False
         cancelled = False
         try:
             width = int(video.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -281,7 +367,7 @@ class FreezingAnalyzer:
             frame_groups = self._build_frame_groups()
             empty_frame_df = self.tracking_results.iloc[0:0]
 
-            frame_number = max(0, int(video.get(cv2.CAP_PROP_POS_FRAMES)) - 1)
+            frame_number = 0
             prvs = cv2.cvtColor(frame1, cv2.COLOR_BGR2GRAY)
             prvs = cv2.blur(prvs, (5, 5))
             prvs_instances = frame_groups.get(frame_number, empty_frame_df)
@@ -319,9 +405,41 @@ class FreezingAnalyzer:
                 self.motion_model = None
 
             if write_video:
-                video_writer = self.get_video_writer(
-                    self.video_file, frames_per_second, width, height
+                target_video_path = Path(
+                    f"{os.path.splitext(str(self.video_file))[0]}_results.mp4"
                 )
+                target_video_path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    dir=str(target_video_path.parent),
+                    prefix=f".{target_video_path.stem}.",
+                    suffix=".mp4",
+                    delete=False,
+                ) as tmp_vid:
+                    tmp_video_path = Path(tmp_vid.name)
+                video_writer = self.get_video_writer(
+                    self.video_file,
+                    frames_per_second,
+                    width,
+                    height,
+                    output_path=tmp_video_path,
+                )
+                if not video_writer.isOpened():
+                    warning = (
+                        f"Unable to open motion video writer at "
+                        f"{target_video_path}; continuing without video export."
+                    )
+                    logger.warning(warning)
+                    self.warnings.append(warning)
+                    video_writer.release()
+                    video_writer = None
+                    try:
+                        tmp_video_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    tmp_video_path = None
+                    target_video_path = None
+                    self.last_motion_video_path = None
+                    render_visuals = bool(show_window)
 
             instance_status: dict[Any, int] = {
                 inst: 0 for inst in self.instance_names()
@@ -336,7 +454,7 @@ class FreezingAnalyzer:
                 if not ret or frame2 is None:
                     break
 
-                frame_number = max(0, int(video.get(cv2.CAP_PROP_POS_FRAMES)) - 1)
+                frame_number += 1
                 current_instances = frame_groups.get(frame_number, empty_frame_df)
 
                 if not prvs_instances.empty and not current_instances.empty:
@@ -349,36 +467,59 @@ class FreezingAnalyzer:
                 else:
                     df_prvs_cur = pd.DataFrame()
 
+                next_gray = cv2.cvtColor(frame2, cv2.COLOR_BGR2GRAY)
+                next_gray = cv2.blur(next_gray, (5, 5))
+
+                if df_prvs_cur.empty and not render_visuals:
+                    # Reset streak counters for absent instances so freezing state
+                    # cannot leak across long tracking disappearances.
+                    for inst_key in instance_status:
+                        instance_status[inst_key] = 0
+                    if progress_callback is not None:
+                        progress_callback(
+                            frame_number,
+                            total_frames,
+                            f"Estimating motion (frame {frame_number}/{total_frames or '?'})",
+                        )
+                    prvs = next_gray
+                    frame1 = frame2
+                    prvs_instances = current_instances
+                    continue
+
                 if not df_prvs_cur.empty:
                     df_prvs_cur["mask_iou"] = df_prvs_cur.apply(self.mask_iou, axis=1)
 
-                next_gray = cv2.cvtColor(frame2, cv2.COLOR_BGR2GRAY)
-                next_gray = cv2.blur(next_gray, (5, 5))
-                flow = self.motion(prvs, next_gray, deep)
+                flow = self.motion(prvs, next_gray, deep, device=device)
                 mag, ang = cv2.cartToPolar(flow[..., 0], flow[..., 1])
 
                 bgr = None
                 if render_visuals and hsv is not None:
-                    hsv[..., 0] = ang * 180 / np.pi / 2
-                    hsv[..., 2] = cv2.normalize(mag, None, 0, 255, cv2.NORM_MINMAX)
+                    hsv[..., 0] = np.clip(ang * 180.0 / np.pi / 2.0, 0, 179)
+                    mag_max = float(mag.max()) if mag.size else 0.0
+                    mag_min = float(mag.min()) if mag.size else 0.0
+                    if mag_max <= 1e-6:
+                        hsv[..., 2] = 0
+                    elif (mag_max - mag_min) <= 1e-6:
+                        hsv[..., 2] = 255
+                    else:
+                        hsv[..., 2] = cv2.normalize(mag, None, 0, 255, cv2.NORM_MINMAX)
                     bgr = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
 
+                seen_instances: set[Any] = set()
                 for _index, _row in df_prvs_cur.iterrows():
                     inst_name = _row.instance_name
+                    seen_instances.add(inst_name)
                     instance_status.setdefault(inst_name, 0)
                     mask_motion = 0.0
-                    parsed_mask = _parse_rle_mask(getattr(_row, "segmentation_y", None))
+                    # Forward flow (prvs -> next) is defined on frame1 (`_x`) coordinates.
+                    parsed_mask = _parse_rle_mask(
+                        getattr(_row, "segmentation_x", None)
+                    ) or _parse_rle_mask(getattr(_row, "segmentation_y", None))
                     decoded_mask = None
                     if parsed_mask is not None:
                         try:
                             decoded_mask = mask_util.decode(parsed_mask)[:, :]
-                            with np.errstate(divide="ignore", invalid="ignore"):
-                                denom = float(np.sum(decoded_mask))
-                                mask_motion = (
-                                    float(np.sum(decoded_mask * mag) / denom)
-                                    if denom > 0.0
-                                    else 0.0
-                                )
+                            mask_motion = compute_mask_motion_index(mag, decoded_mask)
                         except Exception:
                             logger.debug(
                                 "Failed decoding segmentation mask during motion estimation",
@@ -409,19 +550,29 @@ class FreezingAnalyzer:
                     )
 
                     if bgr is not None:
-                        x1_y = _safe_finite_float(getattr(_row, "x1_y", None))
-                        y1_y = _safe_finite_float(getattr(_row, "y1_y", None))
-                        x2_y = _safe_finite_float(getattr(_row, "x2_y", None))
-                        y2_y = _safe_finite_float(getattr(_row, "y2_y", None))
-                        has_bbox = all(v is not None for v in (x1_y, y1_y, x2_y, y2_y))
+                        x1_val = _safe_finite_float(
+                            getattr(_row, "x1_x", getattr(_row, "x1_y", None))
+                        )
+                        y1_val = _safe_finite_float(
+                            getattr(_row, "y1_x", getattr(_row, "y1_y", None))
+                        )
+                        x2_val = _safe_finite_float(
+                            getattr(_row, "x2_x", getattr(_row, "x2_y", None))
+                        )
+                        y2_val = _safe_finite_float(
+                            getattr(_row, "y2_x", getattr(_row, "y2_y", None))
+                        )
+                        has_bbox = all(
+                            v is not None for v in (x1_val, y1_val, x2_val, y2_val)
+                        )
 
                         if decoded_mask is not None:
                             bgr = draw.draw_binary_masks(
                                 bgr, [decoded_mask], [inst_name]
                             )
                             if has_bbox:
-                                cx = int((x1_y + x2_y) / 2)
-                                cy = int((y1_y + y2_y) / 2)
+                                cx = int((x1_val + x2_val) / 2)
+                                cy = int((y1_val + y2_val) / 2)
                                 label = (
                                     inst_name.split("_")[-1]
                                     if isinstance(inst_name, str)
@@ -442,10 +593,14 @@ class FreezingAnalyzer:
                         ):
                             draw.draw_boxes(
                                 bgr,
-                                [[x1_y, y1_y, x2_y, y2_y]],
+                                [[x1_val, y1_val, x2_val, y2_val]],
                                 identities=[f"Motion: {mask_motion:.2f}"],
                                 draw_track=False,
                             )
+
+                for inst_key in list(instance_status.keys()):
+                    if inst_key not in seen_instances:
+                        instance_status[inst_key] = 0
 
                 if render_visuals and bgr is not None:
                     dst = cv2.addWeighted(frame1, 1, bgr, 1, 0)
@@ -469,18 +624,23 @@ class FreezingAnalyzer:
                 prvs = next_gray
                 frame1 = frame2
                 prvs_instances = current_instances
+            completed_cleanly = not cancelled
         finally:
             video.release()
             if video_writer is not None:
                 video_writer.release()
             if show_window:
                 cv2.destroyAllWindows()
-            if cancelled and self.last_motion_video_path is not None:
-                try:
-                    self.last_motion_video_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                self.last_motion_video_path = None
+            if tmp_video_path is not None:
+                if completed_cleanly and target_video_path is not None:
+                    os.replace(tmp_video_path, target_video_path)
+                    self.last_motion_video_path = target_video_path
+                else:
+                    try:
+                        tmp_video_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    self.last_motion_video_path = None
 
         motion_columns = [
             "frame_number",
@@ -489,11 +649,21 @@ class FreezingAnalyzer:
             "mask_iou",
             "freezing",
         ]
-        df_motion = (
-            pd.DataFrame(self.motion_values, columns=motion_columns)
-            if self.motion_values
-            else pd.DataFrame(columns=motion_columns)
-        )
+        if self.motion_values:
+            df_motion = pd.DataFrame(self.motion_values, columns=motion_columns)
+            df_motion = df_motion.drop_duplicates(
+                subset=["frame_number", "instance_name"], keep="last"
+            )
+        else:
+            df_motion = pd.DataFrame(
+                {
+                    "frame_number": pd.Series(dtype="int64"),
+                    "instance_name": pd.Series(dtype="object"),
+                    "motion_index": pd.Series(dtype="float64"),
+                    "mask_iou": pd.Series(dtype="float64"),
+                    "freezing": pd.Series(dtype="float64"),
+                }
+            )
         if (
             isinstance(self.tracking_results, pd.DataFrame)
             and not self.tracking_results.empty
@@ -501,12 +671,22 @@ class FreezingAnalyzer:
                 self.tracking_results.columns
             )
         ):
-            df_res = pd.merge(
-                self.tracking_results,
-                df_motion,
-                how="left",
-                on=["frame_number", "instance_name"],
+            base_tracking = self.tracking_results.drop(
+                columns=["motion_index", "mask_iou", "freezing"],
+                errors="ignore",
             )
+            if df_motion.empty:
+                df_res = base_tracking.copy()
+                df_res["motion_index"] = np.nan
+                df_res["mask_iou"] = np.nan
+                df_res["freezing"] = np.nan
+            else:
+                df_res = pd.merge(
+                    base_tracking,
+                    df_motion,
+                    how="left",
+                    on=["frame_number", "instance_name"],
+                )
         else:
             df_res = df_motion
 

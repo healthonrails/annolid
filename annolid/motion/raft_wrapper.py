@@ -128,16 +128,33 @@ class RAFTOpticalFlow(torch.nn.Module):
             raise ValueError(
                 f"Expected 2D, 3D, or 4D tensors for RAFT, got {tuple(img1.shape)} and {tuple(img2.shape)}"
             )
+        if img1.shape[0] != img2.shape[0] or img1.shape[-2:] != img2.shape[-2:]:
+            raise ValueError(
+                f"RAFT inputs must match in batch and spatial dimensions, got "
+                f"{tuple(img1.shape)} and {tuple(img2.shape)}"
+            )
+        if img1.shape[-2] <= 0 or img1.shape[-1] <= 0:
+            raise ValueError(
+                f"RAFT inputs must have positive spatial dimensions, got {tuple(img1.shape)}"
+            )
 
         # Ensure 3 channels (expand grayscale, drop alpha on RGBA/BGRA).
         if img1.shape[1] == 1:
             img1 = img1.expand(-1, 3, -1, -1)
         elif img1.shape[1] > 3:
             img1 = img1[:, :3]
+        elif img1.shape[1] != 3:
+            raise ValueError(
+                f"Unsupported channel count for RAFT img1: {img1.shape[1]}"
+            )
         if img2.shape[1] == 1:
             img2 = img2.expand(-1, 3, -1, -1)
         elif img2.shape[1] > 3:
             img2 = img2[:, :3]
+        elif img2.shape[1] != 3:
+            raise ValueError(
+                f"Unsupported channel count for RAFT img2: {img2.shape[1]}"
+            )
 
         img1 = img1.to(device=device, non_blocking=False)
         img2 = img2.to(device=device, non_blocking=False)
@@ -203,7 +220,7 @@ def get_raft_model(
 
     model = RAFTOpticalFlow(model_type=normalized_type, device=resolved_device)
 
-    evicted_device = None
+    evicted_devices: list[torch.device] = []
     with _RAFT_CACHE_LOCK:
         existing = _RAFT_MODEL_CACHE.get(cache_key)
         if existing is not None:
@@ -212,9 +229,9 @@ def get_raft_model(
         _RAFT_MODEL_CACHE[cache_key] = model
         while len(_RAFT_MODEL_CACHE) > _MAX_CACHED_RAFT_MODELS:
             _, evicted = _RAFT_MODEL_CACHE.popitem(last=False)
-            evicted_device = evicted.device
+            evicted_devices.append(evicted.device)
 
-    if evicted_device is not None:
+    for evicted_device in evicted_devices:
         clear_device_cache(torch_module=torch, device=evicted_device)
     return model
 
@@ -236,5 +253,10 @@ def compute_raft_flow(
 ) -> torch.Tensor:
     """Convenience function to compute RAFT flow using a cached model and return (B,2,H,W) tensor."""
     raft = get_raft_model(model_type=model_type, device=device)
-    with torch.inference_mode():
-        return raft(prev_frame, curr_frame)
+    try:
+        with torch.inference_mode():
+            return raft(prev_frame, curr_frame)
+    except Exception:
+        if raft.device.type != "cpu":
+            clear_device_cache(torch_module=torch, device=raft.device)
+        raise

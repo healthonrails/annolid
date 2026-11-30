@@ -21,9 +21,11 @@ import argparse
 import base64
 import csv
 import gzip
+import io
 import json
 import os
 from pathlib import Path
+import tempfile
 import threading
 from typing import Any, Callable, List, Mapping, Optional, Tuple
 
@@ -45,6 +47,20 @@ from annolid.utils import draw
 
 DEFAULT_FLOW_GZIP_COMPRESSLEVEL = 3
 _PERCENTILE_MAX_SAMPLES = 65536
+_MIN_STABLE_MAG_SCALE = 1e-3
+_MAX_DECOMPRESSED_COMPONENT_BYTES = 128 * 1024 * 1024  # 128 MiB cap per component
+
+
+def _decompress_gzip_bounded(payload: bytes, max_bytes: int) -> bytes:
+    """Decompress gzip bytes while enforcing a strict upper size cap."""
+    limit = max(1, int(max_bytes))
+    with gzip.GzipFile(fileobj=io.BytesIO(payload)) as gz:
+        raw = gz.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(
+            f"Decompressed optical-flow component exceeds safety cap ({limit} bytes)."
+        )
+    return raw
 
 
 def _fast_percentile(
@@ -157,9 +173,9 @@ def _rgb_to_rgba_overlay(
     rgba[..., :3] = rgb
     if fade_static and mag is not None and alpha_max > 0 and mag.size > 0:
         scale_ref = (
-            max(float(max_mag), 1e-6)
+            max(float(max_mag), _MIN_STABLE_MAG_SCALE)
             if max_mag is not None
-            else max(_fast_percentile(mag, 95.0, default=1.0), 1e-6)
+            else max(_fast_percentile(mag, 95.0, default=1.0), _MIN_STABLE_MAG_SCALE)
         )
         # Smoothly attenuate near-zero static pixels so the white neutral background
         # of HSV/colorwheel maps does not haze over stationary video regions.
@@ -327,9 +343,19 @@ def decode_flow_component(
     """Decode one encoded flow component (compressed base64 or legacy values list)."""
     if not comp or not isinstance(comp, Mapping):
         return None
+    target_h = int(height)
+    target_w = int(width)
+    if target_h <= 0 or target_w <= 0:
+        return None
 
     dtype_name = str(comp.get("dtype") or "uint16").lower()
-    np_dtype = np.float16 if dtype_name == "float16" else np.uint16
+    if dtype_name == "float16":
+        np_dtype = np.float16
+    elif dtype_name == "float32":
+        np_dtype = np.float32
+    else:
+        dtype_name = "uint16"
+        np_dtype = np.uint16
 
     values = comp.get("values")
     if values is None and comp.get("compressed"):
@@ -337,9 +363,19 @@ def decode_flow_component(
         if not b64:
             return None
         try:
-            raw = gzip.decompress(base64.b64decode(b64))
-            arr = np.frombuffer(raw, dtype=np_dtype)
             shape = comp.get("shape") or []
+            itemsize = int(np.dtype(np_dtype).itemsize)
+            max_bytes = _MAX_DECOMPRESSED_COMPONENT_BYTES
+            if shape:
+                dims = tuple(int(s) for s in shape)
+                if len(dims) != 2 or dims[0] <= 0 or dims[1] <= 0:
+                    return None
+                expected_bytes = dims[0] * dims[1] * itemsize
+                if expected_bytes > _MAX_DECOMPRESSED_COMPONENT_BYTES:
+                    return None
+                max_bytes = expected_bytes
+            raw = _decompress_gzip_bounded(base64.b64decode(b64), max_bytes=max_bytes)
+            arr = np.frombuffer(raw, dtype=np_dtype)
             if shape:
                 arr = arr.reshape(tuple(int(s) for s in shape))
         except Exception:
@@ -366,6 +402,8 @@ def decode_flow_component(
             v_max = float(scale_map.get("max", 0.0))
             if not (np.isfinite(v_min) and np.isfinite(v_max)):
                 v_min, v_max = 0.0, 0.0
+            if v_max < v_min:
+                return None
             span = v_max - v_min
             if abs(span) < 1e-6:
                 out = np.full(arr.shape, v_min, dtype=np.float32)
@@ -374,16 +412,16 @@ def decode_flow_component(
                 out = np.clip(out, v_min, v_max)
         else:
             out = arr.astype(np.float32, copy=False)
+            if not np.isfinite(out).all():
+                out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
             if has_min and has_max:
                 v_min = float(scale_map["min"])
                 v_max = float(scale_map["max"])
                 if np.isfinite(v_min) and np.isfinite(v_max) and v_max >= v_min:
                     out = np.clip(out, v_min, v_max)
 
-        if out.shape != (int(height), int(width)):
-            out = cv2.resize(
-                out, (int(width), int(height)), interpolation=cv2.INTER_LINEAR
-            )
+        if out.shape != (target_h, target_w):
+            out = cv2.resize(out, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
         return np.ascontiguousarray(out, dtype=np.float32)
     except Exception:
         return None
@@ -486,6 +524,8 @@ def process_video_flow(
     stop_event: Optional[threading.Event] = None,
     preview_as_rgba: bool = False,
     fade_static: bool = False,
+    start_frame: int = 0,
+    end_frame: Optional[int] = None,
 ) -> None:
     """
     Compute optical flow for a video and optionally stream overlays/metrics.
@@ -497,11 +537,11 @@ def process_video_flow(
         save_csv: output csv path with mean dx, dy, magnitude per frame (optional).
         save_ndjson: optional NDJSON path (depth-anything style) storing flow components.
         sample_stride: process every Nth frame (>=1).
-        visualization: 'quiver' or 'hsv' for color-coded magnitude/direction.
+        visualization: 'quiver', 'hsv', or 'colorwheel' for overlay previews.
         opacity: overlay opacity percent (0-100).
         quiver_step: arrow sampling density for quiver visualization.
         quiver_gain: arrow length gain for quiver visualization.
-        stable_hsv: if True, stabilize HSV brightness across frames.
+        stable_hsv: if True, stabilize HSV/colorwheel scaling across frames.
         smooth: spatially smooth flow before encoding/preview.
         smooth_kernel: odd kernel size for smoothing when enabled.
         quantize: store ndjson values quantized to uint16 (smaller); if False store float16.
@@ -513,8 +553,14 @@ def process_video_flow(
         progress_callback: optional callable receiving integer percent progress.
         preview_callback: optional callable receiving overlay previews.
         stop_event: optional cooperative cancellation event.
+        start_frame: inclusive 0-based start frame index (default 0).
+        end_frame: optional inclusive 0-based end frame index (`None` or `< 0` means end of video).
     """
     sample_stride = max(1, int(sample_stride))
+    start_idx = max(0, int(start_frame))
+    req_end_idx: Optional[int] = (
+        int(end_frame) if (end_frame is not None and int(end_frame) >= 0) else None
+    )
     use_raft_backend, use_torch = resolve_optical_flow_backend_flags(
         backend,
         use_torch_farneback=use_torch_farneback,
@@ -534,19 +580,46 @@ def process_video_flow(
 
     try:
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        total_flows = (
-            max(1, (total_frames - 1) // sample_stride) if total_frames > 1 else 0
-        )
+        effective_end_idx: Optional[int] = req_end_idx
+        if total_frames > 0:
+            last_valid = total_frames - 1
+            effective_end_idx = (
+                min(effective_end_idx, last_valid)
+                if effective_end_idx is not None
+                else last_valid
+            )
+
+        if effective_end_idx is not None and effective_end_idx > start_idx:
+            step_span = effective_end_idx - start_idx
+            total_flows = max(1, step_span // sample_stride)
+        elif total_frames > 1 and effective_end_idx is None:
+            total_flows = max(1, (total_frames - 1 - start_idx) // sample_stride)
+        else:
+            total_flows = 0
 
         if ndjson_path is not None:
             ndjson_path.parent.mkdir(parents=True, exist_ok=True)
-            ndjson_tmp_path = ndjson_path.with_name(
-                f".{ndjson_path.name}.{os.getpid()}.tmp"
+            tmp_fh = tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(ndjson_path.parent),
+                prefix=f".{ndjson_path.name}.",
+                suffix=".tmp",
+                delete=False,
             )
-            ndjson_fh = ndjson_tmp_path.open("w", encoding="utf-8")
+            ndjson_tmp_path = Path(tmp_fh.name)
+            ndjson_fh = tmp_fh
+
+        if start_idx > 0:
+            if start_idx <= 64:
+                for _ in range(start_idx):
+                    if not cap.grab():
+                        break
+            else:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, start_idx)
 
         ret, prev_frame = cap.read()
-        frame_idx = 0
+        frame_idx = start_idx
         mag_scale: Optional[float] = None
         ema_alpha = 0.9  # higher -> slower adaptation
         video_name = Path(video_path).name
@@ -559,12 +632,16 @@ def process_video_flow(
             if stop_event is not None and stop_event.is_set():
                 cancelled = True
                 break
+            if effective_end_idx is not None and frame_idx >= effective_end_idx:
+                break
 
             ret, curr_frame = cap.read()
             frame_idx += 1
             if not ret or curr_frame is None:
                 break
-            if frame_idx % sample_stride != 0:
+            if effective_end_idx is not None and frame_idx > effective_end_idx:
+                break
+            if (frame_idx - start_idx) % sample_stride != 0:
                 prev_frame = curr_frame
                 continue
 
@@ -607,11 +684,13 @@ def process_video_flow(
                 color_max_mag: Optional[float] = None
                 if viz_mode in {"hsv", "colorwheel"} and stable_hsv and mag.size:
                     current_p95 = _fast_percentile(mag, 95.0, default=1.0)
+                    clamped_p95 = max(current_p95, _MIN_STABLE_MAG_SCALE)
                     if mag_scale is None:
-                        mag_scale = max(current_p95, 1e-6)
+                        mag_scale = clamped_p95
                     else:
-                        mag_scale = (
-                            ema_alpha * mag_scale + (1.0 - ema_alpha) * current_p95
+                        mag_scale = max(
+                            ema_alpha * mag_scale + (1.0 - ema_alpha) * clamped_p95,
+                            _MIN_STABLE_MAG_SCALE,
                         )
                     color_max_mag = mag_scale
 
@@ -662,6 +741,12 @@ def process_video_flow(
     finally:
         cap.release()
         if ndjson_fh is not None:
+            if completed_cleanly:
+                ndjson_fh.flush()
+                try:
+                    os.fsync(ndjson_fh.fileno())
+                except OSError:
+                    pass
             ndjson_fh.close()
         if ndjson_tmp_path is not None:
             if completed_cleanly and ndjson_path is not None:
@@ -672,22 +757,37 @@ def process_video_flow(
                 except OSError:
                     pass
 
-    if completed_cleanly and save_csv and stats:
+    if completed_cleanly and save_csv:
         csv_path = Path(save_csv)
         csv_path.parent.mkdir(parents=True, exist_ok=True)
-        csv_tmp_path = csv_path.with_name(f".{csv_path.name}.{os.getpid()}.tmp")
+        csv_tmp_path: Optional[Path] = None
         try:
-            with csv_tmp_path.open("w", newline="", encoding="utf-8") as f:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                newline="",
+                encoding="utf-8",
+                dir=str(csv_path.parent),
+                prefix=f".{csv_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                csv_tmp_path = Path(f.name)
                 writer = csv.writer(f)
                 writer.writerow(["frame", "mean_dx", "mean_dy", "mean_magnitude"])
                 writer.writerows(stats)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
             os.replace(csv_tmp_path, csv_path)
-        except Exception:
-            try:
-                csv_tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+            csv_tmp_path = None
+        finally:
+            if csv_tmp_path is not None:
+                try:
+                    csv_tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
     if completed_cleanly and progress_callback and processed > 0:
         progress_callback(100)
 
@@ -710,6 +810,18 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--csv", help="Path to save CSV of mean flow stats")
     p.add_argument(
         "--stride", type=int, default=1, help="Process every Nth frame (default 1)"
+    )
+    p.add_argument(
+        "--start-frame",
+        type=int,
+        default=0,
+        help="Inclusive 0-based start frame index (default 0)",
+    )
+    p.add_argument(
+        "--end-frame",
+        type=int,
+        default=None,
+        help="Optional inclusive 0-based end frame index (-1 for end of video)",
     )
     p.add_argument("--ndjson", help="Path to save NDJSON of per-frame flow maps")
     p.add_argument(
@@ -757,6 +869,42 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Store raw float16 instead of quantized uint16",
     )
     p.add_argument(
+        "--farneback-pyr-scale",
+        type=float,
+        default=DEFAULT_FARNEBACK_PYR_SCALE,
+        help="Farneback pyramid scale in (0, 1)",
+    )
+    p.add_argument(
+        "--farneback-levels",
+        type=int,
+        default=DEFAULT_FARNEBACK_LEVELS,
+        help="Farneback pyramid levels",
+    )
+    p.add_argument(
+        "--farneback-winsize",
+        type=int,
+        default=DEFAULT_FARNEBACK_WINSIZE,
+        help="Farneback averaging window size",
+    )
+    p.add_argument(
+        "--farneback-iterations",
+        type=int,
+        default=DEFAULT_FARNEBACK_ITERATIONS,
+        help="Farneback iterations per pyramid level",
+    )
+    p.add_argument(
+        "--farneback-poly-n",
+        type=int,
+        default=DEFAULT_FARNEBACK_POLY_N,
+        help="Farneback polynomial neighborhood size",
+    )
+    p.add_argument(
+        "--farneback-poly-sigma",
+        type=float,
+        default=DEFAULT_FARNEBACK_POLY_SIGMA,
+        help="Farneback Gaussian sigma for polynomial expansion",
+    )
+    p.add_argument(
         "--scale",
         type=float,
         default=1.0,
@@ -796,9 +944,17 @@ def main(argv: Optional[List[str]] = None) -> None:
         smooth_kernel=int(args.smooth_kernel),
         quantize=bool(args.quantize),
         use_torch_farneback=bool(args.torch_farneback),
+        farneback_pyr_scale=float(args.farneback_pyr_scale),
+        farneback_levels=int(args.farneback_levels),
+        farneback_winsize=int(args.farneback_winsize),
+        farneback_iterations=int(args.farneback_iterations),
+        farneback_poly_n=int(args.farneback_poly_n),
+        farneback_poly_sigma=float(args.farneback_poly_sigma),
         scale=float(args.scale),
         max_dim=args.max_dim,
         torch_device=args.device,
+        start_frame=int(args.start_frame),
+        end_frame=args.end_frame,
     )
 
 

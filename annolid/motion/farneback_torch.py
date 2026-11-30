@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import threading
 import warnings
 from typing import Optional
 
@@ -22,6 +23,8 @@ from annolid.utils.devices import clear_device_cache
 from annolid.utils.logger import logger
 
 _MAX_CACHE_ENTRIES = 64
+_OPENCV_FARNEBACK_MIN_PYR_SIZE = 32
+_CACHE_LOCK = threading.RLock()
 
 
 def _cache_put(cache: OrderedDict, key, value) -> None:
@@ -140,8 +143,12 @@ def resolve_torch_optical_flow_device(device: Optional[str] = None) -> torch.dev
 
     fallback = resolve_torch_optical_flow_device()
     key = (str(requested), str(fallback))
-    if key not in _LOGGED_DEVICE_FALLBACKS:
-        _LOGGED_DEVICE_FALLBACKS.add(key)
+    should_log = False
+    with _CACHE_LOCK:
+        if key not in _LOGGED_DEVICE_FALLBACKS:
+            _LOGGED_DEVICE_FALLBACKS.add(key)
+            should_log = True
+    if should_log:
         logger.warning(
             "Torch optical-flow device %s is unavailable; using %s.",
             requested,
@@ -150,13 +157,19 @@ def resolve_torch_optical_flow_device(device: Optional[str] = None) -> torch.dev
     return fallback
 
 
+def _mps_synchronize() -> None:
+    mps_mod = getattr(torch, "mps", None)
+    if mps_mod is not None and hasattr(mps_mod, "synchronize"):
+        mps_mod.synchronize()
+
+
 def _to_device_safe(x: torch.Tensor, device: torch.device) -> torch.Tensor:
     if device.type != "mps":
         return x.to(device=device)
     x = x.contiguous()
     dst = torch.empty_like(x, device=device)
     dst.copy_(x, non_blocking=False)
-    torch.mps.synchronize()
+    _mps_synchronize()
     return dst
 
 
@@ -188,16 +201,18 @@ def _get_border_scale_numpy(H: int, W: int) -> np.ndarray:
 
 def _get_border_scale(H: int, W: int, device: torch.device) -> torch.Tensor:
     key = (*_device_key(device), H, W)
-    scale = _BORDER_SCALE_CACHE.get(key)
-    if scale is not None:
-        _BORDER_SCALE_CACHE.move_to_end(key)
-        return scale
+    with _CACHE_LOCK:
+        scale = _BORDER_SCALE_CACHE.get(key)
+        if scale is not None:
+            _BORDER_SCALE_CACHE.move_to_end(key)
+            return scale
 
     BORDER = 5
     if device.type == "mps":
         scale_np = _get_border_scale_numpy(H, W)
         scale = torch.from_numpy(scale_np).to(device=device)
-        _cache_put(_BORDER_SCALE_CACHE, key, scale)
+        with _CACHE_LOCK:
+            _cache_put(_BORDER_SCALE_CACHE, key, scale)
         return scale
 
     border = torch.tensor(
@@ -225,20 +240,23 @@ def _get_border_scale(H: int, W: int, device: torch.device) -> torch.Tensor:
         fy[myB] *= border[(H - ys_i[myB] - 1).clamp(min=0, max=BORDER - 1)]
 
     scale = (fy.view(H, 1) * fx.view(1, W)).contiguous()
-    _cache_put(_BORDER_SCALE_CACHE, key, scale)
+    with _CACHE_LOCK:
+        _cache_put(_BORDER_SCALE_CACHE, key, scale)
     return scale
 
 
 def _get_border_scale_sq(H: int, W: int, device: torch.device) -> torch.Tensor:
     """Return cached `(H, W, 1)` squared border attenuation map for quadratic `matM`."""
     key = (*_device_key(device), H, W)
-    scale_sq = _BORDER_SCALE_SQ_CACHE.get(key)
-    if scale_sq is not None:
-        _BORDER_SCALE_SQ_CACHE.move_to_end(key)
-        return scale_sq
+    with _CACHE_LOCK:
+        scale_sq = _BORDER_SCALE_SQ_CACHE.get(key)
+        if scale_sq is not None:
+            _BORDER_SCALE_SQ_CACHE.move_to_end(key)
+            return scale_sq
     scale = _get_border_scale(H, W, device)
     scale_sq = (scale * scale).unsqueeze(-1).contiguous()
-    _cache_put(_BORDER_SCALE_SQ_CACHE, key, scale_sq)
+    with _CACHE_LOCK:
+        _cache_put(_BORDER_SCALE_SQ_CACHE, key, scale_sq)
     return scale_sq
 
 
@@ -246,15 +264,17 @@ def _get_base_coords(
     H: int, W: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
     key = (*_device_key(device), H, W)
-    coords = _BASE_COORDS_CACHE.get(key)
-    if coords is not None:
-        _BASE_COORDS_CACHE.move_to_end(key)
-        return coords
+    with _CACHE_LOCK:
+        coords = _BASE_COORDS_CACHE.get(key)
+        if coords is not None:
+            _BASE_COORDS_CACHE.move_to_end(key)
+            return coords
 
     ys = torch.arange(H, device=device, dtype=torch.float32)
     xs = torch.arange(W, device=device, dtype=torch.float32)
     coords = (ys, xs)
-    _cache_put(_BASE_COORDS_CACHE, key, coords)
+    with _CACHE_LOCK:
+        _cache_put(_BASE_COORDS_CACHE, key, coords)
     return coords
 
 
@@ -299,15 +319,19 @@ def farneback_prepare_gaussian(
     - build moment sums analytically via separable 1D moments
     - invert analytically using the matrix's block structure (avoids LAPACK/Accelerate)
     """
+    n = int(n)
+    if n < 1:
+        raise ValueError(f"poly_n must be >= 1, got {n}")
     if sigma < 1e-7:
         sigma = float(n) * 0.3
     sigma = float(sigma)
 
     cache_key = (*_device_key(device), n, sigma)
-    cached = _GAUSS_KERNEL_CACHE.get(cache_key)
-    if cached is not None:
-        _GAUSS_KERNEL_CACHE.move_to_end(cache_key)
-        return cached
+    with _CACHE_LOCK:
+        cached = _GAUSS_KERNEL_CACHE.get(cache_key)
+        if cached is not None:
+            _GAUSS_KERNEL_CACHE.move_to_end(cache_key)
+            return cached
 
     xs = np.arange(-n, n + 1, dtype=np.float64)
     g = np.exp(-(xs * xs) / (2.0 * sigma * sigma)).astype(np.float64)
@@ -400,7 +424,8 @@ def farneback_prepare_gaussian(
         kh1_f64=kh1_f64,
         kh2_f64=kh2_f64,
     )
-    _cache_put(_GAUSS_KERNEL_CACHE, cache_key, kernels)
+    with _CACHE_LOCK:
+        _cache_put(_GAUSS_KERNEL_CACHE, cache_key, kernels)
     return kernels
 
 
@@ -668,10 +693,11 @@ def _get_gaussian_blur5_kernels(
     m: int, device: torch.device, acc_dtype: torch.dtype
 ) -> tuple[torch.Tensor, torch.Tensor]:
     key = (*_device_key(device), m, acc_dtype)
-    cached = _GAUSS_BLUR_KERNEL_CACHE.get(key)
-    if cached is not None:
-        _GAUSS_BLUR_KERNEL_CACHE.move_to_end(key)
-        return cached
+    with _CACHE_LOCK:
+        cached = _GAUSS_BLUR_KERNEL_CACHE.get(key)
+        if cached is not None:
+            _GAUSS_BLUR_KERNEL_CACHE.move_to_end(key)
+            return cached
 
     sigma = max(float(m) * 0.3, 1e-6)
     xs = np.arange(-m, m + 1, dtype=np.float64)
@@ -683,7 +709,8 @@ def _get_gaussian_blur5_kernels(
     kh = g_t.view(1, 1, 1, klen).expand(5, 1, 1, klen).contiguous()
     kv = g_t.view(1, 1, klen, 1).expand(5, 1, klen, 1).contiguous()
     pair = (kh, kv)
-    _cache_put(_GAUSS_BLUR_KERNEL_CACHE, key, pair)
+    with _CACHE_LOCK:
+        _cache_put(_GAUSS_BLUR_KERNEL_CACHE, key, pair)
     return pair
 
 
@@ -739,22 +766,35 @@ def calc_optical_flow_farneback_torch(
     """
     if prev is None or nxt is None:
         raise ValueError("prev and nxt frames must be non-None arrays.")
+    if prev.ndim not in (2, 3) or nxt.ndim not in (2, 3):
+        raise ValueError(
+            f"Expected 2D or 3D image arrays, got {prev.shape} and {nxt.shape}"
+        )
     if prev.shape[:2] != nxt.shape[:2]:
         raise ValueError(
             f"prev and nxt frames must share spatial shape, got {prev.shape} vs {nxt.shape}"
+        )
+    if prev.shape[0] <= 0 or prev.shape[1] <= 0:
+        raise ValueError(
+            f"Frames must have positive spatial dimensions, got {prev.shape}"
         )
 
     levels = max(1, int(levels))
     iterations = max(1, int(iterations))
     winsize = max(1, int(winsize))
+    poly_n = max(1, int(poly_n))
     pyr_scale = float(pyr_scale)
     if not (0.0 < pyr_scale < 1.0):
         raise ValueError(f"pyr_scale must be in (0, 1), got {pyr_scale}")
 
     dev = resolve_torch_optical_flow_device(device)
     device_name = str(dev)
-    if device_name not in _LOGGED_ACTIVE_DEVICES:
-        _LOGGED_ACTIVE_DEVICES.add(device_name)
+    should_log_device = False
+    with _CACHE_LOCK:
+        if device_name not in _LOGGED_ACTIVE_DEVICES:
+            _LOGGED_ACTIVE_DEVICES.add(device_name)
+            should_log_device = True
+    if should_log_device:
         logger.info(
             "Torch Farneback optical flow is using %s with %s accumulators.",
             device_name,
@@ -765,12 +805,25 @@ def calc_optical_flow_farneback_torch(
     nxt_f = _to_gray_f32(nxt)
     image_pair = np.stack((prev_f, nxt_f), axis=-1)
 
+    # Match OpenCV's pyramid depth cap (optflowgf.cpp: min_size = 32) so coarse
+    # levels never shrink below 32 px and diverge from cv2.calcOpticalFlowFarneback.
+    H0, W0 = prev_f.shape[:2]
+    effective_levels = 0
+    pyr_probe_scale = 1.0
+    for lvl_idx in range(levels):
+        pyr_probe_scale *= pyr_scale
+        if (
+            W0 * pyr_probe_scale < _OPENCV_FARNEBACK_MIN_PYR_SIZE
+            or H0 * pyr_probe_scale < _OPENCV_FARNEBACK_MIN_PYR_SIZE
+        ):
+            break
+        effective_levels = lvl_idx + 1
+
     # OpenCV pyramid: blur original with sigma(level), then resize.
     # Processing prev/nxt as a 2-channel array avoids duplicate OpenCV calls and
     # feeds directly into batched polynomial expansion on both CPU and GPU.
     pyramid_pairs: list[np.ndarray] = []
-    H0, W0 = prev_f.shape[:2]
-    for lvl in range(0, levels + 1):
+    for lvl in range(0, effective_levels + 1):
         scale = pyr_scale**lvl
         sigma = (1.0 / scale - 1.0) * 0.5 if scale > 0 else 0.0
         smooth_sz = max(int(round(sigma * 5.0)) | 1, 3)
@@ -800,10 +853,13 @@ def calc_optical_flow_farneback_torch(
     def _run_torch(dev_run: torch.device) -> torch.Tensor:
         if dev_run.type == "mps":
             dev_key = _device_key(dev_run)
-            if dev_key not in _WARMED_MPS_DEVICES:
+            with _CACHE_LOCK:
+                needs_warmup = dev_key not in _WARMED_MPS_DEVICES
+            if needs_warmup:
                 _ = torch.zeros(1, device=dev_run)
-                torch.mps.synchronize()
-                _WARMED_MPS_DEVICES.add(dev_key)
+                _mps_synchronize()
+                with _CACHE_LOCK:
+                    _WARMED_MPS_DEVICES.add(dev_key)
 
         prev_threads: Optional[int] = None
         if dev_run.type == "cpu" and cpu_num_threads is not None:
@@ -820,7 +876,7 @@ def calc_optical_flow_farneback_torch(
                 kernels = farneback_prepare_gaussian(poly_n, poly_sigma, dev_run)
                 flow_t: Optional[torch.Tensor] = None
 
-                for lvl in reversed(range(levels + 1)):
+                for lvl in reversed(range(effective_levels + 1)):
                     level_pair = pyramid_pairs[lvl]
                     H, W = level_pair.shape[1:]
 
@@ -892,7 +948,12 @@ def calc_optical_flow_farneback_torch(
             )
             flow_t = _run_torch(torch.device("cpu"))
     else:
-        flow_t = _run_torch(dev)
+        try:
+            flow_t = _run_torch(dev)
+        except Exception:
+            if dev.type != "cpu":
+                clear_device_cache(torch_module=torch, device=dev)
+            raise
 
     flow = flow_t.cpu().numpy().astype(np.float32, copy=False)
 

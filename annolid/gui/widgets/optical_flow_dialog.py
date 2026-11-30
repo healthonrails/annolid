@@ -16,6 +16,7 @@ from annolid.motion.optical_flow import (
     OpticalFlowPreferences,
     normalize_optical_flow_backend,
     optical_flow_backend_combo_index,
+    torch_farneback_supports_parameters,
 )
 
 
@@ -139,6 +140,11 @@ class FlowOptionsDialog(QtWidgets.QDialog):
         farneback_form.addRow(QtWidgets.QLabel("Iterations:"), self.iterations_spin)
         farneback_form.addRow(QtWidgets.QLabel("Poly N:"), self.poly_n_spin)
         farneback_form.addRow(QtWidgets.QLabel("Poly Sigma:"), self.poly_sigma_spin)
+        self.farneback_hint_label = QtWidgets.QLabel("")
+        self.farneback_hint_label.setWordWrap(True)
+        self.farneback_hint_label.setStyleSheet("color: #b45309; font-size: 11px;")
+        self.farneback_hint_label.setVisible(False)
+        farneback_form.addRow(self.farneback_hint_label)
 
         self.quiver_group = QtWidgets.QGroupBox("Quiver options")
         quiver_form = QtWidgets.QFormLayout(self.quiver_group)
@@ -180,15 +186,33 @@ class FlowOptionsDialog(QtWidgets.QDialog):
 
         self.viz_combo.currentIndexChanged.connect(self._update_enabled_states)
         self.backend_combo.currentIndexChanged.connect(self._update_enabled_states)
+        self.winsize_spin.valueChanged.connect(self._update_enabled_states)
+        self.poly_n_spin.valueChanged.connect(self._update_enabled_states)
         self._update_enabled_states()
 
     def _update_enabled_states(self) -> None:
         is_quiver = self.viz_combo.currentText().strip().lower() == "quiver"
         self.quiver_group.setEnabled(is_quiver)
         self.stable_hsv_checkbox.setEnabled(not is_quiver)
-        is_raft = self._backend_value() == "raft"
+        backend = self._backend_value()
+        is_raft = backend == "raft"
         self.raft_combo.setEnabled(is_raft)
         self.farneback_group.setEnabled(not is_raft)
+        show_legacy_hint = backend == "farneback_torch" and not (
+            torch_farneback_supports_parameters(
+                winsize=int(self.winsize_spin.value()),
+                poly_n=int(self.poly_n_spin.value()),
+            )
+        )
+        if show_legacy_hint:
+            self.farneback_hint_label.setText(
+                f"Legacy winsize=1, poly_n=3 falls back to OpenCV Farneback. "
+                f"Use winsize={DEFAULT_FARNEBACK_WINSIZE} and poly_n={DEFAULT_FARNEBACK_POLY_N} "
+                f"to run Torch/GPU Farneback."
+            )
+        else:
+            self.farneback_hint_label.setText("")
+        self.farneback_hint_label.setVisible(show_legacy_hint)
 
     def _backend_value(self) -> str:
         return normalize_optical_flow_backend(self.backend_combo.currentText())

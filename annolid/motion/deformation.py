@@ -244,6 +244,39 @@ def _extract_state_dict(payload):
     return payload
 
 
+def _resolve_deformation_device(device=None) -> torch.device:
+    if isinstance(device, torch.device):
+        requested = device
+    else:
+        token = str(device).strip() if device is not None else ""
+        requested = (
+            None if not token or token.lower() == "auto" else torch.device(token)
+        )
+
+    if requested is None:
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        mps_backend = getattr(torch.backends, "mps", None)
+        if mps_backend is not None and mps_backend.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
+
+    if requested.type == "cuda":
+        if torch.cuda.is_available() and (
+            requested.index is None or requested.index < int(torch.cuda.device_count())
+        ):
+            return requested
+        return _resolve_deformation_device(None)
+
+    if requested.type == "mps":
+        mps_backend = getattr(torch.backends, "mps", None)
+        if mps_backend is not None and mps_backend.is_available():
+            return requested
+        return _resolve_deformation_device(None)
+
+    return requested
+
+
 def build_model(
     vol_shape=None,
     pretrained_model=None,
@@ -252,11 +285,7 @@ def build_model(
     *,
     device=None,
 ):
-    resolved_device = (
-        torch.device(device)
-        if device is not None
-        else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    )
+    resolved_device = _resolve_deformation_device(device)
     if vol_shape is None:
         # pretrained model with input volume shape
         vol_shape = (672, 1280)

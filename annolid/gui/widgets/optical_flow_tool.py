@@ -21,6 +21,7 @@ from annolid.motion.flow_runner import (
 )
 from annolid.motion.optical_flow import (
     OpticalFlowPreferences,
+    optical_flow_settings_from,
     resolve_optical_flow_backend_flags,
 )
 from annolid.utils.logger import logger
@@ -28,6 +29,7 @@ from annolid.utils.logger import logger
 FlowPreferences = OpticalFlowPreferences
 _MAX_DECODED_FLOW_CACHE = 16
 _MAX_RENDERED_OVERLAY_CACHE = 16
+_ROBUST_GLOBAL_MAG_MIN_FRAMES = 5
 
 
 @dataclass
@@ -62,7 +64,10 @@ class OpticalFlowTool(QtCore.QObject):
         self._global_mag_max: Optional[float] = None
         self._preview_lock = threading.Lock()
         self._pending_live_preview: Optional[dict] = None
+        self._pending_live_preview_generation: Optional[int] = None
         self._live_preview_queued: bool = False
+        self._run_generation: int = 0
+        self._active_worker_generation: Optional[int] = None
 
     # ------------------------------------------------------------------ #
     # Public API
@@ -152,9 +157,15 @@ class OpticalFlowTool(QtCore.QObject):
         updated = dialog.preferences()
         if updated is None:
             return
-        self._apply_preferences_to_window(updated)
-        self._persist_preferences(updated)
-        self.refresh_current_frame_overlay()
+        manager = self._manager or getattr(self._window, "optical_flow_manager", None)
+        if manager is not None and callable(
+            getattr(manager, "apply_preferences", None)
+        ):
+            manager.apply_preferences(updated, persist=True, refresh_overlay=True)
+        else:
+            self._apply_preferences_to_window(updated)
+            self._persist_preferences(updated)
+            self.refresh_current_frame_overlay()
         try:
             self._window.statusBar().showMessage(
                 self._window.tr("Optical flow settings updated."), 2500
@@ -179,6 +190,8 @@ class OpticalFlowTool(QtCore.QObject):
     def clear(self) -> None:
         if self._is_processing():
             self.stop()
+        self._run_generation += 1
+        self._active_ndjson_path = None
         self._records = {}
         self._record_offsets = {}
         self._indexed_ndjson_path = None
@@ -189,6 +202,7 @@ class OpticalFlowTool(QtCore.QObject):
         self._stop_requested = False
         with self._preview_lock:
             self._pending_live_preview = None
+            self._pending_live_preview_generation = None
             self._live_preview_queued = False
         w = self._window
         try:
@@ -212,7 +226,7 @@ class OpticalFlowTool(QtCore.QObject):
     def _load_records_from_path(self, path: Path) -> None:
         """Index NDJSON frame byte offsets without holding base64 payloads in RAM."""
         offsets: Dict[int, int] = {}
-        global_mag_max = 0.0
+        frame_mag_maxes: list[float] = []
         bad_lines = 0
         self._records = {}
         self._decoded_flow_cache.clear()
@@ -262,11 +276,8 @@ class OpticalFlowTool(QtCore.QObject):
                             if isinstance(scale, dict):
                                 try:
                                     mag_max = float(scale.get("max", 0.0))
-                                    if (
-                                        np.isfinite(mag_max)
-                                        and mag_max > global_mag_max
-                                    ):
-                                        global_mag_max = mag_max
+                                    if np.isfinite(mag_max) and mag_max > 0.0:
+                                        frame_mag_maxes.append(mag_max)
                                 except (TypeError, ValueError):
                                     pass
         except OSError:
@@ -276,7 +287,7 @@ class OpticalFlowTool(QtCore.QObject):
                 exc_info=True,
             )
             offsets = {}
-            global_mag_max = 0.0
+            frame_mag_maxes = []
             path = None
 
         if bad_lines > 0:
@@ -285,9 +296,20 @@ class OpticalFlowTool(QtCore.QObject):
                 bad_lines,
                 path,
             )
+        global_mag_max: Optional[float] = None
+        if len(frame_mag_maxes) >= _ROBUST_GLOBAL_MAG_MIN_FRAMES:
+            # Use lower 95th percentile across frames so a single glitch/scene-cut
+            # spike cannot linearly interpolate into stabilized HSV playback.
+            global_mag_max = float(np.percentile(frame_mag_maxes, 95.0, method="lower"))
+        elif frame_mag_maxes:
+            global_mag_max = float(max(frame_mag_maxes))
         self._record_offsets = offsets
         self._indexed_ndjson_path = path if offsets else None
-        self._global_mag_max = global_mag_max if global_mag_max > 0 else None
+        self._global_mag_max = (
+            global_mag_max
+            if (global_mag_max is not None and global_mag_max > 0.0)
+            else None
+        )
 
     def _read_indexed_record(self, frame_number: int) -> Optional[Dict[str, object]]:
         if frame_number in self._records:
@@ -360,16 +382,15 @@ class OpticalFlowTool(QtCore.QObject):
         w = self._window
         if not getattr(w, "canvas", None):
             return
+        if self._live_running:
+            # During a live run, streaming previews own the canvas overlay; never
+            # synchronously decode a stale NDJSON from an earlier run on the UI thread.
+            return
         if not self._overlay_visible:
-            if not self._live_running:
-                w.canvas.setFlowPreviewOverlay(None)
+            w.canvas.setFlowPreviewOverlay(None)
             return
         frame_idx = int(frame_number)
         if not self.has_overlay_for_frame(frame_idx):
-            # During a live run, let preview overlays persist even if NDJSON
-            # hasn't been finalized/loaded yet.
-            if self._live_running:
-                return
             w.canvas.setFlowPreviewOverlay(None)
             return
 
@@ -483,10 +504,17 @@ class OpticalFlowTool(QtCore.QObject):
 
     def _start_worker(self, settings: FlowRunSettings) -> None:
         w = self._window
+        self._run_generation += 1
+        run_gen = self._run_generation
+        self._active_worker_generation = run_gen
         self._live_running = True
         self._stop_requested = False
         self._active_ndjson_path = Path(settings.ndjson_path)
         _, use_torch_farneback = resolve_optical_flow_backend_flags(settings.backend)
+        runtime_opts = optical_flow_settings_from(w)
+        torch_device = runtime_opts.get("optical_flow_torch_device")
+        if bool(getattr(w, "use_cpu_only", False)):
+            torch_device = "cpu"
         worker = FlexibleWorker(
             process_video_flow,
             settings.video_path,
@@ -507,6 +535,9 @@ class OpticalFlowTool(QtCore.QObject):
             farneback_iterations=settings.farneback_iterations,
             farneback_poly_n=settings.farneback_poly_n,
             farneback_poly_sigma=settings.farneback_poly_sigma,
+            scale=float(runtime_opts.get("optical_flow_scale", 1.0)),
+            max_dim=runtime_opts.get("optical_flow_max_dim"),
+            torch_device=torch_device,
             progress_callback=None,
             preview_callback=None,
             preview_as_rgba=True,
@@ -514,12 +545,14 @@ class OpticalFlowTool(QtCore.QObject):
         )
         with self._preview_lock:
             self._pending_live_preview = None
+            self._pending_live_preview_generation = None
             self._live_preview_queued = False
 
         def _enqueue_live_preview(payload: dict) -> None:
             should_emit = False
             with self._preview_lock:
                 self._pending_live_preview = payload
+                self._pending_live_preview_generation = run_gen
                 if not self._live_preview_queued:
                     self._live_preview_queued = True
                     should_emit = True
@@ -606,6 +639,8 @@ class OpticalFlowTool(QtCore.QObject):
 
     @QtCore.Slot(int)
     def _on_progress(self, percent: int) -> None:
+        if not self._live_running:
+            return
         w = self._window
         try:
             w.statusBar().showMessage(w.tr("Optical flow %d%%") % int(percent), 1500)
@@ -617,8 +652,12 @@ class OpticalFlowTool(QtCore.QObject):
         if payload is None:
             with self._preview_lock:
                 payload = self._pending_live_preview
+                payload_gen = self._pending_live_preview_generation
                 self._pending_live_preview = None
+                self._pending_live_preview_generation = None
                 self._live_preview_queued = False
+            if payload_gen is not None and payload_gen != self._run_generation:
+                return
         if not self._overlay_visible:
             return
         w = self._window
@@ -658,9 +697,13 @@ class OpticalFlowTool(QtCore.QObject):
     @QtCore.Slot(object)
     def _on_worker_finished(self, result: object) -> None:
         w = self._window
+        worker_gen = self._active_worker_generation
+        self._active_worker_generation = None
+        is_stale_run = worker_gen is not None and worker_gen != self._run_generation
         self._live_running = False
         with self._preview_lock:
             self._pending_live_preview = None
+            self._pending_live_preview_generation = None
             self._live_preview_queued = False
         was_stopped = self._stop_requested or (
             self._worker is not None
@@ -682,6 +725,9 @@ class OpticalFlowTool(QtCore.QObject):
         self._worker = None
         self._worker_thread = None
         self._active_ndjson_path = None
+
+        if is_stale_run:
+            return
 
         if isinstance(result, Exception):
             QtWidgets.QMessageBox.critical(w, w.tr("Optical flow error"), str(result))

@@ -12,6 +12,7 @@ from annolid.utils.logger import logger
 
 _LOGGED_TORCH_BACKEND_FAILURES: set[tuple[str, str]] = set()
 _LOGGED_TORCH_PARAMETER_FALLBACKS: set[tuple[int, int]] = set()
+_LOG_LOCK = threading.Lock()
 _CUDA_FLOW_CACHE: OrderedDict[tuple[int, float, int, int, int, float, int], Any] = (
     OrderedDict()
 )
@@ -599,10 +600,20 @@ def compute_optical_flow_field(
     """
     if prev_frame is None or current_frame is None:
         raise ValueError("prev_frame and current_frame must be non-None arrays.")
+    if prev_frame.ndim not in (2, 3) or current_frame.ndim not in (2, 3):
+        raise ValueError(
+            f"Expected 2D or 3D frame arrays, got {prev_frame.shape} vs {current_frame.shape}"
+        )
     if prev_frame.shape != current_frame.shape:
         raise ValueError(
             f"prev_frame and current_frame must share the same shape, "
             f"got {prev_frame.shape} vs {current_frame.shape}"
+        )
+
+    orig_h, orig_w = prev_frame.shape[:2]
+    if orig_h <= 0 or orig_w <= 0:
+        raise ValueError(
+            f"Frames must have positive spatial dimensions, got {prev_frame.shape}"
         )
 
     use_raft, use_torch_farneback = resolve_optical_flow_backend_flags(
@@ -611,7 +622,6 @@ def compute_optical_flow_field(
         use_torch_farneback=use_torch_farneback,
     )
 
-    orig_h, orig_w = prev_frame.shape[:2]
     eff_scale = _compute_effective_scale(orig_h, orig_w, scale, max_dim)
 
     scaled_h, scaled_w = orig_h, orig_w
@@ -662,29 +672,11 @@ def compute_optical_flow_field(
     if use_umat is None:
         use_umat = opencl_available and cv2.ocl.useOpenCL()
     elif use_umat and opencl_available:
-        cv2.ocl.setUseOpenCL(True)
+        if not cv2.ocl.useOpenCL():
+            cv2.ocl.setUseOpenCL(True)
         use_umat = cv2.ocl.useOpenCL()
     else:
         use_umat = False
-
-    torch_parameters_supported = torch_farneback_supports_parameters(
-        winsize=farneback_winsize,
-        poly_n=farneback_poly_n,
-    )
-    if use_torch_farneback and not torch_parameters_supported:
-        legacy_key = (int(farneback_winsize), int(farneback_poly_n))
-        if legacy_key not in _LOGGED_TORCH_PARAMETER_FALLBACKS:
-            _LOGGED_TORCH_PARAMETER_FALLBACKS.add(legacy_key)
-            logger.warning(
-                "Torch Farneback is not reliable for legacy parameters "
-                "winsize=%s, poly_n=%s; using OpenCV Farneback with the saved "
-                "parameters. Set winsize=%s and poly_n=%s to enable Torch/GPU flow.",
-                farneback_winsize,
-                farneback_poly_n,
-                DEFAULT_FARNEBACK_WINSIZE,
-                DEFAULT_FARNEBACK_POLY_N,
-            )
-        use_torch_farneback = False
 
     pyr_scale_f = float(farneback_pyr_scale)
     levels_i = int(farneback_levels)
@@ -692,6 +684,42 @@ def compute_optical_flow_field(
     iterations_i = int(farneback_iterations)
     poly_n_i = int(farneback_poly_n)
     poly_sigma_f = float(farneback_poly_sigma)
+
+    if not np.isfinite(pyr_scale_f) or not (0.0 < pyr_scale_f < 1.0):
+        raise ValueError(f"farneback_pyr_scale must be in (0, 1), got {pyr_scale_f}")
+    if levels_i < 1:
+        raise ValueError(f"farneback_levels must be >= 1, got {levels_i}")
+    if winsize_i < 1:
+        raise ValueError(f"farneback_winsize must be >= 1, got {winsize_i}")
+    if iterations_i < 1:
+        raise ValueError(f"farneback_iterations must be >= 1, got {iterations_i}")
+    if poly_n_i < 1:
+        raise ValueError(f"farneback_poly_n must be >= 1, got {poly_n_i}")
+    if not np.isfinite(poly_sigma_f) or poly_sigma_f <= 0.0:
+        raise ValueError(f"farneback_poly_sigma must be > 0, got {poly_sigma_f}")
+
+    torch_parameters_supported = torch_farneback_supports_parameters(
+        winsize=winsize_i,
+        poly_n=poly_n_i,
+    )
+    if use_torch_farneback and not torch_parameters_supported:
+        legacy_key = (winsize_i, poly_n_i)
+        should_log_legacy = False
+        with _LOG_LOCK:
+            if legacy_key not in _LOGGED_TORCH_PARAMETER_FALLBACKS:
+                _LOGGED_TORCH_PARAMETER_FALLBACKS.add(legacy_key)
+                should_log_legacy = True
+        if should_log_legacy:
+            logger.warning(
+                "Torch Farneback is not reliable for legacy parameters "
+                "winsize=%s, poly_n=%s; using OpenCV Farneback with the saved "
+                "parameters. Set winsize=%s and poly_n=%s to enable Torch/GPU flow.",
+                winsize_i,
+                poly_n_i,
+                DEFAULT_FARNEBACK_WINSIZE,
+                DEFAULT_FARNEBACK_POLY_N,
+            )
+        use_torch_farneback = False
 
     flow: Optional[np.ndarray] = None
     resolved_torch_device = (
@@ -709,8 +737,12 @@ def compute_optical_flow_field(
             )
         except Exception as exc:
             failure_key = ("raft", str(resolved_torch_device))
-            if failure_key not in _LOGGED_TORCH_BACKEND_FAILURES:
-                _LOGGED_TORCH_BACKEND_FAILURES.add(failure_key)
+            should_log_raft = False
+            with _LOG_LOCK:
+                if failure_key not in _LOGGED_TORCH_BACKEND_FAILURES:
+                    _LOGGED_TORCH_BACKEND_FAILURES.add(failure_key)
+                    should_log_raft = True
+            if should_log_raft:
                 logger.warning(
                     "RAFT optical flow failed on %s; falling back to Farneback: %s",
                     resolved_torch_device,
@@ -739,8 +771,12 @@ def compute_optical_flow_field(
             )
         except Exception as exc:
             failure_key = ("farneback_torch", str(resolved_torch_device))
-            if failure_key not in _LOGGED_TORCH_BACKEND_FAILURES:
-                _LOGGED_TORCH_BACKEND_FAILURES.add(failure_key)
+            should_log_torch = False
+            with _LOG_LOCK:
+                if failure_key not in _LOGGED_TORCH_BACKEND_FAILURES:
+                    _LOGGED_TORCH_BACKEND_FAILURES.add(failure_key)
+                    should_log_torch = True
+            if should_log_torch:
                 logger.warning(
                     "Torch Farneback failed on %s; falling back to OpenCV: %s",
                     resolved_torch_device,
@@ -774,7 +810,6 @@ def compute_optical_flow_field(
     # Next: OpenCL via UMat.
     if flow is None:
         prev_gray, current_gray = _get_gray_pair()
-        used_umat = False
         if use_umat and opencl_available:
             try:
                 flow = cv2.calcOpticalFlowFarneback(
@@ -789,10 +824,9 @@ def compute_optical_flow_field(
                     poly_sigma=poly_sigma_f,
                     flags=0,
                 )
-                used_umat = True
             except Exception:
                 flow = None
-        if flow is None and not used_umat:
+        if flow is None:
             # CPU fallback.
             flow = cv2.calcOpticalFlowFarneback(
                 prev_gray,
@@ -832,7 +866,12 @@ def flow_to_hsv_map(flow: np.ndarray) -> np.ndarray:
       - channel 2: raw unscaled float32 magnitude (used for motion index calculations)
     """
     flow_f32 = np.asarray(flow, dtype=np.float32)
+    if flow_f32.ndim != 3 or flow_f32.shape[2] < 2:
+        raise ValueError(f"Expected flow with shape (H, W, 2), got {flow_f32.shape}")
     orig_h, orig_w = flow_f32.shape[:2]
+    if orig_h == 0 or orig_w == 0:
+        return np.empty((orig_h, orig_w, 3), dtype=np.float32)
+
     magnitude, angle_deg = cv2.cartToPolar(
         flow_f32[..., 0], flow_f32[..., 1], angleInDegrees=True
     )
@@ -841,9 +880,18 @@ def flow_to_hsv_map(flow: np.ndarray) -> np.ndarray:
     if not np.isfinite(angle_deg).all():
         angle_deg = np.nan_to_num(angle_deg, nan=0.0, posinf=0.0, neginf=0.0)
 
-    magnitude_normalized = np.clip(
-        cv2.normalize(magnitude, None, 0, 255, cv2.NORM_MINMAX), 0, 255
-    ).astype(np.uint8)
+    mag_min = float(magnitude.min())
+    mag_max = float(magnitude.max())
+    if mag_max <= 1e-6:
+        magnitude_normalized = np.zeros((orig_h, orig_w), dtype=np.uint8)
+    elif (mag_max - mag_min) <= 1e-6:
+        # Uniform non-zero motion across the whole frame: OpenCV NORM_MINMAX
+        # maps constant arrays to 0, which would render uniform motion black.
+        magnitude_normalized = np.full((orig_h, orig_w), 255, dtype=np.uint8)
+    else:
+        magnitude_normalized = np.clip(
+            cv2.normalize(magnitude, None, 0, 255, cv2.NORM_MINMAX), 0, 255
+        ).astype(np.uint8)
     angle_half = np.clip(angle_deg * 0.5, 0, 179).astype(np.uint8)
 
     flow_hsv = np.empty((orig_h, orig_w, 3), dtype=np.float32)
@@ -851,6 +899,57 @@ def flow_to_hsv_map(flow: np.ndarray) -> np.ndarray:
     flow_hsv[..., 1] = magnitude_normalized
     flow_hsv[..., 2] = magnitude
     return flow_hsv
+
+
+def compute_mask_motion_index(
+    flow_or_mag: np.ndarray,
+    mask: np.ndarray,
+) -> float:
+    """
+    Compute mean finite optical-flow magnitude inside a binary/nonzero mask.
+
+    Accepts either a 2D `(H, W)` magnitude map or a 3D `(H, W, 2)` dense flow
+    field. Resizes mismatched mask shapes with nearest-neighbor interpolation
+    so downstream consumers never silently collapse motion to 0 on shape drift.
+    """
+    if flow_or_mag is None or mask is None:
+        return 0.0
+    arr = np.asarray(flow_or_mag, dtype=np.float32)
+    if arr.ndim == 2:
+        mag = arr
+    elif arr.ndim == 3 and arr.shape[2] == 2:
+        mag = np.hypot(arr[..., 0], arr[..., 1]).astype(np.float32, copy=False)
+    else:
+        raise ValueError(
+            f"Expected 2D magnitude map or (H, W, 2) flow field, got {arr.shape}"
+        )
+    if mag.size == 0:
+        return 0.0
+
+    mask_arr = np.asarray(mask)
+    if mask_arr.ndim == 3 and mask_arr.shape[2] == 1:
+        mask_arr = mask_arr[..., 0]
+    if mask_arr.ndim != 2 or mask_arr.size == 0:
+        return 0.0
+
+    if mask_arr.shape != mag.shape:
+        mask_u8 = (mask_arr > 0).astype(np.uint8)
+        mask_resized = cv2.resize(
+            mask_u8,
+            (int(mag.shape[1]), int(mag.shape[0])),
+            interpolation=cv2.INTER_NEAREST,
+        )
+        mask_bool = mask_resized > 0
+    else:
+        mask_bool = mask_arr.astype(bool, copy=False)
+
+    if not np.any(mask_bool):
+        return 0.0
+    values = mag[mask_bool]
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        return 0.0
+    return float(np.mean(finite, dtype=np.float64))
 
 
 def flow_hsv_to_bgr(flow_hsv: np.ndarray) -> np.ndarray:
