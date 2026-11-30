@@ -64,7 +64,7 @@ class RatNCAPAdapter(SimulationAdapter):
         try:
             import mujoco  # type: ignore
 
-            from annolid.gui.rat_ncap_support import resolve_rat_xml_path
+            from annolid.simulation.rat_ncap_support import resolve_rat_xml_path
 
             xml_path = self._config.get("rat_xml_path") or resolve_rat_xml_path()
             if xml_path is not None:

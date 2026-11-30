@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageOps
-import pandas as pd
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 from annolid.annotation.keypoint_visibility import KeypointVisibility
 from annolid.annotation.pose_interop.deeplabcut import (
@@ -21,21 +22,11 @@ from annolid.annotation.pose_interop.model import (
     is_finite_number,
 )
 from annolid.annotation.pose_schema import PoseSchema
+from annolid.domain.datasets import DeepLabCutTrainingImportConfig
 from annolid.utils.annotation_compat import __version__ as LABELME_VERSION
 from annolid.utils.atomic_io import atomic_write_json
 
 _MAX_RECORDED_ERRORS = 25
-
-
-@dataclass(frozen=True)
-class DeepLabCutTrainingImportConfig:
-    """Import DeepLabCut / Lightning Pose ``labeled-data/**/CollectedData_*.{csv,h5}`` into LabelMe JSON."""
-
-    source_dir: Path
-    labeled_data_root: Path = Path("labeled-data")
-    instance_label: str = "mouse"
-    overwrite: bool = False
-    recursive: bool = True
 
 
 def _detect_dlc_header_levels(csv_path: Path) -> int:

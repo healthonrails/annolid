@@ -100,7 +100,11 @@ if [[ -d ".venv/bin" ]]; then
 fi
 
 STAGE_FILES=(pyproject.toml annolid/version.py)
-if command -v uv >/dev/null 2>&1 && [[ -f "uv.lock" ]]; then
+if [[ -f "uv.lock" ]]; then
+  if ! command -v uv >/dev/null 2>&1; then
+    echo "uv is required to keep uv.lock synchronized with pyproject.toml." >&2
+    exit 1
+  fi
   echo "Updating uv.lock..."
   uv lock
   STAGE_FILES+=(uv.lock)
@@ -109,7 +113,9 @@ fi
 if [[ "$SKIP_CHECKS" -eq 0 ]]; then
   echo "Running release checks..."
   rm -rf dist
-  QT_QPA_PLATFORM=offscreen ANNOLID_DISABLE_BOT_AUTOSTART=1 python -m pytest
+  python scripts/check_environment.py --mode repo
+  QT_QPA_PLATFORM=offscreen ANNOLID_DISABLE_BOT_AUTOSTART=1 python -m pytest --ignore=tests/test_sam3_prompt_transaction_contract.py
+  QT_QPA_PLATFORM=offscreen ANNOLID_DISABLE_BOT_AUTOSTART=1 python -m pytest tests/test_sam3_prompt_transaction_contract.py
   python -m build
   python scripts/check_distribution_artifacts.py dist/*.whl dist/*.tar.gz
   python -m twine check dist/*.whl dist/*.tar.gz

@@ -10,7 +10,7 @@ human readable error message.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Literal, Optional, Tuple
 import hashlib
 import threading
 
@@ -18,13 +18,10 @@ import numpy as np
 from PIL import Image
 from qtpy import QtCore
 
-from annolid.features import (
-    Dinov3Config,
-    Dinov3FeatureExtractor,
-    Dinov3PCAMapper,
-)
-from annolid.features.dinov3_patch_similarity import DinoPatchSimilarity
 from annolid.gui.qt_threads import configure_worker_thread_stack
+
+if TYPE_CHECKING:
+    from annolid.features import Dinov3FeatureExtractor
 
 
 # ---------------------------------------------------------------------------
@@ -128,6 +125,8 @@ def _get_or_create_extractor(
     if extractor is not None:
         return extractor
 
+    from annolid.features import Dinov3Config, Dinov3FeatureExtractor
+
     cfg = Dinov3Config(model_name=model_name, short_side=short_side, device=device)
     extractor = Dinov3FeatureExtractor(cfg)
     cached = _CachedFeatureExtractor(extractor)
@@ -163,6 +162,8 @@ class _DinoPatchWorker(QtCore.QObject):
                 self._request.short_side,
                 self._request.device,
             )
+            from annolid.features.dinov3_patch_similarity import DinoPatchSimilarity
+
             engine = DinoPatchSimilarity(extractor)
             result = engine.similarity(
                 self._request.image,
@@ -279,6 +280,8 @@ class _DinoPCAWorker(QtCore.QObject):
                 self._request.short_side,
                 self._request.device,
             )
+            from annolid.features import Dinov3PCAMapper
+
             mapper = Dinov3PCAMapper(
                 extractor,
                 num_components=self._request.components,

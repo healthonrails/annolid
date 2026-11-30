@@ -10,7 +10,6 @@ from qtpy.QtWidgets import QApplication, QFileDialog, QDialog
 
 from annolid.data.videos import CV2Video
 from annolid.gui.widgets.zone_manager_utils import zone_file_for_source
-from annolid.postprocessing.tracking_results_analyzer import TrackingResultsAnalyzer
 from annolid.postprocessing.zone_assay_profiles import available_assay_profiles
 from annolid.utils.files import find_manual_labeled_json_files
 
@@ -51,6 +50,10 @@ class _ZoneExportWorker(QtCore.QObject):
             self.canceled.emit()
             return
         try:
+            from annolid.postprocessing.tracking_results_analyzer import (
+                TrackingResultsAnalyzer,
+            )
+
             analyzer = TrackingResultsAnalyzer(
                 self._video_path,
                 zone_file=self._zone_path,
@@ -723,6 +726,10 @@ class TrackingAnalyzerDialog(QDialog):
         )
         if not video_path:
             raise ValueError("A video path is required.")
+        from annolid.postprocessing.tracking_results_analyzer import (
+            TrackingResultsAnalyzer,
+        )
+
         return TrackingResultsAnalyzer(
             video_path,
             zone_file=zone_path,
@@ -854,6 +861,10 @@ class TrackingAnalyzerDialog(QDialog):
                 assay_profile=assay_profile,
                 latency_reference_frame=latency_reference_frame,
             )
+            from annolid.postprocessing.tracking_results_analyzer import (
+                TrackingResultsAnalyzer,
+            )
+
             analyzer = TrackingResultsAnalyzer(
                 str(job["video_path"]),
                 zone_file=job["zone_path"],

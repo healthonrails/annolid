@@ -83,15 +83,14 @@ def parse_args(argv=None):
         "--max_area",
         type=int,
         default=150,
-        help="min area of the object \
-                                 default is 50 pixels",
+        help="max area of the object default is 150 pixels",
     )
 
     arg_builder.add_argument(
         "--coco2yolo",
         type=str,
         default=None,
-        help="coco annotation file path e.g. ./annotaitons.json",
+        help="coco annotation file path e.g. ./annotations.json",
     )
 
     arg_builder.add_argument(
@@ -112,7 +111,7 @@ def parse_args(argv=None):
         "--labelme2yolo",
         type=str,
         default=None,
-        help="input dir for labelme json files . ./video_frmaes",
+        help="input dir for labelme json files e.g. ./video_frames",
     )
     arg_builder.add_argument(
         "--val_size",
@@ -132,7 +131,7 @@ def parse_args(argv=None):
         "--keypoints2labelme",
         type=str,
         default=None,
-        help="input dir for keypoitns image dir e.g. ./mouse_m8s4",
+        help="input dir for keypoints image dir e.g. ./mouse_m8s4",
     )
     arg_builder.add_argument(
         "--keypoints",

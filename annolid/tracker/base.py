@@ -5,10 +5,12 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Optional
 
 import numpy as np
-import torch
+
+if TYPE_CHECKING:
+    import torch
 
 from annolid.annotation.keypoint_visibility import (
     KeypointVisibility,
@@ -28,6 +30,30 @@ from annolid.utils.files import (
 from annolid.utils.logger import logger
 from annolid.utils.shapes import sample_grid_in_polygon
 from annolid.utils.zone_shapes import is_zone_shape_payload
+
+
+def _try_import_torch() -> Any:
+    """Import PyTorch lazily when available, returning ``None`` on lightweight installs."""
+    try:
+        import torch
+    except ImportError:
+        return None
+    return torch
+
+
+def _as_numpy(value: Any, *, dtype: Any = None) -> np.ndarray:
+    """Convert a PyTorch tensor or array-like object into a NumPy ndarray."""
+    if hasattr(value, "detach"):
+        value = value.detach()
+    if hasattr(value, "cpu"):
+        value = value.cpu()
+    if hasattr(value, "numpy"):
+        arr = value.numpy()
+    else:
+        arr = np.asarray(value)
+    if dtype is not None:
+        return np.asarray(arr, dtype=dtype)
+    return np.asarray(arr)
 
 
 @dataclass(frozen=True)
@@ -87,8 +113,11 @@ class BasePointTracker(ABC):
         self.polygon_grid_size = kwargs.get("polygon_grid_size")
 
     @staticmethod
-    def _select_device() -> torch.device:
+    def _select_device() -> "torch.device | str":
         """Pick the best available accelerator in priority order."""
+        torch = _try_import_torch()
+        if torch is None:
+            return "cpu"
         if torch.cuda.is_available():
             return torch.device("cuda")
         if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
@@ -287,7 +316,10 @@ class BasePointTracker(ABC):
                 f"No point prompts found in labeled frames for {self.__class__.__name__}."
             )
 
-        return torch.as_tensor(queries, dtype=torch.float32, device=self.device)
+        torch = _try_import_torch()
+        if torch is not None:
+            return torch.as_tensor(queries, dtype=torch.float32, device=self.device)
+        return np.asarray(queries, dtype=np.float32)
 
     @staticmethod
     def _extract_shape_metadata(
@@ -406,10 +438,14 @@ class BasePointTracker(ABC):
         if self.mask is None:
             self.mask_label = label
             img_shape = (self.video_height, self.video_width)
-            self.mask = shape_to_mask(img_shape, points, shape_type="polygon").astype(
+            mask_np = shape_to_mask(img_shape, points, shape_type="polygon").astype(
                 np.uint8
             )
-            self.mask = torch.from_numpy(self.mask)[None, None].to(self.device)
+            torch = _try_import_torch()
+            if torch is not None:
+                self.mask = torch.from_numpy(mask_np)[None, None].to(self.device)
+            else:
+                self.mask = mask_np[None, None]
 
         points_in_polygon = sample_grid_in_polygon(
             points, grid_size=self.polygon_grid_size
@@ -525,11 +561,9 @@ class BasePointTracker(ABC):
     ) -> str:
         """Standardized method to persist tracks to AnnotationStore / JSON files."""
         # tracks: [B, T, N, 2] -> we assume B=1
-        tracks_np = tracks[0].float().detach().cpu().numpy()
+        tracks_np = _as_numpy(tracks[0], dtype=np.float32)
         num_local_frames = tracks_np.shape[0]
-        vis_np = (
-            visibility[0].detach().cpu().numpy() if visibility is not None else None
-        )
+        vis_np = _as_numpy(visibility[0]) if visibility is not None else None
 
         if local_frame_indices is None:
             local_frame_indices = range(num_local_frames)

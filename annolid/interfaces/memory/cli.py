@@ -2,7 +2,7 @@ import argparse
 import json
 from typing import Optional
 
-from annolid.interfaces.memory.registry import (
+from annolid.services.memory.registry import (
     get_memory_backend,
     get_memory_service,
     get_retrieval_service,
@@ -119,7 +119,10 @@ def cleanup_command(args):
 
 
 def main(argv: Optional[list[str]] = None):
-    parser = argparse.ArgumentParser(description="Annolid Memory CLI")
+    parser = argparse.ArgumentParser(
+        prog="annolid-run memory",
+        description="Annolid Memory CLI",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # Stats
@@ -129,7 +132,14 @@ def main(argv: Optional[list[str]] = None):
     # Search
     search_parser = subparsers.add_parser("search", help="Search memory")
     search_parser.add_argument("query", type=str, help="Search query")
-    search_parser.add_argument("--top_k", type=int, default=5, help="Number of results")
+    search_parser.add_argument(
+        "--top-k",
+        "--top_k",
+        dest="top_k",
+        type=int,
+        default=5,
+        help="Number of results",
+    )
     search_parser.add_argument("--scope", type=str, help="Filter by scope")
 
     # Delete
@@ -145,7 +155,12 @@ def main(argv: Optional[list[str]] = None):
         "--category", type=str, help="Optional category to distill"
     )
     distill_parser.add_argument(
-        "--max_records", type=int, default=50, help="Max records to distill"
+        "--max-records",
+        "--max_records",
+        dest="max_records",
+        type=int,
+        default=50,
+        help="Max records to distill",
     )
 
     # Cleanup
@@ -154,10 +169,20 @@ def main(argv: Optional[list[str]] = None):
     )
     cleanup_parser.add_argument("scope", type=str, help="Scope to clean")
     cleanup_parser.add_argument(
-        "--older_than_days", type=int, default=30, help="Delete older than X days"
+        "--older-than-days",
+        "--older_than_days",
+        dest="older_than_days",
+        type=int,
+        default=30,
+        help="Delete older than X days",
     )
     cleanup_parser.add_argument(
-        "--min_importance", type=float, default=0.2, help="Delete if importance below X"
+        "--min-importance",
+        "--min_importance",
+        dest="min_importance",
+        type=float,
+        default=0.2,
+        help="Delete if importance below X",
     )
 
     args = parser.parse_args(argv)

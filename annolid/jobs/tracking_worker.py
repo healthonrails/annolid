@@ -1,10 +1,14 @@
+from __future__ import annotations
+
 import gc
-import torch
 import logging
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 from qtpy.QtCore import QThread, Signal, Slot, QObject
+
+if TYPE_CHECKING:
+    import torch
 
 from .tracking_jobs import VideoProcessingJob, JobType
 from annolid.services.tracking import (
@@ -86,7 +90,11 @@ class TrackingWorker(QThread):
             valid_jobs.append(job)
         return valid_jobs
 
-    def _select_device(self) -> torch.device:
+    def _select_device(self) -> "torch.device | str":
+        try:
+            import torch
+        except ImportError:
+            return "cpu"
         if torch.cuda.is_available():
             return torch.device("cuda:0")
         if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
@@ -100,6 +108,13 @@ class TrackingWorker(QThread):
             else "UnknownVideo"
         )
         full_stage_name = f"{task_name} - {stage}"
+        try:
+            import torch
+        except ImportError:
+            self.logger.info(
+                f"No PyTorch runtime available ({full_stage_name} - {video_name_for_log})"
+            )
+            return
         if torch.cuda.is_available():
             allocated = torch.cuda.memory_allocated() / 1024**2
             reserved = torch.cuda.memory_reserved() / 1024**2
@@ -137,12 +152,25 @@ class TrackingWorker(QThread):
                 processor.cutie_processor = None  # Let VP manage its Cutie instance
             del processor
         gc.collect()
-        if device.type == "cuda":
+        device_type = getattr(device, "type", str(device or "")).lower()
+        if device_type not in {"cuda", "mps"}:
+            return
+        try:
+            import torch
+        except ImportError:
+            return
+        if device_type == "cuda":
             try:
                 torch.cuda.empty_cache()
             except Exception as e:
                 self.logger.info(f"CUDA cache clearing failed: {e}")
-        elif device.type == "mps" and hasattr(torch.mps, "empty_cache"):
+        elif (
+            device_type == "mps"
+            and hasattr(torch.backends, "mps")
+            and torch.backends.mps.is_available()
+            and hasattr(torch, "mps")
+            and hasattr(torch.mps, "empty_cache")
+        ):
             try:
                 torch.mps.empty_cache()
             except AttributeError:

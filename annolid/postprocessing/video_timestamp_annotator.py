@@ -45,7 +45,11 @@ def extract_frame_timestamps(video_path: Path) -> List[float]:
         str(video_path),
     ]
     result = subprocess.run(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=30,
     )
     if result.returncode != 0:
         raise RuntimeError(f"ffprobe error: {result.stderr.strip()}")

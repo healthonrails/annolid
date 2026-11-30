@@ -11,8 +11,11 @@ from annolid.infrastructure.memory.lancedb.migration import (
     collect_legacy_records,
     import_records,
 )
-from annolid.interfaces.memory.registry import get_memory_backend
-from annolid.interfaces.memory.registry import get_memory_service, get_retrieval_service
+from annolid.services.memory.registry import (
+    get_memory_backend,
+    get_memory_service,
+    get_retrieval_service,
+)
 
 
 class _MemoryRecordEditorDialog(QtWidgets.QDialog):

@@ -68,10 +68,11 @@ onnx = [
 ]
 
 scientific = [
-    # Optional scientific/clustering/morphology algorithms (K-Means, PCA, skimage, SciPy).
+    # Optional scientific/clustering/morphology/plotting algorithms (K-Means, PCA, skimage, SciPy, Matplotlib).
     "scipy>=1.5.2",
     "scikit-learn>=1.7.2",
     'scikit-image>=0.20.0; python_version < "3.15"',
+    "matplotlib>=3.7.0",
 ]
 
 model_downloads = [
@@ -106,6 +107,7 @@ test = [
     "torchvision>=0.20.0",
     "transformers>=4.45.1",
     "huggingface-hub>=0.22.0",
+    "onnx>=1.16.0",
     "onnxruntime>=1.23.2",
     "omegaconf>=2.3.0",
     "hydra-core>=1.3.2",
@@ -145,6 +147,7 @@ ml = [
     "torchvision>=0.20.0",
     "transformers>=4.45.1",
     "huggingface-hub>=0.22.0",
+    "onnx>=1.16.0",
     "onnxruntime>=1.23.2",
     "omegaconf>=2.3.0",
     "hydra-core>=1.3.2",
@@ -176,6 +179,7 @@ tracking = [
     "Pillow>=9.3.0",
     "pycocotools>=2.0.2",
     "einops>=0.6.0",
+    "onnx>=1.16.0",
     "onnxruntime>=1.23.2",
     "ultralytics>=8.4.0",
     "lap",
@@ -302,6 +306,7 @@ all = [
     "opencv-contrib-python>=4.1.2.30",
     "torch>=2.5.0",
     "torchvision>=0.20.0",
+    "onnx>=1.16.0",
     "onnxruntime>=1.23.2",
     "omegaconf>=2.3.0",
     "hydra-core>=1.3.2",
@@ -436,8 +441,10 @@ annolid = [
     "motion/weights/**",
     "realtime/models/**",
     "realtime/runs/**",
-    "realtime/yolo11n*.mlpackage/**",
-    "realtime/*openvino_model/**",
+    "**/*.mlpackage/**",
+    "**/*openvino_model/**",
+    "**/*.task",
+    "**/.DS_Store",
     "segmentation/MEDIAR/**",
     "segmentation/SAM/segment-anything-2/.github/**",
     "segmentation/SAM/segment-anything-2/SAM_2.egg-info/**",

@@ -4,15 +4,26 @@ import logging
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
+import cv2
 import numpy as np
 from PIL import Image
 import torch
 import torch.nn.functional as F
-import matplotlib
 
 from annolid.features import Dinov3FeatureExtractor, Dinov3Config
 
 logger = logging.getLogger(__name__)
+
+_CV2_COLORMAPS = {
+    "inferno": cv2.COLORMAP_INFERNO,
+    "magma": cv2.COLORMAP_MAGMA,
+    "plasma": cv2.COLORMAP_PLASMA,
+    "viridis": cv2.COLORMAP_VIRIDIS,
+    "jet": cv2.COLORMAP_JET,
+    "hot": cv2.COLORMAP_HOT,
+    "turbo": getattr(cv2, "COLORMAP_TURBO", cv2.COLORMAP_JET),
+    "cividis": getattr(cv2, "COLORMAP_CIVIDIS", cv2.COLORMAP_VIRIDIS),
+}
 
 
 @dataclass
@@ -41,15 +52,28 @@ class DinoPatchSimilarity:
         heat_img = Image.fromarray((heat01 * 255).astype(np.uint8)).resize(
             (W, H), resample=Image.NEAREST
         )
-        colormaps = getattr(matplotlib, "colormaps", None)
-        cmap = (
-            colormaps.get_cmap(colormap)
-            if colormaps is not None and hasattr(colormaps, "get_cmap")
-            else matplotlib.cm.get_cmap(colormap)
-        )
-        rgba = (cmap(np.asarray(heat_img) / 255.0) * 255).astype(np.uint8)
-        ov = Image.fromarray(rgba, "RGBA")
-        ov.putalpha(int(alpha * 255))
+        heat_u8 = np.asarray(heat_img, dtype=np.uint8)
+        cv2_cmap = _CV2_COLORMAPS.get(str(colormap or "inferno").lower())
+        if cv2_cmap is not None:
+            bgr = cv2.applyColorMap(heat_u8, cv2_cmap)
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            alpha_ch = np.full(
+                (H, W, 1), int(np.clip(round(alpha * 255), 0, 255)), dtype=np.uint8
+            )
+            rgba = np.concatenate([rgb, alpha_ch], axis=-1)
+            ov = Image.fromarray(rgba, "RGBA")
+        else:
+            import matplotlib
+
+            colormaps = getattr(matplotlib, "colormaps", None)
+            cmap = (
+                colormaps.get_cmap(colormap)
+                if colormaps is not None and hasattr(colormaps, "get_cmap")
+                else matplotlib.cm.get_cmap(colormap)
+            )
+            rgba = (cmap(heat_u8 / 255.0) * 255).astype(np.uint8)
+            ov = Image.fromarray(rgba, "RGBA")
+            ov.putalpha(int(np.clip(round(alpha * 255), 0, 255)))
         out = Image.alpha_composite(base.convert("RGBA"), ov)
         if box is not None:
             from PIL import ImageDraw

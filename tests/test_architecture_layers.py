@@ -766,3 +766,44 @@ def test_execution_paths_use_layer_imports() -> None:
     ).read_text(encoding="utf-8")
     assert "from annolid.infrastructure.agent_workspace import " in web_viewer
     assert "from annolid.core.agent" not in web_viewer
+
+
+def test_gui_tree_does_not_import_core_agent_directly() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    offenders: list[str] = []
+    for path in sorted((repo_root / "annolid" / "gui").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
+                "annolid.core.agent"
+            ):
+                offenders.append(f"{path.relative_to(repo_root)}:{node.lineno}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("annolid.core.agent"):
+                        offenders.append(f"{path.relative_to(repo_root)}:{node.lineno}")
+    assert not offenders, f"GUI modules must not import annolid.core.agent: {offenders}"
+
+
+def test_services_and_infrastructure_respect_layer_boundaries() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+
+    runtime_src = (repo_root / "annolid" / "infrastructure" / "runtime.py").read_text(
+        encoding="utf-8"
+    )
+    assert "from annolid.infrastructure.qt_env import " in runtime_src
+    assert "from annolid.gui.qt_env" not in runtime_src
+
+    for rel in (
+        "annolid/services/memory/auto_capture.py",
+        "annolid/services/memory/summarization_service.py",
+    ):
+        src = (repo_root / rel).read_text(encoding="utf-8")
+        assert "annolid.interfaces" not in src, f"{rel} must not import interfaces"
+
+    for rel in (
+        "annolid/simulation/adapters/rat_ncap.py",
+        "annolid/simulation/rat_ncap_live.py",
+    ):
+        src = (repo_root / rel).read_text(encoding="utf-8")
+        assert "annolid.gui.rat_ncap_support" not in src

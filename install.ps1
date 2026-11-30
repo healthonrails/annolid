@@ -10,7 +10,7 @@
 #   -InstallDir DIR      Directory to install annolid (default: .\annolid)
 #   -VenvDir DIR         Directory for virtual environment (default: .venv)
 #   -Profile PROFILE     Install profile: minimal, gui, tracking, workstation, full (default: gui)
-#   -Extras EXTRAS       Comma-separated extras: webengine,onnx,scientific,pdf,model_downloads,sleap,audio,ai_chat,training,ml,tracking,yolo,cutie,realtime,large_image,remote_video,sam3,image_editing,text_to_speech,qwen3_embedding,annolid_bot,bot,memory,all (GUI extras are always included)
+#   -Extras EXTRAS       Comma-separated extras: webengine,onnx,scientific,pdf,model_downloads,sleap,audio,ai_chat,training,ml,tracking,yolo,cutie,realtime,large_image,remote_video,sam3,image_editing,text_to_speech,qwen3_embedding,mediapipe,cowtracker,annolid_bot,bot,memory,all (GUI extras are always included)
 #   -Wheelhouse DIR      Local wheelhouse directory containing .whl packages for offline/cached installs
 #   -Offline             Disable network access (--no-index, skip git pull/uv download); requires -Wheelhouse
 #   -NoGpu               Skip GPU/CUDA detection
@@ -102,7 +102,7 @@ Options:
   -InstallDir DIR      Directory to install Annolid (default: .\annolid)
   -VenvDir DIR         Directory for virtual environment (default: .venv)
   -Profile PROFILE     Install profile: minimal, gui, tracking, workstation, full (default: gui)
-  -Extras EXTRAS       Comma-separated extras: webengine,onnx,scientific,pdf,model_downloads,sleap,audio,ai_chat,training,ml,tracking,yolo,cutie,realtime,large_image,remote_video,sam3,image_editing,text_to_speech,qwen3_embedding,annolid_bot,bot,memory,all
+  -Extras EXTRAS       Comma-separated extras: webengine,onnx,scientific,pdf,model_downloads,sleap,audio,ai_chat,training,ml,tracking,yolo,cutie,realtime,large_image,remote_video,sam3,image_editing,text_to_speech,qwen3_embedding,mediapipe,cowtracker,annolid_bot,bot,memory,all
   -Wheelhouse DIR      Local wheelhouse directory containing .whl packages for offline/cached installs
   -Offline             Disable network access (--no-index, skip git pull/uv download); requires -Wheelhouse
   -NoGpu               Skip GPU/CUDA detection and install CPU ONNX Runtime
@@ -521,7 +521,7 @@ function Get-InteractiveConfig {
     if (Prompt-YesNo "    Include Annolid Bot integrations (WhatsApp + Google Calendar + MCP)?" $false) { $selectedExtras += "annolid_bot" }
 
     if ($selectedExtras.Count -gt 0) {
-        $script:Extras = $selectedExtras -join ","
+        $script:Extras = (Merge-Extras (@($script:Extras) + $selectedExtras)) -join ","
         Write-Info "Selected extras: $script:Extras"
     }
 
@@ -699,6 +699,7 @@ function Install-Annolid {
                 } else {
                     & pip install @pipIndexArgs --index-url $script:PytorchCudaIndexUrl torch torchvision
                 }
+                if ($LASTEXITCODE -ne 0) { throw "CUDA-enabled PyTorch install exited with code $LASTEXITCODE" }
                 Write-Success "CUDA-enabled PyTorch installed"
             } catch {
                 Write-Warning-Msg "CUDA-enabled PyTorch install failed. Falling back to default PyTorch build."

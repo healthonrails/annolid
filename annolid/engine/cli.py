@@ -39,6 +39,13 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "zone-analysis",
             "segment-body-parts",
             "body-part-ethogram",
+            "pose-qc",
+            "filter-pose",
+            "swap-pose",
+            "pose-kinematics",
+            "render-pose-video",
+            "eval-pose",
+            "benchmark-pose",
         ),
     ),
     (
@@ -64,6 +71,8 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "agent-behavior",
             "agent-capabilities",
             "agent-skill-pool",
+            "agent-tool-pool",
+            "agent-turn-snapshots",
             "agent-security-check",
             "agent-security-audit",
             "agent-secrets-audit",
@@ -93,6 +102,8 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "Data",
         (
             "collect-labels",
+            "extract-frames",
+            "extract-outliers",
             "index-to-yolo",
             "import-deeplabcut-training-data",
             "import-pose",
@@ -116,6 +127,7 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "memory",
             "voice",
             "tutorial-video",
+            "update",
         ),
     ),
 )
@@ -386,6 +398,10 @@ def _collect_root_command_help(
     command_help.setdefault(
         "tutorial-video",
         "Scaffold, narrate, compose, verify, and publish 1080p step-by-step tutorial videos.",
+    )
+    command_help.setdefault(
+        "update",
+        "Check, run, or roll back Annolid updates.",
     )
     return command_help
 
@@ -3384,8 +3400,8 @@ def _dispatch_operator_commands(argv: list[str]) -> Optional[int]:
         return _cmd_agent_security_audit(args)
 
     # annolid-run update check|run|rollback
-    if len(argv) >= 2 and argv[0] == "update":
-        action = argv[1]
+    if argv[0] == "update":
+        action = argv[1] if len(argv) >= 2 else "--help"
         if action in {"-h", "--help"}:
             p = argparse.ArgumentParser(
                 prog="annolid-run update",

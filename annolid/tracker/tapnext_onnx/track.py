@@ -17,16 +17,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import cv2
 import numpy as np
-import torch
+
+if TYPE_CHECKING:
+    import torch
 
 from annolid.segmentation.videomt_onnx import (
     _preflight_validate_onnx_file,
     _require_onnxruntime,
 )
+from annolid.tracker.base import _as_numpy, _try_import_torch
 from annolid.tracker.point_tracking_processor import BasePointTrackingProcessor
 from annolid.utils.cancellation import (
     InferenceCancelledError,
@@ -366,14 +369,14 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
 
     def _format_queries(
         self,
-        queries: torch.Tensor,
+        queries: "torch.Tensor | np.ndarray",
         *,
         chunk_start_frame: int,
         clip_len: int,
         query_capacity: int | None,
     ) -> np.ndarray:
         assert self._query_input is not None
-        q = queries.detach().cpu().numpy().astype(np.float32).copy()
+        q = _as_numpy(queries, dtype=np.float32).copy()
         scale_x = float(self._input_width) / float(self.video_width)
         scale_y = float(self._input_height) / float(self.video_height)
         x = q[:, 1].copy()
@@ -603,8 +606,13 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
 
         tracks_np = np.stack(tracks_by_frame, axis=0)[None, ...]
         visibility_np = np.stack(visibility_by_frame, axis=0)[None, ...]
-        pred_tracks = torch.from_numpy(tracks_np).to(self.device)
-        pred_visibility = torch.from_numpy(visibility_np).to(self.device)
+        torch_mod = _try_import_torch()
+        if torch_mod is not None:
+            pred_tracks: Any = torch_mod.from_numpy(tracks_np).to(self.device)
+            pred_visibility: Any = torch_mod.from_numpy(visibility_np).to(self.device)
+        else:
+            pred_tracks = tracks_np
+            pred_visibility = visibility_np
         return pred_tracks, pred_visibility, video_source
 
     def _process_video_online(
@@ -636,10 +644,16 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
         chunk_size = max(1, int(self._temporal_window))
         saved_until: int | None = None
         total_to_process = max(1, actual_end - int(self.start_frame) + 1)
-        current_queries = self.queries.detach().clone()
-        original_seed_queries = self.queries.detach().cpu().numpy()
+        torch_mod = _try_import_torch()
+        original_seed_queries = _as_numpy(self.queries, dtype=np.float32).copy()
+        if torch_mod is not None:
+            current_queries: Any = torch_mod.as_tensor(
+                original_seed_queries, dtype=torch_mod.float32, device=self.device
+            )
+        else:
+            current_queries = original_seed_queries.copy()
 
-        query_times = current_queries[:, 0].detach().cpu().numpy()
+        query_times = original_seed_queries[:, 0]
         finite_query_times = query_times[np.isfinite(query_times)]
         seed_frame = (
             int(np.min(finite_query_times))
@@ -683,8 +697,6 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
                     chunk_start,
                 )
                 break
-            pred_tracks = torch.from_numpy(tracks[None, ...]).to(self.device)
-            pred_visibility = torch.from_numpy(visibility[None, ...]).to(self.device)
             local_frame_indices = [
                 idx
                 for idx in range(len(frames))
@@ -692,8 +704,8 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
                 and not (anchor_overlap and idx == 0)
             ]
             self.extract_frame_points(
-                pred_tracks,
-                pred_visibility,
+                tracks[None, ...],
+                visibility[None, ...],
                 chunk_start_frame=chunk_start,
                 local_frame_indices=local_frame_indices,
                 description="TAPNext ONNX",
@@ -711,11 +723,12 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
                 next_queries_np[future_mask] = original_seed_queries[
                     future_mask
                 ].astype(np.float32)
-            current_queries = torch.as_tensor(
-                next_queries_np,
-                dtype=torch.float32,
-                device=self.device,
-            )
+            if torch_mod is not None:
+                current_queries = torch_mod.as_tensor(
+                    next_queries_np, dtype=torch_mod.float32, device=self.device
+                )
+            else:
+                current_queries = next_queries_np
 
             if self.pred_worker is not None:
                 completed = max(0, int(saved_until) - int(self.start_frame) + 1)

@@ -1,7 +1,7 @@
 import logging
 import functools
 from typing import Any, Callable, Dict, List, Optional
-from annolid.interfaces.memory.registry import get_memory_service
+from annolid.services.memory.registry import get_memory_service
 from annolid.domain.memory.scopes import MemoryScope, MemoryCategory, MemorySource
 
 logger = logging.getLogger(__name__)

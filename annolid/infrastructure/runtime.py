@@ -8,7 +8,7 @@ from importlib import util as importlib_util
 from pathlib import Path
 from typing import IO
 
-from annolid.gui.qt_env import configure_qt_api, sanitize_qt_plugin_env
+from annolid.infrastructure.qt_env import configure_qt_api, sanitize_qt_plugin_env
 
 
 _QT_PACKAGE_LAYOUTS = {

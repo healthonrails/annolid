@@ -7,42 +7,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-import pandas as pd
-
-from annolid.behavior.cohort import load_cohort_manifest
-from annolid.behavior.time_budget import (
-    _read_event_rows,
-    compute_binned_time_budget,
-    extract_behavior_intervals,
-    summarize_intervals,
-    write_time_budget_csv,
-)
 from annolid.core.behavior.spec import load_behavior_spec
-from annolid.postprocessing.kinematics_stats import (
-    KinematicsComputationError,
-    write_kinematics_events_csv,
-    write_kinematics_report_bundle,
-)
-from annolid.postprocessing.track_qc import (
-    TrackQCComputationError,
-    write_review_queue_csv,
-    write_track_qc_issues_csv,
-    write_track_qc_report_json,
-)
-from annolid.postprocessing.tracking_stats_dashboard import (
-    discover_tracking_stats_files,
-)
-from annolid.services.behavior_analytics import (
-    CohortComputationError,
-    IRRComputationError,
-    run_behavior_cohort,
-    run_behavior_irr,
-    run_behavior_qc,
-)
-from annolid.services.kinematics_analytics import run_kinematics_analysis
-from annolid.services.track_analytics import run_track_qc, run_tracking_stats
-from annolid.services.unified_reporting import build_unified_analysis_report
-from annolid.services.zone_analytics import run_zone_analysis
 from annolid.utils.atomic_io import atomic_write_json
 
 from .common import (
@@ -161,6 +126,13 @@ class AnnolidTrackingStatsTool(_SandboxedAnalyticsTool):
 
     @staticmethod
     def _run(root: Path, out_dir: Path, include_plots: bool) -> str:
+        import pandas as pd
+
+        from annolid.postprocessing.tracking_stats_dashboard import (
+            discover_tracking_stats_files,
+        )
+        from annolid.services.track_analytics import run_tracking_stats
+
         try:
             stats_files = discover_tracking_stats_files(root)
             artifacts = run_tracking_stats(
@@ -264,6 +236,14 @@ class AnnolidTrackQCTool(_SandboxedAnalyticsTool):
         issues_csv: Optional[Path],
         review_csv: Optional[Path],
     ) -> str:
+        from annolid.postprocessing.track_qc import (
+            TrackQCComputationError,
+            write_review_queue_csv,
+            write_track_qc_issues_csv,
+            write_track_qc_report_json,
+        )
+        from annolid.services.track_analytics import run_track_qc
+
         try:
             report = run_track_qc(
                 inp,
@@ -358,6 +338,13 @@ class AnnolidKinematicsTool(_SandboxedAnalyticsTool):
         out_dir: Optional[Path],
         ev_csv: Optional[Path],
     ) -> str:
+        from annolid.postprocessing.kinematics_stats import (
+            KinematicsComputationError,
+            write_kinematics_events_csv,
+            write_kinematics_report_bundle,
+        )
+        from annolid.services.kinematics_analytics import run_kinematics_analysis
+
         try:
             report = run_kinematics_analysis(
                 src,
@@ -464,6 +451,8 @@ class AnnolidZoneAnalysisTool(_SandboxedAnalyticsTool):
         out_dir: Path,
         ev_csv: Optional[Path],
     ) -> str:
+        from annolid.services.zone_analytics import run_zone_analysis
+
         try:
             bundle = run_zone_analysis(
                 vid,
@@ -534,6 +523,14 @@ class AnnolidTimeBudgetTool(_SandboxedAnalyticsTool):
         schema_p: Optional[Path],
         out_csv: Optional[Path],
     ) -> str:
+        from annolid.behavior.time_budget import (
+            _read_event_rows,
+            compute_binned_time_budget,
+            extract_behavior_intervals,
+            summarize_intervals,
+            write_time_budget_csv,
+        )
+
         try:
             schema = load_behavior_spec(path=schema_p)[0] if schema_p else None
             rows = _read_event_rows(ev)
@@ -625,6 +622,8 @@ class AnnolidBehaviorQCTool(_SandboxedAnalyticsTool):
 
     @staticmethod
     def _run(ev: Path, schema_p: Optional[Path], strict_schema: bool) -> str:
+        from annolid.services.behavior_analytics import run_behavior_qc
+
         try:
             report = run_behavior_qc(
                 ev, schema_path=schema_p, strict_schema=strict_schema
@@ -708,6 +707,11 @@ class AnnolidBehaviorIRRTool(_SandboxedAnalyticsTool):
         tol_s: float,
         pool: bool,
     ) -> str:
+        from annolid.services.behavior_analytics import (
+            IRRComputationError,
+            run_behavior_irr,
+        )
+
         try:
             report = run_behavior_irr(
                 csv_paths,
@@ -771,6 +775,8 @@ class AnnolidBehaviorCohortTool(_SandboxedAnalyticsTool):
         if not csv_paths and manifest_p is None:
             raise ValueError("Provide `events_csvs` or `manifest_path`.")
         if manifest_p is not None:
+            from annolid.behavior.cohort import load_cohort_manifest
+
             for spec in load_cohort_manifest(manifest_p):
                 self._read_path(str(spec.events_csv))
         sess_dur = (
@@ -793,6 +799,11 @@ class AnnolidBehaviorCohortTool(_SandboxedAnalyticsTool):
         unit: str,
         out_json: Optional[Path],
     ) -> str:
+        from annolid.services.behavior_analytics import (
+            CohortComputationError,
+            run_behavior_cohort,
+        )
+
         try:
             report = run_behavior_cohort(
                 manifest_path=manifest_p,
@@ -897,6 +908,8 @@ class AnnolidUnifiedReportTool(_SandboxedAnalyticsTool):
         title: Optional[str],
         inc_plots: bool,
     ) -> str:
+        from annolid.services.unified_reporting import build_unified_analysis_report
+
         try:
             artifacts = build_unified_analysis_report(
                 src,

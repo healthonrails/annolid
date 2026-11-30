@@ -61,6 +61,9 @@ global-exclude *.pth
 global-exclude *.pt
 global-exclude *.safetensors
 global-exclude *.t7
+global-exclude *.task
 global-exclude *.tflite
 global-exclude *.weights
 global-exclude *.zip
+global-exclude *.mlpackage/*
+global-exclude *_openvino_model/*

@@ -31,7 +31,7 @@ def probe_rat_ncap_runtime() -> dict[str, Any]:
     rat_xml_path: str | None = None
     repo_root: str | None = None
     try:
-        from annolid.gui.rat_ncap_support import (
+        from annolid.simulation.rat_ncap_support import (
             resolve_local_rat_ncap_repo,
             resolve_rat_xml_path,
         )

@@ -590,14 +590,67 @@ def check_conda_environment_manifests(repo_root: Path) -> EnvironmentCheckItem:
     )
 
 
+def _is_py311_version_or_typecheck_guard(test: ast.AST) -> bool:
+    """Return True only for `sys.version_info` or `TYPE_CHECKING` conditional guards."""
+    for child in ast.walk(test):
+        if isinstance(child, ast.Name) and child.id in {
+            "TYPE_CHECKING",
+            "version_info",
+        }:
+            return True
+        if isinstance(child, ast.Attribute) and child.attr in {
+            "TYPE_CHECKING",
+            "version_info",
+        }:
+            return True
+    return False
+
+
+def _is_import_error_try_guard(node: ast.Try) -> bool:
+    """Return True when a Try block catches ImportError/ModuleNotFoundError."""
+    for handler in node.handlers:
+        exc_type = handler.type
+        if exc_type is None:
+            return True
+        for child in ast.walk(exc_type):
+            if isinstance(child, ast.Name) and child.id in {
+                "ImportError",
+                "ModuleNotFoundError",
+                "Exception",
+            }:
+                return True
+            if isinstance(child, ast.Attribute) and child.attr in {
+                "ImportError",
+                "ModuleNotFoundError",
+                "Exception",
+            }:
+                return True
+    return False
+
+
 def _find_unguarded_py311_imports(tree: ast.AST) -> list[str]:
-    """Detect unconditional Python 3.11+ stdlib imports not wrapped in Try or If guards."""
+    """Detect unconditional Python 3.11+ stdlib imports not wrapped in version/ImportError guards."""
     findings: list[str] = []
 
     def _visit(node: ast.AST, guarded: bool) -> None:
-        if isinstance(node, (ast.Try, ast.If)):
-            for child in ast.iter_child_nodes(node):
-                _visit(child, True)
+        if isinstance(node, ast.Try):
+            body_guarded = guarded or _is_import_error_try_guard(node)
+            for stmt in node.body:
+                _visit(stmt, body_guarded)
+            for handler in node.handlers:
+                _visit(handler, guarded)
+            for stmt in node.orelse:
+                _visit(stmt, guarded)
+            for stmt in node.finalbody:
+                _visit(stmt, guarded)
+            return
+        if isinstance(node, ast.If):
+            branch_guarded = guarded or _is_py311_version_or_typecheck_guard(node.test)
+            _visit(node.test, guarded)
+            for stmt in node.body:
+                _visit(stmt, branch_guarded)
+            for stmt in node.orelse:
+                _visit(stmt, branch_guarded)
             return
         if not guarded:
             if isinstance(node, ast.Import):

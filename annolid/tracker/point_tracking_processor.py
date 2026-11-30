@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import os
 from abc import abstractmethod
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import numpy as np
-import torch
+
+if TYPE_CHECKING:
+    import torch
 
 from annolid.tracker.base import BasePointTracker
 from annolid.utils.cancellation import InferenceCancelledError
@@ -167,6 +169,8 @@ class BasePointTrackingProcessor(BasePointTracker):
             tracks_leave_trace=-1,
         )
         if isinstance(video_source, list):
+            import torch
+
             video = torch.tensor(np.stack(video_source), device=self.device).permute(
                 0, 3, 1, 2
             )[None]

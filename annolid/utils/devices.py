@@ -3,7 +3,7 @@ import subprocess
 
 def has_gpu():
     try:
-        subprocess.check_output(["nvidia-smi"])
+        subprocess.check_output(["nvidia-smi"], timeout=5)
         return True
     except Exception:
         return False

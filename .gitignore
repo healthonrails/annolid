@@ -144,6 +144,7 @@ dmypy.json
 book/healthonrails.github.io/
 *_secret_key
 *.mlpackage
+*.task
 *TODO*
 project.annolid.json
 skills.md
@@ -156,7 +157,9 @@ skills.md
 graphify-out/
 **/graphify-out/
 sam3_agent_out/
+annolid/depth/checkpoints/
 annolid/realtime/models/
+annolid/realtime/runs/
 .codex_runs
 output
 

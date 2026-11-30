@@ -503,3 +503,29 @@ def test_installers_support_offline_wheelhouse_mode() -> None:
     )
     assert completed.returncode == 1
     assert "requires --wheelhouse" in completed.stdout
+
+
+def test_installers_merge_interactive_extras_and_check_cuda_exit_code() -> None:
+    bash_script = (ROOT / "install.sh").read_text(encoding="utf-8")
+    powershell_script = (ROOT / "install.ps1").read_text(encoding="utf-8")
+
+    # Help text includes mediapipe and cowtracker extras
+    assert "mediapipe,cowtracker" in bash_script
+    assert "mediapipe,cowtracker" in powershell_script
+
+    # Interactive selection merges with CLI extras rather than overwriting
+    assert 'EXTRAS="$(merge_extras "$EXTRAS" "$INTERACTIVE_EXTRAS")"' in bash_script
+    assert (
+        '$script:Extras = (Merge-Extras (@($script:Extras) + $selectedExtras)) -join ","'
+        in powershell_script
+    )
+
+    # PowerShell CUDA PyTorch install verifies $LASTEXITCODE before printing success
+    cuda_idx = powershell_script.index("Installing CUDA-enabled PyTorch...")
+    fallback_idx = powershell_script.index(
+        "CUDA-enabled PyTorch install failed. Falling back", cuda_idx
+    )
+    cuda_block = powershell_script[cuda_idx:fallback_idx]
+    assert (
+        'if ($LASTEXITCODE -ne 0) { throw "CUDA-enabled PyTorch install' in cuda_block
+    )

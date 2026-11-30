@@ -2,8 +2,17 @@
 # vim: ft=python
 
 from pathlib import Path
+import re
 import sys
-import tomllib
+
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    try:
+        import tomli as tomllib  # type: ignore[import-not-found]
+    except ModuleNotFoundError:
+        tomllib = None
+
 from PyInstaller.utils.hooks import copy_metadata
 
 
@@ -14,10 +23,17 @@ ROOT = Path(SPECPATH)
 
 def _read_app_version(root: Path) -> str:
     try:
-        data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-        version = str(data.get("project", {}).get("version") or "").strip()
-        if version:
-            return version
+        pyproject_text = (root / "pyproject.toml").read_text(encoding="utf-8")
+        if tomllib is not None:
+            data = tomllib.loads(pyproject_text)
+            version = str(data.get("project", {}).get("version") or "").strip()
+            if version:
+                return version
+        match = re.search(
+            r'^\s*version\s*=\s*"([^"]+)"', pyproject_text, flags=re.MULTILINE
+        )
+        if match:
+            return match.group(1).strip()
     except Exception:
         pass
     return "0.0.0"
@@ -210,6 +226,7 @@ EXCLUDED_SUFFIXES = {
     ".pt",
     ".safetensors",
     ".t7",
+    ".task",
     ".tflite",
     ".weights",
 }
@@ -228,7 +245,10 @@ def _is_excluded_artifact(value):
     suffix = p.suffix.lower()
     if suffix in EXCLUDED_SUFFIXES:
         return True
-    if any(part.lower().endswith(".mlpackage") for part in p.parts):
+    if any(
+        part.lower().endswith(".mlpackage") or "openvino_model" in part.lower()
+        for part in p.parts
+    ):
         return True
     return any(part in path for part in EXCLUDED_PATH_PARTS)
 

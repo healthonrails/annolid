@@ -466,6 +466,7 @@ def _pdf_to_svg_text_with_inkscape(path: Path) -> str:
             capture_output=True,
             text=True,
             check=False,
+            timeout=60,
         )
         if completed.returncode != 0 or not output_path.exists():
             stderr = (completed.stderr or completed.stdout or "").strip()

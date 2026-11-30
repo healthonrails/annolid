@@ -4,7 +4,6 @@ from typing import TYPE_CHECKING
 
 from PIL import Image
 import numpy as np
-import torch
 """Labelme segment anything encoder and decorder in onnx format
 https://github.com/wkentaro/labelme/blob/main/labelme/ai/__init__.py"""
 
@@ -104,6 +103,8 @@ class SAMModel:
             raise FileNotFoundError(
                 f"SAM checkpoint file not found at path: {sam_checkpoint}")
         self.sam = build_sam(checkpoint=sam_checkpoint)
+        import torch
+
         if torch.cuda.is_available():
             self.sam.to(device="cuda")
 

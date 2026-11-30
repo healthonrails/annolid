@@ -1,7 +1,7 @@
 import logging
 import time
 from typing import List, Optional
-from annolid.interfaces.memory.registry import get_memory_service
+from annolid.services.memory.registry import get_memory_service
 from annolid.domain.memory.scopes import MemoryCategory, MemorySource
 
 

@@ -30,11 +30,13 @@ FORBIDDEN_SUFFIXES = {
     ".pt",
     ".safetensors",
     ".t7",
+    ".task",
     ".tflite",
     ".weights",
 }
 
 FORBIDDEN_NAMES = {
+    ".DS_Store",
     ".cache",
     "__pycache__",
     "checkpoints",
