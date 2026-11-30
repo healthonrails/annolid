@@ -164,8 +164,28 @@ def read_feature_csv(
 def add_velocity_features(values: np.ndarray) -> np.ndarray:
     velocity = np.zeros_like(values, dtype=np.float32)
     if len(values) > 1:
-        velocity[1:] = values[1:] - values[:-1]
+        diff = values[1:] - values[:-1]
+        velocity[1:] = np.where(np.isfinite(diff), diff, 0.0)
     return np.concatenate([values, velocity], axis=1).astype(np.float32)
+
+
+def _sanitize_feature_matrix(values: np.ndarray, *, normalized: bool) -> np.ndarray:
+    """Replace NaN/Inf entries so occluded keypoints cannot poison Conv1d loss or logits."""
+    arr = np.asarray(values, dtype=np.float32)
+    if np.isfinite(arr).all():
+        return arr
+    cleaned = arr.copy()
+    if normalized:
+        cleaned[~np.isfinite(cleaned)] = 0.0
+        return cleaned
+    for col in range(cleaned.shape[1]):
+        col_vals = cleaned[:, col]
+        finite_mask = np.isfinite(col_vals)
+        if finite_mask.all():
+            continue
+        fill = float(np.mean(col_vals[finite_mask])) if finite_mask.any() else 0.0
+        col_vals[~finite_mask] = fill
+    return cleaned
 
 
 def read_label_csv(
@@ -243,6 +263,9 @@ class TCNSequenceDataset(Dataset):
                 features = add_velocity_features(features)
             if self.normalization is not None:
                 features = self.normalization.apply(features).astype(np.float32)
+                features = _sanitize_feature_matrix(features, normalized=True)
+            else:
+                features = _sanitize_feature_matrix(features, normalized=False)
 
             labels: np.ndarray | None = None
             if session.labels is not None:

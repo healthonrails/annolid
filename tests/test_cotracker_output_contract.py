@@ -67,7 +67,7 @@ def test_bidirectional_tracking_accepts_extra_cotracker_outputs() -> None:
 
     class FakeVideoLoader:
         def get_frames_between(self, start_frame: int, end_frame: int) -> np.ndarray:
-            assert (start_frame, end_frame) == (10, 11)
+            assert (start_frame, end_frame) == (10, 12)
             return np.zeros((2, 8, 8, 3), dtype=np.uint8)
 
     tracks = torch.zeros((1, 2, 1, 2), dtype=torch.float32)

@@ -43,7 +43,6 @@ import numpy as np
 
 from annolid.annotation.keypoint_visibility import KeypointVisibility
 from annolid.annotation.negative_frames import discover_negative_frame_indices
-from annolid.annotation.pose_interop.converters import read_pose_dataset
 from annolid.annotation.pose_interop.model import (
     PoseDataset,
     PoseFrame,
@@ -182,15 +181,23 @@ class PoseLabelQCFlag:
     keypoints: Tuple[str, ...] = ()
     related_instance: Optional[str] = None
     image_path: Optional[str] = None
+    video_index: int = 0
 
     @property
-    def review_key(self) -> Tuple[int, str, str]:
+    def review_key(self) -> Tuple[int, str, str, str, int]:
         """Stable identity key used to persist 'Reviewed' state across filters."""
-        return (int(self.frame_index), str(self.instance_name), str(self.issue_type))
+        return (
+            int(self.frame_index),
+            str(self.instance_name),
+            str(self.issue_type),
+            str(self.related_instance or ""),
+            int(self.video_index),
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "frame_index": int(self.frame_index),
+            "video_index": int(self.video_index),
             "instance_name": self.instance_name,
             "issue_type": self.issue_type,
             "issue_label": self.issue_label,
@@ -539,6 +546,8 @@ def run_pose_label_qc(
         source_label = "<PoseDataset>"
         source_path: Optional[Path] = None
     else:
+        from annolid.annotation.pose_interop.converters import read_pose_dataset
+
         source_path = Path(source).expanduser().resolve()
         source_label = str(source_path)
         dataset = read_pose_dataset(
@@ -585,11 +594,12 @@ def run_pose_label_qc(
         pts: Dict[str, Tuple[float, float]]
 
     observations: List[_Obs] = []
-    by_frame: Dict[int, List[_Obs]] = defaultdict(list)
+    by_frame: Dict[Tuple[int, int], List[_Obs]] = defaultdict(list)
     skipped_predicted = 0
     occluded_excluded_total = 0
 
     for frame in dataset.frames:
+        vid_idx = int(getattr(frame, "video_index", 0) or 0)
         for idx, inst in enumerate(frame.instances):
             if cfg.user_instances_only and bool(inst.is_predicted):
                 skipped_predicted += 1
@@ -603,7 +613,7 @@ def run_pose_label_qc(
             inst_name = str(inst.instance_name or f"instance_{idx}")
             obs = _Obs(frame=frame, inst=inst, inst_name=inst_name, pts=pts)
             observations.append(obs)
-            by_frame[int(frame.frame_index)].append(obs)
+            by_frame[(vid_idx, int(frame.frame_index))].append(obs)
 
     if cfg.user_instances_only and skipped_predicted > 0 and not observations:
         warnings.append(
@@ -744,15 +754,17 @@ def run_pose_label_qc(
                         ),
                         keypoints=kps,
                         image_path=obs.frame.image_path or None,
+                        video_index=int(getattr(obs.frame, "video_index", 0) or 0),
                     )
                 )
 
     # ------------------------------------------------------------------
     # 2. Mixed animal parts (chimera)
     # ------------------------------------------------------------------
-    chimera_flagged: Set[Tuple[int, str]] = set()
+    chimera_flagged: Set[Tuple[int, int, str]] = set()
     if cfg.detect_chimera and edges and observations:
         for obs in observations:
+            obs_vid = int(getattr(obs.frame, "video_index", 0) or 0)
             present_edges: List[Tuple[str, str, float, float]] = []
             for a, b in edges:
                 pa = obs.pts.get(a)
@@ -793,7 +805,9 @@ def run_pose_label_qc(
             # OR a detached node that lies close to another instance on the same frame.
             multi_node_comps = [c for c in comps_cut if len(c) >= 2]
             other_obs = [
-                o for o in by_frame.get(int(obs.frame.frame_index), ()) if o is not obs
+                o
+                for o in by_frame.get((obs_vid, int(obs.frame.frame_index)), ())
+                if o is not obs
             ]
             near_other = False
             if len(multi_node_comps) < 2 and other_obs:
@@ -823,7 +837,9 @@ def run_pose_label_qc(
 
             if len(multi_node_comps) >= 2 or near_other:
                 worst = max(bridge_edges, key=lambda item: item[3])
-                chimera_flagged.add((int(obs.frame.frame_index), obs.inst_name))
+                chimera_flagged.add(
+                    (obs_vid, int(obs.frame.frame_index), obs.inst_name)
+                )
                 flags.append(
                     PoseLabelQCFlag(
                         frame_index=int(obs.frame.frame_index),
@@ -838,6 +854,7 @@ def run_pose_label_qc(
                         ),
                         keypoints=(worst[0], worst[1]),
                         image_path=obs.frame.image_path or None,
+                        video_index=obs_vid,
                     )
                 )
 
@@ -853,7 +870,7 @@ def run_pose_label_qc(
         pad = max(6.0, 0.06 * med_scale)
         total_kp = max(1, len(keypoints))
 
-        for frame_idx, frame_obs in sorted(by_frame.items()):
+        for (vid_idx, frame_idx), frame_obs in sorted(by_frame.items()):
             if len(frame_obs) < 2:
                 continue
             for i in range(len(frame_obs)):
@@ -984,6 +1001,7 @@ def run_pose_label_qc(
                                 else (),
                                 related_instance=ob.inst_name,
                                 image_path=oa.frame.image_path or None,
+                                video_index=int(vid_idx),
                             )
                         )
 
@@ -993,7 +1011,8 @@ def run_pose_label_qc(
     if cfg.detect_bone_outliers and edges and edge_stats:
         lo_ratio, hi_ratio = cfg.bone_ratio_bounds
         for obs in observations:
-            if (int(obs.frame.frame_index), obs.inst_name) in chimera_flagged:
+            obs_vid = int(getattr(obs.frame, "video_index", 0) or 0)
+            if (obs_vid, int(obs.frame.frame_index), obs.inst_name) in chimera_flagged:
                 # Already flagged with a more specific chimera diagnosis.
                 continue
             bad_bones: List[Tuple[float, str, str, float, float, float]] = []
@@ -1045,6 +1064,7 @@ def run_pose_label_qc(
                             )
                         ),
                         image_path=obs.frame.image_path or None,
+                        video_index=obs_vid,
                     )
                 )
 
@@ -1084,6 +1104,7 @@ def run_pose_label_qc(
                                 f"{med_ext:.1f}px ({ratio:.2f}x, z={z:.1f})."
                             ),
                             image_path=obs.frame.image_path or None,
+                            video_index=int(getattr(obs.frame, "video_index", 0) or 0),
                         )
                     )
 
@@ -1158,6 +1179,7 @@ def run_pose_label_qc(
                         details=worst_reason,
                         keypoints=worst_kps,
                         image_path=obs.frame.image_path or None,
+                        video_index=int(getattr(obs.frame, "video_index", 0) or 0),
                     )
                 )
 

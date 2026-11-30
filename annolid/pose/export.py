@@ -94,6 +94,14 @@ def export_fastpose_onnx(
         for name in output_names:
             dynamic_axes[name] = {0: "batch"}
 
+    try:
+        import onnx  # noqa: F401
+    except ImportError as exc:
+        raise ImportError(
+            "Exporting FastPose checkpoints to ONNX requires the 'onnx' package. "
+            "Install it with: pip install 'annolid[ml]' (or pip install 'onnx>=1.16.0')."
+        ) from exc
+
     with torch.inference_mode():
         export_kwargs = dict(
             input_names=["image"],

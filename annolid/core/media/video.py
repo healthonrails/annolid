@@ -1013,7 +1013,9 @@ class CV2Video:
         end_idx = min(end_idx, int(total_frames))
         frames: List[np.ndarray] = []
         for frame_number in range(start_idx, end_idx):
-            frames.append(self.load_frame(frame_number))
+            frame = self.load_frame(frame_number)
+            if frame is not None:
+                frames.append(frame)
         return np.stack(frames) if frames else np.zeros((0, 0, 0, 0), dtype=np.uint8)
 
     def __del__(self) -> None:

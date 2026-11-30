@@ -504,6 +504,12 @@ def export_speech_audio(
     )
     target = Path(output_path).expanduser()
     ext = target.suffix.lower() or ".wav"
+    allowed_exts = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac"}
+    if ext not in allowed_exts:
+        raise ValueError(
+            f"Unsupported audio export extension '{ext}'. "
+            f"Supported formats: {', '.join(sorted(allowed_exts))}."
+        )
     if ext == ".wav":
         write_wav_file(
             target,
@@ -530,15 +536,40 @@ def export_speech_audio(
             channels=channels,
             normalize_peak=None,
         )
-        tmp_out = Path(tmpdir) / f"out{ext}"
-        cmd = [ffmpeg_bin, "-y", "-v", "error", "-i", str(tmp_wav)]
-        if ext == ".mp3":
-            cmd += ["-c:a", "libmp3lame", "-b:a", "192k"]
-        elif ext == ".m4a":
-            cmd += ["-c:a", "aac", "-b:a", "160k"]
-        cmd.append(str(tmp_out))
-        subprocess.run(cmd, check=True, timeout=120)
-        shutil.move(str(tmp_out), str(target))
+        tmp_fd, tmp_out_str = tempfile.mkstemp(
+            dir=str(target.parent),
+            prefix=f".{target.stem}.",
+            suffix=f".tmp{ext}",
+        )
+        os.close(tmp_fd)
+        tmp_out = Path(tmp_out_str)
+        try:
+            cmd = [ffmpeg_bin, "-y", "-v", "error", "-i", str(tmp_wav)]
+            if ext == ".mp3":
+                cmd += ["-c:a", "libmp3lame", "-b:a", "192k"]
+            elif ext == ".m4a":
+                cmd += ["-c:a", "aac", "-b:a", "160k"]
+            cmd.append(str(tmp_out))
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip()
+                raise RuntimeError(
+                    f"ffmpeg failed to export '{ext}' (exit {proc.returncode})"
+                    + (f": {detail[-400:]}" if detail else ".")
+                )
+            os.replace(str(tmp_out), str(target))
+        except Exception:
+            try:
+                tmp_out.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     result.output_path = target
     return result

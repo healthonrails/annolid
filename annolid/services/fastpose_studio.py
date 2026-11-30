@@ -625,9 +625,15 @@ def inspect_fastpose_source(
     if _is_video_file(src):
         source_kind = "video"
         samples, schema, _gt = load_video_pose_samples(
-            src, max_samples=max(16, int(max_video_samples))
+            src,
+            pose_schema=pose_schema,
+            max_samples=max(16, int(max_video_samples)),
         )
-        schema_path_found = find_pose_schema_in_dir(src.parent, search_parent=True)
+        schema_path_found = (
+            Path(pose_schema).expanduser().resolve()
+            if pose_schema
+            else find_pose_schema_in_dir(src.parent, search_parent=True)
+        )
     else:
         source_kind = "dataset"
         samples, schema = load_pose_samples(
@@ -929,8 +935,12 @@ def run_fastpose_studio_training(
     warnings_list: List[str] = []
     if _is_video_file(src):
         all_samples, schema, _gt = load_video_pose_samples(
-            src, max_samples=max(16, int(request.max_video_samples))
+            src,
+            pose_schema=request.pose_schema,
+            max_samples=max(16, int(request.max_video_samples)),
         )
+        if not all_samples:
+            raise ValueError(f"No valid pose samples found in: {src}")
         tr_samples, va_samples = split_pose_samples_temporal(
             all_samples,
             val_fraction=float(request.val_fraction),
@@ -1007,9 +1017,12 @@ def run_fastpose_studio_training(
     if res.onnx_path is not None and res.onnx_path.is_file():
         fp32_mb = round(float(res.onnx_path.stat().st_size) / (1024.0 * 1024.0), 3)
         if request.quantize_int8 and not res.cancelled:
-            if str(request.backbone).lower() == "mobilenet_v3_small":
+            if (
+                str(request.backbone).lower() == "mobilenet_v3_small"
+                and not request.exclude_sensitive_int8_ops
+            ):
                 warnings_list.append(
-                    "MobileNetV3-Small static QDQ INT8 degrades SE/Hardswish activations; keeping FP32 ONNX."
+                    "MobileNetV3-Small static QDQ INT8 degrades SE/Hardswish activations without exclude_sensitive_int8_ops; keeping FP32 ONNX."
                 )
             elif (
                 importlib.util.find_spec("onnx") is not None
@@ -1019,14 +1032,29 @@ def run_fastpose_studio_training(
                     import cv2
                     from annolid.pose.export import quantize_fastpose_onnx_int8
 
+                    if str(request.backbone).lower() == "mobilenet_v3_small":
+                        warnings_list.append(
+                            "Note: MobileNetV3-Small QDQ INT8 runs with sensitive SE/Hardswish ops excluded."
+                        )
                     calib_imgs = []
-                    for s in va_samples[:48]:
+                    calib_source = tr_samples[:48] or va_samples[:48]
+                    for s in calib_source:
                         if s.image_rgb is not None:
                             calib_imgs.append(s.image_rgb)
                         elif s.image_path is not None and s.image_path.is_file():
                             bgr = cv2.imread(str(s.image_path), cv2.IMREAD_COLOR)
                             if bgr is not None:
                                 calib_imgs.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+                    if not calib_imgs and calib_source is not va_samples[:48]:
+                        for s in va_samples[:48]:
+                            if s.image_rgb is not None:
+                                calib_imgs.append(s.image_rgb)
+                            elif s.image_path is not None and s.image_path.is_file():
+                                bgr = cv2.imread(str(s.image_path), cv2.IMREAD_COLOR)
+                                if bgr is not None:
+                                    calib_imgs.append(
+                                        cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                                    )
                     if calib_imgs:
                         int8_path = quantize_fastpose_onnx_int8(
                             res.onnx_path,
@@ -1588,6 +1616,7 @@ def run_fastpose_studio_benchmark(
             out_dir,
             epochs=max(1, int(request.epochs)),
             batch_size=max(1, int(request.batch_size)),
+            variants=tuple(request.variants or ("nano",)),
             device=dev,
             seed=int(request.seed),
             verbose=False,

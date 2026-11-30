@@ -224,12 +224,75 @@ def _quick_val_rmse(
                             dy = py - float(gt_coords[bi, ki, 1])
                             sq_errs.append(dx * dx + dy * dy)
             else:
-                # For multi-animal validation RMSE, compare decoded keypoints against GT center_offsets.
-                _ = decode_multi_animal(
+                # For multi-animal validation RMSE, match decoded instances to GT center peaks.
+                preds_batch = decode_multi_animal(
                     outputs, input_hw=input_hw, center_threshold=0.35
                 )
+                gt_chm = batch["targets"]["center_hm"].numpy()
+                gt_coff = batch["targets"]["center_offsets"].numpy()
+                gt_cval = batch["targets"]["center_kp_valid"].numpy()
+                _b, k_cnt, hc, wc = gt_cval.shape
+                c_stride_x = float(input_hw[1]) / float(max(1, wc))
+                c_stride_y = float(input_hw[0]) / float(max(1, hc))
+                for bi, pred_insts in enumerate(preds_batch):
+                    if not pred_insts:
+                        continue
+                    ys, xs = (gt_chm[bi, 0] >= 0.999).nonzero()
+                    if len(ys) == 0:
+                        continue
+                    gt_insts: List[Dict[int, Tuple[float, float]]] = []
+                    for cy_i, cx_i in zip(ys, xs):
+                        kp_map: Dict[int, Tuple[float, float]] = {}
+                        for ki in range(k_cnt):
+                            if gt_cval[bi, ki, cy_i, cx_i] <= 0.5:
+                                continue
+                            gx_px = (
+                                float(cx_i)
+                                + float(gt_coff[bi, 2 * ki, cy_i, cx_i])
+                                + 0.5
+                            ) * c_stride_x
+                            gy_px = (
+                                float(cy_i)
+                                + float(gt_coff[bi, 2 * ki + 1, cy_i, cx_i])
+                                + 0.5
+                            ) * c_stride_y
+                            kp_map[ki] = (gx_px, gy_px)
+                        if kp_map:
+                            gt_insts.append(kp_map)
+                    if not gt_insts:
+                        continue
+                    used_gt: set[int] = set()
+                    for pred_inst in pred_insts:
+                        pred_kps = pred_inst.get("keypoints") or []
+                        best_gi: Optional[int] = None
+                        best_mean_d = float("inf")
+                        best_errs: List[float] = []
+                        for gi, gt_map in enumerate(gt_insts):
+                            if gi in used_gt:
+                                continue
+                            pair_sq: List[float] = []
+                            for ki, (gx, gy) in gt_map.items():
+                                if ki >= len(pred_kps):
+                                    continue
+                                px, py, _sc = pred_kps[ki]
+                                if math.isfinite(px) and math.isfinite(py):
+                                    dx = px - gx
+                                    dy = py - gy
+                                    pair_sq.append(dx * dx + dy * dy)
+                            if not pair_sq:
+                                continue
+                            mean_d = sum(math.sqrt(e) for e in pair_sq) / len(pair_sq)
+                            if mean_d < best_mean_d:
+                                best_mean_d = mean_d
+                                best_gi = gi
+                                best_errs = pair_sq
+                        if best_gi is not None:
+                            used_gt.add(best_gi)
+                            sq_errs.extend(best_errs)
 
-    mean_loss = total_loss / max(1, n_batches)
+    if n_batches == 0:
+        return float("inf"), None
+    mean_loss = total_loss / float(n_batches)
     rmse = float(math.sqrt(sum(sq_errs) / len(sq_errs))) if sq_errs else None
     return mean_loss, rmse
 
@@ -486,12 +549,14 @@ def train_fastpose(
             val_loss, val_rmse = _quick_val_rmse(
                 eval_model, val_loader, criterion, device
             )
-            row["val_loss"] = round(val_loss, 6)
+            if math.isfinite(val_loss):
+                row["val_loss"] = round(val_loss, 6)
             if val_rmse is not None:
                 row["val_rmse_px"] = round(val_rmse, 4)
 
-            if val_loss < best_val_loss:
-                best_val_loss = val_loss
+            selection_loss = val_loss if math.isfinite(val_loss) else train_loss
+            if selection_loss < best_val_loss:
+                best_val_loss = selection_loss
                 best_val_rmse = val_rmse
                 best_epoch = epoch
                 best_state = {

@@ -438,7 +438,6 @@ def _build_argparser() -> argparse.ArgumentParser:
 def main() -> None:
     logging_fmt = "%(asctime)s - %(levelname)s - %(message)s"
     logging.basicConfig(level=logging.INFO, format=logging_fmt)
-    torch.set_grad_enabled(False)
     parser = _build_argparser()
     args = parser.parse_args()
 
@@ -456,7 +455,10 @@ def main() -> None:
     img = Image.open(args.image).convert("RGB")
     logging.info("Generating PCA map for %s", args.image)
     cluster_k = args.cluster_k if args.cluster_k and args.cluster_k > 1 else None
-    result = mapper.map_image(img, output_size=args.output_size, cluster_k=cluster_k)
+    with torch.inference_mode():
+        result = mapper.map_image(
+            img, output_size=args.output_size, cluster_k=cluster_k
+        )
     result.save(args.output)
     logging.info("Saved PCA visualization to %s", args.output)
 

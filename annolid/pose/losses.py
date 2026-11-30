@@ -24,10 +24,12 @@ def penalty_reduced_focal_loss(
     beta: float = 4.0,
 ) -> torch.Tensor:
     """CornerNet / CenterNet penalty-reduced focal loss over Gaussian heatmaps in [0, 1]."""
-    probs = torch.clamp(torch.sigmoid(logits), min=1e-6, max=1.0 - 1e-6)
-    pos_mask = targets.ge(0.999).to(probs.dtype)
+    logits_f = logits.float()
+    targets_f = targets.float()
+    probs = torch.clamp(torch.sigmoid(logits_f), min=1e-6, max=1.0 - 1e-6)
+    pos_mask = targets_f.ge(0.999).to(probs.dtype)
     neg_mask = 1.0 - pos_mask
-    neg_weights = torch.pow(1.0 - targets, beta)
+    neg_weights = torch.pow(torch.clamp(1.0 - targets_f, min=0.0), beta)
 
     pos_loss = -torch.log(probs) * torch.pow(1.0 - probs, alpha) * pos_mask
     neg_loss = (
@@ -113,9 +115,31 @@ class FastPoseLoss(nn.Module):
         outputs: Dict[str, torch.Tensor],
         targets: Dict[str, torch.Tensor],
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        if self.mode == "single":
-            return self._forward_single(outputs, targets)
-        return self._forward_multi(outputs, targets)
+        first_tensor = next(
+            (v for v in outputs.values() if isinstance(v, torch.Tensor)), None
+        )
+        dev_type = first_tensor.device.type if first_tensor is not None else "cpu"
+        amp_dev = dev_type if dev_type in {"cuda", "cpu", "mps"} else "cpu"
+        outputs_fp32 = {
+            k: (
+                v.float()
+                if isinstance(v, torch.Tensor) and v.is_floating_point()
+                else v
+            )
+            for k, v in outputs.items()
+        }
+        targets_fp32 = {
+            k: (
+                v.float()
+                if isinstance(v, torch.Tensor) and v.is_floating_point()
+                else v
+            )
+            for k, v in targets.items()
+        }
+        with torch.amp.autocast(device_type=amp_dev, enabled=False):
+            if self.mode == "single":
+                return self._forward_single(outputs_fp32, targets_fp32)
+            return self._forward_multi(outputs_fp32, targets_fp32)
 
     def _forward_single(
         self,

@@ -578,11 +578,17 @@ def render_pose_video(
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
 
     start_f = max(0, int(cfg.start_frame))
-    end_f = (
-        min(total_frames - 1, int(cfg.end_frame))
-        if (cfg.end_frame is not None and total_frames > 0)
-        else (total_frames - 1 if total_frames > 0 else None)
+    req_end = (
+        None
+        if (cfg.end_frame is None or int(cfg.end_frame) < 0)
+        else int(cfg.end_frame)
     )
+    if total_frames > 0:
+        end_f = (
+            min(total_frames - 1, req_end) if req_end is not None else total_frames - 1
+        )
+    else:
+        end_f = req_end
 
     fourcc = cv2.VideoWriter_fourcc(*str(cfg.codec or "mp4v")[:4])
     writer = cv2.VideoWriter(str(out_path), fourcc, out_fps, (width, height))
@@ -591,6 +597,7 @@ def render_pose_video(
         raise RuntimeError(f"Unable to open video writer for: {out_path}")
 
     trails: Dict[Tuple[str, str], Deque[Tuple[int, int]]] = {}
+    trail_last_frame: Dict[str, int] = {}
     frames_rendered = 0
     frames_with_pose = 0
     try:
@@ -613,6 +620,21 @@ def render_pose_video(
                 continue
             if has_pose:
                 frames_with_pose += 1
+            if cfg.trail_length > 1:
+                present_insts: set[str] = set()
+                if fp is not None:
+                    for i_fb, inst in enumerate(fp.instances):
+                        inst_name = str(inst.instance_name or f"instance_{i_fb}")
+                        present_insts.add(inst_name)
+                        prev_f = trail_last_frame.get(inst_name)
+                        if prev_f is not None and (cur_f - prev_f) > 1:
+                            for key in [k for k in trails if k[0] == inst_name]:
+                                trails[key].clear()
+                        trail_last_frame[inst_name] = cur_f
+                for inst_name, prev_f in list(trail_last_frame.items()):
+                    if inst_name not in present_insts and (cur_f - prev_f) >= 1:
+                        for key in [k for k in trails if k[0] == inst_name]:
+                            trails[key].clear()
             rendered = draw_pose_frame_overlay(
                 frame,
                 fp,

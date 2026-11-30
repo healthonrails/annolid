@@ -500,11 +500,22 @@ class CoTrackerProcessor(BasePointTrackingProcessor):
             self.mask_label,
         )
 
-        resolved_end = (
-            self.video_loader.total_frames()
-            if end_frame is None or int(end_frame) < 0
-            else int(end_frame)
+        total_frames = (
+            int(self.video_loader.total_frames())
+            if hasattr(self.video_loader, "total_frames")
+            else None
         )
+        if end_frame is None or int(end_frame) < 0:
+            resolved_end = (
+                total_frames if total_frames is not None else int(start_frame) + 1
+            )
+        else:
+            actual_end = (
+                min(int(end_frame), total_frames - 1)
+                if total_frames is not None and total_frames > 0
+                else int(end_frame)
+            )
+            resolved_end = actual_end + 1
         video = self.video_loader.get_frames_between(int(start_frame), resolved_end)
         video = (
             torch.from_numpy(video).permute(0, 3, 1, 2)[None].float().to(self.device)

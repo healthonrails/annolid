@@ -187,6 +187,58 @@ def _one_euro_alpha(cutoff: float, dt: float) -> float:
     return 1.0 / (1.0 + tau / max(1e-6, float(dt)))
 
 
+_HEAD_HINTS: Tuple[str, ...] = (
+    "nose",
+    "snout",
+    "beak",
+    "mouth",
+    "head",
+    "forehead",
+    "crown",
+)
+_TAIL_HINTS: Tuple[str, ...] = (
+    "tail_base",
+    "root_tail",
+    "tail_root",
+    "tail_mid",
+    "tail_tip",
+    "tip_tail",
+    "tail",
+    "rump",
+    "pelvis",
+    "abdomen",
+)
+
+
+def _resolve_head_tail_keypoints(kp_order: Sequence[str]) -> Tuple[str, str]:
+    """Select anterior (head) and posterior (tail) keypoints by anatomical name, with order fallback."""
+    head_kp: Optional[str] = None
+    tail_kp: Optional[str] = None
+    for hint in _HEAD_HINTS:
+        for kp in kp_order:
+            low = str(kp).strip().lower()
+            if low == hint or hint in low:
+                head_kp = kp
+                break
+        if head_kp is not None:
+            break
+    for hint in _TAIL_HINTS:
+        for kp in kp_order:
+            if kp == head_kp:
+                continue
+            low = str(kp).strip().lower()
+            if low == hint or hint in low:
+                tail_kp = kp
+                break
+        if tail_kp is not None:
+            break
+    if head_kp is None:
+        head_kp = next((kp for kp in kp_order if kp != tail_kp), kp_order[0])
+    if tail_kp is None:
+        tail_kp = next((kp for kp in reversed(kp_order) if kp != head_kp), kp_order[-1])
+    return head_kp, tail_kp
+
+
 def _flip_instance_180(
     inst: PoseInstance,
     *,
@@ -258,7 +310,7 @@ def correct_pose_heading_flips_viterbi(
     if len(ordered) < 3 or len(kp_order) < 2:
         return work
 
-    head_kp, tail_kp = kp_order[0], kp_order[-1]
+    head_kp, tail_kp = _resolve_head_tail_keypoints(kp_order)
     frame_insts: List[List[PoseInstance]] = [list(fr.instances) for fr in ordered]
     by_track: Dict[int, List[Tuple[int, int, int]]] = {}
     for fp, fr in enumerate(ordered):
@@ -306,9 +358,10 @@ def correct_pose_heading_flips_viterbi(
                 vx = (c_hi[0] - c_lo[0]) / dt_f
                 vy = (c_hi[1] - c_lo[1]) / dt_f
                 spd = math.hypot(vx, vy)
-                if spd >= float(speed_thresh_px):
+                thresh = max(float(speed_thresh_px), 1e-6)
+                if spd >= float(speed_thresh_px) and spd > 1e-9:
                     dot_v = (vx * hi[0] + vy * hi[1]) / spd
-                    scale_v = min(1.0, spd / (2.5 * float(speed_thresh_px)))
+                    scale_v = min(1.0, spd / (2.5 * thresh))
                     emit_plus[i] += float(vel_weight) * scale_v * dot_v
                     emit_minus[i] -= float(vel_weight) * scale_v * dot_v
 
@@ -416,7 +469,7 @@ def smooth_pose_dataset_temporal(
 
     # 1. Isolated 180-deg heading-flip guard (interpolates 1-2 frame head<->tail inversions).
     if guard_180_flip and len(kp_order) >= 2:
-        head_kp, tail_kp = kp_order[0], kp_order[-1]
+        head_kp, tail_kp = _resolve_head_tail_keypoints(kp_order)
         for _tid, seq in by_track.items():
             if len(seq) < 3:
                 continue

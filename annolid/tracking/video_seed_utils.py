@@ -39,18 +39,19 @@ def normalize_tracking_frame_range(
     total_frames: int,
 ) -> Tuple[int, int, int]:
     """Normalize ``(start_frame, end_frame, step)`` against video bounds and seed frame."""
+    max_frame = max(0, int(total_frames) - 1)
     resolved_start = (
         int(initial_frame)
         if start_frame is None
         else max(int(initial_frame), int(start_frame))
     )
-    max_frame = max(0, int(total_frames) - 1)
+    resolved_start = max(0, min(resolved_start, max_frame))
     resolved_end = (
         max_frame if end_frame is None or int(end_frame) < 0 else int(end_frame)
     )
     resolved_end = min(resolved_end, max_frame)
-    if resolved_start >= resolved_end:
-        resolved_end = min(max_frame, resolved_start + 1)
+    if resolved_start > resolved_end:
+        resolved_end = resolved_start
     resolved_step = max(1, abs(int(step)))
     return resolved_start, resolved_end, resolved_step
 
