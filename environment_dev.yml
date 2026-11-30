@@ -1,40 +1,21 @@
-# Installs development and documentation dependencies for Annolid managed by Conda.
+# Contributor Conda environment for Annolid (GUI + test suite + lint + docs).
 #
+# Usage:
+#   conda env create -f environment_dev.yml
+#   conda activate annolid-dev
+#   python scripts/check_environment.py --mode all --gui-smoke
 name: annolid-dev
-#prefix: /path/to/my/envs/annolid-dev
 channels:
   - conda-forge
-  - pytorch
-  - defaults
+  - nodefaults
 dependencies:
-  - python>=3.10
+  - python>=3.10,<3.14
   - pip
-  - cython
-  - pytorch::torchvision>=0.20.0
-  - pytorch::pytorch>=2.5.0
   - ffmpeg
-  - matplotlib
   - git
-  - curl
-  - unzip
-  - pyside6
-  - qtpy
-  - opencv
-  - conda-forge::bash
-  - numpy>=1.24
-  - scipy>=1.5.2
-  - easydict>=1.9
   - pip:
-    - Pillow>=9.3.0
-    - imgviz>=1.7.5
-    # needed on KDE/Qt envs for matplotlib
-    - PyYAML>=5.3
-    - pandas>=1.1.3
-    - pycocotools>=2.0.2
-    - tensorboard>=2.3.0
-    - imageio>=2.8.0
-    - imageio-ffmpeg>=0.4.2
-    - pytest>=8.0.0
-    - ruff==0.14.14
-    - jupyter-book<2
-    - -e .
+      - -e .[gui,test]
+      - ruff==0.14.14
+      - pre-commit
+      - -r docs/requirements_mkdocs.txt
+      - -r book/requirements.txt

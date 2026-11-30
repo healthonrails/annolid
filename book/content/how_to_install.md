@@ -70,14 +70,14 @@ uv pip install -e ".[gui]"
 
 :::{tab-item} Conda
 ```bash
-conda create -n annolid-env python=3.11
-conda activate annolid-env
-conda install -c conda-forge git ffmpeg
 git clone --recurse-submodules https://github.com/healthonrails/annolid.git
 cd annolid
-pip install -e ".[gui]"
+conda env create -f environment.yml
+conda activate annolid-env
 annolid
 ```
+
+Need a different profile? Substitute `environment_no_GPU.yml` (CPU workstation), `environment_gpu.yml` (`annolid-gpu`, GPU tracking/training), or `environment_dev.yml` (`annolid-dev`, tests/lint/docs). For manual setup, use `conda create -n annolid-env -c conda-forge --override-channels python=3.11 pip ffmpeg git`.
 :::
 
 :::{tab-item} Air-Gapped / Offline

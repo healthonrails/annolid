@@ -351,10 +351,11 @@ def check_core_imports(
             summary=f"Failed to import {len(failures)} module(s): {failed_list}",
             details={"checked": len(targets), "failures": failures},
         )
+    scope = "core/GUI" if check_gui else "core"
     return EnvironmentCheckItem(
         name="core_imports",
         status="pass",
-        summary=f"Imported all {len(targets)} core/GUI module(s) cleanly.",
+        summary=f"Imported all {len(targets)} {scope} module(s) cleanly.",
         details={"checked": len(targets), "gui_checked": check_gui},
     )
 

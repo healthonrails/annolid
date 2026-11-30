@@ -875,8 +875,12 @@ create_venv() {
         fi
 
         echo "  Using $CONDA_CMD..."
-        $CONDA_CMD create -y -n annolid-env python=3.11
         ACTIVATE_CMD="conda activate annolid-env"
+        if $CONDA_CMD env list 2>/dev/null | awk '$1 == "annolid-env" { found = 1 } END { exit !found }'; then
+            print_success "Reusing existing Conda environment (annolid-env)"
+            return
+        fi
+        $CONDA_CMD create -y -n annolid-env -c conda-forge --override-channels python=3.11 pip ffmpeg git
 
     elif [[ "$USE_UV" == true ]]; then
         if [[ "$USE_UV_PYTHON" == true ]]; then

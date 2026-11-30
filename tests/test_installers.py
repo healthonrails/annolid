@@ -529,3 +529,17 @@ def test_installers_merge_interactive_extras_and_check_cuda_exit_code() -> None:
     assert (
         'if ($LASTEXITCODE -ne 0) { throw "CUDA-enabled PyTorch install' in cuda_block
     )
+
+
+def test_bash_installer_conda_mode_uses_conda_forge_and_reuses_existing_env() -> None:
+    bash_script = (ROOT / "install.sh").read_text(encoding="utf-8")
+    create_block = bash_script[
+        bash_script.index("create_venv() {") : bash_script.index("install_annolid() {")
+    ]
+
+    assert "$CONDA_CMD env list" in create_block
+    assert "Reusing existing Conda environment (annolid-env)" in create_block
+    assert (
+        "$CONDA_CMD create -y -n annolid-env -c conda-forge --override-channels python=3.11 pip ffmpeg git"
+        in create_block
+    )

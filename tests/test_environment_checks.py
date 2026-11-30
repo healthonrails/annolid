@@ -10,6 +10,7 @@ import sys
 import textwrap
 
 import pytest
+import yaml
 
 from annolid.engine.cli import main as cli_main
 from annolid.infrastructure.environment_check import (
@@ -29,6 +30,7 @@ from scripts.check_environment import (
     check_pyproject_metadata,
     check_python_min_syntax,
     check_requirements_txt_sync,
+    check_toolchain_sync,
     run_repo_environment_checks,
 )
 
@@ -47,6 +49,7 @@ def test_check_python_version_enforces_minimum_310() -> None:
 def test_check_core_imports_reports_missing_modules() -> None:
     pass_item = check_core_imports(check_gui=True, importer=lambda _name: object())
     assert pass_item.status == "pass"
+    assert "core/GUI" in pass_item.summary
 
     def _failing_qt_importer(name: str):
         if name in {"qtpy", "PySide6.QtWidgets"}:
@@ -55,6 +58,8 @@ def test_check_core_imports_reports_missing_modules() -> None:
 
     headless_item = check_core_imports(check_gui=False, importer=_failing_qt_importer)
     assert headless_item.status == "pass"
+    assert "core/GUI" not in headless_item.summary
+    assert "core module(s)" in headless_item.summary
 
     fail_item = check_core_imports(check_gui=True, importer=_failing_qt_importer)
     assert fail_item.status == "fail"
@@ -230,6 +235,7 @@ def test_repo_environment_checks_pass_on_repository_root() -> None:
         "capabilities_sync": "pass",
         "conda_environment_manifests": "pass",
         "docker_manifests": "pass",
+        "toolchain_sync": "pass",
         "python_min_syntax": "pass",
     }
 
@@ -344,6 +350,129 @@ def test_repo_environment_checks_detect_manifest_drift(tmp_path: Path) -> None:
     assert "pillow>=8.3.1" in conda_issues
     assert "dataclasses" in conda_issues
     assert "malformed editable" in conda_issues
+
+
+def test_conda_manifests_validate_repo_files_and_detect_regressions(
+    tmp_path: Path,
+) -> None:
+    expected_manifests = {
+        "environment.yml": ("annolid-env", "-e .[gui]"),
+        "environment_no_GPU.yml": ("annolid-env", "-e .[gui,onnx,scientific]"),
+        "environment_gpu.yml": ("annolid-gpu", "-e .[gui,ml,tracking,cutie,training]"),
+        "environment_dev.yml": ("annolid-dev", "-e .[gui,test]"),
+    }
+    actual_names = sorted(p.name for p in REPO_ROOT.glob("environment*.yml"))
+    assert actual_names == sorted(expected_manifests)
+    assert not (REPO_ROOT / "environment_3.9.16_Ubuntu.yml").exists()
+
+    for filename, (expected_name, expected_editable) in expected_manifests.items():
+        data = yaml.safe_load((REPO_ROOT / filename).read_text(encoding="utf-8"))
+        assert data["name"] == expected_name
+        assert data["channels"] == ["conda-forge", "nodefaults"]
+        pip_entries = [
+            item
+            for dep in data["dependencies"]
+            if isinstance(dep, dict) and "pip" in dep
+            for item in dep["pip"]
+        ]
+        assert expected_editable in pip_entries
+
+    (tmp_path / "pyproject.toml").write_text(
+        textwrap.dedent(
+            """
+            [project]
+            name = "annolid"
+            version = "1.7.2"
+            requires-python = ">=3.10"
+            dependencies = ["numpy>=1.24"]
+
+            [project.optional-dependencies]
+            gui = ["PySide6-Essentials>=6.7.0"]
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "environment_3.9.16_Ubuntu.yml").write_text(
+        textwrap.dedent(
+            """
+            name: annolid
+            channels:
+              - conda-forge
+              - pytorch
+              - defaults
+            dependencies:
+              - python=3.9
+              - pyside6
+              - opencv
+              - bash
+              - pytorch::pytorch
+              - pip:
+                - -e ".[gui]"
+                - -e .[does_not_exist]
+                - -r missing_reqs.txt
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    bad = check_conda_environment_manifests(tmp_path)
+    assert bad.status == "fail"
+    joined = "\n".join(bad.details["issues"])
+    assert "obsolete Python <3.10 version embedded in filename" in joined
+    assert "retired 'pytorch' Conda channel" in joined
+    assert "avoid Anaconda 'defaults' channel" in joined
+    assert "channels should include 'nodefaults'" in joined
+    assert "unsupported legacy Python pin" in joined
+    assert "PySide6-Essentials" in joined
+    assert "opencv-contrib-python" in joined
+    assert "breaks Windows solves" in joined
+    assert "retired 'pytorch::'" in joined
+    assert "avoid shell quotes" in joined
+    assert "undefined extra [does_not_exist]" in joined
+    assert "referenced requirements file does not exist: 'missing_reqs.txt'" in joined
+
+
+def test_check_toolchain_sync_detects_ruff_drift_and_missing_manifest(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".pre-commit-config.yaml").write_text(
+        "repos:\n  - repo: https://github.com/astral-sh/ruff-pre-commit\n    rev: v0.14.14\n",
+        encoding="utf-8",
+    )
+    ci_dir = tmp_path / ".github" / "workflows"
+    ci_dir.mkdir(parents=True)
+    (ci_dir / "CI.yml").write_text(
+        "steps:\n  - run: pip install ruff==0.14.13\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "environment_dev.yml").write_text(
+        "dependencies:\n  - pip:\n    - ruff==0.14.14\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "MANIFEST.in").write_text("include LICENSE\n", encoding="utf-8")
+
+    drift = check_toolchain_sync(tmp_path)
+    assert drift.status == "fail"
+    joined = "\n".join(drift.details["issues"])
+    assert "Mismatched ruff version pins" in joined
+    assert "MANIFEST.in should include environment.yml" in joined
+
+    (ci_dir / "CI.yml").write_text(
+        "steps:\n  - run: pip install ruff==0.14.14\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "MANIFEST.in").write_text(
+        "include LICENSE\ninclude environment.yml\n", encoding="utf-8"
+    )
+    missing_env = check_toolchain_sync(tmp_path)
+    assert missing_env.status == "fail"
+    assert any("missing" in issue for issue in missing_env.details["issues"])
+
+    (tmp_path / "environment.yml").write_text("name: annolid-env\n", encoding="utf-8")
+    ok = check_toolchain_sync(tmp_path)
+    assert ok.status == "pass"
+    assert "ruff==0.14.14" in ok.summary
 
 
 def test_python_min_syntax_flags_py311_only_constructs_and_allows_guarded_imports(

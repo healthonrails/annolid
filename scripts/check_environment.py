@@ -419,7 +419,7 @@ def check_capabilities_sync(repo_root: Path) -> EnvironmentCheckItem:
 
 
 def check_conda_environment_manifests(repo_root: Path) -> EnvironmentCheckItem:
-    """Validate Conda environment*.yml files for schema, Python >=3.10, and floor alignment."""
+    """Validate Conda environment*.yml files for schema, channels, Python >=3.10, and pyproject alignment."""
     try:
         import yaml
     except ImportError:
@@ -438,6 +438,19 @@ def check_conda_environment_manifests(repo_root: Path) -> EnvironmentCheckItem:
             details={"files": []},
         )
 
+    valid_extras: set[str] | None = None
+    pyproject_path = repo_root / "pyproject.toml"
+    if pyproject_path.is_file():
+        try:
+            pyproject_data = _load_toml(pyproject_path)
+            extras_tbl = (pyproject_data.get("project") or {}).get(
+                "optional-dependencies"
+            ) or {}
+            if isinstance(extras_tbl, dict):
+                valid_extras = {str(key).strip() for key in extras_tbl}
+        except Exception:
+            valid_extras = None
+
     min_floors: dict[str, tuple[int, int, int]] = {
         "numpy": (1, 24, 0),
         "pillow": (9, 3, 0),
@@ -445,6 +458,7 @@ def check_conda_environment_manifests(repo_root: Path) -> EnvironmentCheckItem:
         "pytorch": (2, 5, 0),
         "torchvision": (0, 20, 0),
     }
+    editable_local_re = re.compile(r"^-e\s+\.(?:\[([^\]]*)\])?$")
 
     issues: list[str] = []
     checked_files: list[str] = []
@@ -452,6 +466,11 @@ def check_conda_environment_manifests(repo_root: Path) -> EnvironmentCheckItem:
     for env_path in env_files:
         rel_name = env_path.name
         checked_files.append(rel_name)
+        if re.search(r"(?<!\d)3\.[0-9](?!\d)", rel_name):
+            issues.append(
+                f"{rel_name}: obsolete Python <3.10 version embedded in filename"
+            )
+
         try:
             data = yaml.safe_load(env_path.read_text(encoding="utf-8"))
         except Exception as exc:
@@ -469,6 +488,24 @@ def check_conda_environment_manifests(repo_root: Path) -> EnvironmentCheckItem:
         channels = data.get("channels")
         if not isinstance(channels, list) or not channels:
             issues.append(f"{rel_name}: missing non-empty 'channels' list")
+        else:
+            norm_channels = [
+                str(ch).strip().lower() for ch in channels if str(ch).strip()
+            ]
+            if "pytorch" in norm_channels:
+                issues.append(
+                    f"{rel_name}: retired 'pytorch' Conda channel should be removed (install PyTorch via pip extras)"
+                )
+            if "defaults" in norm_channels:
+                issues.append(
+                    f"{rel_name}: avoid Anaconda 'defaults' channel; use 'conda-forge' with 'nodefaults'"
+                )
+            if "conda-forge" not in norm_channels:
+                issues.append(f"{rel_name}: channels should include 'conda-forge'")
+            if "nodefaults" not in norm_channels:
+                issues.append(
+                    f"{rel_name}: channels should include 'nodefaults' to avoid mixing Anaconda defaults"
+                )
 
         dependencies = data.get("dependencies")
         if not isinstance(dependencies, list) or not dependencies:
@@ -516,6 +553,10 @@ def check_conda_environment_manifests(repo_root: Path) -> EnvironmentCheckItem:
                     issues.append(f"{rel_name}: Python floor below 3.10 in {py_spec!r}")
 
         for spec in conda_specs:
+            if spec.lower().startswith("pytorch::"):
+                issues.append(
+                    f"{rel_name}: retired 'pytorch::' channel spec {spec!r}; install PyTorch via pip extras"
+                )
             match = _CONDA_SPEC_RE.match(spec)
             if not match:
                 continue
@@ -523,7 +564,23 @@ def check_conda_environment_manifests(repo_root: Path) -> EnvironmentCheckItem:
             constraint = match.group(2).strip()
             if pkg_name in {"pyqt", "pyqtwebengine"}:
                 issues.append(
-                    f"{rel_name}: legacy Qt package {spec!r} should use 'pyside6'"
+                    f"{rel_name}: legacy Qt package {spec!r} should be installed via pip extra '.[gui]'"
+                )
+            if pkg_name == "pyside6":
+                issues.append(
+                    f"{rel_name}: avoid Conda {spec!r} (clashes with pip PySide6-Essentials from '.[gui]')"
+                )
+            if pkg_name in {"opencv", "py-opencv"}:
+                issues.append(
+                    f"{rel_name}: avoid Conda {spec!r} (clashes with pip opencv-contrib-python from pyproject.toml)"
+                )
+            if pkg_name == "cudatoolkit":
+                issues.append(
+                    f"{rel_name}: retired {spec!r} is incompatible with PyTorch >=2.5 (CUDA 12 wheels bundle runtime libs)"
+                )
+            if pkg_name == "bash":
+                issues.append(
+                    f"{rel_name}: avoid Conda {spec!r} (breaks Windows solves and shadows host shell)"
                 )
             if "no_gpu" in rel_name.lower() and pkg_name in {
                 "cudatoolkit",
@@ -545,15 +602,42 @@ def check_conda_environment_manifests(repo_root: Path) -> EnvironmentCheckItem:
         for pip_spec in pip_specs:
             if pip_spec == "e ." or pip_spec.startswith("e ."):
                 issues.append(f"{rel_name}: malformed editable pip spec {pip_spec!r}")
+                continue
+            if re.match(r"^-e\s+['\"]", pip_spec):
+                issues.append(
+                    f"{rel_name}: avoid shell quotes in Conda pip spec {pip_spec!r} (use '-e .[gui]')"
+                )
+                continue
+            if pip_spec.startswith(("-r ", "--requirement ")):
+                req_rel = pip_spec.split(None, 1)[1].strip()
+                if not (repo_root / req_rel).is_file():
+                    issues.append(
+                        f"{rel_name}: referenced requirements file does not exist: {req_rel!r}"
+                    )
+                continue
+            if pip_spec.startswith("--"):
+                continue
             if "python_version" in pip_spec and (
                 "3.7" in pip_spec or "3.8" in pip_spec
             ):
                 issues.append(
                     f"{rel_name}: obsolete Python <3.10 marker in pip spec {pip_spec!r}"
                 )
+            editable_match = editable_local_re.match(pip_spec)
+            if editable_match:
+                has_annolid_install = True
+                raw_extras = editable_match.group(1) or ""
+                if valid_extras is not None and raw_extras.strip():
+                    for extra in (
+                        part.strip() for part in raw_extras.split(",") if part.strip()
+                    ):
+                        if extra not in valid_extras:
+                            issues.append(
+                                f"{rel_name}: editable pip spec references undefined extra [{extra}]"
+                            )
+                continue
             if (
-                pip_spec.startswith("-e .")
-                or _normalize_name(_parse_req_name_and_constraint(pip_spec)[0])
+                _normalize_name(_parse_req_name_and_constraint(pip_spec)[0])
                 == "annolid"
             ):
                 has_annolid_install = True
@@ -572,7 +656,9 @@ def check_conda_environment_manifests(repo_root: Path) -> EnvironmentCheckItem:
                 )
 
         if not has_annolid_install:
-            issues.append(f"{rel_name}: pip section must install Annolid (e.g. '-e .')")
+            issues.append(
+                f"{rel_name}: pip section must install Annolid (e.g. '-e .[gui]')"
+            )
 
     details = {"files": checked_files, "issues": issues}
     if issues:
@@ -848,6 +934,67 @@ def check_docker_manifests(repo_root: Path) -> EnvironmentCheckItem:
     )
 
 
+def check_toolchain_sync(repo_root: Path) -> EnvironmentCheckItem:
+    """Verify shared developer toolchain pins stay aligned across CI, pre-commit, and Conda."""
+    issues: list[str] = []
+    ruff_versions: dict[str, str] = {}
+
+    precommit_path = repo_root / ".pre-commit-config.yaml"
+    if precommit_path.is_file():
+        precommit_text = precommit_path.read_text(encoding="utf-8")
+        match = re.search(
+            r"ruff-pre-commit[\s\S]{0,120}?rev:\s*v?([0-9]+\.[0-9]+\.[0-9]+)",
+            precommit_text,
+        )
+        if match:
+            ruff_versions[".pre-commit-config.yaml"] = match.group(1)
+
+    ci_path = repo_root / ".github" / "workflows" / "CI.yml"
+    if ci_path.is_file():
+        ci_text = ci_path.read_text(encoding="utf-8")
+        match = re.search(r"ruff==([0-9]+\.[0-9]+\.[0-9]+)", ci_text)
+        if match:
+            ruff_versions[".github/workflows/CI.yml"] = match.group(1)
+
+    dev_env_path = repo_root / "environment_dev.yml"
+    if dev_env_path.is_file():
+        dev_env_text = dev_env_path.read_text(encoding="utf-8")
+        match = re.search(r"ruff==([0-9]+\.[0-9]+\.[0-9]+)", dev_env_text)
+        if match:
+            ruff_versions["environment_dev.yml"] = match.group(1)
+
+    unique_ruff = sorted(set(ruff_versions.values()))
+    if len(unique_ruff) > 1:
+        summary_map = ", ".join(
+            f"{src}={ver}" for src, ver in sorted(ruff_versions.items())
+        )
+        issues.append(f"Mismatched ruff version pins: {summary_map}")
+
+    manifest_path = repo_root / "MANIFEST.in"
+    if manifest_path.is_file():
+        manifest_text = manifest_path.read_text(encoding="utf-8")
+        if "include environment.yml" not in manifest_text:
+            issues.append("MANIFEST.in should include environment.yml.")
+        elif not (repo_root / "environment.yml").is_file():
+            issues.append("MANIFEST.in includes environment.yml, which is missing.")
+
+    details = {"ruff_versions": ruff_versions, "issues": issues}
+    if issues:
+        return EnvironmentCheckItem(
+            name="toolchain_sync",
+            status="fail",
+            summary=f"Toolchain sync check found {len(issues)} issue(s).",
+            details=details,
+        )
+    ver_note = f"ruff=={unique_ruff[0]}" if unique_ruff else "no ruff pins found"
+    return EnvironmentCheckItem(
+        name="toolchain_sync",
+        status="pass",
+        summary=f"Toolchain pins synchronized ({ver_note}) and MANIFEST.in environment.yml verified.",
+        details=details,
+    )
+
+
 def run_repo_environment_checks(repo_root: Path) -> EnvironmentCheckReport:
     """Run all static repository environment manifest checks."""
     checks = (
@@ -856,6 +1003,7 @@ def run_repo_environment_checks(repo_root: Path) -> EnvironmentCheckReport:
         check_capabilities_sync(repo_root),
         check_conda_environment_manifests(repo_root),
         check_docker_manifests(repo_root),
+        check_toolchain_sync(repo_root),
         check_python_min_syntax(repo_root),
     )
     ok = all(item.status != "fail" for item in checks)

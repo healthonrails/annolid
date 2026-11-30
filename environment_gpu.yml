@@ -1,0 +1,23 @@
+# GPU workstation Conda environment for Annolid (GUI + ML + tracking + Cutie + training).
+#
+# Usage (Linux/Windows with NVIDIA CUDA 12.x drivers, or macOS Apple Silicon MPS):
+#   conda env create -f environment_gpu.yml
+#   conda activate annolid-gpu
+#   annolid-run runtime check
+#
+# PyTorch >=2.5 wheels from PyPI bundle CUDA 12.x runtime libraries on Linux;
+# retired Conda `cudatoolkit` / `pytorch` channel packages are not required.
+# On Linux/Windows with CUDA 12+, optionally enable ONNX GPU execution:
+#   pip install --upgrade --force-reinstall onnxruntime-gpu \
+#     --extra-index-url https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-12/pypi/simple/
+name: annolid-gpu
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python>=3.10,<3.14
+  - pip
+  - ffmpeg
+  - git
+  - pip:
+      - -e .[gui,ml,tracking,cutie,training]

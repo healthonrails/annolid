@@ -3,8 +3,9 @@
 This folder contains the end-to-end pipeline for training the frame-level polygon interaction classifier used in Annolid.
 
 ## 1) Set up the environment
-- Install dependencies (GPU optional): `conda env create -f environment.yml` then `conda activate annolid`.
-- Ensure PyTorch matches your CUDA version (see the `environment_*` files if you need alternatives).
+- GPU workstation (recommended): `conda env create -f environment_gpu.yml` then `conda activate annolid-gpu`.
+- CPU-only or lean install: `conda env create -f environment_no_GPU.yml` (or `environment.yml`) then `conda activate annolid-env`, and install CPU PyTorch (`pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu`) if not already present.
+- Ensure PyTorch matches your CUDA version if overriding the default CUDA 12 PyTorch wheels.
 
 ## 2) Prepare the dataset CSVs
 1. Organize annotations as JSON files per frame under train/test video folders (intruder/resident polygons with behavior flags).

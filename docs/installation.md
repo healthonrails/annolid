@@ -136,12 +136,29 @@ pip install -e ".[gui]"
 
 ### Conda
 
-Conda still works well when you want environment management plus FFmpeg and native libraries from conda-forge:
+Conda works well when you want isolated environment management plus FFmpeg and Git from `conda-forge`. Annolid ships `conda-forge`-only (`nodefaults`) environment manifests that delegate Python package resolution to `pyproject.toml` extras so Conda and pip never clash on Qt or OpenCV:
+
+| Manifest | Environment name | Included extras | Best for |
+| --- | --- | --- | --- |
+| `environment.yml` | `annolid-env` | `.[gui]` | Default lean desktop GUI + CLI |
+| `environment_no_GPU.yml` | `annolid-env` | `.[gui,onnx,scientific]` | CPU-only workstation |
+| `environment_gpu.yml` | `annolid-gpu` | `.[gui,ml,tracking,cutie,training]` | GPU tracking and training workstation |
+| `environment_dev.yml` | `annolid-dev` | `.[gui,test]` + lint and docs tools | Contributors, CI parity, and docs |
+
+From a repository checkout:
 
 ```bash
-conda create -n annolid-env python=3.11
+git clone --recurse-submodules https://github.com/healthonrails/annolid.git
+cd annolid
+conda env create -f environment.yml
 conda activate annolid-env
-conda install -c conda-forge ffmpeg git
+```
+
+Or create an environment manually from `conda-forge`:
+
+```bash
+conda create -n annolid-env -c conda-forge --override-channels python=3.11 pip ffmpeg git
+conda activate annolid-env
 git clone --recurse-submodules https://github.com/healthonrails/annolid.git
 cd annolid
 pip install -e ".[gui]"
