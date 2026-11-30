@@ -202,10 +202,15 @@ Shell guards also inspect absolute paths after option separators such as
 `--output=/outside/path`.
 
 The default Docker image is pinned to a reviewed immutable SHA-256 digest.
-Floating image tags are refused at execution time and reported by
-`agent-security-audit`. Existing configurations can explicitly set
-`tools.restrict_to_workspace=false`, but doing so re-enables host-backed managed
-shell sessions and is reported as a high-severity finding.
+Floating tags or malformed image references are refused at execution time and
+reported by `agent-security-audit` (`sandbox-image-unpinned`). Enabling
+`tools.exec.allow_host_fallback=true` (`sandbox-host-fallback-enabled`) or
+weakening container isolation controls such as capabilities, `no-new-privileges`,
+network/IPC isolation, read-only mounts/rootfs, or resource limits
+(`sandbox-hardening-weakened`) is also flagged by `agent-security-audit`.
+Existing configurations can explicitly set `tools.restrict_to_workspace=false`,
+but doing so re-enables host-backed managed shell sessions and is reported as a
+high-severity finding.
 
 Filesystem tools report workspace-boundary failures as hard policy boundaries.
 If the same outside target is retried across equivalent tools, the tool registry

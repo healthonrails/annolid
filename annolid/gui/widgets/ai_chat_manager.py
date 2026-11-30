@@ -423,8 +423,7 @@ class AIChatManager(QtCore.QObject):
                             restrict_runtime_to_workspace=bool(
                                 config.tools.restrict_to_workspace
                             ),
-                            exec_timeout=int(config.tools.exec.timeout),
-                            exec_container_image=str(config.tools.exec.container_image),
+                            exec_cfg=config.tools.exec,
                             cron_store_path=cron_store_path,
                             email_cfg=config.tools.email,
                             calendar_cfg=calendar_cfg,

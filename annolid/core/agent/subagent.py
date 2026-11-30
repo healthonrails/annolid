@@ -452,11 +452,15 @@ async def build_subagent_tools_registry(
     """Create a default function-tool registry suitable for subagents."""
 
     registry = FunctionToolRegistry()
+    restrict_runtime = workspace is not None or bool(
+        getattr(tools_cfg, "restrict_to_workspace", True)
+    )
     await register_nanobot_style_tools(
         registry,
         allowed_dir=Path(workspace) if workspace is not None else None,
         allowed_read_roots=allowed_read_roots,
-        restrict_runtime_to_workspace=workspace is not None,
+        restrict_runtime_to_workspace=restrict_runtime,
+        exec_cfg=getattr(tools_cfg, "exec", None),
         mcp_servers=mcp_servers,
         stack=stack,
     )

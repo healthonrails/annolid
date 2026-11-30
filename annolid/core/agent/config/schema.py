@@ -679,23 +679,171 @@ class AgentsConfig:
 class ExecToolConfig:
     timeout: int = 60
     container_image: str = DEFAULT_SANDBOX_CONTAINER_IMAGE
+    network_none: bool = True
+    drop_all_caps: bool = True
+    no_new_privileges: bool = True
+    run_as_host_user: bool = True
+    pids_limit: int = 256
+    tmpfs_tmp: bool = True
+    tmpfs_size: str = "128m"
+    host_mount_read_only: bool = True
+    read_only_rootfs: bool = True
+    memory_limit: str = "512m"
+    cpus_limit: str = "1.0"
+    ipc_none: bool = True
+    allow_host_fallback: bool = False
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "ExecToolConfig":
         payload = data or {}
+
+        def _get_bool(*keys: str, default: bool) -> bool:
+            for key in keys:
+                if key in payload and payload[key] is not None:
+                    return bool(payload[key])
+            return default
+
+        def _get_str(*keys: str, default: str) -> str:
+            for key in keys:
+                if key in payload and payload[key] is not None:
+                    return str(payload[key]).strip()
+            return default
+
+        raw_timeout = payload.get("timeout", 60)
+        try:
+            timeout = max(1, int(raw_timeout))
+        except (TypeError, ValueError):
+            timeout = 60
+
+        raw_pids = payload.get(
+            "pids_limit",
+            payload.get(
+                "pidsLimit",
+                payload.get(
+                    "docker_pids_limit",
+                    payload.get("dockerPidsLimit", 256),
+                ),
+            ),
+        )
+        try:
+            pids_limit = 256 if isinstance(raw_pids, bool) else max(0, int(raw_pids))
+        except (TypeError, ValueError):
+            pids_limit = 256
+
+        image = (
+            _get_str("container_image", "containerImage", default="")
+            or DEFAULT_SANDBOX_CONTAINER_IMAGE
+        )
+        tmpfs_size = (
+            _get_str(
+                "tmpfs_size",
+                "tmpfsSize",
+                "docker_tmpfs_size",
+                "dockerTmpfsSize",
+                default="128m",
+            )
+            or "128m"
+        )
+
         return cls(
-            timeout=int(payload.get("timeout", 180)),
-            container_image=str(
-                payload.get("container_image")
-                or payload.get("containerImage")
-                or DEFAULT_SANDBOX_CONTAINER_IMAGE
-            ).strip(),
+            timeout=timeout,
+            container_image=image,
+            network_none=_get_bool(
+                "network_none",
+                "networkNone",
+                "docker_network_none",
+                "dockerNetworkNone",
+                default=True,
+            ),
+            drop_all_caps=_get_bool(
+                "drop_all_caps",
+                "dropAllCaps",
+                "docker_drop_all_caps",
+                "dockerDropAllCaps",
+                default=True,
+            ),
+            no_new_privileges=_get_bool(
+                "no_new_privileges",
+                "noNewPrivileges",
+                "docker_no_new_privileges",
+                "dockerNoNewPrivileges",
+                default=True,
+            ),
+            run_as_host_user=_get_bool(
+                "run_as_host_user",
+                "runAsHostUser",
+                "docker_run_as_host_user",
+                "dockerRunAsHostUser",
+                default=True,
+            ),
+            pids_limit=pids_limit,
+            tmpfs_tmp=_get_bool(
+                "tmpfs_tmp",
+                "tmpfsTmp",
+                "docker_tmpfs_tmp",
+                "dockerTmpfsTmp",
+                default=True,
+            ),
+            tmpfs_size=tmpfs_size,
+            host_mount_read_only=_get_bool(
+                "host_mount_read_only",
+                "hostMountReadOnly",
+                "docker_host_mount_read_only",
+                "dockerHostMountReadOnly",
+                default=True,
+            ),
+            read_only_rootfs=_get_bool(
+                "read_only_rootfs",
+                "readOnlyRootfs",
+                "docker_read_only_rootfs",
+                "dockerReadOnlyRootfs",
+                default=True,
+            ),
+            memory_limit=_get_str(
+                "memory_limit",
+                "memoryLimit",
+                "docker_memory_limit",
+                "dockerMemoryLimit",
+                default="512m",
+            ),
+            cpus_limit=_get_str(
+                "cpus_limit",
+                "cpusLimit",
+                "docker_cpus_limit",
+                "dockerCpusLimit",
+                default="1.0",
+            ),
+            ipc_none=_get_bool(
+                "ipc_none",
+                "ipcNone",
+                "docker_ipc_none",
+                "dockerIpcNone",
+                default=True,
+            ),
+            allow_host_fallback=_get_bool(
+                "allow_host_fallback",
+                "allowHostFallback",
+                default=False,
+            ),
         )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "timeout": self.timeout,
             "container_image": self.container_image,
+            "network_none": self.network_none,
+            "drop_all_caps": self.drop_all_caps,
+            "no_new_privileges": self.no_new_privileges,
+            "run_as_host_user": self.run_as_host_user,
+            "pids_limit": self.pids_limit,
+            "tmpfs_tmp": self.tmpfs_tmp,
+            "tmpfs_size": self.tmpfs_size,
+            "host_mount_read_only": self.host_mount_read_only,
+            "read_only_rootfs": self.read_only_rootfs,
+            "memory_limit": self.memory_limit,
+            "cpus_limit": self.cpus_limit,
+            "ipc_none": self.ipc_none,
+            "allow_host_fallback": self.allow_host_fallback,
         }
 
 

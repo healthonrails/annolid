@@ -116,8 +116,7 @@ async def prepare_context_tools(
             restrict_runtime_to_workspace=bool(
                 getattr(agent_cfg.tools, "restrict_to_workspace", True)
             ),
-            exec_timeout=int(getattr(exec_cfg, "timeout", 60)),
-            exec_container_image=str(getattr(exec_cfg, "container_image", "") or ""),
+            exec_cfg=exec_cfg,
             email_cfg=agent_cfg.tools.email,
             calendar_cfg=calendar_cfg,
             google_auth_cfg=google_auth_cfg,

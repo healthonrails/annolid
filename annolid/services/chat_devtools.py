@@ -31,10 +31,16 @@ async def chat_read_file(path: str) -> dict[str, Any]:
 
 
 async def chat_exec_command(command: str) -> dict[str, Any]:
-    from annolid.core.agent.tools.shell import ExecTool
+    from annolid.core.agent.tools.sandboxed_shell import SandboxedExecTool
+    from annolid.infrastructure.agent_config import load_agent_config
 
     workspace = get_agent_workspace_path()
-    tool = ExecTool(working_dir=str(workspace))
+    cfg = load_agent_config()
+    tool = SandboxedExecTool.from_config(
+        getattr(cfg.tools, "exec", None),
+        working_dir=str(workspace),
+        restrict_to_workspace=bool(getattr(cfg.tools, "restrict_to_workspace", True)),
+    )
     result = await tool.execute(command=command)
     if result.startswith("Error:"):
         return {"ok": False, "error": result}
@@ -190,8 +196,14 @@ async def chat_exec_start(
     pty: bool = False,
 ) -> dict[str, Any]:
     from annolid.core.agent.tools.shell_sessions import ExecStartTool
+    from annolid.infrastructure.agent_config import load_agent_config
 
-    tool = ExecStartTool()
+    workspace = get_agent_workspace_path()
+    cfg = load_agent_config()
+    tool = ExecStartTool(
+        allowed_dir=workspace,
+        restrict_to_workspace=bool(getattr(cfg.tools, "restrict_to_workspace", True)),
+    )
     raw = await tool.execute(
         command=str(command or ""),
         working_dir=str(working_dir or ""),

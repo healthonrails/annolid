@@ -4,7 +4,6 @@ from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Sequence
 
-from annolid.core.agent.security_policy import DEFAULT_SANDBOX_CONTAINER_IMAGE
 from annolid.utils.logger import logger
 
 from .citation import (
@@ -116,6 +115,7 @@ if TYPE_CHECKING:
         CalendarToolConfig,
         BoxToolConfig,
         EmailChannelConfig,
+        ExecToolConfig,
         GoogleAuthConfig,
         GoogleColabConfig,
     )
@@ -144,8 +144,9 @@ async def register_nanobot_style_tools(
     allowed_dir: Path | None = None,
     allowed_read_roots: Sequence[str | Path] | None = None,
     restrict_runtime_to_workspace: bool = True,
-    exec_timeout: int = 60,
-    exec_container_image: str = DEFAULT_SANDBOX_CONTAINER_IMAGE,
+    exec_cfg: "ExecToolConfig | None" = None,
+    exec_timeout: int | None = None,
+    exec_container_image: str | None = None,
     cron_store_path: Path | None = None,
     send_callback: Callable[[str, str, str], Awaitable[None] | None] | None = None,
     spawn_callback: Callable[[str, str | None], Awaitable[str] | str] | None = None,
@@ -242,13 +243,12 @@ async def register_nanobot_style_tools(
     )
     runtime_working_dir = str(allowed_dir) if allowed_dir is not None else None
     register_tool(
-        SandboxedExecTool(
-            timeout=max(1, int(exec_timeout)),
+        SandboxedExecTool.from_config(
+            exec_cfg,
             working_dir=runtime_working_dir,
             restrict_to_workspace=bool(restrict_runtime_to_workspace),
-            container_image=str(
-                exec_container_image or DEFAULT_SANDBOX_CONTAINER_IMAGE
-            ),
+            timeout_override=exec_timeout,
+            container_image_override=exec_container_image,
         )
     )
     if not restrict_runtime_to_workspace:

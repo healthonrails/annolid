@@ -2,17 +2,11 @@ from __future__ import annotations
 
 import hmac
 import os
-import re
 
-
-# Docker Hub's multi-architecture index for the official Ubuntu 24.04 image,
-# verified on 2026-07-24. Updating the sandbox base is an explicit, reviewable
-# dependency change instead of an implicit mutation of a floating tag.
-DEFAULT_SANDBOX_CONTAINER_IMAGE = (
-    "ubuntu:24.04@"
-    "sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90"
+from annolid.infrastructure.docker_runtime import (
+    DEFAULT_SANDBOX_CONTAINER_IMAGE,
+    is_digest_pinned_container_image,
 )
-_CONTAINER_DIGEST_RE = re.compile(r"@sha256:[0-9a-fA-F]{64}$")
 
 
 def _read_bool_env(name: str) -> bool | None:
@@ -66,6 +60,13 @@ def has_operator_consent(value: str) -> bool:
     return hmac.compare_digest(str(value or "").strip(), operator_consent_phrase())
 
 
-def is_digest_pinned_container_image(value: object) -> bool:
-    """Return whether a container reference ends in an immutable SHA-256 digest."""
-    return bool(_CONTAINER_DIGEST_RE.search(str(value or "").strip()))
+__all__ = [
+    "DEFAULT_SANDBOX_CONTAINER_IMAGE",
+    "bot_update_requires_operator_consent",
+    "has_operator_consent",
+    "is_digest_pinned_container_image",
+    "is_production_mode",
+    "operator_consent_phrase",
+    "require_signed_skills",
+    "require_signed_updates",
+]

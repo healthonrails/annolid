@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from annolid.core.agent.security_network import contains_private_url_target
 
@@ -12,6 +13,10 @@ from .function_base import FunctionTool
 
 
 class ExecTool(FunctionTool):
+    _MAX_CAPTURE_BYTES = 256 * 1024
+    _MAX_OUTPUT_CHARS = 10000
+    _READ_CHUNK_BYTES = 8192
+
     _BENIGN_DEVICE_PATHS = frozenset(
         {
             "/dev/null",
@@ -113,6 +118,146 @@ class ExecTool(FunctionTool):
             "required": ["command"],
         }
 
+    @classmethod
+    async def _read_stream_bounded(
+        cls,
+        stream: asyncio.StreamReader | None,
+        *,
+        max_bytes: int | None = None,
+    ) -> tuple[bytes, int]:
+        """Read a stream completely while retaining at most ``max_bytes`` in memory."""
+        if stream is None:
+            return b"", 0
+        cap = cls._MAX_CAPTURE_BYTES if max_bytes is None else max(0, int(max_bytes))
+        captured = bytearray()
+        overflow_bytes = 0
+        while True:
+            chunk = await stream.read(cls._READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            remaining = cap - len(captured)
+            if remaining > 0:
+                captured.extend(chunk[:remaining])
+                if len(chunk) > remaining:
+                    overflow_bytes += len(chunk) - remaining
+            else:
+                overflow_bytes += len(chunk)
+        return bytes(captured), overflow_bytes
+
+    @classmethod
+    async def _terminate_process(
+        cls,
+        proc: asyncio.subprocess.Process,
+        *,
+        on_abort: Callable[[], Awaitable[Any]] | None = None,
+    ) -> None:
+        if on_abort is not None:
+            with contextlib.suppress(Exception):
+                await on_abort()
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.wait()
+
+    @classmethod
+    async def _collect_process_output(
+        cls,
+        proc: asyncio.subprocess.Process,
+        *,
+        timeout: int | float,
+        on_abort: Callable[[], Awaitable[Any]] | None = None,
+    ) -> tuple[bytes, bytes, int, int, int] | str:
+        """Wait for ``proc`` with bounded stream capture and abort cleanup."""
+        has_stream_readers = isinstance(
+            proc.stdout, asyncio.StreamReader
+        ) or isinstance(proc.stderr, asyncio.StreamReader)
+        if not has_stream_readers:
+            try:
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(), timeout=timeout
+                )
+            except asyncio.TimeoutError:
+                await cls._terminate_process(proc, on_abort=on_abort)
+                return f"Error: Command timed out after {timeout} seconds"
+            except asyncio.CancelledError:
+                await cls._terminate_process(proc, on_abort=on_abort)
+                raise
+            return (
+                stdout or b"",
+                stderr or b"",
+                0,
+                0,
+                int(proc.returncode or 0),
+            )
+
+        stdout_task = asyncio.create_task(cls._read_stream_bounded(proc.stdout))
+        stderr_task = asyncio.create_task(cls._read_stream_bounded(proc.stderr))
+        wait_task = asyncio.create_task(proc.wait())
+        try:
+            (
+                (stdout, out_overflow),
+                (stderr, err_overflow),
+                returncode,
+            ) = await asyncio.wait_for(
+                asyncio.gather(stdout_task, stderr_task, wait_task),
+                timeout=timeout,
+            )
+            return stdout, stderr, out_overflow, err_overflow, int(returncode or 0)
+        except asyncio.TimeoutError:
+            await cls._terminate_process(proc, on_abort=on_abort)
+            for task in (stdout_task, stderr_task, wait_task):
+                if not task.done():
+                    task.cancel()
+            with contextlib.suppress(Exception):
+                await asyncio.gather(
+                    stdout_task, stderr_task, wait_task, return_exceptions=True
+                )
+            return f"Error: Command timed out after {timeout} seconds"
+        except asyncio.CancelledError:
+            await cls._terminate_process(proc, on_abort=on_abort)
+            for task in (stdout_task, stderr_task, wait_task):
+                if not task.done():
+                    task.cancel()
+            with contextlib.suppress(Exception):
+                await asyncio.gather(
+                    stdout_task, stderr_task, wait_task, return_exceptions=True
+                )
+            raise
+
+    @classmethod
+    def _format_process_output(
+        cls,
+        *,
+        stdout: bytes,
+        stderr: bytes,
+        returncode: int,
+        stdout_overflow_bytes: int = 0,
+        stderr_overflow_bytes: int = 0,
+    ) -> str:
+        parts: list[str] = []
+        if stdout:
+            text = stdout.decode("utf-8", errors="replace")
+            if stdout_overflow_bytes > 0:
+                text += f"\n... (stdout truncated, {stdout_overflow_bytes} more bytes)"
+            parts.append(text)
+        if stderr:
+            stderr_text = stderr.decode("utf-8", errors="replace")
+            if stderr_overflow_bytes > 0:
+                stderr_text += (
+                    f"\n... (stderr truncated, {stderr_overflow_bytes} more bytes)"
+                )
+            if stderr_text.strip():
+                parts.append(f"STDERR:\n{stderr_text}")
+        if returncode != 0:
+            parts.append(f"\nExit code: {returncode}")
+        result = "\n".join(parts) if parts else "(no output)"
+        if len(result) > cls._MAX_OUTPUT_CHARS:
+            result = (
+                result[: cls._MAX_OUTPUT_CHARS]
+                + f"\n... (truncated, {len(result) - cls._MAX_OUTPUT_CHARS} more chars)"
+            )
+        return result
+
     async def execute(
         self, command: str, working_dir: str | None = None, **kwargs: Any
     ) -> str:
@@ -130,46 +275,23 @@ class ExecTool(FunctionTool):
         try:
             proc = await asyncio.create_subprocess_shell(
                 command,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=cwd,
                 env=env,
             )
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(), timeout=self.timeout
-                )
-            except asyncio.TimeoutError:
-                proc.kill()
-                try:
-                    await proc.wait()
-                except Exception:
-                    pass
-                return f"Error: Command timed out after {self.timeout} seconds"
-            except asyncio.CancelledError:
-                proc.kill()
-                try:
-                    await proc.wait()
-                except Exception:
-                    pass
-                raise
-
-            parts: list[str] = []
-            if stdout:
-                parts.append(stdout.decode("utf-8", errors="replace"))
-            if stderr:
-                stderr_text = stderr.decode("utf-8", errors="replace")
-                if stderr_text.strip():
-                    parts.append(f"STDERR:\n{stderr_text}")
-            if proc.returncode != 0:
-                parts.append(f"\nExit code: {proc.returncode}")
-            result = "\n".join(parts) if parts else "(no output)"
-            if len(result) > 10000:
-                result = (
-                    result[:10000]
-                    + f"\n... (truncated, {len(result) - 10000} more chars)"
-                )
-            return result
+            collected = await self._collect_process_output(proc, timeout=self.timeout)
+            if isinstance(collected, str):
+                return collected
+            stdout, stderr, out_overflow, err_overflow, returncode = collected
+            return self._format_process_output(
+                stdout=stdout,
+                stderr=stderr,
+                returncode=returncode,
+                stdout_overflow_bytes=out_overflow,
+                stderr_overflow_bytes=err_overflow,
+            )
         except Exception as exc:
             return f"Error executing command: {exc}"
 

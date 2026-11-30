@@ -34,8 +34,14 @@ _EXPORTS = {
     "resolve_weight_path": "annolid.infrastructure.model_downloads",
     "sanitize_qt_plugin_env": "annolid.infrastructure.runtime",
     "BehaviorAgentStoreAdapter": "annolid.infrastructure.artifact_store",
+    "DEFAULT_SANDBOX_CONTAINER_IMAGE": "annolid.infrastructure.docker_runtime",
+    "DockerRuntimeStatus": "annolid.infrastructure.docker_runtime",
+    "DockerSandboxPolicy": "annolid.infrastructure.docker_runtime",
     "SandboxExecutionError": "annolid.infrastructure.sandbox",
+    "async_probe_docker_runtime": "annolid.infrastructure.docker_runtime",
     "execute_generated_analysis": "annolid.infrastructure.sandbox",
+    "is_digest_pinned_container_image": "annolid.infrastructure.docker_runtime",
+    "probe_docker_runtime": "annolid.infrastructure.docker_runtime",
 }
 
 __all__ = sorted(_EXPORTS)

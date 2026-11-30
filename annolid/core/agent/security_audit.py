@@ -18,6 +18,12 @@ from annolid.core.agent.security_policy import (
     require_signed_updates,
 )
 from annolid.core.agent.tools.policy import TOOL_GROUPS, resolve_allowed_tools
+from annolid.infrastructure.docker_runtime import (
+    validate_docker_cpus_limit,
+    validate_docker_memory_limit,
+    validate_docker_pids_limit,
+    validate_docker_tmpfs_size,
+)
 from annolid.utils.safe_http import is_loopback_host
 
 
@@ -477,21 +483,96 @@ def run_agent_security_audit(
                 ),
             )
         )
-    if allowed & _RUNTIME_EXEC_TOOLS and not is_digest_pinned_container_image(
-        getattr(agent_cfg.tools.exec, "container_image", "")
-    ):
-        findings.append(
-            SecurityFinding(
-                check_id="sandbox-image-unpinned",
-                severity="high",
-                summary="The runtime sandbox image is not digest-pinned.",
-                details=str(getattr(agent_cfg.tools.exec, "container_image", "") or ""),
-                recommendation=(
-                    "Use a reviewed image reference ending in an immutable "
-                    "@sha256:<64-hex-digest> value."
-                ),
+    if allowed & _RUNTIME_EXEC_TOOLS:
+        exec_cfg = getattr(agent_cfg.tools, "exec", None)
+        if not is_digest_pinned_container_image(
+            getattr(exec_cfg, "container_image", "")
+        ):
+            findings.append(
+                SecurityFinding(
+                    check_id="sandbox-image-unpinned",
+                    severity="high",
+                    summary="The runtime sandbox image is not digest-pinned.",
+                    details=str(getattr(exec_cfg, "container_image", "") or ""),
+                    recommendation=(
+                        "Use a reviewed image reference ending in an immutable "
+                        "@sha256:<64-hex-digest> value."
+                    ),
+                )
             )
-        )
+        if bool(getattr(exec_cfg, "allow_host_fallback", False)):
+            findings.append(
+                SecurityFinding(
+                    check_id="sandbox-host-fallback-enabled",
+                    severity="high",
+                    summary="Sandboxed shell allows falling back to unsandboxed host execution.",
+                    details="tools.exec.allow_host_fallback = true",
+                    recommendation=(
+                        "Set tools.exec.allow_host_fallback=false so shell execution "
+                        "fails closed when Docker is unavailable."
+                    ),
+                )
+            )
+
+        weakened_high: list[str] = []
+        weakened_medium: list[str] = []
+        if not bool(getattr(exec_cfg, "drop_all_caps", True)):
+            weakened_high.append("drop_all_caps=false")
+        if not bool(getattr(exec_cfg, "no_new_privileges", True)):
+            weakened_high.append("no_new_privileges=false")
+        if not bool(getattr(exec_cfg, "network_none", True)):
+            weakened_medium.append("network_none=false")
+        if not bool(getattr(exec_cfg, "host_mount_read_only", True)):
+            weakened_medium.append("host_mount_read_only=false")
+        if not bool(getattr(exec_cfg, "read_only_rootfs", True)):
+            weakened_medium.append("read_only_rootfs=false")
+        if not bool(getattr(exec_cfg, "ipc_none", True)):
+            weakened_medium.append("ipc_none=false")
+        if not bool(getattr(exec_cfg, "run_as_host_user", True)):
+            weakened_medium.append("run_as_host_user=false")
+
+        raw_pids = getattr(exec_cfg, "pids_limit", 256)
+        try:
+            if validate_docker_pids_limit(raw_pids) <= 0:
+                weakened_medium.append("pids_limit=0 (unbounded)")
+        except ValueError as exc:
+            weakened_medium.append(f"pids_limit invalid ({exc})")
+
+        raw_memory = getattr(exec_cfg, "memory_limit", "512m")
+        try:
+            if not validate_docker_memory_limit(raw_memory):
+                weakened_medium.append("memory_limit unset")
+        except ValueError as exc:
+            weakened_medium.append(f"memory_limit invalid ({exc})")
+
+        raw_cpus = getattr(exec_cfg, "cpus_limit", "1.0")
+        try:
+            if not validate_docker_cpus_limit(raw_cpus):
+                weakened_medium.append("cpus_limit unset")
+        except ValueError as exc:
+            weakened_medium.append(f"cpus_limit invalid ({exc})")
+
+        if bool(getattr(exec_cfg, "tmpfs_tmp", True)):
+            raw_tmpfs = getattr(exec_cfg, "tmpfs_size", "128m")
+            try:
+                validate_docker_tmpfs_size(raw_tmpfs)
+            except ValueError as exc:
+                weakened_medium.append(f"tmpfs_size invalid ({exc})")
+
+        if weakened_high or weakened_medium:
+            findings.append(
+                SecurityFinding(
+                    check_id="sandbox-hardening-weakened",
+                    severity="high" if weakened_high else "medium",
+                    summary="Docker sandbox hardening settings are weakened or invalid.",
+                    details=", ".join(weakened_high + weakened_medium),
+                    recommendation=(
+                        "Keep container capabilities dropped, no-new-privileges enabled, "
+                        "network/IPC isolated, rootfs and workspace mounts read-only, "
+                        "and explicit CPU, memory, and PID limits configured."
+                    ),
+                )
+            )
     if allowed & _RUNTIME_EXEC_TOOLS and allowed & (
         _MESSAGING_TOOLS | _AUTOMATION_TOOLS
     ):
