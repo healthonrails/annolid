@@ -26,6 +26,7 @@ from annolid.infrastructure.environment_check import (
 )
 from scripts.check_environment import (
     check_conda_environment_manifests,
+    check_config_manifests,
     check_docker_manifests,
     check_pyproject_metadata,
     check_python_min_syntax,
@@ -234,6 +235,7 @@ def test_repo_environment_checks_pass_on_repository_root() -> None:
         "requirements_txt_sync": "pass",
         "capabilities_sync": "pass",
         "conda_environment_manifests": "pass",
+        "config_manifests": "pass",
         "docker_manifests": "pass",
         "toolchain_sync": "pass",
         "python_min_syntax": "pass",
@@ -473,6 +475,47 @@ def test_check_toolchain_sync_detects_ruff_drift_and_missing_manifest(
     ok = check_toolchain_sync(tmp_path)
     assert ok.status == "pass"
     assert "ruff==0.14.14" in ok.summary
+
+
+def test_check_config_manifests_detects_invalid_templates_and_local_paths(
+    tmp_path: Path,
+) -> None:
+    cfg_dir = tmp_path / "annolid" / "configs"
+    runs_dir = cfg_dir / "runs"
+    runs_dir.mkdir(parents=True)
+    (cfg_dir / "default_config.yaml").write_text(
+        textwrap.dedent(
+            """
+            validate_label: bad
+            shape_color: bogus
+            labels: [a, a]
+            ai:
+              default: ""
+            shortcuts:
+              open_prev: [A, Ctrl+Shift+A]
+              toggle_auto_save: Ctrl+Shift+A
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    (runs_dir / "broken.yaml").write_text(
+        "train:\n  data: /Users/alice/secret/data.yaml\n",
+        encoding="utf-8",
+    )
+    (cfg_dir / "bad.json").write_text("{not valid json", encoding="utf-8")
+
+    result = check_config_manifests(tmp_path)
+    assert result.status == "fail"
+    joined = "\n".join(result.details["issues"])
+    assert "unexpected validate_label" in joined
+    assert "unexpected shape_color" in joined
+    assert "labels must be null or a unique list" in joined
+    assert "missing non-empty ai.default" in joined
+    assert "conflicts with shortcuts.toggle_auto_save" in joined
+    assert "machine-local absolute user path" in joined
+    assert "missing 'model' key" in joined
+    assert "bad.json: invalid syntax" in joined
 
 
 def test_python_min_syntax_flags_py311_only_constructs_and_allows_guarded_imports(

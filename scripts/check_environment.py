@@ -995,6 +995,142 @@ def check_toolchain_sync(repo_root: Path) -> EnvironmentCheckItem:
     )
 
 
+def check_config_manifests(repo_root: Path) -> EnvironmentCheckItem:
+    """Validate bundled YAML/JSON config templates under annolid/configs/."""
+    try:
+        import yaml
+    except ImportError:
+        return EnvironmentCheckItem(
+            name="config_manifests",
+            status="fail",
+            summary="PyYAML is required to validate annolid/configs/ manifests.",
+        )
+
+    configs_dir = repo_root / "annolid" / "configs"
+    if not configs_dir.is_dir():
+        return EnvironmentCheckItem(
+            name="config_manifests",
+            status="fail",
+            summary="Missing annolid/configs/ directory.",
+            details={"path": str(configs_dir)},
+        )
+
+    issues: list[str] = []
+    checked_files: list[str] = []
+    local_path_re = re.compile(
+        r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\)"
+    )
+
+    default_cfg_path = configs_dir / "default_config.yaml"
+    if not default_cfg_path.is_file():
+        issues.append("Missing annolid/configs/default_config.yaml.")
+
+    for cfg_path in sorted(configs_dir.rglob("*")):
+        if not cfg_path.is_file() or cfg_path.suffix.lower() not in {
+            ".yaml",
+            ".yml",
+            ".json",
+        }:
+            continue
+        rel = cfg_path.relative_to(repo_root).as_posix()
+        checked_files.append(rel)
+        try:
+            raw_text = cfg_path.read_text(encoding="utf-8")
+        except Exception as exc:
+            issues.append(f"{rel}: failed to read UTF-8 text ({exc})")
+            continue
+
+        if local_path_re.search(raw_text):
+            issues.append(f"{rel}: contains machine-local absolute user path")
+
+        try:
+            parsed = (
+                json.loads(raw_text)
+                if cfg_path.suffix.lower() == ".json"
+                else yaml.safe_load(raw_text)
+            )
+        except Exception as exc:
+            issues.append(f"{rel}: invalid syntax ({exc})")
+            continue
+
+        if cfg_path == default_cfg_path:
+            if not isinstance(parsed, dict):
+                issues.append(f"{rel}: expected top-level YAML mapping")
+            else:
+                if parsed.get("validate_label") not in (None, "exact"):
+                    issues.append(
+                        f"{rel}: unexpected validate_label={parsed.get('validate_label')!r}"
+                    )
+                if parsed.get("shape_color") not in (None, "auto", "manual"):
+                    issues.append(
+                        f"{rel}: unexpected shape_color={parsed.get('shape_color')!r}"
+                    )
+                labels = parsed.get("labels")
+                if labels is not None and (
+                    not isinstance(labels, list) or len(labels) != len(set(labels))
+                ):
+                    issues.append(f"{rel}: labels must be null or a unique list")
+                ai_cfg = parsed.get("ai")
+                if (
+                    not isinstance(ai_cfg, dict)
+                    or not str(ai_cfg.get("default") or "").strip()
+                ):
+                    issues.append(f"{rel}: missing non-empty ai.default")
+                shortcuts = parsed.get("shortcuts")
+                if isinstance(shortcuts, dict):
+
+                    def _tokens(val: Any) -> set[str]:
+                        if not val:
+                            return set()
+                        if isinstance(val, (list, tuple, set)):
+                            return {
+                                str(x).strip().lower()
+                                for x in val
+                                if str(x or "").strip()
+                            }
+                        tok = str(val).strip().lower()
+                        return {tok} if tok else set()
+
+                    prev_t = _tokens(shortcuts.get("open_prev"))
+                    auto_t = _tokens(shortcuts.get("toggle_auto_save"))
+                    if prev_t and auto_t and not prev_t.isdisjoint(auto_t):
+                        issues.append(
+                            f"{rel}: shortcuts.open_prev conflicts with shortcuts.toggle_auto_save"
+                        )
+
+        if cfg_path.parent == configs_dir / "runs" and cfg_path.suffix.lower() in {
+            ".yaml",
+            ".yml",
+        }:
+            if not isinstance(parsed, dict):
+                issues.append(f"{rel}: run-config template must be a YAML mapping")
+            else:
+                if not str(parsed.get("model") or "").strip():
+                    issues.append(f"{rel}: run-config template missing 'model' key")
+                if not any(
+                    isinstance(parsed.get(section), dict)
+                    for section in ("train", "predict", "models", "hydra")
+                ):
+                    issues.append(
+                        f"{rel}: run-config template missing train/predict/models/hydra section"
+                    )
+
+    details = {"files": checked_files, "issues": issues}
+    if issues:
+        return EnvironmentCheckItem(
+            name="config_manifests",
+            status="fail",
+            summary=f"Config manifest check found {len(issues)} issue(s) across {len(checked_files)} file(s).",
+            details=details,
+        )
+    return EnvironmentCheckItem(
+        name="config_manifests",
+        status="pass",
+        summary=f"Validated {len(checked_files)} bundled config manifest(s) under annolid/configs/.",
+        details=details,
+    )
+
+
 def run_repo_environment_checks(repo_root: Path) -> EnvironmentCheckReport:
     """Run all static repository environment manifest checks."""
     checks = (
@@ -1002,6 +1138,7 @@ def run_repo_environment_checks(repo_root: Path) -> EnvironmentCheckReport:
         check_requirements_txt_sync(repo_root),
         check_capabilities_sync(repo_root),
         check_conda_environment_manifests(repo_root),
+        check_config_manifests(repo_root),
         check_docker_manifests(repo_root),
         check_toolchain_sync(repo_root),
         check_python_min_syntax(repo_root),

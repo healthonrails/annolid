@@ -76,8 +76,12 @@ annolid-run agent acp bridge --workspace /path/to/repo
 
 ## Important Config Files
 
+For full precedence rules, CLI `--run-config` templates, environment variables, and secret hygiene, see the [Configuration Guide](configuration.md).
+
 - LLM and Annolid Bot model settings:
   `~/.annolid/llm_settings.json`
+- Global environment fallback for provider keys:
+  `~/.annolid/.env`
 - Annolid agent runtime and channel config:
   `~/.annolid/config.json`
 - Annolid agent local private secret store:
@@ -88,12 +92,17 @@ annolid-run agent acp bridge --workspace /path/to/repo
   `~/.annolid/agent/google_oauth_token.json`
 - Annolid agent sessions directory:
   `~/.annolid/sessions/`
+- TTS and voice profile settings:
+  `~/.annolid/tts_settings.json` and `~/.annolid/voice_profiles.json`
 - LabelMe/GUI-style user config:
   `~/.labelmerc`
+- Reproducible CLI model run templates:
+  `annolid/configs/runs/*.yaml`
 
 ## Current Docs Pages
 
 - [Installation](installation.md)
+- [Configuration Guide](configuration.md)
 - [uv Setup](install_with_uv.md)
 - [One-Line Installer](one_line_install_choices.md)
 - [Workflows](workflows.md)

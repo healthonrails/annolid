@@ -157,6 +157,7 @@ nav:
       - Redirect Map: redirects.md
   - Reference:
       - Reference: reference.md
+      - Configuration Guide: configuration.md
       - Zone Analysis: zone_analysis.md
   - Developer Notes:
       - Model Plugin Help: model_plugin_help.md
