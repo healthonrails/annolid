@@ -58,6 +58,10 @@ class ExtractPdfTextTool(FunctionTool):
                 "start_page": {"type": "integer", "minimum": 1},
                 "max_pages": {"type": "integer", "minimum": 1},
                 "max_chars": {"type": "integer", "minimum": 100},
+                "ocr_fallback": {
+                    "type": "boolean",
+                    "description": "Use OCRia-nano-1 OCR automatically on scanned pages with no text layer.",
+                },
             },
             "required": ["path"],
         }
@@ -68,6 +72,7 @@ class ExtractPdfTextTool(FunctionTool):
         start_page: int = 1,
         max_pages: int = 20,
         max_chars: int | None = None,
+        ocr_fallback: bool = False,
         **kwargs: Any,
     ) -> str:
         del kwargs
@@ -93,11 +98,23 @@ class ExtractPdfTextTool(FunctionTool):
             pages_limit = max(1, int(max_pages))
             chars_limit = max(100, int(max_chars or self._default_max_chars))
 
-            text, pages_read, total_pages, backend = self._read_pdf_text(
-                pdf_path=pdf_path,
-                start_index=start_index,
-                pages_limit=pages_limit,
-            )
+            read_kwargs: dict[str, Any] = {
+                "pdf_path": pdf_path,
+                "start_index": start_index,
+                "pages_limit": pages_limit,
+            }
+            if ocr_fallback:
+                text, pages_read, total_pages, backend = service_extract_pdf_text(
+                    pdf_path,
+                    start_index=start_index,
+                    pages_limit=pages_limit,
+                    dehyphenate=True,
+                    ocr_fallback=True,
+                )
+            else:
+                text, pages_read, total_pages, backend = self._read_pdf_text(
+                    **read_kwargs
+                )
             normalized = _normalize(text)
             truncated = len(normalized) > chars_limit
             if truncated:

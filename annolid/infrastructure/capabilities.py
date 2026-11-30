@@ -126,7 +126,17 @@ CAPABILITIES: dict[str, RuntimeCapability] = {
         dependencies=(RuntimeDependency("onnxruntime", "onnxruntime>=1.23.2"),),
         package_specs=("annolid[onnx]",),
         docs_url=INSTALL_DOCS_URL,
-        description="ONNX Runtime for interactive SAM, TapNext, and VideoMT inference.",
+        description="ONNX Runtime for interactive SAM, TapNext, VideoMT, and OCRia-nano-1 OCR inference.",
+    ),
+    "ocr": RuntimeCapability(
+        name="ocr",
+        title="Local OCR (OCRia-nano-1)",
+        category="inference",
+        approx_download_mb=45,
+        dependencies=(RuntimeDependency("onnxruntime", "onnxruntime>=1.23.2"),),
+        package_specs=("annolid[onnx]",),
+        docs_url=INSTALL_DOCS_URL,
+        description="ONNX Runtime for local CPU OCR (llamaindex/OCRia-nano-1) across images, video frames, and PDFs.",
     ),
     "scientific": RuntimeCapability(
         name="scientific",

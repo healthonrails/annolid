@@ -597,6 +597,160 @@ class ToolingDialogsMixin:
         except Exception as exc:
             logger.debug("Could not open Voice & Narration Studio: %s", exc)
 
+    def open_ocr_studio(self, *, initial_tab: str = "frame") -> None:
+        """Open the non-modal OCR Studio powered by ``llamaindex/OCRia-nano-1``."""
+        try:
+            from annolid.gui.shape import Shape
+            from annolid.gui.widgets.ocr_studio_dialog import OcrStudioDialog
+
+            def _get_current_image():
+                getter = getattr(self, "_get_pil_image_from_state", None)
+                return getter() if callable(getter) else None
+
+            def _get_selected_roi() -> tuple[int, int, int, int] | None:
+                canvas = getattr(self, "canvas", None)
+                selected = list(getattr(canvas, "selectedShapes", None) or [])
+                if not selected:
+                    return None
+                pts = list(getattr(selected[0], "points", None) or [])
+                if len(pts) < 2:
+                    return None
+                xs = [float(p.x()) for p in pts]
+                ys = [float(p.y()) for p in pts]
+                x1, y1 = max(0, int(round(min(xs)))), max(0, int(round(min(ys))))
+                x2, y2 = int(round(max(xs))), int(round(max(ys)))
+                if x2 <= x1 or y2 <= y1:
+                    return None
+                return (x1, y1, x2, y2)
+
+            def _get_current_pdf() -> str | None:
+                pdf_mgr = getattr(self, "pdf_manager", None)
+                viewer = (
+                    pdf_mgr.pdf_widget()
+                    if pdf_mgr is not None
+                    and callable(getattr(pdf_mgr, "pdf_widget", None))
+                    else None
+                )
+                if viewer is not None and callable(
+                    getattr(viewer, "current_pdf_path", None)
+                ):
+                    raw = str(viewer.current_pdf_path() or "").strip()
+                    return raw or None
+                return None
+
+            def _apply_ocr_shapes(shape_dicts, replace_existing: bool) -> int:
+                canvas = getattr(self, "canvas", None)
+                if canvas is None:
+                    return 0
+                new_shapes: list[Shape] = []
+                for sd in shape_dicts:
+                    shape_type = str(sd.get("shape_type") or "polygon")
+                    shp = Shape(
+                        label=str(sd.get("label") or "ocr_text"),
+                        shape_type=shape_type,
+                        flags=dict(sd.get("flags") or {"ocr": True}),
+                        group_id=sd.get("group_id"),
+                        description=str(sd.get("description") or ""),
+                    )
+                    shp.points = [
+                        QtCore.QPointF(float(pt[0]), float(pt[1]))
+                        for pt in (sd.get("points") or [])
+                    ]
+                    other_meta = {
+                        k: v
+                        for k, v in sd.items()
+                        if k
+                        not in {
+                            "label",
+                            "points",
+                            "shape_type",
+                            "flags",
+                            "group_id",
+                            "description",
+                            "visible",
+                        }
+                    }
+                    if other_meta:
+                        shp.other_data = other_meta
+                    if hasattr(shp, "close"):
+                        shp.close()
+                    new_shapes.append(shp)
+
+                if replace_existing:
+                    preserved = [
+                        s.copy()
+                        for s in canvas.shapes
+                        if not (
+                            bool((getattr(s, "flags", None) or {}).get("ocr"))
+                            or bool(
+                                (getattr(s, "other_data", None) or {}).get("ocr_model")
+                            )
+                        )
+                    ]
+                    self.loadShapes(preserved + new_shapes, replace=True)
+                elif new_shapes:
+                    self.loadShapes(new_shapes, replace=False)
+
+                if new_shapes or replace_existing:
+                    self.setDirty()
+                    bar = self.statusBar() if hasattr(self, "statusBar") else None
+                    if bar is not None:
+                        bar.showMessage(
+                            self.tr("OCRia-nano-1 added %d shape(s).")
+                            % len(new_shapes),
+                            5000,
+                        )
+                return len(new_shapes)
+
+            def _jump_to_frame(frame_idx: int) -> None:
+                setter = getattr(self, "set_frame_number", None)
+                if callable(setter):
+                    num_frames = int(getattr(self, "num_frames", 0) or 0)
+                    if num_frames <= 0 or 0 <= int(frame_idx) < num_frames:
+                        setter(int(frame_idx))
+
+            def _get_current_frame_token() -> tuple[object, object, object]:
+                return (
+                    getattr(self, "filename", None),
+                    getattr(self, "video_file", None),
+                    getattr(
+                        self,
+                        "current_frame_index",
+                        getattr(self, "frame_index", None),
+                    ),
+                )
+
+            dialog = getattr(self, "_ocr_studio_dialog", None)
+            if dialog is None:
+                dialog = OcrStudioDialog(
+                    initial_tab=initial_tab,
+                    current_image_getter=_get_current_image,
+                    current_roi_getter=_get_selected_roi,
+                    current_video_getter=lambda: getattr(self, "video_file", None),
+                    current_pdf_getter=_get_current_pdf,
+                    frame_token_getter=_get_current_frame_token,
+                    apply_shapes_callback=_apply_ocr_shapes,
+                    parent=self,
+                )
+                dialog.studio.jumpToFrameRequested.connect(_jump_to_frame)
+                dialog.finished.connect(
+                    lambda *_: setattr(self, "_ocr_studio_dialog", None)
+                )
+                dialog.destroyed.connect(
+                    lambda *_: setattr(self, "_ocr_studio_dialog", None)
+                )
+                self._ocr_studio_dialog = dialog
+            else:
+                dialog.studio.refresh()
+                dialog.studio.select_tab(initial_tab)
+
+            dialog.show()
+            dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
+            dialog.raise_()
+            dialog.activateWindow()
+        except Exception as exc:
+            logger.debug("Could not open OCR Studio: %s", exc)
+
     def _add_real_time_stamps(self):
         folder = QtWidgets.QFileDialog.getExistingDirectory(
             self, self.tr("Select folder to annotate"), str(Path.home())

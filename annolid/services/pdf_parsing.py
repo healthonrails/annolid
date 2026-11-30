@@ -422,6 +422,47 @@ def _extract_fitz_page_text(
     return chunk
 
 
+def _try_ocria_fallback_on_fitz_page(
+    page: Any,
+    *,
+    dpi: int = 200,
+    auto_download: bool = False,
+) -> str:
+    """Attempt lazy OCRia-nano-1 text extraction on a sparse/scanned PyMuPDF page."""
+    try:
+        import numpy as np
+
+        from annolid.core.models.adapters.ocria_nano_onnx import (
+            get_cached_ocria_engine,
+        )
+        from annolid.domain.ocr import OCROptions
+
+        pix = page.get_pixmap(dpi=max(72, int(dpi or 200)), alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+            pix.height, pix.width, pix.n
+        )
+        if pix.n == 1:
+            arr = np.repeat(arr, 3, axis=2)
+        elif pix.n == 4:
+            arr = np.ascontiguousarray(arr[:, :, :3])
+        engine = get_cached_ocria_engine(OCROptions(auto_download=auto_download))
+        result = engine.recognize_page(arr, source_type="pdf_page")
+        return result.text.strip()
+    except (ImportError, FileNotFoundError) as exc:
+        logger.debug("OCRia-nano-1 PDF fallback unavailable: %s", exc)
+        return ""
+    except RuntimeError as exc:
+        msg = str(exc).lower()
+        if "not installed" in msg or "missing" in msg:
+            logger.debug("OCRia-nano-1 PDF fallback unavailable: %s", exc)
+            return ""
+        logger.warning("OCRia-nano-1 PDF page fallback failed: %s", exc)
+        return ""
+    except Exception as exc:
+        logger.warning("OCRia-nano-1 PDF page fallback failed: %s", exc, exc_info=True)
+        return ""
+
+
 def extract_pdf_text(
     pdf_path: Path | str,
     *,
@@ -430,12 +471,16 @@ def extract_pdf_text(
     dehyphenate: bool = False,
     fallback_blocks_words: bool = False,
     join_separator: str = "\n\n",
+    ocr_fallback: bool = False,
+    ocr_dpi: int = 200,
+    ocr_min_chars: int = 20,
+    ocr_auto_download: bool = False,
 ) -> tuple[str, int, int, str]:
     """Extract text from a page range of ``pdf_path``.
 
     Returns ``(text, pages_read, total_pages, backend)`` where ``backend`` is
-    ``"pymupdf"`` or ``"pypdf"``. Raises ``RuntimeError`` if neither backend is
-    installed.
+    ``"pymupdf"``, ``"pymupdf+ocria-nano"``, or ``"pypdf"``. Raises
+    ``RuntimeError`` if neither PDF backend is installed.
     """
     path = Path(pdf_path)
     start_idx = max(0, int(start_index))
@@ -450,11 +495,23 @@ def extract_pdf_text(
                 return "", 0, total_pages, "pymupdf"
             end_idx = min(total_pages, start_idx + limit)
             parts: list[str] = []
+            used_ocr = False
             for idx in range(start_idx, end_idx):
                 page = _fitz_get_page(doc, idx)
                 chunk = _extract_fitz_page_text(
                     page, fallback_blocks_words=fallback_blocks_words
                 )
+                if ocr_fallback and len("".join(chunk.split())) < max(
+                    1, int(ocr_min_chars)
+                ):
+                    ocr_chunk = _try_ocria_fallback_on_fitz_page(
+                        page,
+                        dpi=ocr_dpi,
+                        auto_download=ocr_auto_download,
+                    )
+                    if ocr_chunk:
+                        chunk = ocr_chunk
+                        used_ocr = True
                 if dehyphenate:
                     chunk = dehyphenate_pdf_text(chunk)
                 parts.append(chunk)
@@ -462,7 +519,7 @@ def extract_pdf_text(
                 join_separator.join(parts),
                 end_idx - start_idx,
                 total_pages,
-                "pymupdf",
+                "pymupdf+ocria-nano" if used_ocr else "pymupdf",
             )
 
     try:
@@ -496,6 +553,10 @@ def extract_pdf_pages(
     max_pages: int = 80,
     max_chars: int = 350000,
     dehyphenate: bool = True,
+    ocr_fallback: bool = False,
+    ocr_dpi: int = 200,
+    ocr_min_chars: int = 20,
+    ocr_auto_download: bool = False,
 ) -> tuple[list[tuple[int, str]], int, str]:
     """Extract ``(1_based_page_number, page_text)`` tuples up to limits.
 
@@ -510,12 +571,24 @@ def extract_pdf_pages(
         pages_out: list[tuple[int, str]] = []
         pages_scanned = 0
         total_chars = 0
+        used_ocr = False
         with fitz.open(str(path)) as doc:
             _unlock_fitz_doc(doc)
             total_pages = _fitz_page_count(doc)
             for idx in range(min(total_pages, page_limit)):
                 page = _fitz_get_page(doc, idx)
                 chunk = _extract_fitz_page_text(page, fallback_blocks_words=False)
+                if ocr_fallback and len("".join(chunk.split())) < max(
+                    1, int(ocr_min_chars)
+                ):
+                    ocr_chunk = _try_ocria_fallback_on_fitz_page(
+                        page,
+                        dpi=ocr_dpi,
+                        auto_download=ocr_auto_download,
+                    )
+                    if ocr_chunk:
+                        chunk = ocr_chunk
+                        used_ocr = True
                 if dehyphenate:
                     chunk = dehyphenate_pdf_text(chunk)
                 pages_scanned = idx + 1
@@ -525,7 +598,11 @@ def extract_pdf_pages(
                 total_chars += len(chunk)
                 if total_chars >= char_limit:
                     break
-        return pages_out, pages_scanned, "pymupdf"
+        return (
+            pages_out,
+            pages_scanned,
+            "pymupdf+ocria-nano" if used_ocr else "pymupdf",
+        )
 
     try:
         reader = _open_pypdf_reader(path, strict=False)

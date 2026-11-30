@@ -576,6 +576,14 @@ class MenuController:
                 ),
             },
             {
+                "name": "ocr_studio",
+                "text": w.tr("&OCR Studio (OCRia-nano-1)…"),
+                "slot": w.open_ocr_studio,
+                "tip": w.tr(
+                    "Run local CPU OCR (llamaindex/OCRia-nano-1) on canvas frames, images, video frames, and scanned PDFs, add OCR boxes to canvas, and export Markdown/JSON/CSV/SRT/LabelMe"
+                ),
+            },
+            {
                 "name": "pose_workbench",
                 "text": w.tr("&Pose Estimation Workbench…"),
                 "slot": w.open_pose_workbench,
@@ -1798,6 +1806,7 @@ class MenuController:
                 actions["inference_wizard"],
                 actions["fastpose_studio"],
                 actions["voice_studio"],
+                actions["ocr_studio"],
                 actions["polygon_classifier_workbench"],
             ),
             # Legacy training dialog

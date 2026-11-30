@@ -59,6 +59,7 @@ from .messaging import (
     SpawnBehaviorSubagentTool,
     SpawnTool,
 )
+from .ocr import OcrStatusTool, RunOcrTool
 from .pdf import DownloadPdfTool, ExtractPdfImagesTool, ExtractPdfTextTool, OpenPdfTool
 from .sandboxed_shell import SandboxedExecTool
 from .shell_sessions import ExecProcessTool, ExecStartTool
@@ -197,6 +198,13 @@ async def register_nanobot_style_tools(
     )
     register_tool(
         ExtractPdfImagesTool(
+            allowed_dir=allowed_dir,
+            allowed_read_roots=allowed_read_roots,
+        )
+    )
+    register_tool(OcrStatusTool())
+    register_tool(
+        RunOcrTool(
             allowed_dir=allowed_dir,
             allowed_read_roots=allowed_read_roots,
         )

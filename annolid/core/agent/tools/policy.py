@@ -120,6 +120,8 @@ _CAPABILITY_ANALYSIS: Set[str] = {
     "build_research_packet",
     "assess_paper_draft",
     "literature_search",
+    "ocr_status",
+    "run_ocr",
 }
 
 
@@ -165,6 +167,8 @@ TOOL_PROFILE_BASE: Mapping[str, Set[str] | None] = {
         "extract_pdf_text",
         "open_pdf",
         "extract_pdf_images",
+        "ocr_status",
+        "run_ocr",
         "download_url",
         "download_pdf",
         "box",
@@ -336,8 +340,16 @@ TOOL_GROUPS: Mapping[str, Set[str]] = {
         "video_process_segments",
         "video_segment_frame_grid",
         "camera_snapshot",
+        "ocr_status",
+        "run_ocr",
     },
-    "group:pdf": {"extract_pdf_text", "open_pdf", "extract_pdf_images"},
+    "group:pdf": {
+        "extract_pdf_text",
+        "open_pdf",
+        "extract_pdf_images",
+        "ocr_status",
+        "run_ocr",
+    },
     "group:skills": {"clawhub_search_skills", "clawhub_install_skill"},
     "group:analysis": set(_CAPABILITY_ANALYSIS),
     "group:admin": {

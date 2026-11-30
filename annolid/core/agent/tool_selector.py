@@ -323,6 +323,8 @@ DEFAULT_TOOL_PRIORITY: tuple[str, ...] = (
     "video_sample_frames",
     "open_pdf",
     "extract_pdf_text",
+    "run_ocr",
+    "ocr_status",
     "download_pdf",
     "web_search",
 )

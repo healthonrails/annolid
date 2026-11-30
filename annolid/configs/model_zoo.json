@@ -398,6 +398,130 @@
       "license": "Apache-2.0 (upstream Video Depth Anything)",
       "citation": "Chen et al. (2025), Video Depth Anything",
       "tags": ["depth", "3d", "rearing", "monocular", "huggingface", "zero-shot"]
+    },
+    {
+      "id": "ocria_nano_1",
+      "name": "OCRia-nano-1 (ONNX CPU Multilingual OCR for Video Frames, Images & PDFs)",
+      "paradigm": "Local CPU Document, Image & Video Frame OCR",
+      "species": ["documents", "video_overlays", "multi-species"],
+      "camera_view": "any",
+      "task": "ocr",
+      "backend": "ocria_nano_onnx",
+      "classes": ["text_line", "word", "table", "layout_block"],
+      "training_mode": "zero_shot",
+      "recommended_imgsz": 1600,
+      "summary": "Compact 8.1M-parameter ONNX Runtime OCR pipeline from LlamaIndex (det.onnx, router.onnx, 4 script recognizers: Latin, CJK, RTL, World, plus optional tablenet.onnx LayoutNet for spanning-cell tables and 13-class semantic blocks). Extracts text, bounding boxes, structured tables, Markdown, CSV, SRT subtitles, LabelMe JSON, and Annolid NDJSON AnnotationStore records locally on CPU from video frames, timestamps/ROI overlays, 8-bit/16-bit images, and scanned PDFs without PyTorch or cloud APIs.",
+      "fine_tune_guide": "No training required: open AI & Models -> OCR Studio (OCRia-nano-1)... in the GUI or run `annolid-run ocr download --with-layout && annolid-run ocr run <image|video|pdf> --layout`.",
+      "artifacts": [
+        {
+          "file_name": "det.onnx",
+          "url": "https://huggingface.co/llamaindex/OCRia-nano-1/resolve/v1.0.0/det.onnx",
+          "sha256": "70ea641d74c4d7d3acb734002cc1507350d8350ad44aeedc6f8ac6017dbcff7a",
+          "size_mb": 0.35,
+          "source_type": "huggingface",
+          "note": "Text-line detector ONNX model (v1.0.0)."
+        },
+        {
+          "file_name": "det.meta.json",
+          "url": "https://huggingface.co/llamaindex/OCRia-nano-1/resolve/v1.0.0/det.meta.json",
+          "sha256": "ada6b3c5de0800eb43fa81dbec714d47cd2a712a22952ef23cf38c805b27350e",
+          "size_mb": 0.01,
+          "source_type": "huggingface",
+          "note": "Detector recommended threshold metadata."
+        },
+        {
+          "file_name": "router.onnx",
+          "url": "https://huggingface.co/llamaindex/OCRia-nano-1/resolve/v1.0.0/router.onnx",
+          "sha256": "daccb2e3ce3891b7cb95037ada3861e05fd288d7678d2a1e662d9483e04dd361",
+          "size_mb": 0.16,
+          "source_type": "huggingface",
+          "note": "Script & upside-down orientation router ONNX model."
+        },
+        {
+          "file_name": "rec_latin.onnx",
+          "url": "https://huggingface.co/llamaindex/OCRia-nano-1/resolve/v1.0.0/rec_latin.onnx",
+          "sha256": "7ac8f6815b4b127f244c14f86c51f65224c82e022c1ee71f867f2be955be4da4",
+          "size_mb": 0.94,
+          "source_type": "huggingface",
+          "note": "Int8 Latin CTC text recognizer."
+        },
+        {
+          "file_name": "rec_latin.charset.json",
+          "url": "https://huggingface.co/llamaindex/OCRia-nano-1/resolve/v1.0.0/rec_latin.charset.json",
+          "sha256": "d386eea5691a4f3d9e40f48a3979cf859caf626c3ec43214c7911a713e1f4ed0",
+          "size_mb": 0.01,
+          "source_type": "huggingface",
+          "note": "Latin recognizer character set."
+        },
+        {
+          "file_name": "rec_cjk.onnx",
+          "url": "https://huggingface.co/llamaindex/OCRia-nano-1/resolve/v1.0.0/rec_cjk.onnx",
+          "sha256": "ad7154b54a549dbfead48dd49142bcc76ee168cb0cd874f6efacab543f0b9262",
+          "size_mb": 5.08,
+          "source_type": "huggingface",
+          "note": "CJK CTC text recognizer."
+        },
+        {
+          "file_name": "rec_cjk.charset.json",
+          "url": "https://huggingface.co/llamaindex/OCRia-nano-1/resolve/v1.0.0/rec_cjk.charset.json",
+          "sha256": "0e48eca81c1c0afa5a3e081fdf5fcbdc669e746e7e0a7f264e85ac76c496035b",
+          "size_mb": 0.04,
+          "source_type": "huggingface",
+          "note": "CJK recognizer character set."
+        },
+        {
+          "file_name": "rec_rtl.onnx",
+          "url": "https://huggingface.co/llamaindex/OCRia-nano-1/resolve/v1.0.0/rec_rtl.onnx",
+          "sha256": "9ccee36bb07b81ef310c6b50e707adabe8c6b92caea61105213686ea8977f4cf",
+          "size_mb": 2.84,
+          "source_type": "huggingface",
+          "note": "RTL (Arabic/Hebrew) CTC text recognizer."
+        },
+        {
+          "file_name": "rec_rtl.charset.json",
+          "url": "https://huggingface.co/llamaindex/OCRia-nano-1/resolve/v1.0.0/rec_rtl.charset.json",
+          "sha256": "8ad9b8f6c1bdc17b42a2351948e84a73c487f5bed7f783bc5e8474efad126a80",
+          "size_mb": 0.01,
+          "source_type": "huggingface",
+          "note": "RTL recognizer character set."
+        },
+        {
+          "file_name": "rec_rtl.meta.json",
+          "url": "https://huggingface.co/llamaindex/OCRia-nano-1/resolve/v1.0.0/rec_rtl.meta.json",
+          "sha256": "31fd2893cc4d48ec50b4b21a1f113f527ae9a4ac1b3ea395b0cc5969f56d46b5",
+          "size_mb": 0.01,
+          "source_type": "huggingface",
+          "note": "RTL visual-order metadata."
+        },
+        {
+          "file_name": "rec_world.onnx",
+          "url": "https://huggingface.co/llamaindex/OCRia-nano-1/resolve/v1.0.0/rec_world.onnx",
+          "sha256": "c57d01a945d741886d356bdedc636f0572d0810c6a7c2f26dbb9ce0466b92220",
+          "size_mb": 3.91,
+          "source_type": "huggingface",
+          "note": "World-script CTC text recognizer (~17 additional scripts)."
+        },
+        {
+          "file_name": "rec_world.charset.json",
+          "url": "https://huggingface.co/llamaindex/OCRia-nano-1/resolve/v1.0.0/rec_world.charset.json",
+          "sha256": "ebfd39142cec3f267eda2b81b42966ac9b0f73841a52285770f4db40a016d689",
+          "size_mb": 0.01,
+          "source_type": "huggingface",
+          "note": "World-script recognizer character set."
+        },
+        {
+          "file_name": "tablenet.onnx",
+          "url": "https://huggingface.co/llamaindex/OCRia-nano-1/resolve/v1.0.0/tablenet.onnx",
+          "sha256": "3b913866067d6e43f73a4e4c9c1eace955b7959447043cc39ea1d30e4c552a95",
+          "size_mb": 17.18,
+          "source_type": "huggingface",
+          "note": "Optional native ONNX LayoutNet model for spanning-cell table structure and 13-class semantic layout blocks."
+        }
+      ],
+      "docs_path": "docs/ocr_ocria_nano.md",
+      "license": "OCRia-nano-1 Model License (OpenRAIL-M, LlamaIndex)",
+      "citation": "LlamaIndex (2026), OCRia-nano-1 / LiteParse (huggingface.co/llamaindex/OCRia-nano-1)",
+      "tags": ["ocr", "ocria-nano", "layoutnet", "tables", "onnx", "cpu", "pdf", "video", "timestamps", "multilingual", "huggingface", "zero-shot"]
     }
   ]
 }

@@ -129,6 +129,7 @@ nav:
       - Draw Zones Quickstart (GUI): tutorials/draw_zones_quickstart.md
       - Zone Analysis Workflow: tutorials/zone_analysis_workflow.md
       - Reporting and Statistics: reporting_and_statistics.md
+      - Local OCR (OCRia-nano-1): ocr_ocria_nano.md
       - Voice, TTS & Narration Studio: voice_and_narration.md
       - Tutorial Video Studio: tutorial_video_studio.md
       - Identity Repair and Governor: identity_governor.md

@@ -125,6 +125,7 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "citations-remove",
             "citations-format",
             "memory",
+            "ocr",
             "voice",
             "tutorial-video",
             "update",
@@ -391,6 +392,10 @@ def _collect_root_command_help(
         "Match example videos to Mouse/Fly 3D simulations, generate datasets, iterate on Colab, and write reports.",
     )
     command_help.setdefault("memory", "Memory inspection and maintenance commands.")
+    command_help.setdefault(
+        "ocr",
+        "Run local CPU OCR (llamaindex/OCRia-nano-1) on images, video frames, and PDFs.",
+    )
     command_help.setdefault(
         "voice",
         "Voice synthesis, multi-scene narration, and shareable TTS voice profiles.",
@@ -3078,6 +3083,12 @@ def _dispatch_operator_commands(argv: list[str]) -> Optional[int]:
         from annolid.interfaces.memory.cli import main as memory_cli_main
 
         return int(memory_cli_main(argv[1:]))
+
+    # annolid-run ocr ...
+    if argv[0] == "ocr":
+        from annolid.services.ocr_cli import main as ocr_cli_main
+
+        return int(ocr_cli_main(argv[1:]))
 
     # annolid-run voice ...
     if argv[0] == "voice":
