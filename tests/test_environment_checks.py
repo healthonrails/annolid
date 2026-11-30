@@ -25,6 +25,7 @@ from annolid.infrastructure.environment_check import (
 )
 from scripts.check_environment import (
     check_conda_environment_manifests,
+    check_docker_manifests,
     check_pyproject_metadata,
     check_python_min_syntax,
     check_requirements_txt_sync,
@@ -47,13 +48,17 @@ def test_check_core_imports_reports_missing_modules() -> None:
     pass_item = check_core_imports(check_gui=True, importer=lambda _name: object())
     assert pass_item.status == "pass"
 
-    def _failing_importer(name: str):
-        if name == "PySide6.QtWidgets":
-            raise ModuleNotFoundError("No module named 'PySide6'")
+    def _failing_qt_importer(name: str):
+        if name in {"qtpy", "PySide6.QtWidgets"}:
+            raise ModuleNotFoundError(f"No module named '{name}'")
         return object()
 
-    fail_item = check_core_imports(check_gui=True, importer=_failing_importer)
+    headless_item = check_core_imports(check_gui=False, importer=_failing_qt_importer)
+    assert headless_item.status == "pass"
+
+    fail_item = check_core_imports(check_gui=True, importer=_failing_qt_importer)
     assert fail_item.status == "fail"
+    assert "qtpy" in fail_item.details["failures"]
     assert "PySide6.QtWidgets" in fail_item.details["failures"]
 
 
@@ -179,10 +184,15 @@ def test_check_external_tools_respects_require_ffmpeg(
         "annolid.infrastructure.environment_check.shutil.which",
         lambda _name: None,
     )
+    monkeypatch.setattr(
+        "annolid.infrastructure.docker_runtime.shutil.which",
+        lambda _name: None,
+    )
     monkeypatch.setitem(sys.modules, "imageio_ffmpeg", None)
 
     warn_item = check_external_tools(require_ffmpeg=False)
     assert warn_item.status == "warn"
+    assert warn_item.details["docker"]["available"] is False
 
     fail_item = check_external_tools(require_ffmpeg=True)
     assert fail_item.status == "fail"
@@ -219,8 +229,57 @@ def test_repo_environment_checks_pass_on_repository_root() -> None:
         "requirements_txt_sync": "pass",
         "capabilities_sync": "pass",
         "conda_environment_manifests": "pass",
+        "docker_manifests": "pass",
         "python_min_syntax": "pass",
     }
+
+
+def test_check_docker_manifests_detects_insecure_and_obsolete_patterns(
+    tmp_path: Path,
+) -> None:
+    docker_dir = tmp_path / "docker"
+    docker_dir.mkdir()
+    (docker_dir / "Dockerfile").write_text(
+        textwrap.dedent(
+            """
+            FROM pytorch/pytorch:2.4.1-cuda11.8-cudnn9-devel
+            LABEL maintainer "test"
+            RUN apt-get install -y python3-pyqt5
+            RUN echo '%sudo ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers
+            RUN git clone https://github.com/healthonrails/annolid.git
+            RUN pip install numpy==1.24.4
+            RUN rm -rf /home/u/.local/lib/python3.11/site-packages/cv2/qt/plugins/*
+            ENV LANG en-US
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".dockerignore").write_text(".git\n", encoding="utf-8")
+    (docker_dir / "compose.yaml").write_text(
+        "version: '3'\nservices: {}\n", encoding="utf-8"
+    )
+    (docker_dir / "entrypoint.sh").write_text("exec annolid\n", encoding="utf-8")
+
+    result = check_docker_manifests(tmp_path)
+    assert result.status == "fail"
+    joined = "\n".join(result.details["issues"])
+    assert "NOPASSWD:ALL" in joined
+    assert "PyQt5" in joined
+    assert "numpy==1.24.4" in joined
+    assert "PyTorch <2.5" in joined
+    assert "annolid.git" in joined
+    assert "LABEL maintainer" in joined
+    assert "ENV KEY VALUE" in joined
+    assert "Python 3.11" in joined
+    assert "non-root USER" in joined
+    assert ".venv" in joined
+    assert ".env" in joined
+    assert "**/*.pt" in joined
+    assert "**/*.pth" in joined
+    assert "**/*.onnx" in joined
+    assert "shebang" in joined
+    assert "obsolete top-level 'version'" in joined
 
 
 def test_repo_environment_checks_detect_manifest_drift(tmp_path: Path) -> None:

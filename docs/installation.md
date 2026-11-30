@@ -147,6 +147,40 @@ cd annolid
 pip install -e ".[gui]"
 ```
 
+### Docker
+
+Annolid ships a multi-target `docker/Dockerfile` and `docker/compose.yaml` built from your local repository checkout (with `.dockerignore` excluding local secrets, virtual environments, and model weights). All stages run as a non-root user without passwordless `sudo`.
+
+Build from the repository root:
+
+```bash
+# Lean desktop GUI image (default, PySide6-Essentials)
+docker build -f docker/Dockerfile -t annolid:gui .
+
+# Headless CLI image (`annolid-run` for batch processing, servers, and CI)
+docker build -f docker/Dockerfile --target headless -t annolid:headless .
+
+# NVIDIA CUDA GPU workstation image (PyTorch >=2.5 + CUDA 12.4 + tracking + GUI)
+docker build -f docker/Dockerfile --target gpu -t annolid:gpu .
+```
+
+Run workflows with Docker Compose profiles:
+
+```bash
+# Headless CLI (`annolid-run`)
+docker compose -f docker/compose.yaml --profile cli run --rm annolid-cli list-models
+
+# Linux X11 desktop GUI (revoke X11 access after closing)
+xhost +local:docker
+ANNOLID_DATA_DIR=/path/to/videos docker compose -f docker/compose.yaml --profile gui run --rm annolid-gui
+xhost -local:docker
+
+# NVIDIA CUDA GPU workstation
+ANNOLID_DATA_DIR=/path/to/videos docker compose -f docker/compose.yaml --profile gpu run --rm annolid-gpu annolid-run list-models
+```
+
+Pass `--build-arg USER_ID=$(id -u) --build-arg GROUP_ID=$(id -g)` (or set `ANNOLID_UID` / `ANNOLID_GID` for Compose) on Linux so files written inside `/workspace` match your host user ownership. For Annolid Bot's Docker-isolated shell tool, see [Sandboxed Shell](tutorials/sandboxed_shell.md).
+
 ## Optional Extras
 
 Useful extras currently defined in `pyproject.toml` include:

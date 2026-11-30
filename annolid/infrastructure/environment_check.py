@@ -28,7 +28,6 @@ CORE_IMPORT_MODULES: tuple[str, ...] = (
     "jsonschema",
     "pycocotools",
     "psutil",
-    "qtpy",
     "annolid.version",
     "annolid.main",
     "annolid.engine.cli",
@@ -38,6 +37,7 @@ CORE_IMPORT_MODULES: tuple[str, ...] = (
 )
 
 GUI_IMPORT_MODULES: tuple[str, ...] = (
+    "qtpy",
     "PySide6.QtCore",
     "PySide6.QtWidgets",
     "annolid.gui.app",
@@ -651,7 +651,9 @@ def check_gui_smoke(
 
 
 def check_external_tools(*, require_ffmpeg: bool = False) -> EnvironmentCheckItem:
-    """Probe FFmpeg availability from system PATH or `imageio-ffmpeg`."""
+    """Probe FFmpeg and optional Docker availability from the host environment."""
+    from annolid.infrastructure.docker_runtime import probe_docker_runtime
+
     system_ffmpeg = shutil.which("ffmpeg")
     bundled_ffmpeg: str | None = None
     try:
@@ -663,22 +665,30 @@ def check_external_tools(*, require_ffmpeg: bool = False) -> EnvironmentCheckIte
     except Exception:
         bundled_ffmpeg = None
 
+    docker_status = probe_docker_runtime(timeout_s=2.0)
+
     details = {
         "system_ffmpeg": system_ffmpeg,
         "imageio_ffmpeg": bundled_ffmpeg,
+        "docker": docker_status.to_dict(),
     }
+    docker_note = (
+        f"Docker {docker_status.server_version or 'daemon'} available"
+        if docker_status.available
+        else f"Docker sandbox unavailable ({docker_status.reason})"
+    )
     if system_ffmpeg or bundled_ffmpeg:
         source = "system PATH" if system_ffmpeg else "imageio-ffmpeg"
         return EnvironmentCheckItem(
             name="external_tools",
             status="pass",
-            summary=f"FFmpeg available via {source}.",
+            summary=f"FFmpeg available via {source}; {docker_note}.",
             details=details,
         )
     return EnvironmentCheckItem(
         name="external_tools",
         status="fail" if require_ffmpeg else "warn",
-        summary="FFmpeg binary not detected on PATH or via imageio-ffmpeg.",
+        summary=f"FFmpeg binary not detected on PATH or via imageio-ffmpeg; {docker_note}.",
         details=details,
     )
 

@@ -64,6 +64,7 @@ jobs:
           uv lock --check
           bash -n \
             install.sh \
+            docker/entrypoint.sh \
             scripts/release.sh \
             scripts/setup_flybody_uv.sh \
             scripts/sync_docs_to_site_root.sh \
@@ -362,3 +363,66 @@ jobs:
           DOCS_BUILD_DIR="$(mktemp -d /tmp/annolid-docs-html.XXXXXX)"
           trap 'rm -rf "${DOCS_BUILD_DIR}"' EXIT
           mkdocs build --strict --clean --config-file mkdocs.yml --site-dir "${DOCS_BUILD_DIR}"
+
+  docker:
+    name: Docker image build & smoke check
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Detect Docker-related changes
+        id: docker_changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          DOCKER_CHANGED=false
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            DOCKER_CHANGED=true
+          else
+            if [[ "${EVENT_NAME}" == "pull_request" && -n "${PR_BASE_SHA}" ]]; then
+              CHANGED_FILES=$(git diff --name-only "${PR_BASE_SHA}" "${EVENT_SHA}" || true)
+            else
+              BEFORE="${EVENT_BEFORE}"
+              if [[ -z "${BEFORE}" || "${BEFORE}" == "0000000000000000000000000000000000000000" ]]; then
+                BEFORE="HEAD~1"
+              fi
+              CHANGED_FILES=$(git diff --name-only "${BEFORE}" "${EVENT_SHA}" || true)
+            fi
+            if echo "${CHANGED_FILES}" | grep -Eq '^(docker/|\.dockerignore|pyproject\.toml|annolid/infrastructure/docker_runtime\.py|annolid/infrastructure/environment_check\.py|\.github/workflows/CI\.yml)'; then
+              DOCKER_CHANGED=true
+            fi
+          fi
+          echo "docker_changed=${DOCKER_CHANGED}" >> "$GITHUB_OUTPUT"
+
+      - name: Validate Compose config
+        if: steps.docker_changes.outputs.docker_changed == 'true'
+        run: |
+          set -euo pipefail
+          docker compose -f docker/compose.yaml --profile cli --profile gui --profile gpu config --quiet
+
+      - name: Build and smoke-test headless target
+        if: steps.docker_changes.outputs.docker_changed == 'true'
+        run: |
+          set -euo pipefail
+          docker build -f docker/Dockerfile --target headless -t annolid:ci-headless .
+          test "$(docker run --rm --entrypoint id annolid:ci-headless -un)" = "annolid"
+          docker run --rm annolid:ci-headless list-models >/dev/null
+          docker run --rm annolid:ci-headless runtime check --no-gui --json
+
+      - name: Build and smoke-test lean GUI target
+        if: steps.docker_changes.outputs.docker_changed == 'true'
+        run: |
+          set -euo pipefail
+          docker build -f docker/Dockerfile -t annolid:ci-gui .
+          test "$(docker run --rm annolid:ci-gui id -un)" = "annolid"
+          docker run --rm annolid:ci-gui --version
+          docker run --rm -e QT_QPA_PLATFORM=offscreen -e ANNOLID_DISABLE_BOT_AUTOSTART=1 \
+            annolid:ci-gui annolid-run runtime check --expect-lean --gui-smoke --json

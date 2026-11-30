@@ -1,0 +1,85 @@
+# Docker Compose profiles for Annolid workflows.
+#
+# Examples (run from the repository root):
+#   Headless CLI:
+#     docker compose -f docker/compose.yaml --profile cli run --rm annolid-cli list-models
+#
+#   Linux X11 desktop GUI:
+#     xhost +local:docker
+#     ANNOLID_DATA_DIR=/path/to/videos docker compose -f docker/compose.yaml --profile gui run --rm annolid-gui
+#     xhost -local:docker
+#
+#   NVIDIA CUDA GPU workstation:
+#     ANNOLID_DATA_DIR=/path/to/videos docker compose -f docker/compose.yaml --profile gpu run --rm annolid-gpu annolid-run list-models
+
+services:
+  annolid-cli:
+    profiles: ["cli"]
+    image: annolid:headless
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: headless
+      args:
+        USER_ID: ${ANNOLID_UID:-1000}
+        GROUP_ID: ${ANNOLID_GID:-1000}
+    working_dir: /workspace
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ${ANNOLID_DATA_DIR:-..}:/workspace
+      - annolid-home:/home/annolid/.annolid
+
+  annolid-gui:
+    profiles: ["gui"]
+    image: annolid:gui
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: gui
+      args:
+        USER_ID: ${ANNOLID_UID:-1000}
+        GROUP_ID: ${ANNOLID_GID:-1000}
+    working_dir: /workspace
+    shm_size: "2gb"
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DISPLAY: ${DISPLAY:-:0}
+      QT_X11_NO_MITSHM: "1"
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - ${ANNOLID_DATA_DIR:-..}:/workspace
+      - annolid-home:/home/annolid/.annolid
+
+  annolid-gpu:
+    profiles: ["gpu"]
+    image: annolid:gpu
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: gpu
+      args:
+        USER_ID: ${ANNOLID_UID:-1000}
+        GROUP_ID: ${ANNOLID_GID:-1000}
+    working_dir: /workspace
+    shm_size: "4gb"
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DISPLAY: ${DISPLAY:-:0}
+      QT_X11_NO_MITSHM: "1"
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - ${ANNOLID_DATA_DIR:-..}:/workspace
+      - annolid-home:/home/annolid/.annolid
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  annolid-home:

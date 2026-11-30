@@ -726,6 +726,128 @@ def check_python_min_syntax(repo_root: Path) -> EnvironmentCheckItem:
     )
 
 
+def check_docker_manifests(repo_root: Path) -> EnvironmentCheckItem:
+    """Validate Docker build manifests for security hygiene and dependency alignment."""
+    dockerfile_path = repo_root / "docker" / "Dockerfile"
+    dockerignore_path = repo_root / ".dockerignore"
+    compose_path = repo_root / "docker" / "compose.yaml"
+    entrypoint_path = repo_root / "docker" / "entrypoint.sh"
+    issues: list[str] = []
+
+    if not dockerfile_path.is_file():
+        issues.append("Missing docker/Dockerfile.")
+    else:
+        content = dockerfile_path.read_text(encoding="utf-8")
+        if "NOPASSWD:ALL" in content:
+            issues.append(
+                "docker/Dockerfile must not grant passwordless sudo (NOPASSWD:ALL)."
+            )
+        if re.search(r"\bpython3-pyqt5\b|\bpyqt5\b", content, re.IGNORECASE):
+            issues.append(
+                "docker/Dockerfile references legacy PyQt5 instead of PySide6 (`annolid[gui]`)."
+            )
+        if "numpy==1.24.4" in content:
+            issues.append(
+                "docker/Dockerfile contains obsolete exact pin 'numpy==1.24.4'."
+            )
+        if re.search(r"pytorch/pytorch:2\.[0-4]\.", content):
+            issues.append(
+                "docker/Dockerfile references PyTorch <2.5 which undercuts pyproject.toml (torch>=2.5.0)."
+            )
+        if re.search(r"git\s+clone\b[^\n]*annolid\.git", content):
+            issues.append(
+                "docker/Dockerfile clones annolid.git instead of building from local COPY context."
+            )
+        if re.search(r"^\s*LABEL\s+maintainer\s+", content, re.MULTILINE):
+            issues.append(
+                "docker/Dockerfile uses deprecated `LABEL maintainer` instead of OCI image labels."
+            )
+        if re.search(r"^\s*ENV\s+LANG\s+[^\n=]+$", content, re.MULTILINE):
+            issues.append(
+                "docker/Dockerfile uses legacy `ENV KEY VALUE` syntax instead of `ENV KEY=VALUE`."
+            )
+        if "/lib/python3.11/site-packages/cv2/qt/plugins" in content:
+            issues.append(
+                "docker/Dockerfile hardcodes a Python 3.11 site-packages path for cv2 Qt plugins."
+            )
+        user_lines = re.findall(r"^\s*USER\s+(\S+)", content, re.MULTILINE)
+        if not user_lines or all(u.lower() in {"root", "0"} for u in user_lines):
+            issues.append("docker/Dockerfile must switch to a non-root USER.")
+
+    if not dockerignore_path.is_file():
+        issues.append("Missing repository-root .dockerignore.")
+    else:
+        ignore_entries = {
+            line.strip()
+            for line in dockerignore_path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        }
+        for required_entry in (
+            ".git",
+            ".venv",
+            ".env",
+            "**/*.pt",
+            "**/*.pth",
+            "**/*.onnx",
+        ):
+            if required_entry not in ignore_entries:
+                issues.append(
+                    f".dockerignore should exclude {required_entry!r} from build contexts."
+                )
+
+    if not entrypoint_path.is_file():
+        issues.append("Missing docker/entrypoint.sh.")
+    else:
+        first_line = entrypoint_path.read_text(encoding="utf-8").splitlines()[:1]
+        if not first_line or not first_line[0].startswith("#!"):
+            issues.append("docker/entrypoint.sh must begin with a shebang line.")
+
+    if not compose_path.is_file():
+        issues.append("Missing docker/compose.yaml.")
+    else:
+        try:
+            import yaml
+
+            compose_data = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+            if not isinstance(compose_data, dict) or not isinstance(
+                compose_data.get("services"), dict
+            ):
+                issues.append(
+                    "docker/compose.yaml must define a top-level 'services' mapping."
+                )
+            elif "version" in compose_data:
+                issues.append(
+                    "docker/compose.yaml should omit the obsolete top-level 'version' key."
+                )
+        except ImportError:
+            issues.append("PyYAML is required to validate docker/compose.yaml.")
+        except Exception as exc:
+            issues.append(f"docker/compose.yaml: invalid YAML ({exc})")
+
+    details = {
+        "files": [
+            "docker/Dockerfile",
+            ".dockerignore",
+            "docker/compose.yaml",
+            "docker/entrypoint.sh",
+        ],
+        "issues": issues,
+    }
+    if issues:
+        return EnvironmentCheckItem(
+            name="docker_manifests",
+            status="fail",
+            summary=f"Docker manifest check found {len(issues)} issue(s).",
+            details=details,
+        )
+    return EnvironmentCheckItem(
+        name="docker_manifests",
+        status="pass",
+        summary="Validated Docker build manifests (Dockerfile, .dockerignore, compose.yaml, entrypoint.sh).",
+        details=details,
+    )
+
+
 def run_repo_environment_checks(repo_root: Path) -> EnvironmentCheckReport:
     """Run all static repository environment manifest checks."""
     checks = (
@@ -733,6 +855,7 @@ def run_repo_environment_checks(repo_root: Path) -> EnvironmentCheckReport:
         check_requirements_txt_sync(repo_root),
         check_capabilities_sync(repo_root),
         check_conda_environment_manifests(repo_root),
+        check_docker_manifests(repo_root),
         check_python_min_syntax(repo_root),
     )
     ok = all(item.status != "fail" for item in checks)

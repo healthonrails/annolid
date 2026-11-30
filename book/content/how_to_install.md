@@ -91,13 +91,25 @@ annolid-run runtime install --profile workstation --wheelhouse ./annolid-wheelho
 ```
 :::
 
-:::{tab-item} Docker (Linux X11)
+:::{tab-item} Docker (CLI / Linux X11 / GPU)
 ```bash
-cd annolid/docker
-docker build -t annolid .
+# Run from the repository root
+docker build -f docker/Dockerfile --target headless -t annolid:headless .
+docker run --rm -v "$PWD:/workspace" annolid:headless list-models
+
+# Linux X11 desktop GUI (revoke X11 access when done)
+docker build -f docker/Dockerfile -t annolid:gui .
 xhost +local:docker
-docker run -it -v /tmp/.X11-unix:/tmp/.X11-unix/ -e DISPLAY=$DISPLAY annolid
+docker run --rm -it --shm-size=2g \
+  --security-opt no-new-privileges:true \
+  -v /tmp/.X11-unix:/tmp/.X11-unix:rw \
+  -v "$PWD:/workspace" \
+  -e DISPLAY="$DISPLAY" \
+  annolid:gui
+xhost -local:docker
 ```
+
+For Compose profiles (`cli`, `gui`, `gpu`), see `docker/compose.yaml`.
 :::
 
 ::::
