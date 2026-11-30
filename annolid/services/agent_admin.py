@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Optional
 
+from annolid.utils.atomic_io import atomic_write_private_json
+
 
 def _mode_octal(path: Path) -> Optional[str]:
     try:
@@ -279,7 +281,6 @@ def set_agent_secret(
     resolved_config = (
         Path(config_path).expanduser() if config_path else get_config_path()
     )
-    resolved_config.parent.mkdir(parents=True, exist_ok=True)
     raw_payload = read_raw_agent_config(resolved_config)
     target_path = str(path or "").strip()
     if not target_path:
@@ -297,7 +298,7 @@ def set_agent_secret(
         save_secret_store(secrets, store_path)
         ref = SecretRefConfig(source="local", name=local_name)
         next_payload = apply_secret_ref(raw_payload, path=target_path, ref=ref)
-    resolved_config.write_text(json.dumps(next_payload, indent=2), encoding="utf-8")
+    atomic_write_private_json(resolved_config, next_payload, indent=2)
     return {
         "updated": True,
         "config_path": str(resolved_config),
@@ -315,6 +316,7 @@ def remove_agent_secret(
     from annolid.core.agent.config import get_config_path
     from annolid.core.agent.config.secrets import (
         SecretsConfig,
+        canonical_secret_path,
         get_secret_store_path,
         load_secret_store,
         read_raw_agent_config,
@@ -329,8 +331,14 @@ def remove_agent_secret(
     secrets = SecretsConfig.from_dict(raw_payload.get("secrets"))
     target_path = str(path or "").strip()
     ref = secrets.refs.get(target_path)
+    if ref is None:
+        target_canonical = canonical_secret_path(target_path)
+        for existing_path, candidate_ref in secrets.refs.items():
+            if canonical_secret_path(existing_path) == target_canonical:
+                ref = candidate_ref
+                break
     next_payload = remove_secret_ref(raw_payload, path=target_path)
-    resolved_config.write_text(json.dumps(next_payload, indent=2), encoding="utf-8")
+    atomic_write_private_json(resolved_config, next_payload, indent=2)
     deleted_local_value = False
     if bool(delete_local_value) and ref and ref.source == "local" and ref.name:
         store_path = get_secret_store_path()
@@ -355,6 +363,7 @@ def migrate_agent_secrets(
         SecretRefConfig,
         SecretsConfig,
         apply_secret_ref,
+        canonical_secret_path,
         get_secret_store_path,
         load_secret_store,
         read_raw_agent_config,
@@ -367,10 +376,15 @@ def migrate_agent_secrets(
     raw_payload = read_raw_agent_config(resolved_config)
     secrets_cfg = SecretsConfig.from_dict(raw_payload.get("secrets"))
     existing_refs = secrets_cfg.refs
+    existing_canonical_refs = {
+        canonical_secret_path(ref_path) for ref_path in existing_refs
+    }
     plaintext_paths = [
         path
         for path in _find_agent_config_plaintext_secret_paths(raw_payload)
-        if path != "secrets" and path not in existing_refs
+        if path != "secrets"
+        and path not in existing_refs
+        and canonical_secret_path(path) not in existing_canonical_refs
     ]
     payload = {
         "config_path": str(resolved_config),
@@ -403,7 +417,7 @@ def migrate_agent_secrets(
         )
         payload["migrated"].append({"path": path, "local_key": local_name})
     save_secret_store(store, store_path)
-    resolved_config.write_text(json.dumps(next_payload, indent=2), encoding="utf-8")
+    atomic_write_private_json(resolved_config, next_payload, indent=2)
     return payload, 0
 
 

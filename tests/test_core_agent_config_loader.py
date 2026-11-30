@@ -346,3 +346,134 @@ def test_agent_config_saves_local_secret_refs_without_plaintext(tmp_path: Path) 
         persisted["secrets"]["refs"]["tools.whatsapp.access_token"]["name"]
         == "tools.whatsapp.access_token"
     )
+
+
+def test_secret_refs_scrub_and_resolve_across_camel_and_snake_paths(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from annolid.core.agent.config.secrets import (
+        apply_secret_ref,
+        inspect_secret_posture,
+        remove_secret_ref,
+        save_secret_store,
+    )
+    from annolid.infrastructure.agent_config import (
+        load_agent_config,
+        save_agent_config,
+    )
+    from annolid.services.agent_admin import (
+        migrate_agent_secrets,
+        remove_agent_secret,
+        set_agent_secret,
+    )
+
+    # 1. snake_case ref against camelCase raw payload clears plaintext in place.
+    raw_camel = {
+        "tools": {
+            "zulip": {
+                "enabled": True,
+                "serverUrl": "https://zulip.example.com",
+                "user": "bot@example.com",
+                "apiKey": "leaked-plain",
+            }
+        }
+    }
+    updated = apply_secret_ref(
+        raw_camel,
+        path="tools.zulip.api_key",
+        ref=SecretRefConfig(source="env", name="ZULIP_API_KEY"),
+    )
+    assert updated["tools"]["zulip"]["apiKey"] == ""
+    assert "api_key" not in updated["tools"]["zulip"]
+
+    # 2. Posture recognizes camelCase plaintext shadowed by snake_case ref.
+    posture = inspect_secret_posture(
+        raw_camel,
+        {"tools.zulip.api_key": SecretRefConfig(source="env", name="ZULIP_API_KEY")},
+        environ={"ZULIP_API_KEY": "resolved-secret"},
+    )
+    assert posture["plaintext_paths"] == []
+    assert posture["shadowed_plaintext_paths"] == ["tools.zulip.apiKey"]
+
+    # 3. camelCase ref (e.g. written by agent-secrets-migrate) resolves on load
+    #    and is scrubbed on save_config without leaking plaintext.
+    cfg_path = tmp_path / "config.json"
+    store_path = tmp_path / "agent_secrets.json"
+    save_secret_store({"tools.zulip.apiKey": "stored-zulip-secret"}, store_path)
+    monkeypatch.setattr(
+        "annolid.core.agent.config.secrets.get_secret_store_path",
+        lambda: store_path,
+    )
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "tools": {
+                    "zulip": {
+                        "enabled": True,
+                        "serverUrl": "https://zulip.example.com",
+                        "user": "bot@example.com",
+                        "apiKey": "",
+                    }
+                },
+                "secrets": {
+                    "refs": {
+                        "tools.zulip.apiKey": {
+                            "source": "local",
+                            "name": "tools.zulip.apiKey",
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_agent_config(cfg_path)
+    assert loaded.tools.zulip.api_key == "stored-zulip-secret"
+    save_agent_config(loaded, cfg_path)
+    persisted = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert persisted["tools"]["zulip"]["apiKey"] == ""
+    assert (cfg_path.stat().st_mode & 0o777) == 0o600
+
+    # 4. remove_secret_ref matches across snake_case / camelCase.
+    stripped = remove_secret_ref(persisted, path="tools.zulip.api_key")
+    assert "secrets" not in stripped
+
+    # 5. agent_admin secret commands write config.json atomically with 0o600 mode.
+    admin_cfg = tmp_path / "admin" / "config.json"
+    set_agent_secret(
+        path="tools.zulip.api_key",
+        env="ZULIP_API_KEY",
+        config_path=admin_cfg,
+    )
+    assert (admin_cfg.stat().st_mode & 0o777) == 0o600
+    assert (admin_cfg.parent.stat().st_mode & 0o777) == 0o700
+    remove_agent_secret(path="tools.zulip.apiKey", config_path=admin_cfg)
+    assert (admin_cfg.stat().st_mode & 0o777) == 0o600
+
+    admin_cfg.write_text(
+        json.dumps({"tools": {"zulip": {"apiKey": "plain-again"}}}),
+        encoding="utf-8",
+    )
+    admin_cfg.chmod(0o644)
+    _, rc = migrate_agent_secrets(config_path=admin_cfg, apply=True)
+    assert rc == 0
+    assert (admin_cfg.stat().st_mode & 0o777) == 0o600
+
+
+def test_load_config_custom_path_does_not_require_home_secret_store(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def _deny_home_store() -> Path:
+        raise PermissionError("home dir is read-only")
+
+    monkeypatch.setattr(
+        "annolid.core.agent.config.secrets.get_secret_store_path",
+        _deny_home_store,
+    )
+    cfg_path = tmp_path / "custom_config.json"
+    cfg_path.write_text(
+        json.dumps({"tools": {"exec": {"timeout": 19}}}),
+        encoding="utf-8",
+    )
+    loaded = load_config(cfg_path)
+    assert loaded.tools.exec.timeout == 19

@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from copy import deepcopy
 from datetime import datetime, timezone
 import importlib.util
 from pathlib import Path
-import tempfile
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from annolid.utils.atomic_io import atomic_write_private_text
 from annolid.utils.llm_provider_catalog import (
     extract_ollama_model_names,
     get_provider_presets,
@@ -593,11 +594,13 @@ def _parse_dotenv_file(path: Path) -> Dict[str, str]:
         if not env_name:
             continue
         parsed = str(value).strip()
-        if (
-            parsed.startswith(("'", '"'))
-            and parsed.endswith(("'", '"'))
-            and len(parsed) >= 2
-        ):
+        if len(parsed) >= 2 and parsed[0] == '"' and parsed[-1] == '"':
+            try:
+                decoded = json.loads(parsed)
+                parsed = decoded if isinstance(decoded, str) else parsed[1:-1]
+            except json.JSONDecodeError:
+                parsed = parsed[1:-1]
+        elif len(parsed) >= 2 and parsed[0] == "'" and parsed[-1] == "'":
             parsed = parsed[1:-1]
         out[env_name] = parsed
     return out
@@ -673,36 +676,13 @@ def _format_dotenv_value(value: str) -> str:
 
 def _atomic_write_private_text(path: Path, text: str) -> None:
     """Atomically write UTF-8 text to `path` with mode 0o600 before replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _secure_path_permissions(path.parent, _SETTINGS_DIR_MODE)
-    tmp_path: Optional[Path] = None
-    try:
-        fd, raw_tmp = tempfile.mkstemp(
-            dir=str(path.parent),
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-        )
-        tmp_path = Path(raw_tmp)
-        try:
-            os.chmod(tmp_path, _SETTINGS_FILE_MODE)
-        except OSError:
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_path, path)
-        tmp_path = None
-        _secure_path_permissions(path, _SETTINGS_FILE_MODE)
-    finally:
-        if tmp_path is not None and tmp_path.exists():
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    atomic_write_private_text(
+        path,
+        text,
+        encoding="utf-8",
+        file_mode=_SETTINGS_FILE_MODE,
+        dir_mode=_SETTINGS_DIR_MODE,
+    )
 
 
 def global_env_path() -> Path:
@@ -1008,6 +988,8 @@ def resolve_agent_runtime_config(profile: Optional[str] = None) -> AgentRuntimeC
     profile_cfg = dict((settings.get("profiles") or {}).get(profile or "", {}) or {})
 
     def _as_int(value: Any, fallback: int, minimum: int) -> int:
+        if isinstance(value, bool):
+            return max(minimum, fallback)
         try:
             parsed = int(value)
         except (TypeError, ValueError):
@@ -1015,9 +997,13 @@ def resolve_agent_runtime_config(profile: Optional[str] = None) -> AgentRuntimeC
         return max(minimum, parsed)
 
     def _as_float(value: Any, fallback: float, minimum: float, maximum: float) -> float:
+        if isinstance(value, bool):
+            return min(maximum, max(minimum, fallback))
         try:
             parsed = float(value)
         except (TypeError, ValueError):
+            parsed = fallback
+        if not math.isfinite(parsed):
             parsed = fallback
         return min(maximum, max(minimum, parsed))
 

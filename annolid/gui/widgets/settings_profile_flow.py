@@ -156,9 +156,9 @@ def _apply_advanced_parameters(window, profile: SettingsProfile) -> None:
     sam3_runtime = payload.get("sam3_runtime")
     if isinstance(sam3_runtime, dict):
         window._config.setdefault("sam3", {}).update(sam3_runtime)
-        _persist_qsettings(window, "sam3d", sam3_runtime)
+        _persist_qsettings(window, "sam3", sam3_runtime)
         try:
-            _persist_qsettings(window, "sam3d_json", json.dumps(sam3_runtime))
+            _persist_qsettings(window, "sam3_json", json.dumps(sam3_runtime))
         except Exception:
             pass
 

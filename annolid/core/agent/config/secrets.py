@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional
 
+from annolid.utils.atomic_io import atomic_write_private_json
+
 SENSITIVE_LEAF_KEYS = frozenset(
     {
         "access_token",
@@ -117,40 +119,12 @@ def save_secret_store(
         if store_path is not None
         else get_secret_store_path()
     )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
     payload = {
         str(key): str(value)
         for key, value in sorted(secrets.items())
         if str(key or "").strip() and str(value or "")
     }
-    import tempfile
-
-    tmp_path: Path | None = None
-    try:
-        fd, raw_tmp = tempfile.mkstemp(
-            dir=str(path.parent),
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-        )
-        tmp_path = Path(raw_tmp)
-        try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(payload, indent=2))
-        os.replace(tmp_path, path)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-    finally:
-        if tmp_path is not None and tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+    atomic_write_private_json(path, payload, indent=2)
     return path
 
 
@@ -181,14 +155,59 @@ def iter_sensitive_config_values(
                 yield from iter_sensitive_config_values(value, path)
 
 
+def _segment_to_snake(segment: str) -> str:
+    text = str(segment or "").strip()
+    if not text:
+        return ""
+    out: list[str] = []
+    for i, ch in enumerate(text):
+        if ch.isupper() and i > 0 and text[i - 1] != "_":
+            out.append("_")
+        out.append(ch.lower())
+    return "".join(out)
+
+
+def canonical_secret_path(path: str) -> str:
+    """Normalize a dot-delimited config path to snake_case segments for matching."""
+    return ".".join(
+        _segment_to_snake(part) for part in str(path or "").split(".") if part
+    )
+
+
+def _find_matching_key(mapping: Mapping[str, Any], segment: str) -> Optional[str]:
+    if segment in mapping:
+        return segment
+    target = _segment_to_snake(segment)
+    if not target:
+        return None
+    for existing in mapping:
+        if _segment_to_snake(str(existing)) == target:
+            return str(existing)
+    return None
+
+
+def _matching_keys(mapping: Mapping[str, Any], segment: str) -> list[str]:
+    target = _segment_to_snake(segment)
+    if not target:
+        return [segment] if segment in mapping else []
+    return [
+        str(existing)
+        for existing in mapping
+        if str(existing) == segment or _segment_to_snake(str(existing)) == target
+    ]
+
+
 def _get_path(data: Mapping[str, Any], path: str) -> Any:
     current: Any = data
     for part in str(path or "").split("."):
         if not part:
             return None
-        if not isinstance(current, Mapping) or part not in current:
+        if not isinstance(current, Mapping):
             return None
-        current = current[part]
+        key = _find_matching_key(current, part)
+        if key is None:
+            return None
+        current = current[key]
     return current
 
 
@@ -198,12 +217,19 @@ def _set_path(data: Dict[str, Any], path: str, value: Any) -> bool:
         return False
     current: Dict[str, Any] = data
     for part in parts[:-1]:
-        next_value = current.get(part)
+        key = _find_matching_key(current, part) or part
+        next_value = current.get(key)
         if not isinstance(next_value, dict):
             next_value = {}
-            current[part] = next_value
+            current[key] = next_value
         current = next_value
-    current[parts[-1]] = value
+    leaf = parts[-1]
+    matches = _matching_keys(current, leaf)
+    if matches:
+        for matched_key in matches:
+            current[matched_key] = value
+    else:
+        current[leaf] = value
     return True
 
 
@@ -282,11 +308,12 @@ def inspect_secret_posture(
     secret_store = dict(store or {})
     plaintext_paths: list[str] = []
     shadowed_plaintext_paths: list[str] = []
+    canonical_refs = {canonical_secret_path(ref_path) for ref_path in refs}
     for path, value in iter_sensitive_config_values(raw_payload):
         text = str(value or "").strip()
         if not text:
             continue
-        if path in refs:
+        if path in refs or canonical_secret_path(path) in canonical_refs:
             shadowed_plaintext_paths.append(path)
         else:
             plaintext_paths.append(path)
@@ -349,7 +376,13 @@ def remove_secret_ref(
     if isinstance(secrets_payload, dict):
         refs_payload = secrets_payload.get("refs")
         if isinstance(refs_payload, dict):
-            refs_payload.pop(path, None)
+            if path in refs_payload:
+                refs_payload.pop(path, None)
+            else:
+                target_canonical = canonical_secret_path(path)
+                for existing_key in list(refs_payload):
+                    if canonical_secret_path(str(existing_key)) == target_canonical:
+                        refs_payload.pop(existing_key, None)
             if not refs_payload:
                 secrets_payload.pop("refs", None)
         if not secrets_payload:

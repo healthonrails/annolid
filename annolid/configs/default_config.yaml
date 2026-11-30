@@ -96,7 +96,7 @@ canvas:
 sam:
   weights: vit_b # vit_h, vit_l or vit_b
   maxside: 1280 # will downsize the image during inference to the maxsize.
-  approxpoly_epsilon: 1 # adjust the poylgon simplification algorithm. The large the less vertices.
+  approxpoly_epsilon: 1 # adjust the polygon simplification algorithm. Larger values produce fewer vertices.
   device: "cuda" # "cuda" or "cpu"
 
 # SAM3 defaults (video + agent seeded)

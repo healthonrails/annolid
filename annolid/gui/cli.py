@@ -1,5 +1,4 @@
 import argparse
-import os
 import sys
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
@@ -67,10 +66,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _load_items_from_source(raw_value: str) -> List[str]:
     """Interpret a flag/label source as newline separated file or comma list."""
-    if os.path.isfile(raw_value):
-        with open(raw_value, "r", encoding="utf-8") as file_obj:
-            return [line.strip() for line in file_obj if line.strip()]
-    return [item.strip() for item in raw_value.split(",") if item.strip()]
+    candidate = Path(str(raw_value or "")).expanduser()
+    try:
+        if candidate.is_file():
+            with open(candidate, "r", encoding="utf-8") as file_obj:
+                return [line.strip() for line in file_obj if line.strip()]
+    except OSError:
+        pass
+    return [item.strip() for item in str(raw_value or "").split(",") if item.strip()]
 
 
 def _normalize_cli_collections(namespace: argparse.Namespace) -> None:
@@ -78,12 +81,7 @@ def _normalize_cli_collections(namespace: argparse.Namespace) -> None:
     if hasattr(namespace, "flags"):
         namespace.flags = _load_items_from_source(namespace.flags)
     if hasattr(namespace, "labels"):
-        source = namespace.labels
-        if Path(source).is_file():
-            with open(source, "r", encoding="utf-8") as file_obj:
-                namespace.labels = [line.strip() for line in file_obj if line.strip()]
-        else:
-            namespace.labels = [item for item in source.split(",") if item]
+        namespace.labels = _load_items_from_source(namespace.labels)
 
 
 def _sanitize_argv(argv: Optional[Sequence[str]]) -> Optional[List[str]]:

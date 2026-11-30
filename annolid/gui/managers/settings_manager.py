@@ -243,6 +243,30 @@ class SettingsManager:
             "show_dock": self.get_setting("timeline/show_dock", False, bool),
         }
 
+    @staticmethod
+    def _encode_setting_value(value: Any) -> Any:
+        """Encode Qt geometry types into lossless JSON-friendly structures."""
+        if isinstance(value, QtCore.QPoint):
+            return {"__qt_type__": "QPoint", "x": int(value.x()), "y": int(value.y())}
+        if isinstance(value, QtCore.QSize):
+            return {
+                "__qt_type__": "QSize",
+                "width": int(value.width()),
+                "height": int(value.height()),
+            }
+        return value
+
+    @staticmethod
+    def _decode_setting_value(value: Any) -> Any:
+        """Restore tagged Qt geometry structures produced by ``export_settings``."""
+        if isinstance(value, dict):
+            qt_type = value.get("__qt_type__")
+            if qt_type == "QPoint" and "x" in value and "y" in value:
+                return QtCore.QPoint(int(value["x"]), int(value["y"]))
+            if qt_type == "QSize" and "width" in value and "height" in value:
+                return QtCore.QSize(int(value["width"]), int(value["height"]))
+        return value
+
     def export_settings(self, file_path: str) -> bool:
         """
         Export settings to a JSON file.
@@ -256,7 +280,9 @@ class SettingsManager:
         try:
             settings_dict = {}
             for key in self._qt_settings.allKeys():
-                settings_dict[key] = self._qt_settings.value(key)
+                settings_dict[key] = self._encode_setting_value(
+                    self._qt_settings.value(key)
+                )
 
             atomic_write_json(
                 file_path,
@@ -282,11 +308,17 @@ class SettingsManager:
             True if successful, False otherwise
         """
         try:
-            with open(file_path, "r") as f:
+            with open(file_path, "r", encoding="utf-8") as f:
                 settings_dict = json.load(f)
 
+            if not isinstance(settings_dict, dict):
+                raise ValueError(
+                    f"Expected JSON object in '{file_path}', got {type(settings_dict).__name__}"
+                )
+
             for key, value in settings_dict.items():
-                self.set_setting(key, value)
+                self._qt_settings.setValue(str(key), self._decode_setting_value(value))
+            self._qt_settings.sync()
 
             return True
         except Exception as e:

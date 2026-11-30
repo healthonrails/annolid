@@ -16,12 +16,12 @@ def get_agent_config_path() -> Path:
     return _get_config_path()
 
 
-def load_agent_config() -> Any:
-    return _load_config()
+def load_agent_config(config_path: Path | None = None) -> Any:
+    return _load_config(config_path)
 
 
-def save_agent_config(config: Any) -> None:
-    _save_config(config)
+def save_agent_config(config: Any, config_path: Path | None = None) -> None:
+    _save_config(config, config_path)
 
 
 __all__ = [

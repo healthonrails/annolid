@@ -105,6 +105,8 @@ def test_apply_optical_flow_profile(monkeypatch, tmp_path) -> None:
 def test_apply_advanced_profile_updates_tracker_and_sam3(monkeypatch, tmp_path) -> None:
     _ensure_qapp()
     window = _DummyWindow(str(tmp_path / "advanced.ini"))
+    window.settings.setValue("sam3d", {"repo_path": "/keep/sam3d"})
+    window.settings.setValue("sam3d_json", '{"repo_path": "/keep/sam3d"}')
     profile = SettingsProfile(
         name="Advanced profile",
         workflow="advanced_parameters",
@@ -141,6 +143,11 @@ def test_apply_advanced_profile_updates_tracker_and_sam3(monkeypatch, tmp_path) 
     assert bool(window._config["sam3"]["compile"]) is True
     assert float(window._config["sam3"]["boundary_mask_match_iou_threshold"]) == 0.4
     assert window.optical_flow_manager.compute is True
+    # Applying SAM3 runtime settings must not clobber SAM 3D QSettings keys.
+    assert window.settings.value("sam3d_json") == '{"repo_path": "/keep/sam3d"}'
+    assert '"boundary_mask_match_iou_threshold": 0.4' in str(
+        window.settings.value("sam3_json")
+    )
 
 
 def test_save_current_profile_for_patch_similarity(monkeypatch, tmp_path) -> None:

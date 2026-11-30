@@ -1,8 +1,10 @@
+import os
 import os.path as osp
-import shutil
+from pathlib import Path
 
 import yaml
 
+from annolid.utils.atomic_io import atomic_write_text
 from annolid.utils.logger import logger
 
 
@@ -202,18 +204,19 @@ def _migrate_conflicting_shortcuts(config, config_from_args=None):
 # -----------------------------------------------------------------------------
 
 
-def get_default_config():
+def get_default_config(*, save_user_config: bool = True):
     config_file = osp.join(here, "default_config.yaml")
-    with open(config_file) as f:
-        config = yaml.safe_load(f)
+    default_text = Path(config_file).read_text(encoding="utf-8")
+    config = yaml.safe_load(default_text) or {}
 
-    # save default config to ~/.labelmerc
-    user_config_file = osp.join(osp.expanduser("~"), ".labelmerc")
-    if not osp.exists(user_config_file):
-        try:
-            shutil.copy(config_file, user_config_file)
-        except Exception:
-            logger.warning("Failed to save config: {}".format(user_config_file))
+    if save_user_config:
+        # Save default config to ~/.labelmerc atomically on first run.
+        user_config_file = osp.join(osp.expanduser("~"), ".labelmerc")
+        if not osp.exists(user_config_file):
+            try:
+                atomic_write_text(user_config_file, default_text, encoding="utf-8")
+            except Exception:
+                logger.warning("Failed to save config: {}".format(user_config_file))
 
     return config
 
@@ -227,10 +230,97 @@ def validate_config_item(key, value):
         raise ValueError(
             "Unexpected value for config key 'shape_color': {}".format(value)
         )
-    if key == "labels" and value is not None and len(value) != len(set(value)):
+    if key == "labels" and value is not None:
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(
+                "Expected list of labels for config key 'labels': {}".format(value)
+            )
+        try:
+            has_duplicates = len(value) != len(set(value))
+        except TypeError as exc:
+            raise ValueError(
+                "Invalid unhashable entries for config key 'labels': {}".format(value)
+            ) from exc
+        if has_duplicates:
+            raise ValueError(
+                "Duplicates are detected for config key 'labels': {}".format(value)
+            )
+
+
+def _load_yaml_config_source(config_file_or_yaml):
+    """Load a YAML mapping from a file path, PathLike, or inline YAML string."""
+    if isinstance(config_file_or_yaml, dict):
+        return config_file_or_yaml
+
+    if isinstance(config_file_or_yaml, os.PathLike):
+        cfg_path = Path(config_file_or_yaml).expanduser()
+        logger.info("Loading config file from: {}".format(cfg_path))
+        loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        if loaded is None:
+            return {}
+        if not isinstance(loaded, dict):
+            raise ValueError(
+                "Expected mapping in config file '{}', got {}".format(
+                    cfg_path, type(loaded).__name__
+                )
+            )
+        return loaded
+
+    if isinstance(config_file_or_yaml, str):
+        candidate_text = config_file_or_yaml.strip()
+        if not candidate_text:
+            return {}
+        if "\n" not in config_file_or_yaml:
+            candidate_path = Path(config_file_or_yaml).expanduser()
+            try:
+                if candidate_path.is_file():
+                    logger.info("Loading config file from: {}".format(candidate_path))
+                    loaded = yaml.safe_load(candidate_path.read_text(encoding="utf-8"))
+                    if loaded is None:
+                        return {}
+                    if not isinstance(loaded, dict):
+                        raise ValueError(
+                            "Expected mapping in config file '{}', got {}".format(
+                                candidate_path, type(loaded).__name__
+                            )
+                        )
+                    return loaded
+            except OSError:
+                pass
+
+        parsed = yaml.safe_load(config_file_or_yaml)
+        if parsed is None:
+            return {}
+        if isinstance(parsed, dict):
+            return parsed
+        if isinstance(parsed, str):
+            cfg_path = Path(parsed).expanduser()
+            logger.info("Loading config file from: {}".format(cfg_path))
+            with open(cfg_path, encoding="utf-8") as f:
+                loaded = yaml.safe_load(f)
+            if loaded is None:
+                return {}
+            if not isinstance(loaded, dict):
+                raise ValueError(
+                    "Expected mapping in config file '{}', got {}".format(
+                        cfg_path, type(loaded).__name__
+                    )
+                )
+            return loaded
         raise ValueError(
-            "Duplicates are detected for config key 'labels': {}".format(value)
+            "Expected YAML mapping or config path, got {}".format(type(parsed).__name__)
         )
+
+    parsed = yaml.safe_load(config_file_or_yaml)
+    if parsed is None:
+        return {}
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            "Expected YAML mapping in config source, got {}".format(
+                type(parsed).__name__
+            )
+        )
+    return parsed
 
 
 def get_config(config_file_or_yaml=None, config_from_args=None):
@@ -240,11 +330,7 @@ def get_config(config_file_or_yaml=None, config_from_args=None):
 
     # 2. specified as file or yaml
     if config_file_or_yaml is not None:
-        config_from_yaml = yaml.safe_load(config_file_or_yaml)
-        if not isinstance(config_from_yaml, dict):
-            with open(config_from_yaml) as f:
-                logger.info("Loading config file from: {}".format(config_from_yaml))
-                config_from_yaml = yaml.safe_load(f)
+        config_from_yaml = _load_yaml_config_source(config_file_or_yaml)
         config_from_yaml = _normalize_legacy_top_level_keys(config_from_yaml)
         update_dict(config, config_from_yaml, validate_item=validate_config_item)
 

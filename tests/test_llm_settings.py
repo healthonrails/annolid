@@ -310,3 +310,76 @@ def test_save_llm_settings_preserves_provider_api_key_env_metadata(
     provider_defs = settings.get("provider_definitions", {})
     nvidia = provider_defs.get("nvidia", {})
     assert nvidia.get("api_key_env") == ["NVIDIA_API_KEY"]
+
+
+def test_dotenv_roundtrip_unescapes_quotes_backslashes_and_rejects_mismatched_quotes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from annolid.utils import llm_settings as mod
+
+    monkeypatch.setattr(mod, "_SETTINGS_DIR", tmp_path)
+    monkeypatch.setattr(mod, "_SETTINGS_FILE", tmp_path / "llm_settings.json")
+    monkeypatch.setattr(mod, "_GLOBAL_DOTENV_FILE", tmp_path / ".env")
+
+    mod.persist_global_env_vars(
+        {
+            "QUOTED_SECRET": 'p@ss"with\\slash # comment',
+            "SPACE_SECRET": "two words",
+        }
+    )
+    loaded = mod.load_global_env_vars()
+    assert loaded["QUOTED_SECRET"] == 'p@ss"with\\slash # comment'
+    assert loaded["SPACE_SECRET"] == "two words"
+
+    # Mismatched outer quotes must not be stripped.
+    mismatched_file = tmp_path / "mismatched.env"
+    mismatched_file.write_text("MISMATCH='abc\"\nSINGLE='lit\"val'\n", encoding="utf-8")
+    parsed = mod._parse_dotenv_file(mismatched_file)
+    assert parsed["MISMATCH"] == "'abc\""
+    assert parsed["SINGLE"] == 'lit"val'
+
+
+def test_runtime_config_and_lancedb_config_guard_against_non_finite_or_invalid_values(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from annolid.core.agent.gui_backend import runtime_config
+    from annolid.infrastructure.memory.lancedb.config import LanceDBConfig
+    from annolid.utils import llm_settings as mod
+
+    monkeypatch.setattr(mod, "_SETTINGS_DIR", tmp_path)
+    monkeypatch.setattr(mod, "_SETTINGS_FILE", tmp_path / "llm_settings.json")
+    monkeypatch.setattr(mod, "_GLOBAL_DOTENV_FILE", tmp_path / ".env")
+    mod.save_llm_settings(
+        {
+            "agent": {
+                "temperature": float("nan"),
+                "max_tool_iterations": True,
+                "fast_mode_timeout_seconds": "nan",
+                "fallback_retry_timeout_seconds": "inf",
+            }
+        }
+    )
+    agent_cfg = mod.resolve_agent_runtime_config()
+    assert agent_cfg.temperature == 0.7
+    assert agent_cfg.max_tool_iterations == 24
+
+    bad_settings = {
+        "agent": {
+            "fast_mode_timeout_seconds": "nan",
+            "fallback_retry_timeout_seconds": "not-a-number",
+            "ollama_tool_timeout_seconds": True,
+        }
+    }
+    assert runtime_config.fast_mode_timeout_seconds(bad_settings) == 60.0
+    assert runtime_config.fallback_retry_timeout_seconds(bad_settings) == 60.0
+    assert runtime_config.ollama_agent_tool_timeout_seconds(bad_settings) == 360.0
+
+    monkeypatch.setenv("ANNOLID_MEMORY_ENABLED", "0")
+    monkeypatch.setenv("ANNOLID_MEMORY_VECTOR_DIM", "")
+    monkeypatch.setenv("ANNOLID_MEMORY_VECTOR_WEIGHT", "nan")
+    monkeypatch.setenv("ANNOLID_MEMORY_BM25_WEIGHT", "oops")
+    ldb_cfg = LanceDBConfig.from_env()
+    assert ldb_cfg.enabled is False
+    assert ldb_cfg.vector_dim == 1024
+    assert ldb_cfg.vector_weight == 0.65
+    assert ldb_cfg.bm25_weight == 0.35

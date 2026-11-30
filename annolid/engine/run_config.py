@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import argparse
+import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
+logger = logging.getLogger(__name__)
+
 
 def load_run_config(path: str) -> Dict[str, Any]:
     cfg_path = Path(path).expanduser().resolve()
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f"Run config file not found: {cfg_path}")
     payload = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     if not isinstance(payload, dict):
         raise ValueError(f"Invalid run config YAML (expected mapping): {cfg_path}")
@@ -34,10 +39,20 @@ def get_cfg_value(payload: Dict[str, Any], *keys: str) -> Any:
 def find_run_config_path(argv: Sequence[str]) -> Optional[str]:
     for i, token in enumerate(argv):
         value = str(token)
-        if value == "--run-config" and i + 1 < len(argv):
-            return str(argv[i + 1])
+        if value == "--":
+            break
+        if value == "--run-config":
+            if i + 1 >= len(argv):
+                raise ValueError("--run-config requires a file path argument.")
+            next_val = str(argv[i + 1]).strip()
+            if not next_val or next_val == "--":
+                raise ValueError("--run-config requires a non-empty file path.")
+            return next_val
         if value.startswith("--run-config="):
-            return value.split("=", 1)[1].strip()
+            inline_val = value.split("=", 1)[1].strip()
+            if not inline_val:
+                raise ValueError("--run-config= requires a non-empty file path.")
+            return inline_val
     return None
 
 
@@ -49,16 +64,10 @@ def select_model_mode_config(
 ) -> Dict[str, Any]:
     candidates: List[Any] = [
         get_cfg_value(payload, f"models.{model_name}.{mode}"),
+        get_cfg_value(payload, f"{model_name}.{mode}"),
+        get_cfg_value(payload, f"{mode}"),
+        payload,
     ]
-    if mode == "train":
-        candidates.append(get_cfg_value(payload, f"models.{model_name}.train"))
-    candidates.extend(
-        [
-            get_cfg_value(payload, f"{model_name}.{mode}"),
-            get_cfg_value(payload, f"{mode}"),
-            payload,
-        ]
-    )
     for candidate in candidates:
         if isinstance(candidate, dict):
             return dict(candidate)
@@ -102,14 +111,44 @@ def build_cli_args_from_config(
         opt, action = entry
 
         if isinstance(value, bool):
-            if bool(value):
-                args.append(opt)
+            bool_opt_cls = getattr(argparse, "BooleanOptionalAction", None)
+            if bool_opt_cls is not None and isinstance(action, bool_opt_cls):
+                if normalized.startswith("no-"):
+                    if value:
+                        args.append(opt)
+                    else:
+                        pos_entry = option_actions.get(normalized[3:])
+                        if pos_entry is not None:
+                            args.append(pos_entry[0])
+                elif value:
+                    args.append(opt)
+                else:
+                    neg_entry = option_actions.get(f"no-{normalized}")
+                    if neg_entry is not None:
+                        args.append(neg_entry[0])
                 continue
-            neg_entry = option_actions.get(f"no-{normalized}")
-            if neg_entry is not None:
-                args.append(neg_entry[0])
+            if isinstance(action, argparse._StoreFalseAction):
+                if not value:
+                    args.append(opt)
+                elif normalized.startswith("no-"):
+                    pos_entry = option_actions.get(normalized[3:])
+                    if pos_entry is not None:
+                        args.append(pos_entry[0])
                 continue
-            # Skip false booleans if parser has no dedicated --no-* flag.
+            if isinstance(action, argparse._StoreTrueAction) or (
+                getattr(action, "nargs", None) == 0
+            ):
+                if value:
+                    args.append(opt)
+                    continue
+                neg_entry = option_actions.get(f"no-{normalized}")
+                if neg_entry is not None:
+                    args.append(neg_entry[0])
+                    continue
+                # Skip false booleans if parser has no dedicated --no-* flag.
+                continue
+            # Value-taking option configured with a boolean value in YAML.
+            args.extend([opt, "true" if value else "false"])
             continue
 
         if isinstance(value, (list, tuple)):
@@ -139,6 +178,9 @@ def _strip_run_config_args(argv: Sequence[str]) -> List[str]:
     tokens = list(argv)
     while i < len(tokens):
         tok = str(tokens[i])
+        if tok == "--":
+            stripped.extend(tokens[i:])
+            break
         if tok == "--run-config":
             i += 2
             continue
@@ -162,7 +204,15 @@ def expand_argv_with_run_config(
         return argv
     payload = load_run_config(cfg_path)
     selected = select_model_mode_config(payload, model_name=model_name, mode=mode)
-    cfg_argv, _unknown = build_cli_args_from_config(parser, selected)
+    cfg_argv, unknown = build_cli_args_from_config(parser, selected)
+    if unknown:
+        logger.warning(
+            "Ignoring unrecognized key(s) in run config '%s' for %s (%s): %s",
+            cfg_path,
+            model_name,
+            mode,
+            ", ".join(sorted(unknown)),
+        )
     # Strip --run-config if the target parser did not register it.
     option_actions = _iter_cli_actions(parser)
     tail_argv = (

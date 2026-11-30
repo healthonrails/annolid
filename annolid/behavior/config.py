@@ -1,10 +1,32 @@
-# config.py
-import torch
+"""Default configuration values for behavior training utilities."""
+
+from __future__ import annotations
 
 
-class Config:
-    DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-    VIDEO_FOLDER = "behaivor_videos"
+def detect_default_device() -> str:
+    """Return ``'cuda'`` when PyTorch CUDA is available, otherwise ``'cpu'``."""
+    try:
+        import torch  # noqa: PLC0415
+    except ImportError:
+        return "cpu"
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+class _ConfigMeta(type):
+    @property
+    def DEVICE(cls) -> str:
+        override = cls.__dict__.get("_device_override")
+        if override is not None:
+            return str(override)
+        return detect_default_device()
+
+    @DEVICE.setter
+    def DEVICE(cls, value: str) -> None:
+        cls._device_override = str(value)
+
+
+class Config(metaclass=_ConfigMeta):
+    VIDEO_FOLDER = "behavior_videos"
     CHECKPOINT_DIR = "checkpoints"
     TENSORBOARD_LOG_DIR = "runs"
     LOG_DIR = "logs"

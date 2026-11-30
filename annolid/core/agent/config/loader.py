@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import tempfile
 from pathlib import Path
 from typing import Any, Dict
 
 from annolid.core.agent.utils import get_agent_data_path
+from annolid.utils.atomic_io import atomic_write_private_text
 
 from .schema import AgentConfig
 from .secrets import (
@@ -201,10 +200,23 @@ def load_config(config_path: Path | None = None) -> AgentConfig:
             return AgentConfig()
         migrated = _migrate_config(convert_keys_to_snake(raw))
         secrets = SecretsConfig.from_dict(migrated.get("secrets"))
+        needs_local_store = any(
+            str(ref.source or "").strip().lower() in {"local", "store", "file"}
+            for ref in secrets.refs.values()
+        )
+        secret_store: Dict[str, str] = {}
+        if needs_local_store:
+            try:
+                secret_store = load_secret_store()
+            except OSError as exc:
+                logger.warning(
+                    "Failed to load local secret store (%s); continuing without local secrets.",
+                    exc,
+                )
         resolved_payload, _ = resolve_secret_refs(
             migrated,
             secrets.refs,
-            store=load_secret_store(),
+            store=secret_store,
         )
         return AgentConfig.from_dict(resolved_payload)
     except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
@@ -217,33 +229,7 @@ def load_config(config_path: Path | None = None) -> AgentConfig:
 
 
 def _atomic_write_private_json(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
-    tmp_path: Path | None = None
-    try:
-        fd, raw_tmp = tempfile.mkstemp(
-            dir=str(path.parent),
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-        )
-        tmp_path = Path(raw_tmp)
-        try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.replace(tmp_path, path)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-    finally:
-        if tmp_path is not None and tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+    atomic_write_private_text(path, text, encoding="utf-8")
 
 
 def save_config(config: AgentConfig, config_path: Path | None = None) -> None:
