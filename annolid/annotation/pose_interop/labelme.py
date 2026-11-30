@@ -1742,7 +1742,10 @@ def read_pose_from_labelme_dir(
         return dataset
 
     # Collect per-frame payloads from AnnotationStore(s) first, then override with manual JSONs.
-    frame_payloads: Dict[int, Tuple[Mapping[str, Any], Optional[Path]]] = {}
+    # Scope by parent directory so recursive multi-video reads never collide on frame index.
+    frame_payloads_by_dir: Dict[
+        Path, Dict[int, Tuple[Mapping[str, Any], Optional[Path]]]
+    ] = {}
     ordered_non_numeric: List[Tuple[Path, Mapping[str, Any]]] = []
 
     if include_annotation_store:
@@ -1752,11 +1755,13 @@ def read_pose_from_labelme_dir(
             else root.glob("*_annotations.ndjson")
         )
         for store_path in store_files:
+            store_dir = store_path.parent.resolve() if recursive else root.resolve()
+            bucket = frame_payloads_by_dir.setdefault(store_dir, {})
             store = AnnotationStore(store_path)
             for fidx in sorted(store.iter_frames()):
                 rec = store.get_frame(fidx)
                 if isinstance(rec, Mapping):
-                    frame_payloads[int(fidx)] = (rec, None)
+                    bucket[int(fidx)] = (rec, None)
 
     json_iter = root.rglob("*.json") if recursive else root.glob("*.json")
     for json_path in sorted(json_iter):
@@ -1769,17 +1774,36 @@ def read_pose_from_labelme_dir(
         if not isinstance(payload, Mapping) or "shapes" not in payload:
             continue
         fidx = _extract_frame_index_from_stem(json_path.stem)
-        if fidx is not None and not recursive:
-            frame_payloads[fidx] = (payload, json_path)
+        if fidx is not None:
+            dir_key = json_path.parent.resolve() if recursive else root.resolve()
+            frame_payloads_by_dir.setdefault(dir_key, {})[fidx] = (payload, json_path)
         else:
             ordered_non_numeric.append((json_path, payload))
 
     ordered_payloads: List[Tuple[int, Mapping[str, Any], Optional[Path], str]] = []
-    for fidx in sorted(frame_payloads.keys()):
-        payload, jpath = frame_payloads[fidx]
-        ordered_payloads.append((fidx, payload, jpath, root.name))
+    if recursive and len(frame_payloads_by_dir) > 1:
+        seq_idx = 0
+        for dir_key in sorted(frame_payloads_by_dir.keys()):
+            bucket = frame_payloads_by_dir[dir_key]
+            for _fidx in sorted(bucket.keys()):
+                payload, jpath = bucket[_fidx]
+                ordered_payloads.append((seq_idx, payload, jpath, dir_key.name))
+                seq_idx += 1
+        next_idx = seq_idx
+    else:
+        single_bucket = (
+            next(iter(frame_payloads_by_dir.values())) if frame_payloads_by_dir else {}
+        )
+        single_group = (
+            next(iter(frame_payloads_by_dir.keys())).name
+            if frame_payloads_by_dir
+            else root.name
+        )
+        for fidx in sorted(single_bucket.keys()):
+            payload, jpath = single_bucket[fidx]
+            ordered_payloads.append((fidx, payload, jpath, single_group))
+        next_idx = (max(single_bucket.keys()) + 1) if single_bucket else 0
 
-    next_idx = (max(frame_payloads.keys()) + 1) if frame_payloads else 0
     for jpath, payload in ordered_non_numeric:
         ordered_payloads.append((next_idx, payload, jpath, jpath.parent.name))
         next_idx += 1

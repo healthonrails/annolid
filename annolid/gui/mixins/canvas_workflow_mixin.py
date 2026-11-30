@@ -64,7 +64,10 @@ class CanvasWorkflowMixin:
         prev_shapes,
         render_started_ts: float,
     ) -> None:
-        self.resetState()
+        try:
+            self.resetState(clear_trails=False)
+        except TypeError:
+            self.resetState()
         self.canvas.setEnabled(True)
         self._active_image_view = "canvas"
         viewer_stack = getattr(self, "_viewer_stack", None)

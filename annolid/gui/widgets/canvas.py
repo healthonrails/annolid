@@ -2665,6 +2665,7 @@ class Canvas(
             self.selectedShapes = []
             self.selectedShapesCopy = []
             self.visible = {}
+            self._is_negative_frame = False
             self.sam_mask = MaskShape()
             self.current = None
             self._clear_preview_line()
@@ -2773,7 +2774,7 @@ class Canvas(
             except Exception:
                 pass
 
-    def resetState(self):
+    def resetState(self, *, clear_trails: bool = True):
         if self.is_text_prompt_running():
             self.cancel_async_text_prompt(wait_ms=0, reason="reset")
         self.restoreCursor()
@@ -2802,7 +2803,8 @@ class Canvas(
         self._depth_preview_pixmap = None
         self._flow_preview_pixmap = None
         self._is_negative_frame = False
-        self._pose_trail_history = {}
-        self._pose_trail_current_frame = None
+        if clear_trails:
+            self._pose_trail_history = {}
+            self._pose_trail_current_frame = None
         self.sam_mask = MaskShape()
         self.update()

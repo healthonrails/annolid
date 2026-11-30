@@ -1005,6 +1005,12 @@ def _write_filtered_labelme_preserving_non_points(
         if src_json is not None:
             dst_json = output_dir / src_json.name
             atomic_write_json(dst_json, updated_payload, indent=2)
+            if in_place and store_entry is not None:
+                store_obj = store_entry[0]
+                bucket = store_updates_by_store.setdefault(
+                    store_obj.store_path, (store_obj, {})
+                )
+                bucket[1][int(fidx)] = updated_payload
         elif in_place and store_entry is not None:
             store_obj = store_entry[0]
             bucket = store_updates_by_store.setdefault(

@@ -168,9 +168,15 @@ class ShapeEditingMixin:
         if all(str(getattr(s, "shape_type", "")).lower() == "point" for s in selected):
             from annolid.gui.pose_instance_merge import group_pose_instance_shapes
 
+            candidate_labels = {
+                str(getattr(s, "label", "") or "").strip()
+                for s in (getattr(canvas, "shapes", None) or ())
+                if str(getattr(s, "shape_type", "") or "").lower() != "point"
+            }
             groups = group_pose_instance_shapes(
                 selected,
                 pose_schema=getattr(canvas, "_pose_schema", None),
+                candidate_labels=candidate_labels,
             )
             return len(groups) >= 2
         return all(
@@ -985,6 +991,25 @@ class ShapeEditingMixin:
                         preselected_polygons=preselected_polygons,
                     )
                     self.addLabel(shape)
+                if (
+                    editor is self.canvas
+                    and hasattr(self.canvas, "isNegativeFrame")
+                    and self.canvas.isNegativeFrame()
+                ):
+                    from annolid.utils.zone_shapes import is_zone_shape_payload
+
+                    if any(
+                        not is_zone_shape_payload(
+                            {
+                                "label": getattr(s, "label", ""),
+                                "flags": getattr(s, "flags", {}) or {},
+                                "other_data": getattr(s, "other_data", {}) or {},
+                                "description": getattr(s, "description", ""),
+                            }
+                        )
+                        for s in shapes
+                    ):
+                        self.canvas.setNegativeFrame(False)
                 if editor is self.canvas and getattr(
                     self.canvas, "shapesBackups", None
                 ):
@@ -1026,6 +1051,12 @@ class ShapeEditingMixin:
                 preselected_polygons=preselected_polygons,
             )
             self.addLabel(shape)
+        if (
+            editor is canvas
+            and hasattr(canvas, "isNegativeFrame")
+            and canvas.isNegativeFrame()
+        ):
+            canvas.setNegativeFrame(False)
         if editor is canvas and getattr(canvas, "shapesBackups", None):
             canvas.shapesBackups[-1] = [s.copy() for s in canvas.shapes]
         self.actions.editMode.setEnabled(True)

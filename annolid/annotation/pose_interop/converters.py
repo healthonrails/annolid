@@ -618,11 +618,7 @@ def export_pose_dataset(
             total_frames=resolved_total_frames,
         )
         max_fidx = max((int(f.frame_index) for f in dataset.frames), default=-1)
-        exported_count = (
-            max(resolved_total_frames or 0, max_fidx + 1)
-            if (fill_missing_frames or resolved_total_frames is not None)
-            else len(dataset.frames)
-        )
+        exported_count = max(resolved_total_frames or 0, max_fidx + 1)
         return {
             "target_format": "sleap_analysis_h5",
             "output_path": str(written),

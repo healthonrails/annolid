@@ -644,6 +644,8 @@ class AnnotationLoadingMixin:
             )
         self.labelFile = None
         self.otherData = merged_other_data
+        if hasattr(self.canvas, "setNegativeFrame"):
+            self.canvas.setNegativeFrame(False)
         if hasattr(self.canvas, "setBehaviorText"):
             self.canvas.setBehaviorText(None)
         self.loadShapes(inferred_shapes, replace=True)
@@ -1714,6 +1716,8 @@ class AnnotationLoadingMixin:
             "label_path": str(label_path),
         }
         self.otherData = merged_other_data
+        if hasattr(self.canvas, "setNegativeFrame"):
+            self.canvas.setNegativeFrame(False)
         if hasattr(self.canvas, "setBehaviorText"):
             self.canvas.setBehaviorText(None)
         _apply_loaded_shapes(fallback_shapes or [])

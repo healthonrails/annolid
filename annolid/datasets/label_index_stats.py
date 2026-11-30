@@ -106,7 +106,10 @@ def build_stats_from_label_index(
     annotator_shape_counter: Counter[str] = Counter()
 
     labeled_files = 0
+    negative_files = 0
     total_shapes = 0
+
+    from annolid.annotation.negative_frames import is_negative_frame_payload
 
     for json_path, rec in latest_record_by_json.items():
         payload = None
@@ -125,11 +128,15 @@ def build_stats_from_label_index(
             except Exception:
                 payload = None
 
+        is_negative = False
         shapes = None
         if isinstance(payload, dict):
+            is_negative = is_negative_frame_payload(payload)
             shapes_data = payload.get("shapes")
             if isinstance(shapes_data, list):
                 shapes = [s for s in shapes_data if isinstance(s, dict)]
+        else:
+            is_negative = bool(rec.get("negative_frame") or rec.get("is_negative"))
 
         if shapes is not None:
             shape_count = len(shapes)
@@ -152,7 +159,9 @@ def build_stats_from_label_index(
                     label_counter[token] += 1
             annotator_file_counter["unknown"] += 1
 
-        if shape_count > 0:
+        if is_negative:
+            negative_files += 1
+        if shape_count > 0 or is_negative:
             labeled_files += 1
         total_shapes += shape_count
 
@@ -175,6 +184,7 @@ def build_stats_from_label_index(
         "total_images": int(total_images),
         "total_annotation_files": int(total_annotation_files),
         "labeled_files": int(labeled_files),
+        "negative_files": int(negative_files),
         "total_shapes": int(total_shapes),
         "created_files": int(created_files),
         "edited_files": int(edited_files),
@@ -199,11 +209,10 @@ def save_label_stats_snapshot(
     index_file: Path,
     stats: Dict[str, object],
 ) -> Path:
+    from annolid.utils.atomic_io import atomic_write_json
+
     out_path = label_stats_snapshot_path(index_file)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8") as fh:
-        json.dump(stats, fh, ensure_ascii=True, indent=2, sort_keys=True)
-        fh.write("\n")
+    atomic_write_json(out_path, stats, ensure_ascii=True, indent=2, sort_keys=True)
     return out_path
 
 

@@ -208,13 +208,16 @@ def _shape_to_polygon_points(
         if not isinstance(p, (list, tuple)) or len(p) < 2:
             return None
         try:
-            return float(p[0]), float(p[1])
+            x, y = float(p[0]), float(p[1])
         except Exception:
             return None
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return None
+        return x, y
 
     if shape_type in {"polygon", "oriented_rectangle"}:
         poly = [_pt(p) for p in points]
-        out = [[x, y] for x, y in poly if x is not None and y is not None]  # type: ignore[misc]
+        out = [[pt[0], pt[1]] for pt in poly if pt is not None]
         distinct = {(round(x, 6), round(y, 6)) for x, y in out}
         return out if len(out) >= 3 and len(distinct) >= 3 else None
 

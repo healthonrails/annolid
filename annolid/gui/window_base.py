@@ -1551,6 +1551,28 @@ class AnnolidWindowBase(FileDockMixin, QtWidgets.QMainWindow):
         if redo_act is not None:
             redo_act.setEnabled(bool(getattr(canvas, "isShapeRedoable", False)))
 
+    def _sync_negative_frame_after_history_restore(self) -> None:
+        canvas = getattr(self, "canvas", None)
+        if canvas is None or not hasattr(canvas, "isNegativeFrame"):
+            return
+        if not canvas.isNegativeFrame():
+            return
+        from annolid.utils.zone_shapes import is_zone_shape_payload
+
+        has_non_zone = any(
+            not is_zone_shape_payload(
+                {
+                    "label": getattr(s, "label", ""),
+                    "flags": getattr(s, "flags", {}) or {},
+                    "other_data": getattr(s, "other_data", {}) or {},
+                    "description": getattr(s, "description", ""),
+                }
+            )
+            for s in (getattr(canvas, "shapes", None) or ())
+        )
+        if has_non_zone:
+            canvas.setNegativeFrame(False)
+
     def undoShapeEdit(self, _value=False) -> None:
         canvas = getattr(self, "canvas", None)
         if canvas is None or not getattr(canvas, "isShapeRestorable", False):
@@ -1560,6 +1582,7 @@ class AnnolidWindowBase(FileDockMixin, QtWidgets.QMainWindow):
             canvas.restoreShape()
             if hasattr(self, "loadShapes"):
                 self.loadShapes(canvas.shapes, replace=True)
+            self._sync_negative_frame_after_history_restore()
         finally:
             canvas._restoring_history = False
         self._sync_undo_redo_actions()
@@ -1575,6 +1598,7 @@ class AnnolidWindowBase(FileDockMixin, QtWidgets.QMainWindow):
             canvas.redoShape()
             if hasattr(self, "loadShapes"):
                 self.loadShapes(canvas.shapes, replace=True)
+            self._sync_negative_frame_after_history_restore()
         finally:
             canvas._restoring_history = False
         self._sync_undo_redo_actions()
@@ -3423,7 +3447,15 @@ class AnnolidWindowBase(FileDockMixin, QtWidgets.QMainWindow):
                 shape_apply_ms = (perf_counter() - phase_started) * 1000.0
             elif hasattr(self, "loadShapes"):
                 phase_started = perf_counter()
-                self.loadShapes(shapes, replace=True)
+                if shapes:
+                    self.loadShapes(shapes, replace=True)
+                else:
+                    if hasattr(self, "labelList"):
+                        self.labelList.clear()
+                    self.canvas.shapes = []
+                    self.canvas.shapesBackups = [[]]
+                    self.canvas.shapesRedoBackups = []
+                    self._sync_undo_redo_actions()
                 shape_apply_ms = (perf_counter() - phase_started) * 1000.0
             if not handled_page_shapes:
                 if loaded_label_file is not None and hasattr(
@@ -3431,6 +3463,8 @@ class AnnolidWindowBase(FileDockMixin, QtWidgets.QMainWindow):
                 ):
                     self.update_flags_from_file(loaded_label_file)
                 else:
+                    if hasattr(self.canvas, "setNegativeFrame"):
+                        self.canvas.setNegativeFrame(False)
                     if hasattr(self.canvas, "setBehaviorText"):
                         self.canvas.setBehaviorText(None)
                     if hasattr(self.canvas, "setCaption"):

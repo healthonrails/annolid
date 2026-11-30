@@ -539,6 +539,9 @@ class Labelme2YOLO:
                 return True
             return False
 
+        scanned_payloads: List[Tuple[Path, dict]] = []
+        disk_frames_by_dir: Dict[Path, Set[int]] = {}
+
         for json_path in candidates:
             if not json_path.is_file() or should_ignore(json_path):
                 continue
@@ -548,6 +551,32 @@ class Labelme2YOLO:
                 continue
             if not isinstance(data, dict) or "shapes" not in data:
                 continue
+            scanned_payloads.append((json_path, data))
+            m_f = re.search(r"(\d+)$", json_path.stem)
+            if m_f:
+                disk_frames_by_dir.setdefault(json_path.parent.resolve(), set()).add(
+                    int(m_f.group(1))
+                )
+
+        # Also include AnnotationStore records not overridden by disk JSON files.
+        for store_path in sorted(root.rglob("*_annotations.ndjson")):
+            if not store_path.is_file() or should_ignore(store_path):
+                continue
+            try:
+                store = AnnotationStore(store_path)
+                store_dir = store_path.parent.resolve()
+                disk_frames = disk_frames_by_dir.get(store_dir, set())
+                for fno, rec in store.iter_records().items():
+                    if int(fno) in disk_frames or not isinstance(rec, dict):
+                        continue
+                    if "shapes" not in rec:
+                        continue
+                    synthetic_json = store_dir / f"{store_dir.name}_{int(fno):09d}.json"
+                    scanned_payloads.append((synthetic_json, rec))
+            except Exception:
+                continue
+
+        for json_path, data in scanned_payloads:
             shapes = data.get("shapes") or []
             if not has_non_zone_shapes(data):
                 continue
@@ -1387,25 +1416,24 @@ class Labelme2YOLO:
             test_size (float): The percentage of data to set aside for the test set.
         """
         items = self._discover_items(require_image=True)
-        if not items:
-            folder = Path(self.json_file_dir)
-            store = AnnotationStore.for_frame_path(
-                folder / f"{folder.name}_000000000.json"
-            )
-            if store.store_path.exists():
-                json_names = [
-                    f"{folder.name}_{frame:09d}.json"
-                    for frame in sorted(store.iter_frames())
-                ]
-                items = [
+        folder = Path(self.json_file_dir)
+        store = AnnotationStore.for_frame_path(folder / f"{folder.name}_000000000.json")
+        if store.store_path.exists():
+            existing_stems = {item.output_stem for item in items}
+            existing_names = {item.json_path.name for item in items}
+            for frame in sorted(store.iter_frames()):
+                name = f"{folder.name}_{frame:09d}.json"
+                stem = Path(name).stem
+                if name in existing_names or stem in existing_stems:
+                    continue
+                items.append(
                     Labelme2YOLO._LabelmeItem(
                         json_path=(folder / name),
                         image_path=None,
-                        output_stem=Path(name).stem,
+                        output_stem=stem,
                         preset_split=None,
                     )
-                    for name in json_names
-                ]
+                )
 
         if not items:
             return
@@ -1546,6 +1574,20 @@ class Labelme2YOLO:
                         self.scale_points(shape, image_height, image_width)
                     )
             else:
+                if shape_type in {"polygon", "oriented_rectangle"}:
+                    raw_pts = shape.get("points") or []
+                    finite_pts = []
+                    for pt in raw_pts:
+                        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                            continue
+                        try:
+                            px, py = float(pt[0]), float(pt[1])
+                        except (TypeError, ValueError):
+                            continue
+                        if math.isfinite(px) and math.isfinite(py):
+                            finite_pts.append((round(px, 6), round(py, 6)))
+                    if len(finite_pts) < 3 or len(set(finite_pts)) < 3:
+                        continue
                 yolo_obj = self.scale_points(shape, image_height, image_width)
                 yolo_objects.append(yolo_obj)
         return yolo_objects
@@ -1637,7 +1679,7 @@ class Labelme2YOLO:
                 extract_body_part_label(labelme_shape) or labelme_shape.get("label")
             )
             if is_body_part_shape_payload(labelme_shape)
-            else labelme_shape["label"]
+            else self._clean_label(labelme_shape.get("label"))
         )
         try:
             label_id = self.label_to_id_dict[lookup_label]
@@ -1684,7 +1726,10 @@ class Labelme2YOLO:
         yolo_h = round(float(h / image_height), 6)
 
         # Get the label ID.
-        label_id = self.label_to_id_dict.get(labelme_shape["label"], 0)
+        cleaned_label = self._clean_label(labelme_shape.get("label"))
+        label_id = self.label_to_id_dict.get(
+            cleaned_label, self.label_to_id_dict.get(labelme_shape["label"], 0)
+        )
 
         # Return (label_id, coords) matching save_yolo_txt_label_file contract.
         return label_id, [yolo_cx, yolo_cy, yolo_w, yolo_h]

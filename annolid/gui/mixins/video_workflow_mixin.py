@@ -146,10 +146,11 @@ class VideoWorkflowMixin:
             if callable(clear_annot_caches):
                 clear_annot_caches()
             setattr(self, "_last_behavior_overlay_signature", None)
-            if getattr(self, "canvas", None) is not None and hasattr(
-                self.canvas, "setBehaviorText"
-            ):
-                self.canvas.setBehaviorText(None)
+            if getattr(self, "canvas", None) is not None:
+                if hasattr(self.canvas, "setBehaviorText"):
+                    self.canvas.setBehaviorText(None)
+                if hasattr(self.canvas, "clearPoseTrails"):
+                    self.canvas.clearPoseTrails()
             if previous_video_loader is not None:
                 self.frame_number = 0
             _log_step("create_video_loader")

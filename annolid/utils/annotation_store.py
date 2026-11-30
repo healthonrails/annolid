@@ -735,17 +735,23 @@ class AnnotationStore:
 
     @classmethod
     def _cache_get(cls, path: Path) -> Optional[Dict[str, Any]]:
+        key = cls._canonical_path_key(path)
         with cls._CACHE_LOCK:
-            entry = cls._CACHE.get(path)
+            entry = cls._CACHE.get(key)
+            if entry is None and key != path:
+                entry = cls._CACHE.get(path)
             if entry is not None:
-                cls._CACHE[path] = cls._CACHE.pop(path)
+                cls._CACHE.pop(key, None)
+                cls._CACHE[key] = entry
             return entry
 
     @classmethod
     def _cache_set(cls, path: Path, entry: Dict[str, Any]) -> None:
+        key = cls._canonical_path_key(path)
         with cls._CACHE_LOCK:
             cls._CACHE.pop(path, None)
-            cls._CACHE[path] = entry
+            cls._CACHE.pop(key, None)
+            cls._CACHE[key] = entry
             while len(cls._CACHE) > cls._MAX_CACHE_ENTRIES:
                 oldest = next(iter(cls._CACHE))
                 cls._CACHE.pop(oldest, None)
@@ -757,11 +763,14 @@ class AnnotationStore:
                 cls._CACHE.clear()
                 return
             cls._CACHE.pop(path, None)
+            canonical = cls._canonical_path_key(path)
+            if canonical != path:
+                cls._CACHE.pop(canonical, None)
             try:
                 resolved = Path(path).resolve()
             except OSError:
                 resolved = None
-            if resolved is not None and resolved != path:
+            if resolved is not None and resolved not in {path, canonical}:
                 cls._CACHE.pop(resolved, None)
 
     @classmethod
@@ -2256,6 +2265,25 @@ class AnnotationStore:
 
         return self._cached_records_or_empty()
 
+    @staticmethod
+    def _normalize_protected_frames(
+        protected_frames: Optional[Iterable[int]],
+    ) -> Set[int]:
+        protected: Set[int] = set()
+        if protected_frames is None:
+            return protected
+        for frame in protected_frames:
+            if frame is None:
+                continue
+            try:
+                protected.add(int(frame))
+            except (TypeError, ValueError):
+                logger.warning(
+                    "Ignoring non-integer protected frame entry %r during store pruning.",
+                    frame,
+                )
+        return protected
+
     def remove_frames_after(
         self,
         frame_threshold: int,
@@ -2272,12 +2300,7 @@ class AnnotationStore:
         Returns:
             The number of store records that were removed.
         """
-        try:
-            protected: Set[int] = {
-                int(frame) for frame in (protected_frames or []) if frame is not None
-            }
-        except Exception:
-            protected = set()
+        protected = self._normalize_protected_frames(protected_frames)
 
         return self._remove_frames_matching(
             lambda frame_number: (
@@ -2303,12 +2326,7 @@ class AnnotationStore:
         Returns:
             The number of store records that were removed.
         """
-        try:
-            protected: Set[int] = {
-                int(frame) for frame in (protected_frames or []) if frame is not None
-            }
-        except Exception:
-            protected = set()
+        protected = self._normalize_protected_frames(protected_frames)
 
         def _should_remove(frame_number: int) -> bool:
             if frame_number in protected:
@@ -2338,12 +2356,7 @@ class AnnotationStore:
         """
         lo = min(int(start_frame), int(end_frame))
         hi = max(int(start_frame), int(end_frame))
-        try:
-            protected: Set[int] = {
-                int(frame) for frame in (protected_frames or []) if frame is not None
-            }
-        except Exception:
-            protected = set()
+        protected = self._normalize_protected_frames(protected_frames)
 
         return self._remove_frames_matching(
             lambda frame_number: (

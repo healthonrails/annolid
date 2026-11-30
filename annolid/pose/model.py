@@ -853,6 +853,12 @@ class FastPoseNet(nn.Module):
                 depths=tuple(spec["depths"]),
             )
             c0, c1, c2, c3 = self.encoder.out_channels
+        elif bb_name == "convnext_dw":
+            raise ValueError(
+                "Legacy FastPose v1 ('convnext_dw') checkpoints are not supported in "
+                "FastPose v2+. Please retrain with a v2 backbone ('repres', 'resnet18', "
+                "'shufflenet_v2', or 'mobilenet_v3_small')."
+            )
         else:
             raise ValueError(
                 f"Unsupported FastPose backbone {config.backbone!r}; expected 'repres', 'resnet18', 'shufflenet_v2', or 'mobilenet_v3_small'."

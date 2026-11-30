@@ -1355,6 +1355,7 @@ class _FrameExportContext:
     exporter: GlitterNixExporter
     visualizer: Optional[TrackingVisualizer]
     zone_y_origin: str = "top_left"
+    swap_left_right: bool = True
     counters: dict[str, int] = field(
         default_factory=lambda: {
             "grooming": 0,
@@ -1748,7 +1749,7 @@ def _process_video_frame(
             elif _class == "LeftInteract" and left_interact > 0.0:
                 interaction_active = True
                 _record_best_position("interact_center", cx, cy_glitter, rank_score)
-                if cx > ctx.width / 2.0:
+                if ctx.swap_left_right and cx > ctx.width / 2.0:
                     ctx.exporter.record_event(frame_timestamp, "event:RightInteract", 1)
                     ctx.counters["right_interact"] += 1
                     _class = "RightInteract"
@@ -1819,7 +1820,10 @@ def _process_video_frame(
             elif "rearing" in draw_class_lower:
                 label = "rearing"
             else:
-                label = f"{_class}-{tracking_id}-{round(score * 100, 2)}%"
+                if math.isfinite(score):
+                    label = f"{_class}-{tracking_id}-{round(score * 100, 2)}%"
+                else:
+                    label = f"{_class}-{tracking_id}"
 
             if _class not in {"LeftInteract", "RightInteract"} or interaction_active:
                 draw.draw_boxes(
@@ -2234,6 +2238,7 @@ def tracks2nix(
             exporter=exporter,
             visualizer=visualizer,
             zone_y_origin=resolved_zone_y_origin,
+            swap_left_right=bool(swap_left_right),
         )
         last_timestamp: Optional[float] = None
 

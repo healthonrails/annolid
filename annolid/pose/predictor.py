@@ -17,7 +17,6 @@ import cv2
 import numpy as np
 
 from annolid.annotation.keypoint_visibility import KeypointVisibility
-from annolid.annotation.negative_frames import NEGATIVE_FRAME_FLAG
 from annolid.annotation.pose_interop.model import (
     PoseDataset,
     PoseFrame,
@@ -744,8 +743,6 @@ class FastPosePredictor:
                     }
                 )
         flags: Dict[str, bool] = {}
-        if not shapes:
-            flags[NEGATIVE_FRAME_FLAG] = True
         return {
             "version": "5.0.0",
             "flags": flags,

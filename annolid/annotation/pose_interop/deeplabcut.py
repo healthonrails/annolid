@@ -11,12 +11,14 @@ from pathlib import Path
 import pickletools
 import re
 import shutil
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
-import pandas as pd
 import yaml
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 from annolid.annotation.keypoint_visibility import KeypointVisibility
 from annolid.annotation.pose_interop.model import (
@@ -32,6 +34,17 @@ from annolid.utils.atomic_io import atomic_write_text
 
 _COORD_NAMES = frozenset({"x", "y", "likelihood"})
 _INDIVIDUAL_LEVEL_NAMES = frozenset({"individuals", "individual", "animals", "animal"})
+
+
+def _require_pandas() -> Any:
+    try:
+        import pandas as pd
+    except ImportError as exc:
+        raise ImportError(
+            "DeepLabCut / Lightning Pose table import and export require 'pandas'. "
+            "Install it with: pip install pandas"
+        ) from exc
+    return pd
 
 
 @dataclass(frozen=True)
@@ -129,6 +142,7 @@ def _decode_h5_value(value: Any) -> Any:
 
 def _read_h5_axis_index(group: Any, axis_prefix: str) -> pd.Index:
     """Decode a Pandas HDFStore fixed-format axis (Index or MultiIndex) via h5py."""
+    pd = _require_pandas()
     nlevels = group.attrs.get(f"{axis_prefix}_nlevels")
     if nlevels is not None and int(nlevels) > 1:
         levels: List[List[Any]] = []
@@ -344,6 +358,7 @@ def _coerce_column_tuple(col: Any) -> Any:
 
 def _read_pandas_table_hdf5_group(group: Any, h5_path: Path) -> pd.DataFrame:
     """Read a Pandas PyTables ``format='table'`` HDF5 group using only ``h5py``."""
+    pd = _require_pandas()
     table_ds = group["table"]
     try:
         rows = table_ds[()]
@@ -457,6 +472,7 @@ def _read_pandas_table_hdf5_group(group: Any, h5_path: Path) -> pd.DataFrame:
 
 def _read_pandas_hdf5_via_h5py(h5_path: Path) -> pd.DataFrame:
     """Read a DeepLabCut Pandas HDF5 file (``fixed`` or ``table`` format) using only ``h5py``."""
+    pd = _require_pandas()
     try:
         import h5py
     except ImportError as exc:
@@ -558,6 +574,7 @@ def read_dlc_raw_dataframe(
     for_training: bool = False,
 ) -> pd.DataFrame:
     """Read a DeepLabCut / Lightning Pose CSV or H5 file into a MultiIndex DataFrame."""
+    pd = _require_pandas()
     target = Path(path).expanduser()
     if not target.exists():
         raise FileNotFoundError(f"DeepLabCut file not found: {target}")
@@ -584,6 +601,7 @@ def read_dlc_raw_dataframe(
 
 
 def _clean_multiindex_columns(columns: pd.Index) -> pd.MultiIndex:
+    pd = _require_pandas()
     if not isinstance(columns, pd.MultiIndex):
         raise ValueError(
             "Expected a 3- or 4-level MultiIndex header for DeepLabCut data."
@@ -610,6 +628,7 @@ def parse_dlc_table(
     for_training: bool = False,
 ) -> DLCTableInfo:
     """Load and normalize a DeepLabCut / Lightning Pose CSV or H5 table."""
+    pd = _require_pandas()
     df = read_dlc_raw_dataframe(path, for_training=for_training)
     if not isinstance(df.columns, pd.MultiIndex) or df.columns.nlevels not in (3, 4):
         raise ValueError(
@@ -834,6 +853,7 @@ def read_dlc_analysis(
     default_instance: str = "mouse",
 ) -> PoseDataset:
     """Read a DeepLabCut / Lightning Pose analysis CSV or H5 into a ``PoseDataset``."""
+    pd = _require_pandas()
     table_path = Path(source_path).expanduser().resolve()
     table = parse_dlc_table(
         table_path, is_multi_animal=is_multi_animal, for_training=False
@@ -1177,6 +1197,7 @@ def _encode_h5_string_array(values: Sequence[Any]) -> np.ndarray:
 
 def _write_h5_axis_index(group: Any, axis_prefix: str, index: pd.Index) -> None:
     """Write a Pandas Index or MultiIndex in standard HDFStore fixed format."""
+    pd = _require_pandas()
     if isinstance(index, pd.MultiIndex):
         group.attrs[f"{axis_prefix}_variety"] = np.bytes_(b"multi")
         group.attrs[f"{axis_prefix}_nlevels"] = int(index.nlevels)
@@ -1297,6 +1318,7 @@ def _build_dlc_analysis_dataframe(
     total_frames: Optional[int] = None,
 ) -> pd.DataFrame:
     """Build a 3- or 4-level DeepLabCut analysis MultiIndex DataFrame."""
+    pd = _require_pandas()
     keypoints = dataset.resolved_keypoints()
     if not keypoints:
         raise ValueError(
@@ -1424,6 +1446,7 @@ def write_dlc_training_project(
     - Sidecar images under ``<output_dir>/labeled-data/<video_name>/`` when source images exist
     - ``<output_dir>/config.yaml`` with bodyparts, individuals, and skeleton edges
     """
+    pd = _require_pandas()
     out_root = Path(output_dir).expanduser().resolve()
     keypoints = dataset.resolved_keypoints()
     if not keypoints:
@@ -1686,6 +1709,7 @@ def read_dlc_training_project(
     recursive: bool = True,
 ) -> PoseDataset:
     """Read DeepLabCut ``CollectedData_*.{csv,h5}`` training labels into a ``PoseDataset``."""
+    pd = _require_pandas()
     root = Path(source_path).expanduser().resolve()
     table_files: List[Path] = []
     if root.is_file():
@@ -1770,7 +1794,15 @@ def read_dlc_training_project(
 
         video_folder_name = table_path.parent.name
         for row_idx in range(len(df)):
-            rel_img, parsed_idx = _extract_training_row_image_parts(df.index[row_idx])
+            if table.path_columns:
+                raw_row_key: Any = (
+                    tuple(df[col].iloc[row_idx] for col in table.path_columns)
+                    if len(table.path_columns) > 1
+                    else df[table.path_columns[0]].iloc[row_idx]
+                )
+            else:
+                raw_row_key = df.index[row_idx]
+            rel_img, parsed_idx = _extract_training_row_image_parts(raw_row_key)
             frame_idx = parsed_idx if parsed_idx is not None else row_idx
             img_name = Path(rel_img).name if rel_img else f"img{frame_idx:06d}.png"
             candidate_img = table_path.parent / img_name

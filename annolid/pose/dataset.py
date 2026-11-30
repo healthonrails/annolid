@@ -732,7 +732,8 @@ def _discover_annotation_records(
                     continue
                 f_idx = _extract_frame_index_from_record(rec, line_i)
                 records_by_frame[f_idx] = rec
-    elif src.is_dir():
+    if src.is_dir():
+        # Always overlay per-frame disk JSONs (manual seeds / edits) over store records.
         json_files = sorted(
             p for p in src.glob("*.json") if not p.name.startswith("pose_schema")
         )
@@ -747,7 +748,7 @@ def _discover_annotation_records(
             fallback_f = int(m.group(1)) if m else idx
             f_idx = _extract_frame_index_from_record(rec, fallback_f)
             records_by_frame[f_idx] = rec
-    else:
+    elif ndjson_file is None:
         raise FileNotFoundError(f"Unsupported annotation source: {src}")
 
     ordered = sorted(records_by_frame.items(), key=lambda kv: kv[0])
@@ -880,7 +881,7 @@ def load_video_pose_samples(
                 if kn not in kp_seen:
                     kp_seen.add(kn)
                     kp_order.append(kn)
-            if insts or include_negative_frames:
+            if insts or (include_negative_frames and is_negative_frame_payload(rec)):
                 parsed_frames.append((f_i, insts))
         if schema is None:
             calms_edges = [

@@ -101,9 +101,8 @@ def fill_missing_predictions(
         tracking_csv_file (_type_): Tracking result csv file path
     """
     df = pd.read_csv(tracking_csv_file)
-
-    # disable false positive warning
-    pd.options.mode.chained_assignment = None
+    if "frame_number" in df.columns:
+        df = df.sort_values("frame_number").reset_index(drop=True)
     all_instance_names = set(df.instance_name.unique())
     count = 0
     if excluded_instances is None:

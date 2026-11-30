@@ -204,6 +204,7 @@ def find_tracking_gaps(video_path: str) -> dict:
                     names.add(shape["label"])
             return names
 
+        disk_json_frames: set[int] = set()
         for file_path in json_directory.glob("*.json"):
             if file_path.name.endswith(
                 "_tracking_stats.json"
@@ -218,6 +219,7 @@ def find_tracking_gaps(video_path: str) -> dict:
                 with open(file_path, "r") as f:
                     data = json.load(f)
 
+                disk_json_frames.add(frame_number)
                 labels_in_frame = _extract_shape_names(data.get("shapes", []))
                 frame_presence.setdefault(frame_number, set()).update(labels_in_frame)
                 all_instance_labels.update(labels_in_frame)
@@ -231,7 +233,7 @@ def find_tracking_gaps(video_path: str) -> dict:
             if store.store_path.is_file():
                 for fno, rec in store.iter_records().items():
                     frame_number = int(fno)
-                    if not isinstance(rec, dict):
+                    if frame_number in disk_json_frames or not isinstance(rec, dict):
                         continue
                     labels_in_frame = _extract_shape_names(rec.get("shapes", []))
                     frame_presence.setdefault(frame_number, set()).update(

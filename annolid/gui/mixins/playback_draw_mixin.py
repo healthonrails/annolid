@@ -127,7 +127,7 @@ class PlaybackDrawMixin:
         value = bar.value() + bar.singleStep() * units
         self.setScroll(orientation, value)
 
-    def resetState(self):
+    def resetState(self, *, clear_trails: bool = True):
         had_large_image = (
             getattr(self, "large_image_backend", None) is not None
             or getattr(self, "_active_image_view", "canvas") != "canvas"
@@ -152,7 +152,10 @@ class PlaybackDrawMixin:
             and viewer_stack.currentWidget() is not canvas
         ):
             viewer_stack.setCurrentWidget(canvas)
-        self.canvas.resetState()
+        try:
+            self.canvas.resetState(clear_trails=clear_trails)
+        except TypeError:
+            self.canvas.resetState()
 
     def _get_playback_clock(self) -> PlaybackClock:
         clock = getattr(self, "_playback_clock", None)

@@ -369,6 +369,24 @@ class PersistenceLifecycleMixin:
                 logger.debug(
                     f"Emitted VideoManagerWidget.json_saved for video: {self.video_file}, JSON: {filename}"
                 )
+            frame_num = getattr(self, "frame_number", None)
+            if frame_num is not None:
+                set_neg_mark = getattr(self, "_set_negative_frame_slider_mark", None)
+                if callable(set_neg_mark):
+                    try:
+                        set_neg_mark(int(frame_num), bool(is_negative_frame))
+                    except Exception:
+                        pass
+                queue_widget = getattr(self, "frame_selection_queue_widget", None)
+                if queue_widget is not None:
+                    try:
+                        queue_widget.mark_frame_labeled(
+                            int(frame_num),
+                            labeled=bool(shapes or is_negative_frame),
+                            negative=bool(is_negative_frame),
+                        )
+                    except Exception:
+                        pass
             return True
         except (LabelFileError, OSError, ValueError) as e:
             self.errorMessage(
@@ -815,25 +833,6 @@ class PersistenceLifecycleMixin:
                     canvas.loadShapes(zone_shapes, replace=True)
 
         canvas.setNegativeFrame(target)
-        frame_num = getattr(self, "frame_number", None)
-        if frame_num is not None:
-            set_neg_mark = getattr(self, "_set_negative_frame_slider_mark", None)
-            if callable(set_neg_mark):
-                try:
-                    set_neg_mark(int(frame_num), target)
-                except Exception:
-                    pass
-            queue_widget = getattr(self, "frame_selection_queue_widget", None)
-            if queue_widget is not None:
-                try:
-                    has_shapes = bool(getattr(canvas, "shapes", None))
-                    queue_widget.mark_frame_labeled(
-                        int(frame_num),
-                        labeled=bool(has_shapes or target),
-                        negative=target,
-                    )
-                except Exception:
-                    pass
 
         if hasattr(self, "setDirty"):
             self.setDirty()
@@ -879,7 +878,11 @@ class PersistenceLifecycleMixin:
         )
         scan_elapsed = time.perf_counter() - scan_started
         seed_frames = sorted(discovered_seed_frames)
-        protected_frames: Set[int] = set(seed_frames)
+        try:
+            neg_frames, _conflicts = discover_negative_frame_indices(prediction_folder)
+        except Exception:
+            neg_frames = set()
+        protected_frames: Set[int] = set(seed_frames) | set(neg_frames)
         next_seed = next(
             (int(seed) for seed in seed_frames if int(seed) > int(self.frame_number)),
             None,
@@ -1088,7 +1091,11 @@ class PersistenceLifecycleMixin:
             self._scan_prediction_json_artifacts(prediction_folder)
         )
         seed_frames = sorted(discovered_seed_frames)
-        protected_frames: Set[int] = set(seed_frames)
+        try:
+            neg_frames, _conflicts = discover_negative_frame_indices(prediction_folder)
+        except Exception:
+            neg_frames = set()
+        protected_frames: Set[int] = set(seed_frames) | set(neg_frames)
 
         current_seed = None
         if seed_frames:
@@ -1148,6 +1155,11 @@ class PersistenceLifecycleMixin:
             )
 
         if deleted_files or store_removed:
+            clear_annotation_caches = getattr(
+                self, "_clear_frame_annotation_caches", None
+            )
+            if callable(clear_annotation_caches):
+                clear_annotation_caches()
             logger.info(
                 "%s prediction JSON(s) removed and %s store record(s) pruned.",
                 deleted_files,
@@ -1261,6 +1273,11 @@ class PersistenceLifecycleMixin:
             )
 
         if deleted_files or store_removed:
+            clear_annotation_caches = getattr(
+                self, "_clear_frame_annotation_caches", None
+            )
+            if callable(clear_annotation_caches):
+                clear_annotation_caches()
             if getattr(self, "seekbar", None) is not None:
                 self.seekbar.removeMarksByType("predicted")
                 self.seekbar.removeMarksByType("predicted_existing")
@@ -1616,6 +1633,31 @@ class PersistenceLifecycleMixin:
                 clear_caches = getattr(self, "_clear_frame_annotation_caches", None)
                 if callable(clear_caches):
                     clear_caches()
+                if frame_num is not None:
+                    set_neg_mark = getattr(
+                        self, "_set_negative_frame_slider_mark", None
+                    )
+                    if callable(set_neg_mark):
+                        try:
+                            set_neg_mark(int(frame_num), False)
+                        except Exception:
+                            pass
+                    if getattr(self, "seekbar", None) is not None and hasattr(
+                        self.seekbar, "removeMark"
+                    ):
+                        for mtype in ("manual_seed", "negative_frame"):
+                            try:
+                                self.seekbar.removeMark(int(frame_num), mtype)
+                            except Exception:
+                                pass
+                    queue_widget = getattr(self, "frame_selection_queue_widget", None)
+                    if queue_widget is not None:
+                        try:
+                            queue_widget.mark_frame_labeled(
+                                int(frame_num), labeled=False, negative=False
+                            )
+                        except Exception:
+                            pass
                 item = (
                     self.fileListWidget.currentItem()
                     if getattr(self, "fileListWidget", None) is not None
