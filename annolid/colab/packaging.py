@@ -272,7 +272,18 @@ def _package_yolo_yaml_dataset(
         for extra_name in ("pose_schema.json", "labels.txt", "classes.txt"):
             extra_file = yaml_dir / extra_name
             if extra_file.is_file():
-                zf.write(extra_file, extra_name)
+                extra_resolved = extra_file.resolve()
+                if (
+                    extra_resolved != yaml_dir
+                    and yaml_dir not in extra_resolved.parents
+                ):
+                    raise PermissionError(
+                        f"Refusing to package sidecar symlink escaping dataset directory: {extra_file}"
+                    )
+                extra_resolved = _validate_allowed_read(
+                    extra_resolved, allowed_read_roots
+                )
+                zf.write(extra_resolved, extra_name)
                 file_count += 1
 
         zf.writestr(
@@ -367,13 +378,27 @@ def _package_generic_yaml_spec(
 
 
 def _validate_zip_members(zip_path: Path) -> list[str]:
+    import stat
+
     names: list[str] = []
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
+            mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                raise ValueError(
+                    f"Refusing symlink member in zip archive: {info.filename}"
+                )
             member = info.filename
-            if member.startswith("/") or member.startswith("\\"):
+            normalized = str(member or "").replace("\\", "/")
+            if (
+                "\x00" in normalized
+                or normalized.startswith("/")
+                or Path(normalized).is_absolute()
+                or Path(normalized).drive
+                or (len(normalized) >= 2 and normalized[1] == ":")
+            ):
                 raise ValueError(f"Unsafe absolute path in zip archive: {member}")
-            parts = Path(member).parts
+            parts = Path(normalized).parts
             if ".." in parts:
                 raise ValueError(
                     f"Unsafe path traversal entry in zip archive: {member}"

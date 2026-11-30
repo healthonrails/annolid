@@ -71,11 +71,15 @@ class AnnolidRunTool(FunctionTool):
             "analyze",
             "build-regression",
             "bundle",
+            "delete",
+            "download",
             "eval",
             "evaluate",
+            "export",
             "flush",
             "gate",
             "generate",
+            "import",
             "install",
             "iterate",
             "login",
@@ -93,12 +97,15 @@ class AnnolidRunTool(FunctionTool):
             "rollback",
             "run",
             "sample",
+            "save",
             "scaffold",
             "set",
             "shadow",
+            "speak",
             "stop",
             "train",
             "upsert",
+            "use",
             "write",
         }
     )
@@ -107,6 +114,7 @@ class AnnolidRunTool(FunctionTool):
             "-o",
             "--apply",
             "--comparisons-csv",
+            "--create",
             "--csv-out",
             "--disagreements-csv",
             "--events-csv",
@@ -142,6 +150,7 @@ class AnnolidRunTool(FunctionTool):
             "--disagreements-csv",
             "--issues-csv",
             "--json-out",
+            "--models-dir",
             "--out",
             "--out-dir",
             "--out-json",
@@ -172,6 +181,8 @@ class AnnolidRunTool(FunctionTool):
             "--dataset-dir",
             "--env-file",
             "--events-csv",
+            "--file",
+            "--from-doc",
             "--gt-labelme-dir",
             "--input",
             "--manifest",
@@ -179,12 +190,16 @@ class AnnolidRunTool(FunctionTool):
             "--ndjson",
             "--pose-schema",
             "--pretrained-model",
+            "--preview",
+            "--prompt",
             "--real-labeled-dir",
             "--run-config",
             "--schema",
+            "--script",
             "--secret-file",
             "--source",
             "--source-dir",
+            "--spec",
             "--token",
             "--video",
             "--video-dir",
@@ -436,6 +451,89 @@ class AnnolidRunTool(FunctionTool):
             ):
                 _check_candidate(tok, write_target=False)
             idx += 1
+
+        # Enforce indirect & host-global boundaries for new subcommands when sandboxed.
+        non_flag = [tok for tok in tokens if not tok.startswith("-")]
+        flag_lows = {
+            tok.split("=", 1)[0].lower() for tok in tokens if tok.startswith("-")
+        }
+
+        if subcommand == "model-zoo":
+            zoo_action = non_flag[1].lower() if len(non_flag) >= 2 else ""
+            zoo_mutates = zoo_action in {
+                "download",
+                "install",
+                "remove",
+                "export",
+            } or (zoo_action == "folder" and "--create" in flag_lows)
+            if zoo_mutates and "--models-dir" not in flag_lows:
+                from annolid.utils.model_assets import pretrained_models_dir
+
+                default_models = pretrained_models_dir().resolve()
+                _resolve_write_path(str(default_models), allowed_dir=self._allowed_dir)
+
+        if subcommand == "voice":
+            voice_action = non_flag[1].lower() if len(non_flag) >= 2 else ""
+            profile_action = non_flag[2].lower() if len(non_flag) >= 3 else ""
+            if voice_action == "profile" and profile_action == "export":
+                # Positional output path: `voice profile export <name> <output>`
+                if len(non_flag) >= 5:
+                    _check_candidate(non_flag[4], write_target=True)
+            elif voice_action == "set" or (
+                voice_action == "profile"
+                and profile_action in {"save", "use", "delete", "import"}
+            ):
+                from annolid.utils.tts_settings import settings_file_path
+
+                store_dir = settings_file_path().parent.resolve()
+                _resolve_write_path(str(store_dir), allowed_dir=self._allowed_dir)
+
+        if subcommand == "tutorial-video":
+            spec_raw = ""
+            out_dir_raw = ""
+            reuse_vo = "--reuse-voiceover" in flag_lows
+            for i, tok in enumerate(tokens):
+                low = tok.lower()
+                if low == "--spec" and i + 1 < len(tokens):
+                    spec_raw = tokens[i + 1]
+                elif low.startswith("--spec="):
+                    spec_raw = tok.split("=", 1)[1]
+                elif low == "--out-dir" and i + 1 < len(tokens):
+                    out_dir_raw = tokens[i + 1]
+                elif low.startswith("--out-dir="):
+                    out_dir_raw = tok.split("=", 1)[1]
+            if spec_raw:
+                from annolid.domain.tutorial_video import load_tutorial_spec
+                from .tutorial_video import AnnolidTutorialVideoTool
+
+                spec_cand = Path(spec_raw).expanduser()
+                spec_resolved = (
+                    spec_cand if spec_cand.is_absolute() else (base_dir / spec_cand)
+                ).resolve()
+                _check_candidate(str(spec_resolved), write_target=False)
+                if spec_resolved.is_file():
+                    validator = AnnolidTutorialVideoTool(
+                        allowed_dir=self._allowed_dir,
+                        allowed_read_roots=self._allowed_read_roots,
+                    )
+                    spec_obj = load_tutorial_spec(spec_resolved)
+                    validator._validate_spec_read_boundaries(
+                        spec_obj, base_dir=spec_resolved.parent
+                    )
+                    if reuse_vo and out_dir_raw:
+                        out_cand = Path(out_dir_raw).expanduser()
+                        out_resolved = (
+                            out_cand
+                            if out_cand.is_absolute()
+                            else (base_dir / out_cand)
+                        ).resolve()
+                        vo_manifest = (
+                            out_resolved / "voiceover" / "voiceover_manifest.json"
+                        )
+                        if vo_manifest.is_file():
+                            validator._validate_voiceover_manifest_boundaries(
+                                vo_manifest
+                            )
 
     @classmethod
     def _is_mutating(cls, argv: Sequence[str]) -> bool:

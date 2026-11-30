@@ -301,9 +301,12 @@ class RealtimeBotReportThrottle:
             "If tool calls are available, you may use them."
         )
         if request_email:
-            to_hint = self.email_to or "configured recipient"
+            safe_to = "configured recipient"
+            raw_to = str(self.email_to or "").strip()
+            if raw_to and "@" in raw_to and not any(ch.isspace() for ch in raw_to):
+                safe_to = raw_to
             prompt += (
-                f"\nAfter analysis, call the `email` tool to send the report to {to_hint}."
+                f"\nAfter analysis, call the `email` tool to send the report to {safe_to}."
                 "\nUse subject: Realtime detection report."
                 "\nIn your chat reply, confirm whether email tool call succeeded."
             )

@@ -685,43 +685,66 @@ def resolve_preview_image_path(entry: ModelZooEntry) -> Path | None:
     return None
 
 
+_MAX_MODEL_DOWNLOAD_BYTES = 16 * 1024 * 1024 * 1024  # 16 GiB safety cap
+
+
+class _DownloadCancelledError(RuntimeError):
+    """Raised when a model download is cancelled via ``stop_event``."""
+
+
 def _stream_http_download(
     url: str,
     target: Path,
     *,
     stop_event: threading.Event | None = None,
     progress_callback: ProgressCallback | None = None,
+    max_bytes: int = _MAX_MODEL_DOWNLOAD_BYTES,
 ) -> Path:
+    from annolid.utils.safe_http import safe_urlopen
+
     safe_url = _validate_http_download_url(url)
     target.parent.mkdir(parents=True, exist_ok=True)
-    part_path = target.with_name(f"{target.name}.part")
-    req = urllib.request.Request(  # noqa: S310 - scheme validated above
+    req = urllib.request.Request(  # noqa: S310 - validated by safe_urlopen
         safe_url,
         headers={"User-Agent": "Annolid-ModelZoo/1.0"},
     )
     downloaded = 0
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:  # noqa: S310
+        with safe_urlopen(
+            req,
+            timeout=120,
+            allow_private=False,
+            allow_loopback=False,
+        ) as resp:
             raw_len = resp.headers.get("Content-Length")
             total = int(raw_len) if raw_len and raw_len.isdigit() else None
+            if total is not None and total > max_bytes:
+                raise ValueError(
+                    f"Download for {target.name} exceeds size limit ({total} > {max_bytes} bytes)."
+                )
             if progress_callback is not None:
                 progress_callback(0, total, f"Downloading {target.name}…")
-            with part_path.open("wb") as fh:
+            with target.open("wb") as fh:
                 while True:
                     if stop_event is not None and stop_event.is_set():
-                        raise RuntimeError(f"Download cancelled for {target.name}.")
+                        raise _DownloadCancelledError(
+                            f"Download cancelled for {target.name}."
+                        )
                     chunk = resp.read(1024 * 1024)
                     if not chunk:
                         break
-                    fh.write(chunk)
                     downloaded += len(chunk)
+                    if downloaded > max_bytes:
+                        raise ValueError(
+                            f"Download for {target.name} exceeded size limit ({max_bytes} bytes)."
+                        )
+                    fh.write(chunk)
                     if progress_callback is not None:
                         progress_callback(
                             downloaded, total, f"Downloading {target.name}…"
                         )
-        os.replace(part_path, target)
     except Exception:
-        part_path.unlink(missing_ok=True)
+        target.unlink(missing_ok=True)
         raise
     return target
 
@@ -731,13 +754,15 @@ def _verify_artifact_file(
     artifact: ModelZooArtifact,
     *,
     verify_checksum: bool,
+    unlink_on_mismatch: bool = True,
 ) -> bool | None:
     if not verify_checksum:
         return None
     if artifact.sha256:
         actual = sha256sum(target)
         if not hmac.compare_digest(actual, artifact.sha256):
-            target.unlink(missing_ok=True)
+            if unlink_on_mismatch:
+                target.unlink(missing_ok=True)
             raise RuntimeError(
                 f"Checksum mismatch for {target.name}: "
                 f"expected sha256={artifact.sha256}, got sha256={actual}"
@@ -746,7 +771,8 @@ def _verify_artifact_file(
     if artifact.md5:
         actual = md5sum(target)
         if not hmac.compare_digest(actual, artifact.md5):
-            target.unlink(missing_ok=True)
+            if unlink_on_mismatch:
+                target.unlink(missing_ok=True)
             raise RuntimeError(
                 f"Checksum mismatch for {target.name}: "
                 f"expected md5={artifact.md5}, got md5={actual}"
@@ -830,33 +856,41 @@ def _download_single_artifact(
         )
 
     last_error: Exception | None = None
+    part_path = target.with_name(f"{target.name}.part")
     for url in urls_to_try:
         if stop_event is not None and stop_event.is_set():
-            raise RuntimeError(f"Download cancelled for {file_name}.")
+            raise _DownloadCancelledError(f"Download cancelled for {file_name}.")
+        part_path.unlink(missing_ok=True)
         try:
             if _is_google_drive_url(url) or artifact.source_type == "google_drive":
                 if progress_callback is not None:
                     progress_callback(
                         0, None, f"Downloading {file_name} via Google Drive…"
                     )
-                target.unlink(missing_ok=True)
-                _cached_download(url, target, quiet=True, fuzzy=True)
+                _cached_download(url, part_path, quiet=True, fuzzy=True)
             else:
                 _stream_http_download(
                     url,
-                    target,
+                    part_path,
                     stop_event=stop_event,
                     progress_callback=progress_callback,
                 )
-            if not target.is_file():
+            if not part_path.is_file():
                 raise RuntimeError(f"Download did not produce file: {target}")
             verified = _verify_artifact_file(
-                target, artifact, verify_checksum=verify_checksum
+                part_path,
+                artifact,
+                verify_checksum=verify_checksum,
+                unlink_on_mismatch=True,
             )
+            os.replace(part_path, target)
             return target, verified, False
+        except _DownloadCancelledError:
+            part_path.unlink(missing_ok=True)
+            raise
         except Exception as exc:
             last_error = exc
-            target.unlink(missing_ok=True)
+            part_path.unlink(missing_ok=True)
             continue
 
     assert last_error is not None
@@ -1087,6 +1121,12 @@ def install_local_model(
         )
         slug = sanitize_entry_id(hint)
 
+    builtin_ids = {entry.id for entry in load_builtin_catalog()}
+    if slug in builtin_ids:
+        raise ValueError(
+            f"Model ID {slug!r} conflicts with a built-in Model Zoo entry; choose a distinct ID."
+        )
+
     display_name = (
         str(name or "").strip() or slug.replace("_", " ").replace("-", " ").title()
     )
@@ -1109,7 +1149,8 @@ def install_local_model(
         dst_preview = _ensure_within_dir(
             target_dir / f"preview{preview_ext}", target_dir
         )
-        shutil.copy2(src_preview, dst_preview)
+        if src_preview != dst_preview.resolve():
+            shutil.copy2(src_preview, dst_preview)
         preview_rel = dst_preview.name
 
     extracted_classes: tuple[str, ...]
@@ -1322,7 +1363,8 @@ def export_model_bundle(
         dst_preview = _ensure_within_dir(
             bundle_dir / f"preview{preview_ext}", bundle_dir
         )
-        shutil.copy2(src_preview, dst_preview)
+        if src_preview != dst_preview.resolve():
+            shutil.copy2(src_preview, dst_preview)
         preview_rel = dst_preview.name
 
     if classes is not None and str(classes).strip():
@@ -1466,19 +1508,46 @@ def remove_local_model(
         shutil.rmtree(folder_target)
         return {"entry_id": slug, "removed": str(folder_target)}
 
-    # Check if it corresponds to a flat drop-in local model
+    # Check local card whose directory name differs from card id, or flat drop-in files.
     status = get_zoo_model(slug, models_dir=models_root)
+    if status.entry.origin == "local_card" and status.entry.local_dir:
+        card_dir = _ensure_within_dir(Path(status.entry.local_dir), models_root)
+        if card_dir.is_dir() and not card_dir.is_symlink():
+            shutil.rmtree(card_dir)
+            return {"entry_id": slug, "removed": str(card_dir)}
+
     if status.entry.origin != "local_dropin" or not status.local_paths:
         raise FileNotFoundError(
             f"No removable local installation found in {models_root} for {entry_id!r}"
         )
 
     removed_paths: list[str] = []
-    for path in status.local_paths:
+    root_resolved = models_root.resolve()
+    dropin_candidates: list[Path] = []
+    for artifact in status.entry.artifacts:
+        cand = models_root / _validate_safe_filename(artifact.file_name)
+        if cand.is_symlink() or cand.exists():
+            dropin_candidates.append(cand)
+    if not dropin_candidates:
+        dropin_candidates = list(status.local_paths)
+
+    for path in dropin_candidates:
+        if path.is_symlink():
+            parent_resolved = path.parent.resolve()
+            if (
+                parent_resolved != root_resolved
+                and root_resolved not in parent_resolved.parents
+            ):
+                raise ValueError(
+                    f"Refusing to remove symlink outside models directory: {path}"
+                )
+            path.unlink()
+            removed_paths.append(str(path))
+            continue
         safe_path = _ensure_within_dir(path, models_root)
-        if safe_path.is_dir() and not safe_path.is_symlink():
+        if safe_path.is_dir():
             shutil.rmtree(safe_path)
-        elif safe_path.exists() or safe_path.is_symlink():
+        elif safe_path.exists():
             safe_path.unlink()
         removed_paths.append(str(safe_path))
 

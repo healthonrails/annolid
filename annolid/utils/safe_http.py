@@ -369,7 +369,11 @@ def safe_urlopen(
     active_urlopen = (
         urlopen_func if urlopen_func is not None else urllib.request.urlopen
     )
-    is_mocked = active_urlopen is not _ORIGINAL_URLOPEN
+    is_mocked = (
+        active_urlopen is not _ORIGINAL_URLOPEN
+        or getattr(active_urlopen, "__module__", None) != "urllib.request"
+        or getattr(active_urlopen, "__name__", None) != "urlopen"
+    )
 
     url = (
         request_or_url.full_url

@@ -2,10 +2,28 @@ from __future__ import annotations
 
 import json
 import ipaddress
+from pathlib import Path
 import re
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from email.utils import parseaddr
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, Sequence
+
+
+_ALLOWED_STREAM_SCHEMES = frozenset(
+    {"rtsp", "rtsps", "rtp", "http", "https", "srt", "tcp", "udp"}
+)
+
+
+def _is_within_any_root(candidate: Path, roots: Sequence[str | Path]) -> bool:
+    resolved = candidate.expanduser().resolve()
+    for root in roots:
+        try:
+            root_resolved = Path(root).expanduser().resolve()
+        except Exception:
+            continue
+        if resolved == root_resolved or root_resolved in resolved.parents:
+            return True
+    return False
 
 
 _SENSITIVE_QUERY_KEY_RE = re.compile(
@@ -133,6 +151,8 @@ def start_realtime_stream_tool(
     detection_segment_postbuffer_sec: float | None = None,
     detection_segment_min_duration_sec: float | None = None,
     detection_segment_max_duration_sec: float | None = None,
+    allowed_write_roots: Sequence[str | Path] | None = None,
+    allowed_read_roots: Sequence[str | Path] | None = None,
     invoke_start: Callable[
         [str, str, str, float, str, str, bool, float, int, str],
         bool,
@@ -141,6 +161,43 @@ def start_realtime_stream_tool(
 ) -> Dict[str, Any]:
     model_text = str(model_name or "").strip()
     camera_text = str(camera_source or "").strip()
+    if len(camera_text) > 2048 or any(ch in camera_text for ch in ("\x00", "\n", "\r")):
+        return {"ok": False, "error": "camera_source is invalid or too long."}
+    if camera_text:
+        is_index = bool(re.fullmatch(r"\d{1,4}", camera_text))
+        has_scheme = bool(re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", camera_text))
+        if has_scheme:
+            scheme = camera_text.split("://", 1)[0].strip().lower()
+            if scheme not in _ALLOWED_STREAM_SCHEMES:
+                return {
+                    "ok": False,
+                    "error": f"Unsupported stream URL scheme: {scheme}",
+                }
+        elif not is_index:
+            if allowed_read_roots is not None:
+                if not _is_within_any_root(Path(camera_text), allowed_read_roots):
+                    return {
+                        "ok": False,
+                        "error": (
+                            "camera_source path resolves outside allowed read roots."
+                        ),
+                    }
+    if len(model_text) > 1024 or any(ch in model_text for ch in ("\x00", "\n", "\r")):
+        return {"ok": False, "error": "model_name is invalid or too long."}
+    if model_text and allowed_read_roots is not None:
+        looks_like_path = (
+            "/" in model_text
+            or "\\" in model_text
+            or model_text.startswith("~")
+            or ".." in Path(model_text).parts
+        )
+        if looks_like_path and not _is_within_any_root(
+            Path(model_text), allowed_read_roots
+        ):
+            return {
+                "ok": False,
+                "error": "model_name path resolves outside allowed read roots.",
+            }
     viewer = str(viewer_type or "threejs").strip().lower()
     if viewer not in {"pyqt", "threejs"}:
         viewer = "threejs"
@@ -198,7 +255,12 @@ def start_realtime_stream_tool(
     elif isinstance(bot_watch_labels, str):
         watch_labels = [p.strip() for p in bot_watch_labels.split(",") if p.strip()]
     watch_labels_csv = ",".join(watch_labels)
-    email_to = str(bot_email_to or "").strip()
+    raw_email_to = str(bot_email_to or "").strip()
+    email_to = _normalize_email_recipient(raw_email_to)
+    if raw_email_to and (
+        not email_to or any(ch in raw_email_to for ch in ("\n", "\r"))
+    ):
+        return {"ok": False, "error": "bot_email_to must be a valid email address."}
     segment_targets: list[str] = []
     if isinstance(detection_segment_targets, list):
         segment_targets = [
@@ -238,8 +300,21 @@ def start_realtime_stream_tool(
     if seg_max_duration <= seg_min_duration:
         seg_max_duration = min(3600.0, seg_min_duration + 1.0)
     seg_output_dir = str(detection_segment_output_dir or "").strip()
-    if len(seg_output_dir) > 2048:
-        seg_output_dir = seg_output_dir[:2048]
+    if len(seg_output_dir) > 2048 or any(
+        ch in seg_output_dir for ch in ("\x00", "\n", "\r")
+    ):
+        return {
+            "ok": False,
+            "error": "detection_segment_output_dir is invalid or too long.",
+        }
+    if seg_output_dir and allowed_write_roots is not None:
+        if not _is_within_any_root(Path(seg_output_dir), allowed_write_roots):
+            return {
+                "ok": False,
+                "error": (
+                    "detection_segment_output_dir resolves outside allowed output roots."
+                ),
+            }
 
     start_options_json = json.dumps(
         {

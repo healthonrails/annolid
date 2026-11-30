@@ -241,14 +241,20 @@ def _load_media_asset(
 
     frames: list[Any] = []
     if kind == "sequence":
+        seq_root = resolved.resolve()
         files = sorted(
             p
-            for p in resolved.iterdir()
+            for p in seq_root.iterdir()
             if p.is_file() and p.suffix.lower() in _IMAGE_EXTENSIONS
         )
         selected = files[:: max(1, int(asset.step))][: max(1, int(asset.max_frames))]
         for p in selected:
-            img = QtGui.QImage(str(p))
+            p_resolved = p.resolve()
+            if p_resolved != seq_root and seq_root not in p_resolved.parents:
+                raise ValueError(
+                    f"Tutorial sequence media entry escapes sequence directory: {p}"
+                )
+            img = QtGui.QImage(str(p_resolved))
             if not img.isNull():
                 frames.append(img)
     elif kind == "video":
@@ -1169,7 +1175,7 @@ def _render_builtin_scene(ctx: SceneRenderContext, painter: Any) -> None:
                     ctx.media[idx].frame_at(ctx.local_t),
                     inner_r,
                     radius=10,
-                    cover=(ctx.media[idx].asset.fit != "contain" or True),
+                    cover=(ctx.media[idx].asset.fit != "contain"),
                 )
             else:
                 draw_placeholder_card(painter, inner_r, lbl, "", pal, dark=dark)
@@ -1336,6 +1342,7 @@ def compose_tutorial_video(
     scale_x = w / float(CANVAS_W)
     scale_y = h / float(CANVAS_H)
 
+    tmp_video_path = video_path.with_name(f".{video_path.stem}.part{video_path.suffix}")
     cmd = [
         ffmpeg_bin,
         "-y",
@@ -1374,13 +1381,14 @@ def compose_tutorial_video(
         "-movflags",
         "+faststart",
         "-shortest",
-        str(video_path),
+        str(tmp_video_path),
     ]
+    stderr_file = tempfile.TemporaryFile(mode="w+b")
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stderr=stderr_file,
     )
     assert proc.stdin is not None
 
@@ -1442,45 +1450,53 @@ def compose_tutorial_video(
             scene_dur = max(0.001, t1 - t0)
 
             painter = QtGui.QPainter(frame_img)
-            painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
-            painter.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
-            _paint_scene(s_idx, local_t, scene_dur, t_global, painter)
+            try:
+                painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+                painter.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
+                _paint_scene(s_idx, local_t, scene_dur, t_global, painter)
 
-            if fade_s > 0.0 and s_idx > 0 and local_t < fade_s:
-                pt0, pt1 = timings[s_idx - 1]
-                p_prev = QtGui.QPainter(prev_img)
-                p_prev.setRenderHint(QtGui.QPainter.Antialiasing, True)
-                p_prev.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
-                _paint_scene(
-                    s_idx - 1, pt1 - pt0, max(0.001, pt1 - pt0), t_global, p_prev
-                )
-                p_prev.end()
-                painter.setOpacity(1.0 - ease_in_out(local_t / fade_s))
-                painter.drawImage(0, 0, prev_img)
-                painter.setOpacity(1.0)
+                if fade_s > 0.0 and s_idx > 0 and local_t < fade_s:
+                    pt0, pt1 = timings[s_idx - 1]
+                    p_prev = QtGui.QPainter(prev_img)
+                    try:
+                        p_prev.setRenderHint(QtGui.QPainter.Antialiasing, True)
+                        p_prev.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
+                        _paint_scene(
+                            s_idx - 1,
+                            pt1 - pt0,
+                            max(0.001, pt1 - pt0),
+                            t_global,
+                            p_prev,
+                        )
+                    finally:
+                        p_prev.end()
+                    painter.setOpacity(1.0 - ease_in_out(local_t / fade_s))
+                    painter.drawImage(0, 0, prev_img)
+                    painter.setOpacity(1.0)
 
-            if t_global < 0.35:
-                painter.fillRect(
-                    0,
-                    0,
-                    w,
-                    h,
-                    QtGui.QColor(11, 22, 34, int(255 * (1.0 - t_global / 0.35))),
-                )
-            elif (total_dur - t_global) < 0.45:
-                painter.fillRect(
-                    0,
-                    0,
-                    w,
-                    h,
-                    QtGui.QColor(
-                        11,
-                        22,
-                        34,
-                        int(255 * (1.0 - max(0.0, total_dur - t_global) / 0.45)),
-                    ),
-                )
-            painter.end()
+                if t_global < 0.35:
+                    painter.fillRect(
+                        0,
+                        0,
+                        w,
+                        h,
+                        QtGui.QColor(11, 22, 34, int(255 * (1.0 - t_global / 0.35))),
+                    )
+                elif (total_dur - t_global) < 0.45:
+                    painter.fillRect(
+                        0,
+                        0,
+                        w,
+                        h,
+                        QtGui.QColor(
+                            11,
+                            22,
+                            34,
+                            int(255 * (1.0 - max(0.0, total_dur - t_global) / 0.45)),
+                        ),
+                    )
+            finally:
+                painter.end()
 
             if fi == thumb_frame:
                 thumb = frame_img.scaled(
@@ -1517,15 +1533,23 @@ def compose_tutorial_video(
 
     timeout_s = max(120, int(total_dur * 6))
     try:
-        _, stderr_bytes = proc.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        _, stderr_bytes = proc.communicate()
-        raise RuntimeError(
-            f"FFmpeg timed out after {timeout_s}s encoding {video_path}."
-        ) from write_error
+        try:
+            proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            tmp_video_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"FFmpeg timed out after {timeout_s}s encoding {video_path}."
+            ) from write_error
+
+        stderr_file.seek(0)
+        stderr_bytes = stderr_file.read()
+    finally:
+        stderr_file.close()
 
     if write_error is not None:
+        tmp_video_path.unlink(missing_ok=True)
         stderr_txt = stderr_bytes.decode("utf-8", errors="replace").strip()
         raise RuntimeError(
             f"Failed while piping video frames to FFmpeg: {write_error}"
@@ -1533,11 +1557,14 @@ def compose_tutorial_video(
         ) from write_error
 
     if proc.returncode != 0:
+        tmp_video_path.unlink(missing_ok=True)
         stderr_txt = stderr_bytes.decode("utf-8", errors="replace").strip()
         raise RuntimeError(
             f"FFmpeg exited with code {proc.returncode} while encoding {video_path}."
             + (f"\n{stderr_txt}" if stderr_txt else "")
         )
+
+    os.replace(tmp_video_path, video_path)
 
     return ComposeResult(
         video_path=video_path,

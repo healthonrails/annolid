@@ -725,9 +725,31 @@ def validate_tutorial_spec(
         errors.append(
             f"Resolution {spec.width}x{spec.height} is too small (minimum 320x240)."
         )
+    if spec.width > 7680 or spec.height > 4320:
+        errors.append(
+            f"Resolution {spec.width}x{spec.height} exceeds maximum supported 7680x4320."
+        )
     if spec.width % 2 != 0 or spec.height % 2 != 0:
         errors.append(
             f"Resolution {spec.width}x{spec.height} must use even dimensions for H.264 yuv420p."
+        )
+    if not (0 <= int(spec.crf) <= 51):
+        errors.append(f"CRF must be between 0 and 51 (got {spec.crf}).")
+    allowed_presets = {
+        "ultrafast",
+        "superfast",
+        "veryfast",
+        "faster",
+        "fast",
+        "medium",
+        "slow",
+        "slower",
+        "veryslow",
+        "placebo",
+    }
+    if str(spec.preset or "medium").strip().lower() not in allowed_presets:
+        errors.append(
+            f"Unsupported x264 preset {spec.preset!r}; expected one of {sorted(allowed_presets)}."
         )
     if not (1 <= spec.fps <= 120):
         errors.append(f"FPS must be between 1 and 120 (got {spec.fps}).")

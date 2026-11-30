@@ -3614,6 +3614,15 @@ class StreamingChatTask(
             camera_source,
             intent=source_intent,
         )
+        from annolid.utils.log_paths import resolve_annolid_realtime_logs_root
+        from annolid.utils.model_assets import pretrained_models_dir
+
+        write_roots = [Path(self.workspace), resolve_annolid_realtime_logs_root()]
+        read_roots = [
+            Path(self.workspace),
+            resolve_annolid_realtime_logs_root(),
+            pretrained_models_dir(),
+        ]
         return gui_start_realtime_stream_tool(
             camera_source=resolved_camera_source,
             model_name=model_name,
@@ -3636,6 +3645,8 @@ class StreamingChatTask(
             detection_segment_postbuffer_sec=detection_segment_postbuffer_sec,
             detection_segment_min_duration_sec=detection_segment_min_duration_sec,
             detection_segment_max_duration_sec=detection_segment_max_duration_sec,
+            allowed_write_roots=write_roots,
+            allowed_read_roots=read_roots,
             invoke_start=lambda camera_text,
             model_text,
             targets,

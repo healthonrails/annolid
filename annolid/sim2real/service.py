@@ -4,8 +4,9 @@ import json
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 import cv2
 
@@ -186,16 +187,24 @@ class Sim2RealWorkflowService:
         project_dir: str | Path,
         *,
         colab_service: Optional[ColabWorkflowService] = None,
+        allowed_read_roots: Optional[Sequence[Path | str]] = None,
     ) -> None:
         self.project_dir = Path(project_dir).expanduser().resolve()
         self.project_dir.mkdir(parents=True, exist_ok=True)
         self.store = Sim2RealProjectStore(self.project_dir)
         self._colab_service = colab_service
+        self._allowed_read_roots = (
+            tuple(Path(p).expanduser().resolve() for p in allowed_read_roots)
+            if allowed_read_roots
+            else None
+        )
 
     @property
     def colab(self) -> ColabWorkflowService:
         if self._colab_service is None:
-            self._colab_service = ColabWorkflowService()
+            self._colab_service = ColabWorkflowService(
+                allowed_read_roots=self._allowed_read_roots
+            )
         return self._colab_service
 
     def load_state(self) -> Sim2RealProjectState:
@@ -353,6 +362,65 @@ class Sim2RealWorkflowService:
     # Step 3 & 4: Train / fine-tune + evaluate on example videos
     # ------------------------------------------------------------------ #
 
+    @staticmethod
+    def _run_cancellable_subprocess(
+        cmd: Sequence[str],
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        timeout_sec: Optional[float] = None,
+        cancel_message: str = "Sim-to-Real local subprocess cancelled.",
+    ) -> subprocess.CompletedProcess[str]:
+        import tempfile
+
+        with (
+            tempfile.TemporaryFile(
+                mode="w+t", encoding="utf-8", errors="replace"
+            ) as out_f,
+            tempfile.TemporaryFile(
+                mode="w+t", encoding="utf-8", errors="replace"
+            ) as err_f,
+        ):
+            proc = subprocess.Popen(
+                list(cmd),
+                stdout=out_f,
+                stderr=err_f,
+                text=True,
+            )
+            start_ts = time.monotonic()
+            try:
+                while proc.poll() is None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=5.0)
+                        raise InterruptedError(cancel_message)
+                    if timeout_sec is not None and (
+                        time.monotonic() - start_ts
+                    ) > float(timeout_sec):
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=5.0)
+                        raise subprocess.TimeoutExpired(list(cmd), timeout_sec)
+                    time.sleep(0.2)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+            out_f.seek(0)
+            err_f.seek(0)
+            return subprocess.CompletedProcess(
+                args=list(cmd),
+                returncode=int(proc.returncode or 0),
+                stdout=out_f.read(),
+                stderr=err_f.read(),
+            )
+
     def _run_local_train(
         self,
         *,
@@ -364,6 +432,7 @@ class Sim2RealWorkflowService:
         batch: Optional[int],
         output_dir: Path,
         log_callback: LogCallback,
+        cancel_event: Optional[threading.Event] = None,
     ) -> tuple[str, str]:
         output_dir.mkdir(parents=True, exist_ok=True)
         model_norm = str(model or "yolo").strip().lower()
@@ -431,11 +500,10 @@ class Sim2RealWorkflowService:
         _emit_log(
             log_callback, f"Running local training ({model_norm}): {' '.join(cmd)}"
         )
-        proc = subprocess.run(
+        proc = self._run_cancellable_subprocess(
             cmd,
-            capture_output=True,
-            text=True,
-            check=False,
+            cancel_event=cancel_event,
+            cancel_message=f"Local training ({model_norm}) cancelled.",
         )
         if proc.stdout:
             for line in proc.stdout.splitlines()[-25:]:
@@ -457,6 +525,7 @@ class Sim2RealWorkflowService:
         model: str = "yolo",
         task: str = "yolo_seg",
         log_callback: LogCallback,
+        cancel_event: Optional[threading.Event] = None,
     ) -> str:
         output_dir.mkdir(parents=True, exist_ok=True)
         model_norm = str(model or "yolo").strip().lower()
@@ -480,7 +549,12 @@ class Sim2RealWorkflowService:
             _emit_log(
                 log_callback, f"Running local Keypoint R-CNN eval: {' '.join(cmd)}"
             )
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            proc = self._run_cancellable_subprocess(
+                cmd,
+                cancel_event=cancel_event,
+                timeout_sec=3600.0,
+                cancel_message="Local Keypoint R-CNN inference cancelled.",
+            )
             if proc.returncode != 0:
                 raise RuntimeError(
                     f"Local Keypoint R-CNN inference failed (exit {proc.returncode}): "
@@ -514,6 +588,8 @@ class Sim2RealWorkflowService:
                 finally:
                     cap.release()
             for f_i, fp in enumerate(frame_paths):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Local DINO-KpSeg inference cancelled.")
                 raw_out = output_dir / f"_dino_raw_{f_i:04d}.json"
                 cmd = [
                     sys.executable,
@@ -530,7 +606,12 @@ class Sim2RealWorkflowService:
                     "--out",
                     str(raw_out),
                 ]
-                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                proc = self._run_cancellable_subprocess(
+                    cmd,
+                    cancel_event=cancel_event,
+                    timeout_sec=600.0,
+                    cancel_message="Local DINO-KpSeg inference cancelled.",
+                )
                 if proc.returncode != 0 or not raw_out.is_file():
                     continue
                 pred_data = json.loads(raw_out.read_text(encoding="utf-8"))
@@ -604,11 +685,11 @@ class Sim2RealWorkflowService:
         if str(task or "").strip().lower() == "yolo_pose":
             cmd.append("--save-pose-bbox")
         _emit_log(log_callback, f"Running local evaluation inference: {' '.join(cmd)}")
-        proc = subprocess.run(
+        proc = self._run_cancellable_subprocess(
             cmd,
-            capture_output=True,
-            text=True,
-            check=False,
+            cancel_event=cancel_event,
+            timeout_sec=3600.0,
+            cancel_message="Local evaluation inference cancelled.",
         )
         if proc.returncode != 0:
             raise RuntimeError(
@@ -813,6 +894,7 @@ class Sim2RealWorkflowService:
                     batch=batch,
                     output_dir=train_out_dir,
                     log_callback=log_callback,
+                    cancel_event=cancel_event,
                 )
                 record.train_output_dir = out_dir_str
                 record.best_weights_path = best_pt
@@ -900,6 +982,7 @@ class Sim2RealWorkflowService:
                                 model=model_norm,
                                 task=sim_config.task,
                                 log_callback=log_callback,
+                                cancel_event=cancel_event,
                             )
                         )
             elif not record.best_weights_path:
@@ -1175,6 +1258,7 @@ class Sim2RealWorkflowService:
         eval_max_frames: int = 24,
         ground_truth_labelme_dir: Optional[str | Path] = None,
         log_callback: LogCallback = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> SimIterationEvaluation:
         """Evaluate any checkpoint directly on the project's example video(s) without retraining."""
         state = self.load_state()
@@ -1251,6 +1335,7 @@ class Sim2RealWorkflowService:
                             model=model_norm,
                             task=task_name,
                             log_callback=log_callback,
+                            cancel_event=cancel_event,
                         )
                     )
         finally:

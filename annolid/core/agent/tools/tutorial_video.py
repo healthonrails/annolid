@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from typing import Any, Sequence
 
 from annolid.domain.tutorial_video import (
@@ -23,6 +26,7 @@ from annolid.domain.tutorial_video import (
     validate_tutorial_spec,
 )
 from annolid.services.tutorial_video_service import (
+    _resolve_manifest_relative_path,
     generate_publish_assets,
     list_tutorial_layouts,
     list_tutorial_themes,
@@ -32,6 +36,9 @@ from annolid.services.tutorial_video_service import (
 
 from .common import _resolve_read_path, _resolve_write_path
 from .function_base import FunctionTool
+
+_DEFAULT_RENDER_TUTORIAL_VIDEO = render_tutorial_video
+_SEQUENCE_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
 
 
 class AnnolidTutorialVideoTool(FunctionTool):
@@ -192,6 +199,36 @@ class AnnolidTutorialVideoTool(FunctionTool):
     def _check_write(self, raw_path: str) -> Path:
         return _resolve_write_path(raw_path, allowed_dir=self._allowed_dir)
 
+    def _validate_voiceover_manifest_boundaries(self, manifest_path: Path) -> None:
+        resolved_manifest = self._check_read(str(manifest_path))
+        if not resolved_manifest.is_file():
+            return
+        try:
+            manifest = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(manifest, dict):
+            return
+        vo_dir = resolved_manifest.parent
+        for key in ("master_audio", "srt_file"):
+            raw_rel = manifest.get(key)
+            if not raw_rel:
+                continue
+            try:
+                resolved_asset = _resolve_manifest_relative_path(
+                    vo_dir, str(raw_rel), key
+                )
+            except ValueError as exc:
+                raise PermissionError(
+                    f"Voiceover manifest field '{key}' references blocked path: {exc}"
+                ) from exc
+            try:
+                self._check_read(str(resolved_asset))
+            except PermissionError as exc:
+                raise PermissionError(
+                    f"Voiceover manifest field '{key}' references blocked path: {exc}"
+                ) from exc
+
     def _validate_spec_read_boundaries(
         self, spec: TutorialVideoSpec, *, base_dir: Path | None
     ) -> None:
@@ -199,11 +236,99 @@ class AnnolidTutorialVideoTool(FunctionTool):
             spec, base_dir=base_dir
         ):
             try:
-                self._check_read(str(resolved_path))
+                checked = self._check_read(str(resolved_path))
             except PermissionError as exc:
                 raise PermissionError(
                     f"Storyboard field '{field_name}' references blocked path: {exc}"
                 ) from exc
+            if field_name == "voice.manifest_path" and checked.is_file():
+                self._validate_voiceover_manifest_boundaries(checked)
+            elif checked.is_dir():
+                for child in sorted(checked.iterdir()):
+                    if child.suffix.lower() not in _SEQUENCE_IMAGE_EXTS:
+                        continue
+                    try:
+                        self._check_read(str(child.resolve()))
+                    except PermissionError as exc:
+                        raise PermissionError(
+                            f"Storyboard field '{field_name}' contains symlink/file outside allowed roots: {exc}"
+                        ) from exc
+
+    @staticmethod
+    def _render_in_subprocess(
+        spec_path: Path,
+        out_dir: Path,
+        *,
+        reuse_voiceover: bool,
+        silent: bool,
+        silent_duration_s: float | None,
+        profile: str | None,
+        engine: str | None,
+        voice: str | None,
+        prompt_path: str | None,
+        speed: float | None,
+        lang: str | None,
+        add_chimes: bool | None,
+        verify: bool,
+        write_publish_copy: bool,
+    ) -> str:
+        cmd = [
+            sys.executable,
+            "-m",
+            "annolid.engine.cli",
+            "tutorial-video",
+            "render",
+            "--spec",
+            str(spec_path),
+            "--out-dir",
+            str(out_dir),
+            "--json",
+        ]
+        if reuse_voiceover:
+            cmd.append("--reuse-voiceover")
+        if silent:
+            cmd.append("--silent")
+        if silent_duration_s is not None:
+            cmd.extend(["--silent-duration", str(float(silent_duration_s))])
+        if profile:
+            cmd.extend(["--profile", str(profile)])
+        if engine:
+            cmd.extend(["--engine", str(engine)])
+        if voice:
+            cmd.extend(["--voice", str(voice)])
+        if prompt_path:
+            cmd.extend(["--prompt", str(prompt_path)])
+        if speed is not None:
+            cmd.extend(["--speed", str(float(speed))])
+        if lang:
+            cmd.extend(["--lang", str(lang)])
+        if add_chimes is False:
+            cmd.append("--no-chimes")
+        if not verify:
+            cmd.append("--no-verify")
+        if not write_publish_copy:
+            cmd.append("--no-publish")
+
+        env = dict(os.environ)
+        env["QT_QPA_PLATFORM"] = "offscreen"
+        env["ANNOLID_DISABLE_BOT_AUTOSTART"] = "1"
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=1800,
+            check=False,
+        )
+        stdout_text = (proc.stdout or "").strip()
+        if proc.returncode != 0:
+            err = (proc.stderr or stdout_text or f"exit code {proc.returncode}").strip()
+            raise RuntimeError(f"Tutorial video render subprocess failed: {err}")
+        if stdout_text:
+            # CLI --json prints a JSON object as the final output block.
+            json.loads(stdout_text)
+            return stdout_text
+        raise RuntimeError("Tutorial video render subprocess produced empty output.")
 
     async def execute(self, **kwargs: Any) -> str:
         action = str(kwargs.get("action") or "").strip().lower()
@@ -302,15 +427,43 @@ class AnnolidTutorialVideoTool(FunctionTool):
                 spec = load_tutorial_spec(spec_path)
                 self._validate_spec_read_boundaries(spec, base_dir=spec_path.parent)
 
+                reuse_vo = bool(kwargs.get("reuse_voiceover", False))
+                if reuse_vo:
+                    default_manifest = out_dir / "voiceover" / "voiceover_manifest.json"
+                    if default_manifest.is_file():
+                        self._validate_voiceover_manifest_boundaries(default_manifest)
+
                 prompt_override = kwargs.get("prompt_path")
                 if prompt_override:
                     prompt_override = str(self._check_read(str(prompt_override)))
+
+                if (
+                    render_tutorial_video is _DEFAULT_RENDER_TUTORIAL_VIDEO
+                    and not getattr(sys, "frozen", False)
+                ):
+                    return await asyncio.to_thread(
+                        self._render_in_subprocess,
+                        spec_path,
+                        out_dir,
+                        reuse_voiceover=reuse_vo,
+                        silent=bool(kwargs.get("silent", False)),
+                        silent_duration_s=kwargs.get("silent_duration_s"),
+                        profile=kwargs.get("profile"),
+                        engine=kwargs.get("engine"),
+                        voice=kwargs.get("voice"),
+                        prompt_path=prompt_override,
+                        speed=kwargs.get("speed"),
+                        lang=kwargs.get("lang"),
+                        add_chimes=kwargs.get("add_chimes"),
+                        verify=bool(kwargs.get("verify", True)),
+                        write_publish_copy=bool(kwargs.get("write_publish_copy", True)),
+                    )
 
                 res = await asyncio.to_thread(
                     render_tutorial_video,
                     spec_path,
                     out_dir,
-                    reuse_voiceover=bool(kwargs.get("reuse_voiceover", False)),
+                    reuse_voiceover=reuse_vo,
                     silent=bool(kwargs.get("silent", False)),
                     silent_scene_duration_s=kwargs.get("silent_duration_s"),
                     profile=kwargs.get("profile"),

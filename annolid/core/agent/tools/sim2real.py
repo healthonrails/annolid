@@ -1179,6 +1179,31 @@ class Sim2RealTool(FunctionTool):
             ),
         )
 
+    def _create_workflow_service(self, proj_resolved: str) -> Any:
+        from annolid.sim2real.service import Sim2RealWorkflowService
+
+        return Sim2RealWorkflowService(
+            proj_resolved,
+            allowed_read_roots=self._allowed_read_roots,
+        )
+
+    def _validate_persisted_state_paths(
+        self,
+        state: Any,
+        *,
+        cfg: Any = None,
+        check_weights: bool = False,
+        check_videos: bool = False,
+    ) -> None:
+        if cfg is not None and getattr(cfg, "real_labeled_dir", None):
+            self._check_read(str(cfg.real_labeled_dir))
+        if check_weights and getattr(state, "best_weights_path", None):
+            self._check_read(str(state.best_weights_path))
+        if check_videos:
+            for video_item in getattr(state, "example_videos", ()) or ():
+                if str(video_item or "").strip():
+                    self._check_read(str(video_item))
+
     def _execute_sync(
         self,
         action_name: str,
@@ -1215,7 +1240,7 @@ class Sim2RealTool(FunctionTool):
                 goal=str(kwargs.get("goal") or ""),
                 species=species,
             )
-            svc = Sim2RealWorkflowService(proj_resolved)
+            svc = self._create_workflow_service(proj_resolved)
             if progress_callback is not None:
                 progress_callback(10, f"Sampling {len(videos)} user video(s)…")
             profile, sim_cfg = svc.analyze_videos(
@@ -1355,7 +1380,7 @@ class Sim2RealTool(FunctionTool):
             }
 
         proj_resolved = self._resolve_project_dir(project_dir, action_name=action_name)
-        svc = Sim2RealWorkflowService(proj_resolved)
+        svc = self._create_workflow_service(proj_resolved)
 
         if action_name == "status":
             state_dict = svc.load_state().to_dict()
@@ -1386,6 +1411,7 @@ class Sim2RealTool(FunctionTool):
                 if export_coco is not None and "export_coco" not in kwargs:
                     cfg.export_coco = export_coco
             cfg = self._apply_sim_config_overrides(cfg, kwargs)
+            self._validate_persisted_state_paths(state, cfg=cfg)
             output_dir = (
                 self._check_write(str(kwargs["output_dir"]))
                 if kwargs.get("output_dir")
@@ -1420,6 +1446,9 @@ class Sim2RealTool(FunctionTool):
                 if export_coco is not None and "export_coco" not in kwargs:
                     cfg.export_coco = export_coco
             cfg = self._apply_sim_config_overrides(cfg, kwargs)
+            self._validate_persisted_state_paths(
+                state, cfg=cfg, check_weights=True, check_videos=True
+            )
             weights = self._resolve_weights_arg(kwargs.get("weights"))
             gt_dir = (
                 self._check_read(str(kwargs["ground_truth_labelme_dir"]))
@@ -1474,6 +1503,8 @@ class Sim2RealTool(FunctionTool):
             }
 
         if action_name == "evaluate":
+            state = svc.load_state()
+            self._validate_persisted_state_paths(state, check_videos=True)
             weights_raw = str(kwargs.get("weights") or "").strip()
             if not weights_raw:
                 raise ValueError("evaluate requires `weights`.")

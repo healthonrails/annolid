@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -20,6 +21,7 @@ _SETTINGS_FILE = _SETTINGS_DIR / "tts_settings.json"
 VOICE_BUNDLE_SCHEMA_VERSION = 1
 _MAX_IMPORT_JSON_BYTES = 1 * 1024 * 1024
 _MAX_IMPORT_PROMPT_BYTES = 50 * 1024 * 1024
+_MAX_IMPORT_TOTAL_BYTES = 100 * 1024 * 1024
 _ALLOWED_PROMPT_EXTENSIONS = frozenset({".wav", ".flac", ".mp3", ".ogg", ".m4a"})
 _REMOTE_VOICE_PREFIXES = ("http://", "https://", "hf://", "ftp://")
 
@@ -394,12 +396,17 @@ def export_voice_profile_bundle(
         if not val or _is_remote_voice_spec(val):
             continue
         src = Path(val).expanduser()
-        if as_zip and include_prompt_audio and src.is_file():
+        if (
+            as_zip
+            and include_prompt_audio
+            and src.is_file()
+            and src.suffix.lower() in _ALLOWED_PROMPT_EXTENSIONS
+        ):
             rel_name = f"prompts/{key}_{_sanitize_filename(src.name, default_stem=key)}"
             bundled_prompts.append((rel_name, src))
             portable_settings[key] = rel_name
         else:
-            # Never leak machine-local absolute paths into shared JSON profiles.
+            # Never leak machine-local absolute paths or non-audio files into shared bundles.
             portable_settings[key] = ""
 
     payload = {
@@ -464,6 +471,40 @@ def _validate_safe_zip_member(
     return rel
 
 
+def _read_zip_member_bounded(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    max_bytes: int,
+    remaining_total: int,
+) -> bytes:
+    """Stream-read a zip member enforcing actual uncompressed per-member and total caps."""
+    chunks: list[bytes] = []
+    read_so_far = 0
+    effective_cap = min(int(max_bytes), int(remaining_total))
+    with zf.open(info, "r") as stream:
+        while True:
+            chunk = stream.read(64 * 1024)
+            if not chunk:
+                break
+            read_so_far += len(chunk)
+            if read_so_far > effective_cap:
+                raise ValueError(
+                    f"Voice bundle member {info.filename!r} exceeds size limit "
+                    f"({read_so_far} > {effective_cap} bytes)."
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _profile_prompt_subdir_name(profile_name: str) -> str:
+    slug = _slugify_profile_name(profile_name)
+    digest = hashlib.sha256(profile_name.strip().lower().encode("utf-8")).hexdigest()[
+        :8
+    ]
+    return f"{slug}_{digest}"
+
+
 def import_voice_profile_bundle(
     bundle_path: Union[str, Path],
     *,
@@ -473,7 +514,7 @@ def import_voice_profile_bundle(
     """Import a shared ``.zip`` or ``.json`` voice profile bundle into Annolid.
 
     Safely validates archive members against path traversal, symlinks, and excessive
-    file size, extracts any bundled prompt audio files into
+    uncompressed size, extracts any bundled prompt audio files into
     ``~/.annolid/voice_prompts/<profile_slug>/``, saves the profile, and optionally
     activates it as Annolid's active TTS configuration.
     """
@@ -489,10 +530,17 @@ def import_voice_profile_bundle(
                 raise ValueError(
                     "Voice bundle archive is missing 'voice_profile.json'."
                 )
-            _validate_safe_zip_member(
-                infos["voice_profile.json"], max_bytes=_MAX_IMPORT_JSON_BYTES
+            remaining_total = _MAX_IMPORT_TOTAL_BYTES
+            meta_info = infos["voice_profile.json"]
+            _validate_safe_zip_member(meta_info, max_bytes=_MAX_IMPORT_JSON_BYTES)
+            meta_bytes = _read_zip_member_bounded(
+                zf,
+                meta_info,
+                max_bytes=_MAX_IMPORT_JSON_BYTES,
+                remaining_total=remaining_total,
             )
-            payload = json.loads(zf.read("voice_profile.json").decode("utf-8"))
+            remaining_total -= len(meta_bytes)
+            payload = json.loads(meta_bytes.decode("utf-8"))
             if not isinstance(payload, dict) or not isinstance(
                 payload.get("settings"), dict
             ):
@@ -503,9 +551,13 @@ def import_voice_profile_bundle(
                 or str(payload.get("name", "") or "").strip()
                 or src.stem
             )
-            dest_prompt_dir = voice_prompts_dir() / _slugify_profile_name(final_name)
-            dest_prompt_dir.mkdir(parents=True, exist_ok=True)
+            dest_prompt_dir = voice_prompts_dir() / _profile_prompt_subdir_name(
+                final_name
+            )
 
+            # Validate and buffer all members before writing anything to disk.
+            staged_prompts: list[tuple[str, Path, bytes]] = []
+            dest_root_resolved = dest_prompt_dir.resolve()
             for info in zf.infolist():
                 if info.is_dir() or info.filename == "voice_profile.json":
                     continue
@@ -519,13 +571,25 @@ def import_voice_profile_bundle(
                     raise ValueError(
                         f"Unsupported audio prompt extension in bundle: {info.filename!r}"
                     )
-                dest_file = (dest_prompt_dir / safe_fname).resolve()
-                if dest_prompt_dir.resolve() not in dest_file.parents:
+                dest_file = (dest_root_resolved / safe_fname).resolve()
+                if dest_root_resolved not in dest_file.parents:
                     raise ValueError(
                         f"Refusing unsafe prompt extraction target: {dest_file}"
                     )
-                atomic_write_bytes(dest_file, zf.read(info))
-                extracted_prompts[str(rel)] = dest_file
+                prompt_bytes = _read_zip_member_bounded(
+                    zf,
+                    info,
+                    max_bytes=_MAX_IMPORT_PROMPT_BYTES,
+                    remaining_total=remaining_total,
+                )
+                remaining_total -= len(prompt_bytes)
+                staged_prompts.append((str(rel), dest_file, prompt_bytes))
+
+            if staged_prompts:
+                dest_prompt_dir.mkdir(parents=True, exist_ok=True)
+                for rel_str, dest_file, prompt_bytes in staged_prompts:
+                    atomic_write_bytes(dest_file, prompt_bytes)
+                    extracted_prompts[rel_str] = dest_file
     else:
         if src.stat().st_size > _MAX_IMPORT_JSON_BYTES:
             raise ValueError("Voice profile JSON exceeds 1 MB safety limit.")
@@ -550,8 +614,8 @@ def import_voice_profile_bundle(
         norm_key = val.replace("\\", "/")
         if norm_key in extracted_prompts:
             settings[key] = str(extracted_prompts[norm_key])
-        elif not Path(val).expanduser().is_file():
-            # Avoid carrying broken foreign machine paths after JSON import.
+        else:
+            # Never accept arbitrary host filesystem paths from untrusted imported bundles.
             settings[key] = ""
 
     saved = save_voice_profile(

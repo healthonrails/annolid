@@ -33,21 +33,49 @@ def _is_google_drive_url(url: str) -> bool:
     return host in _GOOGLE_DRIVE_HOSTS
 
 
-def _http_chunked_download(url: str, target: Path) -> str:
+_MAX_ASSET_DOWNLOAD_BYTES = 16 * 1024 * 1024 * 1024  # 16 GiB safety cap
+
+
+def _http_chunked_download(
+    url: str,
+    target: Path,
+    *,
+    max_bytes: int = _MAX_ASSET_DOWNLOAD_BYTES,
+) -> str:
+    from annolid.utils.safe_http import safe_urlopen
+
     safe_url = _validate_http_download_url(url)
     target.parent.mkdir(parents=True, exist_ok=True)
     part_path = target.with_name(f"{target.name}.part")
-    req = urllib.request.Request(  # noqa: S310 - scheme validated above
+    req = urllib.request.Request(  # noqa: S310 - validated by safe_urlopen
         safe_url,
         headers={"User-Agent": "Annolid-ModelAssets/1.0"},
     )
+    downloaded = 0
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:  # noqa: S310
+        with safe_urlopen(
+            req,
+            timeout=120,
+            allow_private=False,
+            allow_loopback=False,
+        ) as resp:
+            headers = getattr(resp, "headers", None)
+            raw_len = headers.get("Content-Length") if headers else None
+            total = int(raw_len) if raw_len and raw_len.isdigit() else None
+            if total is not None and total > max_bytes:
+                raise ValueError(
+                    f"Download for {target.name} exceeds size limit ({total} > {max_bytes} bytes)."
+                )
             with part_path.open("wb") as out_f:
                 while True:
                     chunk = resp.read(1024 * 1024)
                     if not chunk:
                         break
+                    downloaded += len(chunk)
+                    if downloaded > max_bytes:
+                        raise ValueError(
+                            f"Download for {target.name} exceeded size limit ({max_bytes} bytes)."
+                        )
                     out_f.write(chunk)
         part_path.replace(target)
     except Exception:

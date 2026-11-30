@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -217,6 +218,30 @@ def _write_silent_wav(
             remaining -= take
 
 
+def _resolve_manifest_relative_path(
+    vo_dir: Path, raw_rel: str, field_name: str
+) -> Path:
+    """Resolve a path from ``voiceover_manifest.json`` strictly inside ``vo_dir``."""
+    raw = str(raw_rel or "").strip()
+    if not raw or "\x00" in raw:
+        raise ValueError(
+            f"Voiceover manifest field '{field_name}' contains an invalid path: {raw_rel!r}"
+        )
+    normalized = raw.replace("\\", "/")
+    rel_path = Path(normalized)
+    if rel_path.is_absolute() or rel_path.drive or ".." in rel_path.parts:
+        raise ValueError(
+            f"Voiceover manifest field '{field_name}' must be a relative path inside voiceover directory: {raw_rel!r}"
+        )
+    vo_root = vo_dir.resolve()
+    resolved = (vo_root / rel_path).resolve()
+    if resolved != vo_root and vo_root not in resolved.parents:
+        raise ValueError(
+            f"Voiceover manifest field '{field_name}' escapes voiceover directory: {raw_rel!r}"
+        )
+    return resolved
+
+
 def _load_existing_voiceover_manifest(
     manifest_path: Path,
     spec: TutorialVideoSpec,
@@ -242,14 +267,18 @@ def _load_existing_voiceover_manifest(
         timings.append((float(clip["start_s"]), float(clip["end_s"])))
 
     master_rel = str(manifest.get("master_audio") or "master_audio.wav")
-    master_path = (vo_dir / master_rel).resolve()
+    master_path = _resolve_manifest_relative_path(vo_dir, master_rel, "master_audio")
     if not master_path.is_file():
         raise FileNotFoundError(
             f"Master audio referenced by {manifest_path} not found: {master_path}"
         )
 
     srt_rel = manifest.get("srt_file")
-    srt_path = (vo_dir / str(srt_rel)).resolve() if srt_rel else None
+    srt_path = (
+        _resolve_manifest_relative_path(vo_dir, str(srt_rel), "srt_file")
+        if srt_rel
+        else None
+    )
     if srt_path is not None and not srt_path.is_file():
         srt_path = None
 
@@ -433,41 +462,70 @@ def verify_tutorial_video(
         "json",
         str(target),
     ]
-    proc = subprocess.run(
-        probe_cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
-    )
+
+    def _safe_float(val: Any, default: float = 0.0) -> float:
+        try:
+            text = str(val or "").strip()
+            if not text or text.upper() == "N/A":
+                return default
+            num = float(text)
+            return num if num == num else default
+        except (TypeError, ValueError):
+            return default
+
+    def _safe_int(val: Any, default: int = 0) -> int:
+        try:
+            text = str(val or "").strip()
+            if not text or text.upper() == "N/A":
+                return default
+            return int(float(text))
+        except (TypeError, ValueError):
+            return default
+
+    try:
+        proc = subprocess.run(
+            probe_cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        report.errors.append(f"ffprobe timed out after {timeout_s}s.")
+        return report
     if proc.returncode != 0:
         report.errors.append(f"ffprobe failed: {proc.stderr.strip()}")
         return report
 
-    data = json.loads(proc.stdout or "{}")
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        report.errors.append(f"ffprobe emitted invalid JSON: {exc}")
+        return report
     fmt = data.get("format") or {}
-    report.duration_s = float(fmt.get("duration") or 0.0)
+    report.duration_s = _safe_float(fmt.get("duration"), 0.0)
 
     for st in data.get("streams") or []:
         stype = str(st.get("codec_type") or "")
         if stype == "video" and not report.video_codec:
             report.video_codec = str(st.get("codec_name") or "")
-            report.width = int(st.get("width") or 0)
-            report.height = int(st.get("height") or 0)
+            report.width = _safe_int(st.get("width"), 0)
+            report.height = _safe_int(st.get("height"), 0)
             report.pix_fmt = str(st.get("pix_fmt") or "")
-            report.video_bitrate = int(st.get("bit_rate") or 0)
+            report.video_bitrate = _safe_int(st.get("bit_rate"), 0)
             rate = str(st.get("r_frame_rate") or "0/1")
             if "/" in rate:
                 num, den = rate.split("/", 1)
-                if float(den) > 0:
-                    report.fps = float(num) / float(den)
+                den_val = _safe_float(den, 0.0)
+                if den_val > 0:
+                    report.fps = _safe_float(num, 0.0) / den_val
             else:
-                report.fps = float(rate or 0.0)
+                report.fps = _safe_float(rate, 0.0)
         elif stype == "audio" and not report.audio_codec:
             report.audio_codec = str(st.get("codec_name") or "")
-            report.sample_rate = int(st.get("sample_rate") or 0)
-            report.channels = int(st.get("channels") or 0)
-            report.audio_bitrate = int(st.get("bit_rate") or 0)
+            report.sample_rate = _safe_int(st.get("sample_rate"), 0)
+            report.channels = _safe_int(st.get("channels"), 0)
+            report.audio_bitrate = _safe_int(st.get("bit_rate"), 0)
 
     if not report.video_codec:
         report.errors.append("No video stream detected.")
@@ -492,22 +550,25 @@ def verify_tutorial_video(
             "null",
             "-",
         ]
-        vol_proc = subprocess.run(
-            vol_cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
-        combined = f"{vol_proc.stdout}\n{vol_proc.stderr}"
-        m_mean = _VOL_MEAN_RE.search(combined)
-        m_max = _VOL_MAX_RE.search(combined)
-        if m_mean:
-            report.mean_volume_db = float(m_mean.group(1))
-        if m_max:
-            report.max_volume_db = float(m_max.group(1))
-            if report.max_volume_db >= -0.05:
-                report.clipping_warning = True
+        try:
+            vol_proc = subprocess.run(
+                vol_cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            combined = f"{vol_proc.stdout}\n{vol_proc.stderr}"
+            m_mean = _VOL_MEAN_RE.search(combined)
+            m_max = _VOL_MAX_RE.search(combined)
+            if m_mean:
+                report.mean_volume_db = float(m_mean.group(1))
+            if m_max:
+                report.max_volume_db = float(m_max.group(1))
+                if report.max_volume_db >= -0.05:
+                    report.clipping_warning = True
+        except subprocess.TimeoutExpired:
+            report.errors.append(f"ffmpeg volumedetect timed out after {timeout_s}s.")
 
     report.ok = len(report.errors) == 0
     return report
@@ -666,7 +727,24 @@ def render_tutorial_video(
 
     saved_spec_path = spec_path
     if save_resolved_spec:
-        saved_spec_path = save_tutorial_spec(spec, out_root / "storyboard.json")
+        dest_spec = (out_root / "storyboard.json").resolve()
+        if spec_path is None or spec_path.resolve() != dest_spec:
+            spec_to_save = TutorialVideoSpec.from_dict(spec.to_dict())
+            if resolved_base is not None:
+                for sc in spec_to_save.scenes:
+                    for media in sc.media:
+                        if (
+                            media.path
+                            and not Path(media.path).expanduser().is_absolute()
+                        ):
+                            abs_media = resolve_spec_asset_path(
+                                media.path, resolved_base
+                            )
+                            try:
+                                media.path = os.path.relpath(abs_media, out_root)
+                            except ValueError:
+                                media.path = str(abs_media)
+            saved_spec_path = save_tutorial_spec(spec_to_save, dest_spec)
 
     def _vo_cb(step: int, total: int, msg: str) -> None:
         if progress_callback:
