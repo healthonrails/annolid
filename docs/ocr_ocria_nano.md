@@ -36,9 +36,21 @@ annolid-run ocr status --with-layout --verify
 
 Weights are stored under `~/.annolid/models/ocria_nano_1` (overridable via `ANNOLID_OCRIA_MODEL_DIR` or `--model-dir`). If you already pulled models with `lit models pull ocria-nano` (LiteParse), Annolid automatically detects and reuses `~/.cache/liteparse/models/ocria-nano`.
 
-## GUI Workflow: OCR Studio
+## GUI Workflow: AI Dropdown (`Pred`) & OCR Studio
 
-Open **AI & Models → OCR Studio (OCRia-nano-1)…** in Annolid:
+### 1-Click Video & Image OCR from the AI Dropdown (Cutie-Style Workflow)
+
+1. Open a video (or standalone image) in Annolid.
+2. Select **`OCRia-nano-1 (ONNX OCR)`** from the main toolbar **AI Model** dropdown.
+3. *(Optional)* To restrict video OCR to a burned-in timestamp or counter area, draw a rectangle/polygon labeled **`ocr_roi`** on the canvas (or type `x1,y1,x2,y2` into the text prompt box), and set the toolbar **Step Size** spinbox (e.g. `1` for every frame or `30` for every 30th frame).
+4. Click the green **`Pred`** button — no seed label frame is required.
+   - Progress updates live on the seekbar just like Cutie tracking, and clicking **`Stop`** cancels cooperatively while keeping completed frames.
+   - Per-frame OCR polygons are saved non-destructively into `<video_stem>/<video_stem>_annotations.ndjson` (preserving any existing manual or Cutie tracking shapes) alongside `<video_stem>_ocr.csv`, `<video_stem>_ocr.srt`, `<video_stem>_ocr.json`, and `<video_stem>_ocr.md`.
+   - When OCR finishes, the active frame reloads immediately and scrubbing or playing the video automatically loads and renders each frame's OCR boxes and text badges (and reopens them automatically next time you open the video).
+
+### Full Workspace: OCR Studio
+
+Open **AI & Models → OCR Studio (OCRia-nano-1)…** in Annolid for PDFs, image folders, LayoutNet tables, and model management:
 
 1. **Frame / Image tab:** Click **OCR Active Canvas** to run OCR on the currently displayed image or video frame, optionally click **From Selection** to crop to the selected canvas rectangle/polygon, toggle **LayoutNet (tables)** for structured table & semantic block parsing, inspect per-line confidence/layout classes/bboxes, and click **Add OCR Boxes to Canvas** to create editable LabelMe shapes (guarded against stale frame switches).
 2. **Video Frames tab:** Sample frames (`Start`, `End`, `Every N frames`), optionally limit OCR to a timestamp/label ROI, double-click any row to jump Annolid's video player to that frame, and export `.srt`, `.csv`, `.json`, `.md`, per-frame LabelMe JSONs, or an Annolid `*_annotations.ndjson` store.

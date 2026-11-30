@@ -644,7 +644,17 @@ class Shape(object):
             self._draw_label(painter, image_width, image_height)
 
     def _format_canvas_label_text(self) -> str:
-        text = str(self.label or "")
+        is_ocr_shape = bool((getattr(self, "flags", None) or {}).get("ocr"))
+        raw_label = str(self.label or "")
+        if (
+            is_ocr_shape
+            and self.description
+            and raw_label.strip().lower() in {"ocr_text", "ocr"}
+        ):
+            compact = " ".join(str(self.description).split())
+            text = f"{compact[:61]}..." if len(compact) > 64 else compact
+        else:
+            text = raw_label
         if self.group_id is not None:
             text = f"{text} ({self.group_id})"
         if self.is_locked():
@@ -756,6 +766,8 @@ class Shape(object):
             return False
         if self.selected or self.is_locked():
             return True
+        if bool((getattr(self, "flags", None) or {}).get("ocr")):
+            return shape_rect.width() > 4.0 and shape_rect.height() > 4.0
         shape_area = shape_rect.width() * shape_rect.height()
         min_area = image_area * 0.01
         return shape_area > min_area

@@ -131,6 +131,14 @@ class ModelIdentityMixin:
         return ("body_part" in key) or ("body-part" in key)
 
     @staticmethod
+    def _is_ocr_model(identifier: str, weight: str) -> bool:
+        ident = str(identifier or "").strip().lower()
+        wt = str(weight or "").strip().lower()
+        if ident in {"ocria_nano_ocr", "ocria_nano_1", "ocria_nano_onnx", "ocr"}:
+            return True
+        return "ocria" in ident or "ocria" in wt
+
+    @staticmethod
     def _is_yolo_model(identifier: str, weight: str) -> bool:
         identifier = identifier.lower()
         weight = weight.lower()
@@ -150,6 +158,8 @@ class ModelIdentityMixin:
             "videomt",
             "insid3",
             "body_part",
+            "ocria",
+            "ocr",
         )
         if any(keyword in identifier for keyword in non_yolo_keywords):
             return False

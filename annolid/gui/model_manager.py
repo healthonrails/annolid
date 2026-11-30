@@ -24,6 +24,7 @@ RECOMMENDED_AI_MODEL_NAMES: Tuple[str, ...] = (
     "Cutie + DINOv3 Keypoint Segmentation",
     "DINOv3 Keypoint Segmentation",
     "TAPNext (ONNX)",
+    "OCRia-nano-1 (ONNX OCR)",
     "YOLO11n",
     "MediaPipe Pose",
 )
@@ -642,6 +643,8 @@ class AIModelManager(QtCore.QObject):
 
     def _model_group_label(self, cfg: ModelConfig) -> str:
         text = f"{cfg.display_name} {cfg.identifier} {cfg.weight_file}".lower()
+        if "ocria" in text or "ocr" in text:
+            return self.tr("OCR and document / overlay reading")
         if "yolo" in text:
             return self.tr("YOLO / prompted detection")
         if "dino" in text or "cutie" in text or "tracker" in text or "videomt" in text:

@@ -47,6 +47,7 @@ MODEL_REGISTRY = [
         "videomt",
         "downloads/videomt_yt_2019_vit_small_52.8.onnx",
     ),
+    ModelConfig("OCRia-nano-1 (ONNX OCR)", "ocria_nano_ocr", "OCRIA_NANO_ONNX"),
     ModelConfig("INSID3 Video (DINOv3)", "insid3_video", "INSID3_VIDEO_DINOV3"),
     ModelConfig(
         "Instance Body Part Segmentation",
@@ -491,6 +492,27 @@ def describe_cutie_checkpoint_status_fast(
 def get_model_description(model: ModelConfig) -> str:
     """Return a rich user-facing tooltip/description for ``model``."""
     identifier = str(model.identifier or "").strip()
+    if identifier.lower() == "ocria_nano_ocr":
+        try:
+            from annolid.core.models.adapters.ocria_nano_onnx import (
+                inspect_ocria_model_dir,
+            )
+
+            info = inspect_ocria_model_dir(verify_checksums=False)
+            if info.get("ready"):
+                scripts = ", ".join(info.get("installed_scripts") or ()) or "latin"
+                status = f"Ready locally ({scripts}) in {info.get('model_dir')}"
+            else:
+                status = "Auto-downloads on first run (~13.3 MB multilingual ONNX, CPU)"
+        except Exception:
+            status = "Auto-downloads on first run (~13.3 MB multilingual ONNX, CPU)"
+        return (
+            "OCRia-nano-1 (ONNX CPU OCR) — zero-shot multilingual text detection "
+            "and recognition across video frames and images (no seed frame or "
+            "PyTorch required). Click Pred to OCR the video and auto-load "
+            "per-frame results onto the canvas.\n"
+            f"Status: {status}"
+        )
     base_desc = CUTIE_MODEL_DESCRIPTIONS.get(identifier, "")
     if base_desc:
         _ok, status = describe_cutie_checkpoint_status_fast(model.weight_file)

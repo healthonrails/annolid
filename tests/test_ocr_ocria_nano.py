@@ -1251,3 +1251,309 @@ def test_ocr_studio_dialog_stale_frame_guard_and_close_safety(
     dlg.studio._on_job_cancelled()
     assert warnings == []
     dlg.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. AI dropdown + Cutie-style video Pred workflow & canvas OCR rendering
+# ---------------------------------------------------------------------------
+
+
+def test_ai_dropdown_registers_ocria_nano_and_identity_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("qtpy")
+    from qtpy import QtCore, QtWidgets
+
+    from annolid.gui.mixins.model_identity_mixin import ModelIdentityMixin
+    from annolid.gui.model_manager import AIModelManager, RECOMMENDED_AI_MODEL_NAMES
+    from annolid.gui.models_registry import (
+        MODEL_REGISTRY,
+        get_model_description,
+        validate_model_registry_entries,
+    )
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    assert app is not None
+
+    monkeypatch.setenv("ANNOLID_OCRIA_MODEL_DIR", str(tmp_path / "models"))
+
+    valid, errors, _warnings = validate_model_registry_entries(MODEL_REGISTRY)
+    assert valid, errors
+    ocr_entries = [m for m in MODEL_REGISTRY if m.identifier == "ocria_nano_ocr"]
+    assert len(ocr_entries) == 1
+    assert ocr_entries[0].display_name == "OCRia-nano-1 (ONNX OCR)"
+    assert "OCRia-nano-1 (ONNX OCR)" in RECOMMENDED_AI_MODEL_NAMES
+    assert "OCRia-nano-1" in get_model_description(ocr_entries[0])
+
+    settings = QtCore.QSettings(
+        str(tmp_path / "settings.ini"), QtCore.QSettings.IniFormat
+    )
+    parent = QtWidgets.QWidget()
+    combo = QtWidgets.QComboBox(parent)
+    mgr = AIModelManager(
+        parent=parent,
+        combo=combo,
+        settings=settings,
+        base_config={"ai": {"default": "Cutie"}},
+        canvas_getter=lambda: None,
+    )
+    mgr.initialize()
+    idx = combo.findText("OCRia-nano-1 (ONNX OCR)")
+    assert idx >= 0
+    model_obj = combo.model()
+    item = model_obj.item(idx) if hasattr(model_obj, "item") else None
+    assert item is None or item.isEnabled()
+
+    assert ModelIdentityMixin._is_ocr_model("ocria_nano_ocr", "OCRIA_NANO_ONNX")
+    assert not ModelIdentityMixin._is_yolo_model("ocria_nano_ocr", "OCRIA_NANO_ONNX")
+    assert not ModelIdentityMixin._is_yolo_model("ocria_nano_1", "det.onnx")
+
+
+def test_ocria_video_processor_saves_cutie_store_preserves_manual_shapes_and_supports_stop(
+    tmp_path: Path,
+) -> None:
+    from annolid.utils.annotation_store import AnnotationStore
+
+    video_path = tmp_path / "demo.mp4"
+    _create_sample_video(video_path, num_frames=6, fps=10.0)
+    results_dir = tmp_path / "demo"
+    results_dir.mkdir()
+
+    # Pre-seed frame 0 with a manual Cutie shape and manual caption
+    store = AnnotationStore.for_frame_path(results_dir / "demo_000000000.json")
+    store.put_frame(
+        0,
+        {
+            "version": "5.0.1",
+            "flags": {},
+            "caption": "Manual trial note",
+            "shapes": [
+                {
+                    "label": "mouse_1",
+                    "points": [[10.0, 10.0], [40.0, 10.0], [40.0, 40.0]],
+                    "shape_type": "polygon",
+                    "flags": {},
+                }
+            ],
+            "imagePath": "demo_000000000.png",
+            "imageWidth": 320,
+            "imageHeight": 180,
+        },
+    )
+
+    progress_updates: list[int] = []
+
+    class _FakeWorker:
+        def __init__(self, stop_after: int | None = None) -> None:
+            self._stop_after = stop_after
+            self._calls = 0
+
+        def is_stopped(self) -> bool:
+            if self._stop_after is None:
+                return False
+            self._calls += 1
+            return self._calls > self._stop_after
+
+        def report_progress(self, pct: int) -> None:
+            progress_updates.append(int(pct))
+
+    fake_engine = _make_fake_engine(["TRIAL 00", "TRIAL 02", "TRIAL 04"])
+    proc = ocr_service.OcriaVideoProcessor(
+        video_path=video_path,
+        results_folder=results_dir,
+        engine=fake_engine,
+        persist_json=False,
+    )
+    worker = _FakeWorker()
+    proc.set_pred_worker(worker)
+    msg = proc.process_video_frames(start_frame=0, end_frame=-1, step=2)
+
+    assert "OCR completed" in msg
+    assert proc.last_frames_processed == 3
+    assert proc.last_total_lines == 3
+    assert progress_updates and progress_updates[-1] == 100
+
+    # Cutie-compatible AnnotationStore has frames 0, 2, 4 and preserves mouse_1 + manual caption
+    reloaded = AnnotationStore.for_frame_path(results_dir / "demo_000000000.json")
+    rec0 = reloaded.get_frame(0)
+    rec2 = reloaded.get_frame(2)
+    rec4 = reloaded.get_frame(4)
+    assert rec0 is not None and rec2 is not None and rec4 is not None
+    labels0 = [s["label"] for s in rec0["shapes"]]
+    assert "mouse_1" in labels0 and "ocr_text" in labels0
+    assert rec0["caption"] == "Manual trial note"
+    assert rec2["caption"] == "TRIAL 02"
+    assert (results_dir / "demo_ocr.csv").is_file()
+    assert (results_dir / "demo_ocr.srt").is_file()
+    assert (results_dir / "demo_ocr.json").is_file()
+    assert (results_dir / "demo_ocr.md").is_file()
+
+    # Cooperative stop aborts early and returns "Stopped"
+    stop_worker = _FakeWorker(stop_after=1)
+    proc2 = ocr_service.OcriaVideoProcessor(
+        video_path=video_path,
+        results_folder=results_dir,
+        engine=_make_fake_engine(["STOPPED 00", "STOPPED 02"]),
+    )
+    proc2.set_pred_worker(stop_worker)
+    stop_msg = proc2.process_video_frames(start_frame=0, end_frame=-1, step=2)
+    assert stop_msg == "Stopped"
+    assert proc2.last_frames_processed == 1
+
+
+def test_shape_ocr_badge_and_predict_mixin_video_ocr_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("qtpy")
+    from qtpy import QtCore, QtWidgets
+
+    from annolid.gui.mixins.model_identity_mixin import ModelIdentityMixin
+    from annolid.gui.mixins.prediction_execution_mixin import PredictionExecutionMixin
+    from annolid.gui.models_registry import ModelConfig
+    from annolid.gui.shape import Shape
+    from annolid.gui.widgets.step_size_widget import StepSizeWidget
+    from annolid.utils.annotation_store import AnnotationStore
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    assert app is not None
+
+    # 1. Shape displays recognized OCR text badge even for compact timestamp boxes
+    ocr_shp = Shape(
+        label="ocr_text",
+        shape_type="polygon",
+        flags={"ocr": True},
+        description="00:01:23 TRIAL 4",
+    )
+    ocr_shp.points = [
+        QtCore.QPointF(10, 10),
+        QtCore.QPointF(90, 10),
+        QtCore.QPointF(90, 30),
+        QtCore.QPointF(10, 30),
+    ]
+    assert ocr_shp._format_canvas_label_text() == "00:01:23 TRIAL 4"
+    assert ocr_shp.should_draw_label(1920, 1080) is True
+
+    # 2. End-to-end PredictionExecutionMixin harness for OCRia-nano-1 Pred button
+    video_path = tmp_path / "cage.mp4"
+    _create_sample_video(video_path, num_frames=5, fps=10.0)
+    results_dir = tmp_path / "cage"
+    results_dir.mkdir()
+
+    fake_engine = _make_fake_engine(["CAGE 01", "CAGE 02", "CAGE 03"])
+    monkeypatch.setattr(
+        ocr_service, "get_cached_ocria_engine", lambda *a, **kw: fake_engine
+    )
+    monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *a, **kw: None)
+
+    class _DummyCanvas:
+        def __init__(self) -> None:
+            self.shapes: list[Any] = []
+
+    class _DummyHost(
+        QtWidgets.QMainWindow, ModelIdentityMixin, PredictionExecutionMixin
+    ):
+        def __init__(self) -> None:
+            super().__init__()
+            self.canvas = _DummyCanvas()
+            self.stepSizeWidget = StepSizeWidget(value=2)
+            self.step_size = 2
+            self.video_file = str(video_path)
+            self.video_results_folder = results_dir
+            self.video_loader = object()
+            self.num_frames = 5
+            self.frame_number = 0
+            self.dirty = False
+            self.pred_worker = None
+            self.stop_prediction_flag = False
+            self.seg_pred_thread = None
+            self.tracker_runtime_config = None
+            self.caches_cleared = 0
+            self.reloaded_frames: list[int] = []
+            self.tracking_csv_called = 0
+            self.finalized_msgs: list[str] = []
+
+        def _get_current_model_config(self) -> ModelConfig:
+            return ModelConfig(
+                "OCRia-nano-1 (ONNX OCR)", "ocria_nano_ocr", "OCRIA_NANO_ONNX"
+            )
+
+        def _current_text_prompt(self) -> str:
+            return ""
+
+        def _ensure_ocr_runtime_for_prediction(self) -> bool:
+            return True
+
+        def _scan_prediction_folder(self, _folder: str) -> None:
+            pass
+
+        def _setup_prediction_folder_watcher(
+            self, _folder: str, start_frame: int | None = None
+        ) -> None:
+            del start_frame
+
+        def _update_progress_bar(self, _progress: int) -> None:
+            pass
+
+        def _cleanup_prediction_worker(self) -> None:
+            self.pred_worker = None
+            self.seg_pred_thread = None
+
+        def _finalize_prediction_progress(self, msg: str = "") -> None:
+            self.finalized_msgs.append(msg)
+
+        def _clear_frame_annotation_caches(self) -> None:
+            self.caches_cleared += 1
+
+        def _show_frame_on_canvas(self, frame_idx: int) -> None:
+            self.reloaded_frames.append(int(frame_idx))
+
+        def convert_json_to_tracked_csv(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+            self.tracking_csv_called += 1
+
+    host = _DummyHost()
+    # Verify ROI extraction from ocr_roi shape and prompt fallback
+    assert host._extract_ocr_roi_from_canvas("10,20,200,80") == (10, 20, 200, 80)
+    assert host._extract_ocr_roi_from_canvas("mouse") is None
+    roi_shp = Shape(label="ocr_roi", shape_type="rectangle")
+    roi_shp.points = [QtCore.QPointF(5, 6), QtCore.QPointF(120, 50)]
+    host.canvas.shapes.append(roi_shp)
+    assert host._extract_ocr_roi_from_canvas("") == (5, 6, 120, 50)
+    host.canvas.shapes.clear()
+
+    # Click Pred with zero labeled shapes on canvas -> runs video OCR and reloads canvas
+    import time
+
+    host.predict_from_next_frame()
+    thread = host.seg_pred_thread
+    assert thread is not None
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        app.processEvents()
+        try:
+            running = thread.isRunning()
+        except RuntimeError:
+            running = False
+        if host.reloaded_frames and not running:
+            break
+        time.sleep(0.02)
+    try:
+        assert thread.wait(2000)
+    except RuntimeError:
+        pass
+    app.processEvents()
+
+    assert host.caches_cleared >= 1
+    assert host.reloaded_frames == [0]
+    assert host.tracking_csv_called == 0  # does not clobber Cutie tracking CSV
+    assert host.stepSizeWidget.predict_button.text() == "Pred"
+
+    store = AnnotationStore.for_frame_path(results_dir / "cage_000000000.json")
+    rec0 = store.get_frame(0)
+    rec2 = store.get_frame(2)
+    rec4 = store.get_frame(4)
+    assert rec0 is not None and rec2 is not None and rec4 is not None
+    assert rec0["shapes"][0]["description"] == "CAGE 01"
+    assert (results_dir / "cage_ocr.csv").is_file()
+    assert (results_dir / "cage_ocr.srt").is_file()
+    host.close()

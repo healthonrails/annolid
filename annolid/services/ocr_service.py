@@ -1270,10 +1270,299 @@ def build_ocr_cli_command(
     return shlex.join(parts)
 
 
+# ---------------------------------------------------------------------------
+# Cutie-compatible video prediction processor (GUI Pred + AnnotationStore)
+# ---------------------------------------------------------------------------
+
+
+class OcriaVideoProcessor:
+    """Video-frame OCR processor compatible with Annolid's GUI ``Pred`` pipeline.
+
+    Runs ``llamaindex/OCRia-nano-1`` across video frames, writes per-frame
+    LabelMe annotations into the video's ``AnnotationStore``
+    (``<video_stem>/<video_stem>_annotations.ndjson``, plus optional per-frame
+    ``.json`` when ``persist_json=True``) while preserving any existing manual
+    or tracked shapes, and saves companion ``_ocr.{csv,srt,json,md}`` reports.
+    """
+
+    def __init__(
+        self,
+        video_path: str | Path,
+        *,
+        results_folder: str | Path | None = None,
+        roi: str | Sequence[int | float] | None = None,
+        options: OCROptions | None = None,
+        label_mode: OCRLabelMode = "fixed",
+        label_prefix: str = "ocr_text",
+        shape_type: OCRShapeType = "polygon",
+        persist_json: bool = False,
+        replace_existing_ocr: bool = True,
+        save_sidecars: bool = True,
+        engine: OcriaNanoOnnxEngine | None = None,
+    ) -> None:
+        self.video_path = Path(video_path).expanduser()
+        self.results_folder = (
+            Path(results_folder).expanduser()
+            if results_folder is not None
+            else self.video_path.with_suffix("")
+        )
+        # Alias expected by shared tracking/prediction session helpers.
+        self.video_result_folder = self.results_folder
+        self.options = options or OCROptions()
+        self.roi = parse_roi(roi) if roi is not None else self.options.roi
+        self.label_mode: OCRLabelMode = label_mode
+        self.label_prefix = str(label_prefix or "ocr_text")
+        self.shape_type: OCRShapeType = shape_type
+        self.persist_json = bool(persist_json)
+        self.replace_existing_ocr = bool(replace_existing_ocr)
+        self.save_sidecars = bool(save_sidecars)
+        self._engine = engine
+        self._pred_worker: Any = None
+        self._stop_event = threading.Event()
+
+        self.last_result: OCRDocumentResult | None = None
+        self.last_output_paths: dict[str, Path] = {}
+        self.last_frames_processed: int = 0
+        self.last_total_lines: int = 0
+        self.last_start_frame: int = 0
+        self.last_end_frame: int = -1
+
+    def set_pred_worker(self, pred_worker: Any) -> None:
+        self._pred_worker = pred_worker
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+
+    def _should_stop(
+        self,
+        pred_worker: Any = None,
+        stop_event: threading.Event | None = None,
+    ) -> bool:
+        if self._stop_event.is_set() or is_stop_requested(stop_event):
+            return True
+        worker = pred_worker if pred_worker is not None else self._pred_worker
+        if worker is not None:
+            is_stopped = getattr(worker, "is_stopped", None)
+            if callable(is_stopped):
+                try:
+                    if bool(is_stopped()):
+                        return True
+                except Exception:
+                    pass
+            worker_ev = getattr(worker, "stop_event", None)
+            if is_stop_requested(worker_ev):
+                return True
+        return False
+
+    @staticmethod
+    def _report_progress(pred_worker: Any, pct: int) -> None:
+        if pred_worker is None:
+            return
+        reporter = getattr(pred_worker, "report_progress", None)
+        if callable(reporter):
+            try:
+                reporter(max(0, min(100, int(pct))))
+            except Exception:
+                pass
+
+    def process_video_frames(
+        self,
+        start_frame: int = 0,
+        end_frame: int = -1,
+        step: int = 1,
+        *,
+        pred_worker: Any = None,
+        stop_event: threading.Event | None = None,
+        progress_callback: ProgressCallback | None = None,
+        **_extra: Any,
+    ) -> str:
+        """Run OCR across ``[start_frame, end_frame]`` (inclusive) and persist results."""
+        from annolid.utils.annotation_store import AnnotationStore
+
+        self._stop_event.clear()
+        worker = pred_worker if pred_worker is not None else self._pred_worker
+        if not self.video_path.is_file():
+            raise FileNotFoundError(f"Video file not found: {self.video_path}")
+
+        self.results_folder.mkdir(parents=True, exist_ok=True)
+        stem = _safe_output_stem(self.results_folder.name, fallback="video")
+        store = AnnotationStore.for_frame_path(
+            self.results_folder / f"{self.results_folder.name}_000000000.json"
+        )
+
+        cap = cv2.VideoCapture(str(self.video_path))
+        if not cap.isOpened():
+            raise RuntimeError(f"Unable to open video file: {self.video_path}")
+
+        pages: list[OCRPageResult] = []
+        stopped = False
+        try:
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            if fps <= 0.0:
+                fps = 30.0
+            step_val = max(1, int(step or 1))
+            start_i = max(0, int(start_frame or 0))
+            if total_frames > 0:
+                end_i = (
+                    total_frames - 1
+                    if int(end_frame) < 0
+                    else min(total_frames - 1, int(end_frame))
+                )
+            else:
+                end_i = max(start_i, int(end_frame)) if int(end_frame) >= 0 else start_i
+
+            if end_i < start_i:
+                self.last_frames_processed = 0
+                self.last_total_lines = 0
+                return "No frames selected for OCR."
+
+            targets = list(range(start_i, end_i + 1, step_val))
+            n_targets = len(targets)
+            self.last_start_frame = start_i
+            self.last_end_frame = targets[-1] if targets else end_i
+
+            active_engine = self._engine or get_cached_ocria_engine(
+                self.options, progress_callback=progress_callback
+            )
+            self._engine = active_engine
+
+            sequential = step_val == 1
+            if sequential and start_i > 0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, float(start_i))
+
+            with AnnotationStore.write_session(
+                self.results_folder, flush_every=16, flush_interval_s=0.5
+            ):
+                for pos, fidx in enumerate(targets, start=1):
+                    if self._should_stop(worker, stop_event):
+                        stopped = True
+                        break
+                    if not sequential:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, float(fidx))
+                    ok, frame_bgr = cap.read()
+                    if not ok or frame_bgr is None:
+                        logger.warning(
+                            "Skipping unreadable video frame %d in %s",
+                            fidx,
+                            self.video_path,
+                        )
+                        continue
+                    frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                    ts_s = float(fidx) / fps
+                    page = active_engine.recognize_page(
+                        frame_rgb,
+                        source_type="video_frame",
+                        source_path=str(self.video_path),
+                        frame_index=fidx,
+                        timestamp_s=ts_s,
+                        tiling=self.options.enable_tiling,
+                        roi=self.roi,
+                        metadata={"fps": fps},
+                    )
+                    pages.append(page)
+
+                    frame_json = (
+                        self.results_folder
+                        / f"{self.results_folder.name}_{fidx:09d}.json"
+                    )
+                    existing: Mapping[str, Any] | None = store.get_frame(fidx)
+                    if existing is None and frame_json.is_file():
+                        try:
+                            existing = json.loads(
+                                frame_json.read_text(encoding="utf-8")
+                            )
+                        except Exception:
+                            existing = None
+
+                    if existing and existing.get("imagePath"):
+                        img_name = str(existing["imagePath"])
+                    else:
+                        img_name = f"{self.results_folder.name}_{fidx:09d}.png"
+
+                    payload = build_labelme_document(
+                        page,
+                        image_path=img_name,
+                        label_mode=self.label_mode,
+                        label_prefix=self.label_prefix,
+                        shape_type=self.shape_type,
+                        min_confidence=float(self.options.min_confidence or 0.0),
+                        existing_doc=existing,
+                        replace_existing_ocr=self.replace_existing_ocr,
+                    )
+                    if (
+                        isinstance(existing, Mapping)
+                        and existing.get("caption")
+                        and not payload.get("caption")
+                    ):
+                        payload["caption"] = existing["caption"]
+                    elif not payload.get("caption") and page.text.strip():
+                        payload["caption"] = page.text.strip()
+                    payload["frame"] = fidx
+                    store.put_frame(fidx, payload)
+                    if self.persist_json:
+                        atomic_write_json(frame_json, payload, indent=2)
+
+                    pct = int(round((pos / max(1, n_targets)) * 100.0))
+                    self._report_progress(worker, pct)
+                    if progress_callback is not None:
+                        progress_callback(
+                            pos,
+                            n_targets,
+                            f"OCR frame {fidx} ({pos}/{n_targets})",
+                        )
+        finally:
+            cap.release()
+
+        timeline_events = build_video_timeline_events(
+            pages, fps=fps, step_frames=step_val
+        )
+        doc = OCRDocumentResult(
+            source_type="video",
+            source_path=str(self.video_path),
+            pages=tuple(pages),
+            text=_join_pages_text(pages),
+            markdown=_join_pages_markdown(pages),
+            backend=pages[0].backend if pages else "ocria-nano-onnx",
+            model_id=OCRIA_NANO_MODEL_ID,
+            timeline_events=timeline_events,
+            metadata={
+                "total_frames": total_frames,
+                "sampled_frames": len(pages),
+                "start_frame": start_i,
+                "end_frame": self.last_end_frame,
+                "fps": round(fps, 4),
+                "step": step_val,
+                "roi": list(self.roi) if self.roi is not None else None,
+            },
+        )
+        self.last_result = doc
+        self.last_frames_processed = len(pages)
+        self.last_total_lines = doc.total_lines
+
+        outputs: dict[str, Path] = {"store": store.store_path}
+        if self.save_sidecars and pages:
+            for key, suffix in (
+                ("csv", f"{stem}_ocr.csv"),
+                ("srt", f"{stem}_ocr.srt"),
+                ("json", f"{stem}_ocr.json"),
+                ("markdown", f"{stem}_ocr.md"),
+            ):
+                target = self.results_folder / suffix
+                export_ocr_result(doc, target, fmt=key)
+                outputs[key] = target
+        self.last_output_paths = outputs
+
+        if stopped:
+            return "Stopped"
+        return f"OCR completed: {len(pages)} frame(s), {doc.total_lines} text line(s)."
+
+
 __all__ = [
     "IMAGE_EXTENSIONS",
     "PDF_EXTENSIONS",
     "VIDEO_EXTENSIONS",
+    "OcriaVideoProcessor",
     "build_ocr_cli_command",
     "default_ocria_model_dir",
     "download_ocria_nano_models",
