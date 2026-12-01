@@ -4,6 +4,7 @@ from typing import Optional, Tuple, Union
 
 from qtpy import QtCore, QtWidgets
 
+from annolid.gui.widgets.settings_ui_shared import apply_status_label_tone
 from annolid.motion.optical_flow import (
     DEFAULT_FARNEBACK_ITERATIONS,
     DEFAULT_FARNEBACK_LEVELS,
@@ -98,17 +99,30 @@ class FlowOptionsDialog(QtWidgets.QDialog):
         self.pyr_scale_spin.setRange(0.05, 0.99)
         self.pyr_scale_spin.setSingleStep(0.05)
         self.pyr_scale_spin.setValue(
-            float(default_pyr_scale or DEFAULT_FARNEBACK_PYR_SCALE)
+            float(
+                DEFAULT_FARNEBACK_PYR_SCALE
+                if default_pyr_scale is None
+                else default_pyr_scale
+            )
         )
 
         self.levels_spin = QtWidgets.QSpinBox()
         self.levels_spin.setRange(1, 10)
-        self.levels_spin.setValue(int(default_levels or DEFAULT_FARNEBACK_LEVELS))
+        self.levels_spin.setValue(
+            int(DEFAULT_FARNEBACK_LEVELS if default_levels is None else default_levels)
+        )
 
         self.winsize_spin = QtWidgets.QSpinBox()
         self.winsize_spin.setRange(1, 127)
         self.winsize_spin.setSingleStep(2)  # prefer odd sizes
-        winsize_default = max(1, int(default_winsize or DEFAULT_FARNEBACK_WINSIZE))
+        winsize_default = max(
+            1,
+            int(
+                DEFAULT_FARNEBACK_WINSIZE
+                if default_winsize is None
+                else default_winsize
+            ),
+        )
         if winsize_default % 2 == 0:
             winsize_default = min(127, winsize_default + 1)
         self.winsize_spin.setValue(winsize_default)
@@ -116,13 +130,20 @@ class FlowOptionsDialog(QtWidgets.QDialog):
         self.iterations_spin = QtWidgets.QSpinBox()
         self.iterations_spin.setRange(1, 50)
         self.iterations_spin.setValue(
-            int(default_iterations or DEFAULT_FARNEBACK_ITERATIONS)
+            int(
+                DEFAULT_FARNEBACK_ITERATIONS
+                if default_iterations is None
+                else default_iterations
+            )
         )
 
         self.poly_n_spin = QtWidgets.QSpinBox()
         self.poly_n_spin.setRange(3, 15)
         self.poly_n_spin.setSingleStep(2)  # enforce odd sizes
-        poly_n_default = max(3, int(default_poly_n or DEFAULT_FARNEBACK_POLY_N))
+        poly_n_default = max(
+            3,
+            int(DEFAULT_FARNEBACK_POLY_N if default_poly_n is None else default_poly_n),
+        )
         if poly_n_default % 2 == 0:
             poly_n_default = min(15, poly_n_default + 1)
         self.poly_n_spin.setValue(poly_n_default)
@@ -131,7 +152,11 @@ class FlowOptionsDialog(QtWidgets.QDialog):
         self.poly_sigma_spin.setRange(0.5, 5.0)
         self.poly_sigma_spin.setSingleStep(0.05)
         self.poly_sigma_spin.setValue(
-            float(default_poly_sigma or DEFAULT_FARNEBACK_POLY_SIGMA)
+            float(
+                DEFAULT_FARNEBACK_POLY_SIGMA
+                if default_poly_sigma is None
+                else default_poly_sigma
+            )
         )
 
         farneback_form.addRow(QtWidgets.QLabel("Pyramid scale:"), self.pyr_scale_spin)
@@ -142,7 +167,7 @@ class FlowOptionsDialog(QtWidgets.QDialog):
         farneback_form.addRow(QtWidgets.QLabel("Poly Sigma:"), self.poly_sigma_spin)
         self.farneback_hint_label = QtWidgets.QLabel("")
         self.farneback_hint_label.setWordWrap(True)
-        self.farneback_hint_label.setStyleSheet("color: #b45309; font-size: 11px;")
+        apply_status_label_tone(self.farneback_hint_label, "warning", font_size_px=11)
         self.farneback_hint_label.setVisible(False)
         farneback_form.addRow(self.farneback_hint_label)
 
@@ -151,11 +176,15 @@ class FlowOptionsDialog(QtWidgets.QDialog):
         self.quiver_step_spin = QtWidgets.QSpinBox()
         self.quiver_step_spin.setRange(4, 64)
         self.quiver_step_spin.setSingleStep(2)
-        self.quiver_step_spin.setValue(int(default_quiver_step or 16))
+        self.quiver_step_spin.setValue(
+            int(16 if default_quiver_step is None else default_quiver_step)
+        )
         self.quiver_gain_spin = QtWidgets.QDoubleSpinBox()
         self.quiver_gain_spin.setRange(0.1, 10.0)
         self.quiver_gain_spin.setSingleStep(0.1)
-        self.quiver_gain_spin.setValue(float(default_quiver_gain or 1.0))
+        self.quiver_gain_spin.setValue(
+            float(1.0 if default_quiver_gain is None else default_quiver_gain)
+        )
         quiver_form.addRow(QtWidgets.QLabel("Step (density):"), self.quiver_step_spin)
         quiver_form.addRow(
             QtWidgets.QLabel("Gain (arrow length):"), self.quiver_gain_spin
@@ -172,8 +201,13 @@ class FlowOptionsDialog(QtWidgets.QDialog):
         form_layout.addRow(self.stable_hsv_checkbox)
 
         buttons = QtWidgets.QDialogButtonBox(
-            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
+            QtWidgets.QDialogButtonBox.RestoreDefaults
+            | QtWidgets.QDialogButtonBox.Ok
+            | QtWidgets.QDialogButtonBox.Cancel
         )
+        reset_btn = buttons.button(QtWidgets.QDialogButtonBox.RestoreDefaults)
+        if reset_btn is not None:
+            reset_btn.clicked.connect(self.reset_to_defaults)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
 
@@ -188,6 +222,31 @@ class FlowOptionsDialog(QtWidgets.QDialog):
         self.backend_combo.currentIndexChanged.connect(self._update_enabled_states)
         self.winsize_spin.valueChanged.connect(self._update_enabled_states)
         self.poly_n_spin.valueChanged.connect(self._update_enabled_states)
+        self._update_enabled_states()
+
+    def reset_to_defaults(self) -> None:
+        """Reset all optical flow controls back to canonical defaults."""
+        defaults = OpticalFlowPreferences()
+        self.backend_combo.setCurrentIndex(
+            optical_flow_backend_combo_index(defaults.backend)
+        )
+        self.raft_combo.setCurrentIndex(1 if defaults.raft_model == "large" else 0)
+        viz_idx = (
+            list(OPTICAL_FLOW_VISUALIZATIONS).index(defaults.visualization)
+            if defaults.visualization in OPTICAL_FLOW_VISUALIZATIONS
+            else 0
+        )
+        self.viz_combo.setCurrentIndex(viz_idx)
+        self.opacity_slider.setValue(int(defaults.opacity))
+        self.stable_hsv_checkbox.setChecked(bool(defaults.stable_hsv))
+        self.pyr_scale_spin.setValue(float(defaults.farneback_pyr_scale))
+        self.levels_spin.setValue(int(defaults.farneback_levels))
+        self.winsize_spin.setValue(int(defaults.farneback_winsize))
+        self.iterations_spin.setValue(int(defaults.farneback_iterations))
+        self.poly_n_spin.setValue(int(defaults.farneback_poly_n))
+        self.poly_sigma_spin.setValue(float(defaults.farneback_poly_sigma))
+        self.quiver_step_spin.setValue(int(defaults.quiver_step))
+        self.quiver_gain_spin.setValue(float(defaults.quiver_gain))
         self._update_enabled_states()
 
     def _update_enabled_states(self) -> None:

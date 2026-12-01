@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import os
 import heapq
 import cv2
@@ -577,6 +578,186 @@ class TiffStackVideo:
         if pil is not None:
             try:
                 pil.close()
+            except Exception:
+                pass
+
+    def __del__(self):
+        self.release()
+
+
+DEFAULT_PDF_PAGE_DPI = 200
+
+
+class PdfPageStackVideo:
+    """Treat a multi-page PDF document as a navigable frame stack for the canvas.
+
+    Provides the same loader interface as ``CV2Video`` and ``TiffStackVideo`` so
+    PDF pages can be scrubbed, annotated, and processed with AI models (such as
+    ``OCRia-nano-1``) using Annolid's standard canvas, seekbar, and
+    ``AnnotationStore`` pipeline.
+
+    PyMuPDF (``fitz``) is imported lazily on instantiation so lean GUI installs
+    without ``annolid[pdf]`` remain unaffected.
+    """
+
+    def __init__(
+        self,
+        pdf_path: str | Path,
+        *,
+        dpi: int = DEFAULT_PDF_PAGE_DPI,
+        fps: float = 1.0,
+        max_cached_pages: int = 8,
+    ) -> None:
+        self.pdf_path = Path(pdf_path).expanduser().resolve()
+        if not self.pdf_path.is_file():
+            raise FileNotFoundError(f"PDF file not found: {self.pdf_path}")
+
+        try:
+            import fitz  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                "PyMuPDF (pymupdf) is required to open PDF documents on the canvas. "
+                'Install it with `pip install "annolid[pdf]"`.'
+            ) from exc
+
+        self._lock = threading.RLock()
+        self._released = False
+        self.dpi = max(72, min(600, int(dpi or DEFAULT_PDF_PAGE_DPI)))
+        self._fps = float(fps) if fps and fps > 0 else 1.0
+        self._max_cached_pages = max(1, int(max_cached_pages or 8))
+        self._page_cache: "OrderedDict[int, np.ndarray]" = OrderedDict()
+
+        doc = fitz.open(str(self.pdf_path))
+        try:
+            if bool(getattr(doc, "needs_pass", False)):
+                auth = getattr(doc, "authenticate", None)
+                if callable(auth):
+                    auth("")
+            page_count = int(getattr(doc, "page_count", len(doc)))
+            if page_count <= 0:
+                doc.close()
+                raise ValueError(f"PDF document contains no pages: {self.pdf_path}")
+        except Exception:
+            try:
+                doc.close()
+            except Exception:
+                pass
+            raise
+
+        self._doc = doc
+        self.frame_count = page_count
+        self.first_frame = self._render_page_rgb(0)
+        self.height, self.width = self.first_frame.shape[:2]
+        self._last_frame_index: Optional[int] = None
+        self.current_frame_timestamp: Optional[float] = None
+
+    def __enter__(self) -> "PdfPageStackVideo":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.release()
+
+    def _render_page_rgb(self, page_index: int) -> np.ndarray:
+        idx = int(page_index)
+        with self._lock:
+            if self._released or self._doc is None:
+                raise RuntimeError(f"PDF reader has been released: {self.pdf_path}")
+            if idx < 0 or idx >= self.frame_count:
+                raise KeyError(f"PDF page index out of bounds: {idx}")
+
+            cached = self._page_cache.get(idx)
+            if cached is not None:
+                self._page_cache.move_to_end(idx)
+                return cached.copy()
+
+            page = self._doc.load_page(idx)
+            pix = page.get_pixmap(dpi=self.dpi, alpha=False)
+            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+                pix.height, pix.width, pix.n
+            )
+            if pix.n == 1:
+                rgb = np.ascontiguousarray(np.repeat(arr, 3, axis=2))
+            elif pix.n == 4:
+                rgb = np.ascontiguousarray(arr[:, :, :3])
+            else:
+                rgb = np.ascontiguousarray(arr.copy())
+
+            self._page_cache[idx] = rgb
+            self._page_cache.move_to_end(idx)
+            while len(self._page_cache) > self._max_cached_pages:
+                self._page_cache.popitem(last=False)
+            return rgb.copy()
+
+    def get_first_frame(self) -> np.ndarray:
+        with self._lock:
+            if self.first_frame is not None:
+                return self.first_frame
+            return self.load_frame(0)
+
+    def get_width(self) -> int:
+        return self.width
+
+    def get_height(self) -> int:
+        return self.height
+
+    def get_fps(self) -> float:
+        return self._fps
+
+    def load_frame(self, frame_number: int) -> np.ndarray:
+        idx = int(frame_number)
+        with self._lock:
+            frame = self._render_page_rgb(idx)
+            self._last_frame_index = idx
+            self.current_frame_timestamp = (idx / self._fps) * 1000.0
+            return frame
+
+    def get_time_stamp(self) -> Optional[float]:
+        with self._lock:
+            return self.current_frame_timestamp
+
+    def total_frames(self) -> int:
+        return int(self.frame_count)
+
+    def get_frames_in_batches(
+        self, start_frame: int, end_frame: int, batch_size: int
+    ) -> Generator[np.ndarray, None, None]:
+        if start_frame >= end_frame:
+            raise ValueError("Start frame must be less than end frame.")
+        end_frame = min(int(end_frame), self.total_frames())
+        batch_size = max(1, int(batch_size))
+        for batch_start in range(int(start_frame), end_frame, batch_size):
+            batch_end = min(batch_start + batch_size, end_frame)
+            for idx in range(batch_start, batch_end):
+                yield self.load_frame(idx)
+
+    def get_frames_between(self, start_frame: int, end_frame: int) -> np.ndarray:
+        if start_frame >= end_frame:
+            raise ValueError("Start frame must be less than end frame.")
+        end_frame = min(int(end_frame), self.total_frames())
+        frames = [self.load_frame(idx) for idx in range(int(start_frame), end_frame)]
+        if not frames:
+            return np.zeros((0, 0, 0, 0), dtype=np.uint8)
+        return np.stack(frames)
+
+    def release(self) -> None:
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                self._release_locked()
+        else:
+            self._release_locked()
+
+    def _release_locked(self) -> None:
+        self._released = True
+        self.first_frame = None
+        self._last_frame_index = None
+        if hasattr(self, "_page_cache"):
+            self._page_cache.clear()
+        doc = getattr(self, "_doc", None)
+        self._doc = None
+        if doc is not None:
+            try:
+                doc.close()
             except Exception:
                 pass
 

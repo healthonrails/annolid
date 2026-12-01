@@ -86,7 +86,7 @@ class VideoRescaleWorker(QtCore.QObject):
         command_log: dict[str, str] = {}
 
         if job.collect_only:
-            self._emit_progress(0, 1, "Collecting metadata")
+            self._emit_progress(0, 100, "Collecting metadata")
             save_processing_summary(
                 job.input_folder,
                 video_paths=job.selected_videos if job.is_single_input else None,
@@ -95,7 +95,7 @@ class VideoRescaleWorker(QtCore.QObject):
                 progress_callback=self._emit_progress,
                 cancel_callback=self._is_cancelled,
             )
-            self._emit_progress(100, 1, "Metadata complete")
+            self._emit_progress(100, 100, "Metadata complete")
 
         if job.rescale:
             output_folder = job.effective_output_folder()
@@ -122,27 +122,27 @@ class VideoRescaleWorker(QtCore.QObject):
                 progress_callback=self._emit_progress,
                 cancel_callback=self._is_cancelled,
             )
-            save_processing_summary(
-                output_folder,
-                video_paths=[
-                    str(Path(output_folder) / output_name)
-                    for output_name in sorted(command_log)
-                ]
-                or None,
-                input_mode=job.input_mode,
-                input_source=job.input_source,
-                output_folder=output_folder,
-                scale_factor=job.scale_factor,
-                fps=job.fps,
-                apply_denoise=job.apply_denoise,
-                auto_contrast=job.auto_contrast,
-                auto_contrast_strength=job.auto_contrast_strength,
-                crop_params=job.crop_params,
-                per_video_overrides=job.per_video_overrides,
-                command_log=command_log,
-                progress_callback=self._emit_progress,
-                cancel_callback=self._is_cancelled,
-            )
+            if command_log:
+                save_processing_summary(
+                    output_folder,
+                    video_paths=[
+                        str(Path(output_folder) / output_name)
+                        for output_name in sorted(command_log)
+                    ],
+                    input_mode=job.input_mode,
+                    input_source=job.input_source,
+                    output_folder=output_folder,
+                    scale_factor=job.scale_factor,
+                    fps=job.fps,
+                    apply_denoise=job.apply_denoise,
+                    auto_contrast=job.auto_contrast,
+                    auto_contrast_strength=job.auto_contrast_strength,
+                    crop_params=job.crop_params,
+                    per_video_overrides=job.per_video_overrides,
+                    command_log=command_log,
+                    progress_callback=self._emit_progress,
+                    cancel_callback=self._is_cancelled,
+                )
 
         if job.rescale:
             success_count = len(command_log)
@@ -151,8 +151,14 @@ class VideoRescaleWorker(QtCore.QObject):
             success_count = len(job.selected_videos)
             failed_count = 0
         effective_output_folder = job.effective_output_folder() if job.rescale else ""
+        if failed_count > 0 and success_count == 0:
+            header = "Video processing failed for all selected videos."
+        elif failed_count > 0:
+            header = "Video processing completed with failures."
+        else:
+            header = "Video processing complete."
         summary_lines = [
-            "Video processing complete.",
+            header,
             "",
             "Downsample Parameters:",
             f"- Input mode: {job.input_mode}",
@@ -179,7 +185,7 @@ class VideoRescaleWorker(QtCore.QObject):
             )
         if job.crop_params is not None:
             summary_lines.append(
-                "Crop region: "
+                "- Crop region: "
                 f"x={job.crop_params[0]}, y={job.crop_params[1]}, "
                 f"width={job.crop_params[2]}, height={job.crop_params[3]}"
             )

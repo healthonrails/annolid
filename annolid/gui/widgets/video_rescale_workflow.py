@@ -164,37 +164,46 @@ class VideoRescaleWorkflow(QtCore.QObject):
             self.update_summary_tab()
 
     def update_scale_factor_from_slider(self):
-        scale_factor = self.dialog.scale_factor_slider.value() / 100
-        self.dialog.scale_factor_text.setText(str(scale_factor))
+        if hasattr(self.dialog, "settings_widget"):
+            self.dialog.settings_widget._sync_scale_text_from_slider(
+                self.dialog.scale_factor_slider.value()
+            )
+        else:
+            scale_factor = self.dialog.scale_factor_slider.value() / 100
+            self.dialog.scale_factor_text.setText(str(scale_factor))
         self.update_summary_tab()
 
     def update_scale_factor_from_text(self):
-        try:
-            scale_factor = float(self.dialog.scale_factor_text.text())
-            if 0.0 <= scale_factor <= 1.0:
-                self.dialog.scale_factor_slider.setValue(int(scale_factor * 100))
-            else:
+        if hasattr(self.dialog, "settings_widget"):
+            self.dialog.settings_widget._sync_scale_slider_from_text()
+        else:
+            try:
+                scale_factor = float(self.dialog.scale_factor_text.text())
+                if 0.0 < scale_factor <= 1.0:
+                    self.dialog.scale_factor_slider.setValue(int(scale_factor * 100))
+                else:
+                    self.dialog.scale_factor_text.setText("Invalid Value")
+            except ValueError:
                 self.dialog.scale_factor_text.setText("Invalid Value")
-        except ValueError:
-            self.dialog.scale_factor_text.setText("Invalid Value")
         self.update_summary_tab()
 
     def update_fps_from_text(self):
-        text = self.dialog.fps_text.text().strip()
-        if not text:
-            self.update_summary_tab()
-            return
-        try:
-            fps = float(text)
-        except ValueError:
-            self.dialog.fps_text.setText("Invalid Value")
-            self.update_summary_tab()
-            return
-        if fps <= 0:
-            self.dialog.fps_text.setText("Invalid Value")
-            self.update_summary_tab()
-            return
-        self.dialog.fps_text.setText(str(fps))
+        if hasattr(self.dialog, "settings_widget"):
+            self.dialog.settings_widget._normalize_fps_text()
+        else:
+            text = self.dialog.fps_text.text().strip()
+            if text:
+                try:
+                    fps = float(text)
+                except ValueError:
+                    self.dialog.fps_text.setText("Invalid Value")
+                    self.update_summary_tab()
+                    return
+                if fps <= 0:
+                    self.dialog.fps_text.setText("Invalid Value")
+                    self.update_summary_tab()
+                    return
+                self.dialog.fps_text.setText(str(fps))
         self.update_summary_tab()
 
     def toggle_override_fps_controls(self, enabled: bool) -> None:
@@ -202,22 +211,32 @@ class VideoRescaleWorkflow(QtCore.QObject):
         self.update_summary_tab()
 
     def update_auto_contrast_strength_from_slider(self):
-        strength = self.dialog.auto_contrast_strength_slider.value() / 100
-        self.dialog.auto_contrast_strength_text.setText(f"{strength:.2f}")
+        if hasattr(self.dialog, "settings_widget"):
+            self.dialog.settings_widget._sync_contrast_text_from_slider(
+                self.dialog.auto_contrast_strength_slider.value()
+            )
+        else:
+            strength = self.dialog.auto_contrast_strength_slider.value() / 100
+            self.dialog.auto_contrast_strength_text.setText(f"{strength:.2f}")
         self.update_summary_tab()
 
     def update_auto_contrast_strength_from_text(self):
-        try:
-            strength = float(self.dialog.auto_contrast_strength_text.text())
-            if 0.0 <= strength <= 2.0:
-                self.dialog.auto_contrast_strength_slider.setValue(int(strength * 100))
-                self.dialog.auto_contrast_strength_text.setText(f"{strength:.2f}")
-            else:
+        if hasattr(self.dialog, "settings_widget"):
+            self.dialog.settings_widget._sync_contrast_slider_from_text()
+        else:
+            try:
+                strength = float(self.dialog.auto_contrast_strength_text.text())
+                if 0.0 <= strength <= 2.0:
+                    self.dialog.auto_contrast_strength_slider.setValue(
+                        int(strength * 100)
+                    )
+                    self.dialog.auto_contrast_strength_text.setText(f"{strength:.2f}")
+                else:
+                    self.dialog.auto_contrast_strength_text.setText("1.00")
+                    self.dialog.auto_contrast_strength_slider.setValue(100)
+            except ValueError:
                 self.dialog.auto_contrast_strength_text.setText("1.00")
                 self.dialog.auto_contrast_strength_slider.setValue(100)
-        except ValueError:
-            self.dialog.auto_contrast_strength_text.setText("1.00")
-            self.dialog.auto_contrast_strength_slider.setValue(100)
         self.update_summary_tab()
 
     def toggle_auto_contrast_controls(self, enabled):
@@ -274,34 +293,48 @@ class VideoRescaleWorkflow(QtCore.QObject):
         return None
 
     def _set_crop_section_active(self, active: bool) -> None:
-        if hasattr(self.dialog, "crop_section_label"):
-            self.dialog.crop_section_label.setStyleSheet(
-                self._crop_section_active_style
-                if active
-                else self._crop_section_default_style
-            )
-        if hasattr(self.dialog, "crop_preview_button"):
-            self.dialog.crop_preview_button.setStyleSheet(
-                "font-weight: 600; color: #2f855a;" if active else ""
-            )
-        if hasattr(self.dialog, "crop_checkbox"):
-            self.dialog.crop_checkbox.setStyleSheet(
-                "font-weight: 600; color: #2f855a;" if active else ""
-            )
+        if hasattr(self.dialog, "settings_widget"):
+            self.dialog.settings_widget._toggle_crop_controls(bool(active))
+            self.dialog.settings_widget.set_crop_section_active(bool(active))
+        else:
+            if hasattr(self.dialog, "crop_section_label"):
+                self.dialog.crop_section_label.setStyleSheet(
+                    self._crop_section_active_style
+                    if active
+                    else self._crop_section_default_style
+                )
+            if hasattr(self.dialog, "crop_preview_button"):
+                self.dialog.crop_preview_button.setStyleSheet(
+                    "font-weight: 600; color: #2f855a;" if active else ""
+                )
+            if hasattr(self.dialog, "crop_checkbox"):
+                self.dialog.crop_checkbox.setStyleSheet(
+                    "font-weight: 600; color: #2f855a;" if active else ""
+                )
         self.update_summary_tab()
 
     def _read_folder_default_settings(self) -> dict[str, object] | None:
         try:
-            scale_factor = float(self.dialog.scale_factor_text.text())
+            scale_factor = float(self.dialog.scale_factor_text.text().strip())
         except ValueError:
+            QMessageBox.warning(
+                self.dialog,
+                "Invalid Input",
+                "Scale factor must be a number between 0 (exclusive) and 1.",
+            )
             return None
 
-        if not 0.0 <= scale_factor <= 1.0:
+        if not (0.0 < scale_factor <= 1.0):
+            QMessageBox.warning(
+                self.dialog,
+                "Invalid Input",
+                "Scale factor must be > 0 and <= 1.0.",
+            )
             return None
 
         if self.dialog.override_fps_checkbox.isChecked():
             try:
-                fps = float(self.dialog.fps_text.text())
+                fps = float(self.dialog.fps_text.text().strip())
             except ValueError:
                 QMessageBox.warning(self.dialog, "Error", "Invalid FPS value.")
                 return None
@@ -316,11 +349,18 @@ class VideoRescaleWorkflow(QtCore.QObject):
         if auto_contrast:
             try:
                 auto_contrast_strength = float(
-                    self.dialog.auto_contrast_strength_text.text()
+                    self.dialog.auto_contrast_strength_text.text().strip()
                 )
             except ValueError:
                 QMessageBox.warning(
                     self.dialog, "Error", "Invalid auto contrast strength."
+                )
+                return None
+            if not (0.0 <= auto_contrast_strength <= 3.0):
+                QMessageBox.warning(
+                    self.dialog,
+                    "Error",
+                    "Auto contrast strength must be between 0 and 3.",
                 )
                 return None
         else:
@@ -445,9 +485,20 @@ class VideoRescaleWorkflow(QtCore.QObject):
     def _handle_finished(self, result: dict) -> None:
         self._set_run_busy(False)
         summary = str(result.get("summary", "Processing complete."))
-        if hasattr(self.dialog, "progress_label"):
-            self.dialog.progress_label.setText("Done")
-        QMessageBox.information(self.dialog, "Done", summary)
+        failed_count = int(result.get("failed_count", 0) or 0)
+        success_count = int(result.get("success_count", 0) or 0)
+        if failed_count > 0 and success_count == 0:
+            if hasattr(self.dialog, "progress_label"):
+                self.dialog.progress_label.setText("Failed")
+            QMessageBox.warning(self.dialog, "Processing Failed", summary)
+        elif failed_count > 0:
+            if hasattr(self.dialog, "progress_label"):
+                self.dialog.progress_label.setText("Done with warnings")
+            QMessageBox.warning(self.dialog, "Completed with Warnings", summary)
+        else:
+            if hasattr(self.dialog, "progress_label"):
+                self.dialog.progress_label.setText("Done")
+            QMessageBox.information(self.dialog, "Done", summary)
 
     @QtCore.Slot(str)
     def _handle_failed(self, error_text: str) -> None:

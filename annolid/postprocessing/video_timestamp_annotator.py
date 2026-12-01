@@ -1,32 +1,27 @@
-import subprocess
+import argparse
+import json
 import logging
 import math
-import os
-import tempfile
-from pathlib import Path
-import argparse
-import pandas as pd
-import json
-from typing import List, Optional, Tuple
+import subprocess
 import warnings
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import pandas as pd
+
+from annolid.utils.atomic_io import atomic_write_dataframe_csv
+from annolid.utils.videos import VIDEO_EXTENSIONS as _VIDEO_EXTENSIONS_TUPLE
 
 logger = logging.getLogger(__name__)
 
-VIDEO_EXTENSIONS = {
-    ".mp4",
-    ".mkv",
-    ".avi",
-    ".mov",
-    ".flv",
-    ".mpeg",
-    ".mpg",
-    ".m4v",
-    ".mts",
-}
+VIDEO_EXTENSIONS = set(_VIDEO_EXTENSIONS_TUPLE)
 CSV_EXTENSION = ".csv"
+DEFAULT_FFPROBE_TIMEOUT_SEC = 300.0
 
 
-def extract_frame_timestamps(video_path: Path) -> List[float]:
+def extract_frame_timestamps(
+    video_path: Path, *, timeout: float = DEFAULT_FFPROBE_TIMEOUT_SEC
+) -> List[float]:
     """
     Use ffprobe with JSON output to extract frame presentation timestamps (PTS) reliably.
     Supports both 'pts_time' (newer FFmpeg versions) and 'pkt_pts_time' (older versions).
@@ -49,7 +44,7 @@ def extract_frame_timestamps(video_path: Path) -> List[float]:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        timeout=30,
+        timeout=timeout,
     )
     if result.returncode != 0:
         raise RuntimeError(f"ffprobe error: {result.stderr.strip()}")
@@ -95,10 +90,14 @@ def find_assets(root: Path) -> Tuple[List[Path], List[Path]]:
         root: Top-level directory to scan.
 
     Returns:
-        Tuple of (video_files, csv_files).
+        Tuple of sorted (video_files, csv_files).
     """
-    video_files = [p for p in root.rglob("*") if p.suffix.lower() in VIDEO_EXTENSIONS]
-    csv_files = [p for p in root.rglob(f"*{CSV_EXTENSION}")]
+    video_files = sorted(
+        p
+        for p in root.rglob("*")
+        if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
+    )
+    csv_files = sorted(p for p in root.rglob(f"*{CSV_EXTENSION}") if p.is_file())
     return video_files, csv_files
 
 
@@ -140,28 +139,39 @@ def find_frame_column(df: pd.DataFrame) -> Optional[str]:
     return None
 
 
-def annotate_csv(csv_path: Path, video_path: Path) -> None:
+def annotate_csv(
+    csv_path: Path,
+    video_path: Path,
+    *,
+    timeout: float = DEFAULT_FFPROBE_TIMEOUT_SEC,
+) -> bool:
     """
-    Load a tracking CSV, append real frame timestamps, and save a new annotated CSV.
+    Load a tracking CSV, append real frame timestamps, and save atomically.
 
-    If no frame column, logs a warning and skips.
+    Returns True when the CSV was updated, False if skipped or failed.
     """
     try:
         df = pd.read_csv(csv_path)
     except Exception as e:
         logger.error(f"Failed to read {csv_path.name}: {e}")
-        return
+        return False
 
     frame_col = find_frame_column(df)
     if not frame_col:
         logger.warning(f"Skipping {csv_path.name}: no frame_number column found.")
-        return
+        return False
 
     try:
-        timestamps = extract_frame_timestamps(video_path)
+        timestamps = extract_frame_timestamps(video_path, timeout=timeout)
     except Exception as e:
         logger.error(f"Failed to extract timestamps for {video_path.name}: {e}")
-        return
+        return False
+
+    if not timestamps and not df.empty:
+        logger.warning(
+            f"Skipping {csv_path.name}: no valid frame timestamps extracted from {video_path.name}."
+        )
+        return False
 
     if df.empty:
         df["real_timestamp_sec"] = pd.Series(dtype="float64")
@@ -172,7 +182,7 @@ def annotate_csv(csv_path: Path, video_path: Path) -> None:
             logger.warning(
                 f"Skipping {csv_path.name}: {frame_col} contains no valid integers."
             )
-            return
+            return False
         max_frame = int(valid_frames.max())
         if max_frame >= len(timestamps):
             logger.warning(
@@ -195,30 +205,19 @@ def annotate_csv(csv_path: Path, video_path: Path) -> None:
 
         df["real_timestamp_sec"] = numeric_frames.map(safe_lookup)
 
-    tmp_path: Optional[Path] = None
     try:
-        fd, raw_tmp = tempfile.mkstemp(
-            prefix=f".{csv_path.name}.",
-            suffix=".tmp",
-            dir=str(csv_path.parent),
-        )
-        os.close(fd)
-        tmp_path = Path(raw_tmp)
-        df.to_csv(tmp_path, index=False)
-        os.replace(tmp_path, csv_path)
-        tmp_path = None
+        atomic_write_dataframe_csv(csv_path, df, index=False)
         logger.info(f"Annotated CSV saved: {csv_path.name}")
     except Exception as e:
         logger.error(f"Failed to write {csv_path.name}: {e}")
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+        return False
 
     try:
         # run gap analysis for the video
         run_gap_analysis_for_video(str(video_path))
     except Exception as e:
         logger.error(f"Gap analysis failed for {video_path.name}: {e}")
+    return True
 
 
 def run_gap_analysis_for_video(video_path: str) -> bool:
@@ -257,9 +256,16 @@ def run_gap_analysis_for_video(video_path: str) -> bool:
         return False
 
 
-def process_directory(root: Path) -> None:
+def process_directory(
+    root: Path,
+    *,
+    timeout: float = DEFAULT_FFPROBE_TIMEOUT_SEC,
+) -> Dict[str, int]:
     """
     Recursively process all CSVs, matching them to videos and annotating.
+
+    Returns a summary dictionary with counts of discovered, updated, skipped,
+    and unmatched CSV files.
     """
     video_files, csv_files = find_assets(root)
     if not video_files:
@@ -267,12 +273,27 @@ def process_directory(root: Path) -> None:
     if not csv_files:
         logger.warning("No CSV files found.")
 
+    updated = 0
+    skipped = 0
+    unmatched = 0
     for csv_path in csv_files:
         video_path = match_video_for_csv(csv_path, video_files)
         if not video_path:
             logger.warning(f"No matching video for {csv_path.name}")
+            unmatched += 1
             continue
-        annotate_csv(csv_path, video_path)
+        if annotate_csv(csv_path, video_path, timeout=timeout):
+            updated += 1
+        else:
+            skipped += 1
+
+    return {
+        "videos_found": len(video_files),
+        "csvs_found": len(csv_files),
+        "updated": updated,
+        "skipped": skipped,
+        "unmatched": unmatched,
+    }
 
 
 def main():

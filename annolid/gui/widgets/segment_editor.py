@@ -439,7 +439,7 @@ class SegmentEditorDialog(QDialog):
             self.annotation_status_label.setStyleSheet("font-style: normal;")
         else:
             self.annotation_status_label.setText(
-                f"< font color='red' > Annotation for frame {frame_number} NOT found! Please save it first. < /font >"
+                f"<font color='red'>Annotation for frame {frame_number} NOT found! Please save it first.</font>"
             )
             self.annotation_status_label.setStyleSheet(
                 "font-style: normal; font-weight: bold;"
@@ -495,25 +495,35 @@ class SegmentEditorDialog(QDialog):
 
         try:
             if self.duration_radio.isChecked():
+                if self._active_video_fps <= 0:
+                    raise ValueError(
+                        "Cannot compute duration without a positive video FPS."
+                    )
                 duration_sec = self.duration_spinbox.value()
                 if duration_sec <= 0:
                     raise ValueError("Duration must be positive.")
-                num_frames_for_duration = int(duration_sec * self._active_video_fps)
+                num_frames_for_duration = max(
+                    1, int(round(duration_sec * self._active_video_fps))
+                )
                 segment_end_frame = min(
                     segment_start_frame + num_frames_for_duration - 1,
                     self._active_video_total_frames - 1,
                 )
             elif self.end_time_radio.isChecked():
-                time_str = self.end_time_input.text()
+                if self._active_video_fps <= 0:
+                    raise ValueError(
+                        "Cannot compute end time without a positive video FPS."
+                    )
+                time_str = self.end_time_input.text().strip()
                 parts = list(map(int, time_str.split(":")))
                 if len(parts) != 3:
                     raise ValueError("End time must be HH:MM:SS format.")
                 h, m, s = parts
-                if not (0 <= h <= 23 and 0 <= m <= 59 and 0 <= s <= 59):
+                if not (0 <= h and 0 <= m <= 59 and 0 <= s <= 59):
                     raise ValueError("Invalid time values.")
                 total_seconds_for_end_time = h * 3600 + m * 60 + s
                 segment_end_frame = min(
-                    int(total_seconds_for_end_time * self._active_video_fps),
+                    int(round(total_seconds_for_end_time * self._active_video_fps)),
                     self._active_video_total_frames - 1,
                 )
             elif self.end_frame_radio.isChecked():
@@ -649,45 +659,3 @@ class SegmentEditorDialog(QDialog):
         if reply == QMessageBox.Yes:
             self._segment_model.clear_all_segments()
             self._reset_form_to_defaults()
-
-    @Slot()
-    def _on_track_all_defined_segments_button_clicked(self):
-        all_segments = self._segment_model.get_all_segments()
-        if not all_segments:
-            QMessageBox.information(
-                self, "No Segments", "No segments are defined to track."
-            )
-            return
-
-        valid_segments_to_track = [s for s in all_segments if s.is_annotation_valid()]
-        invalid_count = len(all_segments) - len(valid_segments_to_track)
-
-        if invalid_count > 0:
-            msg = (
-                f"{invalid_count} segment(s) have missing/invalid annotation JSONs and will be skipped. "
-                "Do you want to proceed with tracking the valid segments?"
-            )
-            reply = QMessageBox.warning(
-                self,
-                "Invalid Segments Found",
-                msg,
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if reply == QMessageBox.No:
-                return
-
-        if not valid_segments_to_track:
-            QMessageBox.warning(
-                self,
-                "No Valid Segments",
-                "There are no valid segments (with annotations) to track.",
-            )
-            return
-
-        # Emit signal with the active video path and list of valid TrackingSegment objects
-        self.track_segments_for_this_video_requested.emit(
-            self._active_video_path, valid_segments_to_track
-        )
-        # Optionally, close the dialog after emitting, or let AnnolidWindow handle it
-        # self.accept() # Example: close on successful emission

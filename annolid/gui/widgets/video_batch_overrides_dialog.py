@@ -78,8 +78,6 @@ class VideoBatchReviewDialog(QDialog):
             self, crop_preview_label="Preview Crop On Current Video"
         )
         self.settings_widget.connect_signals(
-            auto_contrast_toggled=self._on_auto_contrast_toggled,
-            crop_toggled=self._on_crop_toggled,
             crop_preview_clicked=self._preview_crop_for_current_video,
         )
         self._bind_settings_aliases()

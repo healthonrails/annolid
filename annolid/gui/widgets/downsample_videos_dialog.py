@@ -8,6 +8,7 @@ from qtpy.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QTabWidget,
@@ -24,8 +25,8 @@ from annolid.gui.widgets.video_rescale_workflow import VideoRescaleWorkflow
 class VideoRescaleWidget(QDialog):
     """Layout-only dialog for video downsampling and metadata export."""
 
-    def __init__(self, initial_video_path=None):
-        super().__init__()
+    def __init__(self, initial_video_path=None, parent=None):
+        super().__init__(parent)
         self.setWindowTitle("Downsample / Rescale Video")
         self.input_folder_path = ""
         self.input_video_path = ""
@@ -173,6 +174,7 @@ class VideoRescaleWidget(QDialog):
         layout.setSpacing(8)
         layout.addWidget(self.tabs)
         self.setLayout(layout)
+        self.workflow.toggle_override_fps_controls(False)
         self.workflow.toggle_auto_contrast_controls(False)
         self.workflow._set_crop_section_active(False)
         self.workflow.update_per_video_review_label()
@@ -209,6 +211,15 @@ class VideoRescaleWidget(QDialog):
 
     def closeEvent(self, event):  # noqa: N802
         if getattr(self.workflow, "_thread", None) is not None:
+            reply = QMessageBox.question(
+                self,
+                "Processing Running",
+                "Video processing is still running. Request cancellation now?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply == QMessageBox.Yes:
+                self.workflow.cancel_running_job()
             event.ignore()
             return
         super().closeEvent(event)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 from qtpy.QtWidgets import (
     QCheckBox,
     QFormLayout,
@@ -43,9 +45,9 @@ class VideoProcessingSettingsWidget(QWidget):
 
         self.scale_factor_label = QLabel("Scale Factor:")
         self.scale_factor_slider = QSlider(Qt.Horizontal)
-        self.scale_factor_slider.setMinimum(0)
+        self.scale_factor_slider.setMinimum(1)
         self.scale_factor_slider.setMaximum(100)
-        self.scale_factor_slider.setValue(25)
+        self.scale_factor_slider.setValue(50)
         self.scale_factor_slider.setTickInterval(25)
         self.scale_factor_slider.setTickPosition(QSlider.TicksBelow)
         self.scale_factor_text = QLineEdit("0.5")
@@ -55,7 +57,8 @@ class VideoProcessingSettingsWidget(QWidget):
         defaults_form.addRow(self.scale_factor_label, scale_row)
 
         self.fps_label = QLabel("Frames Per Second (FPS):")
-        self.fps_text = QLineEdit("FPS e.g. 29.97")
+        self.fps_text = QLineEdit()
+        self.fps_text.setPlaceholderText("e.g. 29.97")
         self.override_fps_checkbox = QCheckBox("Use specified FPS for all videos")
         fps_row = QVBoxLayout()
         fps_row.addWidget(self.fps_text)
@@ -73,7 +76,7 @@ class VideoProcessingSettingsWidget(QWidget):
         self.auto_contrast_strength_slider.setValue(100)
         self.auto_contrast_strength_slider.setTickInterval(25)
         self.auto_contrast_strength_slider.setTickPosition(QSlider.TicksBelow)
-        self.auto_contrast_strength_text = QLineEdit("1.0")
+        self.auto_contrast_strength_text = QLineEdit("1.00")
         auto_contrast_row = QVBoxLayout()
         auto_contrast_row.addWidget(self.auto_contrast_checkbox)
         auto_contrast_row.addWidget(self.auto_contrast_strength_slider)
@@ -108,8 +111,81 @@ class VideoProcessingSettingsWidget(QWidget):
         crop_form.addRow(self.crop_preview_button)
         layout.addWidget(self.crop_group)
 
+        self._wire_internal_sync()
+        self._toggle_fps_controls(False)
         self._toggle_auto_contrast_controls(False)
         self._toggle_crop_controls(False)
+
+    def _wire_internal_sync(self) -> None:
+        self.scale_factor_slider.valueChanged.connect(self._sync_scale_text_from_slider)
+        self.scale_factor_text.editingFinished.connect(
+            self._sync_scale_slider_from_text
+        )
+        self.fps_text.editingFinished.connect(self._normalize_fps_text)
+        self.override_fps_checkbox.toggled.connect(self._toggle_fps_controls)
+        self.auto_contrast_checkbox.toggled.connect(self._toggle_auto_contrast_controls)
+        self.auto_contrast_strength_slider.valueChanged.connect(
+            self._sync_contrast_text_from_slider
+        )
+        self.auto_contrast_strength_text.editingFinished.connect(
+            self._sync_contrast_slider_from_text
+        )
+        self.crop_checkbox.toggled.connect(self._on_crop_checkbox_toggled)
+
+    def _sync_scale_text_from_slider(self, value: int) -> None:
+        scale_factor = max(1, int(value)) / 100.0
+        self.scale_factor_text.blockSignals(True)
+        self.scale_factor_text.setText(f"{scale_factor:g}")
+        self.scale_factor_text.blockSignals(False)
+
+    def _sync_scale_slider_from_text(self) -> None:
+        try:
+            scale_factor = float(self.scale_factor_text.text().strip())
+        except ValueError:
+            self.scale_factor_text.setText("Invalid Value")
+            return
+        if not math.isfinite(scale_factor) or not (0.0 < scale_factor <= 1.0):
+            self.scale_factor_text.setText("Invalid Value")
+            return
+        self.scale_factor_slider.blockSignals(True)
+        self.scale_factor_slider.setValue(max(1, int(round(scale_factor * 100))))
+        self.scale_factor_slider.blockSignals(False)
+
+    def _normalize_fps_text(self) -> None:
+        text = self.fps_text.text().strip()
+        if not text:
+            return
+        try:
+            fps = float(text)
+        except ValueError:
+            self.fps_text.setText("Invalid Value")
+            return
+        if not math.isfinite(fps) or fps <= 0:
+            self.fps_text.setText("Invalid Value")
+            return
+        self.fps_text.setText(f"{fps:g}")
+
+    def _sync_contrast_text_from_slider(self, value: int) -> None:
+        strength = max(0, int(value)) / 100.0
+        self.auto_contrast_strength_text.blockSignals(True)
+        self.auto_contrast_strength_text.setText(f"{strength:.2f}")
+        self.auto_contrast_strength_text.blockSignals(False)
+
+    def _sync_contrast_slider_from_text(self) -> None:
+        try:
+            strength = float(self.auto_contrast_strength_text.text().strip())
+        except ValueError:
+            strength = 1.0
+        if not math.isfinite(strength) or not (0.0 <= strength <= 2.0):
+            strength = 1.0
+        self.auto_contrast_strength_slider.blockSignals(True)
+        self.auto_contrast_strength_slider.setValue(int(round(strength * 100)))
+        self.auto_contrast_strength_slider.blockSignals(False)
+        self.auto_contrast_strength_text.setText(f"{strength:.2f}")
+
+    def _on_crop_checkbox_toggled(self, enabled: bool) -> None:
+        self._toggle_crop_controls(enabled)
+        self.set_crop_section_active(enabled)
 
     def connect_signals(
         self,
@@ -151,17 +227,26 @@ class VideoProcessingSettingsWidget(QWidget):
             self.crop_preview_button.clicked.connect(crop_preview_clicked)
 
     def set_scale_factor(self, scale_factor: float) -> None:
-        self.scale_factor_slider.setValue(int(max(0.0, min(scale_factor, 1.0)) * 100))
+        clamped = max(0.01, min(float(scale_factor), 1.0))
+        self.scale_factor_slider.blockSignals(True)
+        self.scale_factor_slider.setValue(max(1, int(round(clamped * 100))))
+        self.scale_factor_slider.blockSignals(False)
         self.scale_factor_text.setText(str(scale_factor))
 
     def set_fps(self, fps: float | None) -> None:
+        has_fps = fps is not None
+        self.override_fps_checkbox.blockSignals(True)
+        self.override_fps_checkbox.setChecked(has_fps)
+        self.override_fps_checkbox.blockSignals(False)
         self.fps_text.setText("" if fps is None else str(fps))
+        self._toggle_fps_controls(has_fps)
 
     def set_auto_contrast_strength(self, strength: float) -> None:
-        self.auto_contrast_strength_slider.setValue(
-            int(max(0.0, min(strength, 2.0)) * 100)
-        )
-        self.auto_contrast_strength_text.setText(f"{strength:.2f}")
+        clamped = max(0.0, min(float(strength), 2.0))
+        self.auto_contrast_strength_slider.blockSignals(True)
+        self.auto_contrast_strength_slider.setValue(int(round(clamped * 100)))
+        self.auto_contrast_strength_slider.blockSignals(False)
+        self.auto_contrast_strength_text.setText(f"{clamped:.2f}")
 
     def set_crop_region(self, crop_region: CropRegion | None) -> None:
         if crop_region is None:
@@ -171,6 +256,7 @@ class VideoProcessingSettingsWidget(QWidget):
             self.crop_width_text.clear()
             self.crop_height_text.clear()
             self._toggle_crop_controls(False)
+            self.set_crop_section_active(False)
             return
         self.crop_checkbox.setChecked(True)
         crop_x, crop_y, crop_width, crop_height = crop_region.as_tuple()
@@ -179,6 +265,7 @@ class VideoProcessingSettingsWidget(QWidget):
         self.crop_width_text.setText(str(crop_width))
         self.crop_height_text.setText(str(crop_height))
         self._toggle_crop_controls(True)
+        self.set_crop_section_active(True)
 
     def apply_settings(self, settings: dict[str, object]) -> None:
         self.set_scale_factor(float(settings.get("scale_factor", 0.5)))
@@ -204,38 +291,53 @@ class VideoProcessingSettingsWidget(QWidget):
 
     def collect_settings(self, parent=None) -> dict[str, object] | None:
         try:
-            scale_factor = float(self.scale_factor_text.text())
+            scale_factor = float(self.scale_factor_text.text().strip())
         except ValueError:
             self.scale_factor_text.setText("Invalid Value")
             return None
-        if not 0.0 <= scale_factor <= 1.0:
+        if not math.isfinite(scale_factor) or not (0.0 < scale_factor <= 1.0):
             self.scale_factor_text.setText("Invalid Value")
             return None
 
-        fps_text = self.fps_text.text().strip()
-        if fps_text:
-            try:
-                fps = float(fps_text)
-            except ValueError:
-                self._warn(parent, "Invalid Input", "FPS must be a number.")
+        fps: float | None = None
+        if self.override_fps_checkbox.isChecked():
+            fps_text = self.fps_text.text().strip()
+            if fps_text:
+                try:
+                    fps = float(fps_text)
+                except ValueError:
+                    self._warn(parent, "Invalid Input", "FPS must be a number.")
+                    return None
+                if not math.isfinite(fps) or fps <= 0:
+                    self._warn(parent, "Invalid Input", "FPS must be > 0.")
+                    return None
+            else:
+                self._warn(
+                    parent,
+                    "Invalid Input",
+                    "Enter a positive FPS value or uncheck FPS override.",
+                )
                 return None
-            if fps <= 0:
-                self._warn(parent, "Invalid Input", "FPS must be > 0.")
-                return None
-        else:
-            fps = None
 
         auto_contrast = self.auto_contrast_checkbox.isChecked()
         if auto_contrast:
+            raw_strength = self.auto_contrast_strength_text.text().strip()
             try:
-                auto_contrast_strength = float(
-                    self.auto_contrast_strength_text.text() or 1.0
-                )
+                auto_contrast_strength = float(raw_strength if raw_strength else 1.0)
             except ValueError:
                 self._warn(
                     parent,
                     "Invalid Input",
                     "Auto contrast strength must be a number.",
+                )
+                return None
+            if not math.isfinite(auto_contrast_strength) or not (
+                0.0 <= auto_contrast_strength <= 3.0
+            ):
+                self._warn(
+                    parent,
+                    "Invalid Input",
+                    "Auto contrast strength must be between 0 and 3.",
                 )
                 return None
         else:
@@ -244,10 +346,10 @@ class VideoProcessingSettingsWidget(QWidget):
         crop_params: tuple[int, int, int, int] | None = None
         if self.crop_checkbox.isChecked():
             try:
-                crop_x = int(self.crop_x_text.text())
-                crop_y = int(self.crop_y_text.text())
-                crop_width = int(self.crop_width_text.text())
-                crop_height = int(self.crop_height_text.text())
+                crop_x = int(self.crop_x_text.text().strip())
+                crop_y = int(self.crop_y_text.text().strip())
+                crop_width = int(self.crop_width_text.text().strip())
+                crop_height = int(self.crop_height_text.text().strip())
             except ValueError:
                 self._warn(
                     parent,
@@ -278,6 +380,9 @@ class VideoProcessingSettingsWidget(QWidget):
 
     def _warn(self, parent, title: str, message: str) -> None:
         QMessageBox.warning(parent or self, title, message)
+
+    def _toggle_fps_controls(self, enabled: bool) -> None:
+        self.fps_text.setEnabled(bool(enabled))
 
     def _toggle_auto_contrast_controls(self, enabled: bool) -> None:
         self.auto_contrast_strength_label.setEnabled(bool(enabled))

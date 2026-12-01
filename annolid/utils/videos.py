@@ -1,15 +1,21 @@
-import cv2
+import argparse
+import csv
+import io
+import math
 import os
 import queue
 import select
 import subprocess
-import csv
-import argparse
+import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
+
+import cv2
+
 from annolid.core.media.video import get_video_fps
+from annolid.utils.atomic_io import atomic_write_text
 from annolid.utils.logger import logger
 
 VIDEO_EXTENSIONS = (
@@ -24,6 +30,231 @@ VIDEO_EXTENSIONS = (
     ".m4v",
     ".mts",
 )
+
+
+@dataclass(frozen=True)
+class _EncoderProfile:
+    name: str
+    args: list[str]
+
+
+def _resolve_ffmpeg_binary() -> str:
+    binary = str(os.environ.get("FFMPEG_BINARY", "ffmpeg") or "ffmpeg").strip()
+    if binary == "ffmpeg-imageio":
+        # imageio helper binaries can be feature-limited; prefer system ffmpeg.
+        return "ffmpeg"
+    return binary
+
+
+def _candidate_encoder_profiles() -> list[_EncoderProfile]:
+    return [
+        _EncoderProfile(
+            name="h264_videotoolbox",
+            args=["-c:v", "h264_videotoolbox", "-b:v", "4M", "-pix_fmt", "yuv420p"],
+        ),
+        _EncoderProfile(
+            name="libopenh264",
+            args=["-c:v", "libopenh264", "-b:v", "2M", "-pix_fmt", "yuv420p"],
+        ),
+        _EncoderProfile(
+            name="mpeg4",
+            args=["-c:v", "mpeg4", "-q:v", "5", "-pix_fmt", "yuv420p"],
+        ),
+        _EncoderProfile(
+            name="libx264",
+            args=["-c:v", "libx264", "-crf", "23", "-pix_fmt", "yuv420p"],
+        ),
+    ]
+
+
+def _parse_ffmpeg_time_to_ms(value: str) -> int | None:
+    text = value.strip()
+    if not text or text.upper() == "N/A":
+        return None
+    parts = text.split(":")
+    if len(parts) != 3:
+        return None
+    try:
+        hours = int(parts[0])
+        minutes = int(parts[1])
+        seconds = float(parts[2])
+    except ValueError:
+        return None
+    if hours < 0 or minutes < 0 or seconds < 0 or not math.isfinite(seconds):
+        return None
+    total_seconds = hours * 3600.0 + minutes * 60.0 + seconds
+    return max(0, int(round(total_seconds * 1000.0)))
+
+
+def _parse_ffmpeg_progress_line(line: str) -> tuple[str, int | str] | None:
+    if "=" not in line:
+        return None
+    key, value = line.strip().split("=", 1)
+    if key == "out_time":
+        parsed_ms = _parse_ffmpeg_time_to_ms(value)
+        if parsed_ms is None:
+            return None
+        return key, parsed_ms
+    if key in {"out_time_ms", "out_time_us"}:
+        try:
+            numeric = int(value)
+        except ValueError:
+            return None
+        if numeric < 0:
+            return None
+        if key == "out_time_us":
+            numeric = numeric // 1000
+        return key, max(0, numeric)
+    if key == "progress":
+        return key, value.strip()
+    return None
+
+
+class _FfmpegProgressTracker:
+    """Resolve real FFmpeg progress blocks while preserving legacy ms-only mocks.
+
+    Real FFmpeg ``-progress pipe:1`` emits ``out_time_us`` and ``out_time_ms``
+    both in microseconds alongside ``out_time=HH:MM:SS.ffffff`` before each
+    ``progress=continue|end`` line. Buffering each block lets us prefer
+    ``out_time`` -> ``out_time_us`` -> ``out_time_ms`` without double-scaling
+    or jumping prematurely to 100%.
+    """
+
+    def __init__(self) -> None:
+        self._block_out_time: int | None = None
+        self._block_out_time_us: int | None = None
+        self._block_out_time_ms: int | None = None
+        self._saw_canonical_time = False
+
+    def feed_line(self, line: str) -> int | None:
+        parsed = _parse_ffmpeg_progress_line(line)
+        if parsed is None:
+            return None
+        key, value = parsed
+        if key == "out_time":
+            self._block_out_time = int(value)
+            self._saw_canonical_time = True
+            return None
+        if key == "out_time_us":
+            self._block_out_time_us = int(value)
+            self._saw_canonical_time = True
+            return None
+        if key == "out_time_ms":
+            self._block_out_time_ms = int(value)
+            return None
+        if key == "progress":
+            return self.flush()
+        return None
+
+    def flush(self) -> int | None:
+        resolved: int | None = None
+        if self._block_out_time is not None:
+            resolved = self._block_out_time
+        elif self._block_out_time_us is not None:
+            resolved = self._block_out_time_us
+        elif self._block_out_time_ms is not None and not self._saw_canonical_time:
+            resolved = self._block_out_time_ms
+        self._block_out_time = None
+        self._block_out_time_us = None
+        self._block_out_time_ms = None
+        return resolved
+
+
+def _resolve_output_filename(
+    video_path: Path,
+    output_folder: Path,
+    *,
+    apply_denoise: bool,
+    used_names: set[str],
+    reserved_input_paths: set[Path] | None = None,
+) -> tuple[str, Path]:
+    root = video_path.stem
+    base_suffix = "_fix" if apply_denoise else ""
+    candidate = f"{root}{base_suffix}.mp4"
+    output_path = output_folder / candidate
+
+    def _conflicts_with_input(path: Path) -> bool:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return False
+        if reserved_input_paths is not None and resolved in reserved_input_paths:
+            return True
+        try:
+            return resolved == video_path.resolve()
+        except OSError:
+            return False
+
+    if _conflicts_with_input(output_path):
+        candidate = f"{root}{base_suffix}_downsampled.mp4"
+        output_path = output_folder / candidate
+
+    if candidate.lower() in used_names or _conflicts_with_input(output_path):
+        ext_slug = video_path.suffix.lstrip(".").lower() or "video"
+        candidate = f"{root}_{ext_slug}{base_suffix}.mp4"
+        output_path = output_folder / candidate
+        counter = 2
+        while candidate.lower() in used_names or _conflicts_with_input(output_path):
+            candidate = f"{root}_{ext_slug}{base_suffix}_{counter}.mp4"
+            output_path = output_folder / candidate
+            counter += 1
+
+    used_names.add(candidate.lower())
+    return candidate, output_path
+
+
+def _is_audio_encoding_error(stderr: str) -> bool:
+    """Return True when FFmpeg stderr indicates an audio encoder or audio muxing failure."""
+    lowered = (stderr or "").lower()
+    if not lowered:
+        return False
+    explicit_markers = (
+        "unknown encoder 'aac'",
+        'unknown encoder "aac"',
+        "encoder 'aac' is experimental",
+        "could not find tag for codec",
+        "codec not currently supported in container",
+        "unsupported audio",
+        "audio encoder",
+        "invalid audio",
+    )
+    if any(marker in lowered for marker in explicit_markers):
+        return True
+    if "audio" in lowered and (
+        "error initializing output stream" in lowered
+        or "error while opening encoder" in lowered
+        or "could not open encoder" in lowered
+    ):
+        return True
+    return False
+
+
+def _audio_fallback_modes(copy_audio: bool) -> list[tuple[str, list[str]]]:
+    """Ordered audio encoding modes: prefer AAC/copy, drop audio only with explicit warning."""
+    if copy_audio:
+        return [
+            ("copy", ["-c:a", "copy"]),
+            ("aac", ["-c:a", "aac", "-b:a", "128k"]),
+            ("no_audio", ["-an"]),
+        ]
+    return [
+        ("aac", ["-c:a", "aac", "-b:a", "128k"]),
+        ("copy", ["-c:a", "copy"]),
+        ("no_audio", ["-an"]),
+    ]
+
+
+def _make_temp_output_path(output_path: Path) -> Path:
+    suffix = output_path.suffix or ".mp4"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{output_path.stem}.",
+        suffix=f".tmp{suffix}",
+        dir=str(output_path.parent),
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    tmp_path.unlink(missing_ok=True)
+    return tmp_path
 
 
 def _ffmpeg_cancel_poll_interval() -> float:
@@ -97,14 +328,18 @@ def extract_frames_with_opencv(video_path, output_dir=None, start_number=0, qual
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
         # Count existing JPEG files in the output directory
-        existing_frames = len([f for f in os.listdir(output_dir) if f.endswith(".jpg")])
+        existing_frames = len(
+            [f for f in os.listdir(output_dir) if f.lower().endswith(".jpg")]
+        )
 
         # Check if the output directory already has the required number of frames
-        if existing_frames >= total_frames:
+        if total_frames > 0 and existing_frames >= total_frames:
             logger.info(
                 f"Output directory already contains {existing_frames} frames, skipping extraction."
             )
             return output_dir
+
+        jpeg_quality = max(1, min(int(quality), 100))
 
         # Extract frames
         frame_number = start_number
@@ -117,7 +352,10 @@ def extract_frames_with_opencv(video_path, output_dir=None, start_number=0, qual
             output_filename = os.path.join(output_dir, f"{frame_number:09d}.jpg")
 
             # Save the frame as a JPEG image with specified quality
-            cv2.imwrite(output_filename, frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+            if not cv2.imwrite(
+                output_filename, frame, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality]
+            ):
+                logger.warning("Failed to write extracted frame: %s", output_filename)
 
             frame_number += 1
     finally:
@@ -129,11 +367,10 @@ def extract_frames_with_opencv(video_path, output_dir=None, start_number=0, qual
 
 
 def frame_to_timestamp(frames, fps):
-    timestamps = []
-    for frame in frames:
-        timestamp = frame / fps
-        timestamps.append(timestamp)
-    return timestamps
+    fps_value = float(fps)
+    if not math.isfinite(fps_value) or fps_value <= 0:
+        raise ValueError(f"FPS must be a positive finite number, got {fps!r}")
+    return [frame / fps_value for frame in frames]
 
 
 def collect_video_metadata(input_folder):
@@ -148,19 +385,22 @@ def collect_video_metadata(input_folder):
     """
     metadata = []
 
-    if not os.path.exists(input_folder):
+    if not os.path.isdir(input_folder):
         logger.info("Input folder does not exist.")
         return metadata
 
+    folder_path = Path(input_folder)
     video_files = [
-        f for f in os.listdir(input_folder) if f.endswith((".mp4", ".avi", ".mkv"))
+        f
+        for f in sorted(os.listdir(input_folder))
+        if f.lower().endswith(VIDEO_EXTENSIONS) and (folder_path / f).is_file()
     ]
 
     if not video_files:
         logger.info("No video files found in the input folder.")
         return metadata
 
-    for input_path_obj in (Path(input_folder) / f for f in video_files):
+    for input_path_obj in (folder_path / f for f in video_files):
         input_path = str(input_path_obj)
         video_file = input_path_obj.name
 
@@ -208,10 +448,11 @@ def save_metadata_to_csv(metadata, output_csv):
         return
 
     fieldnames = ["video_name", "width", "height", "fps", "frame_count", "codec"]
-    with open(output_csv, "w", newline="") as csvfile:
-        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(metadata)
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(metadata)
+    atomic_write_text(output_csv, buf.getvalue(), encoding="utf-8")
 
 
 def compress_and_rescale_video(
@@ -257,23 +498,30 @@ def compress_and_rescale_video(
     Returns:
         dict: A mapping from each output video filename to the executed FFmpeg command.
     """
+    scale_factor_default = float(scale_factor)
+    if not math.isfinite(scale_factor_default) or scale_factor_default <= 0:
+        raise ValueError(
+            f"scale_factor must be a positive finite number, got {scale_factor!r}"
+        )
+
     if input_video_path:
         if not os.path.isfile(input_video_path):
             logger.info("Input video does not exist: %s", input_video_path)
             return {}
-    elif not os.path.exists(input_folder):
+    elif not os.path.isdir(input_folder):
         logger.info("Input folder does not exist.")
         return {}
-    if not os.path.exists(output_folder):
-        os.makedirs(output_folder)
+    output_dir = Path(output_folder)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     if input_video_path:
         video_paths = [Path(input_video_path)]
     else:
+        input_dir = Path(input_folder)
         video_paths = [
-            Path(input_folder) / f
-            for f in os.listdir(input_folder)
-            if f.lower().endswith(VIDEO_EXTENSIONS)
+            input_dir / f
+            for f in sorted(os.listdir(input_folder))
+            if f.lower().endswith(VIDEO_EXTENSIONS) and (input_dir / f).is_file()
         ]
 
     if not video_paths:
@@ -281,6 +529,13 @@ def compress_and_rescale_video(
         return {}
 
     command_log = {}
+    used_output_names: set[str] = set()
+    reserved_input_paths: set[Path] = set()
+    for p in video_paths:
+        try:
+            reserved_input_paths.add(p.resolve())
+        except OSError:
+            pass
     total_videos = len(video_paths)
     video_durations_ms = [_probe_video_duration_ms(str(path)) for path in video_paths]
     total_duration_ms = sum(
@@ -334,38 +589,6 @@ def compress_and_rescale_video(
     def _raise_if_cancelled() -> None:
         if _is_cancelled():
             raise RuntimeError("Processing cancelled by user.")
-
-    @dataclass(frozen=True)
-    class _EncoderProfile:
-        name: str
-        args: list[str]
-
-    def _resolve_ffmpeg_binary() -> str:
-        binary = str(os.environ.get("FFMPEG_BINARY", "ffmpeg") or "ffmpeg").strip()
-        if binary == "ffmpeg-imageio":
-            # imageio helper binaries can be feature-limited; prefer system ffmpeg.
-            return "ffmpeg"
-        return binary
-
-    def _candidate_profiles() -> list[_EncoderProfile]:
-        return [
-            _EncoderProfile(
-                name="h264_videotoolbox",
-                args=["-c:v", "h264_videotoolbox", "-b:v", "4M"],
-            ),
-            _EncoderProfile(
-                name="libopenh264",
-                args=["-c:v", "libopenh264", "-b:v", "2M"],
-            ),
-            _EncoderProfile(
-                name="mpeg4",
-                args=["-c:v", "mpeg4", "-q:v", "5"],
-            ),
-            _EncoderProfile(
-                name="libx264",
-                args=["-c:v", "libx264", "-crf", "23"],
-            ),
-        ]
 
     def _compute_even_scaled_dimensions(
         video_path: str,
@@ -434,22 +657,6 @@ def compress_and_rescale_video(
             ("no_denoise_fallback", enhanced_base),
         ]
 
-    def _parse_ffmpeg_progress_line(line: str) -> tuple[str, int | str] | None:
-        if "=" not in line:
-            return None
-        key, value = line.strip().split("=", 1)
-        if key in {"out_time_ms", "out_time_us"}:
-            try:
-                numeric = int(value)
-            except ValueError:
-                return None
-            if key == "out_time_us":
-                numeric = numeric // 1000
-            return key, max(0, numeric)
-        if key == "progress":
-            return key, value.strip()
-        return None
-
     def _run_ffmpeg_with_fallback(
         *,
         ffmpeg_bin: str,
@@ -468,9 +675,30 @@ def compress_and_rescale_video(
         progress_prefix: str = "",
         streaming_label: str | None = None,
     ) -> tuple[list[str] | None, str | None, str | None, str | None]:
-        audio_args = ["-c:a", "copy"] if copy_audio else ["-c:a", "aac", "-b:a", "128k"]
+        audio_modes = _audio_fallback_modes(copy_audio)
+        stream_progress_args = (
+            ["-progress", "pipe:1", "-nostats"] if cancel_callback is not None else []
+        )
+        final_output_path = Path(output_path)
         attempts: list[tuple[str, str, str]] = []
         saw_filtergraph_error = False
+
+        def _report_streaming_ms(current_ms: int | None, last_reported_ms: int) -> int:
+            if (
+                current_ms is not None
+                and progress_callback is not None
+                and total_ms > 0
+                and current_ms != last_reported_ms
+            ):
+                _emit_percent_progress(
+                    completed_ms,
+                    current_ms,
+                    f"Encoding {streaming_label}"
+                    if streaming_label
+                    else progress_prefix,
+                )
+                return current_ms
+            return last_reported_ms
 
         def _run_ffmpeg_command(cmd: list[str]) -> subprocess.CompletedProcess[str]:
             if cancel_callback is None:
@@ -494,6 +722,7 @@ def compress_and_rescale_video(
                 stderr_stream = proc.stderr
                 stdout_lines: list[str] = []
                 stderr_lines: list[str] = []
+                tracker = _FfmpegProgressTracker()
                 last_reported_ms = -1
 
                 if _is_windows_platform():
@@ -556,22 +785,9 @@ def compress_and_rescale_video(
                                 continue
                             if stream_name == "stdout":
                                 stdout_lines.append(line)
-                                parsed = _parse_ffmpeg_progress_line(line)
-                                if (
-                                    progress_callback is not None
-                                    and parsed is not None
-                                    and parsed[0] in {"out_time_ms", "out_time_us"}
-                                ):
-                                    current_ms = int(parsed[1])
-                                    if total_ms > 0 and current_ms != last_reported_ms:
-                                        last_reported_ms = current_ms
-                                        _emit_percent_progress(
-                                            completed_ms,
-                                            current_ms,
-                                            f"Encoding {streaming_label}"
-                                            if streaming_label
-                                            else progress_prefix,
-                                        )
+                                last_reported_ms = _report_streaming_ms(
+                                    tracker.feed_line(line), last_reported_ms
+                                )
                             else:
                                 stderr_lines.append(line)
                             returncode = proc.poll()
@@ -582,6 +798,9 @@ def compress_and_rescale_video(
                     finally:
                         for thread in threads:
                             thread.join(timeout=2)
+                    last_reported_ms = _report_streaming_ms(
+                        tracker.flush(), last_reported_ms
+                    )
                     returncode = proc.poll()
                     stdout = "".join(stdout_lines)
                     stderr = "".join(stderr_lines)
@@ -619,27 +838,19 @@ def compress_and_rescale_video(
                             continue
                         if stream is stdout_stream:
                             stdout_lines.append(line)
-                            parsed = _parse_ffmpeg_progress_line(line)
-                            if (
-                                progress_callback is not None
-                                and parsed is not None
-                                and parsed[0] in {"out_time_ms", "out_time_us"}
-                            ):
-                                current_ms = int(parsed[1])
-                                if total_ms > 0 and current_ms != last_reported_ms:
-                                    last_reported_ms = current_ms
-                                    _emit_percent_progress(
-                                        completed_ms,
-                                        current_ms,
-                                        f"Encoding {streaming_label}"
-                                        if streaming_label
-                                        else progress_prefix,
-                                    )
+                            last_reported_ms = _report_streaming_ms(
+                                tracker.feed_line(line), last_reported_ms
+                            )
                         else:
                             stderr_lines.append(line)
                     returncode = proc.poll()
                     if returncode is not None:
                         stdout_rest, stderr_rest = proc.communicate()
+                        for tail_line in (stdout_rest or "").splitlines(keepends=True):
+                            last_reported_ms = _report_streaming_ms(
+                                tracker.feed_line(tail_line), last_reported_ms
+                            )
+                        _report_streaming_ms(tracker.flush(), last_reported_ms)
                         stdout = "".join(stdout_lines) + (stdout_rest or "")
                         stderr = "".join(stderr_lines) + (stderr_rest or "")
                         if returncode != 0:
@@ -657,23 +868,44 @@ def compress_and_rescale_video(
                     proc.kill()
                     proc.wait(timeout=2)
 
-        for filter_name, filter_chain in filter_chains:
-            for profile in _candidate_profiles():
+        def _execute_attempt(
+            cmd_prefix: list[str],
+            *,
+            filter_label: str,
+            profile_label: str,
+        ) -> tuple[list[str] | None, str | None]:
+            nonlocal saw_filtergraph_error
+            for mode_idx, (audio_label, current_audio_args) in enumerate(audio_modes):
+                tmp_output = _make_temp_output_path(final_output_path)
                 cmd = [
-                    ffmpeg_bin,
-                    "-y",
-                    "-i",
-                    input_path,
-                    "-vf",
-                    filter_chain,
-                    *profile.args,
-                    *audio_args,
-                    output_path,
+                    *cmd_prefix,
+                    *current_audio_args,
+                    "-movflags",
+                    "+faststart",
+                    str(tmp_output),
+                ]
+                logged_cmd = [
+                    *cmd_prefix,
+                    *current_audio_args,
+                    "-movflags",
+                    "+faststart",
+                    str(final_output_path),
                 ]
                 try:
                     _run_ffmpeg_command(cmd)
-                    return cmd, profile.name, filter_name, None
+                    if tmp_output.exists():
+                        os.replace(tmp_output, final_output_path)
+                    if audio_label == "no_audio":
+                        logger.warning(
+                            "Encoded %s without audio (-an) after audio encoder/muxer fallback.",
+                            final_output_path.name,
+                        )
+                    return logged_cmd, None
+                except FileNotFoundError:
+                    tmp_output.unlink(missing_ok=True)
+                    return None, f"FFmpeg executable not found: {ffmpeg_bin}"
                 except subprocess.CalledProcessError as exc:
+                    tmp_output.unlink(missing_ok=True)
                     stderr = (exc.stderr or "").strip()
                     summary_line = (
                         stderr.splitlines()[-1] if stderr else "unknown error"
@@ -685,9 +917,51 @@ def compress_and_rescale_video(
                         or "error initializing a simple filtergraph" in lowered
                     ):
                         saw_filtergraph_error = True
-                    attempts.append((filter_name, profile.name, summary_line))
-                    # Keep trying fallback profiles and filter variants.
-                    continue
+                    attempt_profile = (
+                        profile_label
+                        if mode_idx == 0
+                        else f"{profile_label}[audio:{audio_label}]"
+                    )
+                    attempts.append((filter_label, attempt_profile, summary_line))
+                    if mode_idx + 1 < len(audio_modes) and _is_audio_encoding_error(
+                        stderr
+                    ):
+                        logger.warning(
+                            "FFmpeg audio mode '%s' failed for %s (%s); retrying with '%s'.",
+                            audio_label,
+                            final_output_path.name,
+                            summary_line,
+                            audio_modes[mode_idx + 1][0],
+                        )
+                        continue
+                    return None, None
+                except BaseException:
+                    tmp_output.unlink(missing_ok=True)
+                    raise
+            return None, None
+
+        profiles = _candidate_encoder_profiles()
+        for filter_name, filter_chain in filter_chains:
+            for profile in profiles:
+                cmd_prefix = [
+                    ffmpeg_bin,
+                    "-y",
+                    *stream_progress_args,
+                    "-i",
+                    input_path,
+                    "-vf",
+                    filter_chain,
+                    *profile.args,
+                ]
+                succeeded_cmd, fatal_error = _execute_attempt(
+                    cmd_prefix,
+                    filter_label=filter_name,
+                    profile_label=profile.name,
+                )
+                if fatal_error is not None:
+                    return None, None, None, fatal_error
+                if succeeded_cmd is not None:
+                    return succeeded_cmd, profile.name, filter_name, None
 
         # Last-resort fallback: bypass filtergraph and use plain ffmpeg options.
         if saw_filtergraph_error:
@@ -710,28 +984,31 @@ def compress_and_rescale_video(
             )
             if dims is not None:
                 simple_filter_parts.append(f"scale={dims[0]}:{dims[1]}")
-            for profile in _candidate_profiles():
-                cmd = [
+            for profile in profiles:
+                cmd_prefix = [
                     ffmpeg_bin,
                     "-y",
+                    *stream_progress_args,
                     "-i",
                     input_path,
                 ]
                 if simple_filter_parts:
-                    cmd.extend(["-vf", ",".join(simple_filter_parts)])
-                cmd.extend([*profile.args, *audio_args, output_path])
-                try:
-                    _run_ffmpeg_command(cmd)
-                    return cmd, profile.name, "simple_filter_fallback", None
-                except subprocess.CalledProcessError as exc:
-                    stderr = (exc.stderr or "").strip()
-                    summary_line = (
-                        stderr.splitlines()[-1] if stderr else "unknown error"
+                    cmd_prefix.extend(["-vf", ",".join(simple_filter_parts)])
+                cmd_prefix.extend([*profile.args])
+                succeeded_cmd, fatal_error = _execute_attempt(
+                    cmd_prefix,
+                    filter_label="simple_filter_fallback",
+                    profile_label=profile.name,
+                )
+                if fatal_error is not None:
+                    return None, None, None, fatal_error
+                if succeeded_cmd is not None:
+                    return (
+                        succeeded_cmd,
+                        profile.name,
+                        "simple_filter_fallback",
+                        None,
                     )
-                    attempts.append(
-                        ("simple_filter_fallback", profile.name, summary_line)
-                    )
-                    continue
 
         if not attempts:
             return None, None, None, "No ffmpeg profiles were attempted."
@@ -754,9 +1031,9 @@ def compress_and_rescale_video(
         video_file = input_path_obj.name
         override = _resolve_override(input_path_obj)
         effective_scale_factor = (
-            float(override.get("scale_factor", scale_factor))
+            float(override.get("scale_factor", scale_factor_default))
             if override is not None
-            else float(scale_factor)
+            else scale_factor_default
         )
         effective_fps_setting = (
             override.get("fps", fps) if override is not None else fps
@@ -776,13 +1053,13 @@ def compress_and_rescale_video(
             if override is not None
             else float(auto_contrast_strength)
         )
-        effective_crop_params = (
-            override.get("crop_params", None) if override is not None else None
-        )
-        if (
-            not isinstance(effective_crop_params, (tuple, list))
-            or len(effective_crop_params) != 4
-        ):
+        if override is not None and "crop_params" in override:
+            raw_crop = override["crop_params"]
+            if isinstance(raw_crop, (tuple, list)) and len(raw_crop) == 4:
+                effective_crop_params = tuple(raw_crop)
+            else:
+                effective_crop_params = (None, None, None, None)
+        else:
             effective_crop_params = (crop_x, crop_y, crop_width, crop_height)
         crop_x_value = effective_crop_params[0]
         crop_y_value = effective_crop_params[1]
@@ -794,21 +1071,37 @@ def compress_and_rescale_video(
             f"Processing {index}/{total_videos} - {video_file}",
         )
 
+        if not math.isfinite(effective_scale_factor) or effective_scale_factor <= 0:
+            logger.warning(
+                "Invalid scale_factor=%r for %s. Skipping.",
+                effective_scale_factor,
+                video_file,
+            )
+            _emit_progress(index, f"Skipped {index}/{total_videos} - {video_file}")
+            continue
+
         video_fps = (
             float(effective_fps_setting)
             if effective_fps_setting is not None
             else get_video_fps(input_path)
         )
-        if video_fps is None:
+        if (
+            video_fps is None
+            or not math.isfinite(float(video_fps))
+            or float(video_fps) <= 0
+        ):
             logger.info(f"Warning: Failed to detect FPS for {video_file}. Skipping.")
             _emit_progress(index, f"Skipped {index}/{total_videos} - {video_file}")
             continue
 
-        root, _ = os.path.splitext(video_file)
-        output_filename = (
-            f"{root}_fix.mp4" if effective_apply_denoise else f"{root}.mp4"
+        output_filename, output_path_obj = _resolve_output_filename(
+            input_path_obj,
+            output_dir,
+            apply_denoise=effective_apply_denoise,
+            used_names=used_output_names,
+            reserved_input_paths=reserved_input_paths,
         )
-        output_path = os.path.join(output_folder, output_filename)
+        output_path = str(output_path_obj)
 
         # Build filter chain.
         filter_parts = []
@@ -854,7 +1147,7 @@ def compress_and_rescale_video(
             input_path=input_path,
             output_path=output_path,
             filter_chains=filter_chains,
-            copy_audio=bool(effective_apply_denoise),
+            copy_audio=False,
             fps_value=float(video_fps),
             scale_factor_value=float(effective_scale_factor),
             crop_width_value=crop_width_value,
