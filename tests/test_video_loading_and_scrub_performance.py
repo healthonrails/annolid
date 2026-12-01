@@ -2055,3 +2055,502 @@ def test_middle_frame_cold_store_defers_enrichment_and_prefetch_skips_cold_scan(
     # Once background indexing finishes, applying pending enrichment populates frame 500.
     win._apply_pending_initial_store_enrichment()
     assert enrichment_calls == [500]
+
+
+def test_seek_proxy_gating_and_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from annolid.core.media.seek_proxy import (
+        build_seek_proxy,
+        should_build_seek_proxy,
+    )
+
+    monkeypatch.setenv("ANNOLID_SPARSE_KEYFRAME_SEEK_PROXY", "1")
+    assert (
+        should_build_seek_proxy(
+            keyframe_stats={"is_cfr": True, "is_sparse": True, "max_gop": 72430},
+            total_frames=72430,
+        )
+        is True
+    )
+    assert (
+        should_build_seek_proxy(
+            keyframe_stats={"is_cfr": False, "is_sparse": True, "max_gop": 72430},
+            total_frames=72430,
+        )
+        is False
+    )
+    assert (
+        should_build_seek_proxy(
+            keyframe_stats={"is_cfr": True, "is_sparse": False, "max_gop": 30},
+            total_frames=72430,
+        )
+        is False
+    )
+    assert (
+        should_build_seek_proxy(
+            keyframe_stats={"is_cfr": True, "is_sparse": True, "max_gop": 400},
+            total_frames=400,
+        )
+        is False
+    )
+
+    monkeypatch.setenv("ANNOLID_SPARSE_KEYFRAME_SEEK_PROXY", "0")
+    assert (
+        should_build_seek_proxy(
+            keyframe_stats={"is_cfr": True, "is_sparse": True, "max_gop": 72430},
+            total_frames=72430,
+        )
+        is False
+    )
+
+    monkeypatch.setenv("ANNOLID_SPARSE_KEYFRAME_SEEK_PROXY", "1")
+    fake_video = tmp_path / "sparse.mp4"
+    fake_video.write_bytes(b"placeholder")
+    cancel_evt = threading.Event()
+    cancel_evt.set()
+    res = build_seek_proxy(
+        fake_video,
+        expected_frames=1000,
+        cache_dir=tmp_path / "cache",
+        cancel_event=cancel_evt,
+    )
+    assert res.cancelled is True
+    assert res.proxy_path is None
+
+
+def test_real_sparse_keyframe_mp4_builds_verified_seek_proxy_and_reuses_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    from annolid.core.media.seek_proxy import (
+        build_seek_proxy,
+        resolve_cached_seek_proxy,
+    )
+    from annolid.core.media.video import CV2Video
+    from annolid.gui.mixins.video_workflow_mixin import VideoWorkflowMixin
+
+    try:
+        import imageio_ffmpeg
+
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        pytest.skip("imageio_ffmpeg not installed")
+
+    cache_dir = tmp_path / "proxy_cache"
+    monkeypatch.setenv("ANNOLID_SEEK_PROXY_CACHE_DIR", str(cache_dir))
+    monkeypatch.setenv("ANNOLID_SPARSE_KEYFRAME_SEEK_PROXY", "1")
+
+    # 21s @ 30fps = 630 frames with 1 single keyframe (triggers sparse-keyframe proxy).
+    src_video = tmp_path / "iFNAc37_MC1_fix.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=30:duration=21",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "99999",
+            "-keyint_min",
+            "99999",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
+            str(src_video),
+        ],
+        check=True,
+    )
+    orig_stat = src_video.stat()
+
+    orig_reader = CV2Video(src_video)
+    try:
+        assert orig_reader.keyframe_seek_stats()["is_sparse"] is True
+        total_frames = orig_reader.total_frames()
+        width = orig_reader._width
+        height = orig_reader._height
+    finally:
+        orig_reader.release()
+
+    result = build_seek_proxy(
+        src_video,
+        expected_frames=total_frames,
+        expected_width=width,
+        expected_height=height,
+        cache_dir=cache_dir,
+        ffmpeg_binary=ffmpeg,
+    )
+    assert result.cancelled is False
+    assert result.from_cache is False
+    assert result.proxy_path is not None and result.proxy_path.is_file()
+
+    # Original video file must remain completely untouched.
+    after_stat = src_video.stat()
+    assert after_stat.st_size == orig_stat.st_size
+    assert after_stat.st_mtime_ns == orig_stat.st_mtime_ns
+
+    # Cached proxy resolves immediately and VideoWorkflowMixin opens onto it directly.
+    cached = resolve_cached_seek_proxy(
+        src_video,
+        expected_frames=total_frames,
+        expected_width=width,
+        expected_height=height,
+        cache_dir=cache_dir,
+    )
+    assert cached == result.proxy_path
+
+    reused_loader = VideoWorkflowMixin._create_video_loader(str(src_video))
+    try:
+        assert reused_loader.video_file == result.proxy_path.resolve()
+        assert getattr(reused_loader, "source_video_file", None) == src_video
+        stats = reused_loader.keyframe_seek_stats()
+        assert stats["is_sparse"] is False
+        assert stats["max_gop"] is not None and int(stats["max_gop"]) <= 60
+        assert reused_loader.total_frames() == total_frames
+        frame_mid = reused_loader.load_frame(total_frames // 2)
+        frame_back = reused_loader.load_frame(total_frames // 4)
+        assert frame_mid.shape == (120, 160, 3)
+        assert frame_back.shape == (120, 160, 3)
+    finally:
+        reused_loader.release()
+
+
+def test_load_frame_thread_swap_video_loader_and_sparse_backward_prefetch_guard() -> (
+    None
+):
+    _ensure_qapp()
+    import numpy as np
+    from annolid.core.media.video import FrameLoadCancelled
+
+    released: list[str] = []
+    emitted: list[tuple[int, int]] = []
+
+    class _SparseSlowLoader:
+        def total_frames(self) -> int:
+            return 2000
+
+        def keyframe_seek_stats(self) -> dict[str, object]:
+            return {"is_sparse": True, "is_cfr": True, "max_gop": 2000}
+
+        def load_frame(
+            self,
+            frame_number: int,
+            *,
+            max_forward_grab_skip=None,
+            should_cancel=None,
+            progress_callback=None,
+        ):
+            _ = max_forward_grab_skip, progress_callback
+            if frame_number == 900 and callable(should_cancel):
+                # Hot-swap onto fast proxy mid-seek!
+                loader.swap_video_loader(fast_proxy, release_previous=True)
+                if should_cancel():
+                    raise FrameLoadCancelled(current_frame=100)
+            return np.full((8, 8, 3), 11, dtype=np.uint8)
+
+        def release(self) -> None:
+            released.append("slow")
+
+    class _FastProxyLoader:
+        def total_frames(self) -> int:
+            return 2000
+
+        def keyframe_seek_stats(self) -> dict[str, object]:
+            return {"is_sparse": False, "is_cfr": True, "max_gop": 30}
+
+        def load_frame(
+            self,
+            frame_number: int,
+            *,
+            max_forward_grab_skip=None,
+            should_cancel=None,
+            progress_callback=None,
+        ):
+            _ = frame_number, max_forward_grab_skip, should_cancel, progress_callback
+            return np.full((8, 8, 3), 77, dtype=np.uint8)
+
+        def release(self) -> None:
+            released.append("fast")
+
+    slow_loader = _SparseSlowLoader()
+    fast_proxy = _FastProxyLoader()
+
+    loader = LoadFrameThread(prefetch_enabled=True, prefetch_ahead=2)
+    loader.set_video_loader(slow_loader)
+
+    # Backward step on sparse-keyframe stream must NOT enqueue backward idle prefetch.
+    with loader.working_lock:
+        loader._last_request_step = -1
+        assert loader._enqueue_prefetch_locked(500) is False
+        assert list(loader._prefetch_queue) == []
+        # Forward sequential step still prefetches normally.
+        loader._last_request_step = 1
+        assert loader._enqueue_prefetch_locked(500) is True
+        assert list(loader._prefetch_queue) == [501, 502]
+        loader._prefetch_queue.clear()
+        loader._prefetch_scheduled = False
+
+    loader.res_frame.connect(
+        lambda idx, img: emitted.append((int(idx), int(img.pixelColor(0, 0).red())))
+    )
+    # Seed cache with frame 0 to verify swap preserves cached frames.
+    loader.request(0)
+    loader._optimized_load()
+    assert loader.get_cached_frame(0) is not None
+
+    # Request frame 900 -> mid-seek swap cancels slow decode and re-queues onto fast proxy.
+    loader.request(900)
+    loader._optimized_load()
+    loader._optimized_load()
+    loader._release_retired_loaders()
+
+    assert loader.get_cached_frame(0) is not None
+    assert (900, 77) in emitted
+    assert "slow" in released
+    loader.shutdown()
+    assert "fast" in released
+
+
+def test_seek_proxy_ffmpeg_sync_probe_odd_dims_nvenc_and_tmp_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    import time
+    import annolid.core.media.seek_proxy as sp
+
+    # 1. FFmpeg 5.1+/8.x vs 4.x passthrough sync option detection.
+    sp._PASSTHROUGH_SYNC_ARGS_CACHE.clear()
+    monkeypatch.setattr(
+        sp.subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(
+            ["ffmpeg"], 0, stdout="  -fps_mode  set video sync method", stderr=""
+        ),
+    )
+    assert sp._resolve_passthrough_sync_args("/fake/ffmpeg7") == (
+        "-fps_mode",
+        "passthrough",
+    )
+
+    monkeypatch.setattr(
+        sp.subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(
+            ["ffmpeg"], 0, stdout="  -vsync  video sync method", stderr=""
+        ),
+    )
+    assert sp._resolve_passthrough_sync_args("/fake/ffmpeg4") == ("-vsync", "0")
+
+    # 2. Odd-dimension videos pick yuv444p libx264; Linux even-dim tries h264_nvenc with -rc vbr.
+    odd_profiles = sp._proxy_encoder_candidates(
+        30, expected_width=641, expected_height=480, lossless=False
+    )
+    assert [name for name, _ in odd_profiles] == ["libx264"]
+    assert "yuv444p" in odd_profiles[0][1]
+
+    monkeypatch.setattr(sp.sys, "platform", "linux")
+    linux_profiles = sp._proxy_encoder_candidates(
+        30, expected_width=640, expected_height=480, lossless=False
+    )
+    assert linux_profiles[0][0] == "h264_nvenc"
+    assert "-rc" in linux_profiles[0][1] and "vbr" in linux_profiles[0][1]
+    assert "-cq" in linux_profiles[0][1] and "16" in linux_profiles[0][1]
+    libx264_args = dict(linux_profiles)["libx264"]
+    assert "-crf" in libx264_args and "16" in libx264_args
+
+    # 3. Lossless cache key stays isolated from standard crf16 cache key.
+    sample = tmp_path / "sample.mp4"
+    sample.write_bytes(b"video")
+    p_std = sp.seek_proxy_cache_path(sample, lossless=False, cache_dir=tmp_path)
+    p_lossless = sp.seek_proxy_cache_path(sample, lossless=True, cache_dir=tmp_path)
+    assert p_std is not None and p_lossless is not None and p_std != p_lossless
+
+    # 4. Stale orphaned .tmp.*.mp4 files are swept while active recent .tmp files stay.
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    stale_tmp = cache_dir / "dead.tmp.123.456.mp4"
+    fresh_tmp = cache_dir / "active.tmp.999.111.mp4"
+    stale_tmp.write_bytes(b"12345")
+    fresh_tmp.write_bytes(b"12345")
+    old_ts = time.time() - 7200.0
+    os.utime(stale_tmp, (old_ts, old_ts))
+    sp._prune_seek_proxy_cache(cache_dir, stale_tmp_age_sec=60.0)
+    assert not stale_tmp.exists()
+    assert fresh_tmp.exists()
+
+
+def test_seek_proxy_lossless_exactness_and_alignment_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    import cv2
+    import numpy as np
+    from annolid.core.media.seek_proxy import build_seek_proxy, verify_seek_proxy
+
+    try:
+        import imageio_ffmpeg
+
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        pytest.skip("imageio_ffmpeg not installed")
+
+    cache_dir = tmp_path / "lossless_cache"
+    monkeypatch.setenv("ANNOLID_SEEK_PROXY_CACHE_DIR", str(cache_dir))
+    monkeypatch.setenv("ANNOLID_SEEK_PROXY_LOSSLESS", "1")
+
+    src = tmp_path / "src_1kf.mp4"
+    other = tmp_path / "different_content.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x96:rate=30:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "9999",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
+            str(src),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:size=128x96:rate=30:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "30",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
+            str(other),
+        ],
+        check=True,
+    )
+
+    # Alignment check must reject a visually mismatched proxy with identical dims/frames.
+    assert (
+        verify_seek_proxy(
+            other,
+            expected_frames=60,
+            expected_width=128,
+            expected_height=96,
+            source_path=src,
+        )
+        is False
+    )
+
+    # Lossless mode produces bit-exact frame-for-frame proxy pixels (max_diff == 0).
+    res = build_seek_proxy(
+        src,
+        expected_frames=60,
+        expected_width=128,
+        expected_height=96,
+        cache_dir=cache_dir,
+        ffmpeg_binary=ffmpeg,
+    )
+    assert res.proxy_path is not None and res.encoder == "libx264_lossless"
+
+    cap_s = cv2.VideoCapture(str(src))
+    cap_p = cv2.VideoCapture(str(res.proxy_path))
+    try:
+        cap_s.set(cv2.CAP_PROP_POS_FRAMES, 30)
+        cap_p.set(cv2.CAP_PROP_POS_FRAMES, 30)
+        ok_s, f_s = cap_s.read()
+        ok_p, f_p = cap_p.read()
+        assert ok_s and ok_p and f_s is not None and f_p is not None
+        assert int(np.max(np.abs(f_s.astype(np.int16) - f_p.astype(np.int16)))) == 0
+    finally:
+        cap_s.release()
+        cap_p.release()
+
+
+def test_seek_proxy_hot_swap_guards_stale_video_and_frame_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import annolid.gui.mixins.video_workflow_mixin as vwm_mod
+    from annolid.core.media.seek_proxy import SeekProxyBuildResult
+
+    released: list[str] = []
+
+    class _FakeProxyCV2:
+        def __init__(self, path: str) -> None:
+            self.video_file = Path(path)
+
+        def total_frames(self) -> int:
+            return 999  # Mismatches window's num_frames=1000
+
+        def release(self) -> None:
+            released.append(str(self.video_file))
+
+    monkeypatch.setattr(vwm_mod.videos, "CV2Video", _FakeProxyCV2)
+
+    orig_loader = object()
+
+    class _DummyWindow(vwm_mod.VideoWorkflowMixin):
+        def __init__(self) -> None:
+            self.video_file = str(tmp_path / "a.mp4")
+            self.num_frames = 1000
+            self.video_loader = orig_loader
+            self.frame_loader = None
+            self._seek_proxy_token = "tok1"
+            self._seek_proxy_video_filename = str(tmp_path / "a.mp4")
+
+    win = _DummyWindow()
+    win._handle_seek_proxy_finished(
+        SeekProxyBuildResult(proxy_path=tmp_path / "proxy.mp4", from_cache=False),
+        "tok1",
+    )
+    # Mismatched frame count must discard and release the proxy without swapping.
+    assert win.video_loader is orig_loader
+    assert released == [str(tmp_path / "proxy.mp4")]
+
+    # Switched video must also ignore completion without opening proxy.
+    released.clear()
+    win._seek_proxy_token = "tok2"
+    win._seek_proxy_video_filename = str(tmp_path / "old.mp4")
+    win._handle_seek_proxy_finished(
+        SeekProxyBuildResult(proxy_path=tmp_path / "proxy2.mp4", from_cache=False),
+        "tok2",
+    )
+    assert win.video_loader is orig_loader
+    assert released == []

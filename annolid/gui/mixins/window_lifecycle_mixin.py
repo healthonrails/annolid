@@ -242,6 +242,18 @@ class WindowLifecycleMixin:
             )
             self.behavior_controls_widget.set_category_badge(None, None)
             self.behavior_controls_widget.show_warning(None)
+        cancel_open_sidecars = getattr(self, "_cancel_video_open_sidecar_worker", None)
+        if callable(cancel_open_sidecars):
+            try:
+                cancel_open_sidecars()
+            except Exception:
+                pass
+        cancel_seek_proxy = getattr(self, "_cancel_seek_proxy_worker", None)
+        if callable(cancel_seek_proxy):
+            try:
+                cancel_seek_proxy()
+            except Exception:
+                pass
         self._stop_frame_loader()
         self.frame_loader = LoadFrameThread()
         clear_annot_caches = getattr(self, "_clear_frame_annotation_caches", None)

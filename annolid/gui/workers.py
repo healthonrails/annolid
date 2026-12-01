@@ -708,6 +708,7 @@ class LoadFrameThread(QtCore.QObject):
     seek_progress = QtCore.Signal(int, int, int)
     process = QtCore.Signal()
     _prefetch_process = QtCore.Signal()
+    _release_retired_signal = QtCore.Signal()
 
     _DEFAULT_CACHE_MAX_ENTRIES = 32
     _DEFAULT_CACHE_MAX_BYTES = 64 * 1024 * 1024
@@ -780,11 +781,15 @@ class LoadFrameThread(QtCore.QObject):
         self._prefetch_scheduled = False
         self._last_requested_frame: Optional[int] = None
         self._last_request_step: int = 1
+        self._retired_loaders: List[Any] = []
 
         # Ensure frame processing runs on the worker thread event loop.
         self.process.connect(self._optimized_load, type=QtCore.Qt.QueuedConnection)
         self._prefetch_process.connect(
             self._run_prefetch_step, type=QtCore.Qt.QueuedConnection
+        )
+        self._release_retired_signal.connect(
+            self._release_retired_loaders, type=QtCore.Qt.QueuedConnection
         )
 
     @property
@@ -829,6 +834,68 @@ class LoadFrameThread(QtCore.QObject):
             except Exception:
                 logger.debug(
                     "Failed to release previous video loader on switch.",
+                    exc_info=True,
+                )
+
+    def swap_video_loader(
+        self, loader, *, release_previous: bool = True
+    ) -> Optional[int]:
+        """Hot-swap onto a frame-identical seek proxy without blocking the UI thread.
+
+        Preserves already-cached frames, cancels any slow in-flight linear seek on
+        the previous reader, immediately re-queues an interrupted demand frame onto
+        the new reader, and releases the retired reader on the worker thread.
+        """
+        interrupted_frame: Optional[int] = None
+        should_trigger_process = False
+        should_release_retired = False
+        with self.working_lock:
+            if self._shutting_down or loader is self._video_loader:
+                return None
+            previous_loader = self._video_loader
+            if (
+                self._is_processing
+                and self._active_frame_number is not None
+                and self._active_request_seq > 0
+                and self._active_generation == self._generation
+            ):
+                interrupted_frame = int(self._active_frame_number)
+            self._video_loader = loader
+            self._generation += 1
+            self._prefetch_queue.clear()
+            if (
+                release_previous
+                and previous_loader is not None
+                and hasattr(previous_loader, "release")
+            ):
+                self._retired_loaders.append(previous_loader)
+                should_release_retired = True
+            if interrupted_frame is not None and not self.frame_queue:
+                self._request_seq += 1
+                self.frame_queue.append(interrupted_frame)
+                self._queued_frame_seqs[interrupted_frame] = self._request_seq
+                if not self._is_processing and not self._process_scheduled:
+                    self._process_scheduled = True
+                    should_trigger_process = True
+
+        if should_trigger_process:
+            self.process.emit()
+        if should_release_retired:
+            self._release_retired_signal.emit()
+        return interrupted_frame
+
+    @QtCore.Slot()
+    def _release_retired_loaders(self) -> None:
+        with self.working_lock:
+            retired = list(self._retired_loaders)
+            self._retired_loaders.clear()
+        for old_loader in retired:
+            try:
+                if hasattr(old_loader, "release"):
+                    old_loader.release()
+            except Exception:
+                logger.debug(
+                    "Failed to release retired video loader after proxy swap.",
                     exc_info=True,
                 )
 
@@ -1027,6 +1094,18 @@ class LoadFrameThread(QtCore.QObject):
         step = int(self._last_request_step or 1)
         if step == 0:
             step = 1
+        if step < 0:
+            stats_fn = getattr(self._video_loader, "keyframe_seek_stats", None)
+            if callable(stats_fn):
+                try:
+                    stats = stats_fn()
+                    if isinstance(stats, dict) and stats.get("is_sparse"):
+                        # Avoid flushing sparse-keyframe captures back to frame 0
+                        # during idle backward prefetch.
+                        self._prefetch_queue.clear()
+                        return False
+                except Exception:
+                    pass
         max_steps = self._prefetch_ahead if step > 0 else min(1, self._prefetch_ahead)
         max_steps = min(max_steps, affordable_prefetch_slots)
 
@@ -1461,6 +1540,17 @@ class LoadFrameThread(QtCore.QObject):
             self._prefetch_scheduled = False
             video_loader = self._video_loader
             self._video_loader = None
+            retired_loaders = list(self._retired_loaders)
+            self._retired_loaders.clear()
+        for old_loader in retired_loaders:
+            if old_loader is not None and hasattr(old_loader, "release"):
+                try:
+                    old_loader.release()
+                except Exception:
+                    logger.debug(
+                        "Failed to release retired video loader on shutdown.",
+                        exc_info=True,
+                    )
         if video_loader is not None and hasattr(video_loader, "release"):
             try:
                 video_loader.release()

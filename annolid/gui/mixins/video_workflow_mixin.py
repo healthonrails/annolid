@@ -157,6 +157,83 @@ class _VideoOpenSidecarCallbacks(QtCore.QObject):
             handler(payload if isinstance(payload, dict) else {}, str(token))
 
 
+class _SeekProxyBuildWorker(QtCore.QObject):
+    """Build a local seek-indexed proxy for sparse-keyframe videos off the UI thread."""
+
+    progress = QtCore.Signal(int, int, str)
+    finished = QtCore.Signal(object, str)
+
+    def __init__(
+        self,
+        *,
+        token: str,
+        video_filename: str,
+        expected_frames: int,
+        expected_width: Optional[int],
+        expected_height: Optional[int],
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        super().__init__()
+        self._token = str(token)
+        self._video_filename = str(video_filename)
+        self._expected_frames = int(expected_frames)
+        self._expected_width = expected_width
+        self._expected_height = expected_height
+        self._cancel_event = cancel_event or threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    @QtCore.Slot()
+    def run(self) -> None:
+        from annolid.core.media.seek_proxy import build_seek_proxy
+
+        def _on_progress(cur_frame: int, total_frames: int) -> None:
+            if not self._cancel_event.is_set():
+                self.progress.emit(int(cur_frame), int(total_frames), self._token)
+
+        result = None
+        try:
+            result = build_seek_proxy(
+                self._video_filename,
+                expected_frames=self._expected_frames,
+                expected_width=self._expected_width,
+                expected_height=self._expected_height,
+                cancel_event=self._cancel_event,
+                progress_callback=_on_progress,
+            )
+        except Exception as exc:
+            logger.debug(
+                "Background seek-proxy worker failed for %s: %s",
+                self._video_filename,
+                exc,
+                exc_info=True,
+            )
+            result = None
+        finally:
+            self.finished.emit(result, self._token)
+
+
+class _SeekProxyBuildCallbacks(QtCore.QObject):
+    """Deliver seek-proxy progress/completion callbacks on the GUI thread."""
+
+    def __init__(self, window: Any, parent=None) -> None:
+        super().__init__(parent)
+        self._window = window
+
+    @QtCore.Slot(int, int, str)
+    def on_progress(self, cur_frame: int, total_frames: int, token: str) -> None:
+        handler = getattr(self._window, "_handle_seek_proxy_progress", None)
+        if callable(handler):
+            handler(int(cur_frame), int(total_frames), str(token))
+
+    @QtCore.Slot(object, str)
+    def on_finished(self, result: object, token: str) -> None:
+        handler = getattr(self._window, "_handle_seek_proxy_finished", None)
+        if callable(handler):
+            handler(result, str(token))
+
+
 class VideoWorkflowMixin:
     """Video loading workflow extracted from the main app window."""
 
@@ -262,6 +339,7 @@ class VideoWorkflowMixin:
                 else:
                     self.isPlaying = False
             self._cancel_video_open_sidecar_worker()
+            self._cancel_seek_proxy_worker()
             setattr(self, "_is_slider_scrubbing", False)
             setattr(self, "_resume_playback_after_scrub", False)
             setattr(self, "_pending_initial_store_enrichment", None)
@@ -500,6 +578,7 @@ class VideoWorkflowMixin:
                 self.frame_number, only_if_empty=True
             )
             self._schedule_video_sidecar_preload(video_filename)
+            self._schedule_sparse_keyframe_seek_proxy(video_filename)
             _log_step("load_first_frame_and_defer_sidecars")
 
             self.actions.openNextImg.setEnabled(True)
@@ -1052,6 +1131,214 @@ class VideoWorkflowMixin:
         except Exception:
             pass
 
+    def _cancel_seek_proxy_worker(self) -> None:
+        """Stop any in-flight background seek-proxy transcode cleanly."""
+        setattr(self, "_seek_proxy_token", "")
+        setattr(self, "_seek_proxy_video_filename", "")
+        worker = getattr(self, "_seek_proxy_worker", None)
+        thread = getattr(self, "_seek_proxy_thread", None)
+        setattr(self, "_seek_proxy_worker", None)
+        setattr(self, "_seek_proxy_thread", None)
+        if worker is not None:
+            try:
+                worker.cancel()
+            except Exception:
+                pass
+        if thread is not None:
+            try:
+                thread.quit()
+                if QtCore.QThread.currentThread() is not thread:
+                    thread.wait(500)
+            except Exception:
+                pass
+        if worker is not None:
+            try:
+                worker.deleteLater()
+            except Exception:
+                pass
+
+    def _schedule_sparse_keyframe_seek_proxy(self, video_filename: str) -> None:
+        """Build a local seek-indexed proxy off-thread for sparse-keyframe CFR videos."""
+        loader = getattr(self, "video_loader", None)
+        if loader is None:
+            return
+        stats_fn = getattr(loader, "keyframe_seek_stats", None)
+        if not callable(stats_fn):
+            return
+        try:
+            stats = stats_fn()
+        except Exception:
+            return
+
+        from annolid.core.media.seek_proxy import should_build_seek_proxy
+
+        total_frames = int(getattr(self, "num_frames", 0) or 0)
+        if not should_build_seek_proxy(
+            keyframe_stats=stats,
+            total_frames=total_frames,
+        ):
+            return
+
+        token = f"{video_filename}|{time.time_ns()}"
+        setattr(self, "_seek_proxy_token", token)
+        setattr(self, "_seek_proxy_video_filename", str(video_filename))
+        expected_width = getattr(loader, "_width", None)
+        expected_height = getattr(loader, "_height", None)
+
+        logger.info(
+            "Building local seek-indexed proxy in background for '%s' "
+            "(keyframes=%s, max_gop=%s) so mid-video slider seeking becomes instant.",
+            Path(video_filename).name,
+            stats.get("keyframe_count"),
+            stats.get("max_gop"),
+        )
+
+        callbacks = getattr(self, "_seek_proxy_callbacks", None)
+        if callbacks is None:
+            cb_parent = self if isinstance(self, QtCore.QObject) else None
+            callbacks = _SeekProxyBuildCallbacks(self, parent=cb_parent)
+            setattr(self, "_seek_proxy_callbacks", callbacks)
+
+        thread_parent = self if isinstance(self, QtCore.QObject) else None
+        thread = configure_worker_thread_stack(QtCore.QThread(thread_parent))
+        worker = _SeekProxyBuildWorker(
+            token=token,
+            video_filename=str(video_filename),
+            expected_frames=total_frames,
+            expected_width=expected_width,
+            expected_height=expected_height,
+        )
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
+        worker.progress.connect(callbacks.on_progress, QtCore.Qt.QueuedConnection)
+        worker.finished.connect(callbacks.on_finished, QtCore.Qt.QueuedConnection)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        setattr(self, "_seek_proxy_worker", worker)
+        setattr(self, "_seek_proxy_thread", thread)
+        thread.start()
+
+    def _handle_seek_proxy_progress(
+        self, cur_frame: int, total_frames: int, token: str
+    ) -> None:
+        if str(token) != str(getattr(self, "_seek_proxy_token", "") or ""):
+            return
+        if bool(getattr(self, "_seek_status_message_active", False)):
+            return
+        if total_frames <= 0:
+            return
+        pct = max(0, min(99, int((cur_frame * 100) / total_frames)))
+        status_bar_fn = getattr(self, "statusBar", None)
+        if callable(status_bar_fn):
+            try:
+                status_bar = status_bar_fn()
+                if status_bar is not None:
+                    status_bar.showMessage(
+                        f"Indexing sparse-keyframe video for instant seeking ({pct}%)...",
+                        3000,
+                    )
+            except Exception:
+                pass
+
+    def _handle_seek_proxy_finished(self, result: object, token: str) -> None:
+        if str(token) != str(getattr(self, "_seek_proxy_token", "") or ""):
+            return
+        expected_video = str(getattr(self, "_seek_proxy_video_filename", "") or "")
+        setattr(self, "_seek_proxy_worker", None)
+        setattr(self, "_seek_proxy_thread", None)
+        setattr(self, "_seek_proxy_token", "")
+        setattr(self, "_seek_proxy_video_filename", "")
+        if result is None or bool(getattr(result, "cancelled", False)):
+            return
+        proxy_path = getattr(result, "proxy_path", None)
+        if not proxy_path:
+            reason = getattr(result, "reason", None)
+            if reason:
+                logger.info("Background seek-proxy skipped: %s", reason)
+            return
+
+        active_video = str(getattr(self, "video_file", "") or "")
+        if not active_video:
+            return
+        if expected_video and active_video != expected_video:
+            return
+        try:
+            proxy_loader = videos.CV2Video(str(proxy_path))
+        except Exception as exc:
+            logger.debug("Failed opening built seek proxy %s: %s", proxy_path, exc)
+            return
+
+        expected_frames = int(getattr(self, "num_frames", 0) or 0)
+        if expected_frames > 0 and int(proxy_loader.total_frames()) != expected_frames:
+            logger.warning(
+                "Discarding seek proxy for '%s': frame count mismatch (%d != %d).",
+                Path(active_video).name,
+                int(proxy_loader.total_frames()),
+                expected_frames,
+            )
+            try:
+                proxy_loader.release()
+            except Exception:
+                pass
+            return
+
+        try:
+            proxy_loader.source_video_file = Path(active_video)
+        except Exception:
+            pass
+
+        frame_loader = getattr(self, "frame_loader", None)
+        old_loader = getattr(self, "video_loader", None)
+        self.video_loader = proxy_loader
+        if frame_loader is not None:
+            swap_fn = getattr(frame_loader, "swap_video_loader", None)
+            if callable(swap_fn):
+                swap_fn(proxy_loader, release_previous=True)
+            elif hasattr(frame_loader, "set_video_loader"):
+                frame_loader.set_video_loader(proxy_loader, release_previous=True)
+            else:
+                frame_loader.video_loader = proxy_loader
+                if (
+                    old_loader is not None
+                    and old_loader is not proxy_loader
+                    and hasattr(old_loader, "release")
+                ):
+                    try:
+                        old_loader.release()
+                    except Exception:
+                        pass
+        elif (
+            old_loader is not None
+            and old_loader is not proxy_loader
+            and hasattr(old_loader, "release")
+        ):
+            try:
+                old_loader.release()
+            except Exception:
+                pass
+
+        elapsed_s = float(getattr(result, "elapsed_sec", 0.0) or 0.0)
+        encoder = getattr(result, "encoder", None) or "cache"
+        video_name = Path(active_video).name
+        logger.info(
+            "Seek-indexed proxy ready for '%s' in %.1fs (encoder=%s); slider seeking is now instant.",
+            video_name,
+            elapsed_s,
+            encoder,
+        )
+        status_bar_fn = getattr(self, "statusBar", None)
+        if callable(status_bar_fn):
+            try:
+                status_bar = status_bar_fn()
+                if status_bar is not None:
+                    status_bar.showMessage(
+                        f"Seek index ready for {video_name} — slider seeking is now instant.",
+                        4000,
+                    )
+            except Exception:
+                pass
+
     @staticmethod
     def _create_video_loader(video_filename: str):
         suffix_lower = Path(video_filename).suffix.lower()
@@ -1061,4 +1348,41 @@ class VideoWorkflowMixin:
             (".ome.tif", ".ome.tiff")
         ):
             return videos.TiffStackVideo(video_filename)
-        return videos.CV2Video(video_filename)
+        loader = videos.CV2Video(video_filename)
+        stats_fn = getattr(loader, "keyframe_seek_stats", None)
+        if callable(stats_fn):
+            try:
+                from annolid.core.media.seek_proxy import (
+                    resolve_cached_seek_proxy,
+                    should_build_seek_proxy,
+                )
+
+                stats = stats_fn()
+                total_frames = int(loader.total_frames())
+                if should_build_seek_proxy(
+                    keyframe_stats=stats,
+                    total_frames=total_frames,
+                ):
+                    cached_proxy = resolve_cached_seek_proxy(
+                        video_filename,
+                        expected_frames=total_frames,
+                        expected_width=getattr(loader, "_width", None),
+                        expected_height=getattr(loader, "_height", None),
+                    )
+                    if cached_proxy is not None:
+                        proxy_loader = videos.CV2Video(str(cached_proxy))
+                        proxy_loader.source_video_file = Path(video_filename)
+                        loader.release()
+                        logger.info(
+                            "Using cached seek-indexed proxy for '%s' (%s); slider seeking is instant.",
+                            Path(video_filename).name,
+                            cached_proxy.name,
+                        )
+                        return proxy_loader
+            except Exception:
+                logger.debug(
+                    "Seek-proxy cache lookup skipped for %s.",
+                    video_filename,
+                    exc_info=True,
+                )
+        return loader

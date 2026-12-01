@@ -122,6 +122,16 @@ class LifecycleMixin:
                     exc,
                 )
 
+        cancel_seek_proxy = getattr(self, "_cancel_seek_proxy_worker", None)
+        if callable(cancel_seek_proxy):
+            try:
+                cancel_seek_proxy()
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug(
+                    "Failed stopping seek-proxy worker during cleanup: %s",
+                    exc,
+                )
+
         tracking_controller = getattr(self, "tracking_data_controller", None)
         if tracking_controller is not None:
             try:
