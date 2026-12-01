@@ -45,6 +45,14 @@ _LAZY_EXPORTS = {
         "annolid.gui.widgets.depth_settings_dialog",
         "DepthSettingsDialog",
     ),
+    "PreferencesDialog": (
+        "annolid.gui.widgets.preferences_dialog",
+        "PreferencesDialog",
+    ),
+    "SettingsProfileManagerDialog": (
+        "annolid.gui.widgets.settings_profile_flow",
+        "SettingsProfileManagerDialog",
+    ),
     "AnnolidLabelDialog": ("annolid.gui.widgets.label_dialog", "AnnolidLabelDialog"),
     "LabelCollectionDialog": (
         "annolid.gui.widgets.label_collection_dialog",

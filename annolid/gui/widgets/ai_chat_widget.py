@@ -75,6 +75,7 @@ from annolid.gui.widgets.behavior_slash_dialog import (
 from annolid.gui.widgets.llm_settings_dialog import LLMSettingsDialog
 from annolid.gui.widgets.provider_registry import ProviderRegistry
 from annolid.gui.widgets.provider_runtime_sync import (
+    apply_llm_settings_to_chat_owner,
     refresh_runtime_llm_settings as refresh_runtime_provider_settings,
 )
 from annolid.gui.widgets.track_slash_dialog import (
@@ -1394,36 +1395,17 @@ class AIChatWidget(
         dialog = LLMSettingsDialog(self, settings=dict(self.llm_settings))
         if dialog.exec_() != QtWidgets.QDialog.Accepted:
             return
-        settings = dialog.get_settings()
-        settings.setdefault("last_models", self.llm_settings.get("last_models", {}))
-        self.llm_settings = settings
-        self.enable_progress_stream = self._resolve_enable_progress_stream(
-            self.llm_settings
+
+        def _sync_quick_actions() -> None:
+            self._load_quick_actions_from_settings()
+            self._refresh_quick_action_buttons()
+            self._persist_quick_actions_to_settings()
+
+        apply_llm_settings_to_chat_owner(
+            self,
+            dialog.get_settings(),
+            after_apply=_sync_quick_actions,
         )
-        self._providers = ProviderRegistry(self.llm_settings, save_llm_settings)
-        self._populate_provider_selector()
-        new_provider = self.llm_settings.get("provider", self.selected_provider)
-        self._suppress_provider_updates = True
-        try:
-            provider_index = self.provider_selector.findData(new_provider)
-            if provider_index != -1:
-                self.provider_selector.setCurrentIndex(provider_index)
-            else:
-                self.selected_provider = new_provider
-        finally:
-            self._suppress_provider_updates = False
-        self.selected_provider = self.provider_selector.currentData() or new_provider
-        self.available_models = self._providers.available_models(self.selected_provider)
-        self.selected_model = self._providers.resolve_initial_model(
-            self.selected_provider,
-            self.available_models,
-        )
-        self._load_quick_actions_from_settings()
-        self._refresh_quick_action_buttons()
-        self._persist_quick_actions_to_settings()
-        self._update_model_selector()
-        self._persist_state()
-        self._refresh_header_chips()
 
     def set_provider_and_model(self, provider: str, model: str = "") -> None:
         provider = (provider or "").strip().lower()

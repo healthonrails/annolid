@@ -1,8 +1,8 @@
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Dict, Optional
 
-from qtpy.QtCore import Qt
-from qtpy.QtGui import QGuiApplication
 from qtpy.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -12,16 +12,14 @@ from qtpy.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
     QSpinBox,
     QTabWidget,
-    QWidget,
     QVBoxLayout,
+    QWidget,
 )
 
 from annolid.features.dino_models import (
@@ -30,20 +28,30 @@ from annolid.features.dino_models import (
 )
 from annolid.gui.models_registry import describe_cutie_checkpoint_status_fast
 from annolid.gui.qt_compat import configure_compact_combo
-from annolid.tracking.configuration import CutieDinoTrackerConfig
 from annolid.gui.widgets.dino_training_ui_shared import (
     configure_dino_model_combo,
     selected_dino_model_identifier,
+)
+from annolid.gui.widgets.settings_ui_shared import (
+    apply_status_label_tone,
+    fit_dialog_geometry,
+    make_form_layout,
+    make_hint_label,
+    make_path_picker_row,
+    make_scrollable_widget,
+    make_section_group,
+    wrap_with_hint,
 )
 from annolid.motion.optical_flow import (
     OPTICAL_FLOW_BACKEND_LABELS,
     normalize_optical_flow_backend,
     optical_flow_backend_combo_index,
 )
+from annolid.tracking.configuration import CutieDinoTrackerConfig
 
 
 class AdvancedParametersDialog(QDialog):
-    """Dialog exposing advanced segmentation and tracker controls."""
+    """Dialog exposing advanced segmentation, tracker, and SAM3 controls."""
 
     _CUSTOM_TRACKER_PRESET = "<custom>"
     _CUTIE_CUSTOM_SENTINEL = "__custom__"
@@ -58,14 +66,26 @@ class AdvancedParametersDialog(QDialog):
         default: int,
         maximum: Optional[int] = None,
     ) -> int:
-        try:
-            parsed = int(value)
-        except Exception:
+        if value is None or isinstance(value, bool):
             parsed = int(default)
+        else:
+            try:
+                parsed = int(value)
+            except Exception:
+                parsed = int(default)
         parsed = max(1, parsed)
         if maximum is not None:
             parsed = min(parsed, int(maximum))
         return int(parsed)
+
+    @staticmethod
+    def _coerce_float(value: object, *, default: float) -> float:
+        if value is None or value == "" or isinstance(value, bool):
+            return float(default)
+        try:
+            return float(value)
+        except Exception:
+            return float(default)
 
     def __init__(
         self,
@@ -75,10 +95,11 @@ class AdvancedParametersDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Advanced Parameters")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(560)
 
         self._tracker_config = tracker_config or CutieDinoTrackerConfig()
         self._tracker_settings: Dict[str, object] = {}
+        self._applying_tracker_preset = False
         sam3_runtime = sam3_runtime or {}
 
         self.epsilon_value = 2.0
@@ -100,10 +121,13 @@ class AdvancedParametersDialog(QDialog):
         self.videomt_window = 8
         self.videomt_input_height = 0
         self.videomt_input_width = 0
-        self.sam3_score_threshold_detection = float(
-            sam3_runtime.get("score_threshold_detection") or 0.35
+
+        self.sam3_score_threshold_detection = self._coerce_float(
+            sam3_runtime.get("score_threshold_detection"), default=0.35
         )
-        self.sam3_new_det_thresh = float(sam3_runtime.get("new_det_thresh") or 0.25)
+        self.sam3_new_det_thresh = self._coerce_float(
+            sam3_runtime.get("new_det_thresh"), default=0.25
+        )
         self.sam3_propagation_direction = str(
             sam3_runtime.get("propagation_direction") or "both"
         )
@@ -115,18 +139,21 @@ class AdvancedParametersDialog(QDialog):
             if sam3_runtime.get("device") is None
             else str(sam3_runtime.get("device"))
         )
-        self.sam3_sliding_window_size = int(
-            sam3_runtime.get("sliding_window_size") or 5
+        self.sam3_sliding_window_size = self._coerce_positive_int(
+            sam3_runtime.get("sliding_window_size"), default=5, maximum=1000
         )
         self.sam3_sliding_window_stride = sam3_runtime.get(
             "sliding_window_stride", None
         )
         # Agent seeding defaults
-        self.sam3_agent_det_thresh = float(
-            sam3_runtime.get("agent_det_thresh") or self.sam3_score_threshold_detection
+        self.sam3_agent_det_thresh = self._coerce_float(
+            sam3_runtime.get("agent_det_thresh"),
+            default=self.sam3_score_threshold_detection,
         )
-        self.sam3_agent_window_size = int(
-            sam3_runtime.get("agent_window_size") or self.sam3_sliding_window_size
+        self.sam3_agent_window_size = self._coerce_positive_int(
+            sam3_runtime.get("agent_window_size"),
+            default=self.sam3_sliding_window_size,
+            maximum=1000,
         )
         self.sam3_agent_stride = sam3_runtime.get("agent_stride", None)
         configured_agent_output_dir = sam3_runtime.get("agent_output_dir")
@@ -151,13 +178,8 @@ class AdvancedParametersDialog(QDialog):
         self.sam3_allow_private_state_mutation = (
             False if raw_private_state is None else bool(raw_private_state)
         )
-        raw_boundary_mask_match_iou_threshold = sam3_runtime.get(
-            "boundary_mask_match_iou_threshold"
-        )
-        self.sam3_boundary_mask_match_iou_threshold = (
-            0.2
-            if raw_boundary_mask_match_iou_threshold is None
-            else float(raw_boundary_mask_match_iou_threshold)
+        self.sam3_boundary_mask_match_iou_threshold = self._coerce_float(
+            sam3_runtime.get("boundary_mask_match_iou_threshold"), default=0.2
         )
         self.sam3_max_num_objects = self._coerce_positive_int(
             sam3_runtime.get("max_num_objects"),
@@ -172,38 +194,47 @@ class AdvancedParametersDialog(QDialog):
 
         layout = QVBoxLayout()
         layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(14)
+        layout.setSpacing(12)
 
-        intro_label = QLabel(
+        intro_label = make_hint_label(
             "Tune segmentation, tracking, and SAM3 agent behavior. "
-            "Tooltips and helper text explain how each option affects the workflow."
+            "Grouped sections and tooltips explain how each option affects the workflow.",
+            self,
+            font_size_px=12,
         )
-        intro_label.setWordWrap(True)
-        intro_label.setStyleSheet("color: palette(window-text); font-weight: 500;")
 
-        tabs = QTabWidget()
-        tabs.setTabBarAutoHide(False)
-        tabs.addTab(
+        self._tabs = QTabWidget(self)
+        self._tabs.setTabBarAutoHide(False)
+        self._tabs.addTab(
             self._wrap_scrollable(self._build_segmentation_tab()), "Segmentation"
         )
-        tabs.addTab(self._wrap_scrollable(self._build_tracker_tab()), "Tracker")
-        tabs.addTab(self._wrap_scrollable(self._build_sam3_tab()), "SAM3 + Agent")
+        self._tabs.addTab(self._wrap_scrollable(self._build_tracker_tab()), "Tracker")
+        self._tabs.addTab(self._wrap_scrollable(self._build_sam3_tab()), "SAM3 + Agent")
 
         layout.addWidget(intro_label)
-        layout.addWidget(tabs)
+        layout.addWidget(self._tabs, 1)
 
-        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        button_box = QDialogButtonBox(
+            QDialogButtonBox.RestoreDefaults
+            | QDialogButtonBox.Ok
+            | QDialogButtonBox.Cancel,
+            parent=self,
+        )
+        reset_btn = button_box.button(QDialogButtonBox.RestoreDefaults)
+        if reset_btn is not None:
+            reset_btn.clicked.connect(self.reset_to_defaults)
         button_box.accepted.connect(self.accept)
         button_box.rejected.connect(self.reject)
         layout.addWidget(button_box)
 
         self.setLayout(layout)
+        self._update_dependent_controls()
         self._fit_initial_geometry()
 
     def load_window_state(self, window, optical_flow_manager=None) -> None:
         """Seed widgets from the current window state before showing the dialog."""
         self.epsilon_value = float(getattr(window, "epsilon_for_polygon", 2.0))
-        self.t_max_value = int(getattr(window, "t_max_value", 5))
+        self.t_max_value = int(round(float(getattr(window, "t_max_value", 5))))
         self.automatic_pause_enabled = bool(
             getattr(window, "automatic_pause_enabled", False)
         )
@@ -214,26 +245,17 @@ class AdvancedParametersDialog(QDialog):
         self.auto_recovery_missing_instances = bool(
             getattr(window, "auto_recovery_missing_instances", True)
         )
-        self.compute_optical_flow = bool(
-            getattr(
-                optical_flow_manager
-                if optical_flow_manager is not None
-                else getattr(window, "optical_flow_manager", None),
-                "compute_optical_flow",
-                True,
-            )
+        of_mgr = (
+            optical_flow_manager
+            if optical_flow_manager is not None
+            else getattr(window, "optical_flow_manager", None)
         )
+        self.compute_optical_flow = bool(getattr(of_mgr, "compute_optical_flow", True))
         self.follow_prediction_progress = bool(
             getattr(window, "_follow_prediction_progress", True)
         )
         self.optical_flow_backend = str(
-            getattr(
-                optical_flow_manager
-                if optical_flow_manager is not None
-                else getattr(window, "optical_flow_manager", None),
-                "optical_flow_backend",
-                "farneback",
-            )
+            getattr(of_mgr, "optical_flow_backend", "farneback")
         )
 
         backend_idx = optical_flow_backend_combo_index(self.optical_flow_backend)
@@ -280,22 +302,94 @@ class AdvancedParametersDialog(QDialog):
                 self._tracker_config, "cutie_weights_path", None
             )
         self._set_cutie_checkpoint_selection(raw_cutie_override)
+        self._update_dependent_controls()
 
+    def reset_to_defaults(self) -> None:
+        """Reset all segmentation, tracker, VideoMT, and SAM3 controls to defaults."""
+        self._set_cutie_checkpoint_selection(None)
+        self.epsilon_spinbox.setValue(2.0)
+        self.t_max_spinbox.setValue(5)
+        self.automatic_pause_checkbox.setChecked(False)
+        self.cpu_only_checkbox.setChecked(False)
+        self.save_video_with_color_mask_checkbox.setChecked(False)
+        self.auto_recovery_missing_instances_checkbox.setChecked(True)
+        self.compute_optical_flow_checkbox.setChecked(True)
+        self.optical_flow_backend_combo.setCurrentIndex(
+            optical_flow_backend_combo_index("farneback")
+        )
+        self.follow_prediction_progress_checkbox.setChecked(True)
+
+        default_tracker = CutieDinoTrackerConfig()
+        self._applying_tracker_preset = True
+        try:
+            self.tracker_preset_combo.setCurrentText(self._CUSTOM_TRACKER_PRESET)
+            configure_dino_model_combo(
+                self.dino_model_combo,
+                default_identifier=str(
+                    getattr(
+                        default_tracker,
+                        "patch_model_name",
+                        getattr(default_tracker, "dinov3_model_name", ""),
+                    )
+                ),
+                editable=True,
+            )
+            self.embedding_matryoshka_dim_combo.setCurrentIndex(0)
+            self._populate_tracker_fields_from_config(default_tracker)
+        finally:
+            self._applying_tracker_preset = False
+
+        self.videomt_mask_threshold_spinbox.setValue(0.5)
+        self.videomt_logit_threshold_spinbox.setValue(-2.0)
+        self.videomt_seed_iou_threshold_spinbox.setValue(0.01)
+        self.videomt_window_spinbox.setValue(8)
+        self.videomt_input_height_spinbox.setValue(0)
+        self.videomt_input_width_spinbox.setValue(0)
+
+        self.sam3_score_thresh_spinbox.setValue(0.2)
+        self.sam3_new_det_thresh_spinbox.setValue(0.30)
+        self.sam3_max_objects_spinbox.setValue(self._SAM31_DEFAULT_MAX_OBJECTS)
+        self.sam3_multiplex_count_spinbox.setValue(self._SAM31_DEFAULT_MULTIPLEX_COUNT)
+        idx = self.sam3_direction_combo.findText("both")
+        if idx >= 0:
+            self.sam3_direction_combo.setCurrentIndex(idx)
+        self.sam3_max_frames_spinbox.setValue(0)
+        self.sam3_device_lineedit.setText("")
+        self.sam3_compile_checkbox.setChecked(False)
+        self.sam3_offload_checkbox.setChecked(True)
+        self.sam3_explicit_reseed_checkbox.setChecked(True)
+        self.sam3_boundary_mask_match_iou_spinbox.setValue(0.2)
+        self.sam3_private_state_checkbox.setChecked(False)
+        self.sam3_window_size_spinbox.setValue(15)
+        self.sam3_window_stride_spinbox.setValue(0)
+        self.sam3_agent_det_thresh_spinbox.setValue(0.2)
+        self.sam3_agent_window_size_spinbox.setValue(15)
+        self.sam3_agent_stride_spinbox.setValue(0)
+        self.sam3_agent_output_dir_lineedit.setText("")
+
+        self._update_dino_model_runtime_status()
+        self._update_dependent_controls()
+
+    # ------------------------------------------------------------------ #
+    # Tab builders
+    # ------------------------------------------------------------------ #
     def _build_segmentation_tab(self) -> QWidget:
         tab = QWidget()
         group_layout = QVBoxLayout(tab)
         group_layout.setContentsMargins(12, 10, 12, 12)
         group_layout.setSpacing(10)
 
-        helper = QLabel(
-            "Quick knobs for polygon smoothing, runtime safety nets, and optical flow defaults."
+        group_layout.addWidget(
+            make_hint_label(
+                "Configure Cutie VOS checkpoint selection, polygon simplification, runtime safety nets, and optical flow defaults.",
+                tab,
+            )
         )
-        helper.setWordWrap(True)
-        helper.setStyleSheet("color: palette(window-text); font-size: 11px;")
-        group_layout.addWidget(helper)
 
-        form = self._make_form_layout()
-
+        # -- Cutie checkpoint section --
+        cutie_group, cutie_form = make_section_group(
+            "Cutie VOS Checkpoint", tab, label_align_right=True
+        )
         self.cutie_variant_combo = QComboBox()
         self.cutie_variant_combo.addItem(
             "Follow Toolbar Selection (default: Original Cutie)",
@@ -337,11 +431,7 @@ class AdvancedParametersDialog(QDialog):
         cutie_custom_layout.addWidget(self.cutie_browse_button)
         self.cutie_custom_row.setVisible(False)
 
-        self.cutie_checkpoint_status_label = QLabel("")
-        self.cutie_checkpoint_status_label.setWordWrap(True)
-        self.cutie_checkpoint_status_label.setStyleSheet(
-            "color: palette(window-text); font-size: 11px;"
-        )
+        self.cutie_checkpoint_status_label = make_hint_label("", cutie_group)
 
         cutie_selector_box = QWidget()
         cutie_selector_col = QVBoxLayout(cutie_selector_box)
@@ -358,9 +448,13 @@ class AdvancedParametersDialog(QDialog):
             self._update_cutie_checkpoint_status
         )
         self._set_cutie_checkpoint_selection(self.cutie_weights_path)
+        cutie_form.addRow("Checkpoint", cutie_selector_box)
+        group_layout.addWidget(cutie_group)
 
-        form.addRow("Cutie VOS checkpoint", cutie_selector_box)
-
+        # -- Polygon & export section --
+        poly_group, poly_form = make_section_group(
+            "Polygon && Video Export", tab, label_align_right=True
+        )
         self.epsilon_spinbox = QDoubleSpinBox()
         self.epsilon_spinbox.setRange(0.0, 10.0)
         self.epsilon_spinbox.setSingleStep(0.1)
@@ -377,18 +471,6 @@ class AdvancedParametersDialog(QDialog):
             "Upper bound used during polygon approximation (default 5–20)."
         )
 
-        self.automatic_pause_checkbox = QCheckBox("Automatic Pause on Error Detection")
-        self.automatic_pause_checkbox.setChecked(self.automatic_pause_enabled)
-        self.automatic_pause_checkbox.setToolTip(
-            "Pause CUTIE tracking when missing instances are detected so you can review and correct the frame before continuing."
-        )
-
-        self.cpu_only_checkbox = QCheckBox("Use CPU Only")
-        self.cpu_only_checkbox.setChecked(self.cpu_only_enabled)
-        self.cpu_only_checkbox.setToolTip(
-            "Force CPU-only processing. Use when GPUs are unavailable or unstable."
-        )
-
         self.save_video_with_color_mask_checkbox = QCheckBox(
             "Save Video with Color Mask"
         )
@@ -399,12 +481,42 @@ class AdvancedParametersDialog(QDialog):
             "When enabled, the exported video includes the overlay mask colors."
         )
 
-        self.optical_flow_backend_combo = QComboBox()
-        self.optical_flow_backend_combo.addItems(list(OPTICAL_FLOW_BACKEND_LABELS))
-        backend_idx = optical_flow_backend_combo_index(self.optical_flow_backend)
-        self.optical_flow_backend_combo.setCurrentIndex(backend_idx)
-        self.optical_flow_backend_combo.setToolTip(
-            "Choose OpenCV Farneback, Torch Farneback, or RAFT (TorchVision)."
+        poly_form.addRow(
+            "Polygon epsilon",
+            self._wrap_with_hint(
+                self.epsilon_spinbox,
+                "Higher values simplify shapes more aggressively (default 2.0).",
+            ),
+        )
+        poly_form.addRow(
+            "T_max (frames)",
+            self._wrap_with_hint(
+                self.t_max_spinbox,
+                "Caps the segment smoothing window. Keep between 5–20 for stable results.",
+            ),
+        )
+        poly_form.addRow(
+            self._wrap_checkbox(
+                self.save_video_with_color_mask_checkbox,
+                "Export videos with colored overlays baked in.",
+            )
+        )
+        group_layout.addWidget(poly_group)
+
+        # -- Runtime & optical flow section --
+        runtime_group, runtime_form = make_section_group(
+            "Runtime Safety Nets && Optical Flow", tab, label_align_right=True
+        )
+        self.automatic_pause_checkbox = QCheckBox("Automatic Pause on Error Detection")
+        self.automatic_pause_checkbox.setChecked(self.automatic_pause_enabled)
+        self.automatic_pause_checkbox.setToolTip(
+            "Pause CUTIE tracking when missing instances are detected so you can review and correct the frame before continuing."
+        )
+
+        self.cpu_only_checkbox = QCheckBox("Use CPU Only")
+        self.cpu_only_checkbox.setChecked(self.cpu_only_enabled)
+        self.cpu_only_checkbox.setToolTip(
+            "Force CPU-only processing. Use when GPUs are unavailable or unstable."
         )
 
         self.auto_recovery_missing_instances_checkbox = QCheckBox(
@@ -418,14 +530,6 @@ class AdvancedParametersDialog(QDialog):
             "bbox recovery, then the most recent instance mask."
         )
 
-        self.compute_optical_flow_checkbox = QCheckBox(
-            "Compute Motion Index based on optical flow over instance mask"
-        )
-        self.compute_optical_flow_checkbox.setChecked(self.compute_optical_flow)
-        self.compute_optical_flow_checkbox.setToolTip(
-            "Toggle motion index calculation using optical flow across instance masks."
-        )
-
         self.follow_prediction_progress_checkbox = QCheckBox(
             "Follow Prediction Progress on Timeline"
         )
@@ -436,65 +540,60 @@ class AdvancedParametersDialog(QDialog):
             "Auto-jump the playhead to the latest predicted frame while prediction is running."
         )
 
-        form.addRow(
-            "Polygon epsilon",
-            self._wrap_with_hint(
-                self.epsilon_spinbox,
-                "Higher values simplify shapes more aggressively (default 2.0).",
-            ),
+        self.compute_optical_flow_checkbox = QCheckBox(
+            "Compute Motion Index based on optical flow over instance mask"
         )
-        form.addRow(
-            "T_max (frames)",
-            self._wrap_with_hint(
-                self.t_max_spinbox,
-                "Caps the segment smoothing window. Keep between 5–20 for stable results.",
-            ),
+        self.compute_optical_flow_checkbox.setChecked(self.compute_optical_flow)
+        self.compute_optical_flow_checkbox.setToolTip(
+            "Toggle motion index calculation using optical flow across instance masks."
         )
-        form.addRow(
+
+        self.optical_flow_backend_combo = QComboBox()
+        self.optical_flow_backend_combo.addItems(list(OPTICAL_FLOW_BACKEND_LABELS))
+        backend_idx = optical_flow_backend_combo_index(self.optical_flow_backend)
+        self.optical_flow_backend_combo.setCurrentIndex(backend_idx)
+        self.optical_flow_backend_combo.setToolTip(
+            "Choose OpenCV Farneback, Torch Farneback, or RAFT (TorchVision)."
+        )
+
+        runtime_form.addRow(
             self._wrap_checkbox(
                 self.automatic_pause_checkbox,
                 "Pause automatically when the system sees an unexpected condition.",
             )
         )
-        form.addRow(
+        runtime_form.addRow(
             self._wrap_checkbox(
                 self.cpu_only_checkbox,
                 "Good for laptops/servers without stable GPU support.",
             )
         )
-        form.addRow(
+        runtime_form.addRow(
             self._wrap_checkbox(
-                self.save_video_with_color_mask_checkbox,
-                "Export videos with colored overlays baked in.",
+                self.auto_recovery_missing_instances_checkbox,
+                "Try to bring back instances that momentarily drop out.",
             )
         )
-        form.addRow(
+        runtime_form.addRow(
+            self._wrap_checkbox(
+                self.follow_prediction_progress_checkbox,
+                "If enabled, timeline view follows prediction progress automatically.",
+            )
+        )
+        runtime_form.addRow(
+            self._wrap_checkbox(
+                self.compute_optical_flow_checkbox,
+                "If disabled, motion index will not be computed from optical flow.",
+            )
+        )
+        runtime_form.addRow(
             "Optical flow backend",
             self._wrap_with_hint(
                 self.optical_flow_backend_combo,
                 "Use Torch Farneback for verification or RAFT for highest fidelity.",
             ),
         )
-        form.addRow(
-            self._wrap_checkbox(
-                self.auto_recovery_missing_instances_checkbox,
-                "Try to bring back instances that momentarily drop out.",
-            )
-        )
-        form.addRow(
-            self._wrap_checkbox(
-                self.compute_optical_flow_checkbox,
-                "If disabled, motion index will not be computed from optical flow.",
-            )
-        )
-        form.addRow(
-            self._wrap_checkbox(
-                self.follow_prediction_progress_checkbox,
-                "If enabled, timeline view follows prediction progress automatically.",
-            )
-        )
-
-        group_layout.addLayout(form)
+        group_layout.addWidget(runtime_group)
         group_layout.addStretch(1)
         return tab
 
@@ -504,15 +603,17 @@ class AdvancedParametersDialog(QDialog):
         tracker_layout.setContentsMargins(12, 10, 12, 12)
         tracker_layout.setSpacing(10)
 
-        helper = QLabel(
-            "Tweak how keypoints stay within masks and how motion search behaves frame-to-frame."
+        tracker_layout.addWidget(
+            make_hint_label(
+                "Tweak feature backbones, keypoint mask clamping, motion search, and VideoMT ONNX thresholds.",
+                tab,
+            )
         )
-        helper.setWordWrap(True)
-        helper.setStyleSheet("color: palette(window-text); font-size: 11px;")
-        tracker_layout.addWidget(helper)
 
-        tracker_form = self._make_form_layout()
-
+        # -- Preset & Backbone --
+        backbone_group, backbone_form = make_section_group(
+            "Preset && Feature Backbone", tab, label_align_right=True
+        )
         self.tracker_preset_combo = QComboBox()
         presets = list(CutieDinoTrackerConfig.available_presets())
         self.tracker_preset_combo.addItem(self._CUSTOM_TRACKER_PRESET)
@@ -539,11 +640,7 @@ class AdvancedParametersDialog(QDialog):
         self.dino_model_combo.setToolTip(
             "Choose a DINO, EmbeddingGemma 2, SigLIP 2, or on-device MobileNet backbone, or paste a Hugging Face model id."
         )
-        self.dino_model_status_label = QLabel("")
-        self.dino_model_status_label.setWordWrap(True)
-        self.dino_model_status_label.setStyleSheet(
-            "color: palette(window-text); font-size: 11px;"
-        )
+        self.dino_model_status_label = make_hint_label("", backbone_group)
 
         self.embedding_matryoshka_dim_combo = QComboBox()
         self.embedding_matryoshka_dim_combo.addItem("Full (model default)", None)
@@ -559,6 +656,43 @@ class AdvancedParametersDialog(QDialog):
             if matched_idx >= 0:
                 self.embedding_matryoshka_dim_combo.setCurrentIndex(matched_idx)
 
+        configure_compact_combo(
+            self.tracker_preset_combo, min_chars=20, popup_min_width=380
+        )
+        configure_compact_combo(
+            self.dino_model_combo, min_chars=22, popup_min_width=440
+        )
+        configure_compact_combo(
+            self.embedding_matryoshka_dim_combo, min_chars=18, popup_min_width=320
+        )
+        backbone_form.addRow(
+            "Tracker preset",
+            self._wrap_with_hint(
+                self.tracker_preset_combo,
+                "Choose a tuned preset (e.g. rodents at 30fps with occlusions) or customize manually.",
+            ),
+        )
+        dino_model_wrapper = self._wrap_with_hint(
+            self.dino_model_combo,
+            "Supports DINOv3/v2, Google EmbeddingGemma 2, SigLIP 2, and fast on-device MobileNetV4/V3 pyramids.",
+        )
+        dino_model_layout = dino_model_wrapper.layout()
+        if dino_model_layout is not None:
+            dino_model_layout.addWidget(self.dino_model_status_label)
+        backbone_form.addRow("DINO feature model", dino_model_wrapper)
+        backbone_form.addRow(
+            "Embedding Matryoshka dim",
+            self._wrap_with_hint(
+                self.embedding_matryoshka_dim_combo,
+                "Optional prefix dimension (e.g. 256/128 for EmbeddingGemma 2) to cut matching memory and latency.",
+            ),
+        )
+        tracker_layout.addWidget(backbone_group)
+
+        # -- Region Descriptors & Refinement --
+        refine_group, refine_form = make_section_group(
+            "Region Descriptors && Keypoint Refinement", tab, label_align_right=True
+        )
         self.region_descriptor_radius_spinbox = QSpinBox()
         self.region_descriptor_radius_spinbox.setRange(0, 4)
         self.region_descriptor_radius_spinbox.setSingleStep(1)
@@ -587,11 +721,6 @@ class AdvancedParametersDialog(QDialog):
             bool(getattr(self._tracker_config, "pixel_region_refine_enabled", False))
         )
 
-        self.mask_enforce_checkbox = QCheckBox("Clamp keypoints to instance mask")
-        self.mask_enforce_checkbox.setChecked(
-            bool(self._tracker_config.mask_enforce_position)
-        )
-
         self.keypoint_refine_radius_spinbox = QSpinBox()
         self.keypoint_refine_radius_spinbox.setRange(0, 12)
         self.keypoint_refine_radius_spinbox.setSingleStep(1)
@@ -613,6 +742,59 @@ class AdvancedParametersDialog(QDialog):
             float(getattr(self._tracker_config, "keypoint_refine_temperature", 0.35))
         )
 
+        refine_form.addRow(
+            "Gaussian region radius (patches)",
+            self._wrap_with_hint(
+                self.region_descriptor_radius_spinbox,
+                "0 disables. Aggregates a mask-aware Gaussian patch region around each keypoint without background bleed.",
+            ),
+        )
+        refine_form.addRow(
+            "Gaussian region sigma",
+            self._wrap_with_hint(
+                self.region_descriptor_sigma_spinbox,
+                "Spatial Gaussian spread (patch units) for local region descriptors and sub-patch sampling.",
+            ),
+        )
+        refine_form.addRow(
+            self._wrap_checkbox(
+                self.region_subpatch_sampling_checkbox,
+                "Sample descriptors continuously at sub-patch coordinates instead of snapping to discrete patch cells.",
+            )
+        )
+        refine_form.addRow(
+            self._wrap_checkbox(
+                self.pixel_region_refine_checkbox,
+                "Anchor a Gaussian-weighted local pixel/gradient ZNCC template at manual seeds to prevent multi-frame LK drift.",
+            )
+        )
+        refine_form.addRow(
+            "Keypoint refine radius (patches)",
+            self._wrap_with_hint(
+                self.keypoint_refine_radius_spinbox,
+                "0 disables. When enabled, reports the Gaussian-weighted centroid of nearby candidates for smoother sub-patch motion.",
+            ),
+        )
+        refine_form.addRow(
+            "Keypoint refine sigma",
+            self._wrap_with_hint(
+                self.keypoint_refine_sigma_spinbox,
+                "Spatial Gaussian spread in patch units (typical 1.0–2.0).",
+            ),
+        )
+        refine_form.addRow(
+            "Keypoint refine temperature",
+            self._wrap_with_hint(
+                self.keypoint_refine_temperature_spinbox,
+                "Softmax temperature over candidate scores (lower = sharper peak).",
+            ),
+        )
+        tracker_layout.addWidget(refine_group)
+
+        # -- DINOv3 Debias / Consistency / Coherent Peak --
+        dino_match_group, dino_match_form = make_section_group(
+            "DINOv3 Matching && Peak Aggregation", tab, label_align_right=True
+        )
         self.dinov3_positional_debias_checkbox = QCheckBox("DINOv3 positional debias")
         self.dinov3_positional_debias_checkbox.setChecked(
             bool(getattr(self._tracker_config, "dinov3_positional_debias", False))
@@ -669,18 +851,104 @@ class AdvancedParametersDialog(QDialog):
             float(getattr(self._tracker_config, "keypoint_cluster_refine_drop", 0.1))
         )
 
+        dino_match_form.addRow(
+            self._wrap_checkbox(
+                self.dinov3_positional_debias_checkbox,
+                "Suppress coordinate-correlated DINO feature responses before matching.",
+            )
+        )
+        dino_match_form.addRow(
+            "Debias components",
+            self._wrap_with_hint(
+                self.dinov3_positional_debias_components_spinbox,
+                "Number of low-dimensional positional terms to remove.",
+            ),
+        )
+        dino_match_form.addRow(
+            "Debias strength",
+            self._wrap_with_hint(
+                self.dinov3_positional_debias_strength_spinbox,
+                "0 disables projection; 1 removes the full estimated positional component.",
+            ),
+        )
+        dino_match_form.addRow(
+            self._wrap_checkbox(
+                self.dinov3_backward_consistency_checkbox,
+                "Reward candidates that map back to the previous keypoint patch.",
+            )
+        )
+        dino_match_form.addRow(
+            "Backward weight",
+            self._wrap_with_hint(
+                self.dinov3_backward_consistency_weight_spinbox,
+                "Score weight for backward nearest-neighbor agreement.",
+            ),
+        )
+        dino_match_form.addRow(
+            self._wrap_checkbox(
+                self.keypoint_cluster_refine_checkbox,
+                "Aggregate the connected local similarity peak around the selected seed.",
+            )
+        )
+        dino_match_form.addRow(
+            "Peak radius",
+            self._wrap_with_hint(
+                self.keypoint_cluster_refine_radius_spinbox,
+                "Patch radius for connected peak aggregation.",
+            ),
+        )
+        dino_match_form.addRow(
+            "Peak drop",
+            self._wrap_with_hint(
+                self.keypoint_cluster_refine_drop_spinbox,
+                "Maximum score drop from the seed patch kept in the connected peak.",
+            ),
+        )
+        tracker_layout.addWidget(dino_match_group)
+
+        # -- Mask Enforcement --
+        mask_group, mask_form = make_section_group(
+            "Mask Enforcement", tab, label_align_right=True
+        )
+        self.mask_enforce_checkbox = QCheckBox("Clamp keypoints to instance mask")
+        self.mask_enforce_checkbox.setChecked(
+            bool(self._tracker_config.mask_enforce_position)
+        )
         self.mask_enforce_radius_spinbox = QSpinBox()
         self.mask_enforce_radius_spinbox.setRange(1, 256)
         self.mask_enforce_radius_spinbox.setSingleStep(1)
         self.mask_enforce_radius_spinbox.setValue(
             int(self._tracker_config.mask_enforce_snap_radius)
         )
-
         self.mask_enforce_reject_checkbox = QCheckBox("Reject updates outside the mask")
         self.mask_enforce_reject_checkbox.setChecked(
             bool(self._tracker_config.mask_enforce_reject_outside)
         )
+        mask_form.addRow(
+            self._wrap_checkbox(
+                self.mask_enforce_checkbox,
+                "Keeps keypoints snapped to the instance mask to reduce drift.",
+            )
+        )
+        mask_form.addRow(
+            "Mask snap radius (px)",
+            self._wrap_with_hint(
+                self.mask_enforce_radius_spinbox,
+                "Pixels around the mask boundary used when clamping positions.",
+            ),
+        )
+        mask_form.addRow(
+            self._wrap_checkbox(
+                self.mask_enforce_reject_checkbox,
+                "Discard updates that fall outside of the mask.",
+            )
+        )
+        tracker_layout.addWidget(mask_group)
 
+        # -- Motion Search & Prior --
+        motion_group, motion_form = make_section_group(
+            "Motion Search && Prior", tab, label_align_right=True
+        )
         self.motion_search_tighten_spinbox = QDoubleSpinBox()
         self.motion_search_tighten_spinbox.setRange(0.1, 2.0)
         self.motion_search_tighten_spinbox.setSingleStep(0.05)
@@ -758,238 +1026,88 @@ class AdvancedParametersDialog(QDialog):
             float(self._tracker_config.motion_prior_flow_relief)
         )
 
-        configure_compact_combo(
-            self.tracker_preset_combo,
-            min_chars=20,
-            popup_min_width=380,
-        )
-        configure_compact_combo(
-            self.dino_model_combo,
-            min_chars=22,
-            popup_min_width=440,
-        )
-        configure_compact_combo(
-            self.embedding_matryoshka_dim_combo,
-            min_chars=18,
-            popup_min_width=320,
-        )
-        tracker_form.addRow(
-            "Tracker preset",
-            self._wrap_with_hint(
-                self.tracker_preset_combo,
-                "Choose a tuned preset (e.g. rodents at 30fps with occlusions) or keep custom values.",
-            ),
-        )
-        dino_model_wrapper = self._wrap_with_hint(
-            self.dino_model_combo,
-            "Supports DINOv3/v2, Google EmbeddingGemma 2, SigLIP 2, and fast on-device MobileNetV4/V3 pyramids.",
-        )
-        dino_model_layout = dino_model_wrapper.layout()
-        if dino_model_layout is not None:
-            dino_model_layout.addWidget(self.dino_model_status_label)
-        tracker_form.addRow("DINO feature model", dino_model_wrapper)
-        tracker_form.addRow(
-            "Embedding Matryoshka dim",
-            self._wrap_with_hint(
-                self.embedding_matryoshka_dim_combo,
-                "Optional prefix dimension (e.g. 256/128 for EmbeddingGemma 2) to cut matching memory and latency.",
-            ),
-        )
-        tracker_form.addRow(
-            "Gaussian region radius (patches)",
-            self._wrap_with_hint(
-                self.region_descriptor_radius_spinbox,
-                "0 disables. Aggregates a mask-aware Gaussian patch region around each keypoint without background bleed.",
-            ),
-        )
-        tracker_form.addRow(
-            "Gaussian region sigma",
-            self._wrap_with_hint(
-                self.region_descriptor_sigma_spinbox,
-                "Spatial Gaussian spread (patch units) for local region descriptors and sub-patch sampling.",
-            ),
-        )
-        tracker_form.addRow(
-            self._wrap_checkbox(
-                self.region_subpatch_sampling_checkbox,
-                "Sample descriptors continuously at sub-patch coordinates instead of snapping to discrete patch cells.",
-            )
-        )
-        tracker_form.addRow(
-            self._wrap_checkbox(
-                self.pixel_region_refine_checkbox,
-                "Anchor a Gaussian-weighted local pixel/gradient ZNCC template at manual seeds to prevent multi-frame LK drift.",
-            )
-        )
-        tracker_form.addRow(
-            self._wrap_checkbox(
-                self.mask_enforce_checkbox,
-                "Keeps keypoints snapped to the instance mask to reduce drift.",
-            )
-        )
-        tracker_form.addRow(
-            "Keypoint refine radius (patches)",
-            self._wrap_with_hint(
-                self.keypoint_refine_radius_spinbox,
-                "0 disables. When enabled, reports the Gaussian-weighted centroid of nearby candidates for smoother sub-patch motion.",
-            ),
-        )
-        tracker_form.addRow(
-            "Keypoint refine sigma",
-            self._wrap_with_hint(
-                self.keypoint_refine_sigma_spinbox,
-                "Spatial Gaussian spread in patch units (typical 1.0–2.0).",
-            ),
-        )
-        tracker_form.addRow(
-            "Keypoint refine temperature",
-            self._wrap_with_hint(
-                self.keypoint_refine_temperature_spinbox,
-                "Softmax temperature over candidate scores (lower = sharper peak).",
-            ),
-        )
-        tracker_form.addRow(
-            self._wrap_checkbox(
-                self.dinov3_positional_debias_checkbox,
-                "Suppress coordinate-correlated DINO feature responses before matching.",
-            )
-        )
-        tracker_form.addRow(
-            "Debias components",
-            self._wrap_with_hint(
-                self.dinov3_positional_debias_components_spinbox,
-                "Number of low-dimensional positional terms to remove.",
-            ),
-        )
-        tracker_form.addRow(
-            "Debias strength",
-            self._wrap_with_hint(
-                self.dinov3_positional_debias_strength_spinbox,
-                "0 disables projection; 1 removes the full estimated positional component.",
-            ),
-        )
-        tracker_form.addRow(
-            self._wrap_checkbox(
-                self.dinov3_backward_consistency_checkbox,
-                "Reward candidates that map back to the previous keypoint patch.",
-            )
-        )
-        tracker_form.addRow(
-            "Backward weight",
-            self._wrap_with_hint(
-                self.dinov3_backward_consistency_weight_spinbox,
-                "Score weight for backward nearest-neighbor agreement.",
-            ),
-        )
-        tracker_form.addRow(
-            self._wrap_checkbox(
-                self.keypoint_cluster_refine_checkbox,
-                "Aggregate the connected local similarity peak around the selected seed.",
-            )
-        )
-        tracker_form.addRow(
-            "Peak radius",
-            self._wrap_with_hint(
-                self.keypoint_cluster_refine_radius_spinbox,
-                "Patch radius for connected peak aggregation.",
-            ),
-        )
-        tracker_form.addRow(
-            "Peak drop",
-            self._wrap_with_hint(
-                self.keypoint_cluster_refine_drop_spinbox,
-                "Maximum score drop from the seed patch kept in the connected peak.",
-            ),
-        )
-        tracker_form.addRow(
-            "Mask snap radius (px)",
-            self._wrap_with_hint(
-                self.mask_enforce_radius_spinbox,
-                "Pixels around the mask boundary used when clamping positions.",
-            ),
-        )
-        tracker_form.addRow(
-            self._wrap_checkbox(
-                self.mask_enforce_reject_checkbox,
-                "Discard updates that fall outside of the mask.",
-            )
-        )
-        tracker_form.addRow(
+        motion_form.addRow(
             "Search tighten",
             self._wrap_with_hint(
                 self.motion_search_tighten_spinbox,
                 "Scale down the search area for more stable motion matching.",
             ),
         )
-        tracker_form.addRow(
+        motion_form.addRow(
             "Velocity gain",
             self._wrap_with_hint(
                 self.motion_search_gain_spinbox,
                 "Influence from previous velocity. Increase to follow faster motion.",
             ),
         )
-        tracker_form.addRow(
+        motion_form.addRow(
             "Flow gain",
             self._wrap_with_hint(
                 self.motion_search_flow_gain_spinbox,
                 "Weight applied to optical-flow based motion.",
             ),
         )
-        tracker_form.addRow(
+        motion_form.addRow(
             "Min radius",
             self._wrap_with_hint(
                 self.motion_search_min_radius_spinbox,
                 "Lower bound for the search radius in pixels.",
             ),
         )
-        tracker_form.addRow(
+        motion_form.addRow(
             "Max radius",
             self._wrap_with_hint(
                 self.motion_search_max_radius_spinbox,
                 "Upper bound for the search radius in pixels.",
             ),
         )
-        tracker_form.addRow(
+        motion_form.addRow(
             "Miss boost",
             self._wrap_with_hint(
                 self.motion_search_miss_boost_spinbox,
                 "Expand the search radius after misses to help recover tracks.",
             ),
         )
-        tracker_form.addRow(
+        motion_form.addRow(
             "Motion prior weight",
             self._wrap_with_hint(
                 self.motion_prior_penalty_weight_spinbox,
                 "Penalty applied to deviations from the motion prior.",
             ),
         )
-        tracker_form.addRow(
+        motion_form.addRow(
             "Motion prior soft radius",
             self._wrap_with_hint(
                 self.motion_prior_soft_radius_spinbox,
                 "Soft radius (px) used before harsher penalties kick in.",
             ),
         )
-        tracker_form.addRow(
+        motion_form.addRow(
             "Motion prior radius factor",
             self._wrap_with_hint(
                 self.motion_prior_radius_factor_spinbox,
                 "Multiplier applied to the prior radius during tracking.",
             ),
         )
-        tracker_form.addRow(
+        motion_form.addRow(
             "Motion prior miss relief",
             self._wrap_with_hint(
                 self.motion_prior_miss_relief_spinbox,
                 "Reduces penalties after misses to allow recovery.",
             ),
         )
-        tracker_form.addRow(
+        motion_form.addRow(
             "Flow relief",
             self._wrap_with_hint(
                 self.motion_prior_flow_relief_spinbox,
                 "Penalty relief driven by optical flow confidence.",
             ),
+        )
+        tracker_layout.addWidget(motion_group)
+
+        # -- VideoMT ONNX Runtime --
+        videomt_group, videomt_form = make_section_group(
+            "VideoMT ONNX Runtime", tab, label_align_right=True
         )
         self.videomt_mask_threshold_spinbox = QDoubleSpinBox()
         self.videomt_mask_threshold_spinbox.setRange(0.01, 0.99)
@@ -1022,50 +1140,49 @@ class AdvancedParametersDialog(QDialog):
         self.videomt_input_width_spinbox.setSpecialValueText("auto")
         self.videomt_input_width_spinbox.setValue(int(self.videomt_input_width))
 
-        tracker_form.addRow(
+        videomt_form.addRow(
             "VideoMT mask threshold",
             self._wrap_with_hint(
                 self.videomt_mask_threshold_spinbox,
                 "Binary mask threshold for VideoMT ONNX predictions (default 0.50).",
             ),
         )
-        tracker_form.addRow(
+        videomt_form.addRow(
             "VideoMT logit threshold",
             self._wrap_with_hint(
                 self.videomt_logit_threshold_spinbox,
                 "Minimum query foreground-vs-background score to accept (default -2.0).",
             ),
         )
-        tracker_form.addRow(
+        videomt_form.addRow(
             "VideoMT seed IoU threshold",
             self._wrap_with_hint(
                 self.videomt_seed_iou_threshold_spinbox,
                 "Minimum IoU to map model queries to your seed labels (default 0.01).",
             ),
         )
-        tracker_form.addRow(
+        videomt_form.addRow(
             "VideoMT window (5D models)",
             self._wrap_with_hint(
                 self.videomt_window_spinbox,
                 "Temporal clip length for [1,3,T,H,W] VideoMT models when T is dynamic.",
             ),
         )
-        tracker_form.addRow(
+        videomt_form.addRow(
             "VideoMT input height (0=auto)",
             self._wrap_with_hint(
                 self.videomt_input_height_spinbox,
                 "Force resize height before inference. Keep auto unless required by the model.",
             ),
         )
-        tracker_form.addRow(
+        videomt_form.addRow(
             "VideoMT input width (0=auto)",
             self._wrap_with_hint(
                 self.videomt_input_width_spinbox,
                 "Force resize width before inference. Keep auto unless required by the model.",
             ),
         )
-
-        tracker_layout.addLayout(tracker_form)
+        tracker_layout.addWidget(videomt_group)
         tracker_layout.addStretch(1)
 
         self.tracker_preset_combo.currentTextChanged.connect(self._apply_tracker_preset)
@@ -1076,21 +1193,103 @@ class AdvancedParametersDialog(QDialog):
             self.dino_model_combo.editTextChanged.connect(
                 self._update_dino_model_runtime_status
             )
+
+        self._wire_tracker_preset_dirty_signals()
+        self.mask_enforce_checkbox.toggled.connect(self._update_dependent_controls)
+        self.dinov3_positional_debias_checkbox.toggled.connect(
+            self._update_dependent_controls
+        )
+        self.dinov3_backward_consistency_checkbox.toggled.connect(
+            self._update_dependent_controls
+        )
+        self.keypoint_cluster_refine_checkbox.toggled.connect(
+            self._update_dependent_controls
+        )
         self._update_dino_model_runtime_status()
         return tab
+
+    def _wire_tracker_preset_dirty_signals(self) -> None:
+        preset_spinboxes = (
+            self.region_descriptor_radius_spinbox,
+            self.region_descriptor_sigma_spinbox,
+            self.keypoint_refine_radius_spinbox,
+            self.keypoint_refine_sigma_spinbox,
+            self.keypoint_refine_temperature_spinbox,
+            self.dinov3_positional_debias_components_spinbox,
+            self.dinov3_positional_debias_strength_spinbox,
+            self.dinov3_backward_consistency_weight_spinbox,
+            self.keypoint_cluster_refine_radius_spinbox,
+            self.keypoint_cluster_refine_drop_spinbox,
+            self.mask_enforce_radius_spinbox,
+            self.motion_search_tighten_spinbox,
+            self.motion_search_gain_spinbox,
+            self.motion_search_flow_gain_spinbox,
+            self.motion_search_min_radius_spinbox,
+            self.motion_search_max_radius_spinbox,
+            self.motion_search_miss_boost_spinbox,
+            self.motion_prior_penalty_weight_spinbox,
+            self.motion_prior_soft_radius_spinbox,
+            self.motion_prior_radius_factor_spinbox,
+            self.motion_prior_miss_relief_spinbox,
+            self.motion_prior_flow_relief_spinbox,
+        )
+        for spin in preset_spinboxes:
+            spin.valueChanged.connect(self._mark_tracker_preset_custom)
+
+        preset_checkboxes = (
+            self.region_subpatch_sampling_checkbox,
+            self.pixel_region_refine_checkbox,
+            self.dinov3_positional_debias_checkbox,
+            self.dinov3_backward_consistency_checkbox,
+            self.keypoint_cluster_refine_checkbox,
+            self.mask_enforce_checkbox,
+            self.mask_enforce_reject_checkbox,
+        )
+        for cb in preset_checkboxes:
+            cb.toggled.connect(self._mark_tracker_preset_custom)
+
+    def _mark_tracker_preset_custom(self, *_args) -> None:
+        if self._applying_tracker_preset:
+            return
+        if self.tracker_preset_combo.currentText() != self._CUSTOM_TRACKER_PRESET:
+            self.tracker_preset_combo.blockSignals(True)
+            try:
+                self.tracker_preset_combo.setCurrentText(self._CUSTOM_TRACKER_PRESET)
+            finally:
+                self.tracker_preset_combo.blockSignals(False)
+
+    def _update_dependent_controls(self, *_args) -> None:
+        if hasattr(self, "mask_enforce_checkbox"):
+            mask_on = self.mask_enforce_checkbox.isChecked()
+            self.mask_enforce_radius_spinbox.setEnabled(mask_on)
+            self.mask_enforce_reject_checkbox.setEnabled(mask_on)
+        if hasattr(self, "dinov3_positional_debias_checkbox"):
+            debias_on = self.dinov3_positional_debias_checkbox.isChecked()
+            self.dinov3_positional_debias_components_spinbox.setEnabled(debias_on)
+            self.dinov3_positional_debias_strength_spinbox.setEnabled(debias_on)
+        if hasattr(self, "dinov3_backward_consistency_checkbox"):
+            self.dinov3_backward_consistency_weight_spinbox.setEnabled(
+                self.dinov3_backward_consistency_checkbox.isChecked()
+            )
+        if hasattr(self, "keypoint_cluster_refine_checkbox"):
+            peak_on = self.keypoint_cluster_refine_checkbox.isChecked()
+            self.keypoint_cluster_refine_radius_spinbox.setEnabled(peak_on)
+            self.keypoint_cluster_refine_drop_spinbox.setEnabled(peak_on)
+        if hasattr(self, "sam3_explicit_reseed_checkbox"):
+            self.sam3_boundary_mask_match_iou_spinbox.setEnabled(
+                self.sam3_explicit_reseed_checkbox.isChecked()
+            )
 
     def _update_dino_model_runtime_status(self, *_args) -> None:
         selected_model = selected_dino_model_identifier(self.dino_model_combo)
         supported, message = check_dino_model_runtime_support(selected_model)
         self.dino_model_status_label.setText(message)
-        if supported:
-            self.dino_model_status_label.setStyleSheet(
-                "color: palette(window-text); font-size: 11px;"
-            )
-        else:
-            self.dino_model_status_label.setStyleSheet(
-                "color: #b45309; font-size: 11px; font-weight: 500;"
-            )
+        apply_status_label_tone(
+            self.dino_model_status_label,
+            "muted" if supported else "warning",
+            bold=not supported,
+            font_size_px=11,
+        )
         if supports_matryoshka_truncation(selected_model):
             self.embedding_matryoshka_dim_combo.setToolTip(
                 "Native Matryoshka prefix truncation (768/512/256/128) supported by this model."
@@ -1101,13 +1300,7 @@ class AdvancedParametersDialog(QDialog):
                 "(or uses deterministic orthonormal compression when strict MRL is disabled)."
             )
 
-    def _apply_tracker_preset(self, preset: str) -> None:
-        if preset == self._CUSTOM_TRACKER_PRESET:
-            return
-        try:
-            cfg = CutieDinoTrackerConfig.from_preset(str(preset))
-        except ValueError:
-            return
+    def _populate_tracker_fields_from_config(self, cfg: CutieDinoTrackerConfig) -> None:
         self.region_descriptor_radius_spinbox.setValue(
             int(cfg.region_descriptor_radius)
         )
@@ -1184,27 +1377,39 @@ class AdvancedParametersDialog(QDialog):
             float(cfg.motion_prior_flow_relief)
         )
 
+    def _apply_tracker_preset(self, preset: str) -> None:
+        if preset == self._CUSTOM_TRACKER_PRESET:
+            return
+        try:
+            cfg = CutieDinoTrackerConfig.from_preset(str(preset))
+        except ValueError:
+            return
+        self._applying_tracker_preset = True
+        try:
+            self._populate_tracker_fields_from_config(cfg)
+        finally:
+            self._applying_tracker_preset = False
+        self._update_dependent_controls()
+
     def _wrap_scrollable(self, widget: QWidget) -> QScrollArea:
-        scroll_area = QScrollArea()
-        scroll_area.setWidgetResizable(True)
-        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        scroll_area.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        scroll_area.setWidget(widget)
-        return scroll_area
+        return make_scrollable_widget(widget, parent=self)
 
     def _fit_initial_geometry(self) -> None:
-        screen = QGuiApplication.primaryScreen()
-        if screen is None:
-            self.resize(660, 640)
-            return
+        fit_dialog_geometry(
+            self,
+            default_size=(680, 660),
+            min_size=(560, 540),
+            max_size=(740, 720),
+            width_ratio=0.48,
+            height_ratio=0.76,
+        )
 
-        available = screen.availableGeometry()
-        max_width = max(1, available.width() - 80)
-        max_height = max(1, available.height() - 80)
-        width = min(680, max(560, int(available.width() * 0.46)), max_width)
-        height = min(700, max(540, int(available.height() * 0.76)), max_height)
-        self.resize(width, height)
+    def _browse_sam3_agent_output_dir(self) -> None:
+        selected = QFileDialog.getExistingDirectory(
+            self, "Select SAM3 Agent Output Folder"
+        )
+        if selected:
+            self.sam3_agent_output_dir_lineedit.setText(selected)
 
     def _build_sam3_tab(self) -> QWidget:
         """Controls specific to SAM3 tracking and agent seeding."""
@@ -1213,15 +1418,17 @@ class AdvancedParametersDialog(QDialog):
         group_layout.setContentsMargins(12, 10, 12, 12)
         group_layout.setSpacing(10)
 
-        helper = QLabel(
-            "Refine how SAM3 propagates masks and how the agent seeds new corrections."
+        group_layout.addWidget(
+            make_hint_label(
+                "Refine how SAM3 propagates masks, manages memory/windows, and runs agent-assisted seeding.",
+                tab,
+            )
         )
-        helper.setWordWrap(True)
-        helper.setStyleSheet("color: palette(window-text); font-size: 11px;")
-        group_layout.addWidget(helper)
 
-        form = self._make_form_layout()
-
+        # -- Detection & Object Capacity --
+        det_group, det_form = make_section_group(
+            "Detection && Object Capacity", tab, label_align_right=True
+        )
         self.sam3_score_thresh_spinbox = QDoubleSpinBox()
         self.sam3_score_thresh_spinbox.setRange(0.0, 1.0)
         self.sam3_score_thresh_spinbox.setSingleStep(0.01)
@@ -1252,6 +1459,40 @@ class AdvancedParametersDialog(QDialog):
             "SAM3.1 object bucket size. Use 16 to process the full multiplex bucket in one pass."
         )
 
+        det_form.addRow(
+            "Score threshold (SAM3_SCORE_THRESH)",
+            self._wrap_with_hint(
+                self.sam3_score_thresh_spinbox,
+                "Main detection threshold used by SAM3.",
+            ),
+        )
+        det_form.addRow(
+            "New detection threshold (SAM3_NEW_DET_THRESH)",
+            self._wrap_with_hint(
+                self.sam3_new_det_thresh_spinbox,
+                "Controls how easily new detections are added mid-sequence.",
+            ),
+        )
+        det_form.addRow(
+            "Max tracked objects",
+            self._wrap_with_hint(
+                self.sam3_max_objects_spinbox,
+                "Total object capacity for SAM3.1 video tracking. Increase for crowded videos; memory use grows with capacity.",
+            ),
+        )
+        det_form.addRow(
+            "Multiplex bucket size",
+            self._wrap_with_hint(
+                self.sam3_multiplex_count_spinbox,
+                "SAM3.1 can track up to 16 objects together per bucket. The default 16 uses the released model's full bucket.",
+            ),
+        )
+        group_layout.addWidget(det_group)
+
+        # -- Propagation & Performance --
+        prop_group, prop_form = make_section_group(
+            "Propagation && Performance", tab, label_align_right=True
+        )
         self.sam3_direction_combo = QComboBox()
         self.sam3_direction_combo.addItems(["forward", "backward", "both"])
         idx = self.sam3_direction_combo.findText(self.sam3_propagation_direction)
@@ -1284,6 +1525,48 @@ class AdvancedParametersDialog(QDialog):
         self.sam3_offload_checkbox.setToolTip(
             "Keep frame storage on CPU to reduce VRAM usage. Disable on powerful GPUs to reduce CPU↔GPU transfers."
         )
+
+        prop_form.addRow(
+            "Propagation direction",
+            self._wrap_with_hint(
+                self.sam3_direction_combo,
+                "Run SAM3 forward, backward, or both directions for better coverage.",
+            ),
+        )
+        prop_form.addRow(
+            "Max frames to track (0=auto)",
+            self._wrap_with_hint(
+                self.sam3_max_frames_spinbox,
+                "Limit how many frames SAM3 will attempt to track. Leave on auto unless troubleshooting.",
+            ),
+        )
+        prop_form.addRow(
+            "Device override",
+            self._wrap_with_hint(
+                self.sam3_device_lineedit,
+                "Force a compute device (cuda, mps, cpu). Empty uses the best available.",
+            ),
+        )
+        prop_form.addRow(
+            "Performance",
+            self._wrap_checkbox(
+                self.sam3_compile_checkbox,
+                "Enabling compile often yields a 1.2–2× speedup on NVIDIA GPUs after warmup.",
+            ),
+        )
+        prop_form.addRow(
+            "",
+            self._wrap_checkbox(
+                self.sam3_offload_checkbox,
+                "Leave on for low-VRAM GPUs; disable if you have enough VRAM and want higher throughput.",
+            ),
+        )
+        group_layout.addWidget(prop_group)
+
+        # -- Sliding Window & Handoff --
+        window_group, window_form = make_section_group(
+            "Sliding Window && Handoff", tab, label_align_right=True
+        )
         self.sam3_explicit_reseed_checkbox = QCheckBox(
             "Use explicit window-boundary reseeding"
         )
@@ -1292,6 +1575,9 @@ class AdvancedParametersDialog(QDialog):
         )
         self.sam3_explicit_reseed_checkbox.setToolTip(
             "Replay explicit carry prompts at each window boundary to improve long-video continuity without relying on private predictor state."
+        )
+        self.sam3_explicit_reseed_checkbox.toggled.connect(
+            self._update_dependent_controls
         )
 
         self.sam3_boundary_mask_match_iou_spinbox = QDoubleSpinBox()
@@ -1333,7 +1619,47 @@ class AdvancedParametersDialog(QDialog):
             "Stride between windows; 0 uses window size."
         )
 
-        # Agent seeding controls
+        window_form.addRow(
+            "Window handoff",
+            self._wrap_checkbox(
+                self.sam3_explicit_reseed_checkbox,
+                "Recommended: explicit carry prompts at window boundaries reduce brittle cross-window drift.",
+            ),
+        )
+        window_form.addRow(
+            "Boundary mask match IoU",
+            self._wrap_with_hint(
+                self.sam3_boundary_mask_match_iou_spinbox,
+                "Match carried masks to the previous window's last-frame shapes by IoU. Higher values are stricter; 0.20 is a reasonable default.",
+            ),
+        )
+        window_form.addRow(
+            "",
+            self._wrap_checkbox(
+                self.sam3_private_state_checkbox,
+                "Legacy fallback path that touches private SAM3 internals. Prefer leaving this disabled.",
+            ),
+        )
+        window_form.addRow(
+            "Sliding window size",
+            self._wrap_with_hint(
+                self.sam3_window_size_spinbox,
+                "Frames per propagation window. Smaller values reduce memory needs.",
+            ),
+        )
+        window_form.addRow(
+            "Sliding window stride (0=auto)",
+            self._wrap_with_hint(
+                self.sam3_window_stride_spinbox,
+                "Stride between windows; 0 matches the window size.",
+            ),
+        )
+        group_layout.addWidget(window_group)
+
+        # -- Agent Seeding --
+        agent_group, agent_form = make_section_group(
+            "Agent Seeding", tab, label_align_right=True
+        )
         self.sam3_agent_det_thresh_spinbox = QDoubleSpinBox()
         self.sam3_agent_det_thresh_spinbox.setRange(0.0, 1.0)
         self.sam3_agent_det_thresh_spinbox.setSingleStep(0.01)
@@ -1366,164 +1692,53 @@ class AdvancedParametersDialog(QDialog):
         self.sam3_agent_output_dir_lineedit.setToolTip(
             "Directory for agent JSON/PNG outputs."
         )
+        agent_dir_row = make_path_picker_row(
+            self.sam3_agent_output_dir_lineedit,
+            self._browse_sam3_agent_output_dir,
+            parent=agent_group,
+        )
 
-        form.addRow(
-            "Score threshold (SAM3_SCORE_THRESH)",
-            self._wrap_with_hint(
-                self.sam3_score_thresh_spinbox,
-                "Main detection threshold used by SAM3.",
-            ),
-        )
-        form.addRow(
-            "New detection threshold (SAM3_NEW_DET_THRESH)",
-            self._wrap_with_hint(
-                self.sam3_new_det_thresh_spinbox,
-                "Controls how easily new detections are added mid-sequence.",
-            ),
-        )
-        form.addRow(
-            "Max tracked objects",
-            self._wrap_with_hint(
-                self.sam3_max_objects_spinbox,
-                "Total object capacity for SAM3.1 video tracking. Increase for crowded videos; memory use grows with capacity.",
-            ),
-        )
-        form.addRow(
-            "Multiplex bucket size",
-            self._wrap_with_hint(
-                self.sam3_multiplex_count_spinbox,
-                "SAM3.1 can track up to 16 objects together per bucket. The default 16 uses the released model's full bucket.",
-            ),
-        )
-        form.addRow(
-            "Propagation direction",
-            self._wrap_with_hint(
-                self.sam3_direction_combo,
-                "Run SAM3 forward, backward, or both directions for better coverage.",
-            ),
-        )
-        form.addRow(
-            "Max frames to track (0=auto)",
-            self._wrap_with_hint(
-                self.sam3_max_frames_spinbox,
-                "Limit how many frames SAM3 will attempt to track. Leave on auto unless troubleshooting.",
-            ),
-        )
-        form.addRow(
-            "Device override",
-            self._wrap_with_hint(
-                self.sam3_device_lineedit,
-                "Force a compute device (cuda, mps, cpu). Empty uses the best available.",
-            ),
-        )
-        form.addRow(
-            "Performance",
-            self._wrap_checkbox(
-                self.sam3_compile_checkbox,
-                "Enabling compile often yields a 1.2–2× speedup on NVIDIA GPUs after warmup.",
-            ),
-        )
-        form.addRow(
-            "",
-            self._wrap_checkbox(
-                self.sam3_offload_checkbox,
-                "Leave on for low-VRAM GPUs; disable if you have enough VRAM and want higher throughput.",
-            ),
-        )
-        form.addRow(
-            "Window handoff",
-            self._wrap_checkbox(
-                self.sam3_explicit_reseed_checkbox,
-                "Recommended: explicit carry prompts at window boundaries reduce brittle cross-window drift.",
-            ),
-        )
-        form.addRow(
-            "Boundary mask match IoU",
-            self._wrap_with_hint(
-                self.sam3_boundary_mask_match_iou_spinbox,
-                "Match carried masks to the previous window's last-frame shapes by IoU. Higher values are stricter; 0.20 is a reasonable default.",
-            ),
-        )
-        form.addRow(
-            "",
-            self._wrap_checkbox(
-                self.sam3_private_state_checkbox,
-                "Legacy fallback path that touches private SAM3 internals. Prefer leaving this disabled.",
-            ),
-        )
-        form.addRow(
-            "Sliding window size",
-            self._wrap_with_hint(
-                self.sam3_window_size_spinbox,
-                "Frames per propagation window. Smaller values reduce memory needs.",
-            ),
-        )
-        form.addRow(
-            "Sliding window stride (0=auto)",
-            self._wrap_with_hint(
-                self.sam3_window_stride_spinbox,
-                "Stride between windows; 0 matches the window size.",
-            ),
-        )
-        form.addRow(
+        agent_form.addRow(
             "Agent det threshold",
             self._wrap_with_hint(
                 self.sam3_agent_det_thresh_spinbox,
                 "Filter out low-confidence masks generated by the agent.",
             ),
         )
-        form.addRow(
+        agent_form.addRow(
             "Agent window size",
             self._wrap_with_hint(
                 self.sam3_agent_window_size_spinbox,
                 "Frames per agent window; first frame gets corrections.",
             ),
         )
-        form.addRow(
+        agent_form.addRow(
             "Agent window stride (0=auto)",
             self._wrap_with_hint(
                 self.sam3_agent_stride_spinbox,
                 "Stride between agent windows; 0 matches the window size.",
             ),
         )
-        form.addRow(
+        agent_form.addRow(
             "Agent output dir",
             self._wrap_with_hint(
-                self.sam3_agent_output_dir_lineedit,
+                agent_dir_row,
                 "Optional. Leave empty to avoid saving agent JSON/PNG outputs.",
             ),
         )
-
-        group_layout.addLayout(form)
+        group_layout.addWidget(agent_group)
         group_layout.addStretch(1)
         return tab
 
     def _make_form_layout(self) -> QFormLayout:
-        form = QFormLayout()
-        form.setHorizontalSpacing(12)
-        form.setVerticalSpacing(8)
-        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        return form
+        return make_form_layout(label_align_right=True)
 
     def _wrap_with_hint(self, control: QWidget, hint: str) -> QWidget:
         """Stack a control with small helper text to keep the form tidy."""
-        wrapper = QWidget()
-        column = QVBoxLayout(wrapper)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.setSpacing(4 if hint else 0)
-        column.addWidget(control)
-
-        if hint:
-            hint_label = QLabel(hint)
-            hint_label.setWordWrap(True)
-            hint_label.setStyleSheet("color: palette(window-text); font-size: 11px;")
-            column.addWidget(hint_label)
-
-        return wrapper
+        return wrap_with_hint(control, hint)
 
     def _wrap_checkbox(self, checkbox: QCheckBox, hint: str) -> QWidget:
-        return self._wrap_with_hint(checkbox, hint)
+        return wrap_with_hint(checkbox, hint)
 
     def _set_cutie_checkpoint_selection(self, raw_spec: Optional[object]) -> None:
         text = str(raw_spec or "").strip()
@@ -1598,8 +1813,11 @@ class AdvancedParametersDialog(QDialog):
                 self.cutie_checkpoint_status_label.setText(
                     "Choose a custom .pth Cutie checkpoint file."
                 )
-                self.cutie_checkpoint_status_label.setStyleSheet(
-                    "color: #b45309; font-size: 11px; font-weight: 500;"
+                apply_status_label_tone(
+                    self.cutie_checkpoint_status_label,
+                    "warning",
+                    bold=True,
+                    font_size_px=11,
                 )
                 return
             ok, msg = describe_cutie_checkpoint_status_fast(custom_text)
@@ -1610,14 +1828,12 @@ class AdvancedParametersDialog(QDialog):
             ok, msg = describe_cutie_checkpoint_status_fast(data)
 
         self.cutie_checkpoint_status_label.setText(msg)
-        if ok:
-            self.cutie_checkpoint_status_label.setStyleSheet(
-                "color: palette(window-text); font-size: 11px;"
-            )
-        else:
-            self.cutie_checkpoint_status_label.setStyleSheet(
-                "color: #b45309; font-size: 11px; font-weight: 500;"
-            )
+        apply_status_label_tone(
+            self.cutie_checkpoint_status_label,
+            "muted" if ok else "warning",
+            bold=not ok,
+            font_size_px=11,
+        )
 
     def accept(self) -> None:  # pragma: no cover - dialog delegate
         if self.cutie_variant_combo.currentData() == self._CUTIE_CUSTOM_SENTINEL:

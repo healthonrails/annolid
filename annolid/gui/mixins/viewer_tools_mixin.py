@@ -17,10 +17,6 @@ from annolid.gui.flybody_support import (
     pick_ready_flybody_runtime,
     summarize_flybody_status,
 )
-from annolid.gui.widgets.dino_training_ui_shared import (
-    configure_dino_model_combo,
-    selected_dino_model_identifier,
-)
 from annolid.gui.threejs_support import supports_threejs_canvas
 from annolid.gui.threejs_examples import (
     attach_flybody_floor,
@@ -1190,49 +1186,11 @@ class ViewerToolsMixin:
         self._deactivate_pca_map()
 
     def _open_pca_map_settings(self):
-        dialog = QtWidgets.QDialog(self)
-        dialog.setWindowTitle(self.tr("PCA Feature Map Settings"))
-        layout = QtWidgets.QFormLayout(dialog)
-
-        model_combo = QtWidgets.QComboBox(dialog)
-        configure_dino_model_combo(
-            model_combo,
-            default_identifier=self.pca_map_model,
-            editable=True,
-        )
-
-        alpha_spin = QtWidgets.QDoubleSpinBox(dialog)
-        alpha_spin.setRange(0.05, 1.0)
-        alpha_spin.setSingleStep(0.05)
-        alpha_spin.setValue(self.pca_map_alpha)
-
-        cluster_spin = QtWidgets.QSpinBox(dialog)
-        cluster_spin.setRange(0, 32)
-        cluster_spin.setValue(max(0, int(getattr(self, "pca_map_clusters", 0))))
-
-        layout.addRow(self.tr("Model"), model_combo)
-        layout.addRow(self.tr("Overlay opacity"), alpha_spin)
-        layout.addRow(self.tr("Cluster count"), cluster_spin)
-
-        buttons = QtWidgets.QDialogButtonBox(
-            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel,
-            parent=dialog,
-        )
-        layout.addRow(buttons)
-
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-
-        if dialog.exec_() == QtWidgets.QDialog.Accepted:
-            self.pca_map_model = selected_dino_model_identifier(model_combo)
-            self.pca_map_alpha = alpha_spin.value()
-            self.pca_map_clusters = cluster_spin.value()
-            self.settings.setValue("pca_map/model", self.pca_map_model)
-            self.settings.setValue("pca_map/alpha", self.pca_map_alpha)
-            self.settings.setValue("pca_map/clusters", self.pca_map_clusters)
-            self.statusBar().showMessage(
-                self.tr("PCA feature map preferences updated."),
-                3000,
-            )
-            if self.pca_map_action.isChecked():
-                self._request_pca_map()
+        controller = getattr(self, "dino_controller", None)
+        if controller is None and hasattr(self, "ensure_dino_controller"):
+            try:
+                controller = self.ensure_dino_controller()
+            except Exception:
+                controller = None
+        if controller is not None:
+            controller.open_pca_map_settings()

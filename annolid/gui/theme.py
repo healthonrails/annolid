@@ -1,6 +1,104 @@
 from __future__ import annotations
 
-from qtpy import QtWidgets
+from typing import Optional
+
+from qtpy import QtGui, QtWidgets
+
+THEME_CHOICES: tuple[tuple[str, str], ...] = (
+    ("", "System"),
+    ("light", "Light"),
+    ("dark", "Dark"),
+    ("modern", "Modern"),
+)
+
+_SYSTEM_STYLE_NAME: Optional[str] = None
+_SYSTEM_FONT: Optional[QtGui.QFont] = None
+_ACTIVE_THEME: str = ""
+
+
+def _capture_system_baseline(app: Optional[QtWidgets.QApplication]) -> None:
+    """Record the platform's default style and font before any custom theme runs."""
+    global _SYSTEM_STYLE_NAME, _SYSTEM_FONT
+    if app is None:
+        return
+    if _SYSTEM_STYLE_NAME is None:
+        try:
+            style = app.style()
+            name = style.objectName() if style is not None else ""
+            if name:
+                _SYSTEM_STYLE_NAME = str(name)
+        except Exception:
+            pass
+    if _SYSTEM_FONT is None:
+        try:
+            _SYSTEM_FONT = QtGui.QFont(app.font())
+        except Exception:
+            pass
+
+
+def normalize_theme_name(theme_name: object) -> str:
+    """Normalize persisted or user-supplied theme identifiers."""
+    cleaned = str(theme_name or "").strip().lower()
+    if cleaned in {"light", "dark", "modern"}:
+        return cleaned
+    return ""
+
+
+def active_theme_name() -> str:
+    """Return the currently active theme id ('' for system default)."""
+    return _ACTIVE_THEME
+
+
+def is_dark_theme(widget: Optional[QtWidgets.QWidget] = None) -> bool:
+    """Return True when the active theme or widget palette has a dark window surface."""
+    if _ACTIVE_THEME in {"dark", "modern"}:
+        return True
+    if _ACTIVE_THEME == "light":
+        return False
+    try:
+        palette = (
+            widget.palette() if widget is not None else QtWidgets.QApplication.palette()
+        )
+        color = palette.color(QtGui.QPalette.Window)
+        return color.lightness() < 128
+    except Exception:
+        return False
+
+
+def semantic_color(tone: str, *, widget: Optional[QtWidgets.QWidget] = None) -> str:
+    """Return a contrast-safe CSS color string for muted/status text in light or dark mode."""
+    dark = is_dark_theme(widget)
+    palette = {
+        "muted": "#9CA6B2" if dark else "#5B6573",
+        "success": "#4ADE80" if dark else "#15803D",
+        "warning": "#FBBF24" if dark else "#B45309",
+        "error": "#F87171" if dark else "#DC2626",
+        "accent": "#60A5FA" if dark else "#2563EB",
+    }
+    return palette.get(str(tone or "muted").strip().lower(), palette["muted"])
+
+
+def apply_system_theme(app: Optional[QtWidgets.QApplication]) -> None:
+    """Restore the platform/system style, default font, and clear custom stylesheets."""
+    global _ACTIVE_THEME
+    _ACTIVE_THEME = ""
+    if app is None:
+        return
+    _capture_system_baseline(app)
+    try:
+        app.setStyleSheet("")
+    except Exception:
+        pass
+    if _SYSTEM_STYLE_NAME:
+        try:
+            app.setStyle(_SYSTEM_STYLE_NAME)
+        except Exception:
+            pass
+    if _SYSTEM_FONT is not None:
+        try:
+            app.setFont(QtGui.QFont(_SYSTEM_FONT))
+        except Exception:
+            pass
 
 
 def apply_modern_theme(app: QtWidgets.QApplication) -> None:
@@ -9,6 +107,9 @@ def apply_modern_theme(app: QtWidgets.QApplication) -> None:
     This was previously embedded inside the training wizard. It has been
     extracted so callers can opt-in via settings.
     """
+    global _ACTIVE_THEME
+    _capture_system_baseline(app)
+    _ACTIVE_THEME = "modern"
     app.setStyle("Fusion")
 
     # Slightly nicer default font
@@ -147,6 +248,9 @@ def apply_modern_theme(app: QtWidgets.QApplication) -> None:
 
 def apply_dark_theme(app: QtWidgets.QApplication) -> None:
     """Apply a simple dark theme (OS-like dark preference)."""
+    global _ACTIVE_THEME
+    _capture_system_baseline(app)
+    _ACTIVE_THEME = "dark"
     try:
         app.setStyle("Fusion")
     except Exception:
@@ -159,11 +263,20 @@ def apply_dark_theme(app: QtWidgets.QApplication) -> None:
     # Dark theme: slightly different from 'modern' but simpler
     dark_qss = """
     QWidget { color: #E9EEF5; background: #121316; font-size: 11pt; }
-    QGroupBox { background: #15171A; border: 1px solid #22262A; border-radius: 10px; }
+    QGroupBox { background: #15171A; border: 1px solid #22262A; border-radius: 10px; margin-top: 10px; padding: 10px; }
+    QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; padding: 0 6px; color: #D7E0EA; font-weight: 600; }
     QLabel[muted="true"] { color: #9CA6B2; }
-    QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextBrowser { background: #0E1113; border: 1px solid #23282C; color: #E9EEF5; }
-    QPushButton { background: #1B1F23; border: 1px solid #2B2F33; color: #E9EEF5; }
-    QPushButton[primary="true"] { background: #2B7FFF; color: white; }
+    QLabel[good="true"]  { color: #4ADE80; }
+    QLabel[bad="true"]   { color: #F87171; }
+    QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextBrowser, QPlainTextEdit, QListWidget {
+        background: #0E1113; border: 1px solid #23282C; color: #E9EEF5; border-radius: 6px; padding: 4px 6px;
+    }
+    QPushButton { background: #1B1F23; border: 1px solid #2B2F33; color: #E9EEF5; border-radius: 6px; padding: 5px 10px; }
+    QPushButton:hover { border-color: #3B82F6; }
+    QPushButton[primary="true"] { background: #2B7FFF; color: white; border: none; }
+    QTabWidget::pane { border: 1px solid #22262A; background: #15171A; }
+    QTabBar::tab { background: #15171A; border: 1px solid #22262A; padding: 6px 10px; margin-right: 4px; color: #9CA6B2; }
+    QTabBar::tab:selected { background: #1D2126; color: #FFFFFF; border-bottom-color: #1D2126; }
     """
     app.setStyleSheet(dark_qss)
 
@@ -174,6 +287,9 @@ def apply_light_theme(app: QtWidgets.QApplication) -> None:
     This is the default app theme (light mode) used when `ui/theme` is
     set to "light".
     """
+    global _ACTIVE_THEME
+    _capture_system_baseline(app)
+    _ACTIVE_THEME = "light"
     try:
         app.setStyle("Fusion")
     except Exception:
@@ -272,3 +388,26 @@ def refresh_app_styles(app: QtWidgets.QApplication) -> None:
                 continue
     except Exception:
         pass
+
+
+def apply_theme(
+    app: Optional[QtWidgets.QApplication],
+    theme_name: object,
+    *,
+    refresh: bool = True,
+) -> str:
+    """Apply a named UI theme ('', 'light', 'dark', 'modern') and return normalized id."""
+    normalized = normalize_theme_name(theme_name)
+    if app is None:
+        return normalized
+    if normalized == "modern":
+        apply_modern_theme(app)
+    elif normalized == "dark":
+        apply_dark_theme(app)
+    elif normalized == "light":
+        apply_light_theme(app)
+    else:
+        apply_system_theme(app)
+    if refresh:
+        refresh_app_styles(app)
+    return normalized

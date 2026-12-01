@@ -7,10 +7,9 @@ import webbrowser
 from qtpy import QtCore, QtGui, QtWidgets
 from annolid.gui.qt_compat import configure_compact_combo
 from annolid.gui.theme import (
-    apply_modern_theme,
-    apply_light_theme,
-    apply_dark_theme,
-    refresh_app_styles,
+    THEME_CHOICES,
+    apply_theme,
+    normalize_theme_name,
 )
 
 from annolid.gui.window_base import utils
@@ -265,6 +264,31 @@ class MenuController:
                 "tip": w.tr("Download a YouTube video and open it in Annolid"),
             },
             {
+                "name": "open_preferences",
+                "text": w.tr("&Preferences…"),
+                "slot": w.open_preferences_dialog,
+                "shortcut": "Ctrl+,",
+                "tip": w.tr(
+                    "Open unified Preferences (appearance, session, display, tools, profiles, and backup)"
+                ),
+            },
+            {
+                "name": "ai_model_settings",
+                "text": w.tr("&AI Model && Agent Settings…"),
+                "slot": w.open_ai_model_settings,
+                "tip": w.tr(
+                    "Configure AI providers, API keys, agent timeouts, integrations, and updates"
+                ),
+            },
+            {
+                "name": "manage_settings_profiles",
+                "text": w.tr("Manage Settings &Profiles…"),
+                "slot": w.open_settings_profile_manager,
+                "tip": w.tr(
+                    "Browse, inspect, save, apply, or delete settings profiles"
+                ),
+            },
+            {
                 "name": "advance_params",
                 "text": w.tr("&Advanced Parameters"),
                 "slot": w.set_advanced_params,
@@ -276,7 +300,9 @@ class MenuController:
                 "name": "open_audio",
                 "text": w.tr("&Open Audio"),
                 "slot": w.openAudio,
-                "tip": w.tr("Open Audio"),
+                "tip": w.tr(
+                    "Open Audio Analysis & Spectrogram workbench for the active video or an audio file"
+                ),
             },
             {
                 "name": "open_3d",
@@ -557,6 +583,14 @@ class MenuController:
                     "Open unified workbench for Track QC, Kinematics, Freezing, Ethograms, IRR, Cohort Stats, and HTML5/SVG Reports"
                 ),
                 "icon_name": "visualization",
+            },
+            {
+                "name": "track_qc",
+                "text": w.tr("Track &QC && Review Queue…"),
+                "slot": lambda: w.open_analysis_studio(initial_tab="track_qc"),
+                "tip": w.tr(
+                    "Inspect tracking anomalies (ID swaps, duplicates, velocity spikes, area jumps, overlaps, gaps) and prioritize review bouts"
+                ),
             },
             {
                 "name": "fastpose_studio",
@@ -920,7 +954,9 @@ class MenuController:
                 "text": w.tr("&Quality Control"),
                 "slot": w.quality_control,
                 "shortcut": "Ctrl+Shift+Q",
-                "tip": w.tr("Convert to tracking results to labelme format"),
+                "tip": w.tr(
+                    "Convert tracking results CSV to LabelMe frames for visual quality control"
+                ),
                 "icon_path": here / "icons/quality_control.png",
             },
             {
@@ -1783,6 +1819,7 @@ class MenuController:
                 actions["frames"],
                 actions["downsample_video"],
                 actions["zones"],
+                actions["open_audio"],
                 actions["boris_sync_dock"],
             ),
             (
@@ -1843,6 +1880,7 @@ class MenuController:
         analysis_sections = [
             (
                 actions["analysis_studio"],
+                actions["track_qc"],
                 actions["fastpose_studio"],
                 actions["pose_workbench"],
                 actions["pose_label_qc"],
@@ -1960,6 +1998,10 @@ class MenuController:
 
         settings_sections = [
             (
+                actions["open_preferences"],
+                actions["ai_model_settings"],
+            ),
+            (
                 actions["advance_params"],
                 actions["voice_studio"],
                 actions["open_runtime_manager"],
@@ -1981,6 +2023,7 @@ class MenuController:
                 w.pca_map_settings_action,
             ),
             (
+                actions["manage_settings_profiles"],
                 apply_profiles_menu.menuAction(),
                 save_profiles_menu.menuAction(),
             ),
@@ -1988,110 +2031,44 @@ class MenuController:
 
         # Themes submenu: allow switching between UI themes (stored in QSettings)
         try:
-            # Default to empty (no theme) so users must opt-in to custom themes
-            theme_setting = str(w.settings.value("ui/theme", "") or "")
+            theme_setting = normalize_theme_name(w.settings.value("ui/theme", ""))
             themes_menu = QtWidgets.QMenu(w.tr("&Themes"), w)
             theme_group = QtWidgets.QActionGroup(w)
             theme_group.setExclusive(True)
+            theme_tips = {
+                "": w.tr("Use the system/default style (no custom theme)"),
+                "light": w.tr("Use a light (OS-like) theme for the application"),
+                "dark": w.tr("Use a dark (OS-like) theme for the application"),
+                "modern": w.tr("Use the modern accent theme for the application"),
+            }
+            theme_actions: dict[str, QtWidgets.QAction] = {}
+            for theme_key, theme_label in THEME_CHOICES:
 
-            # If empty, the user has not selected a custom theme (use system)
-            system_checked = theme_setting == ""
+                def _select_theme(_checked=False, _w=w, _key=theme_key) -> None:
+                    apply_fn = getattr(_w, "apply_ui_theme", None)
+                    if callable(apply_fn):
+                        apply_fn(_key, persist=True)
+                    else:
+                        _w.settings.setValue("ui/theme", _key)
+                        apply_theme(
+                            QtWidgets.QApplication.instance(), _key, refresh=True
+                        )
 
-            light_checked = theme_setting == "light"
+                act = self._action_factory(
+                    w.tr(theme_label),
+                    _select_theme,
+                    None,
+                    None,
+                    theme_tips.get(theme_key, ""),
+                    checkable=True,
+                    checked=(theme_setting == theme_key),
+                )
+                theme_group.addAction(act)
+                themes_menu.addAction(act)
+                theme_actions[theme_key] = act
 
-            def _set_light(checked=False, _w=w):
-                _w.settings.setValue("ui/theme", "light")
-                try:
-                    app = QtWidgets.QApplication.instance()
-                    apply_light_theme(app)
-                    refresh_app_styles(app)
-                except Exception:
-                    pass
-
-            dark_checked = theme_setting == "dark"
-
-            def _set_dark(checked=False, _w=w):
-                _w.settings.setValue("ui/theme", "dark")
-                try:
-                    app = QtWidgets.QApplication.instance()
-                    apply_dark_theme(app)
-                    refresh_app_styles(app)
-                except Exception:
-                    pass
-
-            modern_checked = theme_setting == "modern"
-
-            def _set_modern(checked=False, _w=w):
-                _w.settings.setValue("ui/theme", "modern")
-                try:
-                    app = QtWidgets.QApplication.instance()
-                    apply_modern_theme(app)
-                    refresh_app_styles(app)
-                except Exception:
-                    pass
-
-            def _set_system(checked=False, _w=w):
-                # Clear the theme setting so the app uses the system/default style
-                _w.settings.setValue("ui/theme", "")
-                try:
-                    app = QtWidgets.QApplication.instance()
-                    # Remove any custom stylesheet; keep the platform style
-                    app.setStyleSheet("")
-                    refresh_app_styles(app)
-                except Exception:
-                    pass
-
-            light_action = self._action_factory(
-                w.tr("Light"),
-                _set_light,
-                None,
-                None,
-                w.tr("Use a light (OS-like) theme for the application"),
-                checkable=True,
-                checked=light_checked,
-            )
-            dark_action = self._action_factory(
-                w.tr("Dark"),
-                _set_dark,
-                None,
-                None,
-                w.tr("Use a dark (OS-like) theme for the application"),
-                checkable=True,
-                checked=dark_checked,
-            )
-            modern_action = self._action_factory(
-                w.tr("Modern"),
-                _set_modern,
-                None,
-                None,
-                w.tr("Use the modern accent theme for the application"),
-                checkable=True,
-                checked=modern_checked,
-            )
-
-            # System/default (no custom theme) should be first
-            system_action = self._action_factory(
-                w.tr("System"),
-                _set_system,
-                None,
-                None,
-                w.tr("Use the system/default style (no custom theme)"),
-                checkable=True,
-                checked=system_checked,
-            )
-
-            theme_group.addAction(system_action)
-            theme_group.addAction(light_action)
-            theme_group.addAction(dark_action)
-            theme_group.addAction(modern_action)
-
-            themes_menu.addAction(system_action)
-            themes_menu.addAction(light_action)
-            themes_menu.addAction(dark_action)
-            themes_menu.addAction(modern_action)
-
-            # Insert the themes submenu as its own section in Settings
-            settings_sections.insert(0, (themes_menu.menuAction(),))
+            w._theme_actions = theme_actions
+            settings_sections.insert(1, (themes_menu.menuAction(),))
         except Exception:
             pass
         self._add_menu_sections(w.menus.settings, settings_sections)

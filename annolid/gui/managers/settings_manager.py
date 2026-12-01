@@ -6,9 +6,10 @@ Handles configuration persistence, validation, and access to application setting
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
-from typing import Any, Dict
+from typing import Any, Dict, Mapping, Optional
 
 from qtpy import QtCore
 
@@ -21,6 +22,82 @@ from annolid.services.project_workspace import (
 logger = logging.getLogger(__name__)
 
 
+def coerce_setting_bool(value: Any, default: bool = False) -> bool:
+    """Coerce QSettings values (bool, int, or string) reliably to ``bool``."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return bool(default)
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"1", "true", "yes", "y", "on"}:
+            return True
+        if lowered in {"0", "false", "no", "n", "off", ""}:
+            return False
+        return bool(default)
+    return bool(value)
+
+
+def read_qsettings_json_dict(
+    settings: Any,
+    key: str,
+    *,
+    json_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read a JSON-backed dictionary from QSettings with legacy dict fallback.
+
+    Prefers ``json_key`` (or ``f"{key}_json"``) when present and valid JSON so
+    nested payloads survive INI/plist/registry QSettings serialization cleanly.
+    """
+    if settings is None or not hasattr(settings, "value"):
+        return {}
+    result: Dict[str, Any] = {}
+    keys_to_try = [key]
+    effective_json_key = json_key if json_key is not None else f"{key}_json"
+    if effective_json_key and effective_json_key != key:
+        keys_to_try.append(effective_json_key)
+
+    for candidate_key in keys_to_try:
+        try:
+            raw = settings.value(candidate_key, None)
+        except Exception:
+            continue
+        if isinstance(raw, dict):
+            result.update(raw)
+        elif isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                result.update(parsed)
+    return result
+
+
+def write_qsettings_json_dict(
+    settings: Any,
+    key: str,
+    payload: Mapping[str, Any],
+    *,
+    json_key: Optional[str] = None,
+) -> bool:
+    """Persist a dictionary to QSettings under both legacy key and JSON mirror."""
+    if settings is None or not hasattr(settings, "setValue"):
+        return False
+    data = dict(payload or {})
+    effective_json_key = json_key if json_key is not None else f"{key}_json"
+    try:
+        settings.setValue(key, data)
+        if effective_json_key and effective_json_key != key:
+            settings.setValue(effective_json_key, json.dumps(data))
+        return True
+    except Exception as exc:
+        logger.warning("Failed to persist JSON setting '%s': %s", key, exc)
+        return False
+
+
 class SettingsManager:
     """
     Centralized settings management for the Annolid application.
@@ -29,26 +106,44 @@ class SettingsManager:
     with validation and type safety.
     """
 
-    def __init__(self, organization: str = "Annolid", application: str = "Annolid"):
+    def __init__(
+        self,
+        organization: str = "Annolid",
+        application: str = "Annolid",
+        *,
+        qt_settings: Optional[QtCore.QSettings] = None,
+    ):
         """
         Initialize the settings manager.
 
         Args:
             organization: Organization name for QSettings
             application: Application name for QSettings
+            qt_settings: Optional existing QSettings instance to wrap
         """
-        self._qt_settings = QtCore.QSettings(organization, application)
+        self._qt_settings = (
+            qt_settings
+            if isinstance(qt_settings, QtCore.QSettings)
+            else QtCore.QSettings(organization, application)
+        )
         self._defaults: Dict[str, Any] = {
             "recentFiles": [],
-            "recentProjects": [],
+            "recentProjects": "[]",
             "window/position": QtCore.QPoint(0, 0),
             "window/size": QtCore.QSize(1600, 900),
+            "ui/theme": "",
             "ui/agent_mode": True,
+            "ui/bot_autostart": True,
             "ui/show_embedding_search": False,
+            "app/auto_save": False,
+            "session/restore_last_worked_file": True,
             "pose/show_edges": True,
             "pose/show_bbox": True,
             "pose/save_bbox": True,
             "timeline/show_dock": False,
+            "zones/display_on_all_frames": True,
+            "large_image_cache/max_entries": 24,
+            "large_image_cache/max_size_gb": 8,
         }
 
     @property
@@ -57,7 +152,7 @@ class SettingsManager:
         return self._qt_settings
 
     def get_setting(
-        self, key: str, default: Any = None, value_type: type = None
+        self, key: str, default: Any = None, value_type: Optional[type] = None
     ) -> Any:
         """
         Get a setting value with optional type conversion.
@@ -74,32 +169,67 @@ class SettingsManager:
             if default is None and key in self._defaults:
                 default = self._defaults[key]
 
+            if value_type is bool:
+                raw = self._qt_settings.value(key, default)
+                return coerce_setting_bool(raw, bool(default))
             if value_type is not None:
                 return self._qt_settings.value(key, default, type=value_type)
-            else:
-                return self._qt_settings.value(key, default)
+            return self._qt_settings.value(key, default)
         except Exception as e:
             logger.warning(f"Failed to get setting '{key}': {e}")
             return default
 
-    def set_setting(self, key: str, value: Any) -> bool:
+    def set_setting(self, key: str, value: Any, *, sync: bool = True) -> bool:
         """
         Set a setting value.
 
         Args:
             key: Setting key
             value: Value to set
+            sync: Flush to backing store immediately
 
         Returns:
             True if successful, False otherwise
         """
         try:
             self._qt_settings.setValue(key, value)
-            self._qt_settings.sync()
+            if sync:
+                self._qt_settings.sync()
             return True
         except Exception as e:
             logger.error(f"Failed to set setting '{key}': {e}")
             return False
+
+    def get_json_dict(
+        self,
+        key: str,
+        default: Optional[Mapping[str, Any]] = None,
+        *,
+        json_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Read a JSON-backed dictionary setting merged over ``default``."""
+        merged: Dict[str, Any] = dict(default or {})
+        merged.update(
+            read_qsettings_json_dict(self._qt_settings, key, json_key=json_key)
+        )
+        return merged
+
+    def set_json_dict(
+        self,
+        key: str,
+        value: Mapping[str, Any],
+        *,
+        json_key: Optional[str] = None,
+        sync: bool = True,
+    ) -> bool:
+        """Persist a JSON-backed dictionary setting."""
+        ok = write_qsettings_json_dict(self._qt_settings, key, value, json_key=json_key)
+        if ok and sync:
+            try:
+                self._qt_settings.sync()
+            except Exception:
+                pass
+        return ok
 
     def has_setting(self, key: str) -> bool:
         """
@@ -220,12 +350,34 @@ class SettingsManager:
         self.set_setting("window/position", position)
         self.set_setting("window/size", size)
 
+    def get_theme(self) -> str:
+        """Get configured UI theme name ('' for system default)."""
+        return str(self.get_setting("ui/theme", "", str) or "").strip().lower()
+
+    def set_theme(self, theme: str) -> bool:
+        """Persist UI theme selection."""
+        cleaned = str(theme or "").strip().lower()
+        if cleaned == "system":
+            cleaned = ""
+        return self.set_setting("ui/theme", cleaned)
+
     def get_ui_settings(self) -> Dict[str, Any]:
         """Get UI-related settings."""
         return {
+            "theme": self.get_theme(),
             "agent_mode": self.get_setting("ui/agent_mode", True, bool),
+            "bot_autostart": self.get_setting("ui/bot_autostart", True, bool),
             "show_embedding_search": self.get_setting(
                 "ui/show_embedding_search", False, bool
+            ),
+        }
+
+    def get_session_settings(self) -> Dict[str, Any]:
+        """Get session and persistence behavior settings."""
+        return {
+            "auto_save": self.get_setting("app/auto_save", False, bool),
+            "restore_last_worked_file": self.get_setting(
+                "session/restore_last_worked_file", True, bool
             ),
         }
 
@@ -245,7 +397,7 @@ class SettingsManager:
 
     @staticmethod
     def _encode_setting_value(value: Any) -> Any:
-        """Encode Qt geometry types into lossless JSON-friendly structures."""
+        """Encode Qt geometry/binary types into lossless JSON-friendly structures."""
         if isinstance(value, QtCore.QPoint):
             return {"__qt_type__": "QPoint", "x": int(value.x()), "y": int(value.y())}
         if isinstance(value, QtCore.QSize):
@@ -254,17 +406,26 @@ class SettingsManager:
                 "width": int(value.width()),
                 "height": int(value.height()),
             }
+        if isinstance(value, QtCore.QByteArray):
+            raw = bytes(value.data())
+            return {
+                "__qt_type__": "QByteArray",
+                "b64": base64.b64encode(raw).decode("ascii"),
+            }
         return value
 
     @staticmethod
     def _decode_setting_value(value: Any) -> Any:
-        """Restore tagged Qt geometry structures produced by ``export_settings``."""
+        """Restore tagged Qt structures produced by ``export_settings``."""
         if isinstance(value, dict):
             qt_type = value.get("__qt_type__")
             if qt_type == "QPoint" and "x" in value and "y" in value:
                 return QtCore.QPoint(int(value["x"]), int(value["y"]))
             if qt_type == "QSize" and "width" in value and "height" in value:
                 return QtCore.QSize(int(value["width"]), int(value["height"]))
+            if qt_type == "QByteArray" and isinstance(value.get("b64"), str):
+                raw = base64.b64decode(value["b64"].encode("ascii"))
+                return QtCore.QByteArray(raw)
         return value
 
     def export_settings(self, file_path: str) -> bool:
@@ -331,9 +492,9 @@ class SettingsManager:
             # Clear all settings
             self._qt_settings.clear()
 
-            # Set defaults
+            # Set defaults in a single batch and sync once.
             for key, value in self._defaults.items():
-                self.set_setting(key, value)
+                self._qt_settings.setValue(key, value)
 
             self._qt_settings.sync()
         except Exception as e:

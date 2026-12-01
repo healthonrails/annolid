@@ -13,6 +13,7 @@ from qtpy import QtWidgets
 import yaml
 from annolid.segmentation.SAM.sam3.prompt_builder import normalize_text_prompt
 from annolid.utils.annotation_compat import shape_to_mask
+from annolid.utils.atomic_io import atomic_write_text
 from annolid.utils.cancellation import InferenceCancelledError, is_stop_requested
 from annolid.utils.logger import logger
 
@@ -541,6 +542,70 @@ class Sam3Manager:
         }
         self._persist_config_defaults(base_config, sam3_updates, agent_updates)
 
+    def apply_runtime_settings(
+        self,
+        sam3_runtime: Dict[str, Any],
+        base_config: Dict[str, Any],
+        *,
+        persist: bool = False,
+    ) -> None:
+        """Apply a SAM3 runtime dict (e.g. from a saved settings profile) to manager & config."""
+        payload = dict(sam3_runtime or {})
+        nested_agent = payload.get("agent")
+        agent_cfg = dict(nested_agent) if isinstance(nested_agent, dict) else {}
+
+        attr_map = (
+            ("score_threshold_detection", "score_threshold_detection"),
+            ("new_det_thresh", "new_det_thresh"),
+            ("propagation_direction", "propagation_direction"),
+            ("max_frame_num_to_track", "max_frame_num_to_track"),
+            ("device", "device_override"),
+            ("sliding_window_size", "sliding_window_size"),
+            ("sliding_window_stride", "sliding_window_stride"),
+            ("compile_model", "compile_model"),
+            ("offload_video_to_cpu", "offload_video_to_cpu"),
+            ("use_explicit_window_reseed", "use_explicit_window_reseed"),
+            ("boundary_mask_match_iou_threshold", "boundary_mask_match_iou_threshold"),
+            ("allow_private_state_mutation", "allow_private_state_mutation"),
+            ("reject_implausible_masks", "reject_implausible_masks"),
+            ("max_num_objects", "max_num_objects"),
+            ("multiplex_count", "multiplex_count"),
+        )
+        for key, attr in attr_map:
+            if key in payload:
+                setattr(self, attr, payload[key])
+        if "compile" in payload and "compile_model" not in payload:
+            self.compile_model = bool(payload["compile"])
+
+        agent_attr_map = (
+            ("agent_det_thresh", "det_thresh", "agent_det_thresh"),
+            ("agent_window_size", "window_size", "agent_window_size"),
+            ("agent_stride", "stride", "agent_stride"),
+            ("agent_output_dir", "output_dir", "agent_output_dir"),
+        )
+        for flat_key, nested_key, attr in agent_attr_map:
+            if flat_key in payload:
+                setattr(self, attr, payload[flat_key])
+            elif nested_key in agent_cfg:
+                setattr(self, attr, agent_cfg[nested_key])
+
+        if isinstance(base_config, dict):
+            sam3_block = base_config.setdefault("sam3", {})
+            sam3_block.update(payload)
+            if agent_cfg:
+                sam3_block.setdefault("agent", {}).update(agent_cfg)
+
+        if persist:
+            sam3_updates = {
+                key: getattr(self, attr) for key, attr in attr_map if key in payload
+            }
+            agent_updates = {
+                nested_key: getattr(self, attr)
+                for flat_key, nested_key, attr in agent_attr_map
+                if flat_key in payload or nested_key in agent_cfg
+            }
+            self._persist_config_defaults(base_config, sam3_updates, agent_updates)
+
     def _persist_config_defaults(
         self, base_config: Dict[str, Any], sam3_updates: dict, agent_updates: dict
     ) -> None:
@@ -573,9 +638,8 @@ class Sam3Manager:
             agent_block.update(agent_updates)
             disk_cfg["sam3"]["agent"] = agent_block
 
-            config_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(config_path, "w", encoding="utf-8") as fh:
-                yaml.safe_dump(disk_cfg, fh, sort_keys=False)
+            serialized = yaml.safe_dump(disk_cfg, sort_keys=False)
+            atomic_write_text(config_path, serialized, encoding="utf-8")
             logger.info("SAM3 defaults saved to %s", config_path)
         except Exception as exc:  # pragma: no cover - best-effort logging
             logger.warning(

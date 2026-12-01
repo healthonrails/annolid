@@ -3,24 +3,35 @@ from __future__ import annotations
 import os
 import shutil
 import threading
-from urllib.parse import urlparse
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from qtpy import QtCore, QtWidgets
 
+from annolid.gui.widgets.llm_agent_runtime_tab import (
+    build_agent_runtime_tab,
+    collect_agent_runtime_settings,
+    persist_agent_config_from_dialog,
+)
 from annolid.gui.widgets.llm_provider_dialogs import (
     AddProviderDialog,
     ProviderProbeDispatcher,
+)
+from annolid.gui.widgets.llm_tts_tab import (
+    apply_tts_settings_to_form,
+    build_tts_tab,
+    collect_tts_form,
+)
+from annolid.gui.widgets.settings_ui_shared import (
+    apply_status_label_tone,
+    create_scrollable_form_tab,
+    fit_dialog_geometry,
+    make_hint_label,
 )
 from annolid.infrastructure.agent_config import (
     load_agent_config as load_config,
     save_agent_config as save_config,
 )
-from annolid.services.agent_update import (
-    get_update_history,
-    resolve_update_runtime_options,
-)
-from annolid.services.chat_runtime import get_chat_default_allowed_read_roots
 from annolid.utils.llm_provider_catalog import (
     extract_ollama_model_names,
     inspect_provider_credential_status,
@@ -28,8 +39,8 @@ from annolid.utils.llm_provider_catalog import (
 )
 from annolid.utils.llm_settings import (
     clear_session_env_vars,
-    detect_openai_codex_auth_state,
     default_settings,
+    detect_openai_codex_auth_state,
     global_env_path,
     load_global_env_vars,
     mark_session_env_var_active,
@@ -40,13 +51,6 @@ from annolid.utils.tts_settings import (
     default_tts_settings,
     load_tts_settings,
     save_tts_settings,
-)
-from annolid.agents.kokoro_tts import (
-    get_available_voices as get_kokoro_voices,
-    get_suggested_languages,
-)
-from annolid.agents.pocket_tts import (
-    get_available_voices as get_pocket_voices,
 )
 
 # Backward-compatible module symbol imported by existing tests.
@@ -76,14 +80,9 @@ _VALID_PROVIDER_KINDS = frozenset(
 
 
 class LLMSettingsDialog(QtWidgets.QDialog):
+    """Dialog for configuring AI model providers, Agent Runtime, and TTS settings."""
+
     boxAuthCompleted = QtCore.Signal(object)
-
-    """
-    Dialog for configuring Large Language Model providers.
-
-    Users can specify API keys, preferred model identifiers, and Ollama host
-    settings without editing environment variables manually.
-    """
 
     def __init__(
         self,
@@ -92,7 +91,6 @@ class LLMSettingsDialog(QtWidgets.QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("AI Model Settings")
-        self.resize(620, 500)
 
         defaults = default_settings()
         self._default_agent_cfg: Dict[str, Any] = dict(defaults.get("agent", {}) or {})
@@ -132,12 +130,16 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         self._probe_dispatcher.probeFinished.connect(self._on_provider_probe_finished)
 
         main_layout = QtWidgets.QVBoxLayout(self)
-        info_label = QtWidgets.QLabel(
+        main_layout.setContentsMargins(14, 14, 14, 14)
+        main_layout.setSpacing(10)
+
+        info_label = make_hint_label(
             "API keys entered here stay in memory for this session unless you opt in "
             "to saving them in ~/.annolid/.env (mode 0600). "
-            "OpenAI Codex uses local OAuth and Codex CLI uses your local executable."
+            "OpenAI Codex uses local OAuth and Codex CLI uses your local executable.",
+            self,
+            font_size_px=12,
         )
-        info_label.setWordWrap(True)
         main_layout.addWidget(info_label)
 
         top_bar = QtWidgets.QHBoxLayout()
@@ -145,7 +147,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         top_bar.setSpacing(8)
         top_bar.addWidget(QtWidgets.QLabel("Active provider:", self))
         self.active_provider_combo = QtWidgets.QComboBox(self)
-        self.active_provider_combo.setMinimumWidth(180)
+        self.active_provider_combo.setMinimumWidth(200)
         self.active_provider_combo.currentIndexChanged.connect(
             self._on_active_provider_combo_changed
         )
@@ -161,11 +163,12 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         self.persist_env_checkbox.setChecked(False)
         main_layout.addWidget(self.persist_env_checkbox, 0, QtCore.Qt.AlignLeft)
 
-        self._tabs = QtWidgets.QTabWidget()
+        self._tabs = QtWidgets.QTabWidget(self)
+        self._tabs.setUsesScrollButtons(True)
         main_layout.addWidget(self._tabs, 1)
 
         self._build_ollama_tab()
-        for provider, spec in self._provider_specs.items():
+        for provider in self._provider_specs:
             if provider == "ollama":
                 continue
             self._build_provider_tab(provider)
@@ -181,11 +184,21 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         )
 
         button_box = QtWidgets.QDialogButtonBox(
-            QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel
+            QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel,
+            parent=self,
         )
         button_box.accepted.connect(self.accept)
         button_box.rejected.connect(self.reject)
         main_layout.addWidget(button_box)
+
+        fit_dialog_geometry(
+            self,
+            default_size=(780, 620),
+            min_size=(640, 520),
+            max_size=(940, 760),
+            width_ratio=0.56,
+            height_ratio=0.78,
+        )
 
     @staticmethod
     def _spec_api_key_envs(spec: Dict[str, Any]) -> List[str]:
@@ -246,6 +259,21 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         if idx >= 0:
             self._tabs.setCurrentIndex(idx)
 
+    def focus_tab(self, tab_name: str) -> None:
+        """Select a provider or utility tab ('agent_runtime', 'tts', or provider id)."""
+        key = str(tab_name or "").strip().lower()
+        if key in {"agent", "agent_runtime", "runtime"}:
+            widget = self._agent_runtime_tab_widget
+        elif key in {"tts", "voice", "speech"}:
+            widget = self._tts_tab_widget
+        else:
+            self._focus_provider_tab(key)
+            return
+        if widget is not None:
+            idx = self._tabs.indexOf(widget)
+            if idx >= 0:
+                self._tabs.setCurrentIndex(idx)
+
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._closing = True
         super().closeEvent(event)
@@ -260,22 +288,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
     def _create_scrollable_form_tab(
         self,
     ) -> tuple[QtWidgets.QScrollArea, QtWidgets.QWidget, QtWidgets.QFormLayout]:
-        content_widget = QtWidgets.QWidget()
-        content_widget.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Maximum
-        )
-        layout = QtWidgets.QFormLayout(content_widget)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(8)
-        layout.setFieldGrowthPolicy(QtWidgets.QFormLayout.AllNonFixedFieldsGrow)
-
-        scroll = QtWidgets.QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
-        scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
-        scroll.setWidget(content_widget)
-        return scroll, content_widget, layout
+        return create_scrollable_form_tab(parent=self)
 
     def _build_ollama_tab(self) -> None:
         tab_widget, _content_widget, layout = self._create_scrollable_form_tab()
@@ -313,9 +326,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         actions_layout.addStretch(1)
         layout.addRow("Connection:", actions_row)
 
-        probe_status = QtWidgets.QLabel("", self)
-        probe_status.setWordWrap(True)
-        probe_status.setStyleSheet("color: #6b7280;")
+        probe_status = make_hint_label("", self, font_size_px=None)
         layout.addRow("", probe_status)
         self._provider_status_labels["ollama"] = probe_status
         self._provider_probe_buttons["ollama"] = [test_button, refresh_button]
@@ -406,9 +417,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
                 .lower()
             )
             t_idx = transport_combo.findData(current_transport)
-            if t_idx < 0:
-                t_idx = 0
-            transport_combo.setCurrentIndex(t_idx)
+            transport_combo.setCurrentIndex(t_idx if t_idx >= 0 else 0)
             layout.addRow("Transport:", transport_combo)
         self._provider_widgets.setdefault(provider, {})["transport_combo"] = (
             transport_combo
@@ -423,7 +432,6 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         layout.addRow("Preferred models:", models_list["container"])
         self._provider_widgets.setdefault(provider, {})["models_list"] = models_list
 
-        # Probe / live model discovery controls (non-blocking background thread).
         probe_row = QtWidgets.QWidget(self)
         probe_layout = QtWidgets.QHBoxLayout(probe_row)
         probe_layout.setContentsMargins(0, 0, 0, 0)
@@ -452,9 +460,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         probe_layout.addStretch(1)
         layout.addRow("Connection:", probe_row)
 
-        probe_status = QtWidgets.QLabel("", self)
-        probe_status.setWordWrap(True)
-        probe_status.setStyleSheet("color: #6b7280;")
+        probe_status = make_hint_label("", self, font_size_px=None)
         layout.addRow("", probe_status)
         self._provider_status_labels[provider] = probe_status
         self._provider_probe_buttons[provider] = probe_buttons
@@ -484,625 +490,14 @@ class LLMSettingsDialog(QtWidgets.QDialog):
             self._tabs.addTab(tab_widget, label)
 
     def _build_tts_tab(self) -> None:
-        tab_widget, _content_widget, layout = self._create_scrollable_form_tab()
-
-        info_label = QtWidgets.QLabel(
-            "Text-to-speech settings are stored in ~/.annolid/tts_settings.json."
-        )
-        info_label.setWordWrap(True)
-        layout.addRow(info_label)
-
-        self.tts_engine_combo = QtWidgets.QComboBox()
-        self.tts_engine_combo.addItem(
-            "Auto (Kokoro → Pocket → Chatterbox → gTTS)", "auto"
-        )
-        self.tts_engine_combo.addItem("Kokoro (local voices)", "kokoro")
-        self.tts_engine_combo.addItem("Pocket (Kyutai)", "pocket")
-        self.tts_engine_combo.addItem("Chatterbox Turbo (voice cloning)", "chatterbox")
-        self.tts_engine_combo.addItem("gTTS (online)", "gtts")
-        current_engine = str(
-            self._tts_settings.get("engine", self._tts_defaults.get("engine", "auto"))
-        ).strip()
-        idx = self.tts_engine_combo.findData(current_engine)
-        if idx >= 0:
-            self.tts_engine_combo.setCurrentIndex(idx)
-        layout.addRow("Engine:", self.tts_engine_combo)
-
-        self.tts_voice_combo = QtWidgets.QComboBox()
-        self.tts_voice_combo.setEditable(True)
-        self.tts_voice_combo.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
-        voices = get_kokoro_voices()
-        if voices:
-            self.tts_voice_combo.addItems(voices)
-        self.tts_voice_combo.setCurrentText(
-            str(self._tts_settings.get("voice", self._tts_defaults["voice"]))
-        )
-        layout.addRow("Kokoro voice:", self.tts_voice_combo)
-
-        self.tts_pocket_voice_combo = QtWidgets.QComboBox()
-        self.tts_pocket_voice_combo.setEditable(True)
-        self.tts_pocket_voice_combo.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
-        pocket_voices = get_pocket_voices()
-        if pocket_voices:
-            self.tts_pocket_voice_combo.addItems(pocket_voices)
-        self.tts_pocket_voice_combo.setCurrentText(
-            str(
-                self._tts_settings.get(
-                    "pocket_voice", self._tts_defaults["pocket_voice"]
-                )
-            )
-        )
-        layout.addRow("Pocket voice:", self.tts_pocket_voice_combo)
-
-        self.tts_pocket_speed_spin = QtWidgets.QDoubleSpinBox()
-        self.tts_pocket_speed_spin.setRange(0.5, 2.0)
-        self.tts_pocket_speed_spin.setSingleStep(0.05)
-        self.tts_pocket_speed_spin.setDecimals(2)
-        self.tts_pocket_speed_spin.setValue(
-            float(
-                self._tts_settings.get(
-                    "pocket_speed", self._tts_defaults["pocket_speed"]
-                )
-            )
-        )
-        layout.addRow("Pocket speed:", self.tts_pocket_speed_spin)
-
-        self.tts_pocket_prompt_edit = QtWidgets.QLineEdit()
-        self.tts_pocket_prompt_edit.setPlaceholderText("Optional voice prompt WAV")
-        self.tts_pocket_prompt_edit.setText(
-            str(self._tts_settings.get("pocket_prompt_path", ""))
-        )
-        pocket_prompt_browse = QtWidgets.QPushButton("Browse…")
-        pocket_prompt_browse.clicked.connect(self._browse_pocket_prompt)
-        pocket_prompt_record = QtWidgets.QPushButton("Record…")
-        pocket_prompt_record.clicked.connect(self._record_pocket_prompt)
-        pocket_prompt_clear = QtWidgets.QPushButton("Clear")
-        pocket_prompt_clear.clicked.connect(self._clear_pocket_prompt)
-        prompt_row = QtWidgets.QWidget()
-        prompt_layout = QtWidgets.QHBoxLayout(prompt_row)
-        prompt_layout.setContentsMargins(0, 0, 0, 0)
-        prompt_layout.addWidget(self.tts_pocket_prompt_edit, 1)
-        prompt_layout.addWidget(pocket_prompt_browse)
-        prompt_layout.addWidget(pocket_prompt_record)
-        prompt_layout.addWidget(pocket_prompt_clear)
-        layout.addRow("Pocket prompt:", prompt_row)
-
-        voice_prompt_row = QtWidgets.QWidget()
-        voice_prompt_layout = QtWidgets.QHBoxLayout(voice_prompt_row)
-        voice_prompt_layout.setContentsMargins(0, 0, 0, 0)
-        self.tts_chatterbox_voice_edit = QtWidgets.QLineEdit()
-        self.tts_chatterbox_voice_edit.setPlaceholderText(
-            "Path to a short voice prompt WAV"
-        )
-        self.tts_chatterbox_voice_edit.setText(
-            str(self._tts_settings.get("chatterbox_voice_path", ""))
-        )
-        browse_button = QtWidgets.QPushButton("Browse…")
-        browse_button.clicked.connect(self._browse_chatterbox_voice_prompt)
-        voice_prompt_layout.addWidget(self.tts_chatterbox_voice_edit, 1)
-        voice_prompt_layout.addWidget(browse_button)
-        layout.addRow("Chatterbox voice:", voice_prompt_row)
-
-        self.tts_chatterbox_dtype_combo = QtWidgets.QComboBox()
-        self.tts_chatterbox_dtype_combo.addItems(["fp32", "fp16", "q8", "q4", "q4f16"])
-        self.tts_chatterbox_dtype_combo.setCurrentText(
-            str(self._tts_settings.get("chatterbox_dtype", "fp32"))
-        )
-        layout.addRow("Chatterbox dtype:", self.tts_chatterbox_dtype_combo)
-
-        self.tts_chatterbox_max_tokens_spin = QtWidgets.QSpinBox()
-        self.tts_chatterbox_max_tokens_spin.setRange(128, 4096)
-        self.tts_chatterbox_max_tokens_spin.setSingleStep(128)
-        self.tts_chatterbox_max_tokens_spin.setValue(
-            int(self._tts_settings.get("chatterbox_max_new_tokens", 1024))
-        )
-        layout.addRow("Chatterbox max tokens:", self.tts_chatterbox_max_tokens_spin)
-
-        self.tts_chatterbox_rep_penalty_spin = QtWidgets.QDoubleSpinBox()
-        self.tts_chatterbox_rep_penalty_spin.setRange(1.0, 3.0)
-        self.tts_chatterbox_rep_penalty_spin.setSingleStep(0.05)
-        self.tts_chatterbox_rep_penalty_spin.setDecimals(2)
-        self.tts_chatterbox_rep_penalty_spin.setValue(
-            float(self._tts_settings.get("chatterbox_repetition_penalty", 1.2))
-        )
-        layout.addRow("Chatterbox repetition:", self.tts_chatterbox_rep_penalty_spin)
-
-        self.tts_chatterbox_watermark_check = QtWidgets.QCheckBox()
-        self.tts_chatterbox_watermark_check.setChecked(
-            bool(self._tts_settings.get("chatterbox_apply_watermark", False))
-        )
-        layout.addRow("Chatterbox watermark:", self.tts_chatterbox_watermark_check)
-
-        self.tts_lang_combo = QtWidgets.QComboBox()
-        self.tts_lang_combo.setEditable(True)
-        self.tts_lang_combo.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
-        languages = get_suggested_languages()
-        if languages:
-            self.tts_lang_combo.addItems(languages)
-        self.tts_lang_combo.setCurrentText(
-            str(self._tts_settings.get("lang", self._tts_defaults["lang"]))
-        )
-        layout.addRow("Language:", self.tts_lang_combo)
-
-        self.tts_speed_spin = QtWidgets.QDoubleSpinBox()
-        self.tts_speed_spin.setRange(0.5, 2.0)
-        self.tts_speed_spin.setSingleStep(0.05)
-        self.tts_speed_spin.setDecimals(2)
-        self.tts_speed_spin.setValue(
-            float(self._tts_settings.get("speed", self._tts_defaults["speed"]))
-        )
-        layout.addRow("Speed:", self.tts_speed_spin)
-
-        tts_actions_row = QtWidgets.QWidget()
-        tts_actions_layout = QtWidgets.QHBoxLayout(tts_actions_row)
-        tts_actions_layout.setContentsMargins(0, 0, 0, 0)
-        self.tts_test_voice_button = QtWidgets.QPushButton("Test Voice")
-        self.tts_test_voice_button.clicked.connect(self._test_tts_voice)
-        self.tts_open_studio_button = QtWidgets.QPushButton("Voice Studio & Profiles…")
-        self.tts_open_studio_button.clicked.connect(self._open_voice_studio_from_dialog)
-        tts_actions_layout.addWidget(self.tts_test_voice_button)
-        tts_actions_layout.addWidget(self.tts_open_studio_button)
-        tts_actions_layout.addStretch(1)
-        layout.addRow("Quick Actions:", tts_actions_row)
-
-        self.tts_status_label = QtWidgets.QLabel("")
-        self.tts_status_label.setWordWrap(True)
-        layout.addRow("", self.tts_status_label)
-
-        self._tts_tab_widget = tab_widget
-        self._tabs.addTab(tab_widget, "Text-to-Speech")
+        build_tts_tab(self)
 
     def _build_agent_runtime_tab(self) -> None:
-        tab_widget, content_widget, layout = self._create_scrollable_form_tab()
-        self._agent_runtime_tab_widget = tab_widget
+        build_agent_runtime_tab(self)
 
-        agent_cfg = dict(self._settings.get("agent") or {})
-        default_agent = dict(self._default_agent_cfg or {})
-
-        note = QtWidgets.QLabel(
-            "Agent runtime timeout controls (seconds). Lower values fail faster."
-        )
-        note.setWordWrap(True)
-        layout.addRow(note)
-
-        self.enable_progress_stream_checkbox = QtWidgets.QCheckBox(
-            "Enable intermediate progress stream", content_widget
-        )
-        self.enable_progress_stream_checkbox.setChecked(
-            bool(agent_cfg.get("enable_progress_stream", True))
-        )
-        layout.addRow(self.enable_progress_stream_checkbox)
-
-        self.browser_first_for_web_checkbox = QtWidgets.QCheckBox(
-            "Prefer MCP browser for web tasks", content_widget
-        )
-        self.browser_first_for_web_checkbox.setChecked(
-            bool(agent_cfg.get("browser_first_for_web", True))
-        )
-        layout.addRow(self.browser_first_for_web_checkbox)
-
-        def _make_spin(
-            value: float,
-            *,
-            minimum: float = 2.0,
-            maximum: float = 300.0,
-            step: float = 1.0,
-            decimals: int = 0,
-        ) -> QtWidgets.QDoubleSpinBox:
-            spin = QtWidgets.QDoubleSpinBox(content_widget)
-            spin.setRange(minimum, maximum)
-            spin.setSingleStep(step)
-            spin.setDecimals(decimals)
-            spin.setValue(float(value))
-            return spin
-
-        self.fast_mode_timeout_spin = _make_spin(
-            agent_cfg.get(
-                "fast_mode_timeout_seconds",
-                default_agent.get("fast_mode_timeout_seconds", 60),
-            ),
-            minimum=10.0,
-            maximum=600.0,
-        )
-        layout.addRow("Fast mode timeout:", self.fast_mode_timeout_spin)
-
-        self.fallback_retry_timeout_spin = _make_spin(
-            agent_cfg.get(
-                "fallback_retry_timeout_seconds",
-                default_agent.get("fallback_retry_timeout_seconds", 20),
-            ),
-            minimum=5.0,
-            maximum=180.0,
-        )
-        layout.addRow("Fallback retry timeout:", self.fallback_retry_timeout_spin)
-
-        self.loop_llm_timeout_spin = _make_spin(
-            agent_cfg.get(
-                "loop_llm_timeout_seconds",
-                default_agent.get("loop_llm_timeout_seconds", 600),
-            ),
-            minimum=5.0,
-            maximum=1800.0,
-        )
-        layout.addRow("Agent loop LLM timeout:", self.loop_llm_timeout_spin)
-
-        self.loop_llm_timeout_no_tools_spin = _make_spin(
-            agent_cfg.get(
-                "loop_llm_timeout_seconds_no_tools",
-                default_agent.get("loop_llm_timeout_seconds_no_tools", 180),
-            ),
-            minimum=5.0,
-            maximum=900.0,
-        )
-        layout.addRow(
-            "Agent loop timeout (no tools):",
-            self.loop_llm_timeout_no_tools_spin,
-        )
-
-        self.loop_tool_timeout_spin = _make_spin(
-            agent_cfg.get(
-                "loop_tool_timeout_seconds",
-                default_agent.get("loop_tool_timeout_seconds", 900),
-            ),
-            minimum=3.0,
-            maximum=3600.0,
-        )
-        layout.addRow("Agent tool timeout:", self.loop_tool_timeout_spin)
-
-        self.ollama_tool_timeout_spin = _make_spin(
-            agent_cfg.get(
-                "ollama_tool_timeout_seconds",
-                default_agent.get("ollama_tool_timeout_seconds", 360),
-            ),
-            minimum=5.0,
-            maximum=1800.0,
-        )
-        layout.addRow("Ollama tool request timeout:", self.ollama_tool_timeout_spin)
-
-        self.ollama_plain_timeout_spin = _make_spin(
-            agent_cfg.get(
-                "ollama_plain_timeout_seconds",
-                default_agent.get("ollama_plain_timeout_seconds", 90),
-            ),
-            minimum=5.0,
-            maximum=900.0,
-        )
-        layout.addRow("Ollama plain request timeout:", self.ollama_plain_timeout_spin)
-
-        self.ollama_plain_recovery_timeout_spin = _make_spin(
-            agent_cfg.get(
-                "ollama_plain_recovery_timeout_seconds",
-                default_agent.get("ollama_plain_recovery_timeout_seconds", 45),
-            ),
-            minimum=3.0,
-            maximum=300.0,
-        )
-        layout.addRow(
-            "Ollama recovery timeout:",
-            self.ollama_plain_recovery_timeout_spin,
-        )
-
-        self.ollama_plain_recovery_nudge_timeout_spin = _make_spin(
-            agent_cfg.get(
-                "ollama_plain_recovery_nudge_timeout_seconds",
-                default_agent.get("ollama_plain_recovery_nudge_timeout_seconds", 20),
-            ),
-            minimum=2.0,
-            maximum=300.0,
-        )
-        layout.addRow(
-            "Ollama recovery nudge timeout:",
-            self.ollama_plain_recovery_nudge_timeout_spin,
-        )
-
-        email_note = QtWidgets.QLabel(
-            "Email polling interval controls background IMAP checks."
-        )
-        email_note.setWordWrap(True)
-        email_note.setStyleSheet("color: #6b7280;")
-        layout.addRow(email_note)
-
-        current_poll = 300
-        try:
-            if self._agent_config is not None:
-                current_poll = int(self._agent_config.tools.email.polling_interval)
-        except Exception:
-            current_poll = 300
-        self.email_poll_interval_spin = QtWidgets.QSpinBox(content_widget)
-        self.email_poll_interval_spin.setRange(10, 3600)
-        self.email_poll_interval_spin.setSingleStep(10)
-        self.email_poll_interval_spin.setValue(max(10, current_poll))
-        self.email_poll_interval_spin.setSuffix(" s")
-        layout.addRow("Email IMAP poll interval:", self.email_poll_interval_spin)
-
-        env_note = QtWidgets.QLabel(
-            "Also exported to ANNOLID_EMAIL_POLL_INTERVAL_SECONDS for runtime override."
-        )
-        env_note.setWordWrap(True)
-        env_note.setStyleSheet("color: #6b7280;")
-        layout.addRow(env_note)
-
-        bot_note = QtWidgets.QLabel(
-            "Bot settings control skill loading and workspace memory retrieval behavior."
-        )
-        bot_note.setWordWrap(True)
-        bot_note.setStyleSheet("color: #6b7280;")
-        layout.addRow(bot_note)
-
-        box_host = "https://account.box.com"
-        box_redirect_uri = self._box_redirect_default
-        box_client_id = ""
-        box_client_secret = ""
-        if self._agent_config is not None:
-            box_cfg = getattr(getattr(self._agent_config, "tools", None), "box", None)
-            if box_cfg is not None:
-                box_host = str(
-                    getattr(box_cfg, "authorize_base_url", box_host) or box_host
-                )
-                box_redirect_uri = str(
-                    getattr(box_cfg, "redirect_uri", "") or self._box_redirect_default
-                )
-                box_client_id = str(getattr(box_cfg, "client_id", "") or "").strip()
-                box_client_secret = str(
-                    getattr(box_cfg, "client_secret", "") or ""
-                ).strip()
-
-        box_note = QtWidgets.QLabel(
-            "Box OAuth can use your tenant host when Box routes users through org "
-            "login or 2FA pages."
-        )
-        box_note.setWordWrap(True)
-        box_note.setStyleSheet("color: #6b7280;")
-        layout.addRow(box_note)
-
-        self.box_authorize_base_url_edit = QtWidgets.QLineEdit(content_widget)
-        self.box_authorize_base_url_edit.setPlaceholderText(
-            "https://my_org_xxx.account.box.com"
-        )
-        self.box_authorize_base_url_edit.setText(box_host)
-        layout.addRow("Box auth host:", self.box_authorize_base_url_edit)
-
-        self.box_client_id_edit = QtWidgets.QLineEdit(content_widget)
-        self.box_client_id_edit.setPlaceholderText("Box OAuth client id")
-        self.box_client_id_edit.setText(box_client_id)
-        layout.addRow("Box client ID:", self.box_client_id_edit)
-
-        self.box_client_secret_edit = QtWidgets.QLineEdit(content_widget)
-        self.box_client_secret_edit.setPlaceholderText("Box OAuth client secret")
-        self.box_client_secret_edit.setEchoMode(QtWidgets.QLineEdit.Password)
-        self.box_client_secret_edit.setText(box_client_secret)
-        layout.addRow("Box client secret:", self.box_client_secret_edit)
-
-        self.box_redirect_uri_edit = QtWidgets.QLineEdit(content_widget)
-        self.box_redirect_uri_edit.setPlaceholderText(self._box_redirect_default)
-        self.box_redirect_uri_edit.setText(box_redirect_uri)
-        box_redirect_row = QtWidgets.QWidget(content_widget)
-        box_redirect_row_layout = QtWidgets.QHBoxLayout(box_redirect_row)
-        box_redirect_row_layout.setContentsMargins(0, 0, 0, 0)
-        box_redirect_row_layout.setSpacing(6)
-        box_redirect_row_layout.addWidget(self.box_redirect_uri_edit, 1)
-        self.box_copy_redirect_button = QtWidgets.QPushButton("Copy", box_redirect_row)
-        self.box_copy_redirect_button.clicked.connect(self._copy_box_redirect_uri)
-        box_redirect_row_layout.addWidget(self.box_copy_redirect_button)
-        layout.addRow("Box redirect URI:", box_redirect_row)
-
-        box_actions = QtWidgets.QWidget(content_widget)
-        box_actions_layout = QtWidgets.QHBoxLayout(box_actions)
-        box_actions_layout.setContentsMargins(0, 0, 0, 0)
-        box_actions_layout.setSpacing(6)
-        self.box_auth_button = QtWidgets.QPushButton("Grant Box Access", box_actions)
-        self.box_auth_button.clicked.connect(self._open_box_auth_url)
-        box_actions_layout.addWidget(self.box_auth_button)
-        box_actions_layout.addStretch(1)
-        layout.addRow("Box auth action:", box_actions)
-
-        skills_watch_default = False
-        memory_mode_default = "semantic_keyword"
-        skills_extra_dirs_default: list[str] = []
-        allowed_read_roots_default: list[str] = []
-        if self._agent_config is not None:
-            skills_cfg = getattr(self._agent_config, "skills", None)
-            skills_load_cfg = getattr(skills_cfg, "load", None)
-            skills_watch_default = bool(getattr(skills_load_cfg, "watch", False))
-            memory_mode_default = str(
-                getattr(
-                    getattr(self._agent_config, "memory", None),
-                    "mode",
-                    "semantic_keyword",
-                )
-                or "semantic_keyword"
-            ).strip()
-            skills_extra_dirs_default = list(
-                getattr(skills_load_cfg, "extra_dirs", []) or []
-            )
-            allowed_read_roots_default = list(
-                getattr(
-                    getattr(self._agent_config, "tools", None),
-                    "allowed_read_roots",
-                    [],
-                )
-                or []
-            )
-
-        self.skills_hot_reload_checkbox = QtWidgets.QCheckBox(
-            "Enable skill hot reload (skills.load.watch)", content_widget
-        )
-        self.skills_hot_reload_checkbox.setChecked(bool(skills_watch_default))
-        layout.addRow(self.skills_hot_reload_checkbox)
-
-        self.memory_mode_combo = QtWidgets.QComboBox(content_widget)
-        self.memory_mode_combo.addItem(
-            "Semantic + keyword fallback", "semantic_keyword"
-        )
-        self.memory_mode_combo.addItem("Keyword only (lexical)", "lexical")
-        mode_index = self.memory_mode_combo.findData(memory_mode_default)
-        if mode_index < 0:
-            mode_index = 0
-        self.memory_mode_combo.setCurrentIndex(mode_index)
-        layout.addRow("Memory mode:", self.memory_mode_combo)
-
-        self.skill_source_locations_edit = QtWidgets.QLineEdit(content_widget)
-        self.skill_source_locations_edit.setPlaceholderText(
-            "Extra skill dirs (colon-separated)"
-        )
-        self.skill_source_locations_edit.setText(
-            os.pathsep.join(skills_extra_dirs_default)
-        )
-        layout.addRow("Skill source locations:", self.skill_source_locations_edit)
-
-        self._default_allowed_bot_roots = list(get_chat_default_allowed_read_roots())
-        defaults_text = (
-            "\n".join(self._default_allowed_bot_roots)
-            if self._default_allowed_bot_roots
-            else "(none detected)"
-        )
-        defaults_label = QtWidgets.QLabel(
-            "Default allowed bot folder(s):\n" + defaults_text
-        )
-        defaults_label.setWordWrap(True)
-        defaults_label.setStyleSheet("color: #6b7280;")
-        layout.addRow(defaults_label)
-
-        allowed_widget = QtWidgets.QWidget(content_widget)
-        allowed_layout = QtWidgets.QVBoxLayout(allowed_widget)
-        allowed_layout.setContentsMargins(0, 0, 0, 0)
-        allowed_layout.setSpacing(6)
-
-        self.allowed_bot_folders_list = QtWidgets.QListWidget(allowed_widget)
-        self.allowed_bot_folders_list.setSelectionMode(
-            QtWidgets.QAbstractItemView.ExtendedSelection
-        )
-        default_roots_set = {str(p) for p in self._default_allowed_bot_roots}
-        seen_custom: set[str] = set()
-        for raw in allowed_read_roots_default:
-            text = str(raw or "").strip()
-            if not text:
-                continue
-            normalized = str(QtCore.QDir(text).absolutePath())
-            if normalized in default_roots_set or normalized in seen_custom:
-                continue
-            seen_custom.add(normalized)
-            self.allowed_bot_folders_list.addItem(normalized)
-        allowed_layout.addWidget(self.allowed_bot_folders_list)
-
-        allowed_actions = QtWidgets.QHBoxLayout()
-        self.allowed_bot_add_button = QtWidgets.QPushButton(
-            "Add Folder", allowed_widget
-        )
-        self.allowed_bot_add_button.clicked.connect(self._add_allowed_bot_folder)
-        self.allowed_bot_remove_button = QtWidgets.QPushButton(
-            "Remove Selected", allowed_widget
-        )
-        self.allowed_bot_remove_button.clicked.connect(
-            self._remove_selected_allowed_bot_folders
-        )
-        allowed_actions.addWidget(self.allowed_bot_add_button)
-        allowed_actions.addWidget(self.allowed_bot_remove_button)
-        allowed_actions.addStretch(1)
-        allowed_layout.addLayout(allowed_actions)
-        layout.addRow("Extra allowed bot folders:", allowed_widget)
-
-        update_channel_default, update_timeout_default, update_require_sig_default = (
-            resolve_update_runtime_options(agent_config=self._agent_config)
-        )
-        update_auto_default = False
-        update_interval_default = 24 * 3600
-        update_jitter_default = 15 * 60
-        if self._agent_config is not None:
-            auto_cfg = getattr(
-                getattr(self._agent_config, "update", None), "auto", None
-            )
-            if auto_cfg is not None:
-                update_auto_default = bool(getattr(auto_cfg, "enabled", False))
-                update_interval_default = int(
-                    getattr(auto_cfg, "interval_seconds", 24 * 3600) or 24 * 3600
-                )
-                update_jitter_default = int(
-                    getattr(auto_cfg, "jitter_seconds", 15 * 60) or 15 * 60
-                )
-
-        last_good = str(
-            (get_update_history(project="annolid", limit=1) or {}).get(
-                "last_known_good_version"
-            )
-            or ""
-        ).strip()
-        update_note_text = (
-            "Update settings control automatic checks and release channel policy."
-        )
-        if last_good:
-            update_note_text += f" Last known-good version for rollback: v{last_good}."
-        update_note = QtWidgets.QLabel(update_note_text)
-        update_note.setWordWrap(True)
-        update_note.setStyleSheet("color: #6b7280;")
-        layout.addRow(update_note)
-
-        self.auto_update_enabled_checkbox = QtWidgets.QCheckBox(
-            "Enable auto-update", content_widget
-        )
-        self.auto_update_enabled_checkbox.setChecked(bool(update_auto_default))
-        layout.addRow(self.auto_update_enabled_checkbox)
-
-        self.auto_update_channel_combo = QtWidgets.QComboBox(content_widget)
-        self.auto_update_channel_combo.addItem("Stable", "stable")
-        self.auto_update_channel_combo.addItem("Beta", "beta")
-        self.auto_update_channel_combo.addItem("Dev", "dev")
-        channel_index = self.auto_update_channel_combo.findData(update_channel_default)
-        if channel_index < 0:
-            channel_index = 0
-        self.auto_update_channel_combo.setCurrentIndex(channel_index)
-        layout.addRow("Update channel:", self.auto_update_channel_combo)
-
-        self.auto_update_interval_spin = QtWidgets.QSpinBox(content_widget)
-        self.auto_update_interval_spin.setRange(300, 7 * 24 * 3600)
-        self.auto_update_interval_spin.setSingleStep(300)
-        self.auto_update_interval_spin.setValue(max(300, int(update_interval_default)))
-        self.auto_update_interval_spin.setSuffix(" s")
-        layout.addRow("Auto-update interval:", self.auto_update_interval_spin)
-
-        self.auto_update_jitter_spin = QtWidgets.QSpinBox(content_widget)
-        self.auto_update_jitter_spin.setRange(0, 3600)
-        self.auto_update_jitter_spin.setSingleStep(60)
-        self.auto_update_jitter_spin.setValue(max(0, int(update_jitter_default)))
-        self.auto_update_jitter_spin.setSuffix(" s")
-        layout.addRow("Auto-update jitter:", self.auto_update_jitter_spin)
-
-        self.auto_update_timeout_spin = QtWidgets.QDoubleSpinBox(content_widget)
-        self.auto_update_timeout_spin.setRange(1.0, 120.0)
-        self.auto_update_timeout_spin.setSingleStep(0.5)
-        self.auto_update_timeout_spin.setDecimals(1)
-        self.auto_update_timeout_spin.setValue(max(1.0, float(update_timeout_default)))
-        self.auto_update_timeout_spin.setSuffix(" s")
-        layout.addRow("Update timeout:", self.auto_update_timeout_spin)
-
-        self.auto_update_require_sig_checkbox = QtWidgets.QCheckBox(
-            "Require signed manifest", content_widget
-        )
-        self.auto_update_require_sig_checkbox.setChecked(
-            bool(update_require_sig_default)
-        )
-        layout.addRow(self.auto_update_require_sig_checkbox)
-
-        update_actions = QtWidgets.QWidget(content_widget)
-        update_actions_layout = QtWidgets.QHBoxLayout(update_actions)
-        update_actions_layout.setContentsMargins(0, 0, 0, 0)
-        update_actions_layout.setSpacing(6)
-        self.update_check_now_button = QtWidgets.QPushButton(
-            "Check now", update_actions
-        )
-        self.update_check_now_button.clicked.connect(self._check_now_update)
-        self.update_run_now_button = QtWidgets.QPushButton("Update now", update_actions)
-        self.update_run_now_button.clicked.connect(self._run_update_now)
-        self.update_rollback_button = QtWidgets.QPushButton("Rollback", update_actions)
-        self.update_rollback_button.clicked.connect(self._rollback_update)
-        update_actions_layout.addWidget(self.update_check_now_button)
-        update_actions_layout.addWidget(self.update_run_now_button)
-        update_actions_layout.addWidget(self.update_rollback_button)
-        update_actions_layout.addStretch(1)
-        layout.addRow("Update actions:", update_actions)
-
-        self._tabs.addTab(tab_widget, "Agent Runtime")
-
+    # ------------------------------------------------------------------ #
+    # Update & TTS tab actions
+    # ------------------------------------------------------------------ #
     def _open_update_dialog(
         self,
         *,
@@ -1157,9 +552,9 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         normalized = str(QtCore.QDir(folder).absolutePath())
         if not normalized:
             return
-        existing = set(self._collect_allowed_bot_folders()) | set(
+        existing = set(self._collect_allowed_bot_folders()) | {
             str(p) for p in getattr(self, "_default_allowed_bot_roots", [])
-        )
+        }
         if normalized in existing:
             return
         self.allowed_bot_folders_list.addItem(normalized)
@@ -1206,30 +601,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
             self.tts_pocket_prompt_edit.setText(path)
 
     def _collect_current_tts_form(self) -> Dict[str, Any]:
-        return {
-            "engine": self.tts_engine_combo.currentData() or "auto",
-            "voice": self.tts_voice_combo.currentText().strip()
-            or self._tts_defaults["voice"],
-            "pocket_voice": self.tts_pocket_voice_combo.currentText().strip()
-            or self._tts_defaults["pocket_voice"],
-            "pocket_speed": float(self.tts_pocket_speed_spin.value()),
-            "pocket_prompt_path": self.tts_pocket_prompt_edit.text().strip(),
-            "lang": self.tts_lang_combo.currentText().strip()
-            or self._tts_defaults["lang"],
-            "speed": float(self.tts_speed_spin.value()),
-            "chatterbox_voice_path": self.tts_chatterbox_voice_edit.text().strip(),
-            "chatterbox_dtype": self.tts_chatterbox_dtype_combo.currentText().strip()
-            or "fp32",
-            "chatterbox_max_new_tokens": int(
-                self.tts_chatterbox_max_tokens_spin.value()
-            ),
-            "chatterbox_repetition_penalty": float(
-                self.tts_chatterbox_rep_penalty_spin.value()
-            ),
-            "chatterbox_apply_watermark": bool(
-                self.tts_chatterbox_watermark_check.isChecked()
-            ),
-        }
+        return collect_tts_form(self)
 
     def _test_tts_voice(self) -> None:
         from annolid.gui.widgets.tts_controls import _VoicePreviewWorker
@@ -1238,6 +610,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         if getattr(self, "_tts_preview_thread", None) is not None:
             return
         self.tts_test_voice_button.setEnabled(False)
+        apply_status_label_tone(self.tts_status_label, "muted", font_size_px=11)
         self.tts_status_label.setText("Synthesizing voice preview…")
         thread = QtCore.QThread(self)
         worker = _VoicePreviewWorker(
@@ -1248,12 +621,22 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         thread.started.connect(worker.run)
 
         def _done(status: str, error: str) -> None:
-            self.tts_test_voice_button.setEnabled(True)
             self._tts_preview_thread = None
             self._tts_preview_worker = None
-            self.tts_status_label.setText(
-                f"Preview failed: {error}" if error else status
-            )
+            if getattr(self, "_closing", False):
+                return
+            try:
+                self.tts_test_voice_button.setEnabled(True)
+                apply_status_label_tone(
+                    self.tts_status_label,
+                    "error" if error else "success",
+                    font_size_px=11,
+                )
+                self.tts_status_label.setText(
+                    f"Preview failed: {error}" if error else status
+                )
+            except RuntimeError:
+                return
 
         worker.finished.connect(_done)
         worker.finished.connect(thread.quit)
@@ -1266,30 +649,17 @@ class LLMSettingsDialog(QtWidgets.QDialog):
     def _open_voice_studio_from_dialog(self) -> None:
         from annolid.gui.widgets.voice_studio_dialog import VoiceStudioDialog
 
-        save_tts_settings(self._collect_current_tts_form())
+        before = load_tts_settings()
         dlg = VoiceStudioDialog(initial_tab="voice", parent=self)
         dlg.exec_()
         refreshed = load_tts_settings()
-        self._tts_settings = refreshed
-        idx = self.tts_engine_combo.findData(
-            str(refreshed.get("engine", "auto")).strip().lower()
-        )
-        if idx >= 0:
-            self.tts_engine_combo.setCurrentIndex(idx)
-        self.tts_voice_combo.setCurrentText(str(refreshed.get("voice", "")))
-        self.tts_pocket_voice_combo.setCurrentText(
-            str(refreshed.get("pocket_voice", ""))
-        )
-        self.tts_pocket_speed_spin.setValue(float(refreshed.get("pocket_speed", 1.0)))
-        self.tts_pocket_prompt_edit.setText(
-            str(refreshed.get("pocket_prompt_path", ""))
-        )
-        self.tts_chatterbox_voice_edit.setText(
-            str(refreshed.get("chatterbox_voice_path", ""))
-        )
-        self.tts_lang_combo.setCurrentText(str(refreshed.get("lang", "")))
-        self.tts_speed_spin.setValue(float(refreshed.get("speed", 1.0)))
+        if refreshed != before:
+            self._tts_settings = refreshed
+            apply_tts_settings_to_form(self, refreshed)
 
+    # ------------------------------------------------------------------ #
+    # Box OAuth actions
+    # ------------------------------------------------------------------ #
     def _copy_box_redirect_uri(self) -> None:
         text = str(self.box_redirect_uri_edit.text() or "").strip()
         if not text:
@@ -1311,6 +681,16 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         client_secret = str(self.box_client_secret_edit.text() or "").strip()
         authorize_base_url = str(self.box_authorize_base_url_edit.text() or "").strip()
         redirect_uri = str(self.box_redirect_uri_edit.text() or "").strip()
+
+        if authorize_base_url:
+            _clean, err = validate_http_endpoint_url(authorize_base_url)
+            if err:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Box OAuth",
+                    f"Box auth host is invalid: {err}",
+                )
+                return
 
         if not client_id:
             QtWidgets.QMessageBox.information(
@@ -1368,7 +748,10 @@ class LLMSettingsDialog(QtWidgets.QDialog):
                 payload = {"ok": False, "error": f"Failed Box OAuth flow: {exc}"}
             if not isinstance(payload, dict):
                 payload = {"ok": False, "error": "Unexpected Box OAuth response."}
-            self.boxAuthCompleted.emit(payload)
+            try:
+                self.boxAuthCompleted.emit(payload)
+            except RuntimeError:
+                return
 
         self._box_auth_thread = threading.Thread(
             target=_run_flow,
@@ -1378,6 +761,8 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         self._box_auth_thread.start()
 
     def _on_box_auth_completed(self, payload: object) -> None:
+        if getattr(self, "_closing", False):
+            return
         data = payload if isinstance(payload, dict) else {}
         self.box_auth_button.setEnabled(True)
         self.box_auth_button.setText("Grant Box Access")
@@ -1400,6 +785,9 @@ class LLMSettingsDialog(QtWidgets.QDialog):
             error = f"{error}\n\n{details}"
         QtWidgets.QMessageBox.warning(self, "Box OAuth", error)
 
+    # ------------------------------------------------------------------ #
+    # Provider management
+    # ------------------------------------------------------------------ #
     def _add_provider_dialog(self) -> None:
         dialog = AddProviderDialog(
             self,
@@ -1459,7 +847,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         self._rebuild_active_provider_combo(selected_provider=next_active)
 
     # ------------------------------------------------------------------ #
-    # Helpers
+    # Credential & Auth helpers
     # ------------------------------------------------------------------ #
     def _add_api_key_controls(
         self,
@@ -1520,9 +908,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         row_layout.addWidget(forget_button, 0)
 
         layout.addRow("API key:", row_widget)
-        status_label = QtWidgets.QLabel("")
-        status_label.setWordWrap(True)
-        status_label.setStyleSheet("color: #6b7280;")
+        status_label = make_hint_label("", self, font_size_px=None)
         layout.addRow("", status_label)
 
         self._api_key_inputs[provider] = key_edit
@@ -1551,9 +937,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         row_layout.setContentsMargins(0, 0, 0, 0)
         row_layout.setSpacing(6)
 
-        status_label = QtWidgets.QLabel(row_widget)
-        status_label.setWordWrap(True)
-        status_label.setStyleSheet("color: #6b7280;")
+        status_label = make_hint_label("", row_widget, font_size_px=None)
         row_layout.addWidget(status_label, 1)
 
         refresh_button = QtWidgets.QToolButton(row_widget)
@@ -1585,10 +969,10 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         ) or "codex"
         resolved = shutil.which(cli_cmd)
         if resolved:
-            label.setStyleSheet("color: #15803d;")
+            apply_status_label_tone(label, "success")
             label.setText(f"Codex CLI found at {resolved}")
         else:
-            label.setStyleSheet("color: #b45309;")
+            apply_status_label_tone(label, "warning")
             label.setText(
                 f"Executable '{cli_cmd}' not found on PATH. Install Codex CLI or set full path."
             )
@@ -1605,9 +989,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         row_layout.setContentsMargins(0, 0, 0, 0)
         row_layout.setSpacing(6)
 
-        status_label = QtWidgets.QLabel(row_widget)
-        status_label.setWordWrap(True)
-        status_label.setStyleSheet("color: #6b7280;")
+        status_label = make_hint_label("", row_widget, font_size_px=None)
         row_layout.addWidget(status_label, 1)
 
         refresh_button = QtWidgets.QToolButton(row_widget)
@@ -1618,14 +1000,15 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         row_layout.addWidget(refresh_button, 0)
 
         layout.addRow("Authentication:", row_widget)
-
-        note_label = QtWidgets.QLabel(
-            "Annolid auto-detects local Codex OAuth credentials and stores only "
-            "non-secret status metadata."
+        layout.addRow(
+            "",
+            make_hint_label(
+                "Annolid auto-detects local Codex OAuth credentials and stores only "
+                "non-secret status metadata.",
+                self,
+                font_size_px=None,
+            ),
         )
-        note_label.setWordWrap(True)
-        note_label.setStyleSheet("color: #6b7280;")
-        layout.addRow("", note_label)
 
         self._provider_widgets.setdefault(provider, {})["auth_status_label"] = (
             status_label
@@ -1633,10 +1016,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         cached_state = dict(provider_cfg.get("auth") or {})
         self._set_openai_codex_auth_status(provider, cached_state)
 
-    def _refresh_openai_codex_auth_status(
-        self,
-        provider: str,
-    ) -> None:
+    def _refresh_openai_codex_auth_status(self, provider: str) -> None:
         state = detect_openai_codex_auth_state()
         provider_payload = self._settings.setdefault(provider, {})
         provider_payload["auth"] = dict(state)
@@ -1652,10 +1032,10 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         if bool(state.get("authenticated")):
             suffix = str(state.get("account_id_suffix") or "").strip()
             detail = f" account …{suffix}" if suffix else ""
-            label.setStyleSheet("color: #15803d;")
+            apply_status_label_tone(label, "success")
             label.setText(f"Local Codex OAuth detected.{detail}")
             return
-        label.setStyleSheet("color: #6b7280;")
+        apply_status_label_tone(label, "muted")
         error = str(state.get("error") or "").strip()
         if error == "oauth_cli_kit_not_installed":
             label.setText(
@@ -1713,9 +1093,6 @@ class LLMSettingsDialog(QtWidgets.QDialog):
     def _resolve_initial_api_key(
         self, provider: str, provider_cfg: Dict[str, Any]
     ) -> str:
-        # Only pre-fill explicit in-memory session overrides; env/dotenv keys stay
-        # external so credential source badges stay accurate and opt-in persistence
-        # never copies unrelated process env vars into ~/.annolid/.env.
         return str(provider_cfg.get("api_key") or "").strip()
 
     def _build_provider_preview_settings(self, provider: str) -> Dict[str, Any]:
@@ -1756,7 +1133,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
             forget_button.setEnabled(bool(status.persisted_in_dotenv))
 
         if not entered and provider in self._cleared_api_key_providers:
-            label.setStyleSheet("color: #b45309;")
+            apply_status_label_tone(label, "warning")
             if status.persisted_in_dotenv:
                 label.setText(
                     "Cleared for this session (saved copy remains in ~/.annolid/.env; "
@@ -1766,10 +1143,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
                 label.setText("API key cleared for this session (click Save to apply).")
             return
 
-        if status.configured:
-            label.setStyleSheet("color: #15803d;")
-        else:
-            label.setStyleSheet("color: #6b7280;")
+        apply_status_label_tone(label, "success" if status.configured else "muted")
         label.setText(status.summary)
 
     @staticmethod
@@ -1778,6 +1152,9 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         if text:
             os.environ[name] = text
 
+    # ------------------------------------------------------------------ #
+    # Model list editor helpers
+    # ------------------------------------------------------------------ #
     def _normalize_models(self, raw_models) -> List[str]:
         if isinstance(raw_models, str):
             raw_models = [raw_models]
@@ -1948,6 +1325,9 @@ class LLMSettingsDialog(QtWidgets.QDialog):
             models_list.insertItem(new_row, item)
             item.setSelected(True)
 
+    # ------------------------------------------------------------------ #
+    # Provider probing
+    # ------------------------------------------------------------------ #
     @QtCore.Slot()
     def _refresh_ollama_models(self) -> None:
         """Query the Ollama server asynchronously for available models."""
@@ -1985,7 +1365,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
             btn.setEnabled(False)
         status_label = self._provider_status_labels.get(provider_key)
         if isinstance(status_label, QtWidgets.QLabel):
-            status_label.setStyleSheet("color: #6b7280;")
+            apply_status_label_tone(status_label, "muted")
             status_label.setText(
                 "Fetching models…" if action_key == "models" else "Testing connection…"
             )
@@ -2055,7 +1435,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
 
         status_label = self._provider_status_labels.get(provider)
         if isinstance(status_label, QtWidgets.QLabel):
-            status_label.setStyleSheet("color: #15803d;" if ok else "color: #dc2626;")
+            apply_status_label_tone(status_label, "success" if ok else "error")
             status_label.setText(message)
 
     def _models_list_widget_for(self, provider: str) -> Optional[QtWidgets.QListWidget]:
@@ -2070,7 +1450,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         return None
 
     # ------------------------------------------------------------------ #
-    # Public API
+    # Public API & Validation
     # ------------------------------------------------------------------ #
     def get_settings(self) -> Dict:
         return self._settings
@@ -2123,6 +1503,21 @@ class LLMSettingsDialog(QtWidgets.QDialog):
                             f"{label} Base URL is invalid: {err}",
                         )
                         return False
+
+        box_edit = getattr(self, "box_authorize_base_url_edit", None)
+        if isinstance(box_edit, QtWidgets.QLineEdit):
+            raw_box_url = box_edit.text().strip()
+            if raw_box_url:
+                _clean, err = validate_http_endpoint_url(raw_box_url)
+                if err:
+                    self.focus_tab("agent_runtime")
+                    box_edit.setFocus()
+                    QtWidgets.QMessageBox.warning(
+                        self,
+                        "Invalid Box Auth Host",
+                        f"Box auth host is invalid: {err}",
+                    )
+                    return False
         return True
 
     def accept(self) -> None:  # type: ignore[override]
@@ -2311,139 +1706,10 @@ class LLMSettingsDialog(QtWidgets.QDialog):
                     models_for_provider[0]
                 ).strip()
 
-        agent_block = dict(updated.get("agent") or {})
-        agent_block["fast_mode_timeout_seconds"] = float(
-            self.fast_mode_timeout_spin.value()
+        updated["agent"] = collect_agent_runtime_settings(
+            self, updated.get("agent") or {}
         )
-        agent_block["fallback_retry_timeout_seconds"] = float(
-            self.fallback_retry_timeout_spin.value()
-        )
-        agent_block["loop_llm_timeout_seconds"] = float(
-            self.loop_llm_timeout_spin.value()
-        )
-        agent_block["loop_llm_timeout_seconds_no_tools"] = float(
-            self.loop_llm_timeout_no_tools_spin.value()
-        )
-        agent_block["loop_tool_timeout_seconds"] = float(
-            self.loop_tool_timeout_spin.value()
-        )
-        agent_block["ollama_tool_timeout_seconds"] = float(
-            self.ollama_tool_timeout_spin.value()
-        )
-        agent_block["ollama_plain_timeout_seconds"] = float(
-            self.ollama_plain_timeout_spin.value()
-        )
-        agent_block["ollama_plain_recovery_timeout_seconds"] = float(
-            self.ollama_plain_recovery_timeout_spin.value()
-        )
-        agent_block["ollama_plain_recovery_nudge_timeout_seconds"] = float(
-            self.ollama_plain_recovery_nudge_timeout_spin.value()
-        )
-        agent_block["enable_progress_stream"] = bool(
-            self.enable_progress_stream_checkbox.isChecked()
-        )
-        agent_block["browser_first_for_web"] = bool(
-            self.browser_first_for_web_checkbox.isChecked()
-        )
-        updated["agent"] = agent_block
-        if self._agent_config is not None:
-            try:
-                poll_seconds = int(self.email_poll_interval_spin.value())
-                self._agent_config.tools.email.polling_interval = max(10, poll_seconds)
-                self._agent_config.tools.box.authorize_base_url = (
-                    self.box_authorize_base_url_edit.text().strip()
-                    or "https://account.box.com"
-                )
-                self._agent_config.tools.box.client_id = (
-                    self.box_client_id_edit.text().strip()
-                )
-                self._agent_config.tools.box.client_secret = (
-                    self.box_client_secret_edit.text().strip()
-                )
-                self._agent_config.tools.box.redirect_uri = (
-                    self.box_redirect_uri_edit.text().strip()
-                )
-                self._agent_config.skills.load.watch = bool(
-                    self.skills_hot_reload_checkbox.isChecked()
-                )
-                raw_extra = str(self.skill_source_locations_edit.text() or "").strip()
-                extra_dirs = [
-                    part.strip() for part in raw_extra.split(os.pathsep) if part.strip()
-                ]
-                self._agent_config.skills.load.extra_dirs = extra_dirs
-                self._agent_config.tools.allowed_read_roots = (
-                    self._collect_allowed_bot_folders()
-                )
-                memory_mode = str(
-                    self.memory_mode_combo.currentData() or "semantic_keyword"
-                ).strip()
-                self._agent_config.memory.mode = (
-                    memory_mode
-                    if memory_mode in {"semantic_keyword", "lexical"}
-                    else "semantic_keyword"
-                )
-                channel = str(
-                    self.auto_update_channel_combo.currentData() or "stable"
-                ).strip()
-                if channel not in {"stable", "beta", "dev"}:
-                    channel = "stable"
-                self._agent_config.update.auto.enabled = bool(
-                    self.auto_update_enabled_checkbox.isChecked()
-                )
-                self._agent_config.update.auto.channel = channel
-                self._agent_config.update.auto.interval_seconds = max(
-                    300, int(self.auto_update_interval_spin.value())
-                )
-                self._agent_config.update.auto.jitter_seconds = max(
-                    0, int(self.auto_update_jitter_spin.value())
-                )
-                self._agent_config.update.auto.timeout_s = max(
-                    1.0, float(self.auto_update_timeout_spin.value())
-                )
-                self._agent_config.update.auto.require_signature = bool(
-                    self.auto_update_require_sig_checkbox.isChecked()
-                )
-                save_config(self._agent_config)
-                os.environ["ANNOLID_EMAIL_POLL_INTERVAL_SECONDS"] = str(
-                    self._agent_config.tools.email.polling_interval
-                )
-                os.environ["ANNOLID_SKILLS_LOAD_WATCH"] = (
-                    "1" if bool(self._agent_config.skills.load.watch) else "0"
-                )
-                os.environ["ANNOLID_SKILLS_EXTRA_DIRS"] = os.pathsep.join(
-                    self._agent_config.skills.load.extra_dirs
-                )
-                os.environ["ANNOLID_MEMORY_RETRIEVAL_PLUGIN"] = (
-                    "lexical"
-                    if str(self._agent_config.memory.mode).strip() == "lexical"
-                    else "workspace_semantic_keyword_v1"
-                )
-                os.environ["ANNOLID_AUTO_UPDATE_ENABLED"] = (
-                    "1" if bool(self._agent_config.update.auto.enabled) else "0"
-                )
-                os.environ["ANNOLID_AUTO_UPDATE_CHANNEL"] = (
-                    self._agent_config.update.auto.channel
-                )
-                os.environ["ANNOLID_AUTO_UPDATE_INTERVAL_SECONDS"] = str(
-                    int(self._agent_config.update.auto.interval_seconds)
-                )
-                os.environ["ANNOLID_AUTO_UPDATE_JITTER_SECONDS"] = str(
-                    int(self._agent_config.update.auto.jitter_seconds)
-                )
-                os.environ["ANNOLID_AUTO_UPDATE_TIMEOUT_S"] = str(
-                    float(self._agent_config.update.auto.timeout_s)
-                )
-                os.environ["ANNOLID_AUTO_UPDATE_REQUIRE_SIGNATURE"] = (
-                    "1"
-                    if bool(self._agent_config.update.auto.require_signature)
-                    else "0"
-                )
-            except Exception as exc:
-                QtWidgets.QMessageBox.warning(
-                    self,
-                    "Could not persist agent runtime settings",
-                    f"Failed to update agent config runtime settings.\n\n{exc}",
-                )
+        persist_agent_config_from_dialog(self, save_fn=save_config)
 
         self._tts_settings = self._collect_current_tts_form()
         save_tts_settings(self._tts_settings)

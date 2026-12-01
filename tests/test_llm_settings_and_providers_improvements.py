@@ -25,6 +25,7 @@ from annolid.gui.widgets.llm_settings_dialog import LLMSettingsDialog
 from annolid.gui.widgets.provider_registry import ProviderRegistry
 from annolid.gui.widgets.provider_runtime_sync import refresh_runtime_llm_settings
 from annolid.utils import llm_settings as llm_settings_module
+from annolid.utils import tts_settings as tts_settings_module
 from annolid.utils.llm_provider_catalog import (
     fetch_provider_models_live,
     find_provider_preset,
@@ -56,6 +57,7 @@ def _ensure_qapp() -> QtWidgets.QApplication:
 
 
 def _isolate_settings_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     settings_dir = tmp_path / ".annolid"
     monkeypatch.setattr(llm_settings_module, "_SETTINGS_DIR", settings_dir)
     monkeypatch.setattr(
@@ -65,6 +67,10 @@ def _isolate_settings_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
         llm_settings_module, "_GLOBAL_DOTENV_FILE", settings_dir / ".env"
     )
     monkeypatch.setattr(llm_settings_module, "_SESSION_CLEARED_ENV_KEYS", set())
+    monkeypatch.setattr(tts_settings_module, "_SETTINGS_DIR", settings_dir)
+    monkeypatch.setattr(
+        tts_settings_module, "_SETTINGS_FILE", settings_dir / "tts_settings.json"
+    )
 
 
 def test_atomic_private_settings_and_dotenv_lifecycle(

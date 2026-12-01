@@ -14,6 +14,10 @@ import imageio
 import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
 
+from annolid.gui.managers.settings_manager import (
+    read_qsettings_json_dict,
+    write_qsettings_json_dict,
+)
 from annolid.gui.qt_threads import configure_worker_thread_stack
 from annolid.gui.workers import FlexibleWorker
 from annolid.gui.widgets.depth_settings_dialog import DepthSettingsDialog
@@ -77,7 +81,7 @@ class DepthManager(QtCore.QObject):
             with contextlib.suppress(Exception):
                 w.canvas.setDepthPreviewOverlay(None)
 
-        depth_cfg = w._config.get("video_depth_anything", {})
+        depth_cfg = self.resolved_depth_config()
         encoder = depth_cfg.get("encoder", "vits")
         input_size = depth_cfg.get("input_size", 518)
         max_res = depth_cfg.get("max_res", 1280)
@@ -175,17 +179,37 @@ class DepthManager(QtCore.QObject):
 
         w.statusBar().showMessage(w.tr("Video Depth Anything running..."), 5000)
 
+    def resolved_depth_config(self) -> Dict[str, object]:
+        """Return merged Video-Depth-Anything settings from QSettings and window config."""
+        merged: Dict[str, object] = {}
+        settings = getattr(self.window, "settings", None)
+        merged.update(read_qsettings_json_dict(settings, "video_depth_anything"))
+        cfg_block = (getattr(self.window, "_config", None) or {}).get(
+            "video_depth_anything", {}
+        )
+        if isinstance(cfg_block, dict):
+            merged.update(cfg_block)
+        return merged
+
     def configure_video_depth_settings(self) -> None:
+        current = self.resolved_depth_config()
         dialog = DepthSettingsDialog(
             parent=self.window,
-            config=self.window._config.get("video_depth_anything", {}),
+            config=current,
         )
         if dialog.exec_() != QtWidgets.QDialog.Accepted:
             return
         values = dialog.values()
         self.window._config.setdefault("video_depth_anything", {}).update(values)
-        if isinstance(self.window.settings, QtCore.QSettings):
-            self.window.settings.setValue("video_depth_anything", values)
+        write_qsettings_json_dict(
+            getattr(self.window, "settings", None),
+            "video_depth_anything",
+            self.window._config["video_depth_anything"],
+        )
+        with contextlib.suppress(Exception):
+            bar = self.window.statusBar()
+            if bar is not None:
+                bar.showMessage(self.window.tr("Depth settings updated."), 2500)
 
     # ------------------------------------------------------------------ overlays and ndjson
     def stop(self, timeout_ms: int = 3000) -> None:

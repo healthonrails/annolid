@@ -156,9 +156,12 @@ class DinoController(QtCore.QObject):
             )
 
     def open_patch_similarity_settings(self) -> None:
+        from annolid.gui.qt_compat import configure_compact_combo
+
         window = self._window
         dialog = QtWidgets.QDialog(window)
         dialog.setWindowTitle(window.tr("Patch Similarity Settings"))
+        dialog.setMinimumWidth(420)
         layout = QtWidgets.QFormLayout(dialog)
 
         model_combo = QtWidgets.QComboBox(dialog)
@@ -167,19 +170,38 @@ class DinoController(QtCore.QObject):
             default_identifier=window.patch_similarity_model,
             editable=True,
         )
+        configure_compact_combo(model_combo, min_chars=22, popup_min_width=400)
 
         alpha_spin = QtWidgets.QDoubleSpinBox(dialog)
         alpha_spin.setRange(0.05, 1.0)
         alpha_spin.setSingleStep(0.05)
-        alpha_spin.setValue(window.patch_similarity_alpha)
+        alpha_spin.setDecimals(2)
+        alpha_spin.setValue(float(window.patch_similarity_alpha))
+        alpha_spin.setToolTip(
+            window.tr("Opacity of the patch similarity heatmap overlay (0.05–1.00).")
+        )
 
-        layout.addRow(window.tr("Model"), model_combo)
-        layout.addRow(window.tr("Overlay opacity"), alpha_spin)
+        layout.addRow(window.tr("Model:"), model_combo)
+        layout.addRow(window.tr("Overlay opacity:"), alpha_spin)
 
         buttons = QtWidgets.QDialogButtonBox(
-            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel,
+            QtWidgets.QDialogButtonBox.RestoreDefaults
+            | QtWidgets.QDialogButtonBox.Ok
+            | QtWidgets.QDialogButtonBox.Cancel,
             parent=dialog,
         )
+        reset_btn = buttons.button(QtWidgets.QDialogButtonBox.RestoreDefaults)
+        if reset_btn is not None:
+            reset_btn.clicked.connect(
+                lambda: (
+                    configure_dino_model_combo(
+                        model_combo,
+                        default_identifier=PATCH_SIMILARITY_DEFAULT_MODEL,
+                        editable=True,
+                    ),
+                    alpha_spin.setValue(0.55),
+                )
+            )
         layout.addRow(buttons)
 
         buttons.accepted.connect(dialog.accept)
@@ -195,14 +217,17 @@ class DinoController(QtCore.QObject):
                 "patch_similarity/alpha", window.patch_similarity_alpha
             )
             window.statusBar().showMessage(
-                window.tr("Patch similarity model updated."),
+                window.tr("Patch similarity preferences updated."),
                 3000,
             )
 
     def open_pca_map_settings(self) -> None:
+        from annolid.gui.qt_compat import configure_compact_combo
+
         window = self._window
         dialog = QtWidgets.QDialog(window)
         dialog.setWindowTitle(window.tr("PCA Feature Map Settings"))
+        dialog.setMinimumWidth(420)
         layout = QtWidgets.QFormLayout(dialog)
 
         model_combo = QtWidgets.QComboBox(dialog)
@@ -211,24 +236,48 @@ class DinoController(QtCore.QObject):
             default_identifier=window.pca_map_model,
             editable=True,
         )
+        configure_compact_combo(model_combo, min_chars=22, popup_min_width=400)
 
         alpha_spin = QtWidgets.QDoubleSpinBox(dialog)
         alpha_spin.setRange(0.05, 1.0)
         alpha_spin.setSingleStep(0.05)
-        alpha_spin.setValue(window.pca_map_alpha)
+        alpha_spin.setDecimals(2)
+        alpha_spin.setValue(float(window.pca_map_alpha))
+        alpha_spin.setToolTip(
+            window.tr("Opacity of the PCA feature map overlay (0.05–1.00).")
+        )
 
         cluster_spin = QtWidgets.QSpinBox(dialog)
-        cluster_spin.setRange(0, 12)
-        cluster_spin.setValue(window.pca_map_clusters)
+        cluster_spin.setRange(0, 32)
+        cluster_spin.setSpecialValueText(window.tr("Continuous PCA (0)"))
+        cluster_spin.setValue(max(0, int(getattr(window, "pca_map_clusters", 0))))
+        cluster_spin.setToolTip(
+            window.tr("0 = continuous RGB PCA coloring; >0 = k-means cluster count.")
+        )
 
-        layout.addRow(window.tr("Model"), model_combo)
-        layout.addRow(window.tr("Overlay opacity"), alpha_spin)
-        layout.addRow(window.tr("Clusters"), cluster_spin)
+        layout.addRow(window.tr("Model:"), model_combo)
+        layout.addRow(window.tr("Overlay opacity:"), alpha_spin)
+        layout.addRow(window.tr("Cluster count:"), cluster_spin)
 
         buttons = QtWidgets.QDialogButtonBox(
-            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel,
+            QtWidgets.QDialogButtonBox.RestoreDefaults
+            | QtWidgets.QDialogButtonBox.Ok
+            | QtWidgets.QDialogButtonBox.Cancel,
             parent=dialog,
         )
+        reset_btn = buttons.button(QtWidgets.QDialogButtonBox.RestoreDefaults)
+        if reset_btn is not None:
+            reset_btn.clicked.connect(
+                lambda: (
+                    configure_dino_model_combo(
+                        model_combo,
+                        default_identifier=PATCH_SIMILARITY_DEFAULT_MODEL,
+                        editable=True,
+                    ),
+                    alpha_spin.setValue(0.65),
+                    cluster_spin.setValue(0),
+                )
+            )
         layout.addRow(buttons)
 
         buttons.accepted.connect(dialog.accept)
@@ -242,9 +291,12 @@ class DinoController(QtCore.QObject):
             window.settings.setValue("pca_map/alpha", window.pca_map_alpha)
             window.settings.setValue("pca_map/clusters", window.pca_map_clusters)
             window.statusBar().showMessage(
-                window.tr("PCA settings updated."),
+                window.tr("PCA feature map preferences updated."),
                 3000,
             )
+            pca_action = getattr(window, "pca_map_action", None)
+            if pca_action is not None and pca_action.isChecked():
+                self.request_pca_map()
 
     # ------------------------------------------------------------------ #
     # PCA map public API

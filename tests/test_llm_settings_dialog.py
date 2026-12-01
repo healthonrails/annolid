@@ -1,9 +1,29 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from annolid.gui.widgets.llm_settings_dialog import _extract_ollama_model_names
+from annolid.utils import llm_settings as llm_settings_module
+from annolid.utils import tts_settings as tts_settings_module
 from qtpy import QtWidgets
 
 from annolid.gui.widgets.llm_settings_dialog import LLMSettingsDialog
+
+
+def _isolate_home(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    settings_dir = tmp_path / ".annolid"
+    monkeypatch.setattr(llm_settings_module, "_SETTINGS_DIR", settings_dir)
+    monkeypatch.setattr(
+        llm_settings_module, "_SETTINGS_FILE", settings_dir / "llm_settings.json"
+    )
+    monkeypatch.setattr(
+        llm_settings_module, "_GLOBAL_DOTENV_FILE", settings_dir / ".env"
+    )
+    monkeypatch.setattr(tts_settings_module, "_SETTINGS_DIR", settings_dir)
+    monkeypatch.setattr(
+        tts_settings_module, "_SETTINGS_FILE", settings_dir / "tts_settings.json"
+    )
 
 
 def test_extract_ollama_model_names_from_dict_response() -> None:
@@ -32,7 +52,10 @@ def test_extract_ollama_model_names_from_object_response() -> None:
     assert _extract_ollama_model_names(_Response()) == ["qwen3:14b", "gemma3"]
 
 
-def test_llm_settings_dialog_constructs_without_runtime_tab_name_error() -> None:
+def test_llm_settings_dialog_constructs_without_runtime_tab_name_error(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _isolate_home(monkeypatch, tmp_path)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     _ = app
     dialog = LLMSettingsDialog(
@@ -51,8 +74,9 @@ def test_llm_settings_dialog_constructs_without_runtime_tab_name_error() -> None
 
 
 def test_llm_settings_dialog_openai_codex_uses_auth_status_not_api_key(
-    monkeypatch,
+    monkeypatch, tmp_path: Path
 ) -> None:
+    _isolate_home(monkeypatch, tmp_path)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     _ = app
 

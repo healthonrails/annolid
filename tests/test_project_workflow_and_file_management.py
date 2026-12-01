@@ -849,9 +849,10 @@ def test_audit_project_annotations_excludes_metadata_and_detects_ndjson(
 
 
 def test_file_audit_dialog_project_hub_wizard_and_dashboard_edge_cases(
-    qapp, tmp_path: Path
+    qapp, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     del qapp
+    monkeypatch.setenv("HOME", str(tmp_path))
     host = _ProjectHostWindow(tmp_path / "audit_host.ini")
     try:
         svc = ProjectService()

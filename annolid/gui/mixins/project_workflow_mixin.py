@@ -543,6 +543,11 @@ class ProjectWorkflowMixin:
         self, *, prune_missing: bool = True
     ) -> List[Dict[str, str]]:
         """Return persisted recent projects as normalized dicts."""
+        manager = getattr(self, "settings_manager", None)
+        if manager is not None and callable(
+            getattr(manager, "get_recent_projects", None)
+        ):
+            return manager.get_recent_projects(prune_missing=prune_missing)
         settings = getattr(self, "settings", None)
         if settings is None:
             return []
@@ -579,6 +584,12 @@ class ProjectWorkflowMixin:
         ]
 
     def _record_recent_project(self, project_path: Path | str, name: str = "") -> None:
+        manager = getattr(self, "settings_manager", None)
+        if manager is not None and callable(
+            getattr(manager, "add_recent_project", None)
+        ):
+            manager.add_recent_project(str(project_path), name=name)
+            return
         settings = getattr(self, "settings", None)
         if settings is None:
             return
@@ -597,13 +608,20 @@ class ProjectWorkflowMixin:
         """Clear both recent projects and recent files from memory and QSettings."""
         if hasattr(self, "recentFiles"):
             self.recentFiles = []
-        settings = getattr(self, "settings", None)
-        if settings is not None:
-            try:
-                settings.setValue("recentFiles", [])
-                settings.setValue("recentProjects", "[]")
-            except Exception:
-                pass
+        manager = getattr(self, "settings_manager", None)
+        if manager is not None:
+            if callable(getattr(manager, "clear_recent_files", None)):
+                manager.clear_recent_files()
+            if callable(getattr(manager, "clear_recent_projects", None)):
+                manager.clear_recent_projects()
+        else:
+            settings = getattr(self, "settings", None)
+            if settings is not None:
+                try:
+                    settings.setValue("recentFiles", [])
+                    settings.setValue("recentProjects", "[]")
+                except Exception:
+                    pass
         hub = getattr(self, "_project_hub_dialog", None)
         if hub is not None:
             try:

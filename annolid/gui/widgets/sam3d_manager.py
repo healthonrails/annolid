@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import functools
-import json
 import contextlib
 import os
 import re
@@ -11,6 +10,10 @@ from typing import Optional
 
 from qtpy import QtCore, QtWidgets
 
+from annolid.gui.managers.settings_manager import (
+    read_qsettings_json_dict,
+    write_qsettings_json_dict,
+)
 from annolid.gui.qt_threads import configure_worker_thread_stack
 from annolid.gui.workers import FlexibleWorker
 from annolid.gui.widgets.sam3d_settings_dialog import Sam3DSettingsDialog
@@ -39,27 +42,26 @@ class Sam3DManager(QtCore.QObject):
         self._sam3d_worker_thread: Optional[QtCore.QThread] = None
 
     # ------------------------------------------------------------------ settings
-    def _sam3d_client_config(self) -> sam3d_client.Sam3DClientConfig:
-        cfg_block = {}
+    def resolved_sam3d_config(self) -> dict:
+        """Return merged SAM 3D settings from QSettings (sam3d + sam3d_json) and window config."""
+        cfg_block: dict = {}
         try:
-            cfg_block = dict((self.window._config or {}).get("sam3d", {}) or {})
-        except Exception:
-            cfg_block = {}
-        try:
-            persisted = (
-                self.window.settings.value("sam3d")
-                if hasattr(self.window, "settings")
-                else None
+            persisted = read_qsettings_json_dict(
+                getattr(self.window, "settings", None), "sam3d"
             )
-            if isinstance(persisted, str):
-                try:
-                    persisted = json.loads(persisted)
-                except Exception:
-                    persisted = None
-            if isinstance(persisted, dict):
-                cfg_block.update(persisted)
+            cfg_block.update(persisted)
         except Exception:
             pass
+        try:
+            in_mem = (getattr(self.window, "_config", None) or {}).get("sam3d", {})
+            if isinstance(in_mem, dict):
+                cfg_block.update(in_mem)
+        except Exception:
+            pass
+        return cfg_block
+
+    def _sam3d_client_config(self) -> sam3d_client.Sam3DClientConfig:
+        cfg_block = self.resolved_sam3d_config()
         repo_path = cfg_block.get("repo_path") or os.environ.get(
             "SAM3D_HOME", "sam-3d-objects"
         )
@@ -78,18 +80,21 @@ class Sam3DManager(QtCore.QObject):
     def configure_sam3d_settings(self) -> None:
         dialog = Sam3DSettingsDialog(
             parent=self.window,
-            config=(self.window._config or {}).get("sam3d", {}),
+            config=self.resolved_sam3d_config(),
         )
         if dialog.exec_() != QtWidgets.QDialog.Accepted:
             return
         values = dialog.values()
         self.window._config.setdefault("sam3d", {}).update(values)
-        if isinstance(self.window.settings, QtCore.QSettings):
-            self.window.settings.setValue("sam3d", values)
-            try:
-                self.window.settings.setValue("sam3d_json", json.dumps(values))
-            except Exception:
-                pass
+        write_qsettings_json_dict(
+            getattr(self.window, "settings", None),
+            "sam3d",
+            self.window._config["sam3d"],
+        )
+        with contextlib.suppress(Exception):
+            bar = self.window.statusBar()
+            if bar is not None:
+                bar.showMessage(self.window.tr("SAM 3D settings updated."), 2500)
 
     # ------------------------------------------------------------------ main action
     def run_sam3d_reconstruction(self) -> None:
@@ -164,9 +169,7 @@ class Sam3DManager(QtCore.QObject):
             return
 
         video_path = Path(w.video_file)
-        out_dir_cfg = (
-            (self.window._config or {}).get("sam3d", {}).get("output_dir", None)
-        )
+        out_dir_cfg = self.resolved_sam3d_config().get("output_dir") or None
         output_dir = (
             Path(out_dir_cfg).expanduser()
             if out_dir_cfg

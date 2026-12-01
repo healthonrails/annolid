@@ -758,8 +758,24 @@ def test_execution_paths_use_layer_imports() -> None:
         repo_root / "annolid" / "gui" / "widgets" / "llm_settings_dialog.py"
     ).read_text(encoding="utf-8")
     assert "from annolid.infrastructure.agent_config import (" in llm_settings_dialog
-    assert "from annolid.services.agent_update import (" in llm_settings_dialog
     assert "from annolid.core.agent" not in llm_settings_dialog
+
+    llm_agent_runtime_tab = (
+        repo_root / "annolid" / "gui" / "widgets" / "llm_agent_runtime_tab.py"
+    ).read_text(encoding="utf-8")
+    assert "from annolid.services.agent_update import (" in llm_agent_runtime_tab
+    assert "from annolid.services.chat_runtime import " in llm_agent_runtime_tab
+    assert "from annolid.core.agent" not in llm_agent_runtime_tab
+
+    for settings_module in (
+        "llm_tts_tab.py",
+        "preferences_dialog.py",
+        "settings_ui_shared.py",
+    ):
+        module_source = (
+            repo_root / "annolid" / "gui" / "widgets" / settings_module
+        ).read_text(encoding="utf-8")
+        assert "from annolid.core.agent" not in module_source
 
     web_viewer = (
         repo_root / "annolid" / "gui" / "widgets" / "web_viewer.py"

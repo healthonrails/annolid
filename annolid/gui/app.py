@@ -90,7 +90,7 @@ from annolid.gui.managers import SettingsManager
 from annolid.gui.mixins import (
     AnnolidWindowMixinBundle,
 )
-from annolid.gui.theme import apply_modern_theme, apply_light_theme, apply_dark_theme
+from annolid.gui.theme import apply_theme
 from annolid.version import __version__
 
 
@@ -879,13 +879,8 @@ def main(argv=None, *, config=None):
     try:
         settings = QtCore.QSettings("Annolid", "Annolid")
         theme_choice = str(settings.value("ui/theme", "") or "")
-        if theme_choice == "modern":
-            apply_modern_theme(app)
-        elif theme_choice == "dark":
-            apply_dark_theme(app)
-        elif theme_choice == "light":
-            apply_light_theme(app)
-        # If theme_choice is empty or unknown, do not apply any custom theme.
+        if theme_choice:
+            apply_theme(app, theme_choice, refresh=False)
     except Exception:
         pass
 

@@ -130,3 +130,13 @@ class WorkspaceMemoryAdapter:
                 continue
             profiles.append(profile)
         return profiles
+
+    def delete_settings_profile(self, profile_id: str) -> bool:
+        """Delete a stored settings profile by its memory record ID."""
+        cleaned_id = str(profile_id or "").strip()
+        if not cleaned_id:
+            return False
+        service = get_memory_service()
+        if not service or not callable(getattr(service, "delete_memory", None)):
+            return False
+        return bool(service.delete_memory(cleaned_id))

@@ -397,3 +397,182 @@ class SettingsTimelineMixin:
             self.settings.setValue("pose/save_bbox", self._save_pose_bbox)
         except Exception:
             pass
+
+    def apply_ui_theme(self, theme_name: str, *, persist: bool = True) -> str:
+        """Apply and optionally persist a UI theme, keeping theme menu checkmarks synced."""
+        from annolid.gui.theme import apply_theme, normalize_theme_name
+
+        normalized = normalize_theme_name(theme_name)
+        if persist:
+            manager = getattr(self, "settings_manager", None)
+            if manager is not None and callable(getattr(manager, "set_theme", None)):
+                manager.set_theme(normalized)
+            else:
+                try:
+                    self.settings.setValue("ui/theme", normalized)
+                    self.settings.sync()
+                except Exception:
+                    pass
+        try:
+            app = QtWidgets.QApplication.instance()
+            apply_theme(app, normalized, refresh=True)
+        except Exception:
+            pass
+
+        theme_actions = getattr(self, "_theme_actions", None)
+        if isinstance(theme_actions, dict):
+            for key, action in theme_actions.items():
+                if isinstance(action, QtWidgets.QAction):
+                    with QtCore.QSignalBlocker(action):
+                        action.setChecked(key == normalized)
+        return normalized
+
+    def open_ai_model_settings(
+        self, _checked: bool = False, *, initial_tab: Optional[str] = None
+    ) -> bool:
+        """Open AI Model & Agent Settings from the main window and sync active LLM panels."""
+        _ = _checked
+        from annolid.gui.widgets.llm_settings_dialog import LLMSettingsDialog
+        from annolid.gui.widgets.provider_runtime_sync import (
+            refresh_runtime_llm_settings,
+        )
+        from annolid.utils.llm_settings import load_llm_settings, save_llm_settings
+
+        current = load_llm_settings()
+        dialog = LLMSettingsDialog(self, settings=dict(current))
+        if initial_tab:
+            dialog.focus_tab(initial_tab)
+        if dialog.exec_() != QtWidgets.QDialog.Accepted:
+            return False
+
+        updated = dialog.get_settings()
+        save_llm_settings(updated)
+
+        # Notify any live AI Chat or Caption widgets so their provider/model selectors refresh.
+        ai_mgr = getattr(self, "ai_chat_manager", None)
+        chat_widget = getattr(ai_mgr, "ai_chat_widget", None) or getattr(
+            self, "ai_chat_widget", None
+        )
+        if chat_widget is not None:
+            refresh_runtime_llm_settings(
+                chat_widget,
+                after_refresh=getattr(chat_widget, "_refresh_header_chips", None),
+            )
+        caption_widget = getattr(self, "caption_widget", None)
+        if caption_widget is not None:
+            refresh_runtime_llm_settings(caption_widget)
+
+        bar = self.statusBar() if hasattr(self, "statusBar") else None
+        if bar is not None:
+            bar.showMessage(self.tr("AI Model & Agent settings updated."), 3000)
+        return True
+
+    def open_preferences_dialog(
+        self, _checked: bool = False, *, initial_section: str = "general"
+    ) -> bool:
+        """Open the unified Annolid Preferences dialog."""
+        _ = _checked
+        from annolid.gui.widgets.preferences_dialog import PreferencesDialog
+
+        dialog = PreferencesDialog(self, parent=self, initial_section=initial_section)
+        return dialog.exec_() == QtWidgets.QDialog.Accepted
+
+    def open_settings_profile_manager(
+        self, _checked: bool = False, *, initial_workflow: Optional[str] = None
+    ) -> None:
+        """Open the Settings Profiles browser and manager dialog."""
+        _ = _checked
+        from annolid.gui.widgets.settings_profile_flow import (
+            SettingsProfileManagerDialog,
+        )
+
+        dialog = SettingsProfileManagerDialog(
+            self, parent=self, initial_workflow=initial_workflow
+        )
+        dialog.exec_()
+
+    def _sync_window_from_settings(self) -> None:
+        """Re-apply live UI state from persisted QSettings after Import or Reset."""
+        from annolid.gui.managers.settings_manager import coerce_setting_bool
+
+        settings = getattr(self, "settings", None)
+        if settings is None:
+            return
+
+        theme = str(settings.value("ui/theme", "") or "")
+        self.apply_ui_theme(theme, persist=False)
+
+        agent_on = coerce_setting_bool(settings.value("ui/agent_mode", True), True)
+        self._agent_mode_enabled = agent_on
+        self._apply_agent_mode(agent_on)
+
+        embed_on = coerce_setting_bool(
+            settings.value("ui/show_embedding_search", False), False
+        )
+        self.toggle_embedding_search(embed_on)
+
+        pose_edges = coerce_setting_bool(settings.value("pose/show_edges", True), True)
+        self.toggle_pose_edges_display(pose_edges)
+        pose_bbox = coerce_setting_bool(settings.value("pose/show_bbox", True), True)
+        self.toggle_pose_bbox_display(pose_bbox)
+        pose_save = coerce_setting_bool(settings.value("pose/save_bbox", True), True)
+        self.toggle_pose_bbox_saving(pose_save)
+
+        auto_save = coerce_setting_bool(settings.value("app/auto_save", False), False)
+        cfg = getattr(self, "_config", None)
+        if isinstance(cfg, dict):
+            cfg["auto_save"] = auto_save
+        save_auto_act = getattr(getattr(self, "actions", None), "saveAuto", None)
+        if isinstance(save_auto_act, QtWidgets.QAction):
+            with QtCore.QSignalBlocker(save_auto_act):
+                save_auto_act.setChecked(auto_save)
+        on_auto_save = getattr(self, "_on_auto_save_toggled", None)
+        if callable(on_auto_save):
+            try:
+                on_auto_save(auto_save)
+            except Exception:
+                pass
+
+        zones_all = coerce_setting_bool(
+            settings.value("zones/display_on_all_frames", True), True
+        )
+        self._display_zones_on_all_frames = zones_all
+        zones_act = getattr(
+            getattr(self, "actions", None), "displayZonesAllFrames", None
+        )
+        if isinstance(zones_act, QtWidgets.QAction):
+            with QtCore.QSignalBlocker(zones_act):
+                zones_act.setChecked(zones_all)
+
+        set_cache = getattr(self, "setLargeImageCachePolicy", None)
+        if callable(set_cache):
+            try:
+                raw_entries = settings.value("large_image_cache/max_entries", 24)
+                raw_size_gb = settings.value("large_image_cache/max_size_gb", 8)
+                set_cache(
+                    max_entries=max(
+                        1, int(raw_entries if raw_entries is not None else 24)
+                    ),
+                    max_size_gb=max(
+                        1, int(raw_size_gb if raw_size_gb is not None else 8)
+                    ),
+                )
+            except Exception:
+                pass
+
+        menu_ctrl = getattr(self, "menu_controller", None)
+        actions_map = getattr(menu_ctrl, "_actions", None)
+        if isinstance(actions_map, dict):
+            for key, value in (
+                ("toggle_agent_mode", agent_on),
+                ("toggle_embedding_search", embed_on),
+                ("toggle_pose_edges", pose_edges),
+                ("toggle_pose_bbox_display", pose_bbox),
+                ("toggle_pose_bbox_save", pose_save),
+            ):
+                act = actions_map.get(key)
+                if isinstance(act, QtWidgets.QAction) and act.isCheckable():
+                    with QtCore.QSignalBlocker(act):
+                        act.setChecked(bool(value))
+
+        self._apply_timeline_dock_visibility(video_open=self._timeline_video_open())

@@ -27,10 +27,10 @@ def get_auto_update_state_path(base_dir: Optional[Path] = None) -> Path:
 def load_update_history(
     *, base_dir: Optional[Path] = None, limit: int = 10
 ) -> List[Dict[str, Any]]:
-    path = get_update_history_path(base_dir)
-    if not path.exists():
-        return []
     try:
+        path = get_update_history_path(base_dir)
+        if not path.exists():
+            return []
         raw = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return []
@@ -96,10 +96,10 @@ def last_known_good_version(
 
 
 def load_auto_update_state(*, base_dir: Optional[Path] = None) -> Dict[str, Any]:
-    path = get_auto_update_state_path(base_dir)
-    if not path.exists():
-        return {}
     try:
+        path = get_auto_update_state_path(base_dir)
+        if not path.exists():
+            return {}
         raw = json.loads(path.read_text(encoding="utf-8"))
         return dict(raw) if isinstance(raw, dict) else {}
     except Exception:

@@ -163,13 +163,14 @@ def test_save_current_profile_for_patch_similarity(monkeypatch, tmp_path) -> Non
             saved["profile"] = profile
             return "mem-123"
 
-    responses = iter(
-        [("Patch Preset", True), ("vision,quick", True), ("for test", True)]
-    )
     monkeypatch.setattr(
-        QtWidgets.QInputDialog,
-        "getText",
-        lambda *args, **kwargs: next(responses),
+        spf,
+        "_prompt_save_profile_details",
+        lambda _window, _panel_label, _payload: (
+            "Patch Preset",
+            ["vision", "quick"],
+            "for test",
+        ),
     )
     monkeypatch.setattr(spf, "_workspace_adapter", lambda _window: _Adapter())
 
@@ -180,6 +181,8 @@ def test_save_current_profile_for_patch_similarity(monkeypatch, tmp_path) -> Non
     profile = saved["profile"]
     assert profile.name == "Patch Preset"
     assert profile.workflow == "patch_similarity"
+    assert profile.tags == ["vision", "quick"]
+    assert profile.context == "for test"
     assert profile.settings["model"] == "dinov2_vits14"
     assert abs(float(profile.settings["alpha"]) - 0.72) < 1e-6
 

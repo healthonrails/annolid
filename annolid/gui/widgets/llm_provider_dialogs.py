@@ -6,6 +6,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from qtpy import QtCore, QtWidgets
 
+from annolid.gui.widgets.settings_ui_shared import apply_status_label_tone
 from annolid.utils.llm_provider_catalog import (
     ProviderPreset,
     fetch_provider_models_live,
@@ -152,7 +153,7 @@ class AddProviderDialog(QtWidgets.QDialog):
 
         self.description_label = QtWidgets.QLabel("", self)
         self.description_label.setWordWrap(True)
-        self.description_label.setStyleSheet("color: #6b7280;")
+        apply_status_label_tone(self.description_label, "muted", font_size_px=11)
         form.addRow("", self.description_label)
 
         self.provider_id_edit = QtWidgets.QLineEdit(self)
@@ -185,7 +186,7 @@ class AddProviderDialog(QtWidgets.QDialog):
 
         self.error_label = QtWidgets.QLabel("", self)
         self.error_label.setWordWrap(True)
-        self.error_label.setStyleSheet("color: #dc2626;")
+        apply_status_label_tone(self.error_label, "error", font_size_px=11)
         self.error_label.setVisible(False)
 
         root.addLayout(form)

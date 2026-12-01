@@ -186,7 +186,16 @@ def load_config(config_path: Path | None = None) -> AgentConfig:
     path = (
         Path(config_path).expanduser() if config_path is not None else get_config_path()
     )
-    if not path.exists():
+    try:
+        exists = path.exists()
+    except OSError as exc:
+        logger.warning(
+            "Unable to stat agent config at %s (%s); falling back to defaults.",
+            path,
+            exc,
+        )
+        return AgentConfig()
+    if not exists:
         cfg = AgentConfig()
         try:
             save_config(cfg, path)
