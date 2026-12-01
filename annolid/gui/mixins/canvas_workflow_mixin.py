@@ -177,25 +177,28 @@ class CanvasWorkflowMixin:
         ) and bool(getattr(self, "video_file", None))
         if should_defer_enrichment:
             setattr(self, "_defer_first_frame_enrichment", False)
-            if self._should_defer_cold_store_enrichment(
+        if bool(getattr(self, "video_file", None)) and (
+            self._should_defer_cold_store_enrichment(
                 frame_number=int(frame_number),
                 filename=filename,
-            ):
-                setattr(
-                    self,
-                    "_pending_initial_store_enrichment",
-                    (int(frame_number), str(filename), qimage),
-                )
-                self._schedule_cold_store_enrichment_fallback(
-                    frame_number=int(frame_number),
-                    filename=str(filename),
-                )
-                logger.info(
-                    "Frame %s painted in %.1fms; deferring cold annotation-store load until background index is ready.",
-                    frame_number,
-                    (time.perf_counter() - render_started_ts) * 1000.0,
-                )
-                return
+            )
+        ):
+            setattr(
+                self,
+                "_pending_initial_store_enrichment",
+                (int(frame_number), str(filename), qimage),
+            )
+            self._schedule_cold_store_enrichment_fallback(
+                frame_number=int(frame_number),
+                filename=str(filename),
+            )
+            logger.info(
+                "Frame %s painted in %.1fms; deferring cold annotation-store load until background index is ready.",
+                frame_number,
+                (time.perf_counter() - render_started_ts) * 1000.0,
+            )
+            return
+        if should_defer_enrichment:
             label_loaded = self._run_fast_annotation_enrichment(
                 frame_number=int(frame_number),
                 filename=filename,
@@ -448,11 +451,19 @@ class CanvasWorkflowMixin:
             frame_number=int(frame_number),
             qimage=qimage,
         )
-        logger.debug(
-            "Frame %s enrichment finished in %.1fms.",
-            frame_number,
-            (time.perf_counter() - enrich_started_ts) * 1000.0,
-        )
+        enrich_elapsed_ms = (time.perf_counter() - enrich_started_ts) * 1000.0
+        if enrich_elapsed_ms >= 250.0:
+            logger.info(
+                "Frame %s enrichment took %.1fms.",
+                frame_number,
+                enrich_elapsed_ms,
+            )
+        else:
+            logger.debug(
+                "Frame %s enrichment finished in %.1fms.",
+                frame_number,
+                enrich_elapsed_ms,
+            )
         return label_loaded
 
     def _run_visual_overlay_enrichment(

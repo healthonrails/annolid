@@ -2611,6 +2611,15 @@ class AnnotationLoadingMixin:
         if not isinstance(queue, deque):
             setattr(self, self._FRAME_LABEL_PREFETCH_ACTIVE_KEY, False)
             return
+        should_defer_cold = getattr(self, "_should_defer_cold_store_enrichment", None)
+        if callable(should_defer_cold):
+            try:
+                if should_defer_cold(frame_number=0, filename=None):
+                    queue.clear()
+                    setattr(self, self._FRAME_LABEL_PREFETCH_ACTIVE_KEY, False)
+                    return
+            except Exception:
+                pass
         budget = int(self._FRAME_LABEL_PREFETCH_BUDGET)
         processed = 0
         while queue and processed < max(1, budget):

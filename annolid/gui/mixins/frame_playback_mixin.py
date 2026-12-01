@@ -13,6 +13,7 @@ class FramePlaybackMixin:
     """Frame playback, loading, and DeepLabCut frame parsing helpers."""
 
     _PLAYBACK_EMBEDDING_SYNC_STRIDE = 5
+    _SEEK_STATUS_DELAY_MS = 250
 
     def togglePlay(self):
         if self.isPlaying:
@@ -99,8 +100,124 @@ class FramePlaybackMixin:
                 return None
         return None
 
+    def _is_sparse_keyframe_video(self) -> bool:
+        video_loader = getattr(self, "video_loader", None)
+        stats_fn = getattr(video_loader, "keyframe_seek_stats", None)
+        if not callable(stats_fn):
+            return False
+        try:
+            stats = stats_fn()
+            return bool(isinstance(stats, dict) and stats.get("is_sparse"))
+        except Exception:
+            return False
+
+    def _show_seek_status_message(self, message: str, timeout_ms: int = 0) -> None:
+        status_bar_fn = getattr(self, "statusBar", None)
+        if not callable(status_bar_fn):
+            return
+        try:
+            status_bar = status_bar_fn()
+            if status_bar is not None:
+                status_bar.showMessage(message, int(timeout_ms))
+                setattr(self, "_seek_status_message_active", True)
+        except Exception:
+            pass
+
+    def _clear_seek_status_indicator(self) -> None:
+        timer = getattr(self, "_seek_status_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:
+                pass
+        setattr(self, "_seek_status_target_frame", None)
+        if bool(getattr(self, "_seek_status_message_active", False)):
+            setattr(self, "_seek_status_message_active", False)
+            status_bar_fn = getattr(self, "statusBar", None)
+            if callable(status_bar_fn):
+                try:
+                    status_bar = status_bar_fn()
+                    if status_bar is not None:
+                        status_bar.clearMessage()
+                except Exception:
+                    pass
+
+    def _schedule_seek_status_indicator(self, frame_number: int) -> None:
+        target = int(frame_number)
+        frame_loader = getattr(self, "frame_loader", None)
+        get_cached = getattr(frame_loader, "get_cached_frame", None)
+        if callable(get_cached):
+            try:
+                if get_cached(target) is not None:
+                    self._clear_seek_status_indicator()
+                    return
+            except Exception:
+                pass
+        setattr(self, "_seek_status_target_frame", target)
+        if QtCore.QCoreApplication.instance() is None:
+            return
+        timer = getattr(self, "_seek_status_timer", None)
+        if timer is None:
+            parent = self if isinstance(self, QtCore.QObject) else None
+            timer = QtCore.QTimer(parent)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._on_seek_status_timeout)
+            setattr(self, "_seek_status_timer", timer)
+        timer.start(max(50, int(getattr(self, "_SEEK_STATUS_DELAY_MS", 250))))
+
+    def _on_seek_status_timeout(self) -> None:
+        target = getattr(self, "_seek_status_target_frame", None)
+        current = getattr(self, "frame_number", None)
+        if target is None or current is None:
+            return
+        try:
+            target_idx = int(target)
+            current_idx = int(current)
+        except Exception:
+            return
+        if target_idx != current_idx:
+            return
+        if getattr(
+            self, "_last_rendered_frame_number", None
+        ) == target_idx and not bool(
+            getattr(self, "_last_rendered_was_scrub_preview", False)
+        ):
+            return
+        if self._is_sparse_keyframe_video():
+            msg = (
+                f"Seeking frame {target_idx}... "
+                "(video has sparse keyframes; re-encoding with regular keyframes speeds up seeking)"
+            )
+        else:
+            msg = f"Seeking frame {target_idx}..."
+        self._show_seek_status_message(msg, timeout_ms=0)
+
+    def _on_frame_seek_progress(
+        self, target_frame: int, current_frame: int, elapsed_ms: int
+    ) -> None:
+        """Display live decode progress during long seeks on sparse-keyframe videos."""
+        current = getattr(self, "frame_number", None)
+        if current is None:
+            return
+        try:
+            target_idx = int(target_frame)
+            cur_idx = int(current_frame)
+            if target_idx != int(current):
+                return
+        except Exception:
+            return
+        if self._is_sparse_keyframe_video() and int(elapsed_ms) >= 1500:
+            msg = (
+                f"Seeking frame {target_idx} ({cur_idx}/{target_idx}) — "
+                "sparse keyframes detected (re-encode with regular keyframes for instant seek)"
+            )
+        else:
+            msg = f"Seeking frame {target_idx} ({cur_idx}/{target_idx})..."
+        self._show_seek_status_message(msg, timeout_ms=0)
+
     def _on_frame_load_error(self, frame_idx: int, message: str) -> None:
         """Surface frame decode errors without blocking playback with a modal dialog."""
+        self._clear_seek_status_indicator()
         current = getattr(self, "frame_number", None)
         if current is not None:
             try:
@@ -293,6 +410,14 @@ class FramePlaybackMixin:
         if qimage is None or (hasattr(qimage, "isNull") and qimage.isNull()):
             logger.debug("Skipping null QImage for frame %s.", frame_idx)
             return
+        if loaded_matches_current and not is_active_drag:
+            self._clear_seek_status_indicator()
+            if (
+                getattr(self, "_last_rendered_frame_number", None) == int(frame_idx)
+                and not bool(getattr(self, "_last_rendered_was_scrub_preview", False))
+                and qimage is getattr(self, "image", None)
+            ):
+                return
         resolved_ts = self._resolve_frame_timestamp_ms(int(frame_idx))
         if resolved_ts is not None:
             self.current_frame_time_stamp = resolved_ts
@@ -368,6 +493,8 @@ class FramePlaybackMixin:
         # Dispatch frame decode before timeline/side-panel updates so OpenCV seeking
         # overlaps with UI synchronization on cache misses and cache hits paint first.
         if self.frame_loader is not None:
+            if not bool(getattr(self, "isPlaying", False)):
+                self._schedule_seek_status_indicator(frame_number)
             self.frame_loader.request(frame_number)
         if getattr(self, "timeline_panel", None) is not None:
             self.timeline_panel.set_current_frame(frame_number)

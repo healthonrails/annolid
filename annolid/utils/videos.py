@@ -46,23 +46,80 @@ def _resolve_ffmpeg_binary() -> str:
     return binary
 
 
-def _candidate_encoder_profiles() -> list[_EncoderProfile]:
+def _resolve_encoder_gop_size(fps_value: float | None = None) -> int:
+    """Choose a seek-friendly keyframe interval (~1 keyframe/sec, clamped 1..60)."""
+    if fps_value is not None:
+        try:
+            fps = float(fps_value)
+            if math.isfinite(fps) and fps > 0:
+                return max(1, min(60, int(round(fps))))
+        except (TypeError, ValueError):
+            pass
+    return 30
+
+
+def _candidate_encoder_profiles(gop_size: int | None = None) -> list[_EncoderProfile]:
+    """Return ordered FFmpeg encoder profiles with explicit seekable GOP intervals.
+
+    Omitting ``-g`` lets encoders such as ``libopenh264`` (common on Linux when
+    ``h264_videotoolbox`` is unavailable) emit a single keyframe at frame 0 for
+    the entire recording, turning mid-video random seeks into multi-second linear
+    decodes. Always specify ``-g`` and prefer ``libx264`` ahead of ``libopenh264``.
+    """
+    resolved_gop = (
+        max(1, min(240, int(gop_size)))
+        if gop_size is not None
+        else _resolve_encoder_gop_size()
+    )
+    gop_args = ["-g", str(resolved_gop)]
     return [
         _EncoderProfile(
             name="h264_videotoolbox",
-            args=["-c:v", "h264_videotoolbox", "-b:v", "4M", "-pix_fmt", "yuv420p"],
-        ),
-        _EncoderProfile(
-            name="libopenh264",
-            args=["-c:v", "libopenh264", "-b:v", "2M", "-pix_fmt", "yuv420p"],
-        ),
-        _EncoderProfile(
-            name="mpeg4",
-            args=["-c:v", "mpeg4", "-q:v", "5", "-pix_fmt", "yuv420p"],
+            args=[
+                "-c:v",
+                "h264_videotoolbox",
+                "-b:v",
+                "4M",
+                *gop_args,
+                "-pix_fmt",
+                "yuv420p",
+            ],
         ),
         _EncoderProfile(
             name="libx264",
-            args=["-c:v", "libx264", "-crf", "23", "-pix_fmt", "yuv420p"],
+            args=[
+                "-c:v",
+                "libx264",
+                "-crf",
+                "23",
+                *gop_args,
+                "-pix_fmt",
+                "yuv420p",
+            ],
+        ),
+        _EncoderProfile(
+            name="libopenh264",
+            args=[
+                "-c:v",
+                "libopenh264",
+                "-b:v",
+                "2M",
+                *gop_args,
+                "-pix_fmt",
+                "yuv420p",
+            ],
+        ),
+        _EncoderProfile(
+            name="mpeg4",
+            args=[
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "5",
+                *gop_args,
+                "-pix_fmt",
+                "yuv420p",
+            ],
         ),
     ]
 
@@ -940,7 +997,9 @@ def compress_and_rescale_video(
                     raise
             return None, None
 
-        profiles = _candidate_encoder_profiles()
+        profiles = _candidate_encoder_profiles(
+            gop_size=_resolve_encoder_gop_size(fps_value)
+        )
         for filter_name, filter_chain in filter_chains:
             for profile in profiles:
                 cmd_prefix = [

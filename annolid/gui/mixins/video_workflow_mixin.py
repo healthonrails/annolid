@@ -268,6 +268,9 @@ class VideoWorkflowMixin:
             setattr(self, "_last_rendered_frame_number", None)
             setattr(self, "_last_rendered_was_scrub_preview", False)
             setattr(self, "_scrub_enrichment_token", "")
+            clear_seek_status = getattr(self, "_clear_seek_status_indicator", None)
+            if callable(clear_seek_status):
+                clear_seek_status()
             self._cleanup_audio_ui()
             _log_step("cleanup_audio_ui")
             cur_video_folder = Path(video_filename).parent
@@ -478,6 +481,12 @@ class VideoWorkflowMixin:
                     self, "_on_frame_load_error"
                 ):
                     self.frame_loader.frame_error.connect(self._on_frame_load_error)
+                if hasattr(self.frame_loader, "seek_progress") and hasattr(
+                    self, "_on_frame_seek_progress"
+                ):
+                    self.frame_loader.seek_progress.connect(
+                        self._on_frame_seek_progress
+                    )
                 setattr(self.frame_loader, "_annolid_signals_connected", True)
             if not self.frame_worker.isRunning():
                 self.frame_worker.start()

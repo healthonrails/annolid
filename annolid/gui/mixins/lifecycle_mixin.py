@@ -70,6 +70,9 @@ class LifecycleMixin:
             elif target_thread is current_thread:
                 old_loader.shutdown()
             else:
+                request_stop = getattr(old_loader, "request_stop", None)
+                if callable(request_stop):
+                    request_stop()
                 QtCore.QMetaObject.invokeMethod(
                     old_loader,
                     "shutdown",

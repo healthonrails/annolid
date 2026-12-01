@@ -8,12 +8,13 @@ import logging
 import os
 import sys
 import threading
+import time
 import inspect
 from collections import deque
 from collections import OrderedDict
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:
     import torch as _torch_typing
@@ -28,6 +29,7 @@ try:
 except ImportError:  # Optional dependency (annolid[realtime])
     zmq = None  # type: ignore[assignment]
 
+from annolid.core.media.video import FrameLoadCancelled
 from annolid.data.videos import extract_frames_from_video
 from annolid.gui.label_file import LabelFile
 from annolid.jobs.tracking_jobs import TrackingSegment
@@ -703,6 +705,7 @@ class LoadFrameThread(QtCore.QObject):
 
     res_frame = QtCore.Signal(int, QtGui.QImage)
     frame_error = QtCore.Signal(int, str)
+    seek_progress = QtCore.Signal(int, int, int)
     process = QtCore.Signal()
     _prefetch_process = QtCore.Signal()
 
@@ -1042,18 +1045,49 @@ class LoadFrameThread(QtCore.QObject):
         return False
 
     def _decode_frame_from_loader(
-        self, video_loader, frame_number: int, *, scrubbing: bool = False
+        self,
+        video_loader,
+        frame_number: int,
+        *,
+        scrubbing: bool = False,
+        should_cancel: Optional[Callable[[], bool]] = None,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
     ) -> Tuple[QtGui.QImage, Optional[float]]:
+        kwargs: Dict[str, Any] = {}
         if scrubbing:
+            kwargs["max_forward_grab_skip"] = self._SCRUB_MAX_FORWARD_GRAB_SKIP
+        if should_cancel is not None:
+            kwargs["should_cancel"] = should_cancel
+        if progress_callback is not None:
+            kwargs["progress_callback"] = progress_callback
+
+        if kwargs:
             try:
-                frame = video_loader.load_frame(
-                    frame_number,
-                    max_forward_grab_skip=self._SCRUB_MAX_FORWARD_GRAB_SKIP,
-                )
+                frame = video_loader.load_frame(frame_number, **kwargs)
             except TypeError as exc:
-                if "max_forward_grab_skip" not in str(exc):
+                msg = str(exc)
+                if not any(
+                    key in msg
+                    for key in (
+                        "max_forward_grab_skip",
+                        "should_cancel",
+                        "progress_callback",
+                        "unexpected keyword argument",
+                    )
+                ):
                     raise
-                frame = video_loader.load_frame(frame_number)
+                if scrubbing:
+                    try:
+                        frame = video_loader.load_frame(
+                            frame_number,
+                            max_forward_grab_skip=self._SCRUB_MAX_FORWARD_GRAB_SKIP,
+                        )
+                    except TypeError as exc2:
+                        if "max_forward_grab_skip" not in str(exc2):
+                            raise
+                        frame = video_loader.load_frame(frame_number)
+                else:
+                    frame = video_loader.load_frame(frame_number)
         else:
             frame = video_loader.load_frame(frame_number)
         timestamp_ms = None
@@ -1106,8 +1140,33 @@ class LoadFrameThread(QtCore.QObject):
                     "Skipping frame %s load: no active video loader.", frame_number
                 )
             else:
+                decode_started_ts = time.perf_counter()
+
+                def _should_cancel_demand() -> bool:
+                    with self.working_lock:
+                        if self._shutting_down or generation != self._generation:
+                            return True
+                        if self.frame_queue:
+                            return True
+                        effective = max(request_seq, self._active_request_seq)
+                        return self._last_emitted_seq > effective
+
+                def _report_seek_progress(cur_frame: int, target_frame: int) -> None:
+                    elapsed_ms = int((time.perf_counter() - decode_started_ts) * 1000.0)
+                    if elapsed_ms < 200:
+                        return
+                    if _should_cancel_demand():
+                        return
+                    self.seek_progress.emit(
+                        int(target_frame), int(cur_frame), int(elapsed_ms)
+                    )
+
                 qimage, timestamp_ms = self._decode_frame_from_loader(
-                    video_loader, frame_number, scrubbing=scrubbing
+                    video_loader,
+                    frame_number,
+                    scrubbing=scrubbing,
+                    should_cancel=_should_cancel_demand,
+                    progress_callback=_report_seek_progress,
                 )
                 should_emit = False
                 with self.working_lock:
@@ -1124,6 +1183,11 @@ class LoadFrameThread(QtCore.QObject):
                 if should_emit:
                     self.res_frame.emit(frame_number, qimage)
 
+        except FrameLoadCancelled:
+            logger.debug(
+                "Cancelled superseded or shutting-down seek for frame %s.",
+                frame_number,
+            )
         except KeyError as e:
             if not self._shutting_down:
                 logger.error(f"Error loading frame {frame_number}: {e}")
@@ -1187,14 +1251,28 @@ class LoadFrameThread(QtCore.QObject):
             self._active_generation = generation
 
         try:
+
+            def _should_cancel_prefetch() -> bool:
+                with self.working_lock:
+                    return bool(
+                        self._shutting_down
+                        or generation != self._generation
+                        or self.frame_queue
+                        or self._scrubbing
+                    )
+
             qimage, timestamp_ms = self._decode_frame_from_loader(
-                video_loader, target_frame
+                video_loader,
+                target_frame,
+                should_cancel=_should_cancel_prefetch,
             )
             with self.working_lock:
                 if not self._shutting_down and generation == self._generation:
                     self._update_cache_locked(
                         target_frame, qimage, timestamp_ms=timestamp_ms
                     )
+        except FrameLoadCancelled:
+            logger.debug("Idle prefetch cancelled for frame %s.", target_frame)
         except Exception:
             logger.debug(
                 "Idle prefetch skipped for frame %s.", target_frame, exc_info=True
@@ -1347,6 +1425,16 @@ class LoadFrameThread(QtCore.QObject):
 
         if should_trigger:
             self.process.emit()
+
+    def request_stop(self) -> None:
+        """Signal any in-flight preemptible decode to cancel before blocking shutdown."""
+        with self.working_lock:
+            self._shutting_down = True
+            self._generation += 1
+            self._scrubbing = False
+            self.frame_queue.clear()
+            self._queued_frame_seqs.clear()
+            self._prefetch_queue.clear()
 
     @QtCore.Slot()
     def shutdown(self):

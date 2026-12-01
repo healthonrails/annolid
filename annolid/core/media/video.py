@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import base64
+import bisect
 import math
 import os
+import struct
 import subprocess
 import threading
 import time
@@ -683,6 +685,257 @@ def encode_rgb_image_data_uri(
 
 
 DEFAULT_MAX_FORWARD_GRAB_SKIP = 16
+_CANCEL_CHECK_GRAB_STRIDE = 16
+_KEYFRAME_STEP_MIN_DELTA = 64
+_GRAB_PROGRESS_INTERVAL_SEC = 0.15
+_SLOW_SEEK_LOG_THRESHOLD_MS = 500.0
+_SPARSE_KEYFRAME_GOP_THRESHOLD = 300
+_MP4_CONTAINER_SUFFIXES = frozenset({".mp4", ".mov", ".m4v", ".3gp"})
+_MP4_CONTAINER_BOXES = frozenset({b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts"})
+_MAX_MP4_BOXES = 4096
+_MAX_MP4_STSS_ENTRIES = 2_000_000
+_MAX_MP4_STTS_ENTRIES = 1_000_000
+
+
+class FrameLoadCancelled(Exception):
+    """Raised when a long preemptible video frame seek is cancelled cooperatively."""
+
+    def __init__(self, current_frame: Optional[int] = None) -> None:
+        super().__init__("Frame load cancelled")
+        self.current_frame = current_frame
+
+
+@dataclass(frozen=True)
+class Mp4KeyframeInfo:
+    """Lightweight sync-sample (keyframe) metadata parsed from an MP4/MOV header."""
+
+    is_cfr: bool
+    sample_count: Optional[int]
+    keyframes: Optional[tuple[int, ...]]
+    all_keyframes: bool
+    max_gop: Optional[int]
+
+    @property
+    def keyframe_count(self) -> Optional[int]:
+        if self.all_keyframes:
+            return self.sample_count
+        if self.keyframes is None:
+            return None
+        return len(self.keyframes)
+
+
+def inspect_mp4_keyframe_index(video_path: str | Path) -> Optional[Mp4KeyframeInfo]:
+    """Parse MP4/MOV ``stss``/``stts``/``stsz`` atoms for keyframe spacing in <1ms.
+
+    Returns ``None`` for non-MP4 containers or malformed/unreadable headers.
+    """
+    path = Path(video_path)
+    if path.suffix.lower() not in _MP4_CONTAINER_SUFFIXES:
+        return None
+    try:
+        with path.open("rb") as fh:
+            file_size = int(os.fstat(fh.fileno()).st_size)
+            if file_size < 16:
+                return None
+
+            boxes_visited = 0
+
+            def _iter_boxes(start: int, end: int):
+                nonlocal boxes_visited
+                pos = start
+                while pos + 8 <= end and boxes_visited < _MAX_MP4_BOXES:
+                    fh.seek(pos)
+                    hdr = fh.read(8)
+                    if len(hdr) < 8:
+                        break
+                    size, box_type = struct.unpack(">I4s", hdr)
+                    hdr_len = 8
+                    if size == 1:
+                        ext = fh.read(8)
+                        if len(ext) < 8:
+                            break
+                        size = struct.unpack(">Q", ext)[0]
+                        hdr_len = 16
+                    elif size == 0:
+                        size = end - pos
+                    if size < hdr_len or pos + size > end:
+                        break
+                    boxes_visited += 1
+                    yield box_type, pos + hdr_len, pos + size
+                    pos += size
+
+            def _parse_trak(start: int, end: int) -> Optional[Mp4KeyframeInfo]:
+                is_video = False
+                sample_count: Optional[int] = None
+                stss_span: Optional[tuple[int, int]] = None
+                stts_span: Optional[tuple[int, int]] = None
+                elst_span: Optional[tuple[int, int]] = None
+                stack = [(start, end)]
+                while stack and boxes_visited < _MAX_MP4_BOXES:
+                    s, e = stack.pop()
+                    for btype, bstart, bend in _iter_boxes(s, e):
+                        if btype in _MP4_CONTAINER_BOXES:
+                            stack.append((bstart, bend))
+                        elif btype == b"hdlr":
+                            if bend - bstart >= 12:
+                                fh.seek(bstart + 8)
+                                if fh.read(4) == b"vide":
+                                    is_video = True
+                        elif btype == b"stsz":
+                            if bend - bstart >= 12:
+                                fh.seek(bstart + 8)
+                                sample_count = int(struct.unpack(">I", fh.read(4))[0])
+                        elif btype == b"stss":
+                            stss_span = (bstart, bend)
+                        elif btype == b"stts":
+                            stts_span = (bstart, bend)
+                        elif btype == b"elst":
+                            elst_span = (bstart, bend)
+
+                if not is_video:
+                    return None
+
+                is_cfr = False
+                cfr_delta: Optional[int] = None
+                if stts_span is not None:
+                    ts_start, ts_end = stts_span
+                    if ts_end - ts_start >= 8:
+                        fh.seek(ts_start + 4)
+                        entry_count = int(struct.unpack(">I", fh.read(4))[0])
+                        max_entries = min(
+                            entry_count,
+                            (ts_end - (ts_start + 8)) // 8,
+                            _MAX_MP4_STTS_ENTRIES,
+                        )
+                        if max_entries > 0 and max_entries == entry_count:
+                            unique_deltas: set[int] = set()
+                            total_stts_samples = 0
+                            raw_stts = fh.read(max_entries * 8)
+                            for count_i, delta_i in struct.iter_unpack(">II", raw_stts):
+                                if count_i <= 0:
+                                    continue
+                                total_stts_samples += int(count_i)
+                                unique_deltas.add(int(delta_i))
+                                if len(unique_deltas) > 1:
+                                    break
+                            if len(unique_deltas) == 1 and total_stts_samples > 0:
+                                only_delta = next(iter(unique_deltas))
+                                if only_delta > 0:
+                                    is_cfr = True
+                                    cfr_delta = only_delta
+                                    if sample_count is None:
+                                        sample_count = total_stts_samples
+
+                # Guard against multi-segment or heavily time-shifted edit lists
+                # that offset OpenCV's presentation-time seeks from sample index 0.
+                if is_cfr and elst_span is not None and cfr_delta is not None:
+                    el_start, el_end = elst_span
+                    if el_end - el_start >= 8:
+                        fh.seek(el_start)
+                        version = fh.read(1)[0]
+                        fh.read(3)
+                        el_count = int(struct.unpack(">I", fh.read(4))[0])
+                        if el_count > 1:
+                            is_cfr = False
+                        elif el_count == 1:
+                            if version == 1 and el_end - el_start >= 28:
+                                _seg_dur, media_time = struct.unpack(">Qq", fh.read(16))
+                            elif version == 0 and el_end - el_start >= 20:
+                                _seg_dur, media_time = struct.unpack(">Ii", fh.read(8))
+                            else:
+                                media_time = 0
+                            if media_time < 0 or media_time > int(cfr_delta) * 10:
+                                is_cfr = False
+
+                if stss_span is None:
+                    # Per ISO/IEC 14496-12: absent stss means every sample is a keyframe.
+                    return Mp4KeyframeInfo(
+                        is_cfr=is_cfr,
+                        sample_count=sample_count,
+                        keyframes=None,
+                        all_keyframes=True,
+                        max_gop=1,
+                    )
+
+                ss_start, ss_end = stss_span
+                if ss_end - ss_start < 8:
+                    return None
+                fh.seek(ss_start + 4)
+                entry_count = int(struct.unpack(">I", fh.read(4))[0])
+                max_entries = min(
+                    entry_count,
+                    (ss_end - (ss_start + 8)) // 4,
+                    _MAX_MP4_STSS_ENTRIES,
+                )
+                if entry_count <= 0 or max_entries != entry_count:
+                    return None
+                raw_stss = fh.read(entry_count * 4)
+                keyframes_list: list[int] = []
+                prev_val = -1
+                for (sample_num,) in struct.iter_unpack(">I", raw_stss):
+                    if sample_num < 1:
+                        continue
+                    idx0 = int(sample_num) - 1
+                    if idx0 > prev_val:
+                        keyframes_list.append(idx0)
+                        prev_val = idx0
+                    elif idx0 < prev_val:
+                        keyframes_list.append(idx0)
+                if len(keyframes_list) > 1 and any(
+                    keyframes_list[i] > keyframes_list[i + 1]
+                    for i in range(len(keyframes_list) - 1)
+                ):
+                    keyframes_list = sorted(set(keyframes_list))
+                keyframes = tuple(keyframes_list)
+                if not keyframes:
+                    return None
+
+                max_gop = keyframes[0]
+                for i in range(len(keyframes) - 1):
+                    gap = keyframes[i + 1] - keyframes[i]
+                    if gap > max_gop:
+                        max_gop = gap
+                if sample_count is not None and sample_count > keyframes[-1]:
+                    tail_gap = sample_count - keyframes[-1]
+                    if tail_gap > max_gop:
+                        max_gop = tail_gap
+
+                return Mp4KeyframeInfo(
+                    is_cfr=is_cfr,
+                    sample_count=sample_count,
+                    keyframes=keyframes,
+                    all_keyframes=False,
+                    max_gop=int(max_gop),
+                )
+
+            for btype, bstart, bend in _iter_boxes(0, file_size):
+                if btype == b"moov":
+                    for ttype, tstart, tend in _iter_boxes(bstart, bend):
+                        if ttype == b"trak":
+                            parsed = _parse_trak(tstart, tend)
+                            if parsed is not None:
+                                return parsed
+    except OSError:
+        return None
+    except Exception:
+        logger.debug(
+            "Unable to inspect MP4 keyframe metadata for %s.",
+            video_path,
+            exc_info=True,
+        )
+        return None
+    return None
+
+
+def _preceding_keyframe(
+    keyframe_indices: Sequence[int], target_frame: int
+) -> Optional[int]:
+    if not keyframe_indices:
+        return None
+    pos = bisect.bisect_right(keyframe_indices, int(target_frame)) - 1
+    if pos < 0:
+        return None
+    return int(keyframe_indices[pos])
 
 
 def _default_max_forward_grab_skip() -> int:
@@ -719,6 +972,9 @@ def read_capture_frame_bgr(
     expected_next: Optional[int],
     max_forward_grab_skip: int = DEFAULT_MAX_FORWARD_GRAB_SKIP,
     grab_skip_disabled: bool = False,
+    cfr_keyframe_indices: Optional[Sequence[int]] = None,
+    should_cancel: Optional[Callable[[], bool]] = None,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
 ) -> tuple[bool, Optional[np.ndarray], Optional[int], bool]:
     """Read BGR frame at ``frame_index`` with drift-verified forward grab-skip.
 
@@ -727,38 +983,104 @@ def read_capture_frame_bgr(
     reported ``CAP_PROP_POS_FRAMES`` (for example on VFR or drop-frame
     containers), automatically falls back to an explicit ``CAP_PROP_POS_FRAMES``
     seek and disables grab-skip for subsequent reads on the same capture.
+
+    When ``cfr_keyframe_indices`` is provided for a strictly constant-frame-rate
+    MP4/MOV stream:
+    - Forward jumps within the same GOP (``prev_kf <= expected_next <= target``)
+      advance with ``cap.grab()`` instead of seeking back to ``prev_kf`` and
+      re-decoding from scratch.
+    - Long-GOP seeks (>64 frames past ``prev_kf``) jump to ``prev_kf`` and grab
+      forward cooperatively so newer slider clicks or shutdown cancel within
+      milliseconds instead of blocking inside OpenCV's C++ seek loop.
     """
     target = int(frame_index)
     used_fast_path = False
     ok = False
     frame_bgr = None
 
+    def _grab_forward_to(start_pos: int, dest: int) -> tuple[bool, bool]:
+        """Advance ``cap`` from ``start_pos`` to ``dest`` via ``cap.grab()``.
+
+        Returns ``(reached_dest, drifted)``. Raises ``FrameLoadCancelled`` if
+        ``should_cancel()`` becomes True mid-loop, carrying the current stream
+        frame index so the caller preserves decode progress.
+        """
+        delta = dest - start_pos
+        if delta <= 0:
+            return True, False
+        report_progress = (
+            progress_callback is not None and delta > _KEYFRAME_STEP_MIN_DELTA
+        )
+        last_report_ts = time.perf_counter()
+        mid_check_done = False
+        grabbed = 0
+        while grabbed < delta:
+            if (
+                should_cancel is not None
+                and (grabbed % _CANCEL_CHECK_GRAB_STRIDE) == 0
+                and should_cancel()
+            ):
+                raise FrameLoadCancelled(current_frame=start_pos + grabbed)
+            if not cap.grab():
+                return False, False
+            grabbed += 1
+            if (
+                not mid_check_done
+                and delta > _KEYFRAME_STEP_MIN_DELTA
+                and grabbed == _CANCEL_CHECK_GRAB_STRIDE
+            ):
+                mid_check_done = True
+                pos_mid = _read_cap_pos_frames(cap)
+                if pos_mid is not None and pos_mid != start_pos + grabbed:
+                    logger.debug(
+                        "Detected early frame-index drift during forward grab "
+                        "(expected=%d, reported=%d); falling back to explicit seek.",
+                        start_pos + grabbed,
+                        pos_mid,
+                    )
+                    return False, True
+            if report_progress and (grabbed % _CANCEL_CHECK_GRAB_STRIDE) == 0:
+                now = time.perf_counter()
+                if (now - last_report_ts) >= _GRAB_PROGRESS_INTERVAL_SEC:
+                    last_report_ts = now
+                    try:
+                        progress_callback(start_pos + grabbed, dest)
+                    except Exception:
+                        pass
+
+        pos_before_read = _read_cap_pos_frames(cap)
+        if pos_before_read is not None and pos_before_read != dest:
+            logger.debug(
+                "Detected frame-index drift after grab-skip (expected=%d, reported=%d); "
+                "falling back to explicit seek and disabling grab-skip.",
+                dest,
+                pos_before_read,
+            )
+            return False, True
+        return True, False
+
+    prev_kf = (
+        _preceding_keyframe(cfr_keyframe_indices, target)
+        if cfr_keyframe_indices
+        else None
+    )
+
     if expected_next is not None:
-        delta = target - int(expected_next)
+        cur_next = int(expected_next)
+        delta = target - cur_next
         if delta == 0:
             ok, frame_bgr = cap.read()
             used_fast_path = True
-        elif (
-            not grab_skip_disabled
-            and max_forward_grab_skip > 0
-            and 1 <= delta <= int(max_forward_grab_skip)
-        ):
-            grabbed_all = True
-            for _ in range(delta):
-                if not cap.grab():
-                    grabbed_all = False
-                    break
-            if grabbed_all:
-                pos_before_read = _read_cap_pos_frames(cap)
-                if pos_before_read is not None and pos_before_read != target:
-                    logger.debug(
-                        "Detected frame-index drift after grab-skip (expected=%d, reported=%d); "
-                        "falling back to explicit seek and disabling grab-skip.",
-                        target,
-                        pos_before_read,
-                    )
+        elif not grab_skip_disabled and delta >= 1:
+            within_small_skip = max_forward_grab_skip > 0 and delta <= int(
+                max_forward_grab_skip
+            )
+            same_gop_forward = prev_kf is not None and prev_kf <= cur_next
+            if within_small_skip or same_gop_forward:
+                reached, drifted = _grab_forward_to(cur_next, target)
+                if drifted:
                     grab_skip_disabled = True
-                else:
+                elif reached:
                     ok, frame_bgr = cap.read()
                     used_fast_path = True
 
@@ -775,7 +1097,44 @@ def read_capture_frame_bgr(
             ok = False
             frame_bgr = None
 
+    if (
+        (not ok or frame_bgr is None)
+        and not grab_skip_disabled
+        and prev_kf is not None
+        and (target - prev_kf) > _KEYFRAME_STEP_MIN_DELTA
+        and (should_cancel is not None or progress_callback is not None)
+    ):
+        if should_cancel is not None and should_cancel():
+            raise FrameLoadCancelled(current_frame=expected_next)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, prev_kf)
+        pos_at_kf = _read_cap_pos_frames(cap)
+        if pos_at_kf is None or pos_at_kf == prev_kf:
+            reached, drifted = _grab_forward_to(prev_kf, target)
+            if drifted:
+                grab_skip_disabled = True
+            elif reached:
+                ok, frame_bgr = cap.read()
+                if ok and frame_bgr is not None:
+                    pos_after_kf_read = _read_cap_pos_frames(cap)
+                    if (
+                        pos_after_kf_read is not None
+                        and pos_after_kf_read != target + 1
+                    ):
+                        logger.debug(
+                            "Detected post-keyframe-step drift (expected_next=%d, reported=%d); "
+                            "falling back to direct seek.",
+                            target + 1,
+                            pos_after_kf_read,
+                        )
+                        grab_skip_disabled = True
+                        ok = False
+                        frame_bgr = None
+        else:
+            grab_skip_disabled = True
+
     if not ok or frame_bgr is None:
+        if should_cancel is not None and should_cancel():
+            raise FrameLoadCancelled(current_frame=expected_next)
         cap.set(cv2.CAP_PROP_POS_FRAMES, target)
         ok, frame_bgr = cap.read()
         if not ok or frame_bgr is None:
@@ -838,6 +1197,56 @@ class CV2Video:
         height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
         self._width: Optional[int] = width if width > 0 else None
         self._height: Optional[int] = height if height > 0 else None
+        self._mp4_keyframe_info = inspect_mp4_keyframe_index(self.video_file)
+        self._cfr_keyframe_indices: Optional[tuple[int, ...]] = None
+        if (
+            self._mp4_keyframe_info is not None
+            and self._mp4_keyframe_info.is_cfr
+            and not self._mp4_keyframe_info.all_keyframes
+            and self._mp4_keyframe_info.keyframes
+            and (
+                self._mp4_keyframe_info.sample_count is None
+                or self._frame_count <= 0
+                or abs(int(self._mp4_keyframe_info.sample_count) - self._frame_count)
+                <= 2
+            )
+        ):
+            self._cfr_keyframe_indices = self._mp4_keyframe_info.keyframes
+        self._last_slow_seek_log_ts: float = 0.0
+        if (
+            self._mp4_keyframe_info is not None
+            and self._mp4_keyframe_info.max_gop is not None
+            and self._mp4_keyframe_info.max_gop >= _SPARSE_KEYFRAME_GOP_THRESHOLD
+        ):
+            logger.warning(
+                "Video '%s' has sparse keyframes (%s keyframe(s) across %d frames, max GOP=%d); "
+                "random seeking requires linear decoding between keyframes. Re-encoding with "
+                "regular keyframes (e.g. -g 30) makes slider seeking instant.",
+                self.video_file.name,
+                self._mp4_keyframe_info.keyframe_count,
+                self._frame_count,
+                self._mp4_keyframe_info.max_gop,
+            )
+
+    def keyframe_seek_stats(self) -> dict[str, object]:
+        """Return lightweight container keyframe diagnostics for UI feedback."""
+        info = getattr(self, "_mp4_keyframe_info", None)
+        if info is None:
+            return {
+                "keyframe_count": None,
+                "max_gop": None,
+                "is_cfr": None,
+                "is_sparse": False,
+            }
+        max_gop = info.max_gop
+        return {
+            "keyframe_count": info.keyframe_count,
+            "max_gop": max_gop,
+            "is_cfr": bool(info.is_cfr),
+            "is_sparse": bool(
+                max_gop is not None and int(max_gop) >= _SPARSE_KEYFRAME_GOP_THRESHOLD
+            ),
+        }
 
     def __enter__(self) -> "CV2Video":
         return self
@@ -867,6 +1276,8 @@ class CV2Video:
         frame_index: int,
         *,
         max_forward_grab_skip: Optional[int] = None,
+        should_cancel: Optional[Callable[[], bool]] = None,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
     ):
         """Position capture to `frame_index` and read BGR frame while holding `_lock`."""
         effective_grab_skip = (
@@ -878,15 +1289,26 @@ class CV2Video:
                 else max(0, int(max_forward_grab_skip))
             )
         )
-        ok, frame_bgr, next_expected, grab_disabled = read_capture_frame_bgr(
-            self.cap,
-            frame_index,
-            expected_next=self._next_frame_index,
-            max_forward_grab_skip=effective_grab_skip,
-            grab_skip_disabled=self._grab_skip_disabled,
+        per_call_grab_disabled = bool(
+            self._grab_skip_disabled or effective_grab_skip <= 0
         )
+        try:
+            ok, frame_bgr, next_expected, grab_disabled = read_capture_frame_bgr(
+                self.cap,
+                frame_index,
+                expected_next=self._next_frame_index,
+                max_forward_grab_skip=effective_grab_skip,
+                grab_skip_disabled=per_call_grab_disabled,
+                cfr_keyframe_indices=getattr(self, "_cfr_keyframe_indices", None),
+                should_cancel=should_cancel,
+                progress_callback=progress_callback,
+            )
+        except FrameLoadCancelled as cancelled:
+            self._next_frame_index = cancelled.current_frame
+            raise
         self._next_frame_index = next_expected
-        self._grab_skip_disabled = grab_disabled
+        if not per_call_grab_disabled:
+            self._grab_skip_disabled = grab_disabled
         return ok, frame_bgr
 
     def _resolve_timestamp_msec_locked(self, frame_index: int) -> Optional[float]:
@@ -910,6 +1332,8 @@ class CV2Video:
         frame_number: int,
         *,
         max_forward_grab_skip: Optional[int] = None,
+        should_cancel: Optional[Callable[[], bool]] = None,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
     ):
         frame_index = int(frame_number)
         with self._lock:
@@ -927,9 +1351,12 @@ class CV2Video:
                 self.current_frame_timestamp = self._first_frame_timestamp_msec
                 return self._first_frame.copy()
 
+            decode_started_ts = time.perf_counter()
             ok, frame_bgr = self._read_bgr_at_index_locked(
                 frame_index,
                 max_forward_grab_skip=max_forward_grab_skip,
+                should_cancel=should_cancel,
+                progress_callback=progress_callback,
             )
             if not ok or frame_bgr is None:
                 self._last_frame_index = None
@@ -942,6 +1369,35 @@ class CV2Video:
             self.current_frame_timestamp = ts_val
 
             frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            decode_elapsed_ms = (time.perf_counter() - decode_started_ts) * 1000.0
+            if decode_elapsed_ms >= _SLOW_SEEK_LOG_THRESHOLD_MS:
+                now_ts = time.perf_counter()
+                last_log_ts = float(getattr(self, "_last_slow_seek_log_ts", 0.0))
+                if (now_ts - last_log_ts) >= 2.0:
+                    self._last_slow_seek_log_ts = now_ts
+                    video_name = (
+                        self.video_file.name
+                        if getattr(self, "video_file", None) is not None
+                        else "<unknown>"
+                    )
+                    stats = self.keyframe_seek_stats()
+                    if stats.get("is_sparse"):
+                        logger.warning(
+                            "Slow seek to frame %d took %.1fms for '%s' "
+                            "(keyframes=%s, max_gop=%s; re-encode with -g 30 for fast seeking).",
+                            frame_index,
+                            decode_elapsed_ms,
+                            video_name,
+                            stats.get("keyframe_count"),
+                            stats.get("max_gop"),
+                        )
+                    else:
+                        logger.info(
+                            "Slow frame decode for frame %d took %.1fms for '%s'.",
+                            frame_index,
+                            decode_elapsed_ms,
+                            video_name,
+                        )
             if self._width is None or self._height is None:
                 self._height, self._width = (
                     int(frame_rgb.shape[0]),

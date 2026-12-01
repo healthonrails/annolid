@@ -1604,3 +1604,454 @@ def test_sidecar_qthreads_avoid_pyqt5_incompatible_priority_kwarg(
 
     assert len(started_calls) == 1
     assert stack_sizes and stack_sizes[0] >= 8 * 1024 * 1024
+
+
+def test_encoder_profiles_enforce_seekable_gop_and_prefer_libx264_over_openh264() -> (
+    None
+):
+    import annolid.utils.videos as videos_mod
+
+    profiles = videos_mod._candidate_encoder_profiles(
+        gop_size=videos_mod._resolve_encoder_gop_size(30.0)
+    )
+    names = [p.name for p in profiles]
+    assert names[0] == "h264_videotoolbox"
+    assert names.index("libx264") < names.index("libopenh264")
+    for profile in profiles:
+        assert "-g" in profile.args
+        gop_idx = profile.args.index("-g")
+        assert profile.args[gop_idx + 1] == "30"
+
+    assert videos_mod._resolve_encoder_gop_size(120.0) == 60
+    assert videos_mod._resolve_encoder_gop_size(15.0) == 15
+    assert videos_mod._resolve_encoder_gop_size(None) == 30
+
+
+def test_mp4_keyframe_index_parser_and_preemptible_same_gop_seek(
+    tmp_path: Path,
+) -> None:
+    import struct
+    import cv2
+    import numpy as np
+    from annolid.core.media.video import (
+        FrameLoadCancelled,
+        inspect_mp4_keyframe_index,
+        read_capture_frame_bgr,
+    )
+
+    def _box(box_type: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I4s", 8 + len(payload), box_type) + payload
+
+    def _make_minimal_mp4(
+        path: Path,
+        *,
+        sample_count: int,
+        stts_entries: list[tuple[int, int]],
+        keyframes_1based: list[int] | None,
+    ) -> None:
+        hdlr = _box(b"hdlr", b"\x00" * 8 + b"vide" + b"\x00" * 12)
+        stsz = _box(b"stsz", struct.pack(">III", 0, 0, sample_count))
+        stts_body = struct.pack(">II", 0, len(stts_entries)) + b"".join(
+            struct.pack(">II", c, d) for c, d in stts_entries
+        )
+        stts = _box(b"stts", stts_body)
+        stbl_children = stsz + stts
+        if keyframes_1based is not None:
+            stss_body = struct.pack(">II", 0, len(keyframes_1based)) + b"".join(
+                struct.pack(">I", k) for k in keyframes_1based
+            )
+            stbl_children += _box(b"stss", stss_body)
+        stbl = _box(b"stbl", stbl_children)
+        minf = _box(b"minf", stbl)
+        mdia = _box(b"mdia", hdlr + minf)
+        trak = _box(b"trak", mdia)
+        moov = _box(b"moov", trak)
+        path.write_bytes(_box(b"ftyp", b"isom\x00\x00\x02\x00isom") + moov)
+
+    one_kf_mp4 = tmp_path / "one_kf.mp4"
+    _make_minimal_mp4(
+        one_kf_mp4,
+        sample_count=5000,
+        stts_entries=[(5000, 512)],
+        keyframes_1based=[1],
+    )
+    info_1kf = inspect_mp4_keyframe_index(one_kf_mp4)
+    assert info_1kf is not None
+    assert info_1kf.is_cfr is True
+    assert info_1kf.keyframes == (0,)
+    assert info_1kf.keyframe_count == 1
+    assert info_1kf.max_gop == 5000
+
+    vfr_mp4 = tmp_path / "vfr.mp4"
+    _make_minimal_mp4(
+        vfr_mp4,
+        sample_count=100,
+        stts_entries=[(50, 512), (50, 1024)],
+        keyframes_1based=[1, 31, 61],
+    )
+    info_vfr = inspect_mp4_keyframe_index(vfr_mp4)
+    assert info_vfr is not None
+    assert info_vfr.is_cfr is False
+
+    # Fake capture verifying same-GOP forward grab avoids cap.set and supports cancellation.
+    class _FakeCap:
+        def __init__(self) -> None:
+            self.pos = 100
+            self.set_calls: list[int] = []
+            self.grab_calls = 0
+
+        def get(self, prop: int) -> float:
+            if prop == cv2.CAP_PROP_POS_FRAMES:
+                return float(self.pos)
+            return 0.0
+
+        def set(self, prop: int, value: float) -> bool:
+            if prop == cv2.CAP_PROP_POS_FRAMES:
+                self.pos = int(value)
+                self.set_calls.append(int(value))
+            return True
+
+        def grab(self) -> bool:
+            self.pos += 1
+            self.grab_calls += 1
+            return True
+
+        def read(self):
+            idx = self.pos
+            self.pos += 1
+            frame = np.full((4, 4, 3), idx % 255, dtype=np.uint8)
+            return True, frame
+
+    cap = _FakeCap()
+    # Jump 100 -> 250 on a single-keyframe CFR stream: must forward-grab without cap.set!
+    ok, frame, next_expected, grab_disabled = read_capture_frame_bgr(
+        cap,
+        250,
+        expected_next=100,
+        max_forward_grab_skip=16,
+        cfr_keyframe_indices=(0,),
+    )
+    assert ok is True
+    assert frame is not None
+    assert int(frame[0, 0, 0]) == 250
+    assert next_expected == 251
+    assert grab_disabled is False
+    assert cap.set_calls == []
+    assert cap.grab_calls == 150
+
+    # Cooperative cancellation mid-grab preserves intermediate frame index.
+    cap2 = _FakeCap()
+    cap2.pos = 10
+    checks = {"n": 0}
+
+    def _cancel_after_two_checks() -> bool:
+        checks["n"] += 1
+        return checks["n"] >= 3
+
+    with pytest.raises(FrameLoadCancelled) as exc_info:
+        read_capture_frame_bgr(
+            cap2,
+            500,
+            expected_next=10,
+            max_forward_grab_skip=16,
+            cfr_keyframe_indices=(0,),
+            should_cancel=_cancel_after_two_checks,
+        )
+    assert exc_info.value.current_frame == 42
+    assert cap2.pos == 42
+    assert cap2.set_calls == []
+
+
+def test_real_one_keyframe_mp4_same_gop_seek_is_pixel_exact(tmp_path: Path) -> None:
+    import subprocess
+    import cv2
+    import numpy as np
+    from annolid.core.media.video import CV2Video
+
+    try:
+        import imageio_ffmpeg
+
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        pytest.skip("imageio_ffmpeg not installed")
+
+    video_path = tmp_path / "single_keyframe.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=30:duration=12",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "99999",
+            "-keyint_min",
+            "99999",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
+            str(video_path),
+        ],
+        check=True,
+    )
+
+    reader = CV2Video(video_path)
+    try:
+        stats = reader.keyframe_seek_stats()
+        assert stats["is_sparse"] is True
+        assert stats["keyframe_count"] == 1
+        assert stats["is_cfr"] is True
+
+        _ = reader.load_frame(0)
+        f180 = reader.load_frame(180)
+        f260 = reader.load_frame(260)
+
+        # Compare pixel-for-pixel against fresh explicit OpenCV CAP_PROP_POS_FRAMES seeks.
+        ref_cap = cv2.VideoCapture(str(video_path))
+        try:
+            ref_cap.set(cv2.CAP_PROP_POS_FRAMES, 180)
+            ok1, ref180 = ref_cap.read()
+            assert ok1 and ref180 is not None
+            assert np.array_equal(f180, cv2.cvtColor(ref180, cv2.COLOR_BGR2RGB))
+
+            ref_cap.set(cv2.CAP_PROP_POS_FRAMES, 260)
+            ok2, ref260 = ref_cap.read()
+            assert ok2 and ref260 is not None
+            assert np.array_equal(f260, cv2.cvtColor(ref260, cv2.COLOR_BGR2RGB))
+        finally:
+            ref_cap.release()
+    finally:
+        reader.release()
+
+
+def test_load_frame_thread_cancels_superseded_seek_and_fast_stops() -> None:
+    _ensure_qapp()
+    import numpy as np
+    from annolid.core.media.video import FrameLoadCancelled
+
+    cancelled_frames: list[int] = []
+    emitted: list[int] = []
+    errors: list[tuple[int, str]] = []
+
+    class _PreemptibleLoader:
+        def total_frames(self) -> int:
+            return 1000
+
+        def load_frame(
+            self,
+            frame_number: int,
+            *,
+            max_forward_grab_skip=None,
+            should_cancel=None,
+            progress_callback=None,
+        ):
+            _ = max_forward_grab_skip, progress_callback
+            if frame_number == 500 and callable(should_cancel):
+                # Simulate a newer click arriving mid-seek.
+                loader.request(600)
+                if should_cancel():
+                    cancelled_frames.append(500)
+                    raise FrameLoadCancelled(current_frame=128)
+            return np.full((8, 8, 3), int(frame_number) % 255, dtype=np.uint8)
+
+    loader = LoadFrameThread(prefetch_enabled=False)
+    loader.set_video_loader(_PreemptibleLoader())
+    loader.res_frame.connect(lambda idx, _img: emitted.append(int(idx)))
+    loader.frame_error.connect(lambda idx, msg: errors.append((int(idx), msg)))
+
+    loader.request(500)
+    loader._optimized_load()
+    loader._optimized_load()
+
+    assert cancelled_frames == [500]
+    assert emitted == [600]
+    assert errors == []
+
+    # request_stop marks shutdown before blocking shutdown invocation.
+    loader.request_stop()
+    assert loader._shutting_down is True
+    loader.shutdown()
+
+
+def test_seek_status_indicator_and_duplicate_frame_paint_guard() -> None:
+    _ensure_qapp()
+    status_messages: list[str] = []
+    cleared = {"count": 0}
+    painted: list[int] = []
+
+    class _DummyStatusBar:
+        def showMessage(self, msg: str, _timeout: int = 0) -> None:
+            status_messages.append(msg)
+
+        def clearMessage(self) -> None:
+            cleared["count"] += 1
+
+    class _DummyPlaybackWindow(FramePlaybackMixin):
+        def __init__(self) -> None:
+            self.frame_number = 0
+            self.num_frames = 1000
+            self.isPlaying = False
+            self.dirty = False
+            self.filename = ""
+            self.video_results_folder = None
+            self.timeline_panel = None
+            self.caption_widget = None
+            self.seekbar = None
+            self.frameJumpInput = None
+            self.fps = 30.0
+            self.image = None
+            self._last_rendered_frame_number = None
+            self._last_rendered_was_scrub_preview = False
+            self._status_bar = _DummyStatusBar()
+            self.video_loader = SimpleNamespace(
+                keyframe_seek_stats=lambda: {"is_sparse": True, "max_gop": 1000}
+            )
+            self.frame_loader = SimpleNamespace(
+                get_cached_frame=lambda _f: None,
+                get_cached_timestamp=lambda _f: None,
+                request=lambda _f: None,
+            )
+
+        def statusBar(self):
+            return self._status_bar
+
+        def _sync_frame_side_panels(self, _frame_number: int) -> None:
+            return
+
+        def image_to_canvas(self, qimage, _filename, frame_number) -> None:
+            self.image = qimage
+            painted.append(int(frame_number))
+
+    win = _DummyPlaybackWindow()
+    win.set_frame_number(500)
+    win._on_seek_status_timeout()
+    assert status_messages
+    assert "500" in status_messages[-1]
+    assert "sparse keyframes" in status_messages[-1]
+
+    win._on_frame_seek_progress(500, 200, 2000)
+    assert "(200/500)" in status_messages[-1]
+
+    qimg = QtGui.QImage(8, 8, QtGui.QImage.Format_RGB888)
+    win._on_frame_loaded(500, qimg)
+    assert painted == [500]
+    assert cleared["count"] >= 1
+
+    # Duplicate delivery of the exact same completed QImage is skipped.
+    win._on_frame_loaded(500, qimg)
+    assert painted == [500]
+
+
+def test_middle_frame_cold_store_defers_enrichment_and_prefetch_skips_cold_scan(
+    tmp_path: Path,
+) -> None:
+    _ensure_qapp()
+    from collections import deque
+    from annolid.gui.mixins.annotation_loading_mixin import AnnotationLoadingMixin
+    from annolid.gui.mixins.canvas_workflow_mixin import CanvasWorkflowMixin
+
+    results_dir = tmp_path / "long_vid"
+    results_dir.mkdir()
+    store_path = results_dir / "long_vid_annotations.ndjson"
+    store_path.write_text('{"frame":500,"shapes":[]}\n', encoding="utf-8")
+
+    enrichment_calls: list[int] = []
+    pixmap_loads: list[int] = []
+
+    class _DummyCanvas:
+        def __init__(self) -> None:
+            self.shapes = []
+            self._updates = True
+
+        def updatesEnabled(self) -> bool:
+            return self._updates
+
+        def setUpdatesEnabled(self, flag: bool) -> None:
+            self._updates = bool(flag)
+
+        def update(self) -> None:
+            return
+
+        def setEnabled(self, _flag: bool) -> None:
+            return
+
+        def loadPixmap(self, _pixmap, defer_ai_sync: bool = False) -> None:
+            _ = defer_ai_sync
+            pixmap_loads.append(1)
+
+    class _DummyWindow(CanvasWorkflowMixin, AnnotationLoadingMixin):
+        _COLD_STORE_DEFER_BYTES = 1
+
+        def __init__(self) -> None:
+            self.canvas = _DummyCanvas()
+            self._config = {"keep_prev": False, "keep_prev_scale": False}
+            self.video_file = str(tmp_path / "long_vid.mp4")
+            self.video_results_folder = results_dir
+            self.video_loader = object()
+            self.tracking_data_controller = SimpleNamespace(
+                is_sidecar_loading=lambda: True
+            )
+            self._defer_first_frame_enrichment = False
+            self._fit_window_applied_video_key = self.video_file
+            self.zoomMode = 0
+            self.zoom_values = {}
+            self.scroll_values = {}
+            self.zoomWidget = SimpleNamespace(value=lambda: 100)
+            self.frame_number = 500
+            self.filename = str(results_dir / "long_vid_000000500.png")
+
+        def resetState(self, clear_trails: bool = False) -> None:
+            _ = clear_trails
+
+        def _deactivate_pca_map(self) -> None:
+            return
+
+        def setClean(self) -> None:
+            return
+
+        def adjustScale(self, initial: bool = False) -> None:
+            _ = initial
+
+        def setFitWindow(self, _flag: bool) -> None:
+            return
+
+        def _run_frame_enrichment(self, *, frame_number: int, filename, qimage) -> bool:
+            _ = filename, qimage
+            enrichment_calls.append(int(frame_number))
+            return True
+
+    win = _DummyWindow()
+    AnnotationStore.invalidate_cache(store_path)
+    qimg = QtGui.QImage(8, 8, QtGui.QImage.Format_RGB888)
+
+    # Clicking middle frame 500 while store is cold paints immediately without blocking.
+    win.image_to_canvas(qimg, Path(win.filename), 500)
+    assert pixmap_loads == [1]
+    assert enrichment_calls == []
+    assert win._pending_initial_store_enrichment is not None
+    assert win._pending_initial_store_enrichment[0] == 500
+    assert win.canvas.updatesEnabled() is True
+
+    # Neighbor label prefetch must NOT synchronously scan the cold store on the GUI thread.
+    prefetched: list[int] = []
+    win._prefetch_label_for_frame = lambda idx, _p: prefetched.append(int(idx))
+    win._frame_label_prefetch_queue = deque([501, 502])
+    win._frame_label_prefetch_active = True
+    win._drain_label_prefetch_queue(Path(win.filename), video_token=win.video_file)
+    assert prefetched == []
+    assert list(win._frame_label_prefetch_queue) == []
+
+    # Once background indexing finishes, applying pending enrichment populates frame 500.
+    win._apply_pending_initial_store_enrichment()
+    assert enrichment_calls == [500]
