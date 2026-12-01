@@ -6,6 +6,7 @@ from lean ``annolid[gui]`` and frozen desktop entry points.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import ipaddress
 import re
@@ -443,15 +444,22 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         self._allow_loopback = bool(allow_loopback)
 
     def connect(self) -> None:
-        self.sock = _dial_pinned_socket(
+        raw_sock = _dial_pinned_socket(
             self._pinned_ips,
             self.port,
             self.timeout,
             self.source_address,
             allow_loopback=self._allow_loopback,
         )
-        if self._tunnel_host:
-            self._tunnel()
+        self.sock = raw_sock
+        try:
+            if self._tunnel_host:
+                self._tunnel()
+        except Exception:
+            self.sock = None
+            with contextlib.suppress(Exception):
+                raw_sock.close()
+            raise
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -481,20 +489,27 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         self._allow_loopback = bool(allow_loopback)
 
     def connect(self) -> None:
-        self.sock = _dial_pinned_socket(
+        raw_sock = _dial_pinned_socket(
             self._pinned_ips,
             self.port,
             self.timeout,
             self.source_address,
             allow_loopback=self._allow_loopback,
         )
-        if self._tunnel_host:
-            self._tunnel()
-        server_hostname = self._tunnel_host or self.host
-        self.sock = self._context.wrap_socket(
-            self.sock,
-            server_hostname=server_hostname,
-        )
+        self.sock = raw_sock
+        try:
+            if self._tunnel_host:
+                self._tunnel()
+            server_hostname = self._tunnel_host or self.host
+            self.sock = self._context.wrap_socket(
+                self.sock,
+                server_hostname=server_hostname,
+            )
+        except Exception:
+            self.sock = None
+            with contextlib.suppress(Exception):
+                raw_sock.close()
+            raise
 
 
 class _PinnedHTTPHandler(urllib.request.HTTPHandler):

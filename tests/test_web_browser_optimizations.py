@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import ssl
 import sys
 import types
 import urllib.error
@@ -711,13 +712,21 @@ def test_safe_http_pins_resolved_ips_disables_env_proxies_and_strips_downgrade_r
     dialed: list[tuple[str, int]] = []
     wrapped: list[str] = []
 
+    created_sockets: list[_FakeSocket] = []
+
     class _FakeSocket:
-        pass
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
 
     def _fake_create_connection(address, timeout=None, source_address=None):
         del timeout, source_address
         dialed.append((address[0], int(address[1])))
-        return _FakeSocket()
+        sock = _FakeSocket()
+        created_sockets.append(sock)
+        return sock
 
     def _fail_getaddrinfo(*args, **kwargs):
         raise AssertionError("Pinned connection must not re-resolve DNS")
@@ -734,6 +743,9 @@ def test_safe_http_pins_resolved_ips_disables_env_proxies_and_strips_downgrade_r
     assert dialed == [("93.184.216.34", 80)]
 
     class _FakeSSLContext:
+        verify_mode = ssl.CERT_REQUIRED
+        check_hostname = True
+
         def wrap_socket(self, sock, server_hostname=None):
             wrapped.append(str(server_hostname or ""))
             return sock
@@ -747,6 +759,23 @@ def test_safe_http_pins_resolved_ips_disables_env_proxies_and_strips_downgrade_r
     https_conn.connect()
     assert dialed[-1] == ("93.184.216.34", 443)
     assert wrapped == ["example.org"]
+
+    # Raw TCP socket is closed and cleared if TLS handshake fails.
+    class _FailingSSLContext(_FakeSSLContext):
+        def wrap_socket(self, sock, server_hostname=None):
+            del sock, server_hostname
+            raise ssl.SSLError("tls handshake failed")
+
+    failing_https = safe_http._PinnedHTTPSConnection(  # noqa: SLF001
+        "example.org",
+        443,
+        context=_FailingSSLContext(),  # type: ignore[arg-type]
+        pinned_ips=("93.184.216.34",),
+    )
+    with pytest.raises(ssl.SSLError, match="tls handshake failed"):
+        failing_https.connect()
+    assert failing_https.sock is None
+    assert created_sockets[-1].closed is True
 
     # Private pinned IPs must be rejected at dial time.
     bad_conn = safe_http._PinnedHTTPConnection(  # noqa: SLF001
@@ -829,14 +858,10 @@ def test_safe_http_pins_resolved_ips_disables_env_proxies_and_strips_downgrade_r
     assert not any(k.lower() == "authorization" for k in redirected.headers)
 
 
-def test_save_pdf_task_sync_pinned_transport_and_atomic_magic_validation(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    import httpcore
-    import httpx
+def test_save_pdf_task_sync_pinned_transport(monkeypatch) -> None:
+    httpcore = pytest.importorskip("httpcore")
+    httpx = pytest.importorskip("httpx")
     from annolid.gui.widgets.web_viewer_tasks import (
-        _SavePdfTask,
         _build_pinned_sync_httpx_transport,
     )
 
@@ -880,6 +905,13 @@ def test_save_pdf_task_sync_pinned_transport_and_atomic_magic_validation(
             transport._network_backend.connect_unix_socket("/tmp/test.sock")  # noqa: SLF001
     finally:
         transport.close()
+
+
+def test_save_pdf_task_pmc_pow_atomic_magic_validation(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from annolid.gui.widgets.web_viewer_tasks import _SavePdfTask
 
     # Verify _SavePdfTask._download_with_pmc_pow passes trust_env=False, max_redirects=5,
     # and rejects non-PDF payload without leaving an output file behind.
@@ -937,6 +969,40 @@ def test_save_pdf_task_sync_pinned_transport_and_atomic_magic_validation(
     assert not out_pdf.exists()
     assert captured_kwargs.get("trust_env") is False
     assert captured_kwargs.get("max_redirects") == 5
+
+    # If httpx.Client() fails before entering its context manager, the pinned transport is closed.
+    transport_closed = False
+
+    class _FakePinnedTransport:
+        def close(self) -> None:
+            nonlocal transport_closed
+            transport_closed = True
+
+    class _FailingClient:
+        def __init__(self, **kwargs):
+            del kwargs
+            raise RuntimeError("client init failed")
+
+    import annolid.gui.widgets.web_viewer_tasks as web_viewer_tasks_mod
+
+    monkeypatch.setattr(
+        web_viewer_tasks_mod,
+        "_build_pinned_sync_httpx_transport",
+        lambda _httpx: _FakePinnedTransport(),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "httpx",
+        types.SimpleNamespace(Client=_FailingClient),
+    )
+    ok_fail, err_fail = task._download_with_pmc_pow(  # noqa: SLF001
+        candidate_url="https://pmc.ncbi.nlm.nih.gov/articles/PMC1/pdf/paper.pdf",
+        source_url="https://pmc.ncbi.nlm.nih.gov/articles/PMC1/",
+        output_path=tmp_path / "client_fail.pdf",
+    )
+    assert ok_fail is False
+    assert "client init failed" in err_fail.lower()
+    assert transport_closed is True
 
 
 def test_download_pdf_tool_pmc_pow_rejects_private_redirect_and_bad_magic(

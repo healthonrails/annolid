@@ -471,8 +471,10 @@ class _SavePdfTask(QtCore.QRunnable):
             client_kwargs["transport"] = pinned_transport
 
         max_challenge_html_bytes = 2 * 1024 * 1024
+        client_entered = False
         try:
             with httpx.Client(**client_kwargs) as client:
+                client_entered = True
                 with client.stream("GET", candidate_url, headers=headers) as initial:
                     initial_final_url = str(getattr(initial, "url", "") or "")
                     if initial_final_url and initial_final_url != candidate_url:
@@ -561,6 +563,10 @@ class _SavePdfTask(QtCore.QRunnable):
                     )
         except Exception as exc:
             return False, f"Failed to save PDF: {exc}"
+        finally:
+            if pinned_transport is not None and not client_entered:
+                with contextlib.suppress(Exception):
+                    pinned_transport.close()
         return True, ""
 
     def run(self) -> None:  # pragma: no cover - network + filesystem
