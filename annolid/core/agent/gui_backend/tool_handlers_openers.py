@@ -1,10 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path
 from typing import Awaitable, Callable, Dict, List, Optional
+from urllib.parse import urlparse
 
+from annolid.core.agent.gui_backend.heuristics import (
+    _BARE_DOMAIN_RE,
+    _is_probable_bare_domain,
+    strip_unbalanced_url_trailing_chars,
+)
 from annolid.core.agent.security_network import validate_public_url_target
+
+_ARXIV_HOSTS = frozenset({"arxiv.org", "www.arxiv.org", "export.arxiv.org"})
 
 
 def extract_first_web_url(
@@ -17,17 +26,11 @@ def extract_first_web_url(
         return ""
     candidates = extract_web_urls(raw)
     if raw.lower().startswith(("http://", "https://")) and raw not in candidates:
-        candidates.insert(0, raw.rstrip(").,;!?"))
+        candidates.insert(0, strip_unbalanced_url_trailing_chars(raw))
     if not candidates:
-        domain_match = re.search(
-            r"\b(?:www\.)?[a-z0-9][a-z0-9\-]{0,62}"
-            r"(?:\.[a-z0-9][a-z0-9\-]{0,62})+(?::\d+)?(?:/[^\s<>\"]*)?",
-            raw,
-            flags=re.IGNORECASE,
-        )
-        if domain_match:
-            domain_url = str(domain_match.group(0) or "").strip().rstrip(").,;!?")
-            if domain_url:
+        for domain_match in _BARE_DOMAIN_RE.finditer(raw):
+            domain_url = strip_unbalanced_url_trailing_chars(domain_match.group(0))
+            if domain_url and _is_probable_bare_domain(domain_url):
                 return f"https://{domain_url}"
         return ""
     return str(candidates[0] or "").strip()
@@ -80,7 +83,7 @@ async def open_url_tool(
     lower_target = target_url.lower()
     is_web_url = lower_target.startswith(("http://", "https://"))
     if is_web_url:
-        ok, error = validate_public_url_target(target_url)
+        ok, error = await asyncio.to_thread(validate_public_url_target, target_url)
         if not ok:
             return {
                 "ok": False,
@@ -88,8 +91,16 @@ async def open_url_tool(
             }
 
     candidate_url = target_url
-    arxiv_match = re.search(
-        r"arxiv\.org/(?:pdf|abs)/(\d{4}\.\d{4,5}(?:v\d+)?)", candidate_url
+    parsed_candidate = urlparse(candidate_url)
+    candidate_host = str(parsed_candidate.hostname or "").strip().lower().rstrip(".")
+    arxiv_match = (
+        re.match(
+            r"^/(?:pdf|abs)/(\d{4}\.\d{4,5}(?:v\d+)?)(?:\.pdf)?/?$",
+            str(parsed_candidate.path or ""),
+            flags=re.IGNORECASE,
+        )
+        if candidate_host in _ARXIV_HOSTS
+        else None
     )
     if arxiv_match:
         arxiv_id = arxiv_match.group(1)

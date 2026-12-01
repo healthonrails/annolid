@@ -13,6 +13,7 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 from annolid.core.agent.security_network import (
     public_httpx_client_kwargs,
     validate_http_url_shape,
+    validate_public_url_target,
 )
 from annolid.services.pdf_parsing import (
     extract_pdf_text as service_extract_pdf_text,
@@ -484,11 +485,24 @@ class DownloadPdfTool(FunctionTool):
         try:
             async with httpx.AsyncClient(
                 follow_redirects=True,
-                max_redirects=8,
+                max_redirects=5,
                 timeout=60.0,
                 **public_httpx_client_kwargs(),
             ) as client:
                 async with client.stream("GET", url, headers=headers) as initial:
+                    initial_final_url = str(initial.url)
+                    ok_init, err_init = validate_http_url_shape(initial_final_url)
+                    if ok_init and initial_final_url != url:
+                        ok_init, err_init = await asyncio.to_thread(
+                            validate_public_url_target, initial_final_url
+                        )
+                    if not ok_init:
+                        return {
+                            "error": f"Final URL validation failed: {err_init}",
+                            "url": url,
+                            "finalUrl": initial_final_url,
+                            "status": int(initial.status_code),
+                        }
                     initial_type = str(initial.headers.get("content-type", "")).lower()
                     if initial_type.startswith("application/pdf"):
                         return None
@@ -519,9 +533,21 @@ class DownloadPdfTool(FunctionTool):
                 status_code = 0
                 final_url = url
                 async with client.stream("GET", url, headers=headers) as response:
-                    response.raise_for_status()
                     status_code = int(response.status_code)
                     final_url = str(response.url)
+                    ok_final, err_final = validate_http_url_shape(final_url)
+                    if ok_final and final_url != url:
+                        ok_final, err_final = await asyncio.to_thread(
+                            validate_public_url_target, final_url
+                        )
+                    if not ok_final:
+                        return {
+                            "error": f"Final URL validation failed: {err_final}",
+                            "url": url,
+                            "finalUrl": final_url,
+                            "status": status_code,
+                        }
+                    response.raise_for_status()
                     content_type = str(response.headers.get("content-type", "")).lower()
                     if not content_type.startswith("application/pdf"):
                         return {
@@ -530,8 +556,8 @@ class DownloadPdfTool(FunctionTool):
                                 "not allowed"
                             ),
                             "url": url,
-                            "finalUrl": str(response.url),
-                            "status": int(response.status_code),
+                            "finalUrl": final_url,
+                            "status": status_code,
                         }
                     bytes_written = await stream_response_to_atomic_file(
                         response,
@@ -539,6 +565,16 @@ class DownloadPdfTool(FunctionTool):
                         max_bytes=max_bytes,
                         overwrite=overwrite,
                     )
+                if not self._has_pdf_magic_header(dst):
+                    with contextlib.suppress(OSError):
+                        dst.unlink(missing_ok=True)
+                    return {
+                        "error": "Downloaded file is not a valid PDF.",
+                        "url": url,
+                        "finalUrl": final_url,
+                        "status": int(status_code or 200),
+                        "output_path": str(dst),
+                    }
                 return {
                     "url": url,
                     "finalUrl": final_url,
@@ -662,6 +698,16 @@ class DownloadPdfTool(FunctionTool):
                 if normalized not in candidates:
                     candidates.append(normalized)
         return candidates
+
+    @staticmethod
+    def _has_pdf_magic_header(path: Path) -> bool:
+        try:
+            with path.open("rb") as handle:
+                head = handle.read(256)
+        except OSError:
+            return False
+        stripped = head.lstrip(b"\xef\xbb\xbf \t\r\n")
+        return stripped.startswith(b"%PDF-")
 
     def _extract_pdf_title(self, pdf_path: Path) -> str | None:
         return service_extract_pdf_title(pdf_path)

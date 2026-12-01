@@ -12,6 +12,14 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 from urllib.parse import urlparse
 
+from annolid.utils.safe_http import (
+    _BLOCKED_NETWORKS as _SAFE_HTTP_BLOCKED_NETWORKS,
+    is_blocked_internal_hostname,
+    is_blocked_ip,
+    normalize_ip,
+    parse_ip_literal,
+)
+
 try:
     import httpx as _httpx
 except ImportError:  # pragma: no cover - web tooling is optional
@@ -22,40 +30,28 @@ try:
 except ImportError:  # pragma: no cover - web tooling is optional
     _httpcore = None
 
-_BLOCKED_NETWORKS = tuple(
-    ipaddress.ip_network(value)
-    for value in (
-        "0.0.0.0/8",
-        "10.0.0.0/8",
-        "100.64.0.0/10",
-        "127.0.0.0/8",
-        "169.254.0.0/16",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "::/128",
-        "::1/128",
-        "fc00::/7",
-        "fe80::/10",
-    )
-)
+_BLOCKED_NETWORKS = _SAFE_HTTP_BLOCKED_NETWORKS
 _URL_RE = re.compile(r"https?://[^\s\"'`;|<>]+", re.IGNORECASE)
 _UNSAFE_URL_CHARACTER_RE = re.compile(r"[\x00-\x20\x7f]")
 _MAX_AGENT_URL_LENGTH = 8192
+_VALIDATED_TARGET_EXT_KEY = "annolid_validated_target"
 
 
 def _normalize_address(
     address: ipaddress.IPv4Address | ipaddress.IPv6Address,
 ) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
-    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-        return address.ipv4_mapped
-    return address
+    return normalize_ip(address)
 
 
 def _is_blocked_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    normalized = _normalize_address(address)
-    if not normalized.is_global:
-        return True
-    return any(normalized in network for network in _BLOCKED_NETWORKS)
+    return is_blocked_ip(address, allow_loopback=False)
+
+
+def _strip_host(hostname: object) -> str:
+    host = str(hostname or "").strip().lower().rstrip(".")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    return host
 
 
 def validate_http_url_shape(url: str) -> tuple[bool, str]:
@@ -81,7 +77,7 @@ def validate_http_url_shape(url: str) -> tuple[bool, str]:
         return False, "Missing domain"
     if parsed.username is not None or parsed.password is not None:
         return False, "Embedded URL credentials are not allowed"
-    hostname = str(parsed.hostname or "").strip().lower().rstrip(".")
+    hostname = _strip_host(parsed.hostname)
     if not hostname:
         return False, "Missing hostname"
     try:
@@ -91,12 +87,13 @@ def validate_http_url_shape(url: str) -> tuple[bool, str]:
     if port is not None and not 1 <= port <= 65535:
         return False, "Invalid URL port"
 
-    try:
-        address = ipaddress.ip_address(hostname)
-    except ValueError:
-        address = None
-    if address is not None and _is_blocked_address(address):
-        return False, f"Blocked private or internal address: {address}"
+    address = parse_ip_literal(hostname)
+    if address is not None:
+        if _is_blocked_address(address):
+            return False, f"Blocked private or internal address: {address}"
+        return True, ""
+    if is_blocked_internal_hostname(hostname, allow_loopback=False):
+        return False, f"Blocked private or internal hostname: {hostname}"
     return True, ""
 
 
@@ -113,38 +110,8 @@ def resolve_public_url_target(
     if not ok:
         return False, error, ()
     parsed = urlparse(raw_url)
-    hostname = str(parsed.hostname or "").strip().lower().rstrip(".")
-
-    try:
-        address = ipaddress.ip_address(hostname)
-    except ValueError:
-        address = None
-    if address is not None and _is_blocked_address(address):
-        return False, f"Blocked private or internal address: {address}", ()
-
-    try:
-        infos = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
-    except OSError:
-        return False, f"Cannot resolve hostname: {hostname}", ()
-
-    resolved_addresses: list[str] = []
-    for info in infos:
-        try:
-            resolved = ipaddress.ip_address(info[4][0])
-        except (IndexError, ValueError):
-            continue
-        if _is_blocked_address(resolved):
-            return (
-                False,
-                f"Blocked private or internal resolved address: {resolved}",
-                (),
-            )
-        normalized = str(_normalize_address(resolved))
-        if normalized not in resolved_addresses:
-            resolved_addresses.append(normalized)
-    if not resolved_addresses:
-        return False, f"Hostname did not resolve to a usable address: {hostname}", ()
-    return True, "", tuple(resolved_addresses)
+    hostname = _strip_host(parsed.hostname)
+    return _resolve_public_host(hostname)
 
 
 def validate_public_url_target(url: str) -> tuple[bool, str]:
@@ -228,20 +195,16 @@ def _get_legacy_pinned_dns_lock() -> asyncio.Lock:
 
 def _resolve_public_host(host: str) -> tuple[bool, str, tuple[str, ...]]:
     """Resolve and validate a bare hostname or IP literal to public IP(s)."""
-    normalized_host = str(host or "").strip().lower().rstrip(".")
+    normalized_host = _strip_host(host)
     if not normalized_host:
         return False, "Missing hostname", ()
-    # Strip optional IPv6 brackets.
-    if normalized_host.startswith("[") and normalized_host.endswith("]"):
-        normalized_host = normalized_host[1:-1]
-    try:
-        address = ipaddress.ip_address(normalized_host)
-    except ValueError:
-        address = None
+    address = parse_ip_literal(normalized_host)
     if address is not None:
         if _is_blocked_address(address):
             return False, f"Blocked private or internal address: {address}", ()
         return True, "", (str(_normalize_address(address)),)
+    if is_blocked_internal_hostname(normalized_host, allow_loopback=False):
+        return False, f"Blocked private or internal hostname: {normalized_host}", ()
 
     try:
         infos = socket.getaddrinfo(
@@ -297,13 +260,13 @@ if _httpcore is not None:
             local_address: str | None = None,
             socket_options: Any | None = None,
         ) -> Any:
-            host_key = str(host or "").strip().lower().rstrip(".")
-            if host_key.startswith("[") and host_key.endswith("]"):
-                host_key = host_key[1:-1]
+            host_key = _strip_host(host)
             pinned_map = _PINNED_HOST_IPS.get()
             candidate_ips = pinned_map.get(host_key)
             if not candidate_ips:
-                ok, error, candidate_ips = _resolve_public_host(host_key)
+                ok, error, candidate_ips = await asyncio.to_thread(
+                    _resolve_public_host, host_key
+                )
                 if not ok:
                     raise _httpcore.ConnectError(error)
 
@@ -411,12 +374,25 @@ if _httpx is not None:
 
         async def handle_async_request(self, request: object) -> object:
             url = str(getattr(request, "url", "") or "")
-            ok, error, resolved_ips = resolve_public_url_target(url)
-            if not ok:
-                raise _httpx.RequestError(error, request=request)
-            hostname = str(urlparse(url).hostname or "").strip().lower().rstrip(".")
-            if hostname.startswith("[") and hostname.endswith("]"):
-                hostname = hostname[1:-1]
+            resolved_ips: tuple[str, ...] = ()
+            extensions = getattr(request, "extensions", None)
+            if isinstance(extensions, dict):
+                cached = extensions.get(_VALIDATED_TARGET_EXT_KEY)
+                if (
+                    isinstance(cached, tuple)
+                    and len(cached) == 2
+                    and cached[0] == url
+                    and isinstance(cached[1], tuple)
+                    and cached[1]
+                ):
+                    resolved_ips = cached[1]
+            if not resolved_ips:
+                ok, error, resolved_ips = await asyncio.to_thread(
+                    resolve_public_url_target, url
+                )
+                if not ok:
+                    raise _httpx.RequestError(error, request=request)
+            hostname = _strip_host(urlparse(url).hostname)
             updated_map = dict(_PINNED_HOST_IPS.get())
             if hostname:
                 updated_map[hostname] = resolved_ips
@@ -460,9 +436,12 @@ def contains_private_url_target(text: str) -> tuple[bool, str]:
 async def guard_public_httpx_request(request: object) -> None:
     """Reject an httpx request before it follows an unsafe redirect target."""
     url = str(getattr(request, "url", "") or "")
-    ok, error = validate_public_url_target(url)
+    ok, error, resolved_ips = await asyncio.to_thread(resolve_public_url_target, url)
     if not ok:
         raise ValueError(f"Blocked private or internal request target: {error}")
+    extensions = getattr(request, "extensions", None)
+    if isinstance(extensions, dict) and resolved_ips:
+        extensions[_VALIDATED_TARGET_EXT_KEY] = (url, resolved_ips)
 
 
 def public_httpx_event_hooks() -> dict[str, list[object]]:

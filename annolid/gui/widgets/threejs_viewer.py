@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import html
-import importlib
 import json
-import sys
 import time
 from pathlib import Path
 from typing import List, Optional
@@ -26,7 +24,11 @@ from annolid.gui.widgets.threejs_viewer_server import (
     _ensure_threejs_http_server,
     _register_threejs_http_model,
 )
-from annolid.gui.widgets.webengine_lifecycle import release_webengine_view
+from annolid.gui.widgets.webengine_lifecycle import (
+    create_ephemeral_web_profile,
+    release_webengine_view,
+    try_load_qtwebengine_widgets,
+)
 from annolid.gui.threejs_support import supports_threejs_canvas
 from annolid.utils.logger import logger
 
@@ -84,20 +86,35 @@ def _build_threejs_webengine_page_class():
         def createWindow(
             self, windowType: QtWebEngineWidgets.QWebEnginePage.WebWindowType
         ) -> QtWebEngineWidgets.QWebEnginePage:
+            del windowType
             try:
                 page = _ThreeJsWebEnginePage(self.profile(), self)
             except Exception:
                 page = _ThreeJsWebEnginePage(self)
 
+            disposed = {"done": False}
+
+            def _dispose_popup() -> None:
+                if disposed["done"]:
+                    return
+                disposed["done"] = True
+                try:
+                    page.deleteLater()
+                except Exception:
+                    pass
+
             def handle_url_changed(url: QtCore.QUrl) -> None:
-                if url.isValid() and not url.isEmpty():
+                if disposed["done"]:
+                    return
+                if url is None or not url.isValid() or url.isEmpty():
+                    return
+                scheme = str(url.scheme() or "").strip().lower()
+                if scheme in {"http", "https"}:
                     QtGui.QDesktopServices.openUrl(url)
-                    # We can't easily close/delete the page immediately here
-                    # as it's still in the middle of being created.
-                    # QTimer.singleShot(0, ...) is a common trick.
-                    QtCore.QTimer.singleShot(0, page.deleteLater)
+                QtCore.QTimer.singleShot(0, _dispose_popup)
 
             page.urlChanged.connect(handle_url_changed)
+            QtCore.QTimer.singleShot(5000, _dispose_popup)
             return page
 
         def acceptNavigationRequest(  # noqa: N802 - Qt override
@@ -138,31 +155,16 @@ def _ensure_webengine_loaded() -> bool:
         and _ThreeJsWebEnginePage is not None
     ):
         return True
-    try:
-        importlib.invalidate_caches()
-        if sys.modules.get("qtpy.QtWebEngineWidgets") is None:
-            sys.modules.pop("qtpy.QtWebEngineWidgets", None)
-        from annolid.infrastructure.runtime import (
-            configure_qtwebengine_chromium_flags,
-            configure_qtwebengine_resource_paths,
-        )
-
-        configure_qtwebengine_resource_paths()
-        configure_qtwebengine_chromium_flags()
-    except Exception:
-        pass
-    try:
-        from qtpy import QtWebEngineWidgets as _qwe  # type: ignore
-
-        QtWebEngineWidgets = _qwe
-        _WEBENGINE_AVAILABLE = True
-        if _ThreeJsWebEnginePage is None:
-            _ThreeJsWebEnginePage = _build_threejs_webengine_page_class()
-        return True
-    except Exception:
+    loaded = try_load_qtwebengine_widgets()
+    if loaded is None:
         QtWebEngineWidgets = None  # type: ignore
         _WEBENGINE_AVAILABLE = False
         return False
+    QtWebEngineWidgets = loaded
+    _WEBENGINE_AVAILABLE = True
+    if _ThreeJsWebEnginePage is None:
+        _ThreeJsWebEnginePage = _build_threejs_webengine_page_class()
+    return True
 
 
 if _WEBENGINE_AVAILABLE and QtWebEngineWidgets is not None:
@@ -172,26 +174,10 @@ if _WEBENGINE_AVAILABLE and QtWebEngineWidgets is not None:
 def _create_ephemeral_web_profile(
     parent: Optional[QtCore.QObject],
 ) -> Optional[QtCore.QObject]:
+    del parent
     if not _WEBENGINE_AVAILABLE:
         return None
-    try:
-        # Keep profile unmanaged by parent so close-event teardown can enforce
-        # page-before-profile deletion order.
-        _ = parent
-        profile = QtWebEngineWidgets.QWebEngineProfile()
-        cookie_policy = getattr(
-            QtWebEngineWidgets.QWebEngineProfile, "NoPersistentCookies", None
-        )
-        if cookie_policy is not None:
-            profile.setPersistentCookiesPolicy(cookie_policy)
-        cache_kind = getattr(
-            QtWebEngineWidgets.QWebEngineProfile, "MemoryHttpCache", None
-        )
-        if cache_kind is not None:
-            profile.setHttpCacheType(cache_kind)
-        return profile
-    except Exception:
-        return None
+    return create_ephemeral_web_profile(QtWebEngineWidgets)
 
 
 class ThreeJsViewerWidget(QtWidgets.QWidget):

@@ -2186,7 +2186,7 @@ class StreamingChatTask(
             find_forms=self._tool_gui_web_find_forms,
             capture_screenshot=self._tool_gui_web_capture_screenshot,
             describe_view=self._tool_gui_web_describe_view,
-            sleep_ms=lambda ms: QtCore.QThread.msleep(ms),
+            sleep_ms=lambda ms: asyncio.sleep(max(0, int(ms)) / 1000.0),
         )
 
     @staticmethod

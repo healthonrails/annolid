@@ -21,22 +21,31 @@ from annolid.core.agent.security_network import (
     validate_http_url_shape,
 )
 from annolid.utils.logger import logger
-from annolid.utils.safe_http import safe_urlopen, validate_http_url
+from annolid.utils.safe_http import (
+    _BLOCKED_INTERNAL_HOSTNAMES as _BLOCKED_INTERNAL_HOSTNAMES,
+    _BLOCKED_INTERNAL_SUFFIXES as _BLOCKED_INTERNAL_SUFFIXES,
+    is_blocked_internal_hostname,
+    safe_urlopen,
+    validate_http_url,
+)
 
 from .function_base import FunctionTool
 from .function_registry import FunctionToolRegistry
 from .resolve import ensure_node_env, resolve_command
-from .web_runtime import UNTRUSTED_WEB_CONTENT_BANNER
+from .web_runtime import UNTRUSTED_WEB_CONTENT_BANNER, sanitize_web_error
 
 # Global session and browser state for MCP browser tools
 _mcp_browser_session: Optional[Any] = None
 _mcp_browser_stack: Optional[Any] = None
+_mcp_browser_loop: Optional[asyncio.AbstractEventLoop] = None
 _mcp_browser_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
 _mcp_session_evaluate_support: "weakref.WeakKeyDictionary[Any, bool]" = (
     weakref.WeakKeyDictionary()
 )
 _BROWSER_SAFE_URL_SCHEMES = {"http", "https", "about"}
 _MCP_BROWSER_CONNECT_TIMEOUT_S = 30.0
+_MCP_BROWSER_CALL_TIMEOUT_S = 45.0
+_MAX_BROWSER_WAIT_SECONDS = 60
 _MAX_BROWSER_SNAPSHOT_CHARS = 100_000
 _MAX_PREFLIGHT_REDIRECT_HOPS = 5
 _PREFLIGHT_TIMEOUT_S = 3.0
@@ -54,22 +63,13 @@ _EVAL_URL_BARE_RE = re.compile(
     r"""\b((?:https?|about|file|javascript|data|chrome|edge|blob):[^\s"'<>`]+)""",
     re.IGNORECASE,
 )
-_BLOCKED_INTERNAL_HOSTNAMES = frozenset(
-    {
-        "localhost",
-        "ip6-localhost",
-        "ip6-loopback",
-        "metadata",
-        "metadata.google.internal",
-        "instance-data",
-        "host.docker.internal",
-    }
-)
-_BLOCKED_INTERNAL_SUFFIXES = (
-    ".localhost",
-    ".local",
-    ".internal",
-    ".localdomain",
+_DISCONNECT_ERROR_MARKERS = (
+    "closedresourceerror",
+    "event loop is closed",
+    "broken pipe",
+    "connection closed",
+    "stream closed",
+    "eof",
 )
 
 
@@ -83,30 +83,25 @@ def _get_mcp_browser_lock() -> asyncio.Lock:
 
 
 def _is_blocked_browser_hostname(hostname: str) -> bool:
-    host = str(hostname or "").strip().lower().rstrip(".")
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1]
-    if not host:
-        return True
-    if host in _BLOCKED_INTERNAL_HOSTNAMES:
-        return True
-    if any(host.endswith(suffix) for suffix in _BLOCKED_INTERNAL_SUFFIXES):
-        return True
-    # Catch non-standard IPv4 encodings (decimal, hex, octal, short forms like 127.1).
+    return is_blocked_internal_hostname(hostname, allow_loopback=False)
+
+
+def _bound_wait_seconds(value: Any, *, maximum: int = _MAX_BROWSER_WAIT_SECONDS) -> int:
     try:
-        packed = socket.inet_aton(host)
-    except OSError:
-        packed = None
-    if packed is not None:
-        if _is_blocked_address(ipaddress.IPv4Address(packed)):
-            return True
-    try:
-        ip_obj = ipaddress.ip_address(host)
-    except ValueError:
-        ip_obj = None
-    if ip_obj is not None and _is_blocked_address(ip_obj):
+        seconds = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(seconds, int(maximum)))
+
+
+def _is_transport_disconnect_error(exc: BaseException) -> bool:
+    if isinstance(exc, (BrokenPipeError, ConnectionError, EOFError)):
         return True
-    return False
+    name = type(exc).__name__.lower()
+    message = str(exc or "").lower()
+    return any(
+        marker in name or marker in message for marker in _DISCONNECT_ERROR_MARKERS
+    )
 
 
 def _validate_browser_url(url: str) -> tuple[str, str]:
@@ -200,11 +195,14 @@ def _frame_browser_snapshot(text: str) -> str:
     content = str(text or "")
     if not content:
         return "(no content)"
-    if len(content) > _MAX_BROWSER_SNAPSHOT_CHARS:
-        content = (
-            content[:_MAX_BROWSER_SNAPSHOT_CHARS] + "\n... [browser snapshot truncated]"
-        )
-    return f"{UNTRUSTED_WEB_CONTENT_BANNER}\n{content}"
+    already_framed = content.startswith(UNTRUSTED_WEB_CONTENT_BANNER)
+    if already_framed:
+        body = content[len(UNTRUSTED_WEB_CONTENT_BANNER) :].lstrip("\r\n")
+    else:
+        body = content
+    if len(body) > _MAX_BROWSER_SNAPSHOT_CHARS:
+        body = body[:_MAX_BROWSER_SNAPSHOT_CHARS] + "\n... [browser snapshot truncated]"
+    return f"{UNTRUSTED_WEB_CONTENT_BANNER}\n{body}"
 
 
 def _extract_mcp_page_urls(text: str) -> list[str]:
@@ -230,12 +228,52 @@ def _extract_evaluated_url(text: str) -> str:
     return ""
 
 
-def _preflight_browser_redirect_chain(url: str) -> str:
-    """Follow HTTP 3xx HEAD redirect headers before Playwright navigates.
+def _probe_preflight_hop(target_url: str, *, method: str) -> tuple[int, str, str]:
+    """Send a single no-redirect HTTP probe and return (status, location, error)."""
+    req = urllib.request.Request(  # noqa: S310 - validated by caller
+        target_url,
+        method=method,
+        headers={"User-Agent": "annolid-browser-preflight/1.0"},
+    )
+    try:
+        with safe_urlopen(
+            req,
+            timeout=_PREFLIGHT_TIMEOUT_S,
+            allowed_schemes=("http", "https"),
+            allow_private=False,
+            allow_loopback=False,
+            allow_redirects=False,
+            urlopen_func=urllib.request.urlopen,
+        ) as response:
+            status = int(getattr(response, "status", 200) or 200)
+            headers = getattr(response, "headers", None)
+            location = (
+                str(headers.get("Location") or "").strip()
+                if headers is not None and hasattr(headers, "get")
+                else ""
+            )
+            return status, location, ""
+    except urllib.error.HTTPError as exc:
+        status = int(exc.code or 0)
+        headers = getattr(exc, "headers", None)
+        location = (
+            str(headers.get("Location") or "").strip()
+            if headers is not None and hasattr(headers, "get")
+            else ""
+        )
+        return status, location, ""
+    except ValueError as exc:
+        return 0, "", f"Blocked unsafe navigation target: {exc}"
+    except Exception:
+        return 0, "", ""
 
-    Blocks server-side redirects to private/internal/metadata targets before
-    Playwright ever sends a request to the redirected destination. Tolerates
-    offline environments and servers that reject HEAD requests.
+
+def _preflight_browser_redirect_chain(url: str) -> str:
+    """Follow HTTP 3xx redirect headers before Playwright navigates.
+
+    Uses HEAD by default and falls back once to GET (reading zero body bytes)
+    when a server returns 405/501 for HEAD, so GET-only redirects to
+    private/internal/metadata targets are blocked before Playwright navigates.
     """
     current_url = str(url or "").strip()
     if not current_url.lower().startswith(("http://", "https://")):
@@ -260,44 +298,16 @@ def _preflight_browser_redirect_chain(url: str) -> str:
             if _is_blocked_address(resolved):
                 return f"Blocked private or internal resolved address: {resolved}"
 
-        req = urllib.request.Request(  # noqa: S310 - validated above
-            current_url,
-            method="HEAD",
-            headers={"User-Agent": "annolid-browser-preflight/1.0"},
-        )
-        try:
-            with safe_urlopen(
-                req,
-                timeout=_PREFLIGHT_TIMEOUT_S,
-                allowed_schemes=("http", "https"),
-                allow_private=False,
-                allow_loopback=False,
-                allow_redirects=False,
-                urlopen_func=urllib.request.urlopen,
-            ) as response:
-                status = int(getattr(response, "status", 200) or 200)
-                headers = getattr(response, "headers", None)
-                location = (
-                    str(headers.get("Location") or "").strip()
-                    if headers is not None and hasattr(headers, "get")
-                    else ""
-                )
-                if status not in {301, 302, 303, 307, 308} or not location:
-                    return ""
-        except urllib.error.HTTPError as exc:
-            if int(exc.code or 0) not in {301, 302, 303, 307, 308}:
-                return ""
-            headers = getattr(exc, "headers", None)
-            location = (
-                str(headers.get("Location") or "").strip()
-                if headers is not None and hasattr(headers, "get")
-                else ""
+        status, location, probe_err = _probe_preflight_hop(current_url, method="HEAD")
+        if probe_err:
+            return probe_err
+        if status in {405, 501}:
+            status, location, probe_err = _probe_preflight_hop(
+                current_url, method="GET"
             )
-            if not location:
-                return ""
-        except ValueError as exc:
-            return f"Blocked unsafe navigation target: {exc}"
-        except Exception:
+            if probe_err:
+                return probe_err
+        if status not in {301, 302, 303, 307, 308} or not location:
             return ""
 
         next_url = urllib.parse.urljoin(current_url, location)
@@ -305,17 +315,24 @@ def _preflight_browser_redirect_chain(url: str) -> str:
         if next_err:
             return f"Blocked HTTP redirect to unsafe URL ({next_url}): {next_err}"
         current_url = validated_next
-    return ""
+    return f"Blocked HTTP redirect chain exceeding {_MAX_PREFLIGHT_REDIRECT_HOPS} hops"
 
 
 async def _call_mcp_tool_raw(
-    session: Any, tool_name: str, args: Optional[Dict[str, Any]] = None
+    session: Any,
+    tool_name: str,
+    args: Optional[Dict[str, Any]] = None,
+    *,
+    timeout_s: float = _MCP_BROWSER_CALL_TIMEOUT_S,
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {"ok": False}
     try:
         from mcp import types
 
-        result = await session.call_tool(tool_name, args or {})
+        result = await asyncio.wait_for(
+            session.call_tool(tool_name, args or {}),
+            timeout=max(1.0, float(timeout_s)),
+        )
         texts: list[str] = []
         for block in getattr(result, "content", []) or []:
             if isinstance(block, types.TextContent):
@@ -329,8 +346,14 @@ async def _call_mcp_tool_raw(
         payload["ok"] = True
         if texts:
             payload["message"] = "\n".join(texts)
+    except asyncio.TimeoutError:
+        payload["error"] = (
+            f"MCP browser tool '{tool_name}' timed out after {int(timeout_s)}s"
+        )
     except Exception as exc:
-        payload["error"] = str(exc)
+        if _is_transport_disconnect_error(exc) and session is _mcp_browser_session:
+            await _close_mcp_browser_session()
+        payload["error"] = sanitize_web_error(exc)
     return payload
 
 
@@ -372,14 +395,17 @@ async def _check_live_page_url(session: Any) -> Optional[str]:
     if not await _session_supports_evaluate(session):
         return None
     eval_res = await _call_mcp_tool_raw(
-        session, "browser_evaluate", {"function": "() => window.location.href"}
+        session,
+        "browser_evaluate",
+        {"function": "() => window.location.href"},
+        timeout_s=10.0,
     )
     if not eval_res.get("ok"):
         return None
     live_url = _extract_evaluated_url(str(eval_res.get("message") or ""))
     if not live_url:
         return None
-    _, url_err = _validate_browser_url(live_url)
+    _, url_err = await asyncio.to_thread(_validate_browser_url, live_url)
     if url_err:
         await _evict_unsafe_browser_tab(session)
         return f"Blocked unsafe browser destination ({live_url}): {url_err}"
@@ -400,14 +426,24 @@ _PAGE_INTERACTION_TOOLS = frozenset(
 
 
 async def _call_mcp_tool(
-    session: Any, tool_name: str, args: Optional[Dict[str, Any]] = None
+    session: Any,
+    tool_name: str,
+    args: Optional[Dict[str, Any]] = None,
+    *,
+    url_validated: bool = False,
 ) -> Dict[str, Any]:
     call_args = dict(args or {})
     if tool_name == "browser_navigate":
-        validated_url, url_err = _validate_browser_url(str(call_args.get("url") or ""))
-        if url_err:
-            return {"ok": False, "error": url_err}
-        call_args["url"] = validated_url
+        raw_url = str(call_args.get("url") or "")
+        if url_validated:
+            validated_url = raw_url
+        else:
+            validated_url, url_err = await asyncio.to_thread(
+                _validate_browser_url, raw_url
+            )
+            if url_err:
+                return {"ok": False, "error": url_err}
+            call_args["url"] = validated_url
         preflight_err = await asyncio.to_thread(
             _preflight_browser_redirect_chain, validated_url
         )
@@ -425,9 +461,10 @@ async def _call_mcp_tool(
     if not payload.get("ok") or tool_name not in _PAGE_INTERACTION_TOOLS:
         return payload
 
-    reported_urls = _extract_mcp_page_urls(str(payload.get("message") or ""))
+    message_text = str(payload.get("message") or "")
+    reported_urls = _extract_mcp_page_urls(message_text)
     for reported_url in reported_urls:
-        _, reported_err = _validate_browser_url(reported_url)
+        _, reported_err = await asyncio.to_thread(_validate_browser_url, reported_url)
         if reported_err:
             await _evict_unsafe_browser_tab(session)
             return {
@@ -437,24 +474,43 @@ async def _call_mcp_tool(
                 ),
             }
 
-    if not reported_urls:
-        live_err = await _check_live_page_url(session)
-        if live_err:
-            return {"ok": False, "error": live_err}
+    # Always verify the live tab URL via browser_evaluate when supported so
+    # spoofed `Page URL:` text inside page content cannot mask a redirect.
+    live_err = await _check_live_page_url(session)
+    if live_err:
+        return {"ok": False, "error": live_err}
+
+    if message_text:
+        payload["message"] = _frame_browser_snapshot(message_text)
+        payload["untrusted_content"] = True
 
     return payload
 
 
-async def _ensure_mcp_browser_session(mcp_servers: Dict[str, Any]) -> Optional[Any]:
-    """Ensure MCP browser session is connected."""
-    global _mcp_browser_session, _mcp_browser_stack
+def _has_active_session_for_loop(loop: asyncio.AbstractEventLoop) -> bool:
+    if _mcp_browser_session is None:
+        return False
+    if _mcp_browser_loop is None:
+        return True
+    return _mcp_browser_loop is loop and not _mcp_browser_loop.is_closed()
 
-    if _mcp_browser_session is not None:
+
+async def _ensure_mcp_browser_session(mcp_servers: Dict[str, Any]) -> Optional[Any]:
+    """Ensure MCP browser session is connected for the current event loop."""
+    global _mcp_browser_session, _mcp_browser_stack, _mcp_browser_loop
+
+    current_loop = asyncio.get_running_loop()
+    if _has_active_session_for_loop(current_loop):
         return _mcp_browser_session
 
     async with _get_mcp_browser_lock():
-        if _mcp_browser_session is not None:
+        if _has_active_session_for_loop(current_loop):
             return _mcp_browser_session
+        if _mcp_browser_session is not None:
+            # Drop stale session bound to a different/closed event loop.
+            _mcp_browser_session = None
+            _mcp_browser_stack = None
+            _mcp_browser_loop = None
 
         # Look for Playwright MCP server configuration
         playwright_cfg = None
@@ -503,12 +559,13 @@ async def _ensure_mcp_browser_session(mcp_servers: Dict[str, Any]) -> Optional[A
                 )
             elif c.url:
                 try:
-                    safe_server_url = validate_http_url(
+                    safe_server_url = await asyncio.to_thread(
+                        validate_http_url,
                         str(c.url or "").strip(),
                         allowed_schemes=("http", "https"),
                         allow_private=False,
                         allow_loopback=True,
-                        resolve_dns=False,
+                        resolve_dns=True,
                     )
                 except ValueError as exc:
                     logger.warning(
@@ -536,6 +593,7 @@ async def _ensure_mcp_browser_session(mcp_servers: Dict[str, Any]) -> Optional[A
             )
             _mcp_browser_stack = stack
             _mcp_browser_session = session
+            _mcp_browser_loop = current_loop
             logger.info("MCP browser session connected")
             return _mcp_browser_session
 
@@ -558,23 +616,42 @@ async def _ensure_mcp_browser_session(mcp_servers: Dict[str, Any]) -> Optional[A
 
 
 async def _close_mcp_browser_session() -> None:
-    """Close the MCP browser session."""
-    global _mcp_browser_session, _mcp_browser_stack
+    """Close the MCP browser session safely."""
+    global _mcp_browser_session, _mcp_browser_stack, _mcp_browser_loop
 
-    if _mcp_browser_stack is not None:
-        try:
-            await _mcp_browser_stack.aclose()
-        except Exception:
-            pass
-    _mcp_browser_session = None
-    _mcp_browser_stack = None
+    current_loop = asyncio.get_running_loop()
+    async with _get_mcp_browser_lock():
+        stack = _mcp_browser_stack
+        session_loop = _mcp_browser_loop
+        _mcp_browser_session = None
+        _mcp_browser_stack = None
+        _mcp_browser_loop = None
+        if stack is not None and (session_loop is None or session_loop is current_loop):
+            try:
+                await stack.aclose()
+            except Exception:
+                pass
 
 
-class McpBrowserNavigateTool(FunctionTool):
-    """Navigate to a URL using Playwright MCP."""
+class _McpBrowserBaseTool(FunctionTool):
+    """Shared base for Playwright MCP browser function tools."""
 
     def __init__(self, mcp_servers: Optional[Dict[str, Any]] = None):
         self._mcp_servers = mcp_servers or {}
+
+    @staticmethod
+    def _error_json(message: str) -> str:
+        return json.dumps({"ok": False, "error": str(message)})
+
+    async def _require_session(self) -> tuple[Optional[Any], Optional[str]]:
+        session = await _ensure_mcp_browser_session(self._mcp_servers)
+        if session is None:
+            return None, self._error_json("MCP browser session not available")
+        return session, None
+
+
+class McpBrowserNavigateTool(_McpBrowserBaseTool):
+    """Navigate to a URL using Playwright MCP."""
 
     @property
     def name(self) -> str:
@@ -593,26 +670,27 @@ class McpBrowserNavigateTool(FunctionTool):
         }
 
     async def execute(self, **kwargs: Any) -> str:
-        url, url_error = _validate_browser_url(kwargs.get("url", ""))
+        url, url_error = await asyncio.to_thread(
+            _validate_browser_url, kwargs.get("url", "")
+        )
         if url_error:
-            return json.dumps({"error": url_error})
+            return self._error_json(url_error)
 
-        session = await _ensure_mcp_browser_session(self._mcp_servers)
-        if session is None:
-            return json.dumps({"error": "MCP browser session not available"})
+        session, session_err = await self._require_session()
+        if session_err is not None:
+            return session_err
 
-        payload = await _call_mcp_tool(session, "browser_navigate", {"url": url})
+        payload = await _call_mcp_tool(
+            session, "browser_navigate", {"url": url}, url_validated=True
+        )
         if not payload.get("ok"):
             return json.dumps(payload)
         payload["url"] = url
         return json.dumps(payload)
 
 
-class McpBrowserClickTool(FunctionTool):
+class McpBrowserClickTool(_McpBrowserBaseTool):
     """Click an element using Playwright MCP."""
-
-    def __init__(self, mcp_servers: Optional[Dict[str, Any]] = None):
-        self._mcp_servers = mcp_servers or {}
 
     @property
     def name(self) -> str:
@@ -640,12 +718,14 @@ class McpBrowserClickTool(FunctionTool):
         }
 
     async def execute(self, **kwargs: Any) -> str:
-        ref = kwargs.get("ref", "")
-        element = kwargs.get("element", "")
+        ref = str(kwargs.get("ref") or "").strip()
+        element = str(kwargs.get("element") or "")
+        if not ref:
+            return self._error_json("ref is required")
 
-        session = await _ensure_mcp_browser_session(self._mcp_servers)
-        if session is None:
-            return json.dumps({"error": "MCP browser session not available"})
+        session, session_err = await self._require_session()
+        if session_err is not None:
+            return session_err
 
         payload = await _call_mcp_tool(
             session,
@@ -655,11 +735,8 @@ class McpBrowserClickTool(FunctionTool):
         return json.dumps(payload)
 
 
-class McpBrowserTypeTool(FunctionTool):
+class McpBrowserTypeTool(_McpBrowserBaseTool):
     """Type text into an element using Playwright MCP."""
-
-    def __init__(self, mcp_servers: Optional[Dict[str, Any]] = None):
-        self._mcp_servers = mcp_servers or {}
 
     @property
     def name(self) -> str:
@@ -692,17 +769,17 @@ class McpBrowserTypeTool(FunctionTool):
         }
 
     async def execute(self, **kwargs: Any) -> str:
-        ref = kwargs.get("ref", "")
-        text = kwargs.get("text", "")
-        submit = kwargs.get("submit", False)
-        slowly = kwargs.get("slowly", False)
+        ref = str(kwargs.get("ref") or "").strip()
+        text = str(kwargs.get("text") or "")
+        submit = bool(kwargs.get("submit", False))
+        slowly = bool(kwargs.get("slowly", False))
 
         if not ref or not text:
-            return json.dumps({"error": "ref and text are required"})
+            return self._error_json("ref and text are required")
 
-        session = await _ensure_mcp_browser_session(self._mcp_servers)
-        if session is None:
-            return json.dumps({"error": "MCP browser session not available"})
+        session, session_err = await self._require_session()
+        if session_err is not None:
+            return session_err
 
         payload = await _call_mcp_tool(
             session,
@@ -717,11 +794,8 @@ class McpBrowserTypeTool(FunctionTool):
         return json.dumps(payload)
 
 
-class McpBrowserSnapshotTool(FunctionTool):
+class McpBrowserSnapshotTool(_McpBrowserBaseTool):
     """Get a snapshot of the current page using Playwright MCP."""
-
-    def __init__(self, mcp_servers: Optional[Dict[str, Any]] = None):
-        self._mcp_servers = mcp_servers or {}
 
     @property
     def name(self) -> str:
@@ -749,13 +823,13 @@ class McpBrowserSnapshotTool(FunctionTool):
             kwargs.get("filename", "")
         )
         if filename_error:
-            return json.dumps({"error": filename_error})
+            return self._error_json(filename_error)
 
-        session = await _ensure_mcp_browser_session(self._mcp_servers)
-        if session is None:
-            return json.dumps({"error": "MCP browser session not available"})
+        session, session_err = await self._require_session()
+        if session_err is not None:
+            return session_err
 
-        args = {}
+        args: Dict[str, Any] = {}
         if filename:
             args["filename"] = filename
         payload = await _call_mcp_tool(session, "browser_snapshot", args)
@@ -764,11 +838,8 @@ class McpBrowserSnapshotTool(FunctionTool):
         return _frame_browser_snapshot(str(payload.get("message") or ""))
 
 
-class McpBrowserScreenshotTool(FunctionTool):
+class McpBrowserScreenshotTool(_McpBrowserBaseTool):
     """Take a screenshot using Playwright MCP."""
-
-    def __init__(self, mcp_servers: Optional[Dict[str, Any]] = None):
-        self._mcp_servers = mcp_servers or {}
 
     @property
     def name(self) -> str:
@@ -794,35 +865,32 @@ class McpBrowserScreenshotTool(FunctionTool):
         }
 
     async def execute(self, **kwargs: Any) -> str:
-        screenshot_type = kwargs.get("type", "png")
+        screenshot_type = str(kwargs.get("type") or "png").strip().lower()
+        if screenshot_type not in {"png", "jpeg"}:
+            screenshot_type = "png"
         filename, filename_error = _validate_browser_output_filename(
             kwargs.get("filename", "")
         )
         if filename_error:
-            return json.dumps({"error": filename_error})
-        full_page = kwargs.get("fullPage", False)
+            return self._error_json(filename_error)
+        full_page = bool(kwargs.get("fullPage", False))
 
-        session = await _ensure_mcp_browser_session(self._mcp_servers)
-        if session is None:
-            return json.dumps({"error": "MCP browser session not available"})
+        session, session_err = await self._require_session()
+        if session_err is not None:
+            return session_err
 
-        payload = await _call_mcp_tool(
-            session,
-            "browser_take_screenshot",
-            {
-                "type": screenshot_type,
-                "filename": filename,
-                "fullPage": full_page,
-            },
-        )
+        args: Dict[str, Any] = {
+            "type": screenshot_type,
+            "fullPage": full_page,
+        }
+        if filename:
+            args["filename"] = filename
+        payload = await _call_mcp_tool(session, "browser_take_screenshot", args)
         return json.dumps(payload)
 
 
-class McpBrowserScrollTool(FunctionTool):
+class McpBrowserScrollTool(_McpBrowserBaseTool):
     """Scroll the page using Playwright MCP."""
-
-    def __init__(self, mcp_servers: Optional[Dict[str, Any]] = None):
-        self._mcp_servers = mcp_servers or {}
 
     @property
     def name(self) -> str:
@@ -854,19 +922,16 @@ class McpBrowserScrollTool(FunctionTool):
             delta_y = 800
         key = "PageUp" if delta_y < 0 else "PageDown"
 
-        session = await _ensure_mcp_browser_session(self._mcp_servers)
-        if session is None:
-            return json.dumps({"error": "MCP browser session not available"})
+        session, session_err = await self._require_session()
+        if session_err is not None:
+            return session_err
 
         payload = await _call_mcp_tool(session, "browser_press_key", {"key": key})
         return json.dumps(payload)
 
 
-class McpBrowserCloseTool(FunctionTool):
+class McpBrowserCloseTool(_McpBrowserBaseTool):
     """Close the browser using Playwright MCP."""
-
-    def __init__(self, mcp_servers: Optional[Dict[str, Any]] = None):
-        self._mcp_servers = mcp_servers or {}
 
     @property
     def name(self) -> str:
@@ -881,15 +946,13 @@ class McpBrowserCloseTool(FunctionTool):
         return {"type": "object", "properties": {}, "required": []}
 
     async def execute(self, **kwargs: Any) -> str:
+        del kwargs
         await _close_mcp_browser_session()
         return json.dumps({"ok": True, "message": "Browser closed"})
 
 
-class McpBrowserWaitTool(FunctionTool):
+class McpBrowserWaitTool(_McpBrowserBaseTool):
     """Wait for text or time using Playwright MCP."""
-
-    def __init__(self, mcp_servers: Optional[Dict[str, Any]] = None):
-        self._mcp_servers = mcp_servers or {}
 
     @property
     def name(self) -> str:
@@ -909,21 +972,26 @@ class McpBrowserWaitTool(FunctionTool):
                     "type": "string",
                     "description": "Text to wait for to disappear",
                 },
-                "time": {"type": "integer", "description": "Time to wait in seconds"},
+                "time": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": _MAX_BROWSER_WAIT_SECONDS,
+                    "description": "Time to wait in seconds",
+                },
             },
             "required": [],
         }
 
     async def execute(self, **kwargs: Any) -> str:
-        text = kwargs.get("text", "")
-        text_gone = kwargs.get("textGone", "")
-        wait_time = kwargs.get("time", 0)
+        text = str(kwargs.get("text") or "")
+        text_gone = str(kwargs.get("textGone") or "")
+        wait_time = _bound_wait_seconds(kwargs.get("time", 0))
 
-        session = await _ensure_mcp_browser_session(self._mcp_servers)
-        if session is None:
-            return json.dumps({"error": "MCP browser session not available"})
+        session, session_err = await self._require_session()
+        if session_err is not None:
+            return session_err
 
-        args = {}
+        args: Dict[str, Any] = {}
         if text:
             args["text"] = text
         if text_gone:
@@ -936,11 +1004,8 @@ class McpBrowserWaitTool(FunctionTool):
         return str(payload.get("message") or "(no content)")
 
 
-class McpBrowserTool(FunctionTool):
+class McpBrowserTool(_McpBrowserBaseTool):
     """Unified browser control tool with high-leverage actions."""
-
-    def __init__(self, mcp_servers: Optional[Dict[str, Any]] = None):
-        self._mcp_servers = mcp_servers or {}
 
     @property
     def name(self) -> str:
@@ -986,7 +1051,11 @@ class McpBrowserTool(FunctionTool):
                 "slowly": {"type": "boolean"},
                 "key": {"type": "string"},
                 "textGone": {"type": "string"},
-                "time": {"type": "integer"},
+                "time": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": _MAX_BROWSER_WAIT_SECONDS,
+                },
             },
             "required": ["action"],
         }
@@ -994,13 +1063,14 @@ class McpBrowserTool(FunctionTool):
     async def execute(self, **kwargs: Any) -> str:
         action = str(kwargs.get("action") or "").strip().lower()
         if action == "status":
+            connected = _has_active_session_for_loop(asyncio.get_running_loop())
             return json.dumps(
                 {
                     "ok": True,
-                    "connected": _mcp_browser_session is not None,
+                    "connected": connected,
                     "message": (
                         "MCP browser session connected"
-                        if _mcp_browser_session is not None
+                        if connected
                         else "MCP browser session not connected"
                     ),
                 }
@@ -1010,31 +1080,41 @@ class McpBrowserTool(FunctionTool):
             return json.dumps(
                 {"ok": True, "connected": False, "message": "Browser closed"}
             )
+        if action not in {
+            "start",
+            "navigate",
+            "snapshot",
+            "screenshot",
+            "act",
+            "wait",
+        }:
+            return self._error_json("Unsupported action")
 
-        session = await _ensure_mcp_browser_session(self._mcp_servers)
-        if session is None:
-            return json.dumps(
-                {"ok": False, "error": "MCP browser session not available"}
-            )
-
-        if action == "start":
-            return json.dumps(
-                {"ok": True, "connected": True, "message": "Browser ready"}
-            )
         if action == "navigate":
-            url, url_error = _validate_browser_url(kwargs.get("url", ""))
+            url, url_error = await asyncio.to_thread(
+                _validate_browser_url, kwargs.get("url", "")
+            )
             if url_error:
-                return json.dumps({"ok": False, "error": url_error})
-            payload = await _call_mcp_tool(session, "browser_navigate", {"url": url})
+                return self._error_json(url_error)
+            session, session_err = await self._require_session()
+            if session_err is not None:
+                return session_err
+            payload = await _call_mcp_tool(
+                session, "browser_navigate", {"url": url}, url_validated=True
+            )
             payload["url"] = url
             return json.dumps(payload)
+
         if action == "snapshot":
-            args: Dict[str, Any] = {}
             filename, filename_error = _validate_browser_output_filename(
                 kwargs.get("filename", "")
             )
             if filename_error:
-                return json.dumps({"ok": False, "error": filename_error})
+                return self._error_json(filename_error)
+            session, session_err = await self._require_session()
+            if session_err is not None:
+                return session_err
+            args: Dict[str, Any] = {}
             if filename:
                 args["filename"] = filename
             payload = await _call_mcp_tool(session, "browser_snapshot", args)
@@ -1042,55 +1122,86 @@ class McpBrowserTool(FunctionTool):
                 payload["message"] = _frame_browser_snapshot(str(payload["message"]))
                 payload["untrusted_content"] = True
             return json.dumps(payload)
+
         if action == "screenshot":
             filename, filename_error = _validate_browser_output_filename(
                 kwargs.get("filename", "")
             )
             if filename_error:
-                return json.dumps({"ok": False, "error": filename_error})
+                return self._error_json(filename_error)
+            screenshot_type = str(kwargs.get("type") or "png").strip().lower()
+            if screenshot_type not in {"png", "jpeg"}:
+                screenshot_type = "png"
+            session, session_err = await self._require_session()
+            if session_err is not None:
+                return session_err
+            shot_args: Dict[str, Any] = {
+                "type": screenshot_type,
+                "fullPage": bool(kwargs.get("fullPage", False)),
+            }
+            if filename:
+                shot_args["filename"] = filename
             return json.dumps(
-                await _call_mcp_tool(
-                    session,
-                    "browser_take_screenshot",
-                    {
-                        "type": str(kwargs.get("type") or "png"),
-                        "filename": filename,
-                        "fullPage": bool(kwargs.get("fullPage", False)),
-                    },
-                )
+                await _call_mcp_tool(session, "browser_take_screenshot", shot_args)
             )
+
         if action == "act":
             operation = str(kwargs.get("operation") or "").strip().lower()
             if operation == "click":
+                ref = str(kwargs.get("ref") or "").strip()
+                if not ref:
+                    return self._error_json("ref is required")
+                session, session_err = await self._require_session()
+                if session_err is not None:
+                    return session_err
                 return json.dumps(
                     await _call_mcp_tool(
                         session,
                         "browser_click",
                         {
-                            "ref": str(kwargs.get("ref") or ""),
+                            "ref": ref,
                             "element": str(kwargs.get("element") or ""),
                         },
                     )
                 )
             if operation == "type":
+                ref = str(kwargs.get("ref") or "").strip()
+                text = str(kwargs.get("text") or "")
+                if not ref or not text:
+                    return self._error_json("ref and text are required")
+                session, session_err = await self._require_session()
+                if session_err is not None:
+                    return session_err
                 return json.dumps(
                     await _call_mcp_tool(
                         session,
                         "browser_type",
                         {
-                            "ref": str(kwargs.get("ref") or ""),
-                            "text": str(kwargs.get("text") or ""),
+                            "ref": ref,
+                            "text": text,
                             "submit": bool(kwargs.get("submit", False)),
                             "slowly": bool(kwargs.get("slowly", False)),
                         },
                     )
                 )
             if operation == "press_key":
+                session, session_err = await self._require_session()
+                if session_err is not None:
+                    return session_err
                 key = str(kwargs.get("key") or "").strip() or "PageDown"
                 return json.dumps(
                     await _call_mcp_tool(session, "browser_press_key", {"key": key})
                 )
-            return json.dumps({"ok": False, "error": "Unsupported act operation"})
+            return self._error_json("Unsupported act operation")
+
+        session, session_err = await self._require_session()
+        if session_err is not None:
+            return session_err
+
+        if action == "start":
+            return json.dumps(
+                {"ok": True, "connected": True, "message": "Browser ready"}
+            )
         if action == "wait":
             wait_args: Dict[str, Any] = {}
             if kwargs.get("text"):
@@ -1098,11 +1209,11 @@ class McpBrowserTool(FunctionTool):
             if kwargs.get("textGone"):
                 wait_args["textGone"] = str(kwargs.get("textGone"))
             if kwargs.get("time") is not None:
-                wait_args["time"] = int(kwargs.get("time") or 0)
+                wait_args["time"] = _bound_wait_seconds(kwargs.get("time"))
             return json.dumps(
                 await _call_mcp_tool(session, "browser_wait_for", wait_args)
             )
-        return json.dumps({"ok": False, "error": "Unsupported action"})
+        return self._error_json("Unsupported action")
 
 
 def register_mcp_browser_tools(

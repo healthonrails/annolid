@@ -1,9 +1,68 @@
 from __future__ import annotations
 
 import contextlib
-from typing import Callable, Optional
+import importlib
+import sys
+from typing import Any, Callable, Optional
 
 from qtpy import QtCore
+
+
+def try_load_qtwebengine_widgets() -> Optional[Any]:
+    """Configure QtWebEngine paths/flags and attempt to import QtWebEngineWidgets."""
+    try:
+        importlib.invalidate_caches()
+        if sys.modules.get("qtpy.QtWebEngineWidgets") is None:
+            sys.modules.pop("qtpy.QtWebEngineWidgets", None)
+        from annolid.infrastructure.runtime import (
+            configure_qtwebengine_chromium_flags,
+            configure_qtwebengine_resource_paths,
+        )
+
+        configure_qtwebengine_resource_paths()
+        configure_qtwebengine_chromium_flags()
+    except Exception:
+        pass
+    try:
+        from qtpy import QtWebEngineWidgets as _qwe  # type: ignore
+
+        return _qwe
+    except Exception:
+        return None
+
+
+def create_ephemeral_web_profile(
+    webengine_widgets: Optional[Any] = None,
+) -> Optional[QtCore.QObject]:
+    """Create an unmanaged off-the-record QWebEngineProfile.
+
+    Leaving the profile unmanaged by a QWidget parent allows close-event
+    teardown in :func:`release_webengine_view` to guarantee that pages are
+    destroyed before the profile.
+    """
+    try:
+        qwe = webengine_widgets
+        if qwe is None:
+            from qtpy import QtWebEngineWidgets as _qwe  # type: ignore
+
+            qwe = _qwe
+        profile_cls = getattr(qwe, "QWebEngineProfile", None)
+        if profile_cls is None:
+            from qtpy import QtWebEngineCore  # type: ignore
+
+            profile_cls = getattr(QtWebEngineCore, "QWebEngineProfile", None)
+        if profile_cls is None:
+            return None
+        profile = profile_cls()
+        cookie_policy = getattr(profile_cls, "NoPersistentCookies", None)
+        if cookie_policy is not None:
+            profile.setPersistentCookiesPolicy(cookie_policy)
+        cache_kind = getattr(profile_cls, "MemoryHttpCache", None)
+        if cache_kind is not None:
+            profile.setHttpCacheType(cache_kind)
+        return profile
+    except Exception:
+        return None
 
 
 def release_webengine_view(

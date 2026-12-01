@@ -16,10 +16,11 @@ from .function_registry import FunctionToolRegistry
 from .resolve import ensure_node_env, resolve_command
 
 _DEFAULT_MCP_CONNECT_TIMEOUT_S = 30.0
+_DEFAULT_MCP_CALL_TIMEOUT_S = 60.0
 _MCP_ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
 
 
-def _validate_mcp_server_url(url: str) -> str:
+def _validate_mcp_server_url(url: str, *, resolve_dns: bool = False) -> str:
     value = str(url or "").strip()
     if not value:
         return "empty URL"
@@ -35,7 +36,7 @@ def _validate_mcp_server_url(url: str) -> str:
             allowed_schemes=tuple(_MCP_ALLOWED_URL_SCHEMES),
             allow_private=False,
             allow_loopback=True,
-            resolve_dns=False,
+            resolve_dns=resolve_dns,
         )
     except ValueError as exc:
         return str(exc)
@@ -78,11 +79,21 @@ def _format_mcp_content_block(block: Any, types_module: Any) -> str:
 class MCPToolWrapper(FunctionTool):
     """Wraps a single MCP server tool as an annolid FunctionTool."""
 
-    def __init__(self, session, server_name: str, tool_def):
+    def __init__(
+        self,
+        session,
+        server_name: str,
+        tool_def,
+        *,
+        call_timeout_seconds: float = _DEFAULT_MCP_CALL_TIMEOUT_S,
+    ):
         self._session = session
         self._original_name = tool_def.name
         self._name = _build_wrapper_tool_name(server_name, tool_def.name)
         self._description = tool_def.description or tool_def.name
+        self._call_timeout_s = max(
+            0.05, float(call_timeout_seconds or _DEFAULT_MCP_CALL_TIMEOUT_S)
+        )
         raw_schema = tool_def.inputSchema
         if isinstance(raw_schema, dict):
             self._parameters = dict(raw_schema)
@@ -106,7 +117,21 @@ class MCPToolWrapper(FunctionTool):
     async def execute(self, **kwargs: Any) -> str:
         from mcp import types
 
-        result = await self._session.call_tool(self._original_name, arguments=kwargs)
+        try:
+            result = await asyncio.wait_for(
+                self._session.call_tool(self._original_name, arguments=kwargs),
+                timeout=self._call_timeout_s,
+            )
+        except asyncio.TimeoutError:
+            timeout_label = (
+                f"{int(self._call_timeout_s)}s"
+                if self._call_timeout_s >= 1.0
+                else f"{self._call_timeout_s:.2f}s"
+            )
+            return (
+                f"Error: MCP tool '{self._original_name}' timed out after "
+                f"{timeout_label}."
+            )
         is_error = bool(getattr(result, "isError", False))
         parts = []
         for block in getattr(result, "content", []) or []:
@@ -123,19 +148,13 @@ class MCPToolWrapper(FunctionTool):
 
         if parts:
             text_payload = "\n".join(parts).strip()
-            # If the payload looks like massive HTML, strip it to save tokens
+            # If the payload looks like massive HTML, strip scripts/styles/tags to save tokens
             if len(text_payload) > 20000 and (
                 "<html" in text_payload.lower() or "<body" in text_payload.lower()
             ):
-                try:
-                    from bs4 import BeautifulSoup
+                from .common import _normalize, _strip_tags
 
-                    soup = BeautifulSoup(text_payload, "html.parser")
-                    text_payload = soup.get_text(separator="\n", strip=True)
-                except ImportError:
-                    from .common import _normalize, _strip_tags
-
-                    text_payload = _normalize(_strip_tags(text_payload))
+                text_payload = _normalize(_strip_tags(text_payload))
 
             # Cap extremely long outputs
             if len(text_payload) > 50000:
@@ -252,7 +271,9 @@ async def connect_mcp_servers(
                     timeout=timeout_s,
                 )
             elif c.url:
-                url_error = _validate_mcp_server_url(c.url)
+                url_error = await asyncio.to_thread(
+                    _validate_mcp_server_url, c.url, resolve_dns=True
+                )
                 if url_error:
                     logger.warning(
                         "MCP server '%s': invalid URL (%s), skipping",

@@ -1,9 +1,37 @@
 from __future__ import annotations
 
+import inspect
 import re
 from typing import Any, Awaitable, Callable, Dict, List
 
 from qtpy import QtCore
+
+_MAX_OVERRIDE_REGEX_LEN = 256
+_NESTED_QUANTIFIER_RE = re.compile(r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*?{]")
+
+
+def _coerce_bounded_int(
+    value: Any,
+    *,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> tuple[int, str]:
+    if value is None or value == "":
+        return default, ""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default, f"Invalid integer value: {value!r}"
+    return max(minimum, min(parsed, maximum)), ""
+
+
+def _is_safe_override_regex(pattern: str) -> bool:
+    if not pattern or len(pattern) > _MAX_OVERRIDE_REGEX_LEN:
+        return False
+    if _NESTED_QUANTIFIER_RE.search(pattern):
+        return False
+    return True
 
 
 def web_get_dom_text(
@@ -135,7 +163,7 @@ def web_extract_structured(
                 continue
 
         override = str(overrides.get(key, "") or "").strip()
-        if override and mode in {"auto", "regex"}:
+        if override and mode in {"auto", "regex"} and _is_safe_override_regex(override):
             try:
                 match = re.search(override, raw_text, flags=re.IGNORECASE | re.DOTALL)
             except re.error:
@@ -255,11 +283,13 @@ async def web_run_steps(
     find_forms: Callable[[], Dict[str, Any]],
     capture_screenshot: Callable[[int], Dict[str, Any]],
     describe_view: Callable[[int], Dict[str, Any]],
-    sleep_ms: Callable[[int], None],
+    sleep_ms: Callable[[int], Any],
 ) -> Dict[str, Any]:
     if not isinstance(steps, list) or not steps:
         return {"ok": False, "error": "steps must be a non-empty list"}
-    limit = max(1, min(int(max_steps or 12), 50))
+    limit, limit_err = _coerce_bounded_int(max_steps, default=12, minimum=1, maximum=50)
+    if limit_err:
+        return {"ok": False, "error": f"max_steps: {limit_err}"}
     if len(steps) > limit:
         return {
             "ok": False,
@@ -293,7 +323,14 @@ async def web_run_steps(
         elif action == "open_in_browser":
             payload = open_in_browser(str(raw_step.get("url") or ""))
         elif action in {"get_text", "dom_text", "snapshot"}:
-            payload = get_dom_text(int(raw_step.get("max_chars") or 8000))
+            max_chars_val, arg_err = _coerce_bounded_int(
+                raw_step.get("max_chars"), default=8000, minimum=200, maximum=200000
+            )
+            payload = (
+                {"ok": False, "error": arg_err}
+                if arg_err
+                else get_dom_text(max_chars_val)
+            )
         elif action == "click":
             payload = click(str(raw_step.get("selector") or ""))
         elif action == "type":
@@ -303,17 +340,42 @@ async def web_run_steps(
                 bool(raw_step.get("submit", False)),
             )
         elif action == "scroll":
-            payload = scroll(int(raw_step.get("delta_y") or 800))
+            delta_val, arg_err = _coerce_bounded_int(
+                raw_step.get("delta_y"),
+                default=800,
+                minimum=-100000,
+                maximum=100000,
+            )
+            payload = {"ok": False, "error": arg_err} if arg_err else scroll(delta_val)
         elif action == "find_forms":
             payload = find_forms()
         elif action in {"capture_screenshot", "screenshot"}:
-            payload = capture_screenshot(int(raw_step.get("max_width") or 1600))
+            width_val, arg_err = _coerce_bounded_int(
+                raw_step.get("max_width"), default=1600, minimum=320, maximum=4096
+            )
+            payload = (
+                {"ok": False, "error": arg_err}
+                if arg_err
+                else capture_screenshot(width_val)
+            )
         elif action in {"describe_view", "describe_screenshot"}:
-            payload = describe_view(int(raw_step.get("max_width") or 1600))
+            width_val, arg_err = _coerce_bounded_int(
+                raw_step.get("max_width"), default=1600, minimum=320, maximum=4096
+            )
+            payload = (
+                {"ok": False, "error": arg_err} if arg_err else describe_view(width_val)
+            )
         elif action == "wait":
-            wait_ms = max(0, min(int(raw_step.get("wait_ms") or 500), 60000))
-            sleep_ms(wait_ms)
-            payload = {"ok": True, "wait_ms": wait_ms}
+            wait_ms, arg_err = _coerce_bounded_int(
+                raw_step.get("wait_ms"), default=500, minimum=0, maximum=60000
+            )
+            if arg_err:
+                payload = {"ok": False, "error": arg_err}
+            else:
+                sleep_result = sleep_ms(wait_ms)
+                if inspect.isawaitable(sleep_result):
+                    await sleep_result
+                payload = {"ok": True, "wait_ms": wait_ms}
         else:
             payload = {"ok": False, "error": f"Unsupported action: {action}"}
 

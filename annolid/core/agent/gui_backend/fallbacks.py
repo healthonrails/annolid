@@ -13,7 +13,10 @@ from annolid.core.agent.gui_backend.heuristics import (
 )
 from annolid.core.agent.web_prompt_utils import normalize_web_lookup_prompt
 from annolid.core.agent.tools import FunctionToolRegistry
-from annolid.core.agent.tools.web_runtime import sanitize_web_error
+from annolid.core.agent.tools.web_runtime import (
+    sanitize_web_error,
+    strip_untrusted_web_banner,
+)
 
 
 _LOCAL_SEARCH_STOPWORDS = {
@@ -272,7 +275,7 @@ async def try_web_fetch_fallback_result(
         )
     if payload.get("error"):
         return _web_fallback_result("web_fetch", "error", detail=payload.get("error"))
-    page_text = str(payload.get("text") or "").strip()
+    page_text = strip_untrusted_web_banner(str(payload.get("text") or ""))
     if not page_text:
         return _web_fallback_result(
             "web_fetch", "empty", detail="web_fetch returned no page text."
@@ -457,10 +460,21 @@ async def try_browser_search_fallback_result(
     if payload.get("error"):
         return _web_fallback_result("browser", "error", detail=payload.get("error"))
     if not bool(payload.get("ok")):
+        step_errors = payload.get("errors")
+        detail_msg = ""
+        if isinstance(step_errors, list):
+            for entry in step_errors:
+                if isinstance(entry, dict) and str(entry.get("error") or "").strip():
+                    action_name = str(entry.get("action") or "").strip()
+                    err_text = str(entry.get("error") or "").strip()
+                    detail_msg = (
+                        f"{action_name}: {err_text}" if action_name else err_text
+                    )
+                    break
         return _web_fallback_result(
             "browser",
             "error",
-            detail="Embedded browser workflow returned ok=false.",
+            detail=detail_msg or "Embedded browser workflow returned ok=false.",
         )
     page_text = extract_page_text_from_web_steps(payload)
     if not page_text:

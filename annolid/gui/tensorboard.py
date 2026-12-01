@@ -25,7 +25,10 @@ from typing import Deque, Optional, Tuple
 
 from qtpy import QtCore, QtGui, QtWidgets
 
-from annolid.gui.widgets.webengine_lifecycle import release_webengine_view
+from annolid.gui.widgets.webengine_lifecycle import (
+    create_ephemeral_web_profile,
+    release_webengine_view,
+)
 from annolid.utils.logger import logger
 from annolid.utils.runs import shared_runs_root
 from annolid.utils.safe_http import build_http_request, read_bounded, safe_urlopen
@@ -598,26 +601,7 @@ class TensorBoardLaunchWorker(QtCore.QObject):
 
 def _create_ephemeral_web_profile() -> Optional[QtCore.QObject]:
     """Create an unmanaged off-the-record QWebEngineProfile for TensorBoard."""
-    try:
-        from qtpy import QtWebEngineWidgets  # type: ignore
-
-        profile_cls = getattr(QtWebEngineWidgets, "QWebEngineProfile", None)
-        if profile_cls is None:
-            from qtpy import QtWebEngineCore  # type: ignore
-
-            profile_cls = getattr(QtWebEngineCore, "QWebEngineProfile", None)
-        if profile_cls is None:
-            return None
-        profile = profile_cls()
-        cookie_policy = getattr(profile_cls, "NoPersistentCookies", None)
-        if cookie_policy is not None:
-            profile.setPersistentCookiesPolicy(cookie_policy)
-        cache_kind = getattr(profile_cls, "MemoryHttpCache", None)
-        if cache_kind is not None:
-            profile.setHttpCacheType(cache_kind)
-        return profile
-    except Exception:
-        return None
+    return create_ephemeral_web_profile()
 
 
 class TensorBoardEmbedWidget(QtWidgets.QWidget):

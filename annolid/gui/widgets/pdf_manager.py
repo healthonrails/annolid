@@ -220,6 +220,7 @@ class PdfManager(QtCore.QObject):
             controls.rotation_requested.connect(self._pdf_rotate_clockwise)
             controls.reset_zoom_requested.connect(self._pdf_reset_zoom)
             controls.zoom_changed.connect(self._pdf_set_zoom)
+            controls.ocr_pages_requested.connect(self._ocr_current_pdf_in_canvas)
 
         if self.pdf_controls_dock is not None:
             self.pdf_controls_dock.show()
@@ -708,6 +709,61 @@ class PdfManager(QtCore.QObject):
             return
         self.pdf_viewer.set_zoom_percent(percent)
         self._sync_pdf_controls_state()
+
+    def _ocr_current_pdf_in_canvas(self) -> None:
+        """Open the active PDF on the canvas and run OCRia-nano-1 across all pages."""
+        state = self.get_pdf_state()
+        if not bool(state.get("has_pdf")):
+            return
+        pdf_path = str(state.get("path") or "").strip()
+        if not pdf_path or not Path(pdf_path).is_file():
+            return
+        target_page_idx = max(0, int(state.get("current_page") or 1) - 1)
+
+        self.close_pdf()
+
+        open_video = getattr(self.window, "openVideo", None)
+        if not callable(open_video):
+            return
+        open_video(
+            from_video_list=True,
+            video_path=pdf_path,
+            programmatic_call=True,
+        )
+        opened_video = str(getattr(self.window, "video_file", "") or "").strip()
+        if not opened_video:
+            return
+
+        try:
+            if Path(opened_video).resolve() != Path(pdf_path).resolve():
+                return
+        except OSError:
+            if opened_video != pdf_path:
+                return
+
+        ai_mgr = getattr(self.window, "ai_model_manager", None)
+        if ai_mgr is not None and callable(getattr(ai_mgr, "refresh", None)):
+            try:
+                ai_mgr.refresh("OCRia-nano-1 (ONNX OCR)", force_discovery=False)
+            except Exception:
+                pass
+
+        if target_page_idx > 0:
+            show_frame = getattr(self.window, "_show_frame_on_canvas", None)
+            if callable(show_frame):
+                try:
+                    show_frame(target_page_idx)
+                except Exception:
+                    self.window.frame_number = target_page_idx
+            else:
+                self.window.frame_number = target_page_idx
+
+        # Run OCR from page 0 across the full document while keeping the canvas on
+        # the page the user was viewing when OCR completes.
+        setattr(self.window, "_prediction_forced_start_frame", 0)
+        predict_fn = getattr(self.window, "predict_from_next_frame", None)
+        if callable(predict_fn):
+            predict_fn()
 
     def _update_pdf_controls_page(self, current: int, total: int) -> None:
         if self.pdf_controls_widget is not None:

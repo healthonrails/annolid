@@ -8,6 +8,7 @@ behind a user-friendly preset/parameter interface.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -271,6 +272,17 @@ class VideoFFmpegProcessTool(FunctionTool):
             )
 
         # --- apply preset + explicit overrides ---
+        if action not in _PRESET_DEFAULTS:
+            return json.dumps(
+                {
+                    "error": (
+                        f"Unknown action '{action}'. Supported actions: "
+                        + ", ".join(sorted(_PRESET_DEFAULTS))
+                    ),
+                    "path": str(video_path),
+                }
+            )
+
         merged = _apply_preset(
             action,
             {
@@ -282,16 +294,41 @@ class VideoFFmpegProcessTool(FunctionTool):
             },
         )
 
-        effective_scale = float(merged.get("scale_factor") or 1.0)
+        raw_scale = merged.get("scale_factor")
+        effective_scale = 1.0 if raw_scale is None else float(raw_scale)
+        if not math.isfinite(effective_scale) or not (0.0 < effective_scale <= 1.0):
+            return json.dumps(
+                {
+                    "error": "scale_factor must be a finite number in (0, 1].",
+                    "scale_factor": raw_scale,
+                }
+            )
+
         effective_denoise = bool(merged.get("denoise", False))
         effective_auto_contrast = bool(merged.get("auto_contrast", False))
-        effective_contrast_strength = float(merged.get("contrast_strength") or 1.0)
+        raw_contrast = merged.get("contrast_strength")
+        effective_contrast_strength = (
+            1.0 if raw_contrast is None else float(raw_contrast)
+        )
+        if not math.isfinite(effective_contrast_strength) or not (
+            0.0 <= effective_contrast_strength <= 3.0
+        ):
+            return json.dumps(
+                {
+                    "error": "contrast_strength must be a finite number in [0, 3].",
+                    "contrast_strength": raw_contrast,
+                }
+            )
 
         # Compute effective FPS.
         from annolid.core.media.video import get_video_fps as _get_fps
 
         source_fps = _get_fps(str(video_path))
-        if source_fps is None:
+        if (
+            source_fps is None
+            or not math.isfinite(float(source_fps))
+            or source_fps <= 0
+        ):
             return json.dumps(
                 {
                     "error": "Failed to detect source FPS.",
@@ -301,6 +338,13 @@ class VideoFFmpegProcessTool(FunctionTool):
 
         if merged.get("target_fps") is not None:
             effective_fps: float | int = float(merged["target_fps"])
+            if not math.isfinite(effective_fps) or effective_fps <= 0:
+                return json.dumps(
+                    {
+                        "error": "target_fps must be a positive finite number.",
+                        "target_fps": merged.get("target_fps"),
+                    }
+                )
         elif merged.get("_halve_fps"):
             effective_fps = max(1.0, float(source_fps) / 2.0)
         else:
@@ -313,10 +357,10 @@ class VideoFFmpegProcessTool(FunctionTool):
             crop_y = int(crop.get("y", 0))
             crop_w = int(crop.get("width", 0))
             crop_h = int(crop.get("height", 0))
-            if crop_w <= 0 or crop_h <= 0:
+            if crop_x < 0 or crop_y < 0 or crop_w <= 0 or crop_h <= 0:
                 return json.dumps(
                     {
-                        "error": "crop width and height must be positive.",
+                        "error": "crop requires x >= 0, y >= 0, width > 0, and height > 0.",
                         "crop": crop,
                     }
                 )

@@ -1,15 +1,7 @@
 from __future__ import annotations
 
-import base64
-import binascii
 import contextlib
-import hashlib
-import html
 import json
-import mimetypes
-import re
-import sys
-import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -18,12 +10,56 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
-from annolid.infrastructure.agent_workspace import get_agent_workspace_path
+
 from annolid.gui.widgets.bot_explain import (
     explain_image_with_annolid_bot,
     explain_selection_with_annolid_bot,
 )
 from annolid.gui.widgets.dictionary_lookup import DictionaryLookupTask
+from annolid.gui.widgets.web_viewer_helpers import (
+    _LOCAL_MARKDOWN_SUFFIXES,
+    _MAX_CONTEXT_MENU_IMAGE_BYTES,
+    _MAX_CONTEXT_MENU_IMAGE_DATA_URL_CHARS,
+    _MAX_CONTEXT_MENU_IMAGE_PIXELS,
+    _MAX_CONTEXT_MENU_IMAGE_URL_CHARS,
+    _MAX_CONTEXT_MENU_TEXT_CHARS,
+    _THIRD_PARTY_AD_ANALYTICS_DOMAINS,
+    _build_local_markdown_view_html,
+    _clamp_text,
+    _console_source_domain,
+    _decode_data_url,
+    _extract_single_word,
+    _format_suppressed_console_summary,
+    _is_ignorable_js_console_message,
+    _is_local_markdown_path,
+    _is_pdf_url as _helper_is_pdf_url,
+    _is_safe_external_browser_url,
+    _is_saveable_pdf_url as _helper_is_saveable_pdf_url,
+    _is_third_party_ad_or_analytics_source,
+    _mime_to_suffix,
+    _render_markdown_document,
+    _resolve_case_insensitive_local_file,
+    _resolve_existing_local_file,
+    _resolve_omnibox_input,
+    _resolve_pdf_download_url as _helper_resolve_pdf_download_url,
+    _sanitize_context_menu_image_src,
+    _sanitize_image_data_url,
+    _should_allow_webengine_navigation,
+    _write_private_web_image,
+)
+from annolid.gui.widgets.web_viewer_tasks import (
+    _FetchContextImageTask,
+    _SavePdfTask,
+    _SpeakToken,
+    _WebSpeakTask,
+)
+from annolid.gui.widgets.webengine_lifecycle import (
+    create_ephemeral_web_profile,
+    release_webengine_view,
+    try_load_qtwebengine_widgets,
+)
+from annolid.infrastructure.agent_workspace import get_agent_workspace_path
+from annolid.utils.atomic_io import atomic_write_text
 from annolid.utils.citations import (
     BibEntry,
     load_bibtex,
@@ -34,17 +70,9 @@ from annolid.utils.citations import (
 from annolid.utils.logger import logger
 from annolid.utils.safe_http import (
     build_http_request,
+    read_bounded,
     safe_urlopen,
-    validate_http_url,
 )
-from annolid.gui.widgets.webengine_lifecycle import release_webengine_view
-import importlib
-import os
-
-try:
-    import markdown as _markdown  # type: ignore
-except Exception:
-    _markdown = None
 
 try:
     from qtpy import QtWebEngineWidgets  # type: ignore
@@ -55,946 +83,6 @@ except Exception:
     _WEBENGINE_AVAILABLE = False
 
 _AnnolidWebEnginePage = None
-
-
-_MAX_CONTEXT_MENU_TEXT_CHARS = 8192
-_MAX_CONTEXT_MENU_IMAGE_URL_CHARS = 4096
-_MAX_CONTEXT_MENU_IMAGE_DATA_URL_CHARS = 2_000_000
-_MAX_CONTEXT_MENU_IMAGE_BYTES = 15 * 1024 * 1024
-_MAX_CONTEXT_MENU_IMAGE_PIXELS = 2048 * 2048
-_LOCAL_MARKDOWN_SUFFIXES = {".md", ".markdown", ".mdown", ".mkdn"}
-_THIRD_PARTY_AD_ANALYTICS_DOMAINS = {
-    "connect.facebook.net",
-    "doubleclick.net",
-    "securepubads.g.doubleclick.net",
-    "www.googletagservices.com",
-}
-
-
-def _is_third_party_ad_or_analytics_source(source_id: str) -> bool:
-    domain = _console_source_domain(source_id)
-    return any(
-        domain == known_domain or domain.endswith(f".{known_domain}")
-        for known_domain in _THIRD_PARTY_AD_ANALYTICS_DOMAINS
-    )
-
-
-def _is_ignorable_js_console_message(message: str, source_id: str = "") -> bool:
-    value = str(message or "").strip().lower()
-    source = str(source_id or "").strip().lower()
-    if not value:
-        return True
-    noisy_exact = {
-        "error",
-        "[object object]",
-    }
-    if value in noisy_exact:
-        return True
-    noisy_markers = (
-        "unrecognized feature: 'attribution-reporting'",
-        "unrecognized feature: 'browsing-topics'",
-        "deprecated api for given entry type",
-        "window.webkitstorageinfo is deprecated",
-        "three.webglprogram: gl.getprograminfolog() warning",
-        "crossmark script out of date",
-        "failed to find a valid digest in the 'integrity' attribute for resource",
-        "uncaught referenceerror: solvesimplechallenge is not defined",
-        "uncaught typeerror: cannot read property 'style' of undefined",
-        "atom change detected, updating - store value:",
-        "rangeerror: value longoffset out of range for intl.datetimeformat options property timezonename",
-        "was preloaded using link preload but not used within a few seconds from the window's load event",
-        # QtWebEngine CSP warnings about external site CSP headers (not our code)
-        "the source list for content security policy directive",
-        "contains an invalid source",
-        # Common external page JavaScript errors that are not actionable
-        "uncaught referenceerror: _d is not defined",
-        # CORS errors for external site fonts - these are external site issues, not actionable
-        "access to font at",
-        "has been blocked by cors policy",
-        "no 'access-control-allow-origin' header is present on the requested resource",
-    )
-    if any(marker in value for marker in noisy_markers):
-        return True
-
-    # External ad and analytics libraries frequently log policy/deprecation
-    # advisories for the site being viewed. They are not actionable for Annolid.
-    if _is_third_party_ad_or_analytics_source(source):
-        third_party_ad_markers = (
-            "[meta pixel]",
-            "removed parameters from custom data due to potential violations",
-            "pubadsservice.settargeting is deprecated",
-            "googletag.setconfig({targeting:",
-        )
-        if any(marker in value for marker in third_party_ad_markers):
-            return True
-
-    # Weather.com frequently logs third-party analytics/geolocation/react noise that
-    # is non-actionable for Annolid and can overwhelm logs.
-    if "weather.com" in source:
-        weather_patterns = (
-            r"identity value for 'email' is falsy",
-            r"for 'enrolled-in-experiment'.*schemaversion.*must be a string, number, boolean, or null",
-            r"position latitude and/or longitude must both be of type number",
-            r"for 'page-viewed'.*must be a string, number, boolean, or null",
-            r"for 'module-viewed'.*must be a string, number, boolean, or null",
-            r"google accounts sdk is not available",
-            r"minified react error #\d+",
-            r"geolocation failed in saga: error: geolocation request timed out",
-        )
-        for pattern in weather_patterns:
-            if re.search(pattern, value):
-                return True
-
-    return False
-
-
-def _console_source_domain(source_id: str) -> str:
-    raw = str(source_id or "").strip()
-    if not raw:
-        return "unknown"
-    try:
-        host = str(urllib.parse.urlparse(raw).netloc or "").strip().lower()
-    except Exception:
-        host = ""
-    return host or "unknown"
-
-
-def _format_suppressed_console_summary(
-    counters: Dict[str, int], *, top_n: int = 3
-) -> str:
-    if not counters:
-        return ""
-    items = sorted(counters.items(), key=lambda pair: (-pair[1], pair[0]))
-    shown = items[: max(1, int(top_n))]
-    return ", ".join(f"{domain}={count}" for domain, count in shown)
-
-
-def _clamp_text(value: object, *, max_chars: int) -> str:
-    text = str(value or "").strip()
-    if len(text) <= max_chars:
-        return text
-    return text[:max_chars].rstrip()
-
-
-def _sanitize_image_data_url(value: object) -> str:
-    raw = str(value or "").strip()
-    if not raw:
-        return ""
-    if len(raw) > _MAX_CONTEXT_MENU_IMAGE_DATA_URL_CHARS:
-        return ""
-    if not raw.lower().startswith("data:image/"):
-        return ""
-    return raw
-
-
-def _sanitize_context_menu_image_src(value: object) -> str:
-    raw = _clamp_text(value, max_chars=_MAX_CONTEXT_MENU_IMAGE_URL_CHARS)
-    if not raw:
-        return ""
-    if raw.startswith("data:"):
-        return raw if _sanitize_image_data_url(raw) else ""
-    try:
-        parsed = urllib.parse.urlparse(raw)
-    except Exception:
-        return ""
-    if str(parsed.scheme or "").strip().lower() not in {"http", "https"}:
-        return ""
-    return raw
-
-
-def _is_local_markdown_path(path: Path) -> bool:
-    try:
-        return path.is_file() and path.suffix.lower() in _LOCAL_MARKDOWN_SUFFIXES
-    except Exception:
-        return False
-
-
-def _resolve_case_insensitive_local_file(path: Path) -> Optional[Path]:
-    """Resolve an absolute file path using a case-insensitive walk on macOS."""
-    if sys.platform != "darwin":
-        return None
-    try:
-        candidate = path.expanduser()
-        parts = candidate.parts
-        if not parts or parts[0] != "/":
-            return None
-        cursor = Path("/")
-        for part in parts[1:]:
-            exact = cursor / part
-            if exact.exists():
-                cursor = exact
-                continue
-            if not cursor.exists() or not cursor.is_dir():
-                return None
-            lowered = part.lower()
-            matched = None
-            for child in cursor.iterdir():
-                if child.name.lower() == lowered:
-                    matched = child
-                    break
-            if matched is None:
-                return None
-            cursor = matched
-        if cursor.exists() and cursor.is_file():
-            return cursor.resolve()
-    except Exception:
-        return None
-    return None
-
-
-def _resolve_existing_local_file(value: str) -> Optional[Path]:
-    text = str(value or "").strip()
-    if not text:
-        return None
-    direct = Path(text).expanduser()
-    if direct.exists() and direct.is_file():
-        return direct.resolve()
-    resolved_direct = _resolve_case_insensitive_local_file(direct)
-    if resolved_direct is not None:
-        return resolved_direct
-    parsed = QtCore.QUrl(text)
-    if parsed.isValid() and parsed.scheme().lower() == "file":
-        local_text = str(parsed.toLocalFile() or "").strip()
-        if local_text:
-            candidate = Path(local_text).expanduser()
-            if candidate.exists() and candidate.is_file():
-                return candidate.resolve()
-            resolved_candidate = _resolve_case_insensitive_local_file(candidate)
-            if resolved_candidate is not None:
-                return resolved_candidate
-    return None
-
-
-def _render_markdown_document(text: str) -> tuple[str, str]:
-    raw_text = str(text or "").strip()
-    if not raw_text:
-        return "<p><em>Empty document.</em></p>", ""
-    if _markdown is not None:
-        try:
-            markdown_engine = _markdown.Markdown(
-                extensions=["extra", "sane_lists", "tables", "fenced_code", "toc"],
-                output_format="html5",
-            )
-            rendered = markdown_engine.convert(raw_text)
-            toc_html = str(getattr(markdown_engine, "toc", "") or "").strip()
-            if rendered:
-                return rendered, toc_html
-        except Exception:
-            pass
-    return f'<pre class="annolid-markdown-plain">{html.escape(raw_text)}</pre>', ""
-
-
-def _build_local_markdown_view_html(*, source_path: Path, markdown_text: str) -> str:
-    resolved = Path(source_path).expanduser().resolve()
-    title = html.escape(resolved.name or "Markdown", quote=True)
-    path_text = html.escape(str(resolved), quote=True)
-    modified_text = "unknown"
-    with contextlib.suppress(Exception):
-        modified_text = time.strftime(
-            "%Y-%m-%d %H:%M:%S",
-            time.localtime(resolved.stat().st_mtime),
-        )
-    base_url = QtCore.QUrl.fromLocalFile(str(resolved.parent))
-    if not base_url.path().endswith("/"):
-        base_url.setPath(base_url.path() + "/")
-    base_href = html.escape(base_url.toString(), quote=True)
-    modified_escaped = html.escape(modified_text, quote=True)
-    body_html, toc_html = _render_markdown_document(markdown_text)
-    toc_fallback = (
-        '<p class="annolid-markdown-toc-empty">No section headings found.</p>'
-    )
-    toc_inner_html = toc_html or toc_fallback
-    return f"""
-<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <base href="{base_href}" />
-  <title>{title}</title>
-  <style>
-    :root {{
-      color-scheme: light;
-      --bg: #f4f6f8;
-      --panel: #ffffff;
-      --panel-strong: #fbfcfd;
-      --text: #1f2937;
-      --muted: #5b6472;
-      --border: #d7dce3;
-      --accent: #2563eb;
-      --code-bg: #eef2f7;
-      --shadow: 0 20px 60px rgba(15, 23, 42, 0.08);
-    }}
-    html, body {{
-      margin: 0;
-      min-height: 100%;
-      background:
-        radial-gradient(circle at top right, rgba(37, 99, 235, 0.08), transparent 28%),
-        linear-gradient(180deg, #f8fafc 0%, var(--bg) 100%);
-      color: var(--text);
-      font-family: "Avenir Next", "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
-      line-height: 1.6;
-    }}
-    .annolid-markdown-shell {{
-      max-width: 1200px;
-      margin: 0 auto;
-      padding: 32px 24px 72px;
-      display: grid;
-      grid-template-columns: minmax(0, 250px) minmax(0, 1fr);
-      gap: 20px;
-      align-items: start;
-    }}
-    .annolid-markdown-header {{
-      background: linear-gradient(180deg, var(--panel) 0%, var(--panel-strong) 100%);
-      border: 1px solid var(--border);
-      border-radius: 18px;
-      box-shadow: var(--shadow);
-      padding: 18px 20px;
-      margin-bottom: 12px;
-      grid-column: 1 / -1;
-    }}
-    .annolid-markdown-title {{
-      font-size: 22px;
-      font-weight: 700;
-      margin: 0 0 6px;
-      letter-spacing: -0.01em;
-      font-family: "Georgia", "Iowan Old Style", "Times New Roman", serif;
-    }}
-    .annolid-markdown-path {{
-      font-size: 12px;
-      color: var(--muted);
-      word-break: break-all;
-    }}
-    .annolid-markdown-meta {{
-      margin-top: 8px;
-      color: var(--muted);
-      font-size: 12px;
-    }}
-    .annolid-markdown-toc {{
-      position: sticky;
-      top: 14px;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      box-shadow: var(--shadow);
-      padding: 14px 14px 10px;
-    }}
-    .annolid-markdown-toc-title {{
-      font-size: 12px;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      color: var(--muted);
-      margin-bottom: 10px;
-      font-weight: 700;
-    }}
-    .annolid-markdown-toc-empty {{
-      color: var(--muted);
-      font-size: 13px;
-      margin: 0;
-    }}
-    .annolid-markdown-toc .toc {{
-      font-size: 13px;
-    }}
-    .annolid-markdown-toc .toc > ul {{
-      list-style: none;
-      padding: 0;
-      margin: 0;
-      display: grid;
-      gap: 6px;
-    }}
-    .annolid-markdown-toc .toc > ul > li {{
-      margin: 0;
-      padding: 0;
-    }}
-    .annolid-markdown-toc .toc ul ul {{
-      padding-left: 12px;
-      margin-top: 6px;
-      display: grid;
-      gap: 6px;
-    }}
-    .annolid-markdown-toc .toc a {{
-      color: #0f172a;
-      text-decoration: none;
-      border-radius: 8px;
-      padding: 4px 6px;
-      display: inline-block;
-      line-height: 1.35;
-    }}
-    .annolid-markdown-toc .toc a:hover {{
-      background: #eff6ff;
-      color: var(--accent);
-    }}
-    .annolid-markdown-body {{
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 18px;
-      box-shadow: var(--shadow);
-      padding: 28px 30px;
-      overflow-wrap: anywhere;
-      min-width: 0;
-    }}
-    .annolid-markdown-body h1,
-    .annolid-markdown-body h2,
-    .annolid-markdown-body h3,
-    .annolid-markdown-body h4,
-    .annolid-markdown-body h5,
-    .annolid-markdown-body h6 {{
-      line-height: 1.25;
-      margin-top: 1.4em;
-      margin-bottom: 0.6em;
-      letter-spacing: -0.02em;
-    }}
-    .annolid-markdown-body h1 {{
-      font-size: 2.1em;
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 0.35em;
-    }}
-    .annolid-markdown-body h2 {{
-      font-size: 1.6em;
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 0.25em;
-    }}
-    .annolid-markdown-body p,
-    .annolid-markdown-body ul,
-    .annolid-markdown-body ol,
-    .annolid-markdown-body blockquote,
-    .annolid-markdown-body pre,
-    .annolid-markdown-body table {{
-      margin-top: 0;
-      margin-bottom: 1em;
-    }}
-    .annolid-markdown-body a {{
-      color: var(--accent);
-      text-decoration: none;
-    }}
-    .annolid-markdown-body a:hover {{
-      text-decoration: underline;
-    }}
-    .annolid-markdown-body blockquote {{
-      border-left: 4px solid rgba(37, 99, 235, 0.35);
-      background: rgba(37, 99, 235, 0.05);
-      padding: 0.75em 1em;
-      border-radius: 10px;
-      color: #374151;
-    }}
-    .annolid-markdown-body code {{
-      background: var(--code-bg);
-      padding: 0.15em 0.35em;
-      border-radius: 6px;
-      font-size: 0.94em;
-    }}
-    .annolid-markdown-body pre {{
-      background: #0f172a;
-      color: #e2e8f0;
-      padding: 1em 1.1em;
-      border-radius: 12px;
-      overflow: auto;
-    }}
-    .annolid-markdown-body pre code {{
-      background: transparent;
-      padding: 0;
-      color: inherit;
-    }}
-    .annolid-markdown-body table {{
-      border-collapse: collapse;
-      display: block;
-      overflow: auto;
-      max-width: 100%;
-    }}
-    .annolid-markdown-body th,
-    .annolid-markdown-body td {{
-      border: 1px solid var(--border);
-      padding: 0.45em 0.7em;
-      vertical-align: top;
-    }}
-    .annolid-markdown-body th {{
-      background: #f8fafc;
-      font-weight: 700;
-    }}
-    .annolid-markdown-body tr:nth-child(even) td {{
-      background: #fbfdff;
-    }}
-    .annolid-markdown-body img {{
-      max-width: 100%;
-      height: auto;
-      border-radius: 8px;
-      border: 1px solid #e5e7eb;
-    }}
-    .annolid-markdown-plain {{
-      white-space: pre-wrap;
-      word-break: break-word;
-    }}
-    @media (max-width: 960px) {{
-      .annolid-markdown-shell {{
-        grid-template-columns: minmax(0, 1fr);
-      }}
-      .annolid-markdown-toc {{
-        position: static;
-      }}
-      .annolid-markdown-body {{
-        padding: 22px 18px;
-      }}
-      .annolid-markdown-title {{
-        font-size: 20px;
-      }}
-    }}
-  </style>
-</head>
-<body>
-  <main class="annolid-markdown-shell">
-    <header class="annolid-markdown-header">
-      <h1 class="annolid-markdown-title">{title}</h1>
-      <div class="annolid-markdown-path">{path_text}</div>
-      <div class="annolid-markdown-meta">Last modified: {modified_escaped}</div>
-    </header>
-    <aside class="annolid-markdown-toc" id="annolid-markdown-toc">
-      <div class="annolid-markdown-toc-title">On This Page</div>
-      {toc_inner_html}
-    </aside>
-    <article class="annolid-markdown-body">
-      {body_html}
-    </article>
-  </main>
-</body>
-</html>
-    """.strip()
-
-
-class _SavePdfTask(QtCore.QRunnable):
-    """Background task that downloads a PDF URL and reports the saved path."""
-
-    def __init__(
-        self,
-        widget: QtCore.QObject,
-        *,
-        source_url: str,
-        download_url: str,
-        output_dir: Path,
-        max_bytes: int = 100 * 1024 * 1024,
-    ) -> None:
-        super().__init__()
-        self.widget = widget
-        self.source_url = str(source_url or "").strip()
-        self.download_url = str(download_url or "").strip()
-        self.output_dir = Path(output_dir).expanduser()
-        self.max_bytes = max(1, int(max_bytes or 0))
-
-    @staticmethod
-    def _safe_name(name: str) -> str:
-        cleaned = "".join(
-            ch if (ch.isalnum() or ch in {"-", "_", "."}) else "_"
-            for ch in str(name or "")
-        ).strip("._")
-        return cleaned or "download.pdf"
-
-    @staticmethod
-    def _filename_from_content_disposition(header: str) -> str:
-        text = str(header or "").strip()
-        if not text:
-            return ""
-        match = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', text, re.I)
-        if not match:
-            return ""
-        raw = str(match.group(1) or "").strip()
-        if not raw:
-            return ""
-        return urllib.parse.unquote(raw)
-
-    @staticmethod
-    def _filename_from_url(url: str) -> str:
-        parsed = urllib.parse.urlparse(str(url or "").strip())
-        name = Path(urllib.parse.unquote(parsed.path or "")).name
-        return name or ""
-
-    @staticmethod
-    def _unique_path(path: Path) -> Path:
-        if not path.exists():
-            return path
-        stem, suffix = path.stem, path.suffix
-        for idx in range(2, 1000):
-            candidate = path.with_name(f"{stem}_{idx}{suffix}")
-            if not candidate.exists():
-                return candidate
-        return path
-
-    @staticmethod
-    def _is_pmc_host(parsed: urllib.parse.ParseResult) -> bool:
-        if str(parsed.scheme or "").strip().lower() not in {"http", "https"}:
-            return False
-        hostname = str(parsed.hostname or "").strip().lower().rstrip(".")
-        return hostname == "pmc.ncbi.nlm.nih.gov"
-
-    @staticmethod
-    def _candidate_download_urls(url: str) -> list[str]:
-        primary = str(url or "").strip()
-        if not primary:
-            return []
-        parsed = urllib.parse.urlparse(primary)
-        if (
-            str(parsed.scheme or "").strip().lower() not in {"http", "https"}
-            or not parsed.hostname
-        ):
-            return []
-        candidates = [primary]
-        if (
-            _SavePdfTask._is_pmc_host(parsed)
-            and "/pdf/" in str(parsed.path or "").lower()
-        ):
-            match = re.search(r"\b(PMC\d+)\b", primary, flags=re.IGNORECASE)
-            if match:
-                pmcid = match.group(1).upper()
-                candidates.insert(
-                    0,
-                    f"https://europepmc.org/backend/ptpmcrender.fcgi?accid={pmcid}&blobtype=pdf",
-                )
-            has_download_query = "download=" in str(parsed.query or "").lower()
-            if not has_download_query:
-                query = str(parsed.query or "").strip()
-                query = f"{query}&download=1" if query else "download=1"
-                fallback = urllib.parse.urlunparse(
-                    (
-                        parsed.scheme,
-                        parsed.netloc,
-                        parsed.path,
-                        parsed.params,
-                        query,
-                        parsed.fragment,
-                    )
-                )
-                candidates.append(fallback)
-        return candidates
-
-    @staticmethod
-    def _looks_like_pdf_file(path: Path, content_type: str) -> bool:
-        try:
-            with path.open("rb") as handle:
-                header_bytes = handle.read(5)
-                if header_bytes == b"%PDF-":
-                    return True
-                preview = header_bytes + handle.read(251)
-        except Exception:
-            return False
-        ctype = str(content_type or "").lower()
-        return "application/pdf" in ctype and b"%PDF-" in preview
-
-    @staticmethod
-    def _extract_pmc_pow_params(html_text: str) -> dict[str, object]:
-        text = str(html_text or "")
-        challenge_match = re.search(
-            r'POW_CHALLENGE\s*=\s*"([^"]+)"',
-            text,
-            flags=re.IGNORECASE,
-        )
-        difficulty_match = re.search(
-            r'POW_DIFFICULTY\s*=\s*"([^"]+)"',
-            text,
-            flags=re.IGNORECASE,
-        )
-        cookie_match = re.search(
-            r'POW_COOKIE_NAME\s*=\s*"([^"]+)"',
-            text,
-            flags=re.IGNORECASE,
-        )
-        path_match = re.search(
-            r'POW_COOKIE_PATH\s*=\s*"([^"]+)"',
-            text,
-            flags=re.IGNORECASE,
-        )
-        if challenge_match is None or difficulty_match is None or cookie_match is None:
-            return {}
-        challenge = str(challenge_match.group(1) or "").strip()
-        cookie_name = str(cookie_match.group(1) or "").strip()
-        cookie_path = str(path_match.group(1) or "/").strip() or "/"
-        if not challenge or not cookie_name:
-            return {}
-        try:
-            difficulty = max(1, int(float(str(difficulty_match.group(1) or "4"))))
-        except ValueError:
-            difficulty = 4
-        return {
-            "challenge": challenge,
-            "difficulty": difficulty,
-            "cookie_name": cookie_name,
-            "cookie_path": cookie_path,
-        }
-
-    @staticmethod
-    def _solve_pmc_pow_nonce(
-        challenge: str, difficulty: int, *, max_iterations: int = 10_000_000
-    ) -> int:
-        capped_difficulty = max(1, min(6, int(difficulty)))
-        target = "0" * capped_difficulty
-        for nonce in range(max_iterations):
-            digest = hashlib.sha256(f"{challenge}{nonce}".encode("utf-8")).hexdigest()
-            if digest.startswith(target):
-                return nonce
-        raise RuntimeError(
-            f"PMC proof-of-work challenge exceeded {max_iterations} iterations "
-            f"(difficulty={capped_difficulty})."
-        )
-
-    def _download_with_pmc_pow(
-        self,
-        *,
-        candidate_url: str,
-        source_url: str,
-        output_path: Path,
-    ) -> tuple[bool, str]:
-        parsed = urllib.parse.urlparse(candidate_url)
-        if not self._is_pmc_host(parsed):
-            return False, "Failed to save PDF: unsupported PMC host."
-        host = str(parsed.hostname or "").strip().lower().rstrip(".")
-
-        try:
-            import httpx
-        except Exception as exc:
-            return False, f"Failed to save PDF: {exc}"
-
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/122.0.0.0 Safari/537.36"
-            ),
-            "Accept": "application/pdf,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Referer": source_url,
-        }
-
-        def _guard_pmc_request(request: object) -> None:
-            validate_http_url(
-                str(getattr(request, "url", "") or ""),
-                allowed_schemes=("http", "https"),
-                allow_private=False,
-                resolve_dns=True,
-            )
-
-        max_challenge_html_bytes = 2 * 1024 * 1024
-        try:
-            with httpx.Client(
-                follow_redirects=True,
-                max_redirects=8,
-                timeout=60.0,
-                event_hooks={"request": [_guard_pmc_request]},
-            ) as client:
-                with client.stream("GET", candidate_url, headers=headers) as initial:
-                    content_type = str(
-                        initial.headers.get("content-type") or ""
-                    ).lower()
-                    if content_type.startswith("application/pdf"):
-                        chunks: list[bytes] = []
-                        total = 0
-                        for chunk in initial.iter_bytes():
-                            if not chunk:
-                                continue
-                            total += len(chunk)
-                            if total > self.max_bytes:
-                                raise ValueError(
-                                    f"PDF is too large ({total} bytes). Max is {self.max_bytes} bytes."
-                                )
-                            chunks.append(chunk)
-                        payload = b"".join(chunks)
-                        if not payload.startswith(b"%PDF-"):
-                            return (
-                                False,
-                                "Failed to save PDF: initial PDF response is invalid.",
-                            )
-                        with output_path.open("wb") as handle:
-                            handle.write(payload)
-                        return True, ""
-
-                    html_chunks: list[bytes] = []
-                    html_size = 0
-                    for chunk in initial.iter_bytes():
-                        if not chunk:
-                            continue
-                        html_size += len(chunk)
-                        if html_size > max_challenge_html_bytes:
-                            raise ValueError(
-                                f"PMC challenge page exceeded {max_challenge_html_bytes} byte limit."
-                            )
-                        html_chunks.append(chunk)
-                    initial_text = b"".join(html_chunks).decode(
-                        "utf-8", errors="replace"
-                    )
-                params = self._extract_pmc_pow_params(initial_text)
-                if not params:
-                    return (
-                        False,
-                        "Failed to save PDF: no PMC challenge parameters found.",
-                    )
-                challenge = str(params.get("challenge") or "").strip()
-                difficulty = int(params.get("difficulty") or 4)
-                cookie_name = str(params.get("cookie_name") or "").strip()
-                cookie_path = str(params.get("cookie_path") or "/").strip() or "/"
-                if not challenge or not cookie_name or difficulty > 6:
-                    return (
-                        False,
-                        "Failed to save PDF: invalid PMC challenge parameters.",
-                    )
-                nonce = self._solve_pmc_pow_nonce(challenge, difficulty)
-                client.cookies.set(
-                    cookie_name,
-                    f"{challenge},{nonce}",
-                    domain=host,
-                    path=cookie_path,
-                )
-                size = 0
-                with client.stream("GET", candidate_url, headers=headers) as response:
-                    response.raise_for_status()
-                    ctype = str(response.headers.get("content-type") or "").lower()
-                    if not ctype.startswith("application/pdf"):
-                        return (
-                            False,
-                            f"Failed to save PDF: content-type '{ctype or 'unknown'}' not allowed",
-                        )
-                    with output_path.open("wb") as handle:
-                        for chunk in response.iter_bytes():
-                            if not chunk:
-                                continue
-                            size += len(chunk)
-                            if size > self.max_bytes:
-                                raise ValueError(
-                                    f"PDF is too large ({size} bytes). Max is {self.max_bytes} bytes."
-                                )
-                            handle.write(chunk)
-        except Exception as exc:
-            with contextlib.suppress(OSError):
-                if output_path.exists():
-                    output_path.unlink()
-            return False, f"Failed to save PDF: {exc}"
-        return True, ""
-
-    def run(self) -> None:  # pragma: no cover - network + filesystem
-        saved_path = ""
-        message = ""
-        error = ""
-        output_path: Optional[Path] = None
-        last_exc: Optional[Exception] = None
-        try:
-            self.output_dir.mkdir(parents=True, exist_ok=True)
-            urls = self._candidate_download_urls(self.download_url)
-            content_type = ""
-            for candidate_url in urls:
-                parsed_candidate = urllib.parse.urlparse(candidate_url)
-                if (
-                    str(parsed_candidate.scheme or "").strip().lower()
-                    not in {"http", "https"}
-                    or not parsed_candidate.hostname
-                ):
-                    continue
-                request = urllib.request.Request(  # noqa: S310 - scheme validated above
-                    candidate_url,
-                    headers={
-                        "User-Agent": (
-                            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                            "AppleWebKit/537.36 (KHTML, like Gecko) "
-                            "Chrome/122.0.0.0 Safari/537.36"
-                        ),
-                        "Accept": "application/pdf,*/*;q=0.8",
-                        "Accept-Language": "en-US,en;q=0.9",
-                        "Referer": self.source_url,
-                    },
-                    method="GET",
-                )
-                try:
-                    with safe_urlopen(
-                        request,
-                        timeout=60,
-                        allow_private=False,
-                        urlopen_func=urllib.request.urlopen,
-                    ) as response:
-                        content_type = str(
-                            response.headers.get("Content-Type") or ""
-                        ).lower()
-                        disposition = str(
-                            response.headers.get("Content-Disposition") or ""
-                        ).strip()
-                        resolved_url = (
-                            str(response.geturl() or "").strip() or candidate_url
-                        )
-                        file_name = (
-                            self._filename_from_content_disposition(disposition)
-                            or self._filename_from_url(resolved_url)
-                            or self._filename_from_url(self.source_url)
-                            or "download.pdf"
-                        )
-                        file_name = self._safe_name(file_name)
-                        if not file_name.lower().endswith(".pdf"):
-                            file_name = f"{Path(file_name).stem}.pdf"
-                        output_path = self._unique_path(self.output_dir / file_name)
-                        size = 0
-                        with output_path.open("wb") as handle:
-                            while True:
-                                chunk = response.read(8192)
-                                if not chunk:
-                                    break
-                                size += len(chunk)
-                                if size > self.max_bytes:
-                                    raise ValueError(
-                                        f"PDF is too large ({size} bytes). Max is {self.max_bytes} bytes."
-                                    )
-                                handle.write(chunk)
-                    if output_path is None or not self._looks_like_pdf_file(
-                        output_path, content_type
-                    ):
-                        raise ValueError("Downloaded file is not a valid PDF.")
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    parsed_candidate = urllib.parse.urlparse(str(candidate_url or ""))
-                    host_candidate = str(parsed_candidate.netloc or "").strip().lower()
-                    if "pmc.ncbi.nlm.nih.gov" in host_candidate:
-                        if output_path is None:
-                            file_name = (
-                                self._filename_from_url(candidate_url)
-                                or self._filename_from_url(self.source_url)
-                                or "download.pdf"
-                            )
-                            file_name = self._safe_name(file_name)
-                            if not file_name.lower().endswith(".pdf"):
-                                file_name = f"{Path(file_name).stem}.pdf"
-                            output_path = self._unique_path(self.output_dir / file_name)
-                        solved, pow_error = self._download_with_pmc_pow(
-                            candidate_url=candidate_url,
-                            source_url=self.source_url,
-                            output_path=output_path,
-                        )
-                        if solved:
-                            break
-                        if pow_error:
-                            last_exc = RuntimeError(pow_error)
-                    with contextlib.suppress(OSError):
-                        if output_path is not None and output_path.exists():
-                            output_path.unlink()
-                    output_path = None
-                    continue
-
-            if output_path is None:
-                if last_exc is not None:
-                    raise last_exc
-                raise ValueError("No valid download URL resolved.")
-
-            if not self._looks_like_pdf_file(output_path, content_type):
-                output_path.unlink(missing_ok=True)
-                raise ValueError("Downloaded file is not a valid PDF.")
-
-            saved_path = str(output_path)
-            message = f"Saved PDF: {output_path.name}"
-        except Exception as exc:
-            with contextlib.suppress(OSError):
-                if output_path is not None and output_path.exists():
-                    output_path.unlink()
-            error = f"Failed to save PDF: {exc}"
-
-        QtCore.QMetaObject.invokeMethod(
-            self.widget,
-            "_on_pdf_saved_from_web",
-            QtCore.Qt.QueuedConnection,
-            QtCore.Q_ARG(str, saved_path),
-            QtCore.Q_ARG(str, message),
-            QtCore.Q_ARG(str, error),
-        )
 
 
 def _build_annolid_webengine_page_class():
@@ -1020,6 +108,64 @@ def _build_annolid_webengine_page_class():
             self._console_last_cleanup = time.monotonic()
             self._console_last_suppressed_emit = time.monotonic()
             self._install_compat_scripts()
+            with contextlib.suppress(Exception):
+                self.featurePermissionRequested.connect(
+                    self._on_feature_permission_requested
+                )
+
+        def _on_feature_permission_requested(
+            self,
+            security_origin: QtCore.QUrl,
+            feature: object,
+        ) -> None:
+            page_cls = QtWebEngineWidgets.QWebEnginePage
+            policy_enum = getattr(page_cls, "PermissionPolicy", page_cls)
+            denied_policy = getattr(
+                policy_enum,
+                "PermissionDeniedByUser",
+                getattr(page_cls, "PermissionDeniedByUser", None),
+            )
+            if denied_policy is None:
+                return
+            with contextlib.suppress(Exception):
+                self.setFeaturePermission(security_origin, feature, denied_policy)
+
+        def acceptNavigationRequest(  # noqa: N802 - Qt override
+            self,
+            url: QtCore.QUrl,
+            navigationType: "QtWebEngineWidgets.QWebEnginePage.NavigationType",
+            isMainFrame: bool,
+        ) -> bool:
+            target = str(url.toString() if url is not None else "").strip()
+            current_url = ""
+            with contextlib.suppress(Exception):
+                current_qurl = self.url()
+                current_url = str(
+                    current_qurl.toString() if current_qurl is not None else ""
+                ).strip()
+            page_cls = QtWebEngineWidgets.QWebEnginePage
+            nav_enum = getattr(page_cls, "NavigationType", page_cls)
+            typed_value = getattr(
+                nav_enum,
+                "NavigationTypeTyped",
+                getattr(page_cls, "NavigationTypeTyped", None),
+            )
+            is_user_typed = bool(
+                typed_value is not None and navigationType == typed_value
+            )
+            if not _should_allow_webengine_navigation(
+                target,
+                current_url=current_url,
+                is_user_typed=is_user_typed,
+                is_main_frame=bool(isMainFrame),
+            ):
+                logger.warning(
+                    "QtWebEngine navigation blocked: %s (from %s)",
+                    target,
+                    current_url or "none",
+                )
+                return False
+            return super().acceptNavigationRequest(url, navigationType, isMainFrame)
 
         def _install_compat_scripts(self) -> None:
             # Add minimal polyfills for older QtWebEngine Chromium builds.
@@ -1134,7 +280,7 @@ def _build_annolid_webengine_page_class():
             self,
             windowType: "QtWebEngineWidgets.QWebEnginePage.WebWindowType",
         ) -> "QtWebEngineWidgets.QWebEnginePage":
-            page = None
+            del windowType
             try:
                 page = _AnnolidWebEnginePage(
                     parent=self,
@@ -1147,22 +293,47 @@ def _build_annolid_webengine_page_class():
                     open_url_callback=self._open_url_callback,
                 )
 
-            def _forward_url(url: QtCore.QUrl) -> None:
-                target = str(url.toString() if url is not None else "").strip()
-                if not target:
-                    return
-                callback = getattr(self, "_open_url_callback", None)
-                if callable(callback):
-                    try:
-                        callback(target)
-                    except Exception:
-                        pass
-                QtCore.QTimer.singleShot(0, page.deleteLater)
+            disposed = {"done": False}
 
-            try:
+            def _dispose_popup() -> None:
+                if disposed["done"]:
+                    return
+                disposed["done"] = True
+                with contextlib.suppress(Exception):
+                    page.deleteLater()
+
+            def _forward_url(url: QtCore.QUrl) -> None:
+                if disposed["done"]:
+                    return
+                scheme = str(url.scheme() if url is not None else "").strip().lower()
+                target = str(url.toString() if url is not None else "").strip()
+                if not target or target.lower() == "about:blank":
+                    return
+                origin_url = ""
+                with contextlib.suppress(Exception):
+                    current_qurl = self.url()
+                    origin_url = str(
+                        current_qurl.toString() if current_qurl is not None else ""
+                    ).strip()
+                # Only forward safe http(s) popup navigations; prevent remote
+                # pages from escalating popups to file://, metadata, or internal hosts.
+                if scheme in {"http", "https"} and _should_allow_webengine_navigation(
+                    target,
+                    current_url=origin_url,
+                    is_user_typed=False,
+                    is_main_frame=True,
+                ):
+                    callback = getattr(self, "_open_url_callback", None)
+                    if callable(callback):
+                        with contextlib.suppress(Exception):
+                            callback(target)
+                QtCore.QTimer.singleShot(0, _dispose_popup)
+
+            with contextlib.suppress(Exception):
                 page.urlChanged.connect(_forward_url)
-            except Exception:
-                pass
+            # Reap orphan blank popups if urlChanged never fires.
+            with contextlib.suppress(Exception):
+                QtCore.QTimer.singleShot(5000, _dispose_popup)
             return page
 
         def _cleanup_console_seen(self) -> None:
@@ -1250,31 +421,16 @@ def _ensure_webengine_loaded() -> bool:
         and _AnnolidWebEnginePage is not None
     ):
         return True
-    try:
-        importlib.invalidate_caches()
-        if sys.modules.get("qtpy.QtWebEngineWidgets") is None:
-            sys.modules.pop("qtpy.QtWebEngineWidgets", None)
-        from annolid.infrastructure.runtime import (
-            configure_qtwebengine_chromium_flags,
-            configure_qtwebengine_resource_paths,
-        )
-
-        configure_qtwebengine_resource_paths()
-        configure_qtwebengine_chromium_flags()
-    except Exception:
-        pass
-    try:
-        from qtpy import QtWebEngineWidgets as _qwe  # type: ignore
-
-        QtWebEngineWidgets = _qwe
-        _WEBENGINE_AVAILABLE = True
-        if _AnnolidWebEnginePage is None:
-            _AnnolidWebEnginePage = _build_annolid_webengine_page_class()
-        return True
-    except Exception:
+    loaded = try_load_qtwebengine_widgets()
+    if loaded is None:
         QtWebEngineWidgets = None  # type: ignore
         _WEBENGINE_AVAILABLE = False
         return False
+    QtWebEngineWidgets = loaded
+    _WEBENGINE_AVAILABLE = True
+    if _AnnolidWebEnginePage is None:
+        _AnnolidWebEnginePage = _build_annolid_webengine_page_class()
+    return True
 
 
 if _WEBENGINE_AVAILABLE and QtWebEngineWidgets is not None:
@@ -1284,26 +440,10 @@ if _WEBENGINE_AVAILABLE and QtWebEngineWidgets is not None:
 def _create_ephemeral_web_profile(
     parent: Optional[QtCore.QObject],
 ) -> Optional[QtCore.QObject]:
+    del parent
     if not _WEBENGINE_AVAILABLE:
         return None
-    try:
-        # Keep profile unmanaged by parent so close-event teardown can enforce
-        # page-before-profile deletion order.
-        _ = parent
-        profile = QtWebEngineWidgets.QWebEngineProfile()
-        cookie_policy = getattr(
-            QtWebEngineWidgets.QWebEngineProfile, "NoPersistentCookies", None
-        )
-        if cookie_policy is not None:
-            profile.setPersistentCookiesPolicy(cookie_policy)
-        cache_kind = getattr(
-            QtWebEngineWidgets.QWebEngineProfile, "MemoryHttpCache", None
-        )
-        if cache_kind is not None:
-            profile.setHttpCacheType(cache_kind)
-        return profile
-    except Exception:
-        return None
+    return create_ephemeral_web_profile(QtWebEngineWidgets)
 
 
 class WebViewerWidget(QtWidgets.QWidget):
@@ -1331,7 +471,8 @@ class WebViewerWidget(QtWidgets.QWidget):
         self._dictionary_popup_pos: Optional[QtCore.QPoint] = None
         self._active_dictionary_dialog: Optional[QtWidgets.QDialog] = None
         self._js_running = False
-        self._last_scrape_time = 0.0
+        self._closing = False
+        self._active_event_loops: set[QtCore.QEventLoop] = set()
         self._shortcuts: list[QtWidgets.QShortcut] = []
         self._web_profile = None
         _ensure_webengine_loaded()
@@ -1348,7 +489,6 @@ class WebViewerWidget(QtWidgets.QWidget):
         """Apply navigation icon to button using theme or fallback."""
         icon = QtGui.QIcon.fromTheme(theme_icon)
         if icon.isNull():
-            # Use text fallback if theme icon is not available
             button.setText(fallback)
             font = button.font()
             font.setPointSize(14)
@@ -1356,6 +496,30 @@ class WebViewerWidget(QtWidgets.QWidget):
         else:
             button.setIcon(icon)
             button.setIconSize(QtCore.QSize(18, 18))
+
+    def _update_security_indicator(self, url: str) -> None:
+        if not hasattr(self, "security_icon"):
+            return
+        raw = str(url or "").strip()
+        lowered = raw.lower()
+        if not raw or lowered == "about:blank":
+            self.security_icon.setText("")
+            self.security_icon.setToolTip("")
+            self.security_icon.setVisible(False)
+            return
+        self.security_icon.setVisible(True)
+        if lowered.startswith("https://"):
+            self.security_icon.setText("🔒")
+            self.security_icon.setToolTip("Connection is secure (HTTPS)")
+        elif lowered.startswith("http://"):
+            self.security_icon.setText("⚠")
+            self.security_icon.setToolTip("Connection is not secure (HTTP)")
+        elif lowered.startswith("file://") or _resolve_existing_local_file(raw):
+            self.security_icon.setText("📄")
+            self.security_icon.setToolTip("Local file")
+        else:
+            self.security_icon.setText("ℹ")
+            self.security_icon.setToolTip("Page information")
 
     def _update_nav_buttons(self) -> None:
         """Update navigation button states based on history."""
@@ -1390,7 +554,6 @@ class WebViewerWidget(QtWidgets.QWidget):
         toolbar_layout.setContentsMargins(8, 4, 8, 4)
         toolbar_layout.setSpacing(4)
 
-        # Navigation button style
         nav_button_style = """
             QToolButton {
                 background-color: transparent;
@@ -1410,7 +573,6 @@ class WebViewerWidget(QtWidgets.QWidget):
             }
         """
 
-        # Back button
         self.back_button = QtWidgets.QToolButton(toolbar)
         self.back_button.setToolTip("Go back")
         self.back_button.setEnabled(False)
@@ -1418,7 +580,6 @@ class WebViewerWidget(QtWidgets.QWidget):
         self.back_button.setStyleSheet(nav_button_style)
         toolbar_layout.addWidget(self.back_button)
 
-        # Forward button
         self.forward_button = QtWidgets.QToolButton(toolbar)
         self.forward_button.setToolTip("Go forward")
         self.forward_button.setEnabled(False)
@@ -1426,19 +587,15 @@ class WebViewerWidget(QtWidgets.QWidget):
         self.forward_button.setStyleSheet(nav_button_style)
         toolbar_layout.addWidget(self.forward_button)
 
-        # Reload button
         self.reload_button = QtWidgets.QToolButton(toolbar)
         self.reload_button.setToolTip("Reload this page")
         self._apply_nav_icon(self.reload_button, "view-refresh", "↻")
         self.reload_button.setStyleSheet(nav_button_style)
         toolbar_layout.addWidget(self.reload_button)
 
-        # Address bar (Chrome-style Omnibox)
         self.url_edit = QtWidgets.QLineEdit(toolbar)
         self.url_edit.setPlaceholderText("Search or enter URL")
         self.url_edit.setObjectName("webViewerUrlEdit")
-
-        # Chrome-style address bar styling
         address_bar_style = """
             QLineEdit {
                 background-color: #f1f3f4;
@@ -1457,25 +614,20 @@ class WebViewerWidget(QtWidgets.QWidget):
                 background-color: #e8eaed;
             }
         """
-
         self.url_edit.setStyleSheet(address_bar_style)
         toolbar_layout.addWidget(self.url_edit, 1)
 
-        # Lock/security icon placeholder
         self.security_icon = QtWidgets.QLabel(toolbar)
-        self.security_icon.setText("🔒")
-        self.security_icon.setToolTip("Connection is secure")
         self.security_icon.setStyleSheet("padding: 2px;")
+        self.security_icon.setVisible(False)
         toolbar_layout.addWidget(self.security_icon)
 
-        # Open in browser button (Chrome-style)
         self.open_in_browser_button = QtWidgets.QToolButton(toolbar)
         self.open_in_browser_button.setToolTip("Open in default browser")
         self._apply_nav_icon(self.open_in_browser_button, "external-browser", "↗")
         self.open_in_browser_button.setStyleSheet(nav_button_style)
         toolbar_layout.addWidget(self.open_in_browser_button)
 
-        # Save PDF button
         self.save_pdf_button = QtWidgets.QToolButton(toolbar)
         self.save_pdf_button.setToolTip("Save current PDF/HTML content to workspace")
         self._apply_nav_icon(self.save_pdf_button, "document-save", "📥")
@@ -1483,7 +635,6 @@ class WebViewerWidget(QtWidgets.QWidget):
         self.save_pdf_button.setVisible(False)
         toolbar_layout.addWidget(self.save_pdf_button)
 
-        # Close button to close the web viewer tab
         self.close_button = QtWidgets.QToolButton(toolbar)
         self.close_button.setToolTip("Close this tab")
         self._apply_nav_icon(self.close_button, "window-close", "✕")
@@ -1512,19 +663,26 @@ class WebViewerWidget(QtWidgets.QWidget):
                 )
         except Exception:
             pass
-        # Enable Chromium built-in PDF viewer so PDFs render inline.
+        # Enable Chromium built-in PDF viewer and apply restrictive WebEngine defaults.
         try:
             settings = self._web_view.settings()
-            plugins_attr = getattr(
-                QtWebEngineWidgets.QWebEngineSettings, "PluginsEnabled", None
-            )
-            pdf_attr = getattr(
-                QtWebEngineWidgets.QWebEngineSettings, "PdfViewerEnabled", None
-            )
-            if plugins_attr is not None:
-                settings.setAttribute(plugins_attr, True)
-            if pdf_attr is not None:
-                settings.setAttribute(pdf_attr, True)
+            settings_cls = QtWebEngineWidgets.QWebEngineSettings
+            attr_enum = getattr(settings_cls, "WebAttribute", settings_cls)
+
+            def _set_web_attr(attr_name: str, enabled: bool) -> None:
+                attr = getattr(settings_cls, attr_name, None)
+                if attr is None:
+                    attr = getattr(attr_enum, attr_name, None)
+                if attr is not None:
+                    settings.setAttribute(attr, enabled)
+
+            _set_web_attr("PluginsEnabled", True)
+            _set_web_attr("PdfViewerEnabled", True)
+            _set_web_attr("LocalContentCanAccessRemoteUrls", False)
+            _set_web_attr("LocalContentCanAccessFileUrls", False)
+            _set_web_attr("JavascriptCanAccessClipboard", False)
+            _set_web_attr("AllowRunningInsecureContent", False)
+            _set_web_attr("AllowGeolocationOnInsecureOrigins", False)
         except Exception:
             pass
         root.addWidget(self._web_view, 1)
@@ -1546,14 +704,23 @@ class WebViewerWidget(QtWidgets.QWidget):
         )
         self._web_view.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self._web_view.customContextMenuRequested.connect(self._show_context_menu)
-
-        # Update navigation button states when URL changes (QWebEngineHistory doesn't have changed signal)
         self._web_view.urlChanged.connect(self._update_nav_buttons)
         self._setup_shortcuts()
 
     def _open_url_from_page(self, url: str) -> None:
         target = str(url or "").strip()
         if not target:
+            return
+        parsed = urllib.parse.urlparse(target)
+        if str(parsed.scheme or "").strip().lower() not in {"http", "https"}:
+            return
+        if not _should_allow_webengine_navigation(
+            target,
+            current_url=str(self._current_url or "").strip(),
+            is_user_typed=False,
+            is_main_frame=True,
+        ):
+            self.status_changed.emit("Blocked unsafe popup navigation.")
             return
         self.load_url(target)
 
@@ -1562,6 +729,7 @@ class WebViewerWidget(QtWidgets.QWidget):
         self._current_url = value
         self._source_url = value
         self.url_edit.setText(value)
+        self._update_security_indicator(value)
 
     def _load_markdown_source(self, path: Path) -> bool:
         if self._web_view is None:
@@ -1625,7 +793,6 @@ class WebViewerWidget(QtWidgets.QWidget):
             shortcut.activated.connect(callback)
             self._shortcuts.append(shortcut)
 
-        # Common browser zoom shortcuts. QKeySequence handles Cmd on macOS.
         _add_shortcut(QtGui.QKeySequence.ZoomIn, self._zoom_in)
         _add_shortcut(QtGui.QKeySequence.ZoomOut, self._zoom_out)
         _add_shortcut(QtGui.QKeySequence("Ctrl+="), self._zoom_in)
@@ -1659,7 +826,6 @@ class WebViewerWidget(QtWidgets.QWidget):
         value = str(url or "").strip()
         if not value:
             return QtCore.QUrl()
-        # Existing file path support (absolute/relative) for local HTML and docs.
         local_path = Path(value).expanduser()
         if local_path.exists() and local_path.is_file():
             return QtCore.QUrl.fromLocalFile(str(local_path.resolve()))
@@ -1684,6 +850,7 @@ class WebViewerWidget(QtWidgets.QWidget):
             self._current_url = parsed.toString()
             self._source_url = ""
             self.url_edit.setText(self._current_url)
+            self._update_security_indicator(self._current_url)
             self._web_view.setUrl(parsed)
             return True
         parsed = self._normalize_url(value)
@@ -1692,6 +859,7 @@ class WebViewerWidget(QtWidgets.QWidget):
         self._current_url = parsed.toString()
         self._source_url = ""
         self.url_edit.setText(self._current_url)
+        self._update_security_indicator(self._current_url)
         self._web_view.setUrl(parsed)
         return True
 
@@ -1705,8 +873,12 @@ class WebViewerWidget(QtWidgets.QWidget):
         if not parsed.isValid() or parsed.isEmpty():
             self.status_changed.emit("Invalid URL.")
             return
+        target_str = str(parsed.toString() or "").strip()
+        if not _is_safe_external_browser_url(target_str, allow_local_docs=True):
+            self.status_changed.emit("Blocked unsafe URL for external browser.")
+            return
         QtGui.QDesktopServices.openUrl(parsed)
-        self.status_changed.emit(f"Opened in system browser: {parsed.toString()}")
+        self.status_changed.emit(f"Opened in system browser: {target_str}")
 
     def _current_target_url(self) -> str:
         return (
@@ -1853,7 +1025,7 @@ class WebViewerWidget(QtWidgets.QWidget):
         }
 
     def _export_current_html(self, timeout_ms: int = 6000) -> tuple[str, str]:
-        if self._web_view is None:
+        if self._closing or self._web_view is None:
             return "", "Embedded web view is unavailable."
         page = self._web_view.page()
         if page is None:
@@ -1867,22 +1039,29 @@ class WebViewerWidget(QtWidgets.QWidget):
             if bool(state.get("done")):
                 return
             state["done"] = True
-            state["html"] = str(html_text or "")
-            loop.quit()
+            if self._closing or self._web_view is None:
+                state["error"] = "Embedded web view was closed."
+            else:
+                state["html"] = str(html_text or "")
+            if loop.isRunning():
+                loop.quit()
 
         def _timeout() -> None:
             if bool(state.get("done")):
                 return
             state["done"] = True
             state["error"] = "Timed out while extracting HTML."
-            loop.quit()
+            if loop.isRunning():
+                loop.quit()
 
         timer.timeout.connect(_timeout)
+        self._active_event_loops.add(loop)
         try:
             page.toHtml(_finish)
             timer.start(max(250, int(timeout_ms)))
             loop.exec_()
         finally:
+            self._active_event_loops.discard(loop)
             timer.stop()
         error = str(state.get("error") or "").strip()
         html_text = str(state.get("html") or "")
@@ -1898,7 +1077,7 @@ class WebViewerWidget(QtWidgets.QWidget):
             return {"ok": False, "error": error}
         output_path = self._build_html_output_path(source_url)
         try:
-            output_path.write_text(html_text, encoding="utf-8")
+            atomic_write_text(output_path, html_text, encoding="utf-8")
         except Exception as exc:
             return {"ok": False, "error": f"Failed to save HTML: {exc}"}
         self._last_saved_path = str(output_path)
@@ -1943,10 +1122,8 @@ class WebViewerWidget(QtWidgets.QWidget):
             host = self.window()
             open_pdf = getattr(host, "show_pdf_in_viewer", None)
             if callable(open_pdf):
-                try:
+                with contextlib.suppress(Exception):
                     open_pdf(cached_path)
-                except Exception:
-                    pass
             self.status_changed.emit(f"Saved PDF: {Path(cached_path).name}")
             return {
                 "ok": True,
@@ -2023,10 +1200,19 @@ class WebViewerWidget(QtWidgets.QWidget):
         self._current_url = ""
         self._source_url = ""
         self.url_edit.clear()
+        self._update_security_indicator("")
         self._web_view.setUrl(QtCore.QUrl("about:blank"))
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         """Release WebEngine page/profile in deterministic order."""
+        self._closing = True
+        if self._active_speak_token is not None:
+            self._active_speak_token.cancelled = True
+        for active_loop in list(self._active_event_loops):
+            with contextlib.suppress(Exception):
+                if active_loop.isRunning():
+                    active_loop.quit()
+        self._active_event_loops.clear()
         try:
             view = self._web_view
             profile = self._web_profile
@@ -2144,7 +1330,7 @@ class WebViewerWidget(QtWidgets.QWidget):
         return response
 
     def _run_js_sync(self, script: str, *, timeout_ms: int = 5000) -> object:
-        if self._web_view is None:
+        if self._closing or self._web_view is None:
             return {"error": "Embedded web view is unavailable."}
         if self._js_running:
             return {"error": "Another JavaScript task is already running."}
@@ -2162,15 +1348,21 @@ class WebViewerWidget(QtWidgets.QWidget):
             if bool(result.get("done")):
                 return
             result["done"] = True
-            result["value"] = value
-            loop.quit()
+            if self._closing or self._web_view is None:
+                result["value"] = {"error": "Embedded web view was closed."}
+            else:
+                result["value"] = value
+            if loop.isRunning():
+                loop.quit()
 
         timer.timeout.connect(lambda: _finish({"error": "JavaScript timed out."}))
+        self._active_event_loops.add(loop)
         try:
             page.runJavaScript(script, _finish)
             timer.start(max(100, int(timeout_ms)))
             loop.exec_()
         finally:
+            self._active_event_loops.discard(loop)
             timer.stop()
             self._js_running = False
         return result.get("value")
@@ -2179,18 +1371,18 @@ class WebViewerWidget(QtWidgets.QWidget):
         if self._web_view is None:
             return {"ok": False, "error": "Embedded web view is unavailable."}
 
-        # Throttle scrapes to avoid thrashing the V8 engine
-        now = time.monotonic()
-        if now - self._last_scrape_time < 0.5:
-            time.sleep(0.5)  # Minimal safety delay
-        self._last_scrape_time = time.monotonic()
-
         limit = max(200, min(int(max_chars or 8000), 200000))
-        # Optimize script to truncate inside JS context to save IPC bandwidth
+        # Read DOM in a single pass and batch `annolid-idx` writes afterward to
+        # prevent forced synchronous layout thrashing on complex pages.
         script = f"""
 (() => {{
   try {{
     const interactiveTags = new Set(["A", "BUTTON", "INPUT", "TEXTAREA", "SELECT"]);
+    const skipTags = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "SVG", "TEMPLATE"]);
+    const blockTags = new Set([
+      "DIV", "P", "H1", "H2", "H3", "H4", "H5", "H6", "LI", "TR",
+      "ARTICLE", "SECTION", "NAV", "HEADER", "FOOTER", "MAIN", "ASIDE", "PRE"
+    ]);
     const isInteractive = (el) => {{
       const tag = el.tagName;
       if (interactiveTags.has(tag)) return true;
@@ -2201,70 +1393,72 @@ class WebViewerWidget(QtWidgets.QWidget):
     }};
 
     let nextId = 1;
-    let parts = [];
+    const parts = [];
+    const pendingIdx = [];
 
     const isVisible = (el) => {{
-      if (el.offsetWidth === 0 || el.offsetHeight === 0) return false;
       const style = window.getComputedStyle(el);
       if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+      if (style.display !== "contents" && el.offsetWidth === 0 && el.offsetHeight === 0) return false;
       return true;
     }};
 
     const traverse = (node) => {{
       if (node.nodeType === Node.TEXT_NODE) {{
-        let val = node.textContent.replace(/\\s+/g, " ").trim();
+        const val = node.textContent.replace(/\\s+/g, " ").trim();
         if (val) parts.push(val + " ");
         return;
       }}
       if (node.nodeType !== Node.ELEMENT_NODE) return;
-      if (!isVisible(node)) return;
 
       const tag = node.tagName;
-      if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "SVG") return;
+      if (skipTags.has(tag)) return;
+      if (!isVisible(node)) return;
 
-      let interactive = isInteractive(node);
-      let idx = 0;
+      const interactive = isInteractive(node);
       if (interactive) {{
-          idx = nextId++;
-          node.setAttribute("annolid-idx", idx);
-
-          let roleDesc = tag.toLowerCase();
-          if (tag === "INPUT" || tag === "BUTTON") {{
-              const type = node.getAttribute("type");
-              if (type) roleDesc += ` type=${{type}}`;
-          }}
-          parts.push(`\\n[${{idx}}: ${{roleDesc}}] `);
+        const idx = nextId++;
+        pendingIdx.push([node, String(idx)]);
+        let roleDesc = tag.toLowerCase();
+        if (tag === "INPUT" || tag === "BUTTON") {{
+          const type = node.getAttribute("type");
+          if (type) roleDesc += ` type=${{type}}`;
+        }}
+        parts.push(`\\n[${{idx}}: ${{roleDesc}}] `);
+      }} else if (blockTags.has(tag)) {{
+        parts.push("\\n");
       }}
 
-      const blockTags = new Set(["DIV", "P", "H1", "H2", "H3", "H4", "H5", "H6", "LI", "TR", "ARTICLE", "SECTION", "NAV", "HEADER", "FOOTER"]);
-      if (blockTags.has(tag)) {{
-          parts.push("\\n");
-      }}
-
-      for (let child of node.childNodes) {{
+      for (let child = node.firstChild; child; child = child.nextSibling) {{
         traverse(child);
       }}
 
       if (interactive) {{
-          if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {{
-              const val = node.value || "";
-              const ph = node.getAttribute("placeholder") || "";
-              if (val) parts.push(` (value: "${{val}}")`);
-              else if (ph) parts.push(` (placeholder: "${{ph}}")`);
-          }}
-          parts.push("\\n");
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {{
+          const val = node.value || "";
+          const ph = node.getAttribute("placeholder") || "";
+          if (val) parts.push(` (value: "${{val}}")`);
+          else if (ph) parts.push(` (placeholder: "${{ph}}")`);
+        }}
+        parts.push("\\n");
       }} else if (blockTags.has(tag)) {{
-          parts.push("\\n");
+        parts.push("\\n");
       }}
     }};
 
     if (document.body) traverse(document.body);
 
-    let rawText = parts.join("").replace(/\\n{{3,}}/g, "\\n\\n").trim();
+    for (let i = 0; i < pendingIdx.length; i++) {{
+      const [el, idxStr] = pendingIdx[i];
+      if (el.getAttribute("annolid-idx") !== idxStr) {{
+        el.setAttribute("annolid-idx", idxStr);
+      }}
+    }}
 
+    const rawText = parts.join("").replace(/\\n{{3,}}/g, "\\n\\n").trim();
     const title = String((document && document.title) || "");
     const href = String((window && window.location && window.location.href) || "");
-    const truncated = rawText.length > {limit + 1000};
+    const truncated = rawText.length > {limit};
     const part = truncated ? rawText.slice(0, {limit}) : rawText;
 
     return {{ ok: true, text: part, title, url: href, length: rawText.length, truncated }};
@@ -2279,8 +1473,9 @@ class WebViewerWidget(QtWidgets.QWidget):
         if payload.get("error"):
             return {"ok": False, "error": str(payload.get("error") or "")}
         text = str(payload.get("text") or "")
-        truncated = len(text) > limit
-        if truncated:
+        js_truncated = bool(payload.get("truncated", False))
+        py_truncated = len(text) > limit
+        if py_truncated:
             text = text[:limit]
         return {
             "ok": True,
@@ -2288,7 +1483,7 @@ class WebViewerWidget(QtWidgets.QWidget):
             "title": str(payload.get("title") or ""),
             "text": text,
             "length": int(payload.get("length") or len(text)),
-            "truncated": truncated,
+            "truncated": bool(js_truncated or py_truncated),
         }
 
     def click_selector(self, selector: str) -> dict:
@@ -2302,12 +1497,20 @@ class WebViewerWidget(QtWidgets.QWidget):
   if (/^\\d+$/.test(selector)) {{
     selector = `[annolid-idx="${{selector}}"]`;
   }}
-  const el = document.querySelector(selector);
+  let el = null;
+  try {{
+    el = document.querySelector(selector);
+  }} catch (err) {{
+    return {{ ok: false, error: "Invalid selector: " + String(err), selector }};
+  }}
   if (!el) return {{ ok: false, error: "Element not found", selector }};
   try {{ el.scrollIntoView({{ behavior: "instant", block: "center" }}); }} catch (e) {{}}
   try {{
-    el.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: true, view: window }}));
-    if (typeof el.click === "function") el.click();
+    if (typeof el.click === "function") {{
+      el.click();
+    }} else {{
+      el.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: true, view: window }}));
+    }}
   }} catch (err) {{
     return {{ ok: false, error: String(err), selector }};
   }}
@@ -2336,7 +1539,12 @@ class WebViewerWidget(QtWidgets.QWidget):
   }}
   const value = {text_js};
   const submit = {submit_js};
-  const el = document.querySelector(selector);
+  let el = null;
+  try {{
+    el = document.querySelector(selector);
+  }} catch (err) {{
+    return {{ ok: false, error: "Invalid selector: " + String(err), selector }};
+  }}
   if (!el) return {{ ok: false, error: "Element not found", selector }};
   try {{ el.focus(); }} catch (e) {{}}
 
@@ -2349,8 +1557,14 @@ class WebViewerWidget(QtWidgets.QWidget):
     return {{ ok: false, error: "Element is not input-like", selector }};
   }}
 
-  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {{
-    el.value = value;
+  if (el instanceof HTMLInputElement) {{
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    if (setter) setter.call(el, value);
+    else el.value = value;
+  }} else if (el instanceof HTMLTextAreaElement) {{
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    if (setter) setter.call(el, value);
+    else el.value = value;
   }} else if (el.isContentEditable) {{
     el.textContent = value;
   }}
@@ -2427,7 +1641,8 @@ class WebViewerWidget(QtWidgets.QWidget):
 
     def _on_url_entered(self) -> None:
         text = str(self.url_edit.text() or "").strip()
-        if not self.load_url(text):
+        resolved = _resolve_omnibox_input(text)
+        if not resolved or not self.load_url(resolved):
             self.status_changed.emit("Invalid URL.")
 
     def _on_url_changed(self, url: QtCore.QUrl) -> None:
@@ -2435,105 +1650,21 @@ class WebViewerWidget(QtWidgets.QWidget):
         self._current_url = text
         if self._source_url and (not text or text == "about:blank"):
             self.url_edit.setText(self._source_url)
+            self._update_security_indicator(self._source_url)
             return
         self._source_url = ""
         self.url_edit.setText(text)
+        self._update_security_indicator(text)
 
     def _is_pdf_url(self, url: str) -> bool:
-        """Check if the URL points to a PDF file.
-
-        ArXiv ``/pdf/`` URLs render via their own viewer and are handled
-        natively by the Chromium PDF plugin, so they are *not* flagged.
-        """
-        url_lower = url.lower()
-        # ArXiv /pdf/ URLs render inline; treat as normal pages.
-        if "arxiv.org/pdf/" in url_lower:
-            return False
-        return (
-            url_lower.endswith(".pdf") or ".pdf?" in url_lower or ".pdf#" in url_lower
-        )
+        return _helper_is_pdf_url(url)
 
     def _is_saveable_pdf_url(self, url: str) -> bool:
-        """Check if a URL should expose the Save PDF button."""
-        url_lower = str(url or "").strip().lower()
-        if not url_lower:
-            return False
-        parsed = urllib.parse.urlparse(url_lower)
-        host = str(parsed.netloc or "").strip().lower()
-        path = str(parsed.path or "").strip().lower()
-        return (
-            WebViewerWidget._is_pdf_url(None, url_lower)
-            or "arxiv.org/pdf/" in url_lower
-            or ("pmc.ncbi.nlm.nih.gov" in host and "/pdf/" in path)
-        )
+        return _helper_is_saveable_pdf_url(url)
 
     @staticmethod
     def _resolve_pdf_download_url(url: str) -> str:
-        text = str(url or "").strip()
-        if not text:
-            return text
-        parsed = urllib.parse.urlparse(text)
-        host = str(parsed.netloc or "").lower()
-        path = str(parsed.path or "").strip()
-
-        if "pmc.ncbi.nlm.nih.gov" in host:
-            article_match = re.search(
-                r"^/articles/(PMC\d+)(?:/)?$",
-                path,
-                re.IGNORECASE,
-            )
-            if article_match:
-                pmcid = str(article_match.group(1) or "").strip().upper()
-                return urllib.parse.urlunparse(
-                    (
-                        parsed.scheme or "https",
-                        parsed.netloc,
-                        f"/articles/{pmcid}/pdf/",
-                        "",
-                        "",
-                        "",
-                    )
-                )
-
-        if "arxiv.org" not in host:
-            return text
-
-        abs_match = re.search(
-            r"^/abs/(\d{4}\.\d{4,5}(?:v\d+)?)$",
-            path,
-            re.IGNORECASE,
-        )
-        if abs_match:
-            arxiv_id = str(abs_match.group(1) or "").strip()
-            return urllib.parse.urlunparse(
-                (
-                    parsed.scheme or "https",
-                    parsed.netloc,
-                    f"/pdf/{arxiv_id}.pdf",
-                    "",
-                    "",
-                    "",
-                )
-            )
-
-        pdf_match = re.search(
-            r"^/pdf/(\d{4}\.\d{4,5}(?:v\d+)?)(?:\.pdf)?$",
-            path,
-            re.IGNORECASE,
-        )
-        if pdf_match:
-            arxiv_id = str(pdf_match.group(1) or "").strip()
-            return urllib.parse.urlunparse(
-                (
-                    parsed.scheme or "https",
-                    parsed.netloc,
-                    f"/pdf/{arxiv_id}.pdf",
-                    "",
-                    "",
-                    "",
-                )
-            )
-        return text
+        return _helper_resolve_pdf_download_url(url)
 
     def _on_load_finished(self, ok: bool) -> None:
         url = self._current_url
@@ -2545,7 +1676,6 @@ class WebViewerWidget(QtWidgets.QWidget):
             return
 
         if not ok:
-            # If load failed and it's not a PDF URL we already handled
             self.status_changed.emit("Failed to load page.")
             return
 
@@ -2801,22 +1931,7 @@ class WebViewerWidget(QtWidgets.QWidget):
 
     @staticmethod
     def _extract_single_word(text: str) -> str:
-        raw = str(text or "").strip()
-        if not raw:
-            return ""
-        word_chars = (
-            r"A-Za-z"
-            r"À-ÖØ-öø-ÿ"
-            r"Ā-ſ"
-            r"Ḁ-ỿ"
-            r"\u4e00-\u9fff"
-            r"\u3400-\u4dbf"
-        )
-        cleaned = re.sub(rf"[^{word_chars}'\u2019-]+", " ", raw)
-        tokens = [tok for tok in cleaned.strip().split() if tok]
-        if len(tokens) != 1:
-            return ""
-        return tokens[0].strip("'\u2019-").lower()
+        return _extract_single_word(text)
 
     def _request_dictionary_lookup(
         self, selected_text: str, *, global_pos: Optional[QtCore.QPoint] = None
@@ -2870,10 +1985,8 @@ class WebViewerWidget(QtWidgets.QWidget):
         global_pos: Optional[QtCore.QPoint] = None,
     ) -> None:
         if self._active_dictionary_dialog is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self._active_dictionary_dialog.close()
-            except Exception:
-                pass
             self._active_dictionary_dialog = None
 
         dialog = QtWidgets.QDialog(self)
@@ -2902,10 +2015,8 @@ class WebViewerWidget(QtWidgets.QWidget):
         layout.addWidget(buttons, 0)
 
         anchor = global_pos if global_pos is not None else QtGui.QCursor.pos()
-        try:
+        with contextlib.suppress(Exception):
             dialog.move(anchor + QtCore.QPoint(12, 12))
-        except Exception:
-            pass
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
@@ -2969,82 +2080,36 @@ class WebViewerWidget(QtWidgets.QWidget):
 
     @staticmethod
     def _decode_data_url(data_url: str) -> tuple[bytes, str]:
-        value = str(data_url or "").strip()
-        if not value.startswith("data:"):
-            return b"", ""
-        match = re.match(r"^data:([^;,]+)?(?:;charset=[^;,]+)?(;base64)?,", value)
-        if not match:
-            return b"", ""
-        mime = str(match.group(1) or "application/octet-stream").strip().lower()
-        is_base64 = bool(match.group(2))
-        body = value[match.end() :]
-        try:
-            if is_base64:
-                return base64.b64decode(body, validate=False), mime
-            return urllib.parse.unquote_to_bytes(body), mime
-        except (ValueError, binascii.Error):
-            return b"", ""
+        return _decode_data_url(data_url)
 
     @staticmethod
     def _mime_to_suffix(mime: str) -> str:
-        value = str(mime or "").strip().lower()
-        if value in {"image/jpg", "image/jpeg"}:
-            return ".jpg"
-        if value == "image/png":
-            return ".png"
-        if value == "image/webp":
-            return ".webp"
-        if value == "image/gif":
-            return ".gif"
-        guessed = mimetypes.guess_extension(value or "")
-        return guessed if guessed else ".png"
+        return _mime_to_suffix(mime)
+
+    @staticmethod
+    def _write_temp_image_bytes(raw: bytes, mime: str) -> tuple[str, str]:
+        return _write_private_web_image(raw, mime)
 
     def _save_image_from_context(
         self, *, image_src: str, image_data_url: str
     ) -> tuple[str, str]:
         if image_data_url:
-            raw, mime = self._decode_data_url(image_data_url)
+            raw, mime = _decode_data_url(image_data_url)
             if raw:
-                fd, path = tempfile.mkstemp(
-                    prefix="annolid_web_image_",
-                    suffix=self._mime_to_suffix(mime),
-                )
-                try:
-                    os.close(fd)
-                    with open(path, "wb") as f:
-                        f.write(raw)
-                    return path, ""
-                except Exception as exc:
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        pass
-                    return "", f"Failed to save selected image: {exc}"
+                if len(raw) > _MAX_CONTEXT_MENU_IMAGE_BYTES:
+                    return "", "Selected image is too large to process safely."
+                return WebViewerWidget._write_temp_image_bytes(raw, mime)
 
         src = str(image_src or "").strip()
         if not src:
             return "", "No image found at the clicked location."
         if src.startswith("data:"):
-            raw, mime = self._decode_data_url(_sanitize_image_data_url(src))
+            raw, mime = _decode_data_url(_sanitize_image_data_url(src))
             if not raw:
                 return "", "Failed to decode selected image data."
             if len(raw) > _MAX_CONTEXT_MENU_IMAGE_BYTES:
                 return "", "Selected image is too large to process safely."
-            fd, path = tempfile.mkstemp(
-                prefix="annolid_web_image_",
-                suffix=self._mime_to_suffix(mime),
-            )
-            try:
-                os.close(fd)
-                with open(path, "wb") as f:
-                    f.write(raw)
-                return path, ""
-            except Exception as exc:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-                return "", f"Failed to save selected image: {exc}"
+            return WebViewerWidget._write_temp_image_bytes(raw, mime)
 
         try:
             parsed = urllib.parse.urlparse(src)
@@ -3058,7 +2123,10 @@ class WebViewerWidget(QtWidgets.QWidget):
             req = build_http_request(
                 src,
                 headers={
-                    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"
+                    "User-Agent": (
+                        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                    )
                 },
                 allow_private=False,
             )
@@ -3068,47 +2136,89 @@ class WebViewerWidget(QtWidgets.QWidget):
                 allow_private=False,
                 urlopen_func=urllib.request.urlopen,
             ) as response:
-                content_type = str(response.headers.get("content-type") or "").split(
-                    ";", 1
-                )[0]
-                raw = response.read(_MAX_CONTEXT_MENU_IMAGE_BYTES + 1)
+                content_type = (
+                    str(response.headers.get("content-type") or "")
+                    .split(";", 1)[0]
+                    .strip()
+                    .lower()
+                )
+                raw = read_bounded(
+                    response,
+                    _MAX_CONTEXT_MENU_IMAGE_BYTES,
+                    label="Selected image",
+                )
             if not raw:
                 return "", "Selected image URL returned no data."
-            if len(raw) > _MAX_CONTEXT_MENU_IMAGE_BYTES:
-                return "", "Selected image is too large to process safely."
             if content_type and not content_type.startswith("image/"):
                 return "", "Selected URL did not return an image."
-            fd, path = tempfile.mkstemp(
-                prefix="annolid_web_image_",
-                suffix=self._mime_to_suffix(content_type),
-            )
-            os.close(fd)
-            with open(path, "wb") as f:
-                f.write(raw)
-            return path, ""
+            return WebViewerWidget._write_temp_image_bytes(raw, content_type)
+        except ValueError as exc:
+            return "", str(exc)
         except Exception as exc:
             return "", f"Failed to fetch selected image: {exc}"
 
-    def _request_bot_image_description(
-        self, *, image_src: str = "", image_data_url: str = ""
+    @QtCore.Slot(str, str, str, str)
+    def _on_context_image_fetched(
+        self,
+        image_path: str,
+        image_src: str,
+        source_url: str,
+        error: str,
     ) -> None:
-        image_path, error = self._save_image_from_context(
-            image_src=image_src,
-            image_data_url=image_data_url,
-        )
-        if error:
-            self.status_changed.emit(f"Describe image failed: {error}")
+        if error or not image_path:
+            self.status_changed.emit(
+                f"Describe image failed: {error or 'No image downloaded.'}"
+            )
             return
         ok, message = explain_image_with_annolid_bot(
             self,
             image_path,
-            source_hint=str(self._current_url or "").strip(),
+            source_hint=source_url or str(self._current_url or "").strip(),
             image_url=str(image_src or "").strip(),
         )
         if message:
             self.status_changed.emit(
                 message if ok else f"Describe image failed: {message}"
             )
+
+    def _request_bot_image_description(
+        self, *, image_src: str = "", image_data_url: str = ""
+    ) -> None:
+        if image_data_url or str(image_src or "").strip().startswith("data:"):
+            image_path, error = self._save_image_from_context(
+                image_src=image_src,
+                image_data_url=image_data_url,
+            )
+            self._on_context_image_fetched(
+                image_path,
+                str(image_src or "").strip(),
+                str(self._current_url or "").strip(),
+                error,
+            )
+            return
+
+        src = str(image_src or "").strip()
+        if not src:
+            self.status_changed.emit(
+                "Describe image failed: No image found at the clicked location."
+            )
+            return
+        parsed = urllib.parse.urlparse(src)
+        scheme = str(parsed.scheme or "").strip().lower()
+        if scheme not in {"http", "https"}:
+            self.status_changed.emit(
+                f"Describe image failed: Unsupported image URL scheme: {scheme or 'unknown'}"
+            )
+            return
+
+        self.status_changed.emit("Fetching image for Annolid Bot…")
+        self._thread_pool.start(
+            _FetchContextImageTask(
+                self,
+                image_src=src,
+                source_url=str(self._current_url or "").strip(),
+            )
+        )
 
     def _speak_selected_text(self, text: str) -> None:
         cleaned = " ".join(str(text or "").strip().split())
@@ -3149,144 +2259,35 @@ class WebViewerWidget(QtWidgets.QWidget):
         self._active_speak_token = None
 
 
-class _SpeakToken:
-    def __init__(self) -> None:
-        self.cancelled = False
-
-
-class _WebSpeakTask(QtCore.QRunnable):
-    """Background task to stream TTS chunks for selected web text."""
-
-    def __init__(
-        self,
-        widget: WebViewerWidget,
-        text: str,
-        tts_settings: Dict[str, object],
-        token: Optional[_SpeakToken] = None,
-    ) -> None:
-        super().__init__()
-        self.widget = widget
-        self.text = text
-        self.tts_settings = tts_settings
-        self.token = token
-
-    def run(self) -> None:  # pragma: no cover - involves audio device/TTS backends
-        try:
-            text = str(self.text or "").strip()
-            if not text:
-                return
-            chunks = self._chunk_text(text)
-            if not chunks:
-                return
-
-            def cancelled() -> bool:
-                return bool(self.token is not None and self.token.cancelled)
-
-            from concurrent.futures import ThreadPoolExecutor
-
-            from annolid.agents.tts_router import synthesize_tts
-            from annolid.utils.audio_playback import play_audio_buffer
-
-            def synthesize(chunk: str):
-                audio_data = synthesize_tts(chunk, self.tts_settings)
-                if not audio_data:
-                    raise RuntimeError("No audio returned by TTS engine.")
-                return audio_data
-
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                current_future = executor.submit(synthesize, chunks[0])
-                for idx in range(len(chunks)):
-                    if cancelled():
-                        return
-                    samples, sample_rate = current_future.result()
-                    next_future = None
-                    if idx + 1 < len(chunks):
-                        next_future = executor.submit(synthesize, chunks[idx + 1])
-                    QtCore.QMetaObject.invokeMethod(
-                        self.widget,
-                        "_on_speak_status",
-                        QtCore.Qt.QueuedConnection,
-                        QtCore.Q_ARG(
-                            str, f"Speaking selected text ({idx + 1}/{len(chunks)})…"
-                        ),
-                    )
-                    if cancelled():
-                        return
-                    played = play_audio_buffer(samples, int(sample_rate), blocking=True)
-                    if not played:
-                        raise RuntimeError("No usable audio device found.")
-                    if next_future is None:
-                        break
-                    current_future = next_future
-
-            if not cancelled():
-                QtCore.QMetaObject.invokeMethod(
-                    self.widget,
-                    "_on_speak_status",
-                    QtCore.Qt.QueuedConnection,
-                    QtCore.Q_ARG(str, "Finished speaking selected text."),
-                )
-        except Exception as exc:
-            QtCore.QMetaObject.invokeMethod(
-                self.widget,
-                "_on_speak_status",
-                QtCore.Qt.QueuedConnection,
-                QtCore.Q_ARG(str, f"Speak selection failed: {exc}"),
-            )
-        finally:
-            QtCore.QMetaObject.invokeMethod(
-                self.widget,
-                "_on_speak_finished",
-                QtCore.Qt.QueuedConnection,
-            )
-
-    @staticmethod
-    def _chunk_text(text: str, max_chars: int = 420) -> list[str]:
-        import re
-
-        cleaned = re.sub(r"\s+", " ", str(text or "").strip())
-        if not cleaned:
-            return []
-        sentences = re.split(r"(?<=[.!?。！？])\s+", cleaned)
-        sentences = [s.strip() for s in sentences if s.strip()]
-        if not sentences:
-            return [cleaned]
-
-        chunks: list[str] = []
-        current: list[str] = []
-        current_len = 0
-
-        for sentence in sentences:
-            sentence_len = len(sentence)
-            add_len = sentence_len + (1 if current else 0)
-            if current and current_len + add_len > max_chars:
-                chunks.append(" ".join(current))
-                current = [sentence]
-                current_len = sentence_len
-            else:
-                current.append(sentence)
-                current_len += add_len
-            if sentence_len > max_chars:
-                if current:
-                    chunks.append(" ".join(current[:-1]).strip())
-                current = []
-                current_len = 0
-                words = sentence.split()
-                piece: list[str] = []
-                piece_len = 0
-                for word in words:
-                    extra = len(word) + (1 if piece else 0)
-                    if piece and piece_len + extra > max_chars:
-                        chunks.append(" ".join(piece))
-                        piece = [word]
-                        piece_len = len(word)
-                    else:
-                        piece.append(word)
-                        piece_len += extra
-                if piece:
-                    current = [" ".join(piece)]
-                    current_len = len(current[0])
-
-        if current:
-            chunks.append(" ".join(current))
-        return [c for c in chunks if c.strip()]
+__all__ = [
+    "QtWebEngineWidgets",
+    "WebViewerWidget",
+    "_AnnolidWebEnginePage",
+    "_FetchContextImageTask",
+    "_LOCAL_MARKDOWN_SUFFIXES",
+    "_MAX_CONTEXT_MENU_IMAGE_BYTES",
+    "_MAX_CONTEXT_MENU_IMAGE_DATA_URL_CHARS",
+    "_MAX_CONTEXT_MENU_IMAGE_PIXELS",
+    "_MAX_CONTEXT_MENU_IMAGE_URL_CHARS",
+    "_MAX_CONTEXT_MENU_TEXT_CHARS",
+    "_SavePdfTask",
+    "_SpeakToken",
+    "_THIRD_PARTY_AD_ANALYTICS_DOMAINS",
+    "_WEBENGINE_AVAILABLE",
+    "_WebSpeakTask",
+    "_build_local_markdown_view_html",
+    "_clamp_text",
+    "_console_source_domain",
+    "_create_ephemeral_web_profile",
+    "_ensure_webengine_loaded",
+    "_format_suppressed_console_summary",
+    "_is_ignorable_js_console_message",
+    "_is_local_markdown_path",
+    "_is_third_party_ad_or_analytics_source",
+    "_render_markdown_document",
+    "_resolve_case_insensitive_local_file",
+    "_resolve_existing_local_file",
+    "_resolve_omnibox_input",
+    "_sanitize_context_menu_image_src",
+    "_sanitize_image_data_url",
+]

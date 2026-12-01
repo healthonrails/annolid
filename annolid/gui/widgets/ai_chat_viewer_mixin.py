@@ -13,6 +13,7 @@ import webbrowser
 from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.gui.widgets.citation_manager_widget import CitationManagerDialog
+from annolid.gui.widgets.web_viewer_helpers import _is_safe_external_browser_url
 from annolid.infrastructure.agent_workspace import get_agent_workspace_path
 from annolid.services.citation_verify import (
     build_citation_verification_report,
@@ -413,6 +414,9 @@ class AIChatViewerCitationsMixin:
                 f"Opened URL in embedded web viewer: {normalized}"
             )
             return
+        if not _is_safe_external_browser_url(normalized, allow_local_docs=True):
+            self.status_label.setText("Blocked unsafe external URL.")
+            return
         if QtGui.QDesktopServices.openUrl(parsed):
             self.status_label.setText(f"Opened URL in browser: {normalized}")
             return
@@ -424,6 +428,9 @@ class AIChatViewerCitationsMixin:
             self.status_label.setText("Invalid URL.")
             return
         normalized = str(parsed.toString() or "").strip()
+        if not _is_safe_external_browser_url(normalized, allow_local_docs=True):
+            self.status_label.setText("Blocked unsafe external URL.")
+            return
         request = str(mode or "default").strip().lower()
         opened = False
         wb = _widget_module_attr("webbrowser", webbrowser)
@@ -484,6 +491,11 @@ class AIChatViewerCitationsMixin:
         if self._open_url_in_web_viewer(parsed):
             self.status_label.setText(f"Opened URL in canvas: {normalized}")
             return
+        if not _is_safe_external_browser_url(normalized, allow_local_docs=False):
+            self.status_label.setText(
+                "Bot action failed: could not open local or unsupported URL in embedded viewer."
+            )
+            return
         opened = QtGui.QDesktopServices.openUrl(parsed)
         if opened:
             self.status_label.setText(f"Opened URL in browser: {normalized}")
@@ -497,6 +509,11 @@ class AIChatViewerCitationsMixin:
             self.status_label.setText("Bot action failed: invalid URL.")
             return
         target_url = str(parsed.toString() or "").strip()
+        if not _is_safe_external_browser_url(target_url, allow_local_docs=False):
+            self.status_label.setText(
+                "Bot action failed: only http/https URLs can open in an external browser."
+            )
+            return
         opened = QtGui.QDesktopServices.openUrl(parsed)
         if opened:
             self.status_label.setText(f"Opened URL in browser: {target_url}")
@@ -680,6 +697,21 @@ class AIChatViewerCitationsMixin:
     def bot_web_get_state(self) -> None:
         manager = self._resolve_web_manager()
         if manager is None:
+            host = self.host_window_widget or self.window()
+            if hasattr(host, "ensure_web_manager"):
+                payload = {
+                    "ok": True,
+                    "webengine_available": False,
+                    "has_page": False,
+                    "url": "",
+                    "title": "",
+                    "save_in_progress": False,
+                    "last_saved_path": "",
+                    "last_saved_kind": "",
+                    "can_save": False,
+                }
+                self._set_bot_action_result("web_get_state", payload)
+                return
             payload = {"ok": False, "error": "Embedded web manager is unavailable."}
             self._set_bot_action_result("web_get_state", payload)
             self.status_label.setText("Bot action failed: web manager unavailable.")
@@ -767,7 +799,7 @@ class AIChatViewerCitationsMixin:
         manager = self._resolve_pdf_manager()
         if manager is None:
             payload = {"ok": False, "error": "PDF manager is unavailable."}
-            self._set_bot_action_result(payload)
+            self._set_bot_action_result("pdf_find_sections", payload)
             self.status_label.setText("Bot action failed: PDF manager unavailable.")
             return
         try:
@@ -777,7 +809,7 @@ class AIChatViewerCitationsMixin:
             )
         except Exception as exc:
             payload = {"ok": False, "error": str(exc)}
-        self._set_bot_action_result(payload)
+        self._set_bot_action_result("pdf_find_sections", payload)
         self.status_label.setText(
             "Detected PDF sections." if payload.get("ok") else "Bot action failed."
         )
@@ -787,14 +819,14 @@ class AIChatViewerCitationsMixin:
         manager = self._resolve_web_manager()
         if manager is None:
             payload = {"ok": False, "error": "Embedded web manager is unavailable."}
-            self._set_bot_action_result(payload)
+            self._set_bot_action_result("web_click", payload)
             self.status_label.setText("Bot action failed: web manager unavailable.")
             return
         try:
             payload = manager.click_selector(str(selector or ""))
         except Exception as exc:
             payload = {"ok": False, "error": str(exc)}
-        self._set_bot_action_result(payload)
+        self._set_bot_action_result("web_click", payload)
         self.status_label.setText(
             "Clicked selector." if payload.get("ok") else "Bot action failed."
         )
@@ -804,7 +836,7 @@ class AIChatViewerCitationsMixin:
         manager = self._resolve_web_manager()
         if manager is None:
             payload = {"ok": False, "error": "Embedded web manager is unavailable."}
-            self._set_bot_action_result(payload)
+            self._set_bot_action_result("web_type", payload)
             self.status_label.setText("Bot action failed: web manager unavailable.")
             return
         try:
@@ -813,7 +845,7 @@ class AIChatViewerCitationsMixin:
             )
         except Exception as exc:
             payload = {"ok": False, "error": str(exc)}
-        self._set_bot_action_result(payload)
+        self._set_bot_action_result("web_type", payload)
         self.status_label.setText(
             "Typed into selector." if payload.get("ok") else "Bot action failed."
         )
@@ -823,14 +855,14 @@ class AIChatViewerCitationsMixin:
         manager = self._resolve_web_manager()
         if manager is None:
             payload = {"ok": False, "error": "Embedded web manager is unavailable."}
-            self._set_bot_action_result(payload)
+            self._set_bot_action_result("web_scroll", payload)
             self.status_label.setText("Bot action failed: web manager unavailable.")
             return
         try:
             payload = manager.scroll_by(delta_y=int(delta_y))
         except Exception as exc:
             payload = {"ok": False, "error": str(exc)}
-        self._set_bot_action_result(payload)
+        self._set_bot_action_result("web_scroll", payload)
         self.status_label.setText(
             "Scrolled page." if payload.get("ok") else "Bot action failed."
         )
@@ -840,14 +872,14 @@ class AIChatViewerCitationsMixin:
         manager = self._resolve_web_manager()
         if manager is None:
             payload = {"ok": False, "error": "Embedded web manager is unavailable."}
-            self._set_bot_action_result(payload)
+            self._set_bot_action_result("web_find_forms", payload)
             self.status_label.setText("Bot action failed: web manager unavailable.")
             return
         try:
             payload = manager.find_forms()
         except Exception as exc:
             payload = {"ok": False, "error": str(exc)}
-        self._set_bot_action_result(payload)
+        self._set_bot_action_result("web_find_forms", payload)
         self.status_label.setText(
             "Inspected forms." if payload.get("ok") else "Bot action failed."
         )

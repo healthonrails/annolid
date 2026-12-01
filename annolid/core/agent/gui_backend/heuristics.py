@@ -316,16 +316,104 @@ def classify_unresolved_tool_promise(text: str) -> ToolPromiseIntent | None:
     return None
 
 
+_BARE_DOMAIN_RE = re.compile(
+    r"(?<![/@\w.-])(?:www\.)?[a-z0-9][a-z0-9\-]{0,62}"
+    r"(?:\.[a-z0-9][a-z0-9\-]{0,62})*\.[a-z]{2,24}(?::\d{1,5})?(?:/[^\s<>\"]*)?\b",
+    flags=re.IGNORECASE,
+)
+_LOCAL_FILE_EXTENSIONS = frozenset(
+    {
+        "avi",
+        "bib",
+        "cfg",
+        "ckpt",
+        "conf",
+        "css",
+        "csv",
+        "db",
+        "env",
+        "gif",
+        "gz",
+        "h5",
+        "htm",
+        "html",
+        "ini",
+        "jpeg",
+        "jpg",
+        "js",
+        "json",
+        "jsx",
+        "lock",
+        "log",
+        "markdown",
+        "md",
+        "mkv",
+        "mov",
+        "mp3",
+        "mp4",
+        "ndjson",
+        "npy",
+        "npz",
+        "onnx",
+        "parquet",
+        "pdf",
+        "pkl",
+        "png",
+        "pt",
+        "pth",
+        "py",
+        "sh",
+        "sql",
+        "svg",
+        "tar",
+        "tex",
+        "toml",
+        "ts",
+        "tsv",
+        "tsx",
+        "txt",
+        "wav",
+        "webp",
+        "xml",
+        "yaml",
+        "yml",
+        "zarr",
+        "zip",
+    }
+)
+
+
+def strip_unbalanced_url_trailing_chars(url: str) -> str:
+    """Trim sentence punctuation from an extracted URL while keeping balanced parens."""
+    cleaned = str(url or "").strip().rstrip(".,;!?")
+    while cleaned.endswith(")") and cleaned.count(")") > cleaned.count("("):
+        cleaned = cleaned[:-1].rstrip(".,;!?")
+    while cleaned.endswith("]") and cleaned.count("]") > cleaned.count("["):
+        cleaned = cleaned[:-1].rstrip(".,;!?")
+    return cleaned
+
+
+def _is_probable_bare_domain(candidate: str) -> bool:
+    raw = str(candidate or "").strip().lower()
+    if not raw:
+        return False
+    host_part = raw.split("/", 1)[0].split(":", 1)[0]
+    if host_part.startswith("www."):
+        return True
+    tld = host_part.rsplit(".", 1)[-1]
+    if tld in _LOCAL_FILE_EXTENSIONS:
+        return False
+    return True
+
+
 def looks_like_url_request(text: str) -> bool:
     lowered = str(text or "").strip().lower()
     if "http://" in lowered or "https://" in lowered or "www." in lowered:
         return True
-    return bool(
-        re.search(
-            r"\b[a-z0-9][a-z0-9\-]{0,62}(?:\.[a-z0-9][a-z0-9\-]{0,62})+\b",
-            lowered,
-        )
-    )
+    for match in _BARE_DOMAIN_RE.finditer(lowered):
+        if _is_probable_bare_domain(match.group(0)):
+            return True
+    return False
 
 
 def should_attach_live_web_context(prompt: str) -> bool:
@@ -461,7 +549,7 @@ def extract_web_urls(text: str) -> List[str]:
     candidates = re.findall(r"https?://[^\s<>\"]+", raw, flags=re.IGNORECASE)
     urls: List[str] = []
     for item in candidates:
-        cleaned = str(item or "").strip().rstrip(").,;!?")
+        cleaned = strip_unbalanced_url_trailing_chars(item)
         if cleaned and cleaned not in urls:
             urls.append(cleaned)
     return urls

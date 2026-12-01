@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Optional
 
 from qtpy import QtCore, QtWidgets
 
+import annolid.gui.widgets.web_viewer as _web_viewer_mod
 from annolid.gui.widgets.web_viewer import WebViewerWidget, _ensure_webengine_loaded
 
 if TYPE_CHECKING:
@@ -73,32 +74,54 @@ class WebManager(QtCore.QObject):
     def viewer_widget(self) -> Optional[WebViewerWidget]:
         return self.web_viewer
 
+    def _active_viewer_or_error(
+        self,
+    ) -> tuple[Optional[WebViewerWidget], Optional[dict]]:
+        viewer = self.web_viewer
+        if viewer is None:
+            return None, {"ok": False, "error": "No active embedded web page."}
+        return viewer, None
+
     def get_page_text(self, max_chars: int = 8000) -> dict:
-        viewer = self.ensure_web_viewer()
+        viewer, err = self._active_viewer_or_error()
+        if err is not None:
+            return err
         return viewer.get_page_text(max_chars=max_chars)
 
     def click_selector(self, selector: str) -> dict:
-        viewer = self.ensure_web_viewer()
+        viewer, err = self._active_viewer_or_error()
+        if err is not None:
+            return err
         return viewer.click_selector(selector)
 
     def type_selector(self, selector: str, text: str, submit: bool = False) -> dict:
-        viewer = self.ensure_web_viewer()
+        viewer, err = self._active_viewer_or_error()
+        if err is not None:
+            return err
         return viewer.type_selector(selector, text, submit=submit)
 
     def scroll_by(self, delta_y: int = 800) -> dict:
-        viewer = self.ensure_web_viewer()
+        viewer, err = self._active_viewer_or_error()
+        if err is not None:
+            return err
         return viewer.scroll_by(delta_y=delta_y)
 
     def find_forms(self) -> dict:
-        viewer = self.ensure_web_viewer()
+        viewer, err = self._active_viewer_or_error()
+        if err is not None:
+            return err
         return viewer.find_forms()
 
     def capture_screenshot(self, max_width: int = 1600) -> dict:
-        viewer = self.ensure_web_viewer()
+        viewer, err = self._active_viewer_or_error()
+        if err is not None:
+            return err
         return viewer.capture_screenshot(max_width=max_width)
 
     def describe_current_view(self, max_width: int = 1600) -> dict:
-        viewer = self.ensure_web_viewer()
+        viewer, err = self._active_viewer_or_error()
+        if err is not None:
+            return err
         return viewer.describe_current_view(max_width=max_width)
 
     def get_web_state(self) -> dict:
@@ -106,7 +129,7 @@ class WebManager(QtCore.QObject):
         if viewer is None:
             return {
                 "ok": True,
-                "webengine_available": True,
+                "webengine_available": bool(_web_viewer_mod._WEBENGINE_AVAILABLE),
                 "has_page": False,
                 "url": "",
                 "title": "",

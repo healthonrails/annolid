@@ -24,8 +24,10 @@ from .common import _normalize, _resolve_write_path, _strip_tags
 from .web_runtime import (
     DEFAULT_FETCH_MAX_BYTES,
     DEFAULT_SEARCH_MAX_BYTES,
+    DEFAULT_WEB_USER_AGENT,
     UNTRUSTED_WEB_CONTENT_BANNER,
     decode_response_bytes,
+    extract_html_content,
     is_textual_content_type,
     read_response_bytes,
     sanitize_web_error,
@@ -49,19 +51,26 @@ class WebSearchTool(FunctionTool):
     _MAX_QUERY_CHARS = 1000
     _MAX_TITLE_CHARS = 500
     _MAX_DESCRIPTION_CHARS = 2000
-    _USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"
+    _USER_AGENT = DEFAULT_WEB_USER_AGENT
     _DUCK_HTML_ENDPOINT = "https://html.duckduckgo.com/html/"
     _DUCK_CHALLENGE_MARKERS = (
         "unfortunately, bots use duckduckgo too",
         "select all squares containing a duck",
     )
-    _DUCK_RESULT_LINK_RE = re.compile(
-        r"<a[^>]*class=(?P<q1>[\"'])[^\"']*\bresult__a\b[^\"']*(?P=q1)"
-        r"[^>]*href=(?P<q2>[\"'])(?P<url>.*?)(?P=q2)[^>]*>(?P<title>.*?)</a>",
+    _DUCK_ANCHOR_RE = re.compile(
+        r"<a\b(?P<attrs>[^>]*)>(?P<title>.*?)</a>",
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    _DUCK_CLASS_RESULT_RE = re.compile(
+        r"""\bclass\s*=\s*(?P<q>["'])[^"']*\bresult__a\b[^"']*(?P=q)""",
+        flags=re.IGNORECASE,
+    )
+    _DUCK_HREF_RE = re.compile(
+        r"""\bhref\s*=\s*(?P<q>["'])(?P<url>.*?)(?P=q)""",
         flags=re.IGNORECASE | re.DOTALL,
     )
     _DUCK_SNIPPET_RE = re.compile(
-        r"<(?:a|div|span)[^>]*class=(?P<q1>[\"'])[^\"']*\bresult__snippet\b[^\"']*(?P=q1)"
+        r"<(?:a|div|span)\b[^>]*\bclass\s*=\s*(?P<q1>[\"'])[^\"']*\bresult__snippet\b[^\"']*(?P=q1)"
         r"[^>]*>(?P<snippet>.*?)</(?:a|div|span)>",
         flags=re.IGNORECASE | re.DOTALL,
     )
@@ -173,7 +182,8 @@ class WebSearchTool(FunctionTool):
         brave_result = await self._search_with_brave(query=query_text, count=n)
         if brave_result is not None:
             text = self._format_results(query_text, brave_result)
-            self._store_cached(cache_key, text)
+            if brave_result:
+                self._store_cached(cache_key, text)
             return text
 
         if duckduckgo_available:
@@ -431,9 +441,16 @@ class WebSearchTool(FunctionTool):
             return []
         rows: list[dict[str, str]] = []
         seen_urls: set[str] = set()
-        matches = list(WebSearchTool._DUCK_RESULT_LINK_RE.finditer(text))
+        matches = [
+            match
+            for match in WebSearchTool._DUCK_ANCHOR_RE.finditer(text)
+            if WebSearchTool._DUCK_CLASS_RESULT_RE.search(match.group("attrs"))
+        ]
         for idx, match in enumerate(matches):
-            raw_url = html.unescape(match.group("url")).strip()
+            href_match = WebSearchTool._DUCK_HREF_RE.search(match.group("attrs"))
+            if not href_match:
+                continue
+            raw_url = html.unescape(href_match.group("url")).strip()
             title = _normalize(_strip_tags(html.unescape(match.group("title"))))
             if not raw_url or not title:
                 continue
@@ -477,7 +494,11 @@ class WebSearchTool(FunctionTool):
 
 
 class WebFetchTool(FunctionTool):
-    USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"
+    USER_AGENT = DEFAULT_WEB_USER_AGENT
+    _FETCH_ACCEPT = (
+        "text/html,application/xhtml+xml,application/xml;q=0.9,"
+        "application/json;q=0.8,text/plain;q=0.7,*/*;q=0.5"
+    )
 
     def __init__(
         self,
@@ -516,7 +537,7 @@ class WebFetchTool(FunctionTool):
     ) -> str:
         del kwargs
         clean_url = _clean_tool_url(url)
-        ok, err = _validate_public_web_url(clean_url)
+        ok, err = await asyncio.to_thread(_validate_public_web_url, clean_url)
         if not ok:
             return json.dumps({"error": f"URL validation failed: {err}"})
 
@@ -546,20 +567,27 @@ class WebFetchTool(FunctionTool):
                 async with client.stream(
                     "GET",
                     clean_url,
-                    headers={"User-Agent": self.USER_AGENT},
+                    headers={
+                        "User-Agent": self.USER_AGENT,
+                        "Accept": self._FETCH_ACCEPT,
+                        "Accept-Language": "en-US,en;q=0.9",
+                    },
                 ) as response:
-                    response.raise_for_status()
                     final_url = str(response.url)
-                    ok, err = _validate_public_web_url(final_url)
-                    if not ok:
-                        return json.dumps(
-                            {
-                                "error": f"Final URL validation failed: {err}",
-                                "url": clean_url,
-                                "finalUrl": final_url,
-                                "status": response.status_code,
-                            }
+                    if final_url != clean_url:
+                        ok, err = await asyncio.to_thread(
+                            _validate_public_web_url, final_url
                         )
+                        if not ok:
+                            return json.dumps(
+                                {
+                                    "error": f"Final URL validation failed: {err}",
+                                    "url": clean_url,
+                                    "finalUrl": final_url,
+                                    "status": response.status_code,
+                                }
+                            )
+                    response.raise_for_status()
                     ctype = str(response.headers.get("content-type", ""))
                     if not is_textual_content_type(ctype):
                         return json.dumps(
@@ -582,6 +610,7 @@ class WebFetchTool(FunctionTool):
             response_text = decode_response_bytes(body_bytes, ctype)
             page_title = ""
             media_type = ctype.split(";", 1)[0].strip().lower()
+            trimmed_prefix = response_text.lstrip()[:256].lower()
             if media_type == "application/json" or media_type.endswith("+json"):
                 try:
                     text = json.dumps(json.loads(response_text), indent=2)
@@ -589,21 +618,16 @@ class WebFetchTool(FunctionTool):
                 except json.JSONDecodeError:
                     text = response_text
                     extractor = "invalid-json-text"
-            elif "text/html" in media_type or response_text[:256].lower().startswith(
-                ("<!doctype", "<html")
+            elif (
+                "text/html" in media_type
+                or media_type == "application/xhtml+xml"
+                or trimmed_prefix.startswith(("<!doctype", "<html"))
             ):
-                title_match = re.search(
-                    r"<title[^>]*>(.*?)</title>",
+                page_title, text, extractor = extract_html_content(
                     response_text,
-                    flags=re.IGNORECASE | re.DOTALL,
+                    extract_mode=extract_mode,
+                    base_url=final_url,
                 )
-                if title_match:
-                    page_title = _normalize(
-                        _strip_tags(html.unescape(title_match.group(1)))
-                    )
-                body = _strip_tags(response_text)
-                text = _normalize(body)
-                extractor = "html-strip"
             else:
                 text = response_text
                 extractor = "raw"
@@ -634,7 +658,7 @@ class WebFetchTool(FunctionTool):
 
 
 class DownloadUrlTool(FunctionTool):
-    USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"
+    USER_AGENT = DEFAULT_WEB_USER_AGENT
 
     def __init__(
         self,
@@ -692,7 +716,7 @@ class DownloadUrlTool(FunctionTool):
     ) -> str:
         del kwargs
         clean_url = _clean_tool_url(url)
-        ok, err = _validate_public_web_url(clean_url)
+        ok, err = await asyncio.to_thread(_validate_public_web_url, clean_url)
         if not ok:
             return json.dumps({"error": f"URL validation failed: {err}"})
 
@@ -712,7 +736,6 @@ class DownloadUrlTool(FunctionTool):
                 }
             )
 
-        dst.parent.mkdir(parents=True, exist_ok=True)
         effective_max = WebSearchTool._bounded_int(
             max_bytes,
             default=self._max_bytes,
@@ -761,18 +784,21 @@ class DownloadUrlTool(FunctionTool):
                     clean_url,
                     headers=headers,
                 ) as response:
-                    response.raise_for_status()
                     status_code = int(response.status_code)
                     final_url = str(response.url)
-                    ok, err = _validate_public_web_url(final_url)
-                    if not ok:
-                        return json.dumps(
-                            {
-                                "error": f"Final URL validation failed: {err}",
-                                "url": clean_url,
-                                "status": status_code,
-                            }
+                    if final_url != clean_url:
+                        ok, err = await asyncio.to_thread(
+                            _validate_public_web_url, final_url
                         )
+                        if not ok:
+                            return json.dumps(
+                                {
+                                    "error": f"Final URL validation failed: {err}",
+                                    "url": clean_url,
+                                    "status": status_code,
+                                }
+                            )
+                    response.raise_for_status()
                     content_type = str(response.headers.get("content-type", "")).lower()
                     if allowed_types and not any(
                         content_type.startswith(prefix) for prefix in allowed_types

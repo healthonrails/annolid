@@ -44,7 +44,10 @@ from annolid.gui.widgets.pdf_viewer_server import (
     _register_pdfjs_http_pdf,
     _register_pdfjs_http_viewer_html,
 )
-from annolid.gui.widgets.webengine_lifecycle import release_webengine_view
+from annolid.gui.widgets.webengine_lifecycle import (
+    create_ephemeral_web_profile,
+    release_webengine_view,
+)
 from annolid.gui.widgets.bot_explain import explain_selection_with_annolid_bot
 from annolid.gui.widgets.dictionary_lookup import DictionaryLookupTask
 from annolid.gui.widgets.pdf_user_state import (
@@ -450,26 +453,10 @@ if _WEBENGINE_AVAILABLE and QtWebEngineWidgets is not None:
 def _create_ephemeral_web_profile(
     parent: Optional[QtCore.QObject],
 ) -> Optional[QtCore.QObject]:
+    del parent
     if not _WEBENGINE_AVAILABLE:
         return None
-    try:
-        # Keep profile unmanaged by parent so close-event teardown can enforce
-        # page-before-profile deletion order.
-        _ = parent
-        profile = QtWebEngineWidgets.QWebEngineProfile()
-        cookie_policy = getattr(
-            QtWebEngineWidgets.QWebEngineProfile, "NoPersistentCookies", None
-        )
-        if cookie_policy is not None:
-            profile.setPersistentCookiesPolicy(cookie_policy)
-        cache_kind = getattr(
-            QtWebEngineWidgets.QWebEngineProfile, "MemoryHttpCache", None
-        )
-        if cache_kind is not None:
-            profile.setHttpCacheType(cache_kind)
-        return profile
-    except Exception:
-        return None
+    return create_ephemeral_web_profile(QtWebEngineWidgets)
 
 
 # NOTE: The PDF.js HTTP server and the Qt WebChannel bridge are implemented in

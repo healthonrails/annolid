@@ -11,6 +11,7 @@ class PdfControlsWidget(QtWidgets.QWidget):
     rotation_requested = QtCore.Signal()
     reset_zoom_requested = QtCore.Signal()
     zoom_changed = QtCore.Signal(float)
+    ocr_pages_requested = QtCore.Signal()
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -67,6 +68,14 @@ class PdfControlsWidget(QtWidgets.QWidget):
         zoom_row.addWidget(self.zoom_value)
         zoom_row.addWidget(self.reset_button)
         outer.addLayout(zoom_row)
+
+        self.ocr_pages_button = QtWidgets.QPushButton("OCR Pages (Annotate)", self)
+        self.ocr_pages_button.setToolTip(
+            "Run OCRia-nano-1 across PDF pages, save per-page annotations, "
+            "and load results onto the canvas"
+        )
+        self.ocr_pages_button.clicked.connect(self.ocr_pages_requested.emit)
+        outer.addWidget(self.ocr_pages_button)
 
         outer.addStretch(1)
         self.setSizePolicy(
