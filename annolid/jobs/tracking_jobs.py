@@ -50,8 +50,18 @@ class TrackingSegment:
         return 0.0
 
     def is_annotation_valid(self) -> bool:
-        """Checks if the required annotation JSON file exists."""
-        return self.annotation_json_path.exists()
+        """Checks whether the annotation exists on disk or in the AnnotationStore."""
+        if self.annotation_json_path.is_file():
+            return True
+        try:
+            from annolid.utils.annotation_store import AnnotationStore
+
+            store = AnnotationStore.for_frame_path(self.annotation_json_path)
+            if store.store_path.is_file():
+                return bool(store.has_frame_fast(int(self.annotated_frame)))
+        except Exception:
+            return False
+        return False
 
     def __str__(self) -> str:
         return (

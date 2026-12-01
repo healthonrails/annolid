@@ -585,6 +585,20 @@ class AnnotationStore:
             bucket = cls._ACTIVE_BUFFERS.get(canonical)
             return list(bucket) if bucket else []
 
+    def active_buffer_signature(self) -> Tuple[int, int]:
+        """Return ``(buffered_frame_count, max_last_write_ns)`` for live write sessions."""
+        buffers = self._active_buffers_for_path(self.store_path)
+        if not buffers:
+            return (0, -1)
+        total_buffered = 0
+        latest_ns = -1
+        for buf in buffers:
+            total_buffered += int(buf.buffered_count)
+            write_ns = int(buf.last_write_ns)
+            if write_ns > latest_ns:
+                latest_ns = write_ns
+        return (total_buffered, latest_ns)
+
     @classmethod
     def _flush_active_buffers_for_path(cls, path: Path) -> int:
         buffers = cls._active_buffers_for_path(path)

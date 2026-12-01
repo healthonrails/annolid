@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from threading import RLock
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from annolid.utils.model_assets import (
     candidate_model_paths,
@@ -17,97 +18,360 @@ from annolid.features.dino_models import (
 
 @dataclass
 class ModelConfig:
+    """Declarative AI model descriptor for the GUI dropdown and prediction pipeline.
+
+    Only ``display_name``, ``identifier``, and ``weight_file`` are required so
+    existing positional callers remain 100% compatible. Optional metadata fields
+    allow registering new AI models (including custom plugins) without editing
+    dropdown, identity, or worker dispatch switch statements.
+    """
+
     display_name: str
     identifier: str
     weight_file: str
+    family: str = ""
+    category: str = ""
+    recommended: bool = False
+    requires_seed_shapes: bool = True
+    supports_video: bool = True
+    supports_image: bool = False
+    supports_pdf: bool = False
+    capability_key: str = ""
+    description: str = ""
+    status_provider: Optional[Callable[["ModelConfig"], str]] = None
 
 
-# List of model configurations
-MODEL_REGISTRY = [
-    ModelConfig("SAM_HQ", "sam_hq", "sam_hq.pt"),
-    ModelConfig("EfficientVit_SAM", "efficientvit_sam", "efficientvit_sam.pt"),
-    ModelConfig("EfficientTAM_s", "efficienttam_s", "efficienttam_s.pt"),
-    ModelConfig("EfficientTAM_ti", "efficienttam_ti", "efficienttam_ti.pt"),
-    ModelConfig("Cutie", "Cutie", "Cutie.pt"),
+_MODEL_REGISTRY_LOCK = RLock()
+
+
+def _describe_ocria_status(_model: ModelConfig) -> str:
+    try:
+        from annolid.core.models.adapters.ocria_nano_onnx import (
+            inspect_ocria_model_dir,
+        )
+
+        info = inspect_ocria_model_dir(verify_checksums=False)
+        if info.get("ready"):
+            scripts = ", ".join(info.get("installed_scripts") or ()) or "latin"
+            return f"Ready locally ({scripts}) in {info.get('model_dir')}"
+    except Exception:
+        pass
+    return "Auto-downloads on first run (~13.3 MB multilingual ONNX, CPU)"
+
+
+# List of built-in and dynamically registered model configurations
+MODEL_REGISTRY: List[ModelConfig] = [
+    ModelConfig("SAM_HQ", "sam_hq", "sam_hq.pt", family="sam", category="Segmentation"),
+    ModelConfig(
+        "EfficientVit_SAM",
+        "efficientvit_sam",
+        "efficientvit_sam.pt",
+        family="sam",
+        category="Segmentation",
+    ),
+    ModelConfig(
+        "EfficientTAM_s",
+        "efficienttam_s",
+        "efficienttam_s.pt",
+        family="efficienttam",
+        category="Tracking and video segmentation",
+    ),
+    ModelConfig(
+        "EfficientTAM_ti",
+        "efficienttam_ti",
+        "efficienttam_ti.pt",
+        family="efficienttam",
+        category="Tracking and video segmentation",
+    ),
+    ModelConfig(
+        "Cutie",
+        "Cutie",
+        "Cutie.pt",
+        family="cutie",
+        category="Tracking and video segmentation",
+        recommended=True,
+    ),
     ModelConfig(
         "Cutie (SAM3 Body Parts)",
         "cutie_sam3_bodyparts",
         "cutie-sam3-bodyparts.pth",
+        family="cutie",
+        category="Tracking and video segmentation",
+        recommended=True,
     ),
     ModelConfig(
         "Cutie (Original Base Mega)",
         "cutie_original",
         "cutie-base-mega.orig.pth",
+        family="cutie",
+        category="Tracking and video segmentation",
+        recommended=True,
     ),
-    ModelConfig("CoTracker", "CoTracker", "CoTracker.pt"),
-    ModelConfig("CoWTracker", "CoWTracker", "facebook/cowtracker"),
-    ModelConfig("TAPNext (ONNX)", "TAPNext", "downloads/tapnext.onnx"),
+    ModelConfig(
+        "CoTracker",
+        "CoTracker",
+        "CoTracker.pt",
+        family="cotracker",
+        category="Tracking and video segmentation",
+    ),
+    ModelConfig(
+        "CoWTracker",
+        "CoWTracker",
+        "facebook/cowtracker",
+        family="cowtracker",
+        category="Tracking and video segmentation",
+    ),
+    ModelConfig(
+        "TAPNext (ONNX)",
+        "TAPNext",
+        "downloads/tapnext.onnx",
+        family="tapnext",
+        category="Tracking and video segmentation",
+        recommended=True,
+    ),
     ModelConfig(
         "VideoMT ViT-S (ONNX)",
         "videomt",
         "downloads/videomt_yt_2019_vit_small_52.8.onnx",
+        family="videomt",
+        category="Tracking and video segmentation",
     ),
-    ModelConfig("OCRia-nano-1 (ONNX OCR)", "ocria_nano_ocr", "OCRIA_NANO_ONNX"),
-    ModelConfig("INSID3 Video (DINOv3)", "insid3_video", "INSID3_VIDEO_DINOV3"),
+    ModelConfig(
+        "OCRia-nano-1 (ONNX OCR)",
+        "ocria_nano_ocr",
+        "OCRIA_NANO_ONNX",
+        family="ocr",
+        category="OCR and document / overlay reading",
+        recommended=True,
+        requires_seed_shapes=False,
+        supports_video=True,
+        supports_image=True,
+        supports_pdf=True,
+        capability_key="ocr",
+        description=(
+            "OCRia-nano-1 (ONNX CPU OCR) — zero-shot multilingual text detection "
+            "and recognition across video frames, multi-page PDFs, and images "
+            "(no seed frame or PyTorch required). Click Pred to OCR the video or "
+            "PDF and auto-load per-frame/per-page results onto the canvas."
+        ),
+        status_provider=_describe_ocria_status,
+    ),
+    ModelConfig(
+        "INSID3 Video (DINOv3)",
+        "insid3_video",
+        "INSID3_VIDEO_DINOV3",
+        family="insid3",
+        category="Tracking and video segmentation",
+    ),
     ModelConfig(
         "Instance Body Part Segmentation",
         "body_part_seg",
         "INSTANCE_BODY_PART_SEG",
+        family="body_part_seg",
+        category="Tracking and video segmentation",
     ),
-    ModelConfig("sam2_hiera_s", "sam2_hiera_s", "sam2_hiera_s.pt"),
-    ModelConfig("sam2_hiera_l", "sam2_hiera_l", "sam2_hiera_l.pt"),
-    ModelConfig("SAM3", "sam3", "sam3"),
-    ModelConfig("YOLO11n", "yolo11n", "yolo11n-seg.pt"),
-    ModelConfig("YOLO11x", "yolo11x", "yolo11x-seg.pt"),
-    ModelConfig("YOLO11n-pose", "yolo11n-pose", "yolo11n-pose.pt"),
-    ModelConfig("YOLO11x-pose", "yolo11x-pose", "yolo11x-pose.pt"),
-    ModelConfig("yoloe-11s-seg.pt", "yoloe-11s-seg.pt", "yoloe-11s-seg.pt"),
-    ModelConfig("yoloe-11l-seg.pt", "yoloe-11l-seg.pt", "yoloe-11l-seg.pt"),
+    ModelConfig(
+        "sam2_hiera_s",
+        "sam2_hiera_s",
+        "sam2_hiera_s.pt",
+        family="sam2",
+        category="Segmentation",
+    ),
+    ModelConfig(
+        "sam2_hiera_l",
+        "sam2_hiera_l",
+        "sam2_hiera_l.pt",
+        family="sam2",
+        category="Segmentation",
+    ),
+    ModelConfig(
+        "SAM3",
+        "sam3",
+        "sam3",
+        family="sam3",
+        category="Segmentation",
+        recommended=True,
+    ),
+    ModelConfig(
+        "YOLO11n",
+        "yolo11n",
+        "yolo11n-seg.pt",
+        family="yolo",
+        category="YOLO / prompted detection",
+        recommended=True,
+        requires_seed_shapes=False,
+    ),
+    ModelConfig(
+        "YOLO11x",
+        "yolo11x",
+        "yolo11x-seg.pt",
+        family="yolo",
+        category="YOLO / prompted detection",
+        requires_seed_shapes=False,
+    ),
+    ModelConfig(
+        "YOLO11n-pose",
+        "yolo11n-pose",
+        "yolo11n-pose.pt",
+        family="yolo",
+        category="YOLO / prompted detection",
+        requires_seed_shapes=False,
+    ),
+    ModelConfig(
+        "YOLO11x-pose",
+        "yolo11x-pose",
+        "yolo11x-pose.pt",
+        family="yolo",
+        category="YOLO / prompted detection",
+        requires_seed_shapes=False,
+    ),
+    ModelConfig(
+        "yoloe-11s-seg.pt",
+        "yoloe-11s-seg.pt",
+        "yoloe-11s-seg.pt",
+        family="yolo",
+        category="YOLO / prompted detection",
+        requires_seed_shapes=False,
+    ),
+    ModelConfig(
+        "yoloe-11l-seg.pt",
+        "yoloe-11l-seg.pt",
+        "yoloe-11l-seg.pt",
+        family="yolo",
+        category="YOLO / prompted detection",
+        requires_seed_shapes=False,
+    ),
     # YOLOE-26 (prompted: text + visual prompts)
-    ModelConfig("YOLOE-26s-seg (Prompted)", "yoloe-26s-seg", "yoloe-26s-seg.pt"),
-    ModelConfig("YOLOE-26m-seg (Prompted)", "yoloe-26m-seg", "yoloe-26m-seg.pt"),
-    ModelConfig("YOLOE-26l-seg (Prompted)", "yoloe-26l-seg", "yoloe-26l-seg.pt"),
+    ModelConfig(
+        "YOLOE-26s-seg (Prompted)",
+        "yoloe-26s-seg",
+        "yoloe-26s-seg.pt",
+        family="yolo",
+        category="YOLO / prompted detection",
+        requires_seed_shapes=False,
+    ),
+    ModelConfig(
+        "YOLOE-26m-seg (Prompted)",
+        "yoloe-26m-seg",
+        "yoloe-26m-seg.pt",
+        family="yolo",
+        category="YOLO / prompted detection",
+        requires_seed_shapes=False,
+    ),
+    ModelConfig(
+        "YOLOE-26l-seg (Prompted)",
+        "yoloe-26l-seg",
+        "yoloe-26l-seg.pt",
+        family="yolo",
+        category="YOLO / prompted detection",
+        requires_seed_shapes=False,
+    ),
     # YOLOE-26 prompt-free (built-in vocabulary; do not provide prompts)
     ModelConfig(
-        "YOLOE-26s-seg (Prompt-free)", "yoloe-26s-seg-pf", "yoloe-26s-seg-pf.pt"
+        "YOLOE-26s-seg (Prompt-free)",
+        "yoloe-26s-seg-pf",
+        "yoloe-26s-seg-pf.pt",
+        family="yolo",
+        category="YOLO / prompted detection",
+        requires_seed_shapes=False,
     ),
     ModelConfig(
-        "YOLOE-26m-seg (Prompt-free)", "yoloe-26m-seg-pf", "yoloe-26m-seg-pf.pt"
+        "YOLOE-26m-seg (Prompt-free)",
+        "yoloe-26m-seg-pf",
+        "yoloe-26m-seg-pf.pt",
+        family="yolo",
+        category="YOLO / prompted detection",
+        requires_seed_shapes=False,
     ),
     ModelConfig(
-        "YOLOE-26l-seg (Prompt-free)", "yoloe-26l-seg-pf", "yoloe-26l-seg-pf.pt"
+        "YOLOE-26l-seg (Prompt-free)",
+        "yoloe-26l-seg-pf",
+        "yoloe-26l-seg-pf.pt",
+        family="yolo",
+        category="YOLO / prompted detection",
+        requires_seed_shapes=False,
     ),
-    ModelConfig("YOLO26n-seg", "yolo26n-seg", "yolo26n-seg.pt"),
-    ModelConfig("YOLO26x-seg", "yolo26x-seg", "yolo26x-seg.pt"),
-    ModelConfig("YOLO26n-pose", "yolo26n-pose", "yolo26n-pose.pt"),
-    ModelConfig("YOLO26x-pose", "yolo26x-pose", "yolo26x-pose.pt"),
     ModelConfig(
-        "DINOv3 Keypoint Tracker", "dinov3_keypoint_tracker", "DINO_KEYPOINT_TRACKER"
+        "YOLO26n-seg",
+        "yolo26n-seg",
+        "yolo26n-seg.pt",
+        family="yolo",
+        category="YOLO / prompted detection",
+        requires_seed_shapes=False,
+    ),
+    ModelConfig(
+        "YOLO26x-seg",
+        "yolo26x-seg",
+        "yolo26x-seg.pt",
+        family="yolo",
+        category="YOLO / prompted detection",
+        requires_seed_shapes=False,
+    ),
+    ModelConfig(
+        "YOLO26n-pose",
+        "yolo26n-pose",
+        "yolo26n-pose.pt",
+        family="yolo",
+        category="YOLO / prompted detection",
+        requires_seed_shapes=False,
+    ),
+    ModelConfig(
+        "YOLO26x-pose",
+        "yolo26x-pose",
+        "yolo26x-pose.pt",
+        family="yolo",
+        category="YOLO / prompted detection",
+        requires_seed_shapes=False,
+    ),
+    ModelConfig(
+        "DINOv3 Keypoint Tracker",
+        "dinov3_keypoint_tracker",
+        "DINO_KEYPOINT_TRACKER",
+        family="dino_keypoint",
+        category="Tracking and video segmentation",
     ),
     ModelConfig(
         "Cutie + DINOv3 Keypoint Segmentation",
         "dino_kpseg_tracker",
         "DINO_KPSEG_TRACKER_DEFAULT",
+        family="dino_kpseg_tracker",
+        category="Tracking and video segmentation",
+        recommended=True,
+        requires_seed_shapes=False,
     ),
     ModelConfig(
         "DINOv3 Keypoint Segmentation",
         "dino_kpseg",
         "DINO_KPSEG_DEFAULT",
+        family="dino_kpseg",
+        category="Tracking and video segmentation",
+        recommended=True,
+        requires_seed_shapes=False,
     ),
     ModelConfig(
         "MediaPipe Pose",
         "mediapipe_pose",
         "mediapipe_pose",
+        family="mediapipe",
+        category="Pose and realtime",
+        recommended=True,
+        requires_seed_shapes=False,
     ),
     ModelConfig(
         "MediaPipe Hands",
         "mediapipe_hands",
         "mediapipe_hands",
+        family="mediapipe",
+        category="Pose and realtime",
+        requires_seed_shapes=False,
     ),
     ModelConfig(
         "MediaPipe Face",
         "mediapipe_face",
         "mediapipe_face",
+        family="mediapipe",
+        category="Pose and realtime",
+        requires_seed_shapes=False,
     ),
 ]
 
@@ -191,14 +455,285 @@ def resolve_model_weight_path(
     return str(model.weight_file)
 
 
+_BUILTIN_RECOMMENDED_ORDER: Tuple[str, ...] = (
+    "SegmentAnything (Edge)",
+    "Cutie",
+    "Cutie (SAM3 Body Parts)",
+    "Cutie (Original Base Mega)",
+    "SAM3",
+    "Cutie + DINOv3 Keypoint Segmentation",
+    "DINOv3 Keypoint Segmentation",
+    "TAPNext (ONNX)",
+    "OCRia-nano-1 (ONNX OCR)",
+    "YOLO11n",
+    "MediaPipe Pose",
+)
+
+_NON_YOLO_FAMILY_KEYWORDS: Tuple[str, ...] = (
+    "sam",
+    "dinov",
+    "dino",
+    "cotracker",
+    "cowtracker",
+    "tapnext",
+    "cutie",
+    "efficientvit",
+    "mediapipe",
+    "maskrcnn",
+    "videomt",
+    "insid3",
+    "body_part",
+    "ocria",
+    "ocr",
+)
+
+_YOLO_WEIGHT_EXTENSIONS: Tuple[str, ...] = (
+    ".pt",
+    ".pth",
+    ".onnx",
+    ".engine",
+    ".mlpackage",
+)
+
+
+def register_ai_model(
+    config: ModelConfig,
+    *,
+    replace: bool = False,
+    prepend: bool = False,
+) -> ModelConfig:
+    """Thread-safely register a ``ModelConfig`` in ``MODEL_REGISTRY``.
+
+    Raises ``ValueError`` if required fields are empty or if an entry with the
+    same case-insensitive ``identifier`` already exists and ``replace=False``.
+    """
+    display = str(config.display_name or "").strip()
+    identifier = str(config.identifier or "").strip()
+    weight_file = str(config.weight_file or "").strip()
+    if not display:
+        raise ValueError("ModelConfig.display_name must be non-empty.")
+    if not identifier:
+        raise ValueError("ModelConfig.identifier must be non-empty.")
+    if not weight_file:
+        raise ValueError("ModelConfig.weight_file must be non-empty.")
+
+    key = identifier.lower()
+    with _MODEL_REGISTRY_LOCK:
+        existing_idx = next(
+            (
+                idx
+                for idx, entry in enumerate(MODEL_REGISTRY)
+                if str(entry.identifier or "").strip().lower() == key
+            ),
+            None,
+        )
+        if existing_idx is not None:
+            if not replace:
+                raise ValueError(
+                    f"AI model identifier {identifier!r} is already registered."
+                )
+            if prepend:
+                MODEL_REGISTRY.pop(existing_idx)
+                MODEL_REGISTRY.insert(0, config)
+            else:
+                MODEL_REGISTRY[existing_idx] = config
+        elif prepend:
+            MODEL_REGISTRY.insert(0, config)
+        else:
+            MODEL_REGISTRY.append(config)
+    return config
+
+
+def unregister_ai_model(identifier: str) -> bool:
+    """Thread-safely remove a model from ``MODEL_REGISTRY`` by identifier."""
+    key = str(identifier or "").strip().lower()
+    if not key:
+        return False
+    with _MODEL_REGISTRY_LOCK:
+        for idx, entry in enumerate(MODEL_REGISTRY):
+            if str(entry.identifier or "").strip().lower() == key:
+                MODEL_REGISTRY.pop(idx)
+                return True
+    return False
+
+
+def get_model_config_by_identifier(identifier: str) -> Optional[ModelConfig]:
+    """Return the registered ``ModelConfig`` matching ``identifier`` (case-insensitive)."""
+    key = str(identifier or "").strip().lower()
+    if not key:
+        return None
+    with _MODEL_REGISTRY_LOCK:
+        for entry in MODEL_REGISTRY:
+            if str(entry.identifier or "").strip().lower() == key:
+                return entry
+    return None
+
+
+def get_recommended_ai_model_names(
+    *,
+    include_legacy_point_prompt: bool = True,
+) -> Tuple[str, ...]:
+    """Return recommended AI dropdown model display names in stable priority order.
+
+    Built-in recommended models preserve their canonical ordering, and any
+    dynamically registered ``ModelConfig(..., recommended=True)`` entries are
+    appended automatically.
+    """
+    with _MODEL_REGISTRY_LOCK:
+        snapshot = list(MODEL_REGISTRY)
+
+    recommended_by_name = {
+        str(cfg.display_name).strip()
+        for cfg in snapshot
+        if bool(cfg.recommended) and str(cfg.display_name or "").strip()
+    }
+    ordered: List[str] = []
+    seen = set()
+
+    for name in _BUILTIN_RECOMMENDED_ORDER:
+        if name == "SegmentAnything (Edge)":
+            if include_legacy_point_prompt and name not in seen:
+                ordered.append(name)
+                seen.add(name)
+            continue
+        if name in recommended_by_name and name not in seen:
+            ordered.append(name)
+            seen.add(name)
+
+    for cfg in snapshot:
+        if not cfg.recommended:
+            continue
+        name = str(cfg.display_name or "").strip()
+        if name and name not in seen:
+            ordered.append(name)
+            seen.add(name)
+
+    return tuple(ordered)
+
+
+def _leaf_lower(raw: str) -> str:
+    text = str(raw or "").strip().lower()
+    if not text:
+        return ""
+    if "/" in text or "\\" in text:
+        return text.replace("\\", "/").rsplit("/", 1)[-1]
+    return text
+
+
+def infer_model_family(
+    identifier: str,
+    weight: str = "",
+    *,
+    config: Optional[ModelConfig] = None,
+) -> str:
+    """Resolve the canonical model family for a registered or custom checkpoint."""
+    if config is not None:
+        explicit = str(getattr(config, "family", "") or "").strip().lower()
+        if explicit:
+            return explicit
+
+    ident = str(identifier or "").strip().lower()
+    wt = str(weight or "").strip().lower()
+
+    if ident:
+        registered = get_model_config_by_identifier(ident)
+        if registered is not None:
+            reg_family = str(registered.family or "").strip().lower()
+            if reg_family:
+                return reg_family
+
+    # Prefix / exact-identifier checks take precedence over path substrings.
+    if ident.startswith("cutie_custom:"):
+        return "cutie"
+
+    ident_leaf = _leaf_lower(ident)
+    wt_leaf = _leaf_lower(wt)
+    leaf_key = f"{ident_leaf} {wt_leaf}"
+    full_key = f"{ident} {wt}"
+    norm_wt = wt.replace("\\", "/")
+    norm_ident = ident.replace("\\", "/")
+
+    # Explicit YOLO markers on filename/identifier or managed YOLO run paths win
+    # even if an ancestor folder happens to contain "sam", "dino", or "ocr".
+    if (
+        "yolo" in ident_leaf
+        or "yolo" in wt_leaf
+        or "/yolo/" in norm_wt
+        or "/yolo/" in norm_ident
+    ):
+        return "yolo"
+
+    if (
+        ident == "dino_kpseg_tracker"
+        or "dino_kpseg_tracker" in full_key
+        or "dinokpseg_tracker" in full_key
+    ):
+        return "dino_kpseg_tracker"
+    if (
+        ident == "dino_kpseg"
+        or "dino_kpseg" in full_key
+        or "dinokpseg" in full_key
+        or "kpseg" in leaf_key
+    ):
+        return "dino_kpseg"
+    if ident == "dinov3_keypoint_tracker" or wt == "dino_keypoint_tracker":
+        return "dino_keypoint"
+    if "insid3" in leaf_key or ident == "insid3_video":
+        return "insid3"
+    if "cutie" in leaf_key:
+        return "cutie"
+    if "body_part" in leaf_key or "body-part" in leaf_key:
+        return "body_part_seg"
+    if ident == "cotracker" or wt_leaf == "cotracker.pt" or "cotracker" in leaf_key:
+        return "cotracker"
+    if (
+        ident == "cowtracker"
+        or wt_leaf == "cowtracker.pt"
+        or "cowtracker" in leaf_key
+        or "facebook/cowtracker" in norm_wt
+    ):
+        return "cowtracker"
+    if ident == "tapnext" or "tapnext" in leaf_key:
+        return "tapnext"
+    if ident == "videomt" or "videomt" in leaf_key:
+        return "videomt"
+    if "efficienttam" in leaf_key:
+        return "efficienttam"
+    if (
+        ident in {"ocria_nano_ocr", "ocria_nano_1", "ocria_nano_onnx", "ocr"}
+        or "ocria" in ident_leaf
+        or "ocria" in wt_leaf
+    ):
+        return "ocr"
+    if "mediapipe" in leaf_key:
+        return "mediapipe"
+    if ident == "sam3" or wt_leaf == "sam3":
+        return "sam3"
+    if ident_leaf.startswith("sam2") or wt_leaf.startswith("sam2"):
+        return "sam2"
+    if "sam" in leaf_key or "efficientvit" in leaf_key:
+        return "sam"
+
+    if (
+        wt_leaf.endswith(_YOLO_WEIGHT_EXTENSIONS)
+        and not any(kw in ident_leaf for kw in _NON_YOLO_FAMILY_KEYWORDS)
+        and not any(kw in wt_leaf for kw in _NON_YOLO_FAMILY_KEYWORDS)
+    ):
+        return "yolo"
+
+    return ""
+
+
 def get_runtime_model_registry(
     *,
     config: Optional[Dict[str, Any]] = None,
     settings: Any = None,
 ) -> List[ModelConfig]:
     """Return model registry with runtime-resolved model paths."""
+    with _MODEL_REGISTRY_LOCK:
+        snapshot = list(MODEL_REGISTRY)
     resolved: List[ModelConfig] = []
-    for model in MODEL_REGISTRY:
+    for model in snapshot:
         weight_path = resolve_model_weight_path(model, config=config, settings=settings)
         if weight_path != model.weight_file:
             resolved.append(replace(model, weight_file=weight_path))
@@ -209,6 +744,9 @@ def get_runtime_model_registry(
 
 def is_realtime_compatible_model(model: ModelConfig) -> bool:
     """Return True for models supported by ``annolid.realtime.perception``."""
+    family = str(getattr(model, "family", "") or "").strip().lower()
+    if family in {"mediapipe", "yolo"}:
+        return True
     identifier = str(model.identifier or "").strip().lower()
     weight_file = str(model.weight_file or "").strip().lower()
     if identifier.startswith("mediapipe_") or "mediapipe" in weight_file:
@@ -492,34 +1030,25 @@ def describe_cutie_checkpoint_status_fast(
 def get_model_description(model: ModelConfig) -> str:
     """Return a rich user-facing tooltip/description for ``model``."""
     identifier = str(model.identifier or "").strip()
-    if identifier.lower() == "ocria_nano_ocr":
+    desc = str(getattr(model, "description", "") or "").strip()
+    status = ""
+    provider = getattr(model, "status_provider", None)
+    if callable(provider):
         try:
-            from annolid.core.models.adapters.ocria_nano_onnx import (
-                inspect_ocria_model_dir,
-            )
-
-            info = inspect_ocria_model_dir(verify_checksums=False)
-            if info.get("ready"):
-                scripts = ", ".join(info.get("installed_scripts") or ()) or "latin"
-                status = f"Ready locally ({scripts}) in {info.get('model_dir')}"
-            else:
-                status = "Auto-downloads on first run (~13.3 MB multilingual ONNX, CPU)"
+            status = str(provider(model) or "").strip()
         except Exception:
-            status = "Auto-downloads on first run (~13.3 MB multilingual ONNX, CPU)"
-        return (
-            "OCRia-nano-1 (ONNX CPU OCR) — zero-shot multilingual text detection "
-            "and recognition across video frames and images (no seed frame or "
-            "PyTorch required). Click Pred to OCR the video and auto-load "
-            "per-frame results onto the canvas.\n"
-            f"Status: {status}"
-        )
+            status = ""
+    if desc:
+        return f"{desc}\nStatus: {status}" if status else desc
     base_desc = CUTIE_MODEL_DESCRIPTIONS.get(identifier, "")
     if base_desc:
-        _ok, status = describe_cutie_checkpoint_status_fast(model.weight_file)
-        return f"{base_desc}\nStatus: {status}"
+        _ok, cutie_status = describe_cutie_checkpoint_status_fast(model.weight_file)
+        return f"{base_desc}\nStatus: {cutie_status}"
     if identifier.lower().startswith("cutie_custom:") or (
         "cutie" in identifier.lower() and "kpseg" not in identifier.lower()
     ):
-        _ok, status = describe_cutie_checkpoint_status_fast(model.weight_file)
-        return f"Custom Cutie VOS checkpoint ({model.weight_file}).\nStatus: {status}"
+        _ok, cutie_status = describe_cutie_checkpoint_status_fast(model.weight_file)
+        return f"Custom Cutie VOS checkpoint ({model.weight_file}).\nStatus: {cutie_status}"
+    if status:
+        return f"Status: {status}"
     return ""

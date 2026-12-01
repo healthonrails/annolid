@@ -54,7 +54,13 @@ from annolid.domain.ocr import (
     format_layout_as_markdown,
     format_lines_as_markdown,
     format_lines_as_text,
+    lines_to_labelme_shapes,
     parse_roi,
+)
+from annolid.services.frame_results import (
+    BasePdfPageProcessor,
+    BaseVideoFrameProcessor,
+    FramePredictionOutput,
 )
 from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
 from annolid.utils.cancellation import InferenceCancelledError, is_stop_requested
@@ -1112,7 +1118,7 @@ def export_ocr_result(
 
             existing: Mapping[str, Any] | None = records_to_put.get(frame_idx)
             if existing is None and out.is_file():
-                existing = store.get_frame(frame_idx)
+                existing = store.get_frame_fast(frame_idx)
 
             if existing and existing.get("imagePath"):
                 img_name = str(existing["imagePath"])
@@ -1275,14 +1281,19 @@ def build_ocr_cli_command(
 # ---------------------------------------------------------------------------
 
 
-class OcriaVideoProcessor:
+def _is_ocr_shape_record(shape: Mapping[str, Any]) -> bool:
+    return bool((shape.get("flags") or {}).get("ocr")) or bool(shape.get("ocr_model"))
+
+
+class OcriaVideoProcessor(BaseVideoFrameProcessor):
     """Video-frame OCR processor compatible with Annolid's GUI ``Pred`` pipeline.
 
-    Runs ``llamaindex/OCRia-nano-1`` across video frames, writes per-frame
-    LabelMe annotations into the video's ``AnnotationStore``
-    (``<video_stem>/<video_stem>_annotations.ndjson``, plus optional per-frame
-    ``.json`` when ``persist_json=True``) while preserving any existing manual
-    or tracked shapes, and saves companion ``_ocr.{csv,srt,json,md}`` reports.
+    Subclasses :class:`annolid.services.frame_results.BaseVideoFrameProcessor`
+    to run ``llamaindex/OCRia-nano-1`` across video frames, persist per-frame
+    LabelMe annotations into the video's ``AnnotationStore`` via O(1)
+    non-destructive merges (plus optional per-frame ``.json`` when
+    ``persist_json=True``), and save companion ``_ocr.{csv,srt,json,md}``
+    reports.
     """
 
     def __init__(
@@ -1300,223 +1311,113 @@ class OcriaVideoProcessor:
         save_sidecars: bool = True,
         engine: OcriaNanoOnnxEngine | None = None,
     ) -> None:
-        self.video_path = Path(video_path).expanduser()
-        self.results_folder = (
-            Path(results_folder).expanduser()
-            if results_folder is not None
-            else self.video_path.with_suffix("")
+        self.replace_existing_ocr = bool(replace_existing_ocr)
+        super().__init__(
+            video_path,
+            results_folder=results_folder,
+            persist_json=persist_json,
+            merge_existing=True,
+            replace_predicate=(
+                _is_ocr_shape_record if self.replace_existing_ocr else None
+            ),
+            progress_label="OCR",
         )
-        # Alias expected by shared tracking/prediction session helpers.
-        self.video_result_folder = self.results_folder
         self.options = options or OCROptions()
         self.roi = parse_roi(roi) if roi is not None else self.options.roi
         self.label_mode: OCRLabelMode = label_mode
         self.label_prefix = str(label_prefix or "ocr_text")
         self.shape_type: OCRShapeType = shape_type
-        self.persist_json = bool(persist_json)
-        self.replace_existing_ocr = bool(replace_existing_ocr)
         self.save_sidecars = bool(save_sidecars)
         self._engine = engine
-        self._pred_worker: Any = None
-        self._stop_event = threading.Event()
+        self._pages: list[OCRPageResult] = []
 
         self.last_result: OCRDocumentResult | None = None
-        self.last_output_paths: dict[str, Path] = {}
-        self.last_frames_processed: int = 0
         self.last_total_lines: int = 0
-        self.last_start_frame: int = 0
-        self.last_end_frame: int = -1
 
-    def set_pred_worker(self, pred_worker: Any) -> None:
-        self._pred_worker = pred_worker
+    def empty_range_message(self) -> str:
+        self.last_total_lines = 0
+        return "No frames selected for OCR."
 
-    def request_stop(self) -> None:
-        self._stop_event.set()
-
-    def _should_stop(
+    def on_start(
         self,
-        pred_worker: Any = None,
-        stop_event: threading.Event | None = None,
-    ) -> bool:
-        if self._stop_event.is_set() or is_stop_requested(stop_event):
-            return True
-        worker = pred_worker if pred_worker is not None else self._pred_worker
-        if worker is not None:
-            is_stopped = getattr(worker, "is_stopped", None)
-            if callable(is_stopped):
-                try:
-                    if bool(is_stopped()):
-                        return True
-                except Exception:
-                    pass
-            worker_ev = getattr(worker, "stop_event", None)
-            if is_stop_requested(worker_ev):
-                return True
-        return False
-
-    @staticmethod
-    def _report_progress(pred_worker: Any, pct: int) -> None:
-        if pred_worker is None:
-            return
-        reporter = getattr(pred_worker, "report_progress", None)
-        if callable(reporter):
-            try:
-                reporter(max(0, min(100, int(pct))))
-            except Exception:
-                pass
-
-    def process_video_frames(
-        self,
-        start_frame: int = 0,
-        end_frame: int = -1,
-        step: int = 1,
         *,
-        pred_worker: Any = None,
-        stop_event: threading.Event | None = None,
+        start_frame: int,
+        end_frame: int,
+        step: int,
+        fps: float,
+        total_frames: int,
         progress_callback: ProgressCallback | None = None,
-        **_extra: Any,
-    ) -> str:
-        """Run OCR across ``[start_frame, end_frame]`` (inclusive) and persist results."""
-        from annolid.utils.annotation_store import AnnotationStore
+    ) -> None:
+        self._pages = []
+        self._engine = self._engine or get_cached_ocria_engine(
+            self.options, progress_callback=progress_callback
+        )
 
-        self._stop_event.clear()
-        worker = pred_worker if pred_worker is not None else self._pred_worker
-        if not self.video_path.is_file():
-            raise FileNotFoundError(f"Video file not found: {self.video_path}")
+    def infer_frame(
+        self,
+        frame_rgb: Any,
+        *,
+        frame_index: int,
+        timestamp_s: float,
+        fps: float,
+    ) -> FramePredictionOutput:
+        assert self._engine is not None
+        page = self._engine.recognize_page(
+            frame_rgb,
+            source_type="video_frame",
+            source_path=str(self.video_path),
+            frame_index=frame_index,
+            timestamp_s=timestamp_s,
+            tiling=self.options.enable_tiling,
+            roi=self.roi,
+            metadata={"fps": fps},
+        )
+        shapes = lines_to_labelme_shapes(
+            page.lines,
+            label_mode=self.label_mode,
+            label_prefix=self.label_prefix,
+            shape_type=self.shape_type,
+            min_confidence=float(self.options.min_confidence or 0.0),
+            model_id=page.model_id,
+        )
+        ocr_meta = {
+            "model_id": page.model_id,
+            "backend": page.backend,
+            "text": page.text,
+            "markdown": page.markdown,
+            "mean_confidence": round(page.mean_confidence, 4),
+        }
+        return FramePredictionOutput(
+            shapes=shapes,
+            caption=page.text.strip() or None,
+            other_data={"ocr": ocr_meta},
+            payload=page,
+        )
 
-        self.results_folder.mkdir(parents=True, exist_ok=True)
+    def on_frame_saved(
+        self,
+        frame_index: int,
+        output: FramePredictionOutput,
+        saved_payload: dict[str, Any] | None,
+    ) -> None:
+        if isinstance(output.payload, OCRPageResult):
+            self._pages.append(output.payload)
+
+    def on_complete(
+        self,
+        *,
+        processed_frames: int,
+        total_shapes: int,
+        start_frame: int,
+        end_frame: int,
+        step: int,
+        fps: float,
+        total_frames: int,
+        stopped: bool,
+    ) -> str | None:
+        pages = list(self._pages)
         stem = _safe_output_stem(self.results_folder.name, fallback="video")
-        store = AnnotationStore.for_frame_path(
-            self.results_folder / f"{self.results_folder.name}_000000000.json"
-        )
-
-        cap = cv2.VideoCapture(str(self.video_path))
-        if not cap.isOpened():
-            raise RuntimeError(f"Unable to open video file: {self.video_path}")
-
-        pages: list[OCRPageResult] = []
-        stopped = False
-        try:
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-            if fps <= 0.0:
-                fps = 30.0
-            step_val = max(1, int(step or 1))
-            start_i = max(0, int(start_frame or 0))
-            if total_frames > 0:
-                end_i = (
-                    total_frames - 1
-                    if int(end_frame) < 0
-                    else min(total_frames - 1, int(end_frame))
-                )
-            else:
-                end_i = max(start_i, int(end_frame)) if int(end_frame) >= 0 else start_i
-
-            if end_i < start_i:
-                self.last_frames_processed = 0
-                self.last_total_lines = 0
-                return "No frames selected for OCR."
-
-            targets = list(range(start_i, end_i + 1, step_val))
-            n_targets = len(targets)
-            self.last_start_frame = start_i
-            self.last_end_frame = targets[-1] if targets else end_i
-
-            active_engine = self._engine or get_cached_ocria_engine(
-                self.options, progress_callback=progress_callback
-            )
-            self._engine = active_engine
-
-            sequential = step_val == 1
-            if sequential and start_i > 0:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, float(start_i))
-
-            with AnnotationStore.write_session(
-                self.results_folder, flush_every=16, flush_interval_s=0.5
-            ):
-                for pos, fidx in enumerate(targets, start=1):
-                    if self._should_stop(worker, stop_event):
-                        stopped = True
-                        break
-                    if not sequential:
-                        cap.set(cv2.CAP_PROP_POS_FRAMES, float(fidx))
-                    ok, frame_bgr = cap.read()
-                    if not ok or frame_bgr is None:
-                        logger.warning(
-                            "Skipping unreadable video frame %d in %s",
-                            fidx,
-                            self.video_path,
-                        )
-                        continue
-                    frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-                    ts_s = float(fidx) / fps
-                    page = active_engine.recognize_page(
-                        frame_rgb,
-                        source_type="video_frame",
-                        source_path=str(self.video_path),
-                        frame_index=fidx,
-                        timestamp_s=ts_s,
-                        tiling=self.options.enable_tiling,
-                        roi=self.roi,
-                        metadata={"fps": fps},
-                    )
-                    pages.append(page)
-
-                    frame_json = (
-                        self.results_folder
-                        / f"{self.results_folder.name}_{fidx:09d}.json"
-                    )
-                    existing: Mapping[str, Any] | None = store.get_frame(fidx)
-                    if existing is None and frame_json.is_file():
-                        try:
-                            existing = json.loads(
-                                frame_json.read_text(encoding="utf-8")
-                            )
-                        except Exception:
-                            existing = None
-
-                    if existing and existing.get("imagePath"):
-                        img_name = str(existing["imagePath"])
-                    else:
-                        img_name = f"{self.results_folder.name}_{fidx:09d}.png"
-
-                    payload = build_labelme_document(
-                        page,
-                        image_path=img_name,
-                        label_mode=self.label_mode,
-                        label_prefix=self.label_prefix,
-                        shape_type=self.shape_type,
-                        min_confidence=float(self.options.min_confidence or 0.0),
-                        existing_doc=existing,
-                        replace_existing_ocr=self.replace_existing_ocr,
-                    )
-                    if (
-                        isinstance(existing, Mapping)
-                        and existing.get("caption")
-                        and not payload.get("caption")
-                    ):
-                        payload["caption"] = existing["caption"]
-                    elif not payload.get("caption") and page.text.strip():
-                        payload["caption"] = page.text.strip()
-                    payload["frame"] = fidx
-                    store.put_frame(fidx, payload)
-                    if self.persist_json:
-                        atomic_write_json(frame_json, payload, indent=2)
-
-                    pct = int(round((pos / max(1, n_targets)) * 100.0))
-                    self._report_progress(worker, pct)
-                    if progress_callback is not None:
-                        progress_callback(
-                            pos,
-                            n_targets,
-                            f"OCR frame {fidx} ({pos}/{n_targets})",
-                        )
-        finally:
-            cap.release()
-
-        timeline_events = build_video_timeline_events(
-            pages, fps=fps, step_frames=step_val
-        )
+        timeline_events = build_video_timeline_events(pages, fps=fps, step_frames=step)
         doc = OCRDocumentResult(
             source_type="video",
             source_path=str(self.video_path),
@@ -1529,19 +1430,18 @@ class OcriaVideoProcessor:
             metadata={
                 "total_frames": total_frames,
                 "sampled_frames": len(pages),
-                "start_frame": start_i,
-                "end_frame": self.last_end_frame,
+                "start_frame": start_frame,
+                "end_frame": end_frame,
                 "fps": round(fps, 4),
-                "step": step_val,
+                "step": step,
                 "roi": list(self.roi) if self.roi is not None else None,
             },
         )
         self.last_result = doc
-        self.last_frames_processed = len(pages)
         self.last_total_lines = doc.total_lines
 
-        outputs: dict[str, Path] = {"store": store.store_path}
-        if self.save_sidecars and pages:
+        outputs: dict[str, Path] = {"store": self.result_store.store_path}
+        if self.save_sidecars and pages and not stopped:
             for key, suffix in (
                 ("csv", f"{stem}_ocr.csv"),
                 ("srt", f"{stem}_ocr.srt"),
@@ -1552,16 +1452,370 @@ class OcriaVideoProcessor:
                 export_ocr_result(doc, target, fmt=key)
                 outputs[key] = target
         self.last_output_paths = outputs
-
-        if stopped:
-            return "Stopped"
         return f"OCR completed: {len(pages)} frame(s), {doc.total_lines} text line(s)."
+
+
+def _filter_lines_by_roi(
+    lines: Sequence[OCRLine],
+    roi: tuple[int, int, int, int] | None,
+) -> list[OCRLine]:
+    if roi is None:
+        return list(lines)
+    rx1, ry1, rx2, ry2 = (float(v) for v in roi)
+    filtered: list[OCRLine] = []
+    for line in lines:
+        x0, y0, x1, y1 = (float(v) for v in line.bbox)
+        cx = 0.5 * (x0 + x1)
+        cy = 0.5 * (y0 + y1)
+        if rx1 <= cx <= rx2 and ry1 <= cy <= ry2:
+            filtered.append(line)
+    return filtered
+
+
+class OcriaPdfProcessor(BasePdfPageProcessor):
+    """Multi-page PDF OCR processor compatible with Annolid's GUI ``Pred`` pipeline.
+
+    Subclasses :class:`annolid.services.frame_results.BasePdfPageProcessor` to
+    extract born-digital text (with pixel-accurate bounding boxes scaled to
+    ``dpi``) and run ``llamaindex/OCRia-nano-1`` on scanned pages (or every page
+    when ``mode="ocr_only"`` / ``mode="hybrid"``), persisting per-page LabelMe
+    annotations into ``<pdf_stem>/<pdf_stem>_annotations.ndjson`` via O(1)
+    non-destructive merges and exporting companion ``_ocr.{md,json,csv}``
+    reports.
+    """
+
+    def __init__(
+        self,
+        pdf_path: str | Path,
+        *,
+        results_folder: str | Path | None = None,
+        dpi: int = 200,
+        mode: OCRPdfMode = "auto",
+        min_digital_chars: int = 20,
+        roi: str | Sequence[int | float] | None = None,
+        options: OCROptions | None = None,
+        label_mode: OCRLabelMode = "fixed",
+        label_prefix: str = "ocr_text",
+        shape_type: OCRShapeType = "polygon",
+        persist_json: bool = False,
+        replace_existing_ocr: bool = True,
+        save_sidecars: bool = True,
+        engine: OcriaNanoOnnxEngine | None = None,
+    ) -> None:
+        mode_norm = str(mode or "auto").strip().lower()
+        if mode_norm not in {"auto", "ocr_only", "hybrid"}:
+            raise ValueError(
+                f"Unsupported PDF OCR mode {mode!r}; choose 'auto', 'ocr_only', or 'hybrid'."
+            )
+        self.mode: OCRPdfMode = mode_norm  # type: ignore[assignment]
+        self.min_digital_chars = max(0, int(min_digital_chars))
+        self.replace_existing_ocr = bool(replace_existing_ocr)
+        super().__init__(
+            pdf_path,
+            results_folder=results_folder,
+            dpi=dpi,
+            persist_json=persist_json,
+            merge_existing=True,
+            replace_predicate=(
+                _is_ocr_shape_record if self.replace_existing_ocr else None
+            ),
+            progress_label="OCR PDF page",
+        )
+        self.options = options or OCROptions()
+        self.roi = parse_roi(roi) if roi is not None else self.options.roi
+        self.label_mode: OCRLabelMode = label_mode
+        self.label_prefix = str(label_prefix or "ocr_text")
+        self.shape_type: OCRShapeType = shape_type
+        self.save_sidecars = bool(save_sidecars)
+        self._engine = engine
+        self._pages: list[OCRPageResult] = []
+        self.last_result: OCRDocumentResult | None = None
+        self.last_total_lines: int = 0
+        self.last_ocr_pages: int = 0
+        self.last_digital_pages: int = 0
+
+    def empty_range_message(self) -> str:
+        self.last_total_lines = 0
+        self.last_ocr_pages = 0
+        self.last_digital_pages = 0
+        return "No PDF pages selected for OCR."
+
+    def on_start(
+        self,
+        *,
+        start_frame: int,
+        end_frame: int,
+        step: int,
+        total_pages: int,
+        dpi: int,
+        progress_callback: ProgressCallback | None = None,
+    ) -> None:
+        del start_frame, end_frame, step, total_pages, dpi, progress_callback
+        self._pages = []
+        self.last_ocr_pages = 0
+        self.last_digital_pages = 0
+
+    def _get_engine(
+        self, progress_callback: ProgressCallback | None = None
+    ) -> OcriaNanoOnnxEngine:
+        if self._engine is None:
+            self._engine = get_cached_ocria_engine(
+                self.options, progress_callback=progress_callback
+            )
+        return self._engine
+
+    def infer_page(
+        self,
+        fitz_page: Any,
+        *,
+        page_index: int,
+        page_number: int,
+        total_pages: int,
+        dpi: int,
+        progress_callback: ProgressCallback | None = None,
+    ) -> tuple[FramePredictionOutput, int, int]:
+        del total_pages
+        scale = float(dpi) / 72.0
+        rect = fitz_page.rect
+        pw = max(1, int(round(float(rect.width) * scale)))
+        ph = max(1, int(round(float(rect.height) * scale)))
+
+        digital_lines: list[OCRLine] = []
+        digital_chars = 0
+        if self.mode in {"auto", "hybrid"}:
+            digital_lines = _filter_lines_by_roi(
+                _extract_fitz_digital_lines(fitz_page, scale=scale),
+                self.roi,
+            )
+            digital_chars = sum(
+                len("".join(line.text.split())) for line in digital_lines
+            )
+
+        page_result: OCRPageResult
+        if self.mode == "auto" and digital_chars >= self.min_digital_chars:
+            self.last_digital_pages += 1
+            t0 = time.perf_counter()
+            tables: tuple[Any, ...] = ()
+            layout_blocks: tuple[Any, ...] = ()
+            page_backend = "pymupdf-text"
+            page_meta: dict[str, Any] = {"dpi": dpi, "mode": self.mode}
+            if self.options.enable_layout and digital_lines:
+                active_engine = self._get_engine(progress_callback)
+                layout_net = getattr(active_engine, "_layout_net", None)
+                if layout_net is not None:
+                    rgb_digital = _render_fitz_page_rgb(fitz_page, dpi=dpi)
+                    pw, ph = int(rgb_digital.shape[1]), int(rgb_digital.shape[0])
+                    digital_lines, tables, layout_blocks = layout_net.analyze(
+                        rgb_digital, digital_lines, dpi=float(dpi)
+                    )
+                    page_backend = "pymupdf-text+layoutnet"
+                    page_meta["layout_enabled"] = True
+            lines_tuple = tuple(digital_lines)
+            page_md = (
+                format_layout_as_markdown(lines_tuple, tables, layout_blocks)
+                if (tables or layout_blocks)
+                else format_lines_as_markdown(lines_tuple)
+            )
+            page_result = OCRPageResult(
+                source_type="pdf_page",
+                source_path=str(self.pdf_path),
+                page_index=page_number,
+                frame_index=page_index,
+                width=pw,
+                height=ph,
+                lines=lines_tuple,
+                text=format_lines_as_text(lines_tuple),
+                markdown=page_md,
+                backend=page_backend,
+                model_id=OCRIA_NANO_MODEL_ID,
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                used_ocr=False,
+                tables=tables,
+                layout_blocks=layout_blocks,
+                metadata=page_meta,
+            )
+        else:
+            active_engine = self._get_engine(progress_callback)
+            rgb = _render_fitz_page_rgb(fitz_page, dpi=dpi)
+            pw, ph = int(rgb.shape[1]), int(rgb.shape[0])
+            ocr_page = active_engine.recognize_page(
+                rgb,
+                source_type="pdf_page",
+                source_path=str(self.pdf_path),
+                page_index=page_number,
+                frame_index=page_index,
+                tiling=self.options.enable_tiling,
+                roi=self.roi,
+                metadata={"dpi": dpi, "mode": self.mode},
+            )
+            if self.mode == "hybrid" and digital_chars >= self.min_digital_chars:
+                merged: list[OCRLine] = list(digital_lines)
+                for oline in ocr_page.lines:
+                    ox0, oy0, ox1, oy1 = oline.bbox
+                    oarea = max(1.0, (ox1 - ox0) * (oy1 - oy0))
+                    overlaps_digital = any(
+                        max(0.0, min(ox1, dl.bbox[2]) - max(ox0, dl.bbox[0]))
+                        * max(0.0, min(oy1, dl.bbox[3]) - max(oy0, dl.bbox[1]))
+                        >= 0.3 * oarea
+                        for dl in digital_lines
+                    )
+                    if not overlaps_digital:
+                        merged.append(oline)
+                tables_h: tuple[Any, ...] = ()
+                blocks_h: tuple[Any, ...] = ()
+                meta_h: dict[str, Any] = {"dpi": dpi, "mode": self.mode}
+                layout_net = getattr(active_engine, "_layout_net", None)
+                if self.options.enable_layout and layout_net is not None and merged:
+                    merged, tables_h, blocks_h = layout_net.analyze(
+                        rgb, merged, dpi=float(dpi)
+                    )
+                    meta_h["layout_enabled"] = True
+                merged_tuple = tuple(merged)
+                hybrid_md = (
+                    format_layout_as_markdown(merged_tuple, tables_h, blocks_h)
+                    if (tables_h or blocks_h)
+                    else format_lines_as_markdown(merged_tuple)
+                )
+                self.last_digital_pages += 1
+                self.last_ocr_pages += 1
+                page_result = OCRPageResult(
+                    source_type="pdf_page",
+                    source_path=str(self.pdf_path),
+                    page_index=page_number,
+                    frame_index=page_index,
+                    width=pw,
+                    height=ph,
+                    lines=merged_tuple,
+                    text=format_lines_as_text(merged_tuple),
+                    markdown=hybrid_md,
+                    backend=(
+                        "pymupdf+ocria-nano-onnx+layoutnet"
+                        if meta_h.get("layout_enabled")
+                        else "pymupdf+ocria-nano-onnx"
+                    ),
+                    model_id=OCRIA_NANO_MODEL_ID,
+                    duration_ms=ocr_page.duration_ms,
+                    used_ocr=True,
+                    tables=tables_h,
+                    layout_blocks=blocks_h,
+                    metadata=meta_h,
+                )
+            else:
+                self.last_ocr_pages += 1
+                page_result = ocr_page
+
+        shapes = lines_to_labelme_shapes(
+            page_result.lines,
+            label_mode=self.label_mode,
+            label_prefix=self.label_prefix,
+            shape_type=self.shape_type,
+            min_confidence=float(self.options.min_confidence or 0.0),
+            model_id=page_result.model_id,
+        )
+        ocr_meta = {
+            "model_id": page_result.model_id,
+            "backend": page_result.backend,
+            "page_index": page_number,
+            "dpi": dpi,
+            "used_ocr": bool(page_result.used_ocr),
+            "text": page_result.text,
+            "markdown": page_result.markdown,
+            "mean_confidence": round(page_result.mean_confidence, 4),
+        }
+        return (
+            FramePredictionOutput(
+                shapes=shapes,
+                caption=page_result.text.strip() or None,
+                other_data={"ocr": ocr_meta},
+                payload=page_result,
+            ),
+            pw,
+            ph,
+        )
+
+    def on_page_saved(
+        self,
+        page_index: int,
+        output: FramePredictionOutput,
+        saved_payload: dict[str, Any] | None,
+    ) -> None:
+        del page_index, saved_payload
+        if isinstance(output.payload, OCRPageResult):
+            self._pages.append(output.payload)
+
+    def on_complete(
+        self,
+        *,
+        processed_pages: int,
+        total_shapes: int,
+        start_frame: int,
+        end_frame: int,
+        step: int,
+        total_pages: int,
+        dpi: int,
+        stopped: bool,
+    ) -> str | None:
+        del processed_pages, total_shapes
+        pages = list(self._pages)
+        stem = _safe_output_stem(self.results_folder.name, fallback="document")
+        used_layout = any(bool(p.metadata.get("layout_enabled")) for p in pages)
+        backend_label = (
+            "ocria-nano-onnx"
+            if self.last_ocr_pages > 0 and self.last_digital_pages == 0
+            else (
+                "pymupdf+ocria-nano-onnx" if self.last_ocr_pages > 0 else "pymupdf-text"
+            )
+        )
+        if used_layout:
+            backend_label = f"{backend_label}+layoutnet"
+        doc = OCRDocumentResult(
+            source_type="pdf",
+            source_path=str(self.pdf_path),
+            pages=tuple(pages),
+            text=_join_pages_text(pages),
+            markdown=_join_pages_markdown(pages),
+            backend=backend_label,
+            model_id=OCRIA_NANO_MODEL_ID,
+            metadata={
+                "total_pages": total_pages,
+                "processed_pages": len(pages),
+                "ocr_pages": self.last_ocr_pages,
+                "digital_pages": self.last_digital_pages,
+                "start_frame": start_frame,
+                "end_frame": end_frame,
+                "step": step,
+                "dpi": dpi,
+                "mode": self.mode,
+                "roi": list(self.roi) if self.roi is not None else None,
+                "layout_enabled": used_layout,
+            },
+        )
+        self.last_result = doc
+        self.last_total_lines = doc.total_lines
+
+        outputs: dict[str, Path] = {"store": self.result_store.store_path}
+        if self.save_sidecars and pages and not stopped:
+            for key, suffix in (
+                ("csv", f"{stem}_ocr.csv"),
+                ("json", f"{stem}_ocr.json"),
+                ("markdown", f"{stem}_ocr.md"),
+            ):
+                target = self.results_folder / suffix
+                export_ocr_result(doc, target, fmt=key)
+                outputs[key] = target
+        self.last_output_paths = outputs
+        return (
+            f"PDF OCR completed: {len(pages)} page(s) "
+            f"({self.last_ocr_pages} OCR, {self.last_digital_pages} digital), "
+            f"{doc.total_lines} text line(s)."
+        )
 
 
 __all__ = [
     "IMAGE_EXTENSIONS",
     "PDF_EXTENSIONS",
     "VIDEO_EXTENSIONS",
+    "OcriaPdfProcessor",
     "OcriaVideoProcessor",
     "build_ocr_cli_command",
     "default_ocria_model_dir",

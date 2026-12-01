@@ -20,6 +20,7 @@ This page points to practical tutorial material that exists in the repository to
 | Correct CUTIE ID switches, drift, or missing frames | [Segment-based batch tracking](tutorials/segment-based-batch-tracking.md#10-repair-id-switches-with-manual-seed-frames) and [Tracking correction with SAM3 Agent and Annolid Bot](tutorials/tracking_correction_with_sam3_bot.md) |
 | Train or evaluate models | [Google Colab Training and Inference](google_colab.md), notebook tutorials in `docs/tutorials/`, and model-specific `annolid-run help` output |
 | Run realtime camera workflows | [Realtime Wireless Camera Detection](tutorials/realtime_wireless_camera_detection.md) and [Multi-Camera Realtime Detection](tutorials/multi_camera_realtime.md) |
+| Run local CPU OCR on video overlays, multi-page PDFs, or scanned images | [OCR Tutorial (Video, PDF & Images)](tutorials/ocr_video_pdf_tutorial.md) and [Local OCR (`OCRia-nano-1`)](ocr_ocria_nano.md) |
 
 ## Video Walkthroughs
 
@@ -33,6 +34,7 @@ This page points to practical tutorial material that exists in the repository to
 
 - [Resident-Intruder End-to-End Walkthrough (`mouse083_task1_annotator1`)](tutorials/mouse083_resident_intruder_showcase.md)
 - [FastPose Studio Tutorial: End-to-End Pose Training, Inference, Processing & Reports](tutorials/fastpose_studio_tutorial.md)
+- [OCR Tutorial: Video Overlays, Multi-Page PDFs & Images with OCRia-nano-1](tutorials/ocr_video_pdf_tutorial.md)
 - [Step-by-Step Tutorial: Creating 3D Animal Digital Twins in Annolid](tutorials/create_3d_animal_digital_twins.md)
 - [GUI video downsample workflow (single video + batch overrides)](tutorials/video_downsample_workflow.md)
 - [Behavior labeling with Timeline, Flags, and Annolid Bot](tutorials/behavior_timeline_flags_bot.md)

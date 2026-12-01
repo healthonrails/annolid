@@ -168,3 +168,29 @@ work. The CLI falls back to heuristic grouping for those cases.
 
 Built-in plugins in this repository are expected to define explicit sections,
 and the test suite enforces that contract.
+
+## GUI AI Dropdown and `Pred` Adapters
+
+To expose a new frame-wise video, multi-page PDF, or single-image AI model in
+Annolid's desktop **AI Model** dropdown and background **`Pred`** pipeline
+without editing core GUI mixins, register both a declarative `ModelConfig` and
+a `PredictionModelAdapter` via `register_video_frame_model`:
+
+- **`annolid.gui.models_registry.ModelConfig`**: declares `display_name`,
+  `identifier`, `weight_file`, `family`, `category`, `recommended`,
+  `requires_seed_shapes`, `supports_video`, `supports_image`, `supports_pdf`,
+  `capability_key`, `description`, and optional `status_provider`.
+- **`annolid.services.frame_results.FrameResultStore`**: dual-storage-safe
+  `O(1)` (`get_frame_fast`) reader/writer backing `<stem>_annotations.ndjson`
+  with non-destructive shape merging, `replace_predicate`, caption
+  preservation, and optional atomic per-frame `.json` mirroring.
+- **`annolid.services.frame_results.BaseVideoFrameProcessor`** and
+  **`BasePdfPageProcessor`**: reusable Cutie-compatible runners handling
+  OpenCV/PyMuPDF capture, inclusive `end_frame` normalization, cooperative
+  cancellation, progress reporting, and batched `AnnotationStore.write_session`.
+- **`annolid.gui.prediction_adapters.register_video_frame_model()`**: registers
+  the `ModelConfig` and a `VideoFrameProcessorAdapter` in one call (use
+  `unregister_video_frame_model()` in tests to clean up).
+
+See the worked developer example in the
+[OCR Tutorial](tutorials/ocr_video_pdf_tutorial.md#step-6-developers-adding-a-new-ai-model-using-the-same-pipeline).

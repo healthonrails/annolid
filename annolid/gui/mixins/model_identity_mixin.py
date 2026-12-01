@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
+from annolid.gui.models_registry import infer_model_family
 from annolid.utils.runs import find_latest_checkpoint
 
 
@@ -29,6 +30,11 @@ class ModelIdentityMixin:
             identifier = fallback
             weight = fallback
         return model_config, identifier or "", weight or ""
+
+    def _resolve_model_family(self) -> str:
+        """Return the canonical family name for the currently selected AI model."""
+        model_config, identifier, weight = self._resolve_model_identity()
+        return infer_model_family(identifier, weight, config=model_config)
 
     def _resolve_dino_kpseg_weight(self, model_weight: str) -> Optional[str]:
         raw = str(model_weight or "").strip()
@@ -67,119 +73,50 @@ class ModelIdentityMixin:
 
     @staticmethod
     def _is_cotracker_model(identifier: str, weight: str) -> bool:
-        identifier = identifier.lower()
-        weight = weight.lower()
-        return identifier == "cotracker" or weight == "cotracker.pt"
+        return infer_model_family(identifier, weight) == "cotracker"
 
     @staticmethod
     def _is_cowtracker_model(identifier: str, weight: str) -> bool:
-        identifier = identifier.lower()
-        weight = weight.lower()
-        return (
-            identifier == "cowtracker"
-            or weight == "cowtracker.pt"
-            or "cowtracker" in weight
-        )
+        return infer_model_family(identifier, weight) == "cowtracker"
 
     @staticmethod
     def _is_tapnext_model(identifier: str, weight: str) -> bool:
-        identifier = identifier.lower()
-        weight = weight.lower()
-        return identifier == "tapnext" or "tapnext" in identifier or "tapnext" in weight
+        return infer_model_family(identifier, weight) == "tapnext"
 
     @staticmethod
     def _is_dino_keypoint_model(identifier: str, weight: str) -> bool:
-        identifier = identifier.lower()
-        weight = weight.lower()
-        return (
-            identifier == "dinov3_keypoint_tracker" or weight == "dino_keypoint_tracker"
-        )
+        return infer_model_family(identifier, weight) == "dino_keypoint"
 
     @staticmethod
     def _is_dino_kpseg_tracker_model(identifier: str, weight: str) -> bool:
-        key = f"{identifier or ''} {weight or ''}".lower()
-        return (
-            identifier.lower() == "dino_kpseg_tracker"
-            or "dino_kpseg_tracker" in key
-            or "dinokpseg_tracker" in key
-        )
+        return infer_model_family(identifier, weight) == "dino_kpseg_tracker"
 
     @staticmethod
     def _is_dino_kpseg_model(identifier: str, weight: str) -> bool:
-        identifier = (identifier or "").lower()
-        weight = (weight or "").lower()
-        key = f"{identifier} {weight}"
-        if "dino_kpseg_tracker" in key or "dinokpseg_tracker" in key:
-            return False
-        return (
-            identifier == "dino_kpseg"
-            or "dino_kpseg" in key
-            or "dinokpseg" in key
-            or "kpseg" in key
-        )
+        return infer_model_family(identifier, weight) == "dino_kpseg"
 
     @staticmethod
     def _is_insid3_model(identifier: str, weight: str) -> bool:
-        key = f"{identifier or ''} {weight or ''}".lower()
-        return "insid3" in key
+        return infer_model_family(identifier, weight) == "insid3"
 
     @staticmethod
     def _is_body_part_seg_model(identifier: str, weight: str) -> bool:
-        key = f"{identifier or ''} {weight or ''}".lower()
-        if "cutie" in key:
-            return False
-        return ("body_part" in key) or ("body-part" in key)
+        return infer_model_family(identifier, weight) == "body_part_seg"
 
     @staticmethod
     def _is_ocr_model(identifier: str, weight: str) -> bool:
-        ident = str(identifier or "").strip().lower()
-        wt = str(weight or "").strip().lower()
-        if ident in {"ocria_nano_ocr", "ocria_nano_1", "ocria_nano_onnx", "ocr"}:
-            return True
-        return "ocria" in ident or "ocria" in wt
+        return infer_model_family(identifier, weight) == "ocr"
 
     @staticmethod
     def _is_yolo_model(identifier: str, weight: str) -> bool:
-        identifier = identifier.lower()
-        weight = weight.lower()
-        if "yolo" in identifier or "yolo" in weight:
-            return True
-
-        non_yolo_keywords = (
-            "sam",
-            "dinov",
-            "dino",
-            "cotracker",
-            "tapnext",
-            "cutie",
-            "efficientvit",
-            "mediapipe",
-            "maskrcnn",
-            "videomt",
-            "insid3",
-            "body_part",
-            "ocria",
-            "ocr",
-        )
-        if any(keyword in identifier for keyword in non_yolo_keywords):
-            return False
-        if any(keyword in weight for keyword in non_yolo_keywords):
-            return False
-
-        yolo_extensions = (".pt", ".pth", ".onnx", ".engine", ".mlpackage")
-        if weight.endswith(yolo_extensions):
-            return True
-
-        return False
+        return infer_model_family(identifier, weight) == "yolo"
 
     @staticmethod
     def _is_efficienttam_model(identifier: str, weight: str) -> bool:
         """Detect EfficientTAM models based on identifier/weight strings."""
-        key = f"{identifier or ''} {weight or ''}".lower()
-        return "efficienttam" in key
+        return infer_model_family(identifier, weight) == "efficienttam"
 
     @staticmethod
     def _is_mediapipe_model(identifier: str, weight: str) -> bool:
         """Detect MediaPipe models based on identifier/weight strings."""
-        key = f"{identifier or ''} {weight or ''}".lower()
-        return "mediapipe" in key
+        return infer_model_family(identifier, weight) == "mediapipe"

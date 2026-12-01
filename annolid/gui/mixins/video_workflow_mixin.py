@@ -87,6 +87,32 @@ class VideoWorkflowMixin:
         self.stepSizeWidget.setEnabled(True)
 
         if video_filename:
+            is_pdf_document = Path(video_filename).suffix.lower() == ".pdf"
+            if is_pdf_document:
+                try:
+                    import importlib.util
+
+                    if importlib.util.find_spec("fitz") is None:
+                        from annolid.gui.runtime_installer import ensure_gui_capability
+
+                        if not ensure_gui_capability(
+                            self, "pdf", feature_title="Open PDF on Canvas"
+                        ):
+                            return
+                except Exception:
+                    pass
+                close_non_canvas = getattr(self, "_close_active_non_canvas_view", None)
+                if callable(close_non_canvas):
+                    try:
+                        close_non_canvas()
+                    except Exception:
+                        pass
+                set_view = getattr(self, "_set_active_view", None)
+                if callable(set_view):
+                    try:
+                        set_view("canvas")
+                    except Exception:
+                        pass
             if getattr(self, "isPlaying", False):
                 stop_playing = getattr(self, "stopPlaying", None)
                 if callable(stop_playing):
@@ -124,7 +150,7 @@ class VideoWorkflowMixin:
                 QtWidgets.QMessageBox.about(
                     self,
                     "Not a valid media file",
-                    "Please check and open a valid video or TIFF stack file.",
+                    "Please check and open a valid video, PDF, or TIFF stack file.",
                 )
                 if getattr(self, "frame_loader", None) is not None:
                     self.frame_loader.video_loader = None
@@ -193,7 +219,16 @@ class VideoWorkflowMixin:
                         )
                     except Exception:
                         pass
-            self._configure_audio_for_video(self.video_file, self.fps, eager=False)
+            if is_pdf_document:
+                # PDFs should step page-by-page (step=1) by default rather than
+                # skipping pages with video-oriented frame strides.
+                self.step_size = 1
+                try:
+                    self.stepSizeWidget.set_value(1)
+                except Exception:
+                    pass
+            else:
+                self._configure_audio_for_video(self.video_file, self.fps, eager=False)
             _log_step("ui_timeline_caption_audio")
             clear_media_controls = getattr(
                 self, "_clear_status_bar_media_controls", None
@@ -652,6 +687,8 @@ class VideoWorkflowMixin:
     @staticmethod
     def _create_video_loader(video_filename: str):
         suffix_lower = Path(video_filename).suffix.lower()
+        if suffix_lower == ".pdf":
+            return videos.PdfPageStackVideo(video_filename)
         if suffix_lower in {".tif", ".tiff"} or video_filename.lower().endswith(
             (".ome.tif", ".ome.tiff")
         ):

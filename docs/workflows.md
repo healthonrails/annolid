@@ -18,6 +18,7 @@ This page summarizes the main workflows supported by Annolid today. Start with t
 | Generate kinematics, IRR, cohort stats, or HTML5/SVG reports | [Reporting, Statistics & Analysis Studio](reporting_and_statistics.md) |
 | Repair identity switches after tracking | [Identity Repair Workflow](#identity-repair-workflow) |
 | Use Annolid Bot or external tools | [Annolid Bot Workflow](#2-annolid-bot-workflow) |
+| Run local CPU OCR on videos, multi-page PDFs, or images (Cutie-style `Pred` + LayoutNet tables) | [Local OCR (`OCRia-nano-1`)](ocr_ocria_nano.md) and [OCR Tutorial](tutorials/ocr_video_pdf_tutorial.md) |
 | Estimate depth or build 3D outputs | [Depth Workflow](#5-depth-workflow) and [Optional 3D Workflows](#6-optional-3d-workflows) |
 
 ## 1. Standard GUI Video Workflow

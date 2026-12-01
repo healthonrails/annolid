@@ -199,7 +199,13 @@ def deserialize_shape_record(raw: Mapping[str, Any]) -> Dict[str, Any]:
     )
     visible = True if raw.get("visible") is None else bool(raw.get("visible"))
     locked = bool(raw.get("locked", False)) or bool(raw.get("overlay_locked", False))
-    other_data = {k: v for k, v in raw.items() if k not in CANONICAL_SHAPE_KEYS}
+    other_data: Dict[str, Any] = {}
+    nested_other = raw.get("other_data")
+    if isinstance(nested_other, Mapping):
+        other_data.update(nested_other)
+    for k, v in raw.items():
+        if k not in CANONICAL_SHAPE_KEYS and k != "other_data":
+            other_data[k] = v
 
     return {
         "label": raw["label"],

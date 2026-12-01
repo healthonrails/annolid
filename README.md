@@ -209,6 +209,7 @@ See the [labeling guide](docs/labeling_guide.md) (what to label, shape choices, 
 | SAM3 segmentation and tracking | [SAM3](docs/sam3.md) |
 | Large TIFFs and atlas overlays | [Large Image Guide](docs/large_image_guide.md), [Atlas Overlay Workflow](docs/atlas_overlay_workflow.md) |
 | Video depth estimation | [Video Depth Anything](docs/video_depth_anything.md) |
+| Local CPU OCR (videos, PDFs & images) | [OCRia-nano-1 Guide](docs/ocr_ocria_nano.md), [OCR Tutorial](docs/tutorials/ocr_video_pdf_tutorial.md) |
 | Annolid Bot and external tools | [Agent and Automation](docs/agent_and_automation.md), [MCP](docs/mcp.md) |
 
 Browse the [tutorial index](docs/tutorials.md) for notebooks and additional examples, or watch the [Annolid video playlist](https://www.youtube.com/playlist?list=PLYp4D9Y-8_dRXPOtfGu48W5ENtfKn-Owc).

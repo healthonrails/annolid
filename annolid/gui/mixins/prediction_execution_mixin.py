@@ -11,13 +11,23 @@ import cv2
 from qtpy import QtCore, QtWidgets
 
 from annolid.features.dino_models import resolve_dino_model_from_runtime
-from annolid.gui.models_registry import PATCH_SIMILARITY_DEFAULT_MODEL
+from annolid.gui.models_registry import (
+    PATCH_SIMILARITY_DEFAULT_MODEL,
+    infer_model_family,
+)
+from annolid.gui.prediction_adapters import (
+    OcriaPredictionAdapter,
+    PredictionContext,
+    PredictionPlan,
+    resolve_prediction_adapter,
+)
 from annolid.gui.qt_threads import (
     DEFAULT_WORKER_THREAD_STACK_SIZE,
     configure_worker_thread_stack,
 )
 from annolid.gui.workers import FlexibleWorker
 from annolid.infrastructure import AnnotationStore
+from annolid.infrastructure.persistence import atomic_write_json
 from annolid.infrastructure.filesystem import (
     find_manual_labeled_json_files,
     get_frame_number_from_json,
@@ -289,7 +299,7 @@ class PredictionExecutionMixin:
         if should_write_json:
             try:
                 store = AnnotationStore.for_frame_path(json_path)
-                record = store.get_frame(frame_idx)
+                record = store.get_frame_fast(frame_idx)
             except Exception:
                 record = None
             if not record:
@@ -313,9 +323,7 @@ class PredictionExecutionMixin:
             for key, value in (record.get("otherData") or {}).items():
                 payload[key] = value
             try:
-                json_path.parent.mkdir(parents=True, exist_ok=True)
-                with json_path.open("w", encoding="utf-8") as fh:
-                    json.dump(payload, fh, separators=(",", ":"))
+                atomic_write_json(json_path, payload, separators=(",", ":"))
             except Exception as exc:
                 logger.warning("Failed to write seed JSON %s: %s", json_path, exc)
                 return False
@@ -495,48 +503,15 @@ class PredictionExecutionMixin:
         self, text_prompt: str = ""
     ) -> tuple[int, int, int, int] | None:
         """Resolve an optional OCR crop ROI from an ``ocr_roi`` shape or ``x1,y1,x2,y2`` prompt."""
-        canvas_shapes = getattr(getattr(self, "canvas", None), "shapes", None) or []
-        for shp in canvas_shapes:
-            lbl = str(getattr(shp, "label", "") or "").strip().lower()
-            if lbl not in {"ocr_roi", "ocr roi", "ocr-roi"}:
-                continue
-            pts = getattr(shp, "points", None) or []
-            if len(pts) < 2:
-                continue
-            xs = [float(p.x()) for p in pts]
-            ys = [float(p.y()) for p in pts]
-            x1, y1 = max(0, int(round(min(xs)))), max(0, int(round(min(ys))))
-            x2, y2 = int(round(max(xs))), int(round(max(ys)))
-            if x2 > x1 and y2 > y1:
-                return (x1, y1, x2, y2)
-        raw = str(text_prompt or "").strip()
-        if raw:
-            from annolid.domain.ocr import parse_roi
-
-            try:
-                return parse_roi(raw)
-            except ValueError:
-                return None
-        return None
+        return OcriaPredictionAdapter.extract_roi_from_canvas(self, text_prompt)
 
     def _ensure_ocr_runtime_for_prediction(self) -> bool:
-        from annolid.services.ocr_service import ocr_status
-
-        info = ocr_status()
-        ort_ok = bool(info["runtimes"]["onnxruntime"]["available"])
-        lp_ok = bool(info["runtimes"]["liteparse"]["available"])
-        if ort_ok or lp_ok:
-            return True
-        from annolid.gui.runtime_installer import ensure_gui_capability
-
-        return bool(
-            ensure_gui_capability(self, "ocr", feature_title="OCRia-nano-1 OCR")
-        )
+        return OcriaPredictionAdapter.ensure_ocr_runtime(self)
 
     def _apply_ocr_page_to_canvas(self, page: object) -> int:
         """Load recognized OCR shapes onto the active canvas (preserving non-OCR shapes)."""
         from annolid.domain.ocr import lines_to_labelme_shapes
-        from annolid.gui.shape import Shape
+        from annolid.gui.prediction_adapters import _apply_shape_dicts_to_canvas
 
         lines = getattr(page, "lines", None) or ()
         shape_dicts = lines_to_labelme_shapes(
@@ -545,112 +520,167 @@ class PredictionExecutionMixin:
             label_prefix="ocr_text",
             shape_type="polygon",
         )
-        canvas = getattr(self, "canvas", None)
-        if canvas is None:
-            return 0
-
-        new_shapes = []
-        for sd in shape_dicts:
-            shp = Shape(
-                label=str(sd.get("label") or "ocr_text"),
-                shape_type=str(sd.get("shape_type") or "polygon"),
-                flags=dict(sd.get("flags") or {"ocr": True}),
-                group_id=sd.get("group_id"),
-                description=str(sd.get("description") or ""),
-            )
-            shp.points = [
-                QtCore.QPointF(float(pt[0]), float(pt[1]))
-                for pt in (sd.get("points") or [])
-            ]
-            other_meta = {
-                k: v
-                for k, v in sd.items()
-                if k
-                not in {
-                    "label",
-                    "points",
-                    "shape_type",
-                    "flags",
-                    "group_id",
-                    "description",
-                    "visible",
-                }
-            }
-            if other_meta:
-                shp.other_data = other_meta
-            if hasattr(shp, "close"):
-                shp.close()
-            new_shapes.append(shp)
-
-        preserved = [
-            s.copy()
-            for s in (getattr(canvas, "shapes", None) or [])
-            if not (
+        return _apply_shape_dicts_to_canvas(
+            self,
+            shape_dicts,
+            replace_predicate=lambda s: (
                 bool((getattr(s, "flags", None) or {}).get("ocr"))
                 or bool((getattr(s, "other_data", None) or {}).get("ocr_model"))
-            )
-        ]
-        self.loadShapes(preserved + new_shapes, replace=True)
-        if new_shapes:
-            self.setDirty()
-        return len(new_shapes)
+            ),
+        )
 
-    def _predict_single_image_ocr(self, text_prompt: str = "") -> None:
-        """Run OCRia-nano-1 on the currently displayed standalone image when clicking Pred."""
-        if not self._ensure_ocr_runtime_for_prediction():
-            return
-        from annolid.domain.ocr import OCROptions
-        from annolid.services.ocr_service import ocr_image
-        from annolid.utils.qt2cv import convert_qt_image_to_rgb_cv_image
+    def _build_prediction_context(
+        self,
+        *,
+        model_config,
+        model_identifier: str,
+        model_weight: str,
+        text_prompt: str,
+        to_frame: int = 60,
+    ) -> PredictionContext:
+        forced_start = getattr(self, "_prediction_forced_start_frame", None)
+        forced_end = getattr(self, "_prediction_forced_end_frame", None)
+        try:
+            forced_start_int = int(forced_start) if forced_start is not None else None
+        except Exception:
+            forced_start_int = None
+        try:
+            forced_end_int = int(forced_end) if forced_end is not None else None
+        except Exception:
+            forced_end_int = None
+        results_folder_raw = getattr(self, "video_results_folder", None)
+        results_folder = (
+            Path(results_folder_raw).expanduser() if results_folder_raw else None
+        )
+        video_file = str(self.video_file) if getattr(self, "video_file", None) else None
+        pdf_file: str | None = None
+        frame_number = max(0, int(getattr(self, "frame_number", 0) or 0))
+        num_frames = max(0, int(getattr(self, "num_frames", 0) or 0))
+        if video_file and Path(video_file).suffix.lower() == ".pdf":
+            pdf_file = video_file
+        elif not video_file:
+            pdf_mgr = getattr(self, "pdf_manager", None)
+            get_pdf_state = getattr(pdf_mgr, "get_pdf_state", None)
+            if callable(get_pdf_state):
+                try:
+                    pdf_state = get_pdf_state() or {}
+                    if bool(pdf_state.get("has_pdf")) and pdf_state.get("path"):
+                        pdf_file = str(pdf_state["path"]).strip() or None
+                        if pdf_file:
+                            cur_page = int(pdf_state.get("current_page") or 1)
+                            tot_pages = int(pdf_state.get("total_pages") or 0)
+                            frame_number = max(0, cur_page - 1)
+                            if tot_pages > 0:
+                                num_frames = tot_pages
+                except Exception:
+                    pdf_file = None
 
-        img_src = None
-        if getattr(self, "image", None) is not None and not self.image.isNull():
-            img_src = convert_qt_image_to_rgb_cv_image(self.image).copy()
-        elif getattr(self, "filename", None):
-            img_src = str(self.filename)
-        if img_src is None:
-            QtWidgets.QMessageBox.information(
-                self,
-                self.tr("No Active Image"),
-                self.tr("Open an image or video before running OCRia-nano-1."),
-            )
-            return
+        return PredictionContext(
+            window=self,
+            model_config=model_config,
+            model_identifier=str(model_identifier or ""),
+            model_weight=str(model_weight or ""),
+            model_family=infer_model_family(
+                model_identifier, model_weight, config=model_config
+            ),
+            text_prompt=str(text_prompt or ""),
+            video_file=video_file,
+            pdf_file=pdf_file,
+            video_results_folder=results_folder,
+            frame_number=frame_number,
+            num_frames=num_frames,
+            step_size=int(getattr(self, "step_size", 1) or 1),
+            forced_start_frame=forced_start_int,
+            forced_end_frame=forced_end_int,
+            persist_json=bool(
+                getattr(
+                    getattr(self, "tracker_runtime_config", None),
+                    "persist_labelme_json",
+                    False,
+                )
+            ),
+            to_frame=int(to_frame),
+        )
 
-        roi = self._extract_ocr_roi_from_canvas(text_prompt)
-        opts = OCROptions(roi=roi, auto_download=True)
-        source_path = str(getattr(self, "filename", "") or "") or None
-        self._active_prediction_is_ocr = True
-        self._active_prediction_is_single_image_ocr = True
-
+    def _launch_prediction_worker(
+        self,
+        worker: FlexibleWorker,
+        *,
+        watch_start_frame: int | None = None,
+        is_video: bool = True,
+        use_annotation_store_session: bool = True,
+        connect_tracking_signals: bool = True,
+    ) -> bool:
+        """Start ``worker`` on a dedicated QThread with unified signal & cleanup wiring."""
         if getattr(self, "seg_pred_thread", None) is not None:
             try:
                 if self.seg_pred_thread.isRunning():
+                    logger.warning(
+                        "Prediction thread already running; stop it before starting a new run."
+                    )
                     self.stop_prediction()
-                    return
+                    return False
             except RuntimeError:
                 self.seg_pred_thread = None
+
+        old_thread = getattr(self, "seg_pred_thread", None)
+        if isinstance(old_thread, QtCore.QThread):
+            try:
+                if not old_thread.isRunning():
+                    old_thread.deleteLater()
+            except RuntimeError:
+                pass
 
         self.seg_pred_thread = configure_worker_thread_stack(
             QtCore.QThread(), _PREDICTION_THREAD_STACK_SIZE
         )
-        self.pred_worker = FlexibleWorker(
-            task_function=ocr_image,
-            source=img_src,
-            options=opts,
-            source_type="image",
-            source_path=source_path,
-        )
+        self.pred_worker = worker
+
+        if is_video and getattr(self, "video_results_folder", None):
+            if use_annotation_store_session and hasattr(
+                worker, "set_annotation_store_session_dir"
+            ):
+                worker.set_annotation_store_session_dir(self.video_results_folder)
+            if watch_start_frame is not None:
+                try:
+                    self._setup_prediction_folder_watcher(
+                        str(self.video_results_folder),
+                        start_frame=int(watch_start_frame),
+                    )
+                except Exception:
+                    logger.debug(
+                        "Failed to start prediction progress watcher.", exc_info=True
+                    )
+
+        if is_video:
+            # Forced restart is a one-shot hint set by prediction cleanup actions.
+            self._prediction_forced_start_frame = None
+            self._prediction_forced_end_frame = None
+            if watch_start_frame is not None:
+                logger.info("Prediction started from frame: %s", int(watch_start_frame))
+
         self.stepSizeWidget.predict_button.setText("Stop")
         self.stepSizeWidget.predict_button.setStyleSheet(
             "background-color: red; color: white;"
         )
         self.stop_prediction_flag = True
+
         anchor_pair = (self.seg_pred_thread, self.pred_worker)
         _ANCHORED_PREDICTION_WORKERS.add(anchor_pair)
         self.pred_worker.moveToThread(self.seg_pred_thread)
         self.seg_pred_thread.started.connect(
             self.pred_worker.run, QtCore.Qt.QueuedConnection
         )
+        if connect_tracking_signals:
+            self.pred_worker.result_signal.connect(
+                self.lost_tracking_instance, QtCore.Qt.QueuedConnection
+            )
+            self.pred_worker.preview_signal.connect(
+                self._handle_prediction_preview, QtCore.Qt.QueuedConnection
+            )
+            self.pred_worker.progress_signal.connect(
+                self._update_progress_bar, QtCore.Qt.QueuedConnection
+            )
         self.pred_worker.finished_signal.connect(
             self.predict_is_ready, QtCore.Qt.QueuedConnection
         )
@@ -674,18 +704,86 @@ class PredictionExecutionMixin:
             self.seg_pred_thread.start()
         except Exception:
             _ANCHORED_PREDICTION_WORKERS.discard(anchor_pair)
+            self._active_prediction_adapter_run = None
+            if is_video:
+                try:
+                    self._finalize_prediction_progress("Prediction failed to start.")
+                except Exception:
+                    pass
+            self.reset_predict_button()
+            self.stop_prediction_flag = False
             raise
+        return True
+
+    def _execute_prediction_plan(
+        self,
+        adapter,
+        ctx: PredictionContext,
+        plan: PredictionPlan,
+    ) -> bool:
+        """Launch a :class:`PredictionPlan` produced by a registered model adapter."""
+        if plan.processor is not None:
+            self.video_processor = plan.processor
+        self._prediction_auto_continue_to_end = bool(plan.auto_continue_to_end)
+        self._prediction_target_end_frame = plan.target_end_frame
+        self._prediction_run_start_frame = plan.run_start_frame
+        worker = FlexibleWorker(task_function=plan.task_function, **plan.task_kwargs)
+        if plan.bind_pred_worker and plan.processor is not None:
+            set_worker = getattr(plan.processor, "set_pred_worker", None)
+            if callable(set_worker):
+                set_worker(worker)
+            if "pred_worker" in worker._kwargs:
+                worker._kwargs["pred_worker"] = worker
+
+        self._active_prediction_adapter_run = (adapter, ctx, plan)
+        started = self._launch_prediction_worker(
+            worker,
+            watch_start_frame=plan.watch_start_frame,
+            is_video=plan.is_video,
+            use_annotation_store_session=plan.use_annotation_store_session,
+            connect_tracking_signals=plan.connect_tracking_signals,
+        )
+        if not started:
+            self._active_prediction_adapter_run = None
+        return started
+
+    def _predict_single_image_ocr(self, text_prompt: str = "") -> None:
+        """Run OCRia-nano-1 on the currently displayed standalone image when clicking Pred."""
+        model_config, model_identifier, model_weight = self._resolve_model_identity()
+        ctx = self._build_prediction_context(
+            model_config=model_config,
+            model_identifier=model_identifier or "ocria_nano_ocr",
+            model_weight=model_weight or "OCRIA_NANO_ONNX",
+            text_prompt=text_prompt,
+        )
+        adapter = OcriaPredictionAdapter()
+        if not adapter.ensure_ready(ctx):
+            return
+        plan = adapter.build_image_plan(ctx)
+        if plan is None:
+            return
+        self._execute_prediction_plan(adapter, ctx, plan)
+
+    def _auto_save_dirty_canvas_before_prediction(self) -> None:
+        if (
+            bool(getattr(self, "dirty", False))
+            and len(getattr(getattr(self, "canvas", None), "shapes", None) or []) > 0
+            and callable(getattr(self, "saveFile", None))
+        ):
+            try:
+                self.saveFile()
+            except Exception:
+                logger.warning(
+                    "Failed to auto-save dirty canvas annotations before prediction.",
+                    exc_info=True,
+                )
 
     def predict_from_next_frame(self, to_frame=60):
         model_config, model_identifier, model_weight = self._resolve_model_identity()
-        _ = model_config
         model_name = model_identifier or model_weight
         text_prompt = self._current_text_prompt()
         self._active_prediction_model_name = str(model_name or "")
-        self._active_prediction_is_ocr = bool(
-            self._is_ocr_model(model_name, model_weight)
-        )
-        self._active_prediction_is_single_image_ocr = False
+        self._active_prediction_adapter_run = None
         self._skip_tracking_csv_overwrite_for_keypoint_round = bool(
             self._is_dino_keypoint_model(model_name, model_weight)
             or self._is_dino_kpseg_model(model_name, model_weight)
@@ -693,9 +791,50 @@ class PredictionExecutionMixin:
         if self.pred_worker and self.stop_prediction_flag:
             self.stop_prediction()
             return
-        elif len(self.canvas.shapes) <= 0 and not (
-            self._is_ocr_model(model_name, model_weight)
-            or self._is_yolo_model(model_name, model_weight)
+
+        ctx = self._build_prediction_context(
+            model_config=model_config,
+            model_identifier=model_name,
+            model_weight=model_weight,
+            text_prompt=text_prompt,
+            to_frame=int(to_frame),
+        )
+        adapter = resolve_prediction_adapter(ctx)
+        if adapter is not None:
+            if len(self.canvas.shapes) <= 0 and adapter.requires_seed_shapes(ctx):
+                QtWidgets.QMessageBox.about(
+                    self, "No Shapes or Labeled Frames", "Please label this frame"
+                )
+                return
+            if not self.video_file:
+                if not adapter.supports_single_image(ctx):
+                    return
+                if not adapter.ensure_ready(ctx):
+                    return
+                plan = adapter.build_image_plan(ctx)
+                if plan is None:
+                    return
+                self._prediction_stop_requested = False
+                self._execute_prediction_plan(adapter, ctx, plan)
+                return
+            if not adapter.supports_video(ctx):
+                return
+            self._auto_save_dirty_canvas_before_prediction()
+            self._prediction_stop_requested = False
+            self._prediction_auto_continue_to_end = False
+            self._prediction_target_end_frame = None
+            self._prediction_chunk_to_frame = int(to_frame)
+            self._prediction_run_start_frame = None
+            if not adapter.ensure_ready(ctx):
+                return
+            plan = adapter.build_video_plan(ctx)
+            if plan is None:
+                return
+            self._execute_prediction_plan(adapter, ctx, plan)
+            return
+
+        if len(self.canvas.shapes) <= 0 and not (
+            self._is_yolo_model(model_name, model_weight)
             or self._is_dino_kpseg_tracker_model(model_name, model_weight)
             or self._is_dino_kpseg_model(model_name, model_weight)
             or (
@@ -703,69 +842,22 @@ class PredictionExecutionMixin:
                 and self.sam3_manager.is_sam3_model(model_name, model_weight)
                 and text_prompt
             )
+            or (model_config is not None and not model_config.requires_seed_shapes)
         ):
             QtWidgets.QMessageBox.about(
                 self, "No Shapes or Labeled Frames", "Please label this frame"
             )
             return
 
-        if not self.video_file and self._is_ocr_model(model_name, model_weight):
-            self._predict_single_image_ocr(text_prompt=text_prompt)
-            return
-
         if self.video_file:
-            if (
-                bool(getattr(self, "dirty", False))
-                and len(getattr(getattr(self, "canvas", None), "shapes", None) or [])
-                > 0
-                and callable(getattr(self, "saveFile", None))
-            ):
-                try:
-                    self.saveFile()
-                except Exception:
-                    logger.warning(
-                        "Failed to auto-save dirty canvas annotations before prediction.",
-                        exc_info=True,
-                    )
+            self._auto_save_dirty_canvas_before_prediction()
             self._prediction_stop_requested = False
             self._prediction_auto_continue_to_end = False
             self._prediction_target_end_frame = None
             self._prediction_chunk_to_frame = int(to_frame)
             self._prediction_run_start_frame = None
 
-            if self._is_ocr_model(model_name, model_weight):
-                if not self._ensure_ocr_runtime_for_prediction():
-                    return
-                from annolid.services.ocr_service import OcriaVideoProcessor
-
-                results_dir = (
-                    Path(self.video_results_folder)
-                    if getattr(self, "video_results_folder", None)
-                    else Path(self.video_file).with_suffix("")
-                )
-                results_dir.mkdir(parents=True, exist_ok=True)
-                self.video_results_folder = results_dir
-                ocr_roi = self._extract_ocr_roi_from_canvas(text_prompt)
-                if ocr_roi is not None:
-                    logger.info(
-                        "Using OCR ROI %s for video '%s'.",
-                        ocr_roi,
-                        self.video_file,
-                    )
-                self.video_processor = OcriaVideoProcessor(
-                    video_path=self.video_file,
-                    results_folder=results_dir,
-                    roi=ocr_roi,
-                    persist_json=bool(
-                        getattr(
-                            getattr(self, "tracker_runtime_config", None),
-                            "persist_labelme_json",
-                            False,
-                        )
-                    ),
-                    replace_existing_ocr=True,
-                )
-            elif self._is_dino_kpseg_tracker_model(model_name, model_weight):
+            if self._is_dino_kpseg_tracker_model(model_name, model_weight):
                 from annolid.tracking.dino_kpseg_tracker import DinoKPSEGVideoProcessor
 
                 resolved = self._resolve_dino_kpseg_weight(model_weight)
@@ -1167,17 +1259,6 @@ class PredictionExecutionMixin:
                 except RuntimeError:
                     self.seg_pred_thread = None
 
-            old_thread = getattr(self, "seg_pred_thread", None)
-            if isinstance(old_thread, QtCore.QThread):
-                try:
-                    if not old_thread.isRunning():
-                        old_thread.deleteLater()
-                except RuntimeError:
-                    pass
-
-            self.seg_pred_thread = configure_worker_thread_stack(
-                QtCore.QThread(), _PREDICTION_THREAD_STACK_SIZE
-            )
             has_occlusion = self.stepSizeWidget.occclusion_checkbox.isChecked()
             inference_step = 1
             inference_start_frame = max(0, int(self.frame_number or 0) + 1)
@@ -1205,17 +1286,7 @@ class PredictionExecutionMixin:
                 or self._is_dino_kpseg_tracker_model(model_name, model_weight)
                 or self._is_dino_keypoint_model(model_name, model_weight)
             )
-            if self._is_ocr_model(model_name, model_weight):
-                # OCRia-nano-1 is zero-shot and overlays cleanly atop any existing
-                # manual or Cutie tracking annotations starting from the current frame.
-                if self.video_results_folder:
-                    try:
-                        self._scan_prediction_folder(str(self.video_results_folder))
-                    except Exception:
-                        pass
-                if not has_forced_start:
-                    inference_start_frame = max(0, int(self.frame_number or 0))
-            elif self.video_results_folder and not has_forced_start:
+            if self.video_results_folder and not has_forced_start:
                 try:
                     results_folder = Path(self.video_results_folder)
                     max_valid_frame = (
@@ -1388,33 +1459,7 @@ class PredictionExecutionMixin:
             else:
                 self._prediction_target_end_frame = int(end_frame)
             watch_start_frame = int(self.frame_number or 0)
-            if self._is_ocr_model(model_name, model_weight):
-                ocr_step = max(1, int(self.step_size or 1))
-                last_frame = max(0, int(self.num_frames or 1) - 1)
-                end_frame = (
-                    min(max(0, int(forced_end_frame)), last_frame)
-                    if has_forced_end and forced_end_frame is not None
-                    else last_frame
-                )
-                last_sampled = (
-                    int(inference_start_frame)
-                    + (max(0, int(end_frame) - int(inference_start_frame)) // ocr_step)
-                    * ocr_step
-                )
-                self._prediction_auto_continue_to_end = False
-                self._prediction_target_end_frame = int(last_sampled)
-                self._prediction_run_start_frame = int(inference_start_frame)
-                self.pred_worker = FlexibleWorker(
-                    task_function=self.video_processor.process_video_frames,
-                    start_frame=int(inference_start_frame),
-                    end_frame=int(end_frame),
-                    step=int(ocr_step),
-                    pred_worker=None,
-                )
-                self.video_processor.set_pred_worker(self.pred_worker)
-                self.pred_worker._kwargs["pred_worker"] = self.pred_worker
-                watch_start_frame = int(inference_start_frame)
-            elif self._is_dino_kpseg_tracker_model(model_name, model_weight):
+            if self._is_dino_kpseg_tracker_model(model_name, model_weight):
                 end_frame = self.num_frames - 1
                 self.pred_worker = FlexibleWorker(
                     task_function=self.video_processor.process_video,
@@ -1544,68 +1589,13 @@ class PredictionExecutionMixin:
                 self.video_processor.set_pred_worker(self.pred_worker)
                 watch_start_frame = int(inference_start_frame)
 
-            if self.video_results_folder:
-                if hasattr(self.pred_worker, "set_annotation_store_session_dir"):
-                    self.pred_worker.set_annotation_store_session_dir(
-                        self.video_results_folder
-                    )
-                try:
-                    self._setup_prediction_folder_watcher(
-                        str(self.video_results_folder),
-                        start_frame=int(watch_start_frame),
-                    )
-                except Exception:
-                    logger.debug(
-                        "Failed to start prediction progress watcher.", exc_info=True
-                    )
-            # Forced restart is a one-shot hint set by prediction cleanup actions.
-            self._prediction_forced_start_frame = None
-            self._prediction_forced_end_frame = None
-            logger.info("Prediction started from frame: %s", int(watch_start_frame))
-            self.stepSizeWidget.predict_button.setText("Stop")
-            self.stepSizeWidget.predict_button.setStyleSheet(
-                "background-color: red; color: white;"
+            self._launch_prediction_worker(
+                self.pred_worker,
+                watch_start_frame=int(watch_start_frame),
+                is_video=True,
+                use_annotation_store_session=True,
+                connect_tracking_signals=True,
             )
-            self.stop_prediction_flag = True
-            anchor_pair = (self.seg_pred_thread, self.pred_worker)
-            _ANCHORED_PREDICTION_WORKERS.add(anchor_pair)
-            self.pred_worker.moveToThread(self.seg_pred_thread)
-            self.seg_pred_thread.started.connect(
-                self.pred_worker.run, QtCore.Qt.QueuedConnection
-            )
-            self.pred_worker.result_signal.connect(
-                self.lost_tracking_instance, QtCore.Qt.QueuedConnection
-            )
-            self.pred_worker.preview_signal.connect(
-                self._handle_prediction_preview, QtCore.Qt.QueuedConnection
-            )
-            self.pred_worker.progress_signal.connect(
-                self._update_progress_bar, QtCore.Qt.QueuedConnection
-            )
-            self.pred_worker.finished_signal.connect(
-                self.predict_is_ready, QtCore.Qt.QueuedConnection
-            )
-            self.pred_worker.finished_signal.connect(
-                self.seg_pred_thread.quit, QtCore.Qt.QueuedConnection
-            )
-            self.pred_worker.finished_signal.connect(
-                self.pred_worker.deleteLater, QtCore.Qt.QueuedConnection
-            )
-            self.seg_pred_thread.finished.connect(
-                lambda pair=anchor_pair: _ANCHORED_PREDICTION_WORKERS.discard(pair),
-                QtCore.Qt.QueuedConnection,
-            )
-            self.seg_pred_thread.finished.connect(
-                self._cleanup_prediction_worker, QtCore.Qt.QueuedConnection
-            )
-            self.seg_pred_thread.finished.connect(
-                self.seg_pred_thread.deleteLater, QtCore.Qt.QueuedConnection
-            )
-            try:
-                self.seg_pred_thread.start()
-            except Exception:
-                _ANCHORED_PREDICTION_WORKERS.discard(anchor_pair)
-                raise
 
     def lost_tracking_instance(self, message):
         if message is None:
@@ -1681,10 +1671,8 @@ class PredictionExecutionMixin:
     def predict_is_ready(self, message):
         pending_restart_frame = getattr(self, "_pending_prediction_restart_frame", None)
         pending_pause_frame = getattr(self, "_pending_prediction_pause_frame", None)
-        is_ocr_run = bool(getattr(self, "_active_prediction_is_ocr", False))
-        is_single_image_ocr = bool(
-            getattr(self, "_active_prediction_is_single_image_ocr", False)
-        )
+        active_adapter_run = getattr(self, "_active_prediction_adapter_run", None)
+        self._active_prediction_adapter_run = None
         queue_point_tracker_restart = False
         self.stepSizeWidget.predict_button.setText("Pred")
         self.stepSizeWidget.predict_button.setStyleSheet(
@@ -1692,33 +1680,22 @@ class PredictionExecutionMixin:
         )
         self.stepSizeWidget.predict_button.setEnabled(True)
         self.stop_prediction_flag = False
-        self._active_prediction_is_ocr = False
-        self._active_prediction_is_single_image_ocr = False
         try:
             if isinstance(message, Exception):
                 logger.exception("Prediction worker failed", exc_info=message)
-                if is_ocr_run and not is_single_image_ocr:
-                    self._finalize_prediction_progress("OCR prediction failed.")
+                if active_adapter_run is not None:
+                    _, _, active_plan = active_adapter_run
+                    if active_plan.is_video:
+                        self._finalize_prediction_progress(active_plan.failure_message)
+                else:
+                    self._finalize_prediction_progress("Prediction failed.")
                 QtWidgets.QMessageBox.warning(
                     self,
                     "Prediction failed",
                     f"Prediction failed with error:\n{message}",
                 )
-                return
-
-            if is_single_image_ocr:
-                if message is not None and not (
-                    isinstance(message, str) and message.startswith("Stopped")
-                ):
-                    added = self._apply_ocr_page_to_canvas(message)
-                    bar = self.statusBar() if hasattr(self, "statusBar") else None
-                    if bar is not None:
-                        bar.showMessage(
-                            self.tr("OCRia-nano-1 added %d text box(es).") % added,
-                            5000,
-                        )
-                self.reset_predict_button()
                 self._prediction_stop_requested = False
+                self._skip_tracking_csv_overwrite_for_keypoint_round = False
                 return
 
             message_text = ""
@@ -1738,59 +1715,78 @@ class PredictionExecutionMixin:
             ):
                 stop_from_message = True
 
-            if is_ocr_run:
-                clear_caches = getattr(self, "_clear_frame_annotation_caches", None)
-                if callable(clear_caches):
-                    try:
-                        clear_caches()
-                    except Exception:
-                        logger.debug(
-                            "Failed to clear frame annotation caches after OCR.",
-                            exc_info=True,
-                        )
-                self.reset_predict_button()
-                self._finalize_prediction_progress("OCR prediction worker finished.")
-                reload_frame = getattr(self, "frame_number", None)
-                if reload_frame is None:
-                    reload_frame = getattr(self, "_prediction_run_start_frame", 0) or 0
+            if active_adapter_run is not None:
+                active_adapter, active_ctx, active_plan = active_adapter_run
+                was_stopped = bool(
+                    getattr(self, "_prediction_stop_requested", False)
+                    or stop_from_message
+                )
                 try:
-                    self._show_frame_on_canvas(max(0, int(reload_frame)))
-                except Exception:
-                    logger.debug(
-                        "Failed to reload current frame onto canvas after OCR.",
-                        exc_info=True,
-                    )
-                if not (self._prediction_stop_requested or stop_from_message):
-                    proc = getattr(self, "video_processor", None)
-                    outputs = dict(getattr(proc, "last_output_paths", None) or {})
-                    frames_done = int(getattr(proc, "last_frames_processed", 0) or 0)
-                    lines_done = int(getattr(proc, "last_total_lines", 0) or 0)
-                    summary_lines = [
-                        f"Processed {frames_done} frame(s), detected {lines_done} text line(s).",
-                        "Per-frame OCR annotations are loaded automatically on the video canvas.",
-                    ]
-                    for label, key in (
-                        ("Annotations", "store"),
-                        ("OCR CSV", "csv"),
-                        ("Subtitles (SRT)", "srt"),
-                        ("Markdown", "markdown"),
-                    ):
-                        out_p = outputs.get(key)
-                        if out_p:
-                            summary_lines.append(f"{label}: {out_p}")
-                    bar = self.statusBar() if hasattr(self, "statusBar") else None
-                    if bar is not None:
-                        bar.showMessage(
-                            f"OCR complete: {frames_done} frame(s), {lines_done} line(s).",
-                            6000,
-                        )
-                    QtWidgets.QMessageBox.information(
-                        self,
-                        self.tr("OCR Complete"),
-                        "\n".join(summary_lines),
-                    )
-                self._prediction_stop_requested = False
-                self._skip_tracking_csv_overwrite_for_keypoint_round = False
+                    if active_plan.is_video:
+                        if active_plan.clear_caches_on_finish:
+                            clear_caches = getattr(
+                                self, "_clear_frame_annotation_caches", None
+                            )
+                            if callable(clear_caches):
+                                try:
+                                    clear_caches()
+                                except Exception:
+                                    logger.debug(
+                                        "Failed to clear frame annotation caches after prediction.",
+                                        exc_info=True,
+                                    )
+                        self.reset_predict_button()
+                        self._finalize_prediction_progress(active_plan.finalize_message)
+                        if active_plan.reload_canvas_on_finish:
+                            reload_frame = getattr(self, "frame_number", None)
+                            if reload_frame is None:
+                                reload_frame = (
+                                    getattr(self, "_prediction_run_start_frame", 0) or 0
+                                )
+                            try:
+                                self._show_frame_on_canvas(max(0, int(reload_frame)))
+                            except Exception:
+                                logger.debug(
+                                    "Failed to reload current frame onto canvas after prediction.",
+                                    exc_info=True,
+                                )
+                        try:
+                            active_adapter.on_completed(
+                                active_ctx,
+                                active_plan,
+                                message,
+                                stopped=was_stopped,
+                            )
+                        except Exception as callback_exc:
+                            logger.exception(
+                                "Prediction adapter on_completed hook failed."
+                            )
+                            QtWidgets.QMessageBox.warning(
+                                self,
+                                "Prediction post-processing failed",
+                                f"Prediction completed, but post-processing failed:\n{callback_exc}",
+                            )
+                    else:
+                        try:
+                            active_adapter.on_completed(
+                                active_ctx,
+                                active_plan,
+                                message,
+                                stopped=was_stopped,
+                            )
+                        except Exception as callback_exc:
+                            logger.exception(
+                                "Prediction adapter on_completed hook failed."
+                            )
+                            QtWidgets.QMessageBox.warning(
+                                self,
+                                "Prediction post-processing failed",
+                                f"Prediction completed, but applying results failed:\n{callback_exc}",
+                            )
+                        self.reset_predict_button()
+                finally:
+                    self._prediction_stop_requested = False
+                    self._skip_tracking_csv_overwrite_for_keypoint_round = False
                 return
 
             if message_text and "last frame" in message_text:

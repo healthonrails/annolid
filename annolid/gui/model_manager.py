@@ -1,4 +1,5 @@
 import json
+import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
@@ -9,25 +10,14 @@ from annolid.gui.models_registry import (
     ModelConfig,
     get_model_description,
     get_model_unavailable_reason,
+    get_recommended_ai_model_names,
     get_runtime_model_registry,
     is_cutie_checkpoint_file,
 )
 from annolid.utils.logger import logger
 
 
-RECOMMENDED_AI_MODEL_NAMES: Tuple[str, ...] = (
-    "SegmentAnything (Edge)",
-    "Cutie",
-    "Cutie (SAM3 Body Parts)",
-    "Cutie (Original Base Mega)",
-    "SAM3",
-    "Cutie + DINOv3 Keypoint Segmentation",
-    "DINOv3 Keypoint Segmentation",
-    "TAPNext (ONNX)",
-    "OCRia-nano-1 (ONNX OCR)",
-    "YOLO11n",
-    "MediaPipe Pose",
-)
+RECOMMENDED_AI_MODEL_NAMES: Tuple[str, ...] = get_recommended_ai_model_names()
 
 
 def _is_cutie_checkpoint_file(path: Path) -> bool:
@@ -39,6 +29,7 @@ class AIModelManager(QtCore.QObject):
     """Manage the AI model selector, including user-supplied YOLO weights."""
 
     custom_models_changed = QtCore.Signal()
+    _DISCOVERY_TTL_SECONDS: float = 3.0
 
     def __init__(
         self,
@@ -61,6 +52,8 @@ class AIModelManager(QtCore.QObject):
         self._custom_model_configs: List[ModelConfig] = self._load_custom_models()
         self._auto_discovered_configs: List[ModelConfig] = []
         self._zoo_discovered_configs: List[ModelConfig] = []
+        self._last_runs_discovery_ts: float = 0.0
+        self._last_zoo_discovery_ts: float = 0.0
         self._runtime_registry: List[ModelConfig] = get_runtime_model_registry(
             config=self._config,
             settings=self._settings,
@@ -120,9 +113,19 @@ class AIModelManager(QtCore.QObject):
             *self._available_custom_models,
         ]
 
-    def refresh(self, target_selection: Optional[str] = None) -> None:
+    def invalidate_discovery_cache(self) -> None:
+        """Force the next dropdown refresh to rescan training runs and Model Zoo."""
+        self._last_runs_discovery_ts = 0.0
+        self._last_zoo_discovery_ts = 0.0
+
+    def refresh(
+        self,
+        target_selection: Optional[str] = None,
+        *,
+        force_discovery: bool = True,
+    ) -> None:
         """Rebuild the combo box while preserving or applying a selection."""
-        self._refresh_combo(target_selection)
+        self._refresh_combo(target_selection, force_discovery=force_discovery)
 
     def select_or_add_custom_model(
         self,
@@ -189,24 +192,31 @@ class AIModelManager(QtCore.QObject):
     def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:  # noqa: N802
         """Keep the model list in sync with on-disk weight files."""
         if obj is self._combo and event.type() == QtCore.QEvent.MouseButtonPress:
-            # If the user deleted/moved weights while the app is open, ensure
-            # the next dropdown open reflects current disk state.
+            # Refresh registry/custom availability promptly while reusing recent
+            # disk discovery within TTL so rapid dropdown clicks stay snappy.
             current = self._combo.currentText()
-            QtCore.QTimer.singleShot(0, lambda: self._refresh_combo(current))
+            QtCore.QTimer.singleShot(
+                0, lambda: self._refresh_combo(current, force_discovery=False)
+            )
             return False
         return super().eventFilter(obj, event)
 
     # ------------------------------------------------------------------ #
     # Internal helpers
     # ------------------------------------------------------------------ #
-    def _refresh_combo(self, target_selection: Optional[str]) -> None:
+    def _refresh_combo(
+        self,
+        target_selection: Optional[str],
+        *,
+        force_discovery: bool = True,
+    ) -> None:
         if self._refresh_in_progress:
             return
         self._refresh_in_progress = True
         combo = self._combo
         self._prune_missing_custom_models()
-        self._discover_recent_runs()
-        self._discover_model_zoo_models()
+        self._discover_recent_runs(force=force_discovery)
+        self._discover_model_zoo_models(force=force_discovery)
         preserve = (
             target_selection
             or self._last_selection
@@ -457,6 +467,8 @@ class AIModelManager(QtCore.QObject):
         append(self._config.get("ai", {}).get("default"))
         for name in RECOMMENDED_AI_MODEL_NAMES:
             append(name)
+        for name in get_recommended_ai_model_names():
+            append(name)
         return visible
 
     def _add_model_combo_item(self, name: str) -> None:
@@ -642,6 +654,9 @@ class AIModelManager(QtCore.QObject):
         return entries
 
     def _model_group_label(self, cfg: ModelConfig) -> str:
+        explicit_category = str(getattr(cfg, "category", "") or "").strip()
+        if explicit_category:
+            return self.tr(explicit_category)
         text = f"{cfg.display_name} {cfg.identifier} {cfg.weight_file}".lower()
         if "ocria" in text or "ocr" in text:
             return self.tr("OCR and document / overlay reading")
@@ -796,8 +811,17 @@ class AIModelManager(QtCore.QObject):
         ]
         self._settings.setValue("ai/custom_models", json.dumps(payload))
 
-    def _discover_recent_runs(self) -> None:
+    def _discover_recent_runs(self, *, force: bool = True) -> None:
         """Scan the runs directory for recently trained YOLO and DINO KPSEG models."""
+        now = time.monotonic()
+        if (
+            not force
+            and self._last_runs_discovery_ts > 0.0
+            and (now - self._last_runs_discovery_ts) < self._DISCOVERY_TTL_SECONDS
+        ):
+            return
+        self._last_runs_discovery_ts = now
+
         from annolid.utils.runs import shared_runs_root
         from annolid.yolo import discover_yolo_checkpoints
 
@@ -869,8 +893,17 @@ class AIModelManager(QtCore.QObject):
         candidates.sort(key=lambda x: x[0], reverse=True)
         self._auto_discovered_configs = [cfg for _, cfg in candidates[:5]]
 
-    def _discover_model_zoo_models(self) -> None:
+    def _discover_model_zoo_models(self, *, force: bool = True) -> None:
         """Discover locally installed Model Zoo checkpoints in ``~/.annolid/models/``."""
+        now = time.monotonic()
+        if (
+            not force
+            and self._last_zoo_discovery_ts > 0.0
+            and (now - self._last_zoo_discovery_ts) < self._DISCOVERY_TTL_SECONDS
+        ):
+            return
+        self._last_zoo_discovery_ts = now
+
         try:
             from annolid.services.model_zoo import discover_installed_zoo_weights
 
