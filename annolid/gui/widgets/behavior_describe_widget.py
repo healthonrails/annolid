@@ -3,13 +3,14 @@ from __future__ import annotations
 import base64
 from bisect import bisect_right
 import csv
-import importlib
+import io
 import json
 import logging
 import os
 import re
 import shutil
 import tempfile
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,6 +44,11 @@ from annolid.behavior.timeline_sampling import (
 from annolid.core.media.video import CV2Video
 from annolid.data.videos import extract_frames_from_video
 from annolid.jobs.tracking_jobs import TrackingSegment
+from annolid.services.caption_service import (
+    CaptionCancelledError,
+    describe_behavior_frames_with_provider,
+)
+from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
 
 if TYPE_CHECKING:
     from annolid.gui.widgets.caption import CaptionWidget
@@ -114,26 +120,49 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
         self._timeline_points_by_timestamp: Dict[str, Dict[str, Any]] = {}
         self._timeline_loaded_video_path: Optional[str] = None
         self._timeline_synced_timestamps: set[str] = set()
+        self._active_task: Optional[Any] = None
 
         self._button = caption_widget.create_button(
             icon_name="dialog-information",
-            color="#6f42c1",
-            hover_color="#4c2880",
+            color="#7c3aed",
+            hover_color="#6d28d9",
         )
         self._button.setToolTip(
             "Describe behavior from a segment, or generate a per-step timeline over long ranges."
         )
-        self._label = QLabel("Describe behavior")
+        self._label = QLabel("Behavior")
+        self._label.setObjectName("captionActionLabel")
         self._label.setAlignment(QtCore.Qt.AlignCenter)
 
         layout = QVBoxLayout()
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
         layout.addWidget(self._button, alignment=QtCore.Qt.AlignCenter)
         layout.addWidget(self._label, alignment=QtCore.Qt.AlignCenter)
         self.setLayout(layout)
 
         self._button.clicked.connect(self._on_behavior_describe_clicked)
         self._set_idle_label()
+
+    def is_running(self) -> bool:
+        """Return True while a behavior narrative or timeline task is active."""
+        return self._active_task is not None
+
+    def cancel_active_run(self) -> bool:
+        """Cooperatively cancel an in-flight behavior task."""
+        task = self._active_task
+        if task is None:
+            return False
+        cancel_fn = getattr(task, "request_cancel", None)
+        if callable(cancel_fn):
+            cancel_fn()
+            return True
+        return False
+
+    def shutdown(self) -> None:
+        """Cancel active tasks and remove temporary segment snapshots."""
+        self.cancel_active_run()
+        self._cleanup_segment_snapshots()
 
     def set_sample_count(self, n: int) -> None:
         """Set the number of frames to sample from a segment.
@@ -169,9 +198,19 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
         fps: Optional[float],
         num_frames: Optional[int],
     ) -> None:
+        normalized_fps = float(fps or 0.0)
+        normalized_frames = int(num_frames or 0)
+        if (
+            video_path == self._video_path
+            and normalized_fps == self._video_fps
+            and normalized_frames == self._video_num_frames
+            and (not video_path or self._timeline_loaded_video_path == video_path)
+        ):
+            return
+
         self._video_path = video_path
-        self._video_fps = float(fps or 0.0)
-        self._video_num_frames = int(num_frames or 0)
+        self._video_fps = normalized_fps
+        self._video_num_frames = normalized_frames
         if self._video_fps > 0 and self._video_num_frames > 0:
             self._video_duration_ms = int(
                 (self._video_num_frames / self._video_fps) * 1000
@@ -480,9 +519,11 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
             "entries": list(intervals),
         }
         try:
-            sidecar.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2),
-                encoding="utf-8",
+            atomic_write_json(
+                sidecar,
+                payload,
+                indent=2,
+                ensure_ascii=False,
             )
             logger.info(
                 "BehaviorDescribeWidget saved %s timeline intervals to %s",
@@ -511,13 +552,14 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
         if not rows:
             return
         try:
-            with csv_path.open("w", newline="", encoding="utf-8") as handle:
-                writer = csv.writer(handle)
-                writer.writerow(
-                    ["Trial time", "Recording time", "Subject", "Behavior", "Event"]
-                )
-                for row in rows:
-                    writer.writerow(row)
+            buf = io.StringIO()
+            writer = csv.writer(buf, lineterminator="\n")
+            writer.writerow(
+                ["Trial time", "Recording time", "Subject", "Behavior", "Event"]
+            )
+            for row in rows:
+                writer.writerow(row)
+            atomic_write_text(csv_path, buf.getvalue(), encoding="utf-8")
             logger.info(
                 "BehaviorDescribeWidget exported %s timestamp rows to %s",
                 len(rows),
@@ -768,9 +810,11 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
             "generated_at": datetime.now().isoformat(),
         }
         try:
-            log_path.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2),
-                encoding="utf-8",
+            atomic_write_json(
+                log_path,
+                payload,
+                indent=2,
+                ensure_ascii=False,
             )
             logger.info(
                 "BehaviorDescribeWidget saved %s segment descriptions to %s",
@@ -987,8 +1031,8 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
     def _set_idle_label(self) -> None:
         suffix = ""
         if self._video_segments:
-            suffix = f" ({len(self._video_segments)} segments)"
-        self._label.setText(f"Describe behavior{suffix}")
+            suffix = f" ({len(self._video_segments)})"
+        self._label.setText(f"Behavior{suffix}")
 
     def _ensure_video_context(self) -> None:
         if self._video_path and self._video_fps > 0 and self._video_num_frames > 0:
@@ -1452,18 +1496,35 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
     @QtCore.Slot()
     def finish_behavior_run(self) -> None:
         """Re-enable UI without overwriting the caption contents."""
+        self._active_task = None
         self._set_idle_label()
         self._button.setEnabled(True)
         self._caption._allow_empty_caption = False
+        clear_status = getattr(self._caption, "clear_status", None)
+        if callable(clear_status):
+            clear_status()
+
+    @QtCore.Slot()
+    def on_behavior_cancelled(self) -> None:
+        """Reset UI cleanly after cooperative cancellation."""
+        self._active_task = None
+        self._set_idle_label()
+        self._button.setEnabled(True)
+        self._caption._allow_empty_caption = False
+        show_status = getattr(self._caption, "show_status", None)
+        if callable(show_status):
+            show_status("Behavior description cancelled.", auto_clear_ms=2500)
 
     def _on_behavior_describe_clicked(self) -> None:
+        if self._active_task is not None:
+            return
         self._ensure_video_context()
         caption = self._caption
-        if caption.selected_provider != "ollama":
-            self.update_behavior_status(
-                "Behavior description currently supports Ollama models. Please switch provider.",
-                True,
-            )
+        refresh_fn = getattr(caption, "_refresh_runtime_llm_settings", None)
+        if callable(refresh_fn):
+            refresh_fn()
+        ready_fn = getattr(caption, "_ensure_provider_ready", None)
+        if callable(ready_fn) and not ready_fn():
             return
 
         image_path = caption._resolve_image_for_description()
@@ -1476,7 +1537,7 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
 
         if not caption.selected_model:
             self.update_behavior_status(
-                "Select an Ollama model (e.g., qwen3-vl) before describing behavior.",
+                "Select a vision-capable model before describing behavior.",
                 True,
             )
             return
@@ -1495,12 +1556,25 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
 
         self._label.setText("Describing…")
         self._button.setEnabled(False)
+        show_status = getattr(caption, "show_status", None)
         if request.mode == "timeline":
             self.begin_behavior_stream(
                 f"Describing behavior timeline (every {request.timeline_step_seconds}s)…\n"
             )
+            if callable(show_status):
+                show_status(
+                    f"Generating behavior timeline ({caption.selected_provider}:{caption.selected_model})…",
+                    level="busy",
+                    busy=True,
+                )
         else:
             self.begin_behavior_stream()
+            if callable(show_status):
+                show_status(
+                    f"Describing behavior ({caption.selected_provider}:{caption.selected_model})…",
+                    level="busy",
+                    busy=True,
+                )
 
         if request.mode == "timeline":
             if (
@@ -1536,6 +1610,7 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
                 provider=caption.selected_provider,
                 settings=caption.llm_settings,
             )
+            self._active_task = task
             caption.thread_pool.start(task)
             return
 
@@ -1566,12 +1641,14 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
             provider=caption.selected_provider,
             settings=caption.llm_settings,
         )
+        self._active_task = task
         caption.thread_pool.start(task)
 
     def begin_behavior_stream(self, intro_text: str = "Describing behavior…") -> None:
         self._behavior_buffer = ""
         self._caption._allow_empty_caption = True
-        self._caption.set_caption(intro_text)
+        if intro_text:
+            self._caption.set_caption(intro_text)
 
     @QtCore.Slot(str)
     def append_behavior_stream_chunk(self, chunk: str) -> None:
@@ -1583,14 +1660,29 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
 
     @QtCore.Slot(str, bool)
     def update_behavior_status(self, message: str, is_error: bool) -> None:
-        self._caption.set_caption(message)
+        self._active_task = None
         self._set_idle_label()
-        if is_error:
-            self._behavior_buffer = ""
-        else:
-            self._behavior_buffer = message
         self._button.setEnabled(True)
         self._caption._allow_empty_caption = False
+        show_status = getattr(self._caption, "show_status", None)
+        if is_error:
+            self._behavior_buffer = ""
+            if callable(show_status):
+                show_status(message, level="error", auto_clear_ms=7000)
+            else:
+                self._caption.set_caption(message)
+        else:
+            self._behavior_buffer = message
+            try:
+                self._caption.set_caption(message, mark_dirty=True)
+            except TypeError:
+                self._caption.set_caption(message)
+            if callable(show_status):
+                show_status(
+                    "Behavior description complete (Ctrl+Z to undo).",
+                    level="info",
+                    auto_clear_ms=3000,
+                )
 
 
 class BehaviorSegmentDialog(QDialog):
@@ -2164,7 +2256,7 @@ class BehaviorSegmentDialog(QDialog):
 
 
 class BehaviorNarrativeTask(QRunnable):
-    """Generate a natural-language behavior description via Ollama."""
+    """Generate a natural-language behavior description via any configured VLM provider."""
 
     def __init__(
         self,
@@ -2174,6 +2266,7 @@ class BehaviorNarrativeTask(QRunnable):
         model: str = "qwen3-vl",
         provider: str = "ollama",
         settings: Optional[Dict[str, Any]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ):
         super().__init__()
         self.image_paths = [path for path in image_paths if path]
@@ -2182,108 +2275,71 @@ class BehaviorNarrativeTask(QRunnable):
         self.model = model
         self.provider = provider
         self.settings = settings or {}
-        self._prev_host_present = False
-        self._prev_host_value: Optional[str] = None
+        self.cancel_event = cancel_event or threading.Event()
+
+    def request_cancel(self) -> None:
+        self.cancel_event.set()
 
     def run(self) -> None:
         try:
-            if self.provider != "ollama":
-                raise ValueError(
-                    "Behavior description is currently available only for Ollama providers."
-                )
             if not self.image_paths:
                 raise ValueError("No images were provided for behavior description.")
 
-            ollama_module = globals().get("ollama")
-            if ollama_module is None:
-                try:
-                    ollama_module = importlib.import_module("ollama")
-                except ImportError as exc:
-                    raise ImportError(
-                        "The python 'ollama' package is not installed."
-                    ) from exc
-                globals()["ollama"] = ollama_module
-
-            self._prev_host_present = "OLLAMA_HOST" in os.environ
-            self._prev_host_value = os.environ.get("OLLAMA_HOST")
-            host = self.settings.get("ollama", {}).get("host")
-            if host:
-                os.environ["OLLAMA_HOST"] = host
-            else:
-                os.environ.pop("OLLAMA_HOST", None)
-
-            messages = behavior_prompting.qwen_messages(
-                self.image_paths,
-                self.prompt,
-            )
-
-            response_stream = ollama_module.chat(
-                model=self.model,
-                messages=messages,
-                stream=True,
-            )
-
-            chunks: List[str] = []
-
-            if isinstance(response_stream, dict):
-                message = response_stream.get("message", {})
-                content = message.get("content", "")
-                if not content:
-                    raise ValueError(
-                        "Unexpected response format: missing 'message.content' field."
-                    )
-                QtCore.QMetaObject.invokeMethod(
-                    self.widget,
-                    "update_behavior_status",
-                    QtCore.Qt.QueuedConnection,
-                    QtCore.Q_ARG(str, content),
-                    QtCore.Q_ARG(bool, False),
-                )
-                return
-
-            for part in response_stream:
-                if "message" in part and "content" in part["message"]:
-                    chunk = part["message"]["content"]
-                    if chunk:
-                        chunks.append(chunk)
+            def _on_chunk(chunk: str) -> None:
+                if not self.cancel_event.is_set():
+                    try:
                         QtCore.QMetaObject.invokeMethod(
                             self.widget,
                             "append_behavior_stream_chunk",
                             QtCore.Qt.QueuedConnection,
                             QtCore.Q_ARG(str, chunk),
                         )
-                elif "error" in part:
-                    raise RuntimeError(part["error"])
+                    except RuntimeError:
+                        self.cancel_event.set()
 
-            behavior_text = "".join(chunks).strip()
-            if not behavior_text:
-                raise RuntimeError("No behavior description received from Ollama.")
-
-            QtCore.QMetaObject.invokeMethod(
-                self.widget,
-                "update_behavior_status",
-                QtCore.Qt.QueuedConnection,
-                QtCore.Q_ARG(str, behavior_text),
-                QtCore.Q_ARG(bool, False),
+            behavior_text = describe_behavior_frames_with_provider(
+                image_items=self.image_paths,
+                prompt=self.prompt,
+                provider=self.provider,
+                model=self.model,
+                settings=self.settings,
+                on_chunk=_on_chunk,
+                cancel_event=self.cancel_event,
+                ollama_module=globals().get("ollama"),
             )
-
+            try:
+                QtCore.QMetaObject.invokeMethod(
+                    self.widget,
+                    "update_behavior_status",
+                    QtCore.Qt.QueuedConnection,
+                    QtCore.Q_ARG(str, behavior_text),
+                    QtCore.Q_ARG(bool, False),
+                )
+            except RuntimeError:
+                pass
+        except CaptionCancelledError:
+            try:
+                QtCore.QMetaObject.invokeMethod(
+                    self.widget,
+                    "on_behavior_cancelled",
+                    QtCore.Qt.QueuedConnection,
+                )
+            except RuntimeError:
+                pass
         except Exception as exc:
             error_message = (
                 f"An error occurred while generating the behavior description: {exc}."
             )
-            QtCore.QMetaObject.invokeMethod(
-                self.widget,
-                "update_behavior_status",
-                QtCore.Qt.QueuedConnection,
-                QtCore.Q_ARG(str, error_message),
-                QtCore.Q_ARG(bool, True),
-            )
-        finally:
-            if self._prev_host_present and self._prev_host_value is not None:
-                # type: ignore[arg-type]
-                os.environ["OLLAMA_HOST"] = self._prev_host_value
-            else:
-                os.environ.pop("OLLAMA_HOST", None)
+            try:
+                QtCore.QMetaObject.invokeMethod(
+                    self.widget,
+                    "update_behavior_status",
+                    QtCore.Qt.QueuedConnection,
+                    QtCore.Q_ARG(str, error_message),
+                    QtCore.Q_ARG(bool, True),
+                )
+            except RuntimeError:
+                pass
 
 
 class BehaviorTimelineTask(QRunnable):
@@ -2304,6 +2360,7 @@ class BehaviorTimelineTask(QRunnable):
         model: str = "qwen3-vl",
         provider: str = "ollama",
         settings: Optional[Dict[str, Any]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> None:
         super().__init__()
         self.video_path = video_path
@@ -2322,8 +2379,10 @@ class BehaviorTimelineTask(QRunnable):
         self.model = model
         self.provider = provider
         self.settings = settings or {}
-        self._prev_host_present = False
-        self._prev_host_value: Optional[str] = None
+        self.cancel_event = cancel_event or threading.Event()
+
+    def request_cancel(self) -> None:
+        self.cancel_event.set()
 
     def _timeline_points(self) -> List[Tuple[int, str]]:
         if self.fps <= 0 or self.total_frames <= 0:
@@ -2382,49 +2441,43 @@ class BehaviorTimelineTask(QRunnable):
             raise RuntimeError("Failed to encode video frame.")
         return base64.b64encode(encoded.tobytes()).decode("ascii")
 
+    def _invoke_widget_slot(self, slot_name: str, *args: Tuple[Any, Any]) -> bool:
+        """Safely invoke a Qt slot on ``self.widget``, cancelling if deleted."""
+        if self.widget is None:
+            self.cancel_event.set()
+            return False
+        try:
+            q_args = [QtCore.Q_ARG(arg_type, value) for arg_type, value in args]
+            QtCore.QMetaObject.invokeMethod(
+                self.widget,
+                slot_name,
+                QtCore.Qt.QueuedConnection,
+                *q_args,
+            )
+            return True
+        except RuntimeError:
+            self.cancel_event.set()
+            return False
+
     def _send_batch(
         self,
         *,
-        ollama_module: Any,
         images: Sequence[str],
         timestamps: Sequence[str],
     ) -> str:
         prompt = self._build_batch_prompt(timestamps)
-        messages = behavior_prompting.qwen_messages(images, prompt)
-
-        response_stream = ollama_module.chat(
+        merged = describe_behavior_frames_with_provider(
+            image_items=images,
+            prompt=prompt,
+            provider=self.provider,
             model=self.model,
-            messages=messages,
-            stream=True,
+            settings=self.settings,
+            cancel_event=self.cancel_event,
+            ollama_module=globals().get("ollama"),
         )
-
-        if isinstance(response_stream, dict):
-            message = response_stream.get("message", {})
-            content = str(message.get("content", "") or "")
-            if content:
-                QtCore.QMetaObject.invokeMethod(
-                    self.widget,
-                    "append_behavior_stream_chunk",
-                    QtCore.Qt.QueuedConnection,
-                    QtCore.Q_ARG(str, content.rstrip() + "\n\n"),
-                )
-            return content
-
-        chunks: List[str] = []
-        for part in response_stream:
-            if "message" in part and "content" in part["message"]:
-                chunk = part["message"]["content"]
-                if chunk:
-                    chunks.append(chunk)
-            elif "error" in part:
-                raise RuntimeError(part["error"])
-        merged = "".join(chunks)
-        if merged:
-            QtCore.QMetaObject.invokeMethod(
-                self.widget,
-                "append_behavior_stream_chunk",
-                QtCore.Qt.QueuedConnection,
-                QtCore.Q_ARG(str, merged.rstrip() + "\n\n"),
+        if merged and not self.cancel_event.is_set():
+            self._invoke_widget_slot(
+                "append_behavior_stream_chunk", (str, merged.rstrip() + "\n\n")
             )
         return merged
 
@@ -2470,36 +2523,91 @@ class BehaviorTimelineTask(QRunnable):
         except Exception:
             return None
 
-    def run(self) -> None:
-        try:
-            if self.provider != "ollama":
-                raise ValueError(
-                    "Behavior description is currently available only for Ollama providers."
+    def _flush_batch(
+        self,
+        *,
+        batch_images: Sequence[str],
+        batch_timestamps: Sequence[str],
+        batch_frames: Sequence[int],
+        pending_points: Sequence[Tuple[int, str]],
+        skipped_count: int,
+        processed: int,
+        total: int,
+        end_frame: int,
+        timeline_points: List[Dict[str, Any]],
+    ) -> int:
+        if not batch_images:
+            return processed
+        self._invoke_widget_slot(
+            "set_status_label",
+            (str, f"Describing… {processed + len(batch_images)}/{total}"),
+        )
+        batch_text = self._send_batch(
+            images=batch_images,
+            timestamps=batch_timestamps,
+        )
+        parsed = BehaviorDescribeWidget._parse_timestamped_descriptions(batch_text)
+        batch_results: List[Dict[str, Any]] = []
+        for idx, ts in enumerate(batch_timestamps):
+            description = str(parsed.get(ts, "")).strip()
+            if not description:
+                continue
+            row = {
+                "frame": batch_frames[idx],
+                "timestamp": ts,
+                "description": description,
+            }
+            batch_results.append(row)
+            timeline_points.append(row)
+
+        if batch_results:
+            last_next_frame: Optional[int] = None
+            for offset, row in enumerate(batch_results):
+                row_index = int(processed + offset)
+                last_next_frame = self._next_frame_from_pairs(pending_points, row_index)
+                progress_payload = json.dumps(
+                    {
+                        "video_path": self.video_path,
+                        "total_points": int(total),
+                        "processed_points": int(
+                            min(total, row_index + 1 + skipped_count)
+                        ),
+                        "latest_point": row,
+                        "next_frame": last_next_frame,
+                    },
+                    ensure_ascii=False,
+                )
+                self._invoke_widget_slot(
+                    "update_timeline_gui_progress", (str, progress_payload)
                 )
 
+            # Persist once per batch instead of rewriting all 3 sidecars per individual point.
+            batch_payload = json.dumps(
+                {
+                    "video_path": self.video_path,
+                    "step_seconds": self.step_seconds,
+                    "prompt": self.base_prompt,
+                    "end_frame": end_frame,
+                    "points": batch_results,
+                    "total_points": int(total),
+                    "processed_points": int(
+                        min(total, processed + len(batch_images) + skipped_count)
+                    ),
+                    "skipped_points": int(skipped_count),
+                    "next_frame": last_next_frame,
+                },
+                ensure_ascii=False,
+            )
+            self._invoke_widget_slot("merge_timeline_result", (str, batch_payload))
+        return processed + len(batch_images)
+
+    def run(self) -> None:
+        try:
             points = self._timeline_points()
             if not points:
                 raise ValueError(
                     "No timeline points could be generated for the selected time range."
                 )
-
-            ollama_module = globals().get("ollama")
-            if ollama_module is None:
-                try:
-                    ollama_module = importlib.import_module("ollama")
-                except ImportError as exc:
-                    raise ImportError(
-                        "The python 'ollama' package is not installed."
-                    ) from exc
-                globals()["ollama"] = ollama_module
-
-            self._prev_host_present = "OLLAMA_HOST" in os.environ
-            self._prev_host_value = os.environ.get("OLLAMA_HOST")
-            host = self.settings.get("ollama", {}).get("host")
-            if host:
-                os.environ["OLLAMA_HOST"] = host
-            else:
-                os.environ.pop("OLLAMA_HOST", None)
 
             total = len(points)
             end_seconds = self.end_time.msecsSinceStartOfDay() / 1000.0
@@ -2518,13 +2626,11 @@ class BehaviorTimelineTask(QRunnable):
 
             processed = len(skipped_points)
             if processed > 0:
-                QtCore.QMetaObject.invokeMethod(
-                    self.widget,
+                self._invoke_widget_slot(
                     "append_behavior_stream_chunk",
-                    QtCore.Qt.QueuedConnection,
-                    QtCore.Q_ARG(
+                    (
                         str,
-                        f"Resuming timeline: skipped {processed} existing 1s results.\n\n",
+                        f"Resuming timeline: skipped {processed} existing results.\n\n",
                     ),
                 )
 
@@ -2543,26 +2649,15 @@ class BehaviorTimelineTask(QRunnable):
                     },
                     ensure_ascii=False,
                 )
-                QtCore.QMetaObject.invokeMethod(
-                    self.widget,
-                    "merge_timeline_result",
-                    QtCore.Qt.QueuedConnection,
-                    QtCore.Q_ARG(str, payload),
-                )
-                QtCore.QMetaObject.invokeMethod(
-                    self.widget,
+                self._invoke_widget_slot("merge_timeline_result", (str, payload))
+                self._invoke_widget_slot(
                     "set_status_label",
-                    QtCore.Qt.QueuedConnection,
-                    QtCore.Q_ARG(
+                    (
                         str,
                         f"Done (all {total} per-{self.step_seconds}s points already available)",
                     ),
                 )
-                QtCore.QMetaObject.invokeMethod(
-                    self.widget,
-                    "finish_behavior_run",
-                    QtCore.Qt.QueuedConnection,
-                )
+                self._invoke_widget_slot("finish_behavior_run")
                 return
 
             video = CV2Video(self.video_path)
@@ -2573,6 +2668,8 @@ class BehaviorTimelineTask(QRunnable):
             last_frame_image: Optional[str] = None
             try:
                 for frame_idx, timestamp in pending_points:
+                    if self.cancel_event.is_set():
+                        raise CaptionCancelledError("Cancelled by user.")
                     if frame_idx == last_frame_idx and last_frame_image is not None:
                         encoded = last_frame_image
                     else:
@@ -2588,157 +2685,35 @@ class BehaviorTimelineTask(QRunnable):
                     if len(batch_images) < self.batch_size:
                         continue
 
-                    QtCore.QMetaObject.invokeMethod(
-                        self.widget,
-                        "set_status_label",
-                        QtCore.Qt.QueuedConnection,
-                        QtCore.Q_ARG(
-                            str, f"Describing… {processed + len(batch_images)}/{total}"
-                        ),
+                    processed = self._flush_batch(
+                        batch_images=batch_images,
+                        batch_timestamps=batch_timestamps,
+                        batch_frames=batch_frames,
+                        pending_points=pending_points,
+                        skipped_count=len(skipped_points),
+                        processed=processed,
+                        total=total,
+                        end_frame=end_frame,
+                        timeline_points=timeline_points,
                     )
-                    batch_text = self._send_batch(
-                        ollama_module=ollama_module,
-                        images=batch_images,
-                        timestamps=batch_timestamps,
-                    )
-                    parsed = self.widget._parse_timestamped_descriptions(batch_text)
-                    batch_results: List[Dict[str, Any]] = []
-                    for idx, ts in enumerate(batch_timestamps):
-                        description = str(parsed.get(ts, "")).strip()
-                        if not description:
-                            continue
-                        row = {
-                            "frame": batch_frames[idx],
-                            "timestamp": ts,
-                            "description": description,
-                        }
-                        batch_results.append(row)
-                        timeline_points.append(row)
-                    if batch_results:
-                        for offset, row in enumerate(batch_results):
-                            row_index = int(processed + offset)
-                            next_frame = self._next_frame_from_pairs(
-                                pending_points, row_index
-                            )
-                            progress_payload = json.dumps(
-                                {
-                                    "video_path": self.video_path,
-                                    "total_points": int(total),
-                                    "processed_points": int(
-                                        min(total, row_index + 1 + len(skipped_points))
-                                    ),
-                                    "latest_point": row,
-                                    "next_frame": next_frame,
-                                },
-                                ensure_ascii=False,
-                            )
-                            QtCore.QMetaObject.invokeMethod(
-                                self.widget,
-                                "update_timeline_gui_progress",
-                                QtCore.Qt.QueuedConnection,
-                                QtCore.Q_ARG(str, progress_payload),
-                            )
-                            payload = json.dumps(
-                                {
-                                    "video_path": self.video_path,
-                                    "step_seconds": self.step_seconds,
-                                    "prompt": self.base_prompt,
-                                    "end_frame": end_frame,
-                                    "points": [row],
-                                    "total_points": int(total),
-                                    "processed_points": int(
-                                        min(total, row_index + 1 + len(skipped_points))
-                                    ),
-                                    "skipped_points": int(len(skipped_points)),
-                                    "next_frame": next_frame,
-                                },
-                                ensure_ascii=False,
-                            )
-                            QtCore.QMetaObject.invokeMethod(
-                                self.widget,
-                                "merge_timeline_result",
-                                QtCore.Qt.QueuedConnection,
-                                QtCore.Q_ARG(str, payload),
-                            )
-                    processed += len(batch_images)
                     batch_images.clear()
                     batch_timestamps.clear()
                     batch_frames.clear()
 
                 if batch_images:
-                    QtCore.QMetaObject.invokeMethod(
-                        self.widget,
-                        "set_status_label",
-                        QtCore.Qt.QueuedConnection,
-                        QtCore.Q_ARG(
-                            str, f"Describing… {processed + len(batch_images)}/{total}"
-                        ),
+                    if self.cancel_event.is_set():
+                        raise CaptionCancelledError("Cancelled by user.")
+                    processed = self._flush_batch(
+                        batch_images=batch_images,
+                        batch_timestamps=batch_timestamps,
+                        batch_frames=batch_frames,
+                        pending_points=pending_points,
+                        skipped_count=len(skipped_points),
+                        processed=processed,
+                        total=total,
+                        end_frame=end_frame,
+                        timeline_points=timeline_points,
                     )
-                    batch_text = self._send_batch(
-                        ollama_module=ollama_module,
-                        images=batch_images,
-                        timestamps=batch_timestamps,
-                    )
-                    parsed = self.widget._parse_timestamped_descriptions(batch_text)
-                    batch_results = []
-                    for idx, ts in enumerate(batch_timestamps):
-                        description = str(parsed.get(ts, "")).strip()
-                        if not description:
-                            continue
-                        row = {
-                            "frame": batch_frames[idx],
-                            "timestamp": ts,
-                            "description": description,
-                        }
-                        batch_results.append(row)
-                        timeline_points.append(row)
-                    if batch_results:
-                        for offset, row in enumerate(batch_results):
-                            row_index = int(processed + offset)
-                            next_frame = self._next_frame_from_pairs(
-                                pending_points, row_index
-                            )
-                            progress_payload = json.dumps(
-                                {
-                                    "video_path": self.video_path,
-                                    "total_points": int(total),
-                                    "processed_points": int(
-                                        min(total, row_index + 1 + len(skipped_points))
-                                    ),
-                                    "latest_point": row,
-                                    "next_frame": next_frame,
-                                },
-                                ensure_ascii=False,
-                            )
-                            QtCore.QMetaObject.invokeMethod(
-                                self.widget,
-                                "update_timeline_gui_progress",
-                                QtCore.Qt.QueuedConnection,
-                                QtCore.Q_ARG(str, progress_payload),
-                            )
-                            payload = json.dumps(
-                                {
-                                    "video_path": self.video_path,
-                                    "step_seconds": self.step_seconds,
-                                    "prompt": self.base_prompt,
-                                    "end_frame": end_frame,
-                                    "points": [row],
-                                    "total_points": int(total),
-                                    "processed_points": int(
-                                        min(total, row_index + 1 + len(skipped_points))
-                                    ),
-                                    "skipped_points": int(len(skipped_points)),
-                                    "next_frame": next_frame,
-                                },
-                                ensure_ascii=False,
-                            )
-                            QtCore.QMetaObject.invokeMethod(
-                                self.widget,
-                                "merge_timeline_result",
-                                QtCore.Qt.QueuedConnection,
-                                QtCore.Q_ARG(str, payload),
-                            )
-                    processed += len(batch_images)
             finally:
                 video.release()
 
@@ -2756,42 +2731,14 @@ class BehaviorTimelineTask(QRunnable):
                 },
                 ensure_ascii=False,
             )
-            QtCore.QMetaObject.invokeMethod(
-                self.widget,
-                "merge_timeline_result",
-                QtCore.Qt.QueuedConnection,
-                QtCore.Q_ARG(str, payload),
-            )
-
-            QtCore.QMetaObject.invokeMethod(
-                self.widget,
-                "set_status_label",
-                QtCore.Qt.QueuedConnection,
-                QtCore.Q_ARG(str, "Done"),
-            )
-            QtCore.QMetaObject.invokeMethod(
-                self.widget,
-                "finish_behavior_run",
-                QtCore.Qt.QueuedConnection,
-            )
-
+            self._invoke_widget_slot("merge_timeline_result", (str, payload))
+            self._invoke_widget_slot("set_status_label", (str, "Done"))
+            self._invoke_widget_slot("finish_behavior_run")
+        except CaptionCancelledError:
+            self._invoke_widget_slot("on_behavior_cancelled")
         except Exception as exc:
-            QtCore.QMetaObject.invokeMethod(
-                self.widget,
-                "append_behavior_stream_chunk",
-                QtCore.Qt.QueuedConnection,
-                QtCore.Q_ARG(
-                    str, f"\n\nAn error occurred while generating the timeline: {exc}\n"
-                ),
+            self._invoke_widget_slot(
+                "update_behavior_status",
+                (str, f"An error occurred while generating the timeline: {exc}"),
+                (bool, True),
             )
-            QtCore.QMetaObject.invokeMethod(
-                self.widget,
-                "finish_behavior_run",
-                QtCore.Qt.QueuedConnection,
-            )
-        finally:
-            if self._prev_host_present and self._prev_host_value is not None:
-                # type: ignore[arg-type]
-                os.environ["OLLAMA_HOST"] = self._prev_host_value
-            else:
-                os.environ.pop("OLLAMA_HOST", None)

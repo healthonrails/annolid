@@ -1,12 +1,19 @@
+from __future__ import annotations
+
 import base64
+from collections import OrderedDict
 import html
 from html.parser import HTMLParser
 import io
+import logging
 import re
+import threading
 from typing import Any, Dict, List, Match, Optional, Tuple
 from urllib.parse import urlparse
 
 from qtpy import QtGui
+
+logger = logging.getLogger(__name__)
 
 try:
     from markdown_it import MarkdownIt  # type: ignore
@@ -32,117 +39,38 @@ except ImportError:  # pragma: no cover - optional dependency
     CSSSanitizer = None  # type: ignore
 
 
+_FENCED_CODE_RE = re.compile(
+    r"(^```[^\n]*\n[\s\S]*?^```[ \t]*$|^~~~[^\n]*\n[\s\S]*?^~~~[ \t]*$)",
+    re.MULTILINE,
+)
+_INLINE_CODE_RE = re.compile(r"(`+)([^`\n]+?)\1")
+_BLOCK_DOLLAR_MATH_RE = re.compile(r"(?<!\\)\$\$(.+?)(?<!\\)\$\$", re.DOTALL)
+_BLOCK_BRACKET_MATH_RE = re.compile(r"(?<!\\)\\\[(.+?)(?<!\\)\\\]", re.DOTALL)
+_INLINE_DOLLAR_MATH_RE = re.compile(r"(?<!\\)\$(?!\$)(?!\s)([^\n$]+?)(?<!\s)(?<!\\)\$")
+_INLINE_PAREN_MATH_RE = re.compile(r"(?<!\\)\\\((.+?)(?<!\\)\\\)", re.DOTALL)
+_PRE_TAG_RE = re.compile(r"<pre(?![^>]*style=)([^>]*)>")
+_CODE_TAG_RE = re.compile(r"<code(?![^>]*style=)([^>]*)>")
+_BLOCKQUOTE_TAG_RE = re.compile(r"<blockquote(?![^>]*style=)([^>]*)>")
+_LIST_TAG_RE = re.compile(r"<(ul|ol)(?![^>]*style=)([^>]*)>")
+_PAREN_STAR_RE = re.compile(r"(?<!\\)\((\s*)\*(?!\*)")
+_PAREN_BOLD_STAR_RE = re.compile(r"(?<=\()\*(?=\s*\*\*)")
+_EXCESS_NEWLINES_RE = re.compile(r"\n{3,}")
+_MULTILINE_GROUP_RE = re.compile(r"^\(\s*(.+?)\s*\)\s*$", re.DOTALL)
+_THINK_TAG_RE = re.compile(r"</?think[^>]*>", re.IGNORECASE)
+
+_LATEX_CACHE_LIMIT = 256
+_RENDER_CACHE_LIMIT = 128
+_LATEX_IMAGE_CACHE: "OrderedDict[Tuple[str, int, int, bool, str], Optional[str]]" = (
+    OrderedDict()
+)
+_LATEX_CACHE_LOCK = threading.Lock()
+
+
 class RichTextRenderer:
-    """Convert Markdown (with light LaTeX support) into styled HTML."""
+    """Convert Markdown (with cached LaTeX support) into sanitized styled HTML."""
 
-    def __init__(self) -> None:
-        self._list_style = "margin: 6px 0 6px 18px;"
-        self._code_style = (
-            "background-color:#f0f0f0; border-radius:4px; padding:2px 4px; "
-            "font-family:'JetBrains Mono','Consolas','Courier New',monospace;"
-        )
-        self._pre_style = (
-            "background-color:#f5f5f5; border-radius:8px; padding:12px; "
-            "font-family:'JetBrains Mono','Consolas','Courier New',monospace; "
-            "font-size:13px; overflow-x:auto;"
-        )
-        self._blockquote_style = (
-            "margin: 8px 0; padding: 6px 12px; border-left: 4px solid #d0d7de; "
-            "color:#57606a; background-color:#f6f8fa; border-radius: 0 6px 6px 0;"
-        )
-        self._md = self._build_markdown_engine()
-        self._css_sanitizer = (
-            CSSSanitizer(
-                allowed_css_properties={
-                    "color",
-                    "background-color",
-                    "font-family",
-                    "font-size",
-                    "font-weight",
-                    "font-style",
-                    "text-align",
-                    "margin",
-                    "padding",
-                    "border",
-                    "border-radius",
-                    "line-height",
-                    "border-collapse",
-                    "border-spacing",
-                    "width",
-                    "max-width",
-                    "height",
-                    "max-height",
-                    "overflow",
-                    "overflow-x",
-                    "display",
-                    "flex-direction",
-                    "gap",
-                    "align-self",
-                    "justify-content",
-                    "white-space",
-                },
-                allow_hyphenated_properties=True,
-            )
-            if CSSSanitizer is not None
-            else None
-        )
-
-    # ------------------------------------------------------------------ public
-    def render(self, text: str) -> str:
-        """Render Markdown text into styled HTML."""
-        if not text:
-            return ""
-
-        sanitized_text, literal_tokens = self._preprocess(text)
-        sanitized_text, special_tokens = self._extract_special_tags(sanitized_text)
-        processed_text, placeholders = self._extract_math_placeholders(sanitized_text)
-        html_content = self._convert_markdown_to_html(
-            processed_text, raw_text=sanitized_text
-        )
-
-        for token, data in placeholders.items():
-            if data["block"]:
-                pattern = re.compile(
-                    rf"<p[^>]*>\s*{re.escape(token)}\s*</p>", re.IGNORECASE
-                )
-                html_content, replaced = pattern.subn(
-                    lambda _match: data["html"], html_content
-                )
-                if not replaced:
-                    html_content = html_content.replace(token, data["html"])
-            else:
-                html_content = html_content.replace(token, data["html"])
-
-        html_content = self._style_rich_html(html_content)
-
-        for token, value in literal_tokens.items():
-            html_content = html_content.replace(token, value)
-            html_content = html_content.replace(html.escape(token, quote=False), value)
-
-        for token, value in special_tokens.items():
-            html_content = html_content.replace(token, value)
-            html_content = html_content.replace(html.escape(token, quote=False), value)
-
-        return html_content
-
-    # ------------------------------------------------------------ helpers
-    @staticmethod
-    def escape_html(text: Optional[str]) -> str:
-        if text is None:
-            return ""
-        return html.escape(text, quote=True)
-
-    def _build_markdown_engine(self) -> Optional["MarkdownIt"]:
-        if MarkdownIt is None:
-            return None
-
-        md = MarkdownIt(
-            "commonmark", {"html": False, "typographer": True, "linkify": True}
-        )
-        md = md.enable("table").enable("strikethrough")
-        if tasklists is not None:
-            md = md.use(tasklists, clickable_checkbox=False)
-        return md
+    _LIGHT_TEXT_COLOR = "#1f2328"
+    _DARK_TEXT_COLOR = "#e7e8ea"
 
     _SAFE_HTML_TAGS = frozenset(
         {
@@ -234,6 +162,187 @@ class RichTextRenderer:
             "white-space",
         }
     )
+
+    def __init__(self) -> None:
+        self._list_style = "margin: 6px 0 6px 18px;"
+        self._code_style = (
+            "background-color:#f0f0f0; border-radius:4px; padding:2px 4px; "
+            "font-family:'JetBrains Mono','Consolas','Courier New',monospace;"
+        )
+        self._pre_style = (
+            "background-color:#f5f5f5; border-radius:8px; padding:12px; "
+            "font-family:'JetBrains Mono','Consolas','Courier New',monospace; "
+            "font-size:13px; overflow-x:auto;"
+        )
+        self._blockquote_style = (
+            "margin: 8px 0; padding: 6px 12px; border-left: 4px solid #d0d7de; "
+            "color:#57606a; background-color:#f6f8fa; border-radius: 0 6px 6px 0;"
+        )
+        self._dark_code_style = (
+            "background-color:#262a33; color:#e7e8ea; border-radius:4px; padding:2px 4px; "
+            "font-family:'JetBrains Mono','Consolas','Courier New',monospace;"
+        )
+        self._dark_pre_style = (
+            "background-color:#1a1d23; color:#e7e8ea; border-radius:8px; padding:12px; "
+            "font-family:'JetBrains Mono','Consolas','Courier New',monospace; "
+            "font-size:13px; overflow-x:auto;"
+        )
+        self._dark_blockquote_style = (
+            "margin: 8px 0; padding: 6px 12px; border-left: 4px solid #444c56; "
+            "color:#9ea4af; background-color:#1a1d23; border-radius: 0 6px 6px 0;"
+        )
+        self._md = self._build_markdown_engine()
+        self._css_sanitizer = (
+            CSSSanitizer(
+                allowed_css_properties=set(self._SAFE_CSS_PROPERTIES),
+                allow_hyphenated_properties=True,
+            )
+            if CSSSanitizer is not None
+            else None
+        )
+        self._bleach_allowed_tags, self._bleach_allowed_attrs = (
+            self._build_bleach_allowlists()
+        )
+        self._render_cache: "OrderedDict[Tuple[str, bool, str], str]" = OrderedDict()
+
+    # ------------------------------------------------------------------ public
+    def clear_cache(self) -> None:
+        """Clear the instance-level rendered HTML cache."""
+        self._render_cache.clear()
+
+    def render(
+        self,
+        text: str,
+        *,
+        dark_mode: bool = False,
+        text_color: Optional[str] = None,
+    ) -> str:
+        """Render Markdown text (with optional LaTeX) into sanitized styled HTML."""
+        if not text:
+            return ""
+
+        resolved_color = (
+            text_color
+            if text_color
+            else (self._DARK_TEXT_COLOR if dark_mode else self._LIGHT_TEXT_COLOR)
+        )
+        cache_key = (text, bool(dark_mode), resolved_color)
+        cached = self._render_cache.get(cache_key)
+        if cached is not None:
+            self._render_cache.move_to_end(cache_key)
+            return cached
+
+        sanitized_text, literal_tokens = self._preprocess(text)
+        sanitized_text, special_tokens = self._extract_special_tags(sanitized_text)
+        processed_text, placeholders = self._extract_math_placeholders(
+            sanitized_text, text_color=resolved_color
+        )
+        html_content = self._convert_markdown_to_html(
+            processed_text, raw_text=sanitized_text
+        )
+
+        for token, data in placeholders.items():
+            if data["block"]:
+                pattern = re.compile(
+                    rf"<p[^>]*>\s*{re.escape(token)}\s*</p>", re.IGNORECASE
+                )
+                html_content, replaced = pattern.subn(
+                    lambda _match, replacement=data["html"]: replacement, html_content
+                )
+                if not replaced:
+                    html_content = html_content.replace(token, data["html"])
+            else:
+                html_content = html_content.replace(token, data["html"])
+
+        html_content = self._style_rich_html(html_content, dark_mode=dark_mode)
+
+        for token, value in literal_tokens.items():
+            html_content = html_content.replace(token, value)
+            html_content = html_content.replace(html.escape(token, quote=False), value)
+
+        for token, value in special_tokens.items():
+            html_content = html_content.replace(token, value)
+            html_content = html_content.replace(html.escape(token, quote=False), value)
+
+        self._render_cache[cache_key] = html_content
+        if len(self._render_cache) > _RENDER_CACHE_LIMIT:
+            self._render_cache.popitem(last=False)
+        return html_content
+
+    # ------------------------------------------------------------ helpers
+    @staticmethod
+    def escape_html(text: Optional[str]) -> str:
+        if text is None:
+            return ""
+        return html.escape(text, quote=True)
+
+    def _build_markdown_engine(self) -> Optional["MarkdownIt"]:
+        if MarkdownIt is None:
+            return None
+
+        md = MarkdownIt(
+            "commonmark", {"html": False, "typographer": True, "linkify": True}
+        )
+        md = md.enable("table").enable("strikethrough")
+        if tasklists is not None:
+            md = md.use(tasklists, clickable_checkbox=False)
+        return md
+
+    @staticmethod
+    def _build_bleach_allowlists() -> Tuple[
+        Optional[set[str]], Optional[Dict[str, Any]]
+    ]:
+        if bleach is None:
+            return None, None
+        allowed_tags = set(bleach.sanitizer.ALLOWED_TAGS).union(
+            {
+                "p",
+                "pre",
+                "code",
+                "img",
+                "h1",
+                "h2",
+                "h3",
+                "h4",
+                "h5",
+                "h6",
+                "table",
+                "thead",
+                "tbody",
+                "tr",
+                "th",
+                "td",
+                "blockquote",
+                "div",
+                "span",
+                "del",
+                "hr",
+                "br",
+            }
+        )
+        base_attrs: Dict[str, Any] = dict(bleach.sanitizer.ALLOWED_ATTRIBUTES)
+
+        def _extend(tag: str, attrs: List[str]) -> None:
+            base_attrs[tag] = sorted(set(list(base_attrs.get(tag, [])) + attrs))
+
+        for tag in (
+            "div",
+            "span",
+            "p",
+            "code",
+            "pre",
+            "ul",
+            "ol",
+            "li",
+            "blockquote",
+            "table",
+        ):
+            _extend(tag, ["class", "style"])
+        _extend("img", ["src", "alt", "style", "class"])
+        _extend("a", ["href", "title", "rel", "class", "style"])
+        _extend("td", ["align", "class", "style"])
+        _extend("th", ["align", "class", "style"])
+        return allowed_tags, base_attrs
 
     @classmethod
     def _sanitize_url_attr(cls, raw_url: str, *, allow_data_image: bool) -> str:
@@ -364,57 +473,42 @@ class RichTextRenderer:
         if bleach is None:
             return self._fallback_sanitize_html(html_content)
 
-        allowed_tags = bleach.sanitizer.ALLOWED_TAGS.union(
-            {
-                "p",
-                "pre",
-                "code",
-                "img",
-                "h1",
-                "h2",
-                "h3",
-                "h4",
-                "h5",
-                "h6",
-                "table",
-                "thead",
-                "tbody",
-                "tr",
-                "th",
-                "td",
-                "blockquote",
-            }
-        )
-        base_attrs = dict(bleach.sanitizer.ALLOWED_ATTRIBUTES)
-
-        def _extend(tag: str, attrs):
-            base_attrs[tag] = sorted(set(base_attrs.get(tag, []) + attrs))
-
-        for tag in ("div", "span", "p", "code", "pre"):
-            _extend(tag, ["class", "style"])
-        _extend("img", ["src", "alt", "style", "class"])
-        _extend("a", ["href", "title", "rel", "class", "style"])
-        _extend("td", ["align", "class", "style"])
-        _extend("th", ["align", "class", "style"])
-
-        allowed_attrs = base_attrs
+        if self._bleach_allowed_tags is None or self._bleach_allowed_attrs is None:
+            self._bleach_allowed_tags, self._bleach_allowed_attrs = (
+                self._build_bleach_allowlists()
+            )
         return bleach.clean(
             html_content,
-            tags=allowed_tags,
-            attributes=allowed_attrs,
+            tags=self._bleach_allowed_tags,
+            attributes=self._bleach_allowed_attrs,
             css_sanitizer=self._css_sanitizer,
         )
 
     # ----------------------------------------------------------- latex helpers
     def _latex_to_image_base64(
-        self, latex_string: str, *, fontsize: int, dpi: int, inline: bool
+        self,
+        latex_string: str,
+        *,
+        fontsize: int,
+        dpi: int,
+        inline: bool,
+        text_color: str = _LIGHT_TEXT_COLOR,
     ) -> Optional[str]:
+        cache_key = (latex_string, int(fontsize), int(dpi), bool(inline), text_color)
+        with _LATEX_CACHE_LOCK:
+            if cache_key in _LATEX_IMAGE_CACHE:
+                _LATEX_IMAGE_CACHE.move_to_end(cache_key)
+                return _LATEX_IMAGE_CACHE[cache_key]
+
         try:
-            import matplotlib.pyplot as plt
+            from matplotlib.backends.backend_agg import FigureCanvasAgg
+            from matplotlib.figure import Figure
         except ImportError:
             return None
+
+        result: Optional[str] = None
+        fig = None
         try:
-            plt.clf()
             if inline:
                 width = max(1.6, 0.085 * len(latex_string) + 0.6)
                 height = 0.8
@@ -423,40 +517,54 @@ class RichTextRenderer:
                 line_breaks = latex_string.count("\\\\") + latex_string.count("\n")
                 height = max(1.2, 0.9 + 0.25 * line_breaks)
 
-            fig = plt.figure(figsize=(width, height), dpi=dpi)
+            fig = Figure(figsize=(width, height), dpi=dpi)
+            FigureCanvasAgg(fig)
             fig.patch.set_alpha(0.0)
             fig.text(
                 0.5,
                 0.5,
                 rf"${latex_string}$",
                 fontsize=fontsize,
+                color=text_color,
                 ha="center",
                 va="center",
             )
-            plt.axis("off")
 
             buf = io.BytesIO()
-            plt.savefig(
+            fig.savefig(
                 buf,
                 format="png",
                 bbox_inches="tight",
                 pad_inches=0.1,
                 transparent=True,
             )
-            buf.seek(0)
-            image_base64 = base64.b64encode(buf.read()).decode("utf-8")
-            plt.close(fig)
-            return image_base64
+            result = base64.b64encode(buf.getvalue()).decode("utf-8")
         except Exception as exc:  # pragma: no cover - rendering failure path
-            print(f"Error rendering LaTeX: {exc}")
-            return None
+            logger.debug("Error rendering LaTeX %r: %s", latex_string, exc)
+            result = None
+        finally:
+            if fig is not None:
+                fig.clear()
 
-    def _render_latex_html(self, latex_string: str, inline: bool) -> str:
+        with _LATEX_CACHE_LOCK:
+            _LATEX_IMAGE_CACHE[cache_key] = result
+            if len(_LATEX_IMAGE_CACHE) > _LATEX_CACHE_LIMIT:
+                _LATEX_IMAGE_CACHE.popitem(last=False)
+        return result
+
+    def _render_latex_html(
+        self,
+        latex_string: str,
+        inline: bool,
+        *,
+        text_color: str = _LIGHT_TEXT_COLOR,
+    ) -> str:
         base64_data = self._latex_to_image_base64(
             latex_string,
             fontsize=14 if inline else 20,
             dpi=220,
             inline=inline,
+            text_color=text_color,
         )
         if base64_data:
             alt_text = self.escape_html(latex_string)
@@ -481,17 +589,33 @@ class RichTextRenderer:
         )
 
     def _extract_math_placeholders(
-        self, text: str
+        self,
+        text: str,
+        *,
+        text_color: str = _LIGHT_TEXT_COLOR,
     ) -> Tuple[str, Dict[str, Dict[str, Any]]]:
         placeholders: Dict[str, Dict[str, Any]] = {}
         counter = 0
+
+        # Protect fenced and inline code spans so '$' in code is never treated as LaTeX.
+        protected_code: Dict[str, str] = {}
+
+        def stash_code(match: Match[str]) -> str:
+            token = f"__ANNOLID_CODE_GUARD_{len(protected_code)}__"
+            protected_code[token] = match.group(0)
+            return token
+
+        working = _FENCED_CODE_RE.sub(stash_code, text)
+        working = _INLINE_CODE_RE.sub(stash_code, working)
 
         def store(expr: str, inline: bool) -> str:
             nonlocal counter
             token = f"__MATH_{counter}__"
             counter += 1
             placeholders[token] = {
-                "html": self._render_latex_html(expr, inline=inline),
+                "html": self._render_latex_html(
+                    expr, inline=inline, text_color=text_color
+                ),
                 "block": not inline,
             }
             return token
@@ -502,31 +626,15 @@ class RichTextRenderer:
         def replace_inline(match: Match[str]) -> str:
             return store(match.group(1).strip(), inline=True)
 
-        text = re.sub(
-            r"(?<!\\)\$\$(.+?)(?<!\\)\$\$",
-            replace_block,
-            text,
-            flags=re.DOTALL,
-        )
-        text = re.sub(
-            r"(?<!\\)\\\[(.+?)(?<!\\)\\\]",
-            replace_block,
-            text,
-            flags=re.DOTALL,
-        )
-        text = re.sub(
-            r"(?<!\\)\$(?!\$)(.+?)(?<!\\)\$",
-            replace_inline,
-            text,
-            flags=re.DOTALL,
-        )
-        text = re.sub(
-            r"(?<!\\)\\\((.+?)(?<!\\)\\\)",
-            replace_inline,
-            text,
-            flags=re.DOTALL,
-        )
-        return text, placeholders
+        working = _BLOCK_DOLLAR_MATH_RE.sub(replace_block, working)
+        working = _BLOCK_BRACKET_MATH_RE.sub(replace_block, working)
+        working = _INLINE_DOLLAR_MATH_RE.sub(replace_inline, working)
+        working = _INLINE_PAREN_MATH_RE.sub(replace_inline, working)
+
+        for token, original in reversed(list(protected_code.items())):
+            working = working.replace(token, original)
+
+        return working, placeholders
 
     # ------------------------------------------------------------ markdown core
     def _basic_markdown_to_html(self, text: str) -> str:
@@ -736,24 +844,25 @@ class RichTextRenderer:
         return self._basic_markdown_to_html(raw_text)
 
     # ------------------------------------------------------------- styling/pre
-    def _style_rich_html(self, html_content: str) -> str:
-        html_content = re.sub(
-            r"<pre(?![^>]*style=)([^>]*)>",
-            lambda match: f'<pre{match.group(1)} style="{self._pre_style}">',
+    def _style_rich_html(self, html_content: str, *, dark_mode: bool = False) -> str:
+        pre_style = self._dark_pre_style if dark_mode else self._pre_style
+        code_style = self._dark_code_style if dark_mode else self._code_style
+        blockquote_style = (
+            self._dark_blockquote_style if dark_mode else self._blockquote_style
+        )
+        html_content = _PRE_TAG_RE.sub(
+            lambda match: f'<pre{match.group(1)} style="{pre_style}">',
             html_content,
         )
-        html_content = re.sub(
-            r"<code(?![^>]*style=)([^>]*)>",
-            lambda match: f'<code{match.group(1)} style="{self._code_style}">',
+        html_content = _CODE_TAG_RE.sub(
+            lambda match: f'<code{match.group(1)} style="{code_style}">',
             html_content,
         )
-        html_content = re.sub(
-            r"<blockquote(?![^>]*style=)([^>]*)>",
-            lambda match: f'<blockquote{match.group(1)} style="{self._blockquote_style}">',
+        html_content = _BLOCKQUOTE_TAG_RE.sub(
+            lambda match: f'<blockquote{match.group(1)} style="{blockquote_style}">',
             html_content,
         )
-        html_content = re.sub(
-            r"<(ul|ol)(?![^>]*style=)([^>]*)>",
+        html_content = _LIST_TAG_RE.sub(
             lambda match: f'<{match.group(1)}{match.group(2)} style="{self._list_style}">',
             html_content,
         )
@@ -770,23 +879,14 @@ class RichTextRenderer:
             spacing = match.group(1) or ""
             return f"({spacing}•"
 
-        sanitized = re.sub(
-            r"(?<!\\)\((\s*)\*(?!\*)",
-            replace_parenthesized_star,
-            text,
-        )
-
-        sanitized = re.sub(
-            r"(?<=\()\*(?=\s*\*\*)",
-            "•",
-            sanitized,
-        )
+        sanitized = _PAREN_STAR_RE.sub(replace_parenthesized_star, text)
+        sanitized = _PAREN_BOLD_STAR_RE.sub("•", sanitized)
 
         if "```" not in sanitized and "~~~" not in sanitized:
-            sanitized = re.sub(r"\n{3,}", "\n\n", sanitized)
+            sanitized = _EXCESS_NEWLINES_RE.sub("\n\n", sanitized)
 
         stripped = sanitized.strip()
-        multiline_group = re.match(r"^\(\s*(.+?)\s*\)\s*$", stripped, flags=re.DOTALL)
+        multiline_group = _MULTILINE_GROUP_RE.match(stripped)
         if multiline_group and "\n" in multiline_group.group(1):
             sanitized = multiline_group.group(1).strip()
 
@@ -796,5 +896,5 @@ class RichTextRenderer:
         if not text:
             return "", {}
         # Drop non-HTML tags leaked by some models (e.g., <think> ... </think>)
-        text = re.sub(r"</?think[^>]*>", "", text, flags=re.IGNORECASE)
+        text = _THINK_TAG_RE.sub("", text)
         return text, {}

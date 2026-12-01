@@ -2260,16 +2260,6 @@ class AnnolidWindowBase(FileDockMixin, QtWidgets.QMainWindow):
                         label_backend.set_page(target)
                 except Exception:
                     pass
-            if hasattr(self, "_syncRasterImageLayerPages"):
-                try:
-                    self._syncRasterImageLayerPages()
-                except Exception:
-                    pass
-            if hasattr(self, "_restoreBaseRasterImageVisibilityFromState"):
-                try:
-                    self._restoreBaseRasterImageVisibilityFromState()
-                except Exception:
-                    pass
         self.frame_number = target
         self.num_frames = page_count
         if hasattr(self, "_loadLargeImagePageAnnotations"):
@@ -2696,7 +2686,7 @@ class AnnolidWindowBase(FileDockMixin, QtWidgets.QMainWindow):
                 annotation_layer = None
             if annotation_layer is not None:
                 layers.append(annotation_layer)
-        return sorted(layers, key=lambda layer: int(getattr(layer, "z_index", 0)))
+        return sorted(layers, key=lambda layer: float(getattr(layer, "z_index", 0.0)))
 
     def _large_image_irrelevant_docks(self) -> list[QtWidgets.QDockWidget]:
         docks = []
@@ -3412,12 +3402,6 @@ class AnnolidWindowBase(FileDockMixin, QtWidgets.QMainWindow):
                         fallback_shapes=shapes,
                         fallback_other_data=self.otherData,
                     )
-                if hasattr(self, "_restoreLabelImageOverlayFromState"):
-                    self._restoreLabelImageOverlayFromState()
-                if hasattr(self, "_restoreBaseRasterImageVisibilityFromState"):
-                    self._restoreBaseRasterImageVisibilityFromState()
-                if hasattr(self, "_restoreRasterImageLayersFromState"):
-                    self._restoreRasterImageLayersFromState()
             if (
                 deferred_sidecar_label_path is not None
                 and deferred_sidecar_label_path.exists()
@@ -3425,18 +3409,30 @@ class AnnolidWindowBase(FileDockMixin, QtWidgets.QMainWindow):
             ):
                 try:
                     phase_started = perf_counter()
-                    label_file = LabelFile(str(deferred_sidecar_label_path))
+                    label_file = LabelFile(
+                        str(deferred_sidecar_label_path), is_video_frame=True
+                    )
                     sidecar_json_ms = (perf_counter() - phase_started) * 1000.0
                     self.labelFile = label_file
                     loaded_label_file = label_file
                     merged_other_data = dict(getattr(self, "otherData", {}) or {})
+                    fresh_large_image = merged_other_data.get("large_image")
                     merged_other_data.update(
                         dict(getattr(label_file, "otherData", {}) or {})
                     )
+                    if fresh_large_image is not None:
+                        merged_other_data["large_image"] = fresh_large_image
                     self.otherData = merged_other_data
                     shapes = list(getattr(label_file, "shapes", []) or [])
                 except Exception:
                     shapes = []
+            if use_tiled_view and large_backend is not None:
+                if hasattr(self, "_restoreLabelImageOverlayFromState"):
+                    self._restoreLabelImageOverlayFromState()
+                if hasattr(self, "_restoreBaseRasterImageVisibilityFromState"):
+                    self._restoreBaseRasterImageVisibilityFromState()
+                if hasattr(self, "_restoreRasterImageLayersFromState"):
+                    self._restoreRasterImageLayersFromState()
             # AnnolidWindow.loadLabels expects LabelFile JSON dict payloads and
             # materializes Shape objects before forwarding to loadShapes.
             if handled_page_shapes:
@@ -3462,6 +3458,34 @@ class AnnolidWindowBase(FileDockMixin, QtWidgets.QMainWindow):
                     self, "update_flags_from_file"
                 ):
                     self.update_flags_from_file(loaded_label_file)
+                if loaded_label_file is not None:
+                    loaded_caption = ""
+                    if hasattr(loaded_label_file, "get_caption"):
+                        try:
+                            loaded_caption = str(loaded_label_file.get_caption() or "")
+                        except Exception:
+                            loaded_caption = ""
+                    if hasattr(self.canvas, "setCaption"):
+                        self.canvas.setCaption(loaded_caption)
+                    if loaded_caption:
+                        if getattr(self, "caption_widget", None) is None and hasattr(
+                            self, "openCaption"
+                        ):
+                            self.openCaption()
+                        if getattr(self, "caption_widget", None) is not None:
+                            self.caption_widget.set_caption(loaded_caption)
+                            self.caption_widget.set_image_path(
+                                str(
+                                    getattr(self, "imagePath", "")
+                                    or self.filename
+                                    or ""
+                                )
+                            )
+                    elif getattr(self, "caption_widget", None) is not None:
+                        self.caption_widget.set_caption("")
+                        self.caption_widget.set_image_path(
+                            str(getattr(self, "imagePath", "") or self.filename or "")
+                        )
                 else:
                     if hasattr(self.canvas, "setNegativeFrame"):
                         self.canvas.setNegativeFrame(False)
@@ -3469,6 +3493,11 @@ class AnnolidWindowBase(FileDockMixin, QtWidgets.QMainWindow):
                         self.canvas.setBehaviorText(None)
                     if hasattr(self.canvas, "setCaption"):
                         self.canvas.setCaption(None)
+                    if getattr(self, "caption_widget", None) is not None:
+                        self.caption_widget.set_caption("")
+                        self.caption_widget.set_image_path(
+                            str(getattr(self, "imagePath", "") or self.filename or "")
+                        )
                     flags_ctrl = getattr(self, "flags_controller", None)
                     if (
                         flags_ctrl is not None

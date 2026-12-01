@@ -17,10 +17,55 @@ from annolid.utils.logger import logger
 class MediaWorkflowMixin:
     """Audio, caption, and media dock workflows."""
 
+    def _mount_audio_widget(self, audio_widget) -> None:
+        """Attach an AudioWidget into the reusable Audio dock and wire host sync."""
+        if self.audio_dock is not None:
+            with contextlib.suppress(Exception):
+                self.audio_dock.visibilityChanged.disconnect(
+                    self._on_audio_dock_visibility_changed
+                )
+            with contextlib.suppress(Exception):
+                self.audio_dock.close()
+            with contextlib.suppress(Exception):
+                self.audio_dock.deleteLater()
+            self.audio_dock = None
+
+        if self.audio_widget is not None and self.audio_widget is not audio_widget:
+            with contextlib.suppress(Exception):
+                self.audio_widget.close()
+        self.audio_widget = audio_widget
+
+        if hasattr(audio_widget, "timeSeekRequested"):
+            audio_widget.timeSeekRequested.connect(self._seek_video_from_audio_time)
+        if hasattr(audio_widget, "segmentsExportToBehaviorRequested"):
+            audio_widget.segmentsExportToBehaviorRequested.connect(
+                self._import_audio_segments_to_behavior_timeline
+            )
+        if hasattr(audio_widget, "externalAudioLoaded"):
+            audio_widget.externalAudioLoaded.connect(self._on_external_audio_loaded)
+
+        self.audio_dock = QtWidgets.QDockWidget(self.tr("Audio"), self)
+        self.audio_dock.setObjectName("Audio")
+        self.audio_dock.setAllowedAreas(
+            Qt.BottomDockWidgetArea
+            | Qt.TopDockWidgetArea
+            | Qt.LeftDockWidgetArea
+            | Qt.RightDockWidgetArea
+        )
+        self.audio_dock.setWidget(self.audio_widget)
+        self.addDockWidget(Qt.BottomDockWidgetArea, self.audio_dock)
+        self.audio_dock.visibilityChanged.connect(
+            self._on_audio_dock_visibility_changed
+        )
+        self.audio_dock.show()
+        self.audio_dock.raise_()
+        if hasattr(self, "_apply_fixed_dock_sizes"):
+            self._apply_fixed_dock_sizes()
+
     def openAudio(self):
         from annolid.gui.widgets.audio import AudioWidget
 
-        if not self.video_file:
+        if not getattr(self, "video_file", None):
             start_dir = getattr(self, "lastOpenDir", None) or str(Path.home())
             audio_widget, audio_filename = AudioWidget.create_from_dialog(
                 parent=self,
@@ -33,63 +78,62 @@ class MediaWorkflowMixin:
                 return
 
             self.lastOpenDir = str(Path(audio_filename).parent)
-            if self.audio_dock:
-                self.audio_dock.close()
-            self.audio_dock = None
-            if self.audio_widget:
-                self.audio_widget.close()
-            self.audio_widget = None
             self._release_audio_loader()
-
-            self.audio_widget = audio_widget
-
-            self.audio_dock = QtWidgets.QDockWidget(self.tr("Audio"), self)
-            self.audio_dock.setObjectName("Audio")
-            self.audio_dock.setWidget(self.audio_widget)
-            self.addDockWidget(Qt.BottomDockWidgetArea, self.audio_dock)
-            self.audio_dock.visibilityChanged.connect(
-                self._on_audio_dock_visibility_changed
-            )
-            self._apply_fixed_dock_sizes()
+            self._mount_audio_widget(audio_widget)
             return
 
-        if self.audio_dock:
-            self.audio_dock.close()
-        self.audio_dock = None
-        if self.audio_widget:
-            self.audio_widget.close()
-        self.audio_widget = None
-
-        if self._audio_loader is None:
-            self._configure_audio_for_video(self.video_file, self.fps, eager=True)
-
-        if self._audio_loader is None:
-            setattr(self, "_pending_audio_video_path", None)
-            setattr(self, "_pending_audio_fps", None)
-            setattr(self, "_pending_audio_request_token", None)
-            QtWidgets.QMessageBox.information(
-                self,
-                self.tr("Audio"),
-                self.tr("No audio track available for this video."),
-            )
+        # Reuse existing dock/widget for the open video so hiding/reopening preserves
+        # user segments, zoom level, colormap, and spectrogram settings.
+        if self.audio_dock is not None and self.audio_widget is not None:
+            self.audio_dock.show()
+            self.audio_dock.raise_()
             return
 
-        self.audio_widget = AudioWidget(
-            self.video_file, audio_loader=self._audio_loader
+        fps_val = float(getattr(self, "fps", 0.0) or 0.0) or None
+        audio_widget = AudioWidget(
+            self.video_file,
+            audio_loader=self._audio_loader,
+            fps=fps_val,
+            autoload=False,
         )
-        self.audio_dock = QtWidgets.QDockWidget(self.tr("Audio"), self)
-        self.audio_dock.setObjectName("Audio")
-        self.audio_dock.setWidget(self.audio_widget)
-        self.addDockWidget(Qt.BottomDockWidgetArea, self.audio_dock)
-        self.audio_dock.visibilityChanged.connect(
-            self._on_audio_dock_visibility_changed
-        )
-        self._apply_fixed_dock_sizes()
+        self._mount_audio_widget(audio_widget)
+
+        if self._audio_loader is None:
+            pending_path = str(
+                getattr(self, "_pending_audio_video_path", "") or ""
+            ).strip()
+            if pending_path:
+                audio_widget.set_loading(True, self.tr("Decoding video audio…"))
+                self._ensure_audio_loader_async()
+            else:
+                audio_widget.status_label.setText(
+                    self.tr(
+                        "No audio track in video — click 'Open…' for external audio."
+                    )
+                )
+        else:
+            cur_frame = int(getattr(self, "frame_number", 0) or 0)
+            self._update_audio_playhead(cur_frame)
+
+    def _on_external_audio_loaded(self, audio_path: str, _loader) -> None:
+        if audio_path:
+            self.lastOpenDir = str(Path(audio_path).parent)
+        bar = self.statusBar() if hasattr(self, "statusBar") else None
+        if bar is not None:
+            bar.showMessage(
+                self.tr("Loaded external audio: %s") % Path(audio_path).name, 4000
+            )
 
     def _on_audio_dock_visibility_changed(self, visible: bool) -> None:
+        """Pause local AudioWidget preview on hide without destroying video audio state."""
         if visible:
             return
-        QtCore.QTimer.singleShot(0, self._cleanup_audio_ui)
+        widget = getattr(self, "audio_widget", None)
+        if widget is not None and bool(
+            getattr(widget, "_local_playback_active", False)
+        ):
+            with contextlib.suppress(Exception):
+                widget.stop_playback()
 
     def _cleanup_audio_ui(self) -> None:
         """Close the audio dock/widget and release any associated audio loader."""
@@ -105,6 +149,10 @@ class MediaWorkflowMixin:
                     self.audio_widget.close()
             self.audio_widget = None
             if self.audio_dock:
+                with contextlib.suppress(Exception):
+                    self.audio_dock.visibilityChanged.disconnect(
+                        self._on_audio_dock_visibility_changed
+                    )
                 with contextlib.suppress(Exception):
                     self.audio_dock.close()
                 with contextlib.suppress(Exception):
@@ -223,6 +271,16 @@ class MediaWorkflowMixin:
         setattr(self, "_pending_audio_video_path", None)
         setattr(self, "_pending_audio_fps", None)
         setattr(self, "_pending_audio_request_token", None)
+        widget = getattr(self, "audio_widget", None)
+        if widget is not None and getattr(widget, "audio_loader", None) is None:
+            with contextlib.suppress(Exception):
+                widget.set_audio_loader(
+                    loader,
+                    audio_path=getattr(self, "video_file", None),
+                    fps=getattr(self, "fps", None),
+                )
+            with contextlib.suppress(Exception):
+                self._update_audio_playhead(int(getattr(self, "frame_number", 0) or 0))
         if bool(getattr(self, "isPlaying", False)):
             current_frame = int(getattr(self, "frame_number", 0) or 0)
             play_sync = getattr(self, "_play_synchronized_video_audio", None)
@@ -249,6 +307,15 @@ class MediaWorkflowMixin:
         setattr(self, "_pending_audio_video_path", None)
         setattr(self, "_pending_audio_fps", None)
         setattr(self, "_pending_audio_request_token", None)
+        widget = getattr(self, "audio_widget", None)
+        if widget is not None and getattr(widget, "audio_loader", None) is None:
+            with contextlib.suppress(Exception):
+                widget.set_loading(False)
+                widget.status_label.setText(
+                    self.tr(
+                        "No audio track in video — click 'Open…' for external audio."
+                    )
+                )
 
     def _release_audio_loader(self, *, clear_pending: bool = True) -> None:
         """Stop and discard any cached audio loader."""
@@ -283,33 +350,141 @@ class MediaWorkflowMixin:
         return self._audio_loader
 
     def _update_audio_playhead(self, frame_number: int) -> None:
-        """Align cached audio playback position with the given frame number."""
+        """Align cached audio playback position and AudioWidget playhead with ``frame_number``."""
         audio_loader = self._active_audio_loader()
-        if not audio_loader:
+        if audio_loader:
+            set_playhead = getattr(audio_loader, "set_playhead_frame", None)
+            if callable(set_playhead):
+                try:
+                    set_playhead(frame_number)
+                except Exception as exc:
+                    logger.debug(
+                        "Failed to align audio playhead for frame %s: %s",
+                        frame_number,
+                        exc,
+                    )
+            else:
+                frame_to_sample = getattr(audio_loader, "_frame_to_sample_index", None)
+                if callable(frame_to_sample) and hasattr(
+                    audio_loader, "_playhead_sample"
+                ):
+                    try:
+                        audio_loader._playhead_sample = frame_to_sample(frame_number)
+                    except Exception as exc:
+                        logger.debug(
+                            "Failed fallback audio playhead update for frame %s: %s",
+                            frame_number,
+                            exc,
+                        )
+
+        widget = getattr(self, "audio_widget", None)
+        set_widget_time = getattr(widget, "set_playhead_time", None)
+        if callable(set_widget_time):
+            fps_val = float(
+                getattr(self, "fps", 0.0)
+                or (getattr(audio_loader, "fps", 0.0) if audio_loader else 0.0)
+                or 0.0
+            )
+            if fps_val > 0.0:
+                with contextlib.suppress(Exception):
+                    set_widget_time(max(0.0, float(frame_number) / fps_val))
+
+    def _seek_video_from_audio_time(self, time_s: float) -> None:
+        """Jump the main video frame when the user clicks to seek inside AudioWidget."""
+        num_frames = getattr(self, "num_frames", None)
+        if num_frames is None or int(num_frames) <= 0:
+            return
+        fps_val = float(getattr(self, "fps", 0.0) or 29.97)
+        if fps_val <= 0.0:
+            fps_val = 29.97
+        target_frame = max(
+            0, min(int(round(max(0.0, float(time_s)) * fps_val)), int(num_frames) - 1)
+        )
+        jump_fn = getattr(self, "_jump_to_frame_from_log", None)
+        if callable(jump_fn) and getattr(self, "seekbar", None) is not None:
+            jump_fn(target_frame)
+            return
+        set_frame = getattr(self, "set_frame_number", None)
+        if callable(set_frame):
+            set_frame(target_frame)
+
+    def _import_audio_segments_to_behavior_timeline(self, segments: list) -> None:
+        """Convert AudioWidget labeled/detected segments into BehaviorController intervals."""
+        if not segments:
+            return
+        ctrl = getattr(self, "behavior_controller", None)
+        if ctrl is None or not hasattr(ctrl, "create_interval"):
+            QtWidgets.QMessageBox.information(
+                self,
+                self.tr("Audio Timeline Sync"),
+                self.tr(
+                    "Open a video project to send audio segments to the Behavior Timeline."
+                ),
+            )
             return
 
-        set_playhead = getattr(audio_loader, "set_playhead_frame", None)
-        if callable(set_playhead):
-            try:
-                set_playhead(frame_number)
-            except Exception as exc:
-                logger.debug(
-                    "Failed to align audio playhead for frame %s: %s",
-                    frame_number,
-                    exc,
-                )
-            return
+        fps_val = float(getattr(self, "fps", 0.0) or 0.0)
+        if fps_val <= 0.0:
+            loader = self._active_audio_loader()
+            fps_val = float(getattr(loader, "fps", 0.0) or 29.97) if loader else 29.97
+        num_frames = getattr(self, "num_frames", None)
+        max_frame = int(num_frames) - 1 if num_frames and int(num_frames) > 0 else None
 
-        frame_to_sample = getattr(audio_loader, "_frame_to_sample_index", None)
-        if callable(frame_to_sample) and hasattr(audio_loader, "_playhead_sample"):
-            try:
-                audio_loader._playhead_sample = frame_to_sample(frame_number)
-            except Exception as exc:
-                logger.debug(
-                    "Failed fallback audio playhead update for frame %s: %s",
-                    frame_number,
-                    exc,
+        subject_fn = getattr(self, "_current_subject_name", None)
+        subject = subject_fn() if callable(subject_fn) else None
+
+        def _ts_provider(frame_idx: int) -> Optional[float]:
+            return float(frame_idx) / fps_val if fps_val > 0.0 else None
+
+        added = 0
+        for seg in segments:
+            start_s = float(getattr(seg, "start_s", 0.0))
+            end_s = float(getattr(seg, "end_s", start_s))
+            label = (
+                str(getattr(seg, "label", "") or "vocalization").strip()
+                or "vocalization"
+            )
+            start_f = max(0, int(round(start_s * fps_val)))
+            end_f = max(start_f, int(round(end_s * fps_val)))
+            if max_frame is not None:
+                start_f = min(start_f, max_frame)
+                end_f = min(end_f, max_frame)
+
+            comment_parts = []
+            notes = str(getattr(seg, "notes", "") or "").strip()
+            if notes:
+                comment_parts.append(notes)
+            metrics = getattr(seg, "metrics", None)
+            if metrics is not None:
+                comment_parts.append(
+                    f"audio: {metrics.dominant_freq_hz:.0f}Hz, {metrics.rms_dbfs:.1f}dBFS"
                 )
+            comment = "; ".join(comment_parts) if comment_parts else None
+
+            ctrl.create_interval(
+                behavior=label,
+                start_frame=start_f,
+                end_frame=end_f,
+                subject=subject,
+                category="Audio",
+                comment=comment,
+                timestamp_provider=_ts_provider,
+            )
+            added += 1
+
+        refresh_log = getattr(self, "_refresh_behavior_log", None)
+        if callable(refresh_log):
+            with contextlib.suppress(Exception):
+                refresh_log()
+        if getattr(self, "seekbar", None) is not None:
+            with contextlib.suppress(Exception):
+                self.seekbar.setTickMarks()
+        bar = self.statusBar() if hasattr(self, "statusBar") else None
+        if bar is not None:
+            bar.showMessage(
+                self.tr("Added %d audio segment(s) to the Behavior Timeline.") % added,
+                4000,
+            )
 
     def openCaption(self):
         from annolid.gui.widgets.caption import CaptionWidget
@@ -321,7 +496,6 @@ class MediaWorkflowMixin:
             self.caption_dock.setObjectName("Caption")
             self.caption_widget = CaptionWidget()
             self.caption_dock.setWidget(self.caption_widget)
-            self.caption_dock.installEventFilter(self.caption_widget)
             self.addDockWidget(Qt.BottomDockWidgetArea, self.caption_dock)
             self._apply_fixed_dock_sizes()
 
@@ -344,33 +518,77 @@ class MediaWorkflowMixin:
         widget.set_host_window(self)
         widget.set_default_visual_share_mode(attach_canvas=True, attach_window=False)
 
-        if self.video_file and self.fps and self.num_frames:
-            widget.set_video_context(
-                self.video_file,
-                self.fps,
-                self.num_frames,
-            )
-            try:
-                widget.set_video_segments(self._current_video_defined_segments)
-            except Exception:
-                pass
-
         if self.filename:
             widget.set_image_path(self.filename)
-        if self.video_loader is not None:
+
+        # Hydrate video context once (avoid redundant sidecar/frame extraction work).
+        has_video_meta = bool(
+            getattr(self, "video_file", None)
+            and getattr(self, "fps", None)
+            and getattr(self, "num_frames", None)
+        )
+        if has_video_meta or getattr(self, "video_loader", None) is not None:
             widget.set_video_context(
-                self.video_file,
-                self.fps,
-                self.num_frames,
+                getattr(self, "video_file", None),
+                getattr(self, "fps", None),
+                getattr(self, "num_frames", None),
+            )
+            try:
+                widget.set_video_segments(
+                    getattr(self, "_current_video_defined_segments", [])
+                )
+            except Exception:
+                pass
+            if getattr(widget, "behavior_widget", None) is not None:
+                try:
+                    widget.behavior_widget.set_current_frame(
+                        getattr(self, "frame_number", None)
+                    )
+                except Exception:
+                    pass
+
+        # Sync any already-loaded caption for the active image/frame into the widget.
+        existing_caption = ""
+        label_file = getattr(self, "labelFile", None)
+        if label_file is not None and hasattr(label_file, "get_caption"):
+            try:
+                existing_caption = str(label_file.get_caption() or "")
+            except Exception:
+                existing_caption = ""
+        if not existing_caption and hasattr(self.canvas, "getCaption"):
+            try:
+                existing_caption = str(self.canvas.getCaption() or "")
+            except Exception:
+                existing_caption = ""
+        if existing_caption and not widget.get_caption():
+            widget.set_caption(existing_caption)
+
+    def _load_data_in_caption_widget(self, video_file: Optional[str]) -> None:
+        """Synchronize video context and timeline captions into an open CaptionWidget."""
+        widget = getattr(self, "caption_widget", None)
+        if widget is None or not video_file:
+            return
+        try:
+            widget.set_video_context(
+                video_file,
+                getattr(self, "fps", None),
+                getattr(self, "num_frames", None),
             )
             widget.set_video_segments(
                 getattr(self, "_current_video_defined_segments", [])
             )
-            if getattr(widget, "behavior_widget", None) is not None:
-                try:
-                    widget.behavior_widget.set_current_frame(self.frame_number)
-                except Exception:
-                    pass
+            behavior_widget = getattr(widget, "behavior_widget", None)
+            if behavior_widget is not None:
+                behavior_widget.set_current_frame(getattr(self, "frame_number", None))
+            self._apply_timeline_caption_if_available(
+                getattr(self, "frame_number", None), only_if_empty=True
+            )
+        except Exception:
+            logger.debug(
+                "Failed synchronizing video context in caption widget for %s.",
+                video_file,
+                exc_info=True,
+            )
 
     def open_mini_cpm_chat_dock(self) -> None:
         """Open the dedicated AI chat dock preconfigured for MiniCPM-o."""
@@ -569,6 +787,8 @@ class MediaWorkflowMixin:
 
         self.imagePath = image_path
         self.filename = os.path.basename(image_path)
+        if getattr(self, "caption_widget", None) is not None:
+            self.caption_widget.set_image_path(image_path)
         bar = self.statusBar() if hasattr(self, "statusBar") else None
         if bar is not None:
             bar.showMessage(self.tr("Generated image loaded: %s") % image_path)

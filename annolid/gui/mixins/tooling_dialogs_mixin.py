@@ -228,7 +228,14 @@ class ToolingDialogsMixin:
         if self.caption_widget is None:
             self.openCaption()
         if self.caption_widget is not None:
-            self.caption_widget.set_caption(cleaned)
+            try:
+                self.caption_widget.set_caption(cleaned, mark_dirty=True)
+            except TypeError:
+                self.caption_widget.set_caption(cleaned)
+                if hasattr(self, "canvas") and hasattr(self.canvas, "setCaption"):
+                    self.canvas.setCaption(cleaned)
+                if hasattr(self, "setDirty"):
+                    self.setDirty()
 
     def _save_canvas_screenshot(self):
         self.canvas_screenshot_widget.save_canvas_screenshot(filename=self.filename)
@@ -237,7 +244,8 @@ class ToolingDialogsMixin:
         from annolid.gui.widgets.downsample_videos_dialog import VideoRescaleWidget
 
         video_downsample_widget = VideoRescaleWidget(
-            initial_video_path=getattr(self, "video_file", None)
+            initial_video_path=getattr(self, "video_file", None),
+            parent=self,
         )
         video_downsample_widget.exec_()
 
@@ -405,6 +413,25 @@ class ToolingDialogsMixin:
                 jump_fn = getattr(self, "_jump_to_frame_from_log", None)
                 if callable(jump_fn):
                     dialog.jumpToFrameRequested.connect(jump_fn)
+                queue_fn = getattr(self, "_queue_frames_for_labeling", None)
+                if callable(queue_fn) and hasattr(dialog, "queueFramesRequested"):
+                    dialog.queueFramesRequested.connect(
+                        lambda indices, vpath, reasons: queue_fn(
+                            indices,
+                            video_path=vpath,
+                            task="tracking",
+                            algo="track_qc",
+                            feature_backend="track_qc",
+                            reasons_by_frame=reasons,
+                            role="track_qc_review",
+                        )
+                    )
+                if hasattr(dialog, "openIdentityGovernorRequested"):
+                    dialog.openIdentityGovernorRequested.connect(
+                        lambda folder: self.open_identity_governor_dialog(
+                            annotation_dir=folder or None
+                        )
+                    )
                 dialog.finished.connect(
                     lambda *_: setattr(self, "_analysis_studio_dialog", None)
                 )
@@ -752,28 +779,110 @@ class ToolingDialogsMixin:
             logger.debug("Could not open OCR Studio: %s", exc)
 
     def _add_real_time_stamps(self):
+        existing_thread = getattr(self, "_timestamp_annotator_thread", None)
+        if existing_thread is not None and existing_thread.isRunning():
+            QtWidgets.QMessageBox.information(
+                self,
+                self.tr("Busy"),
+                self.tr("Timestamp annotation is already running."),
+            )
+            return
+
+        start_dir = (
+            str(Path(self.video_file).parent)
+            if getattr(self, "video_file", None)
+            else getattr(self, "lastOpenDir", None) or str(Path.home())
+        )
         folder = QtWidgets.QFileDialog.getExistingDirectory(
-            self, self.tr("Select folder to annotate"), str(Path.home())
+            self, self.tr("Select folder to annotate"), start_dir
         )
         if not folder:
             return
-        try:
-            from annolid.postprocessing.video_timestamp_annotator import (
-                process_directory,
-            )
 
-            process_directory(Path(folder))
-            QtWidgets.QMessageBox.information(
-                self,
-                self.tr("Done"),
-                f"{self.tr('All CSVs have been updated in:')}\n{folder}",
-            )
-        except Exception as e:
+        class _TimestampAnnotatorWorker(QtCore.QObject):
+            finished = QtCore.Signal(dict)
+            failed = QtCore.Signal(str)
+
+            def __init__(self, target_folder: str) -> None:
+                super().__init__()
+                self._target_folder = target_folder
+
+            @QtCore.Slot()
+            def run(self) -> None:
+                try:
+                    from annolid.postprocessing.video_timestamp_annotator import (
+                        process_directory,
+                    )
+
+                    stats = process_directory(Path(self._target_folder))
+                    self.finished.emit(dict(stats or {}))
+                except Exception as exc:
+                    self.failed.emit(str(exc))
+
+        thread = QtCore.QThread(self)
+        worker = _TimestampAnnotatorWorker(folder)
+        worker.moveToThread(thread)
+
+        def _cleanup() -> None:
+            self._timestamp_annotator_thread = None
+            self._timestamp_annotator_worker = None
+            worker.deleteLater()
+            thread.deleteLater()
+
+        def _on_finished(stats: dict) -> None:
+            updated = int(stats.get("updated", 0))
+            csvs_found = int(stats.get("csvs_found", 0))
+            skipped = int(stats.get("skipped", 0))
+            unmatched = int(stats.get("unmatched", 0))
+            if hasattr(self, "status"):
+                self.status(
+                    f"Real-time timestamps updated for {updated}/{csvs_found} CSV(s)."
+                )
+            if csvs_found == 0:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    self.tr("No CSV Files Found"),
+                    f"{self.tr('No CSV files were found in:')}\n{folder}",
+                )
+            elif updated == 0:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    self.tr("No CSVs Updated"),
+                    (
+                        f"{self.tr('No CSVs were updated in:')}\n{folder}\n\n"
+                        f"CSVs found: {csvs_found}, skipped: {skipped}, unmatched: {unmatched}"
+                    ),
+                )
+            else:
+                QtWidgets.QMessageBox.information(
+                    self,
+                    self.tr("Done"),
+                    (
+                        f"{self.tr('Timestamp annotation complete in:')}\n{folder}\n\n"
+                        f"Updated: {updated}/{csvs_found} CSV(s) "
+                        f"(skipped: {skipped}, unmatched: {unmatched})"
+                    ),
+                )
+
+        def _on_failed(err_text: str) -> None:
             QtWidgets.QMessageBox.critical(
                 self,
                 self.tr("Error"),
-                f"{self.tr('Failed to add real-time stamps:')}\n{e}",
+                f"{self.tr('Failed to add real-time stamps:')}\n{err_text}",
             )
+
+        thread.started.connect(worker.run)
+        worker.finished.connect(_on_finished)
+        worker.failed.connect(_on_failed)
+        worker.finished.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(_cleanup)
+
+        self._timestamp_annotator_thread = thread
+        self._timestamp_annotator_worker = worker
+        if hasattr(self, "status"):
+            self.status(f"Annotating real-time timestamps in {folder}...")
+        thread.start()
 
     def convert_sleap_h5_to_labelme(self):
         from annolid.gui.widgets.convert_sleap_dialog import ConvertSleapDialog
@@ -815,7 +924,9 @@ class ToolingDialogsMixin:
                 "Failed to refresh dashboard after batch relabel.", exc_info=True
             )
 
-    def open_identity_governor_dialog(self) -> None:
+    def open_identity_governor_dialog(
+        self, *, annotation_dir: str | Path | None = None
+    ) -> None:
         from annolid.gui.widgets.identity_governor_dialog import (
             IdentityGovernorDialog,
         )
@@ -824,7 +935,9 @@ class ToolingDialogsMixin:
             dialog = getattr(self, "_identity_governor_dialog", None)
             if dialog is None:
                 initial_root = None
-                if getattr(self, "video_results_folder", None):
+                if annotation_dir and str(annotation_dir).strip():
+                    initial_root = Path(str(annotation_dir)).expanduser().resolve()
+                elif getattr(self, "video_results_folder", None):
                     initial_root = Path(self.video_results_folder).resolve()
                 elif getattr(self, "annotation_dir", None):
                     initial_root = Path(self.annotation_dir).resolve()
@@ -837,6 +950,10 @@ class ToolingDialogsMixin:
                     initial_annotation_dir=initial_root,
                     parent=self,
                 )
+                dialog.jump_to_frame_requested.connect(
+                    self._on_identity_governor_jump_to_frame
+                )
+                dialog.repair_applied.connect(self._on_identity_governor_repair_applied)
                 dialog.finished.connect(
                     lambda *_: setattr(self, "_identity_governor_dialog", None)
                 )
@@ -844,6 +961,13 @@ class ToolingDialogsMixin:
                     lambda *_: setattr(self, "_identity_governor_dialog", None)
                 )
                 self._identity_governor_dialog = dialog
+            elif annotation_dir and str(annotation_dir).strip():
+                resolved_target = str(Path(str(annotation_dir)).expanduser().resolve())
+                if hasattr(dialog, "annotation_dir_edit"):
+                    dialog.annotation_dir_edit.setText(resolved_target)
+                    inspect_fn = getattr(dialog, "_inspect_current_folder", None)
+                    if callable(inspect_fn):
+                        inspect_fn(quiet=True)
 
             dialog.show()
             dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
@@ -852,6 +976,63 @@ class ToolingDialogsMixin:
             QtWidgets.QApplication.processEvents()
         except Exception as exc:
             logger.debug("Could not open identity governor dialog: %s", exc)
+
+    def _on_identity_governor_jump_to_frame(self, frame_number: int) -> None:
+        try:
+            if hasattr(self, "set_frame_number"):
+                self.set_frame_number(int(frame_number))
+        except Exception:
+            logger.debug(
+                "Failed to jump to frame %s from Identity Governor.",
+                frame_number,
+                exc_info=True,
+            )
+
+    def _on_identity_governor_repair_applied(self, result: object) -> None:
+        from annolid.infrastructure import AnnotationStore
+
+        try:
+            AnnotationStore.invalidate_cache()
+        except Exception:
+            logger.debug(
+                "Failed to invalidate AnnotationStore cache after identity repair.",
+                exc_info=True,
+            )
+
+        try:
+            repaired_dir = getattr(result, "annotation_dir", None)
+            active_dir = getattr(self, "video_results_folder", None) or getattr(
+                self, "annotation_dir", None
+            )
+            same_folder = False
+            if repaired_dir and active_dir:
+                same_folder = (
+                    Path(repaired_dir).expanduser().resolve()
+                    == Path(active_dir).expanduser().resolve()
+                )
+            if (
+                same_folder
+                and not bool(getattr(self, "dirty", False))
+                and hasattr(self, "set_frame_number")
+                and getattr(self, "frame_number", None) is not None
+            ):
+                self.set_frame_number(int(self.frame_number))
+        except Exception:
+            logger.debug(
+                "Failed to reload active frame after identity repair.", exc_info=True
+            )
+
+        try:
+            dashboard_dialog = getattr(
+                self, "_labeling_progress_dashboard_dialog", None
+            )
+            dashboard = getattr(dashboard_dialog, "dashboard", None)
+            if dashboard is not None:
+                dashboard.refresh_stats()
+        except Exception:
+            logger.debug(
+                "Failed to refresh dashboard after identity repair.", exc_info=True
+            )
 
     def open_pose_schema_dialog(self):
         point_labels = [

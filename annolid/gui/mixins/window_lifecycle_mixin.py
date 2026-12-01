@@ -142,19 +142,27 @@ class WindowLifecycleMixin:
                 queue_widget.set_video_context(None, autoload_queue=False)
         except (AttributeError, RuntimeError, TypeError) as exc:
             logger.debug("Failed clearing label queue state: %s", exc)
+        if hasattr(self.canvas, "setCaption"):
+            self.canvas.setCaption("")
         if self.caption_widget is not None:
+            self.caption_widget.set_caption("")
+            self.caption_widget.set_image_path("")
             self.caption_widget.set_video_context(None, None, None)
             self.caption_widget.set_video_segments([])
 
     def _closefile_reset_audio_and_slider_state(self) -> None:
-        self._release_audio_loader()
-        if self.audio_widget:
-            self.audio_widget.set_audio_loader(None)
-            self.audio_widget.close()
-        self.audio_widget = None
-        if self.audio_dock:
-            self.audio_dock.close()
-        self.audio_dock = None
+        cleanup_audio = getattr(self, "_cleanup_audio_ui", None)
+        if callable(cleanup_audio):
+            cleanup_audio()
+        else:
+            self._release_audio_loader()
+            if self.audio_widget:
+                self.audio_widget.set_audio_loader(None)
+                self.audio_widget.close()
+            self.audio_widget = None
+            if self.audio_dock:
+                self.audio_dock.close()
+            self.audio_dock = None
         self.annotation_dir = None
         if self.seekbar is not None:
             self.statusBar().removeWidget(self.seekbar)

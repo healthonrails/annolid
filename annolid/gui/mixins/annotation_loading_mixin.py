@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 from qtpy import QtCore, QtWidgets
 
+from annolid.annotation.shape_io import deserialize_shape_record
 from annolid.gui.brain_3d_model import (
     Brain3DConfig,
     apply_coronal_polygon_edit,
@@ -62,6 +63,7 @@ class AnnotationLoadingMixin:
     _FRAME_LABEL_CACHE_KEY = "_frame_label_cache"
     _FRAME_LABEL_CACHE_MAX_ENTRIES = 48
     _FRAME_STORE_HAS_FRAME_CACHE_KEY = "_frame_store_has_frame_cache"
+    _FRAME_STORE_HAS_FRAME_CACHE_MAX_ENTRIES = 2048
     _FRAME_LABEL_SOURCE_INDEX_CACHE_KEY = "_frame_label_source_index_cache"
     _FRAME_LABEL_PREFETCH_QUEUE_KEY = "_frame_label_prefetch_queue"
     _FRAME_LABEL_PREFETCH_ACTIVE_KEY = "_frame_label_prefetch_active"
@@ -509,14 +511,15 @@ class AnnotationLoadingMixin:
         baseline: dict = {}
         current_other_data = getattr(self, "otherData", None)
         if isinstance(current_other_data, dict):
-            if "large_image" in current_other_data:
-                baseline["large_image"] = current_other_data["large_image"]
-            if "svg_overlays" in current_other_data:
-                baseline["svg_overlays"] = current_other_data["svg_overlays"]
-            if "label_image_overlay" in current_other_data:
-                baseline["label_image_overlay"] = current_other_data[
-                    "label_image_overlay"
-                ]
+            for key in (
+                "large_image",
+                "svg_overlays",
+                "label_image_overlay",
+                "raster_image_layers",
+                "base_raster_visible",
+            ):
+                if key in current_other_data:
+                    baseline[key] = current_other_data[key]
         return baseline
 
     def _large_image_page_label_file(
@@ -1691,6 +1694,8 @@ class AnnotationLoadingMixin:
                 _apply_loaded_shapes(label_file.shapes)
                 self.update_flags_from_file(label_file)
                 caption = label_file.get_caption()
+                if hasattr(self.canvas, "setCaption"):
+                    self.canvas.setCaption(caption or "")
                 if getattr(self, "caption_widget", None) is not None:
                     if caption:
                         self.caption_widget.set_caption(caption)
@@ -1721,6 +1726,8 @@ class AnnotationLoadingMixin:
         if hasattr(self.canvas, "setBehaviorText"):
             self.canvas.setBehaviorText(None)
         _apply_loaded_shapes(fallback_shapes or [])
+        if hasattr(self.canvas, "setCaption"):
+            self.canvas.setCaption("")
         if getattr(self, "caption_widget", None) is not None:
             self.caption_widget.set_caption("")
             self.caption_widget.set_image_path(
@@ -1754,11 +1761,20 @@ class AnnotationLoadingMixin:
             caption = self.labelFile.get_caption() if self.labelFile else None
         except AttributeError:
             caption = None
+        if hasattr(self.canvas, "setCaption"):
+            self.canvas.setCaption(caption or "")
         if caption is not None and len(caption) > 0:
             if self.caption_widget is None:
                 self.openCaption()
             self.caption_widget.set_caption(caption)
             self.caption_widget.set_image_path(self.filename)
+        elif (
+            self.caption_widget is not None
+            and getattr(self, "video_loader", None) is None
+        ):
+            self.caption_widget.set_caption("")
+            if getattr(self, "filename", None):
+                self.caption_widget.set_image_path(self.filename)
 
     def update_flags_from_file(self, label_file):
         """Update flags from label file with proper validation and error handling."""
@@ -1813,30 +1829,52 @@ class AnnotationLoadingMixin:
         except Exception as e:
             logger.error(f"Error updating flags: {e}")
 
-    def _annotation_store_has_frame(self, label_json_file: str) -> bool:
-        """Return True if the annotation store contains a record for the given label path."""
+    def _probe_annotation_store_frame(
+        self, label_json_file: str | Path
+    ) -> tuple[bool, Optional[Path], Optional[tuple[int, ...]]]:
+        """Probe whether ``AnnotationStore`` has a record for ``label_json_file``.
+
+        Returns ``(has_frame, store_path, signature)`` using a single ``stat()``
+        call, live write-session buffer awareness, and a bounded LRU cache so
+        scrubbing long videos stays fast and reflects in-flight writes.
+        """
         try:
             path = Path(label_json_file)
             frame_number = AnnotationStore.frame_number_from_path(path)
             if frame_number is None:
-                return False
+                return False, None, None
             store = AnnotationStore.for_frame_path(path)
-            if not store.store_path.exists():
-                return False
+            store_path = Path(store.store_path)
+            buf_count, buf_write_ns = (
+                store.active_buffer_signature()
+                if hasattr(store, "active_buffer_signature")
+                else (0, -1)
+            )
             try:
-                stat_result = store.store_path.stat()
-                store_signature = (
-                    int(getattr(stat_result, "st_mtime_ns", 0)),
-                    int(getattr(stat_result, "st_size", 0)),
-                )
+                stat_result = store_path.stat()
+                mtime_ns = int(getattr(stat_result, "st_mtime_ns", 0))
+                file_size = int(getattr(stat_result, "st_size", 0))
             except OSError:
-                store_signature = (-1, -1)
+                if buf_count <= 0:
+                    return False, None, None
+                mtime_ns = -1
+                file_size = -1
+
+            store_signature: tuple[int, ...] = (
+                (mtime_ns, file_size)
+                if buf_count == 0 and buf_write_ns < 0
+                else (mtime_ns, file_size, int(buf_count), int(buf_write_ns))
+            )
             cache = getattr(self, self._FRAME_STORE_HAS_FRAME_CACHE_KEY, None)
-            if not isinstance(cache, dict):
-                cache = {}
+            if not isinstance(cache, OrderedDict):
+                cache = (
+                    OrderedDict(cache.items())
+                    if isinstance(cache, dict)
+                    else OrderedDict()
+                )
                 setattr(self, self._FRAME_STORE_HAS_FRAME_CACHE_KEY, cache)
             cache_key = (
-                str(store.store_path),
+                str(store_path),
                 int(frame_number),
             )
             cached_value = cache.get(cache_key)
@@ -1849,59 +1887,108 @@ class AnnotationLoadingMixin:
             if isinstance(cached_value, dict):
                 cached_has_frame = cached_value.get("has_frame")
                 cached_signature = cached_value.get("signature")
-                if isinstance(cached_has_frame, bool):
-                    if cached_signature == store_signature:
-                        return cached_has_frame
-                    # Store changed since cached result. Re-check once.
+                if (
+                    isinstance(cached_has_frame, bool)
+                    and cached_signature == store_signature
+                ):
+                    cache.move_to_end(cache_key)
+                    return cached_has_frame, store_path, store_signature
             has_frame = bool(store.get_frame_fast(frame_number))
             cache[cache_key] = {
                 "has_frame": bool(has_frame),
                 "signature": store_signature,
             }
-            return has_frame
+            cache.move_to_end(cache_key)
+            max_entries = max(
+                1, int(getattr(self, "_FRAME_STORE_HAS_FRAME_CACHE_MAX_ENTRIES", 2048))
+            )
+            while len(cache) > max_entries:
+                cache.popitem(last=False)
+            return has_frame, store_path, store_signature
         except Exception:
-            return False
+            return False, None, None
+
+    def _annotation_store_has_frame(self, label_json_file: str) -> bool:
+        """Return True if the annotation store contains a record for the given label path."""
+        has_frame, _store_path, _sig = self._probe_annotation_store_frame(
+            label_json_file
+        )
+        return has_frame
 
     def _label_candidate_cache_token(self, candidate: Path) -> tuple | None:
         """Return a freshness token for on-demand frame label loading."""
-        if (
-            str(candidate.suffix or "").lower() == ".json"
-            and candidate.exists()
-            and candidate.is_file()
-            and candidate.with_suffix(".png").exists()
-        ):
+        is_json = str(candidate.suffix or "").lower() == ".json"
+        file_stat = None
+        try:
+            if candidate.is_file():
+                file_stat = candidate.stat()
+        except OSError:
+            file_stat = None
+
+        if is_json and file_stat is not None:
             try:
-                stat_result = candidate.stat()
-                return (
-                    "file_manual",
-                    str(candidate),
-                    int(getattr(stat_result, "st_mtime_ns", 0)),
-                    int(getattr(stat_result, "st_size", 0)),
-                )
+                if candidate.with_suffix(".png").exists():
+                    return (
+                        "file_manual",
+                        str(candidate),
+                        int(getattr(file_stat, "st_mtime_ns", 0)),
+                        int(getattr(file_stat, "st_size", 0)),
+                    )
             except Exception:
                 logger.debug(
-                    "Failed to stat manual label candidate %s.",
+                    "Failed to check manual label candidate %s.",
                     candidate,
                     exc_info=True,
                 )
 
+        # Probe AnnotationStore at most once per candidate lookup.
+        store_checked = False
+        store_has_frame = False
+        store_path: Optional[Path] = None
+        store_sig: Optional[tuple[int, ...]] = None
+        use_fast_probe = (
+            type(self)._annotation_store_has_frame
+            is AnnotationLoadingMixin._annotation_store_has_frame
+        )
+
+        def _ensure_store_probed() -> None:
+            nonlocal store_checked, store_has_frame, store_path, store_sig
+            if store_checked:
+                return
+            store_checked = True
+            if use_fast_probe:
+                store_has_frame, store_path, store_sig = (
+                    self._probe_annotation_store_frame(candidate)
+                )
+            else:
+                store_has_frame = bool(self._annotation_store_has_frame(candidate))
+                if store_has_frame:
+                    store = AnnotationStore.for_frame_path(candidate)
+                    cand_store_path = Path(store.store_path)
+                    try:
+                        st = cand_store_path.stat()
+                        store_path = cand_store_path
+                        store_sig = (
+                            int(getattr(st, "st_mtime_ns", 0)),
+                            int(getattr(st, "st_size", 0)),
+                        )
+                    except OSError:
+                        store_path = None
+                        store_sig = None
+
         prefer_store = bool(
             getattr(self, "_PREFER_ANNOTATION_STORE_OVER_FRAME_JSON", True)
         )
-        if prefer_store and str(candidate.suffix or "").lower() == ".json":
+        if prefer_store and is_json:
             try:
-                if self._annotation_store_has_frame(candidate):
-                    store = AnnotationStore.for_frame_path(candidate)
-                    store_path = Path(store.store_path)
-                    if store_path.exists():
-                        stat_result = store_path.stat()
-                        return (
-                            "store_preferred",
-                            str(candidate),
-                            str(store_path),
-                            int(getattr(stat_result, "st_mtime_ns", 0)),
-                            int(getattr(stat_result, "st_size", 0)),
-                        )
+                _ensure_store_probed()
+                if store_has_frame and store_path is not None and store_sig is not None:
+                    return (
+                        "store_preferred",
+                        str(candidate),
+                        str(store_path),
+                        *store_sig,
+                    )
             except Exception:
                 logger.debug(
                     "Failed to resolve store-preferred token for %s.",
@@ -1909,31 +1996,24 @@ class AnnotationLoadingMixin:
                     exc_info=True,
                 )
 
-        try:
-            if candidate.exists() and candidate.is_file():
-                stat_result = candidate.stat()
-                return (
-                    "file",
-                    str(candidate),
-                    int(getattr(stat_result, "st_mtime_ns", 0)),
-                    int(getattr(stat_result, "st_size", 0)),
-                )
-        except Exception:
-            logger.debug("Failed to stat label candidate %s.", candidate, exc_info=True)
+        if file_stat is not None:
+            return (
+                "file",
+                str(candidate),
+                int(getattr(file_stat, "st_mtime_ns", 0)),
+                int(getattr(file_stat, "st_size", 0)),
+            )
 
         try:
-            if not self._annotation_store_has_frame(candidate):
+            _ensure_store_probed()
+            if not store_has_frame:
                 return None
-            store = AnnotationStore.for_frame_path(candidate)
-            store_path = Path(store.store_path)
-            if store_path.exists():
-                stat_result = store_path.stat()
+            if store_path is not None and store_sig is not None:
                 return (
                     "store",
                     str(candidate),
                     str(store_path),
-                    int(getattr(stat_result, "st_mtime_ns", 0)),
-                    int(getattr(stat_result, "st_size", 0)),
+                    *store_sig,
                 )
             return ("store", str(candidate), "unknown")
         except Exception:
@@ -1943,6 +2023,21 @@ class AnnotationLoadingMixin:
                 exc_info=True,
             )
         return None
+
+    _STORE_STANDARD_RECORD_KEYS = frozenset(
+        {
+            "version",
+            "imageData",
+            "imagePath",
+            "shapes",
+            "flags",
+            "imageHeight",
+            "imageWidth",
+            "caption",
+            "frame",
+            "otherData",
+        }
+    )
 
     def _load_store_backed_label_file(self, candidate: Path):
         try:
@@ -1955,12 +2050,38 @@ class AnnotationLoadingMixin:
                 record = store.get_frame(frame_number)
             if not isinstance(record, dict):
                 return None
-            shapes = list(record.get("shapes") or [])
+            shapes = []
+            for idx, raw_shape in enumerate(record.get("shapes") or []):
+                if not isinstance(raw_shape, dict):
+                    continue
+                try:
+                    shapes.append(deserialize_shape_record(raw_shape))
+                except Exception as shape_exc:
+                    logger.warning(
+                        "Skipping malformed shape #%d in store frame %s (%s): %s",
+                        idx,
+                        frame_number,
+                        candidate,
+                        shape_exc,
+                    )
             flags = dict(record.get("flags") or {})
             caption = record.get("caption")
+            other_data: dict = {}
+            if isinstance(record.get("otherData"), dict):
+                other_data.update(record["otherData"])
+            for key, value in record.items():
+                if key not in self._STORE_STANDARD_RECORD_KEYS:
+                    other_data[key] = value
             return SimpleNamespace(
                 shapes=shapes,
                 flags=flags,
+                otherData=other_data,
+                imagePath=record.get("imagePath"),
+                imageHeight=record.get("imageHeight"),
+                imageWidth=record.get("imageWidth"),
+                imageData=None,
+                filename=str(candidate),
+                caption=caption,
                 get_caption=(lambda value=caption: value),
             )
         except Exception:
@@ -2256,7 +2377,7 @@ class AnnotationLoadingMixin:
                 break
             try:
                 token_kind = str(token[0]) if token else ""
-                if token_kind == "store_preferred":
+                if token_kind in {"store_preferred", "store"}:
                     label_file = self._load_store_backed_label_file(candidate)
                     if label_file is None:
                         continue
@@ -2606,7 +2727,7 @@ class AnnotationLoadingMixin:
             if label_file is None:
                 try:
                     token_kind = str(cache_token[0]) if cache_token else ""
-                    if token_kind == "store_preferred":
+                    if token_kind in {"store_preferred", "store"}:
                         label_file = self._load_store_backed_label_file(candidate)
                         if label_file is None:
                             continue
@@ -2692,6 +2813,8 @@ class AnnotationLoadingMixin:
 
             try:
                 caption = label_file.get_caption()
+                if hasattr(self.canvas, "setCaption"):
+                    self.canvas.setCaption(caption or "")
                 if caption is not None and len(caption) > 0:
                     if self.caption_widget is None:
                         self.openCaption()
@@ -2745,6 +2868,8 @@ class AnnotationLoadingMixin:
                     frame_number, only_if_empty=False
                 )
                 if not applied:
+                    if canvas is not None and hasattr(canvas, "setCaption"):
+                        canvas.setCaption("")
                     self.caption_widget.set_caption("")
             except Exception:
                 logger.debug(
@@ -2752,4 +2877,6 @@ class AnnotationLoadingMixin:
                     frame_number,
                     exc_info=True,
                 )
+        elif canvas is not None and hasattr(canvas, "setCaption"):
+            canvas.setCaption("")
         return False
