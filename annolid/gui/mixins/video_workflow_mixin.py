@@ -567,7 +567,9 @@ class VideoWorkflowMixin:
                     )
                 setattr(self.frame_loader, "_annolid_signals_connected", True)
             if not self.frame_worker.isRunning():
-                self.frame_worker.start()
+                # Pass NormalPriority positionally for PyQt5/PySide6 compatibility
+                # (PyQt5 SIP rejects the `priority=` keyword argument).
+                self.frame_worker.start(QtCore.QThread.NormalPriority)
             _log_step("connect_frame_loader")
 
             # Prioritize first-frame paint; defer expensive enrichment work so the
