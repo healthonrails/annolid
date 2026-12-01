@@ -18,7 +18,9 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 import math
+import os
 from pathlib import Path
+import tempfile
 from typing import Any, Callable, Deque, Dict, Mapping, Optional, Sequence, Tuple
 
 import cv2
@@ -571,6 +573,9 @@ def render_pose_video(
 
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    if width <= 0 or height <= 0:
+        cap.release()
+        raise RuntimeError(f"Invalid video dimensions ({width}x{height}) for: {vpath}")
     src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
     if not math.isfinite(src_fps) or src_fps <= 0.0:
         src_fps = 30.0
@@ -590,10 +595,33 @@ def render_pose_video(
     else:
         end_f = req_end
 
-    fourcc = cv2.VideoWriter_fourcc(*str(cfg.codec or "mp4v")[:4])
-    writer = cv2.VideoWriter(str(out_path), fourcc, out_fps, (width, height))
-    if not writer.isOpened():
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    suffix = out_path.suffix or ".mp4"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{out_path.stem}.",
+        suffix=f".tmp{suffix}",
+        dir=str(out_path.parent),
+    )
+    os.close(fd)
+    tmp_out_path = Path(tmp_name)
+    tmp_out_path.unlink(missing_ok=True)
+
+    candidate_codecs = list(
+        dict.fromkeys([str(cfg.codec or "mp4v")[:4], "mp4v", "avc1", "MJPG"])
+    )
+    writer = None
+    for codec_code in candidate_codecs:
+        fourcc = cv2.VideoWriter_fourcc(*codec_code)
+        candidate_writer = cv2.VideoWriter(
+            str(tmp_out_path), fourcc, out_fps, (width, height)
+        )
+        if candidate_writer.isOpened():
+            writer = candidate_writer
+            break
+        candidate_writer.release()
+    if writer is None:
         cap.release()
+        tmp_out_path.unlink(missing_ok=True)
         raise RuntimeError(f"Unable to open video writer for: {out_path}")
 
     trails: Dict[Tuple[str, str], Deque[Tuple[int, int]]] = {}
@@ -657,9 +685,16 @@ def render_pose_video(
                     pct, f"Rendered frame {cur_f} ({frames_rendered}/{span})"
                 )
             cur_f += 1
-    finally:
+    except BaseException:
         writer.release()
         cap.release()
+        tmp_out_path.unlink(missing_ok=True)
+        raise
+    else:
+        writer.release()
+        cap.release()
+        if tmp_out_path.exists():
+            os.replace(tmp_out_path, out_path)
 
     return PoseVideoRenderResult(
         video_path=str(vpath),

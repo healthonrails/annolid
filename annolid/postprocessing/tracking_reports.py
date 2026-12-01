@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 from datetime import datetime
 import re
+from annolid.utils.atomic_io import atomic_write_dataframe_csv, atomic_write_text
 from annolid.utils.logger import logger
 
 try:
@@ -83,6 +84,27 @@ def _resolve_gap_inputs(
     return raw, csv_path, json_dir, raw.stem
 
 
+def _extract_tracking_shape_names(shapes_list) -> set:
+    """Return tracked instance/body-part names from LabelMe shapes, excluding zones."""
+    from annolid.utils.body_part_shapes import (
+        format_shape_csv_tracking_name,
+        is_body_part_shape_payload,
+    )
+    from annolid.utils.zone_shapes import is_zone_shape_payload
+
+    names = set()
+    for shape in shapes_list or []:
+        if not isinstance(shape, dict) or is_zone_shape_payload(shape):
+            continue
+        if is_body_part_shape_payload(shape):
+            tname = format_shape_csv_tracking_name(shape)
+            if tname:
+                names.add(tname)
+        elif "label" in shape and shape["label"] is not None and shape["label"] != "":
+            names.add(shape["label"])
+    return names
+
+
 def find_tracking_gaps(video_path: str) -> dict:
     """
     Scans for tracking gaps based on a video file, tracking CSV, or frame JSON directory.
@@ -114,22 +136,24 @@ def find_tracking_gaps(video_path: str) -> dict:
     max_frame = -1
     if OPENCV_AVAILABLE and has_video_file:
         cap = cv2.VideoCapture(str(video_file))
-        if cap.isOpened():
-            frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            cap.release()
-            if frame_count > 0:
-                max_frame = frame_count - 1
-                logger.info(f"Video metadata: Total frames = {max_frame + 1}.")
+        try:
+            if cap.isOpened():
+                frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                if frame_count > 0:
+                    max_frame = frame_count - 1
+                    logger.info(f"Video metadata: Total frames = {max_frame + 1}.")
+                else:
+                    logger.warning(
+                        "Video metadata reported 0 frames for %s; inferring frame range from annotations.",
+                        video_file,
+                    )
             else:
                 logger.warning(
-                    "Video metadata reported 0 frames for %s; inferring frame range from annotations.",
+                    "Could not open video file %s with OpenCV; falling back to CSV/JSON frame range.",
                     video_file,
                 )
-        else:
-            logger.warning(
-                "Could not open video file %s with OpenCV; falling back to CSV/JSON frame range.",
-                video_file,
-            )
+        finally:
+            cap.release()
 
     if max_frame < 0 and tracking_csv is not None:
         _, _, max_frame = _presence_from_tracking_csv(tracking_csv)
@@ -178,31 +202,9 @@ def find_tracking_gaps(video_path: str) -> dict:
         )
     else:
         from annolid.utils.annotation_store import AnnotationStore
-        from annolid.utils.body_part_shapes import (
-            format_shape_csv_tracking_name,
-            is_body_part_shape_payload,
-        )
-        from annolid.utils.zone_shapes import is_zone_shape_payload
 
         frame_presence: dict[int, set] = {}
         all_instance_labels = set()
-
-        def _extract_shape_names(shapes_list) -> set:
-            names = set()
-            for shape in shapes_list or []:
-                if not isinstance(shape, dict) or is_zone_shape_payload(shape):
-                    continue
-                if is_body_part_shape_payload(shape):
-                    tname = format_shape_csv_tracking_name(shape)
-                    if tname:
-                        names.add(tname)
-                elif (
-                    "label" in shape
-                    and shape["label"] is not None
-                    and shape["label"] != ""
-                ):
-                    names.add(shape["label"])
-            return names
 
         disk_json_frames: set[int] = set()
         for file_path in json_directory.glob("*.json"):
@@ -216,11 +218,11 @@ def find_tracking_gaps(video_path: str) -> dict:
                     continue
 
                 frame_number = int(match.group(1))
-                with open(file_path, "r") as f:
+                with open(file_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
 
                 disk_json_frames.add(frame_number)
-                labels_in_frame = _extract_shape_names(data.get("shapes", []))
+                labels_in_frame = _extract_tracking_shape_names(data.get("shapes", []))
                 frame_presence.setdefault(frame_number, set()).update(labels_in_frame)
                 all_instance_labels.update(labels_in_frame)
             except (ValueError, IndexError, json.JSONDecodeError) as e:
@@ -235,7 +237,9 @@ def find_tracking_gaps(video_path: str) -> dict:
                     frame_number = int(fno)
                     if frame_number in disk_json_frames or not isinstance(rec, dict):
                         continue
-                    labels_in_frame = _extract_shape_names(rec.get("shapes", []))
+                    labels_in_frame = _extract_tracking_shape_names(
+                        rec.get("shapes", [])
+                    )
                     frame_presence.setdefault(frame_number, set()).update(
                         labels_in_frame
                     )
@@ -316,12 +320,14 @@ def summarize_tracking_gaps(
     has_video_file = video_file.is_file() and video_file.suffix.lower() != ".csv"
     if OPENCV_AVAILABLE and has_video_file:
         cap = cv2.VideoCapture(str(video_file))
-        if cap.isOpened():
-            total_frames = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
-            if eff_fps is None:
-                raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-                if raw_fps > 0:
-                    eff_fps = raw_fps
+        try:
+            if cap.isOpened():
+                total_frames = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+                if eff_fps is None:
+                    raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+                    if raw_fps > 0:
+                        eff_fps = raw_fps
+        finally:
             cap.release()
 
     all_labels: set[str] = set(str(k) for k in gaps_by_label.keys())
@@ -341,9 +347,10 @@ def summarize_tracking_gaps(
                     frame_idx = int(fno)
                     max_f = max(max_f, frame_idx)
                     if isinstance(payload, dict):
-                        for sh in payload.get("shapes", []) or []:
-                            if isinstance(sh, dict) and sh.get("label"):
-                                all_labels.add(str(sh["label"]))
+                        for name in _extract_tracking_shape_names(
+                            payload.get("shapes", [])
+                        ):
+                            all_labels.add(str(name))
             except Exception:
                 pass
         for p in json_dir.glob("*.json"):
@@ -356,9 +363,10 @@ def summarize_tracking_gaps(
                 max_f = max(max_f, int(m.group(1)))
                 try:
                     payload = json.loads(p.read_text(encoding="utf-8"))
-                    for sh in payload.get("shapes", []) or []:
-                        if isinstance(sh, dict) and sh.get("label"):
-                            all_labels.add(str(sh["label"]))
+                    for name in _extract_tracking_shape_names(
+                        payload.get("shapes", [])
+                    ):
+                        all_labels.add(str(name))
                 except Exception:
                     pass
         if total_frames <= 0 and max_f >= 0:
@@ -444,7 +452,7 @@ def generate_reports(gap_report: dict, video_path: str):
     csv_filename = output_path.parent / f"{output_path.stem}_gaps_report.csv"
     if csv_records:
         csv_df = pd.DataFrame(csv_records)
-        csv_df.to_csv(csv_filename, index=False)
+        atomic_write_dataframe_csv(csv_filename, csv_df, index=False)
         logger.info(f"Machine-readable gap report saved to: {csv_filename}")
     elif csv_filename.exists():
         csv_filename.unlink()
@@ -452,56 +460,55 @@ def generate_reports(gap_report: dict, video_path: str):
 
     # --- 2. Generate Human-Readable Markdown Report ---
     md_filename = output_path.parent / f"{output_path.stem}_tracking_gaps_report.md"
-    with open(md_filename, "w") as f:
-        f.write("# Tracking Gap Analysis Report\n\n")
-        f.write(f"**Analyzed Directory:** `{output_path}`\n")
-        f.write(
-            f"**Report Generated On:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-        )
+    lines = [
+        "# Tracking Gap Analysis Report\n\n",
+        f"**Analyzed Directory:** `{output_path}`\n",
+        f"**Report Generated On:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n",
+    ]
+    if not gap_report:
+        lines.append("## Analysis Complete: No Tracking Gaps Found\n\n")
+        lines.append("All tracked instances were present in all analyzed frames.\n")
+        atomic_write_text(md_filename, "".join(lines), encoding="utf-8")
+        logger.info(f"Human-readable report saved to: {md_filename}")
+        return md_filename
 
-        if not gap_report:
-            f.write("## Analysis Complete: No Tracking Gaps Found\n\n")
-            f.write("All tracked instances were present in all analyzed frames.\n")
-            logger.info(f"Human-readable report saved to: {md_filename}")
-            return md_filename
+    lines.append("## Summary of Detected Gaps\n\n")
+    lines.append(
+        "This report lists all time periods where a tracked instance was not found. "
+        "These 'gaps' may indicate that the animal left the frame, was occluded, "
+        "or that no JSON file was generated for that frame (no detections).\n\n"
+    )
 
-        f.write("## Summary of Detected Gaps\n\n")
-        f.write(
-            "This report lists all time periods where a tracked instance was not found. "
-            "These 'gaps' may indicate that the animal left the frame, was occluded, "
-            "or that no JSON file was generated for that frame (no detections).\n\n"
-        )
+    for label, gaps in gap_report.items():
+        lines.append(f"### Instance: `{label}`\n")
+        lines.append(f"* **Total Gaps Found:** {len(gaps)}\n\n")
+        lines.append("| Gap # | Start Frame | End Frame | Duration (frames) |\n")
+        lines.append("|:-----:|:-----------:|:---------:|:------------------|\n")
+        for i, gap in enumerate(gaps, 1):
+            lines.append(
+                f"| {i} | {gap['start_frame']} | {gap['end_frame']} | {gap['duration_frames']} |\n"
+            )
+        lines.append("\n")
 
-        for label, gaps in gap_report.items():
-            f.write(f"### Instance: `{label}`\n")
-            f.write(f"* **Total Gaps Found:** {len(gaps)}\n\n")
+    lines.append("## Actionable Recommendations\n\n")
+    lines.append(
+        "To fix these gaps, especially in cases where the animal was present but not tracked:\n\n"
+    )
+    lines.append("1.  **Navigate to the `Start Frame`** of a gap listed above.\n")
+    lines.append(
+        "2.  **Manually re-label** the animal with its correct instance label.\n"
+    )
+    lines.append(
+        "3.  Open the **'Define Video Segments'** tool from the 'Video Tools' menu.\n"
+    )
+    lines.append(
+        "4.  Create a new segment, setting its start to the `Start Frame` and its end to the `End Frame` of the gap.\n"
+    )
+    lines.append(
+        "5.  **Run tracking for just that segment.** This will efficiently fill in the missing annotations without re-processing the entire video.\n\n"
+    )
 
-            f.write("| Gap # | Start Frame | End Frame | Duration (frames) |\n")
-            f.write("|:-----:|:-----------:|:---------:|:------------------|\n")
-            for i, gap in enumerate(gaps, 1):
-                f.write(
-                    f"| {i} | {gap['start_frame']} | {gap['end_frame']} | {gap['duration_frames']} |\n"
-                )
-            f.write("\n")
-
-        f.write("## Actionable Recommendations\n\n")
-        f.write(
-            "To fix these gaps, especially in cases where the animal was present but not tracked:\n\n"
-        )
-        f.write("1.  **Navigate to the `Start Frame`** of a gap listed above.\n")
-        f.write(
-            "2.  **Manually re-label** the animal with its correct instance label.\n"
-        )
-        f.write(
-            "3.  Open the **'Define Video Segments'** tool from the 'Video Tools' menu.\n"
-        )
-        f.write(
-            "4.  Create a new segment, setting its start to the `Start Frame` and its end to the `End Frame` of the gap.\n"
-        )
-        f.write(
-            "5.  **Run tracking for just that segment.** This will efficiently fill in the missing annotations without re-processing the entire video.\n\n"
-        )
-
+    atomic_write_text(md_filename, "".join(lines), encoding="utf-8")
     logger.info(f"Human-readable report saved to: {md_filename}")
     return md_filename
 

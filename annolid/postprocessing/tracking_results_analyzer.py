@@ -10,6 +10,7 @@ try:
 except Exception:  # pragma: no cover - optional dependency
     plt = None  # type: ignore[assignment]
 from annolid.data.videos import CV2Video
+from annolid.utils.atomic_io import atomic_write_dataframe_csv, atomic_write_text
 from annolid.utils.logger import logger
 from annolid.postprocessing.zone_analysis_engine import GenericZoneEngine
 from annolid.postprocessing.social_zone_metrics import (
@@ -358,33 +359,44 @@ class TrackingResultsAnalyzer:
                     break
 
         if zone_path is None:
-            for root in potential_roots:
+            search_roots: list[Path] = []
+            seen_roots: set[Path] = set()
+            for root in (
+                *potential_roots,
+                self.video_path.parent / self.video_path.stem,
+            ):
                 if not root.is_dir():
                     continue
-                json_candidates = sorted(root.glob("*.json"))
-                for candidate in json_candidates:
+                try:
+                    resolved_root = root.resolve()
+                except OSError:
+                    resolved_root = root
+                if resolved_root in seen_roots:
+                    continue
+                seen_roots.add(resolved_root)
+                search_roots.append(root)
+
+            for root in search_roots:
+                all_jsons = sorted(root.glob("*.json"))
+                preferred = [
+                    candidate
+                    for candidate in all_jsons
+                    if candidate.name.lower().endswith("_zones.json")
+                ]
+                others = [
+                    candidate
+                    for candidate in all_jsons
+                    if not candidate.name.lower().endswith("_zones.json")
+                ]
+                for candidate in (*preferred, *others):
                     try:
-                        data = json.loads(candidate.read_text())
+                        data = json.loads(candidate.read_text(encoding="utf-8"))
                     except Exception:
                         continue
                     if load_zone_shapes(data):
                         zone_path = candidate
                         break
                 if zone_path is not None:
-                    break
-
-        if zone_path is None:
-            results_dir = self.video_path.parent / self.video_path.stem
-            legacy_candidates = sorted(
-                results_dir.glob("*.json") if results_dir.is_dir() else []
-            )
-            for candidate in legacy_candidates:
-                try:
-                    data = json.loads(candidate.read_text())
-                except Exception:
-                    continue
-                if load_zone_shapes(data):
-                    zone_path = candidate
                     break
 
         if zone_path is None:
@@ -399,7 +411,7 @@ class TrackingResultsAnalyzer:
             return
 
         self.zone_file = zone_path
-        with open(zone_path, "r") as f:
+        with open(zone_path, "r", encoding="utf-8") as f:
             self.zone_data = json.load(f)
         logger.info(f"Loading zones from {zone_path}")
 
@@ -902,105 +914,97 @@ class TrackingResultsAnalyzer:
         csv_path = output_root / f"{stem}.csv"
         md_path = output_root / f"{stem}.md"
 
-        summary_df.to_csv(csv_path)
+        atomic_write_dataframe_csv(csv_path, summary_df, index=True)
         zone_stats = self._zone_summary_items(resolved_profile)
         included_specs = zone_stats["included_specs"]
 
-        with md_path.open("w", encoding="utf-8") as handle:
-            handle.write(f"# {resolved_profile.title} Assay Summary\n\n")
-            handle.write(f"- **Video:** `{self.video_path}`\n")
-            handle.write(f"- **Zone file:** `{self.zone_file or ''}`\n")
-            handle.write(f"- **Profile:** `{resolved_profile.name}`\n")
-            handle.write(
-                f"- **Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        md_chunks: list[str] = [
+            f"# {resolved_profile.title} Assay Summary\n\n",
+            f"- **Video:** `{self.video_path}`\n",
+            f"- **Zone file:** `{self.zone_file or ''}`\n",
+            f"- **Profile:** `{resolved_profile.name}`\n",
+            f"- **Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n",
+            f"- **CSV output:** `{csv_path.name}`\n\n",
+            f"{resolved_profile.description}\n\n",
+            "## Phase Rules\n\n",
+        ]
+        phase_rules = [
+            ["Profile", resolved_profile.title],
+            [
+                "Allowed access states",
+                ", ".join(sorted(resolved_profile.allowed_access_states))
+                if resolved_profile.allowed_access_states
+                else "All non-blocked",
+            ],
+            [
+                "Included zone kinds",
+                ", ".join(sorted(resolved_profile.included_zone_kinds))
+                if resolved_profile.included_zone_kinds
+                else "All zone kinds",
+            ],
+            [
+                "Always include zone kinds",
+                ", ".join(sorted(resolved_profile.always_include_zone_kinds)),
+            ],
+            [
+                "Respect zone phase",
+                "Yes" if resolved_profile.respect_zone_phase else "No",
+            ],
+        ]
+        md_chunks.append(self._markdown_table(["Rule", "Value"], phase_rules))
+        md_chunks.append("\n\n## Zone Coverage\n\n")
+        metrics_rows = [
+            ["Total zones", zone_stats["total_zones"]],
+            ["Profile-included zones", zone_stats["profile_included_count"]],
+            ["Profile-excluded zones", zone_stats["profile_excluded_count"]],
+            ["Accessible zones", zone_stats["accessible_count"]],
+            ["Blocked zones", zone_stats["blocked_count"]],
+        ]
+        md_chunks.append(self._markdown_table(["Metric", "Value"], metrics_rows))
+        md_chunks.append("\n\n## Accessible Zones\n\n")
+        accessible_labels = zone_stats["accessible_labels"]
+        if accessible_labels:
+            md_chunks.append(
+                ", ".join(f"`{label}`" for label in accessible_labels) + "\n\n"
             )
-            handle.write(f"- **CSV output:** `{csv_path.name}`\n\n")
-            handle.write(f"{resolved_profile.description}\n\n")
+        else:
+            md_chunks.append("None\n\n")
 
-            handle.write("## Phase Rules\n\n")
-            phase_rules = [
-                ["Profile", resolved_profile.title],
-                [
-                    "Allowed access states",
-                    ", ".join(sorted(resolved_profile.allowed_access_states))
-                    if resolved_profile.allowed_access_states
-                    else "All non-blocked",
-                ],
-                [
-                    "Included zone kinds",
-                    ", ".join(sorted(resolved_profile.included_zone_kinds))
-                    if resolved_profile.included_zone_kinds
-                    else "All zone kinds",
-                ],
-                [
-                    "Always include zone kinds",
-                    ", ".join(sorted(resolved_profile.always_include_zone_kinds)),
-                ],
-                [
-                    "Respect zone phase",
-                    "Yes" if resolved_profile.respect_zone_phase else "No",
-                ],
+        md_chunks.append("## Blocked Zones\n\n")
+        blocked_labels = zone_stats["blocked_labels"]
+        if blocked_labels:
+            md_chunks.append(
+                ", ".join(f"`{label}`" for label in blocked_labels) + "\n\n"
+            )
+        else:
+            md_chunks.append("None\n\n")
+
+        md_chunks.append("## Profile-Included Zones\n\n")
+        included_rows = [
+            [
+                spec.display_label,
+                spec.zone_kind,
+                spec.access_state,
+                spec.phase,
             ]
-            handle.write(self._markdown_table(["Rule", "Value"], phase_rules))
-            handle.write("\n\n")
-
-            handle.write("## Zone Coverage\n\n")
-            metrics_rows = [
-                ["Total zones", zone_stats["total_zones"]],
-                ["Profile-included zones", zone_stats["profile_included_count"]],
-                ["Profile-excluded zones", zone_stats["profile_excluded_count"]],
-                ["Accessible zones", zone_stats["accessible_count"]],
-                ["Blocked zones", zone_stats["blocked_count"]],
-            ]
-            handle.write(self._markdown_table(["Metric", "Value"], metrics_rows))
-            handle.write("\n\n")
-
-            handle.write("## Accessible Zones\n\n")
-            accessible_labels = zone_stats["accessible_labels"]
-            if accessible_labels:
-                handle.write(
-                    ", ".join(f"`{label}`" for label in accessible_labels) + "\n\n"
-                )
-            else:
-                handle.write("None\n\n")
-
-            handle.write("## Blocked Zones\n\n")
-            blocked_labels = zone_stats["blocked_labels"]
-            if blocked_labels:
-                handle.write(
-                    ", ".join(f"`{label}`" for label in blocked_labels) + "\n\n"
-                )
-            else:
-                handle.write("None\n\n")
-
-            handle.write("## Profile-Included Zones\n\n")
-            included_rows = [
-                [
-                    spec.display_label,
-                    spec.zone_kind,
-                    spec.access_state,
-                    spec.phase,
-                ]
-                for spec in included_specs
-            ]
-            handle.write(
-                self._markdown_table(
-                    ["Label", "Kind", "Access", "Phase"],
-                    included_rows,
-                )
-                or "No zones included by the selected profile.\n"
+            for spec in included_specs
+        ]
+        md_chunks.append(
+            self._markdown_table(
+                ["Label", "Kind", "Access", "Phase"],
+                included_rows,
             )
-            handle.write("\n\n")
-
-            handle.write("## Metrics Computed\n\n")
-            handle.write(
-                ", ".join(f"`{name}`" for name in zone_stats["metric_names"]) + "\n\n"
-            )
-
-            handle.write("## Per-Instance Metrics\n\n")
-            handle.write(
-                "The CSV companion contains one row per instance with the metrics listed above, plus profile metadata and the included/excluded zone lists.\n"
-            )
+            or "No zones included by the selected profile.\n"
+        )
+        md_chunks.append("\n\n## Metrics Computed\n\n")
+        md_chunks.append(
+            ", ".join(f"`{name}`" for name in zone_stats["metric_names"]) + "\n\n"
+        )
+        md_chunks.append("## Per-Instance Metrics\n\n")
+        md_chunks.append(
+            "The CSV companion contains one row per instance with the metrics listed above, plus profile metadata and the included/excluded zone lists.\n"
+        )
+        atomic_write_text(md_path, "".join(md_chunks), encoding="utf-8")
 
         logger.info(
             "Saving assay summary report to %s and %s using profile %s",
@@ -1010,6 +1014,15 @@ class TrackingResultsAnalyzer:
         )
         return str(md_path)
 
+    def _derived_output_csv(self, suffix: str) -> Path:
+        tracking_path = Path(self.tracking_csv)
+        stem = tracking_path.stem
+        if stem.endswith("_tracking"):
+            new_stem = f"{stem[: -len('_tracking')]}{suffix}"
+        else:
+            new_stem = f"{stem}{suffix}"
+        return tracking_path.with_name(f"{new_stem}{tracking_path.suffix or '.csv'}")
+
     def plot_time_in_zones(self, instance_label):
         """
         Plot the time spent by an instance in each zone.
@@ -1017,6 +1030,8 @@ class TrackingResultsAnalyzer:
         Args:
             instance_label (str): The label of the instance.
         """
+        if plt is None:
+            raise RuntimeError("matplotlib is required to plot time spent in zones.")
         zone_time_dict = self.determine_time_in_zone(instance_label)
 
         if self.fps:
@@ -1044,9 +1059,7 @@ class TrackingResultsAnalyzer:
                 self.tracked_csv = (
                     self.video_path.parent / f"{self.video_path.stem}_tracking.csv"
                 )
-            output_csv = str(self.tracking_csv).replace(
-                "_tracking", "_place_preference"
-            )
+            output_csv = str(self._derived_output_csv("_place_preference"))
         output_path = Path(output_csv)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1077,7 +1090,7 @@ class TrackingResultsAnalyzer:
             )
             return output_csv
 
-        instances_zone_time_df.to_csv(output_path)
+        atomic_write_dataframe_csv(output_path, instances_zone_time_df, index=True)
         logger.info(
             "Saving place preference data to %s using profile %s",
             output_path,
@@ -1087,7 +1100,7 @@ class TrackingResultsAnalyzer:
 
     def save_zone_metrics_to_csv(self, output_csv=None, assay_profile=None):
         if output_csv is None:
-            output_csv = str(self.tracking_csv).replace("_tracking", "_zone_metrics")
+            output_csv = str(self._derived_output_csv("_zone_metrics"))
         profile, summary_df = self._zone_metrics_dataframe(assay_profile)
         output_path = Path(output_csv)
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1104,7 +1117,7 @@ class TrackingResultsAnalyzer:
             )
             return output_csv
         summary_df = self._decorate_summary_dataframe(summary_df, profile)
-        summary_df.to_csv(output_path)
+        atomic_write_dataframe_csv(output_path, summary_df, index=True)
         logger.info(
             "Saving zone metrics data to %s using profile %s",
             output_path,
@@ -1124,7 +1137,7 @@ class TrackingResultsAnalyzer:
         output_path = Path(output_csv)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         self.read_csv_files()
-        self.tracked_df.to_csv(output_path, index=False)
+        atomic_write_dataframe_csv(output_path, self.tracked_df, index=False)
 
         audit_df = getattr(self, "zone_policy_audit_df", pd.DataFrame())
         if audit_csv is None:
@@ -1133,7 +1146,7 @@ class TrackingResultsAnalyzer:
             )
         audit_path = Path(audit_csv)
         audit_path.parent.mkdir(parents=True, exist_ok=True)
-        audit_df.to_csv(audit_path, index=False)
+        atomic_write_dataframe_csv(audit_path, audit_df, index=False)
         logger.info(
             "Saving zone-corrected tracked CSV to %s and audit to %s",
             output_path,
@@ -1148,7 +1161,7 @@ class TrackingResultsAnalyzer:
         latency_reference_frame: int | None = None,
     ) -> str | None:
         if output_csv is None:
-            output_csv = str(self.tracking_csv).replace("_tracking", "_social_metrics")
+            output_csv = str(self._derived_output_csv("_social_metrics"))
         profile, summary_df, _ = self._social_metrics_dataframe(
             assay_profile, latency_reference_frame=latency_reference_frame
         )
@@ -1160,7 +1173,7 @@ class TrackingResultsAnalyzer:
                 self.video_path,
             )
             return output_csv
-        summary_df.to_csv(output_path)
+        atomic_write_dataframe_csv(output_path, summary_df, index=True)
         logger.info(
             "Saving social metrics data to %s using profile %s",
             output_path,
@@ -1200,126 +1213,117 @@ class TrackingResultsAnalyzer:
         md_path = output_root / f"{stem}.md"
         pairwise_csv_path = output_root / f"{stem}_pairwise.csv"
 
-        summary_df.to_csv(csv_path)
+        atomic_write_dataframe_csv(csv_path, summary_df, index=True)
         social_stats = self._social_summary_items(
             profile, latency_reference_frame=latency_reference_frame
         )
         if not pairwise_df.empty:
-            pairwise_df.to_csv(pairwise_csv_path, index=False)
+            atomic_write_dataframe_csv(pairwise_csv_path, pairwise_df, index=False)
 
-        with md_path.open("w", encoding="utf-8") as handle:
-            handle.write(f"# {profile.title} Social Summary\n\n")
-            handle.write(f"- **Video:** `{self.video_path}`\n")
-            handle.write(f"- **Zone file:** `{self.zone_file or ''}`\n")
-            handle.write(f"- **Profile:** `{profile.name}`\n")
-            handle.write(
-                f"- **Latency reference:** `{social_stats['latency_reference_text']}`\n"
-            )
-            handle.write(
-                f"- **Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-            )
-            handle.write(f"- **CSV output:** `{csv_path.name}`\n\n")
-            handle.write(
-                "Latency is measured from the first analyzed frame unless a reference frame is supplied.\n\n"
-            )
-
-            handle.write("## Social Zones\n\n")
-            social_rows = [
-                [
-                    spec.display_label,
-                    spec.zone_kind,
-                    spec.access_state,
-                    spec.phase,
-                    spec.description or "",
-                ]
-                for spec in social_stats["zone_specs"]
+        social_md: list[str] = [
+            f"# {profile.title} Social Summary\n\n",
+            f"- **Video:** `{self.video_path}`\n",
+            f"- **Zone file:** `{self.zone_file or ''}`\n",
+            f"- **Profile:** `{profile.name}`\n",
+            f"- **Latency reference:** `{social_stats['latency_reference_text']}`\n",
+            f"- **Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n",
+            f"- **CSV output:** `{csv_path.name}`\n\n",
+            "Latency is measured from the first analyzed frame unless a reference frame is supplied.\n\n",
+            "## Social Zones\n\n",
+        ]
+        social_rows = [
+            [
+                spec.display_label,
+                spec.zone_kind,
+                spec.access_state,
+                spec.phase,
+                spec.description or "",
             ]
-            handle.write(
-                self._markdown_table(
-                    ["Label", "Kind", "Access", "Phase", "Description"],
-                    social_rows,
-                )
-                or "No social zones were detected for this profile.\n"
+            for spec in social_stats["zone_specs"]
+        ]
+        social_md.append(
+            self._markdown_table(
+                ["Label", "Kind", "Access", "Phase", "Description"],
+                social_rows,
             )
-            handle.write("\n\n")
-
-            handle.write("## Metrics Computed\n\n")
-            handle.write(
-                ", ".join(
-                    f"`{name}`"
-                    for name in [
-                        "occupancy_frames",
-                        "first_entry_frames",
-                        "zone_distance_min",
-                        "zone_distance_mean",
-                        "zone_distance_median",
-                        "zone_proximity_mean",
-                        "nearest_neighbor_distance",
-                        "nearest_neighbor_proximity_score",
+            or "No social zones were detected for this profile.\n"
+        )
+        social_md.append("\n\n## Metrics Computed\n\n")
+        social_md.append(
+            ", ".join(
+                f"`{name}`"
+                for name in [
+                    "occupancy_frames",
+                    "first_entry_frames",
+                    "zone_distance_min",
+                    "zone_distance_mean",
+                    "zone_distance_median",
+                    "zone_proximity_mean",
+                    "nearest_neighbor_distance",
+                    "nearest_neighbor_proximity_score",
+                ]
+            )
+            + "\n\n"
+        )
+        social_md.append("## Per-Instance Summary\n\n")
+        compact_rows = []
+        for _, row in summary_df.reset_index().iterrows():
+            compact_rows.append(
+                [
+                    row.get("instance_name", ""),
+                    row.get("anchor_source", ""),
+                    row.get("mean_nearest_neighbor_distance_px", ""),
+                    row.get("min_nearest_neighbor_distance_px", ""),
+                    row.get("mean_nearest_neighbor_proximity_score", ""),
+                    row.get("latency_reference_text", ""),
+                ]
+            )
+        social_md.append(
+            self._markdown_table(
+                [
+                    "Instance",
+                    "Anchor source",
+                    "Mean NN distance (px)",
+                    "Min NN distance (px)",
+                    "Mean NN proximity score",
+                    "Latency reference",
+                ],
+                compact_rows,
+            )
+        )
+        social_md.append(
+            "\n\nThe companion CSV contains the full per-zone latency, dwell, occupancy, and distance columns.\n\n"
+        )
+        if not pairwise_df.empty:
+            social_md.append("## Pairwise Centroid Distances\n\n")
+            pairwise_rows = []
+            for _, row in pairwise_df.head(50).iterrows():
+                pairwise_rows.append(
+                    [
+                        row.get("frame_number", ""),
+                        row.get("instance_name_1", ""),
+                        row.get("instance_name_2", ""),
+                        row.get("distance_px", ""),
+                        row.get("proximity_score", ""),
                     ]
                 )
-                + "\n\n"
-            )
-
-            handle.write("## Per-Instance Summary\n\n")
-            compact_rows = []
-            for _, row in summary_df.reset_index().iterrows():
-                compact_rows.append(
-                    [
-                        row.get("instance_name", ""),
-                        row.get("anchor_source", ""),
-                        row.get("mean_nearest_neighbor_distance_px", ""),
-                        row.get("min_nearest_neighbor_distance_px", ""),
-                        row.get("mean_nearest_neighbor_proximity_score", ""),
-                        row.get("latency_reference_text", ""),
-                    ]
-                )
-            handle.write(
+            social_md.append(
                 self._markdown_table(
                     [
-                        "Instance",
-                        "Anchor source",
-                        "Mean NN distance (px)",
-                        "Min NN distance (px)",
-                        "Mean NN proximity score",
-                        "Latency reference",
+                        "Frame",
+                        "Instance A",
+                        "Instance B",
+                        "Distance (px)",
+                        "Proximity score",
                     ],
-                    compact_rows,
+                    pairwise_rows,
                 )
             )
-            handle.write(
-                "\n\nThe companion CSV contains the full per-zone latency, dwell, occupancy, and distance columns.\n\n"
+            social_md.append(
+                "\n\nThe companion pairwise CSV contains the full table: "
+                f"`{pairwise_csv_path.name}`.\n\n"
             )
-
-            if not pairwise_df.empty:
-                handle.write("## Pairwise Centroid Distances\n\n")
-                pairwise_rows = []
-                for _, row in pairwise_df.head(50).iterrows():
-                    pairwise_rows.append(
-                        [
-                            row.get("frame_number", ""),
-                            row.get("instance_name_1", ""),
-                            row.get("instance_name_2", ""),
-                            row.get("distance_px", ""),
-                            row.get("proximity_score", ""),
-                        ]
-                    )
-                handle.write(
-                    self._markdown_table(
-                        [
-                            "Frame",
-                            "Instance A",
-                            "Instance B",
-                            "Distance (px)",
-                            "Proximity score",
-                        ],
-                        pairwise_rows,
-                    )
-                )
-                handle.write(
-                    "\n\nThe companion pairwise CSV contains the full table: "
-                    f"`{pairwise_csv_path.name}`.\n\n"
-                )
+        atomic_write_text(md_path, "".join(social_md), encoding="utf-8")
 
         logger.info(
             "Saving social summary report to %s and %s using profile %s",

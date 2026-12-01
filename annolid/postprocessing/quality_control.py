@@ -1,6 +1,5 @@
 import ast
 import math
-import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -185,7 +184,14 @@ class TracksResults:
         self.tracking_csv = tracking_csv
         self.video_file = video_file
         if self.tracking_csv and Path(self.tracking_csv).exists():
-            self.df = pd.read_csv(self.tracking_csv)
+            try:
+                self.df = pd.read_csv(self.tracking_csv)
+            except Exception as exc:
+                # Treat genuinely empty CSV files as empty DataFrames rather than crashing.
+                if exc.__class__.__name__ == "EmptyDataError":
+                    self.df = pd.DataFrame()
+                else:
+                    raise
         else:
             self.df = None
         if self.video_file and Path(self.video_file).exists():
@@ -193,6 +199,16 @@ class TracksResults:
         else:
             self.cap = None
         self._is_running = True
+
+    def __enter__(self) -> "TracksResults":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.clean_up()
+
+    def stop(self) -> None:
+        """Signal any active conversion generator to stop gracefully."""
+        self._is_running = False
 
     def video_width(self):
         if self.cap is not None:
@@ -208,93 +224,139 @@ class TracksResults:
         key_frames=False,
         skip_frames=30,
         swap_left_right_by_arena_half: bool = False,
+        score_threshold: float = 0.01,
+        cancel_check=None,
     ) -> str:
-        if self.df is None or self.df.empty or self.cap is None:
-            yield 100, "No detections available"
-            self.clean_up()
-            return
-
-        width = self.video_width()
-        df_export = self.df
-        if (
-            swap_left_right_by_arena_half
-            and width is not None
-            and width > 0
-            and "instance_name" in df_export.columns
-        ):
-            x_col = "cx" if "cx" in df_export.columns else "x1"
-            if x_col in df_export.columns:
-                inst_str = df_export["instance_name"].astype(str)
-                x_vals = pd.to_numeric(df_export[x_col], errors="coerce")
-                half_w = width / 2.0
-                to_right = inst_str.str.contains("Left", regex=False) & (
-                    x_vals >= half_w
-                )
-                to_left = inst_str.str.contains("Right", regex=False) & (
-                    x_vals < half_w
-                )
-                if to_right.any() or to_left.any():
-                    updated = inst_str.copy()
-                    if to_right.any():
-                        updated.loc[to_right] = inst_str.loc[to_right].str.replace(
-                            "Left", "Right", regex=False
-                        )
-                    if to_left.any():
-                        updated.loc[to_left] = inst_str.loc[to_left].str.replace(
-                            "Right", "Left", regex=False
-                        )
-                    df_export = df_export.copy()
-                    df_export["instance_name"] = updated
-        height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        num_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        if not os.path.exists(output_dir):
-            os.makedirs(output_dir, exist_ok=True)
-
-        unique_frames = sorted(df_export.frame_number.unique())
-        if not unique_frames:
-            yield 100, "No detections available"
-            self.clean_up()
-            return
-
-        if key_frames:
-            if skip_frames and skip_frames > 1:
-                selected_frames = set(unique_frames[::skip_frames])
-            else:
-                selected_frames = set(unique_frames)
-        else:
-            if skip_frames and skip_frames > 1:
-                selected_frames = {fn for fn in unique_frames if fn % skip_frames == 0}
-            else:
-                selected_frames = set(unique_frames)
-
-        for frame_number in unique_frames:
-            progress = (frame_number / max(num_frames, 1)) * 100 + 1
-            if frame_number not in selected_frames:
-                yield progress, "Skipped"
-                continue
-
-            self.cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_number))
-            ret, frame = self.cap.read()
-            if not ret or frame is None:
-                yield progress, "Failed to decode frame"
-                continue
-
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            frame_label_list = []
-            img_path = (
-                f"{output_dir}/{Path(self.video_file).stem}_{int(frame_number):09}.png"
-            )
-            PIL.Image.fromarray(frame).save(img_path)
-            df_cur = df_export[df_export.frame_number == frame_number]
-            for row in df_cur.to_dict(orient="records"):
+        def _is_cancelled() -> bool:
+            if not self._is_running:
+                return True
+            if cancel_check is not None:
                 try:
-                    label_list = pred_dict_to_labelme(row, keypoint_area_threshold)
-                    frame_label_list += label_list
-                except (ValueError, TypeError):
+                    return bool(cancel_check())
+                except Exception:
+                    return False
+            return False
+
+        try:
+            if (
+                self.df is None
+                or self.df.empty
+                or self.cap is None
+                or not self.cap.isOpened()
+            ):
+                yield 100, "No detections available"
+                return
+
+            if "frame_number" not in self.df.columns:
+                yield 100, "Missing frame_number column in tracking CSV"
+                return
+
+            width = self.video_width()
+            df_export = self.df
+            if (
+                swap_left_right_by_arena_half
+                and width is not None
+                and width > 0
+                and "instance_name" in df_export.columns
+            ):
+                x_col = "cx" if "cx" in df_export.columns else "x1"
+                if x_col in df_export.columns:
+                    inst_str = df_export["instance_name"].astype(str)
+                    x_vals = pd.to_numeric(df_export[x_col], errors="coerce")
+                    half_w = width / 2.0
+                    to_right = inst_str.str.contains("Left", regex=False) & (
+                        x_vals >= half_w
+                    )
+                    to_left = inst_str.str.contains("Right", regex=False) & (
+                        x_vals < half_w
+                    )
+                    if to_right.any() or to_left.any():
+                        updated = inst_str.copy()
+                        if to_right.any():
+                            updated.loc[to_right] = inst_str.loc[to_right].str.replace(
+                                "Left", "Right", regex=False
+                            )
+                        if to_left.any():
+                            updated.loc[to_left] = inst_str.loc[to_left].str.replace(
+                                "Right", "Left", regex=False
+                            )
+                        df_export = df_export.copy()
+                        df_export["instance_name"] = updated
+            height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            num_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            out_dir_path = Path(output_dir)
+            out_dir_path.mkdir(parents=True, exist_ok=True)
+
+            valid_frame_series = pd.to_numeric(
+                df_export["frame_number"], errors="coerce"
+            ).dropna()
+            unique_frames = sorted(
+                {int(fn) for fn in valid_frame_series.tolist() if int(fn) >= 0}
+            )
+            if not unique_frames:
+                yield 100, "No detections available"
+                return
+
+            step = max(1, int(skip_frames)) if skip_frames else 1
+            if key_frames:
+                selected_frames = (
+                    set(unique_frames[::step]) if step > 1 else set(unique_frames)
+                )
+            else:
+                selected_frames = (
+                    {fn for fn in unique_frames if fn % step == 0}
+                    if step > 1
+                    else set(unique_frames)
+                )
+
+            video_stem = Path(self.video_file).stem
+            total_unique = max(len(unique_frames), 1)
+            for idx, frame_number in enumerate(unique_frames, start=1):
+                if num_frames > 0:
+                    raw_progress = (
+                        float(frame_number) / float(num_frames)
+                    ) * 100.0 + 1.0
+                else:
+                    raw_progress = (float(idx) / float(total_unique)) * 99.0
+                progress = max(0.0, min(raw_progress, 99.0))
+
+                if _is_cancelled():
+                    yield progress, "Cancelled"
+                    return
+
+                if frame_number not in selected_frames:
+                    yield progress, "Skipped"
                     continue
-            if frame_label_list:
+
+                df_cur = df_export[df_export.frame_number == frame_number]
+                frame_label_list = []
+                for row in df_cur.to_dict(orient="records"):
+                    try:
+                        label_list = pred_dict_to_labelme(
+                            row,
+                            keypoint_area_threshold=keypoint_area_threshold,
+                            score_threshold=score_threshold,
+                        )
+                        frame_label_list += label_list
+                    except (ValueError, TypeError):
+                        continue
+
+                if not frame_label_list:
+                    yield progress, "No predictions"
+                    continue
+
+                self.cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_number))
+                ret, frame = self.cap.read()
+                if not ret or frame is None:
+                    yield progress, "Failed to decode frame"
+                    continue
+
+                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                img_file = out_dir_path / f"{video_stem}_{int(frame_number):09}.png"
+                img_path = str(img_file)
+                PIL.Image.fromarray(frame).save(img_path)
                 save_labels(
-                    img_path.replace(".png", ".json"),
+                    str(img_file.with_suffix(".json")),
                     img_path,
                     frame_label_list,
                     height,
@@ -302,15 +364,15 @@ class TracksResults:
                     imageData=None,
                     save_image_to_json=False,
                 )
-                yield progress, Path(img_path).stem + ".json"
-            else:
-                yield 0, "No predictions"
+                yield progress, f"{img_file.stem}.json"
 
-        yield 100, "Done"
-
-        self.clean_up()
+            yield 100, "Done"
+        finally:
+            self.clean_up()
 
     def get_labels(self):
+        if self.df is None or self.df.empty or "instance_name" not in self.df.columns:
+            return []
         return list(self.df.instance_name.unique())
 
     def find_last_show_position(
@@ -326,6 +388,8 @@ class TracksResults:
         Returns:
             pd.DataFrame: dataframe row
         """
+        if self.df is None or self.df.empty:
+            return pd.DataFrame()
         return (
             self.df[
                 (self.df.instance_name == instance_name)
@@ -349,6 +413,8 @@ class TracksResults:
         Returns:
             pd.DataFrame: dataframe row
         """
+        if self.df is None or self.df.empty:
+            return pd.DataFrame()
         return (
             self.df[
                 (self.df.instance_name == instance_name)
@@ -365,9 +431,12 @@ class TracksResults:
             frame_number (int): current video frame number
             expected_instance_names (list): a list of expected instances e.g.[mouse_1,mouse_2]
         """
+        expected = set(expected_instance_names or [])
+        if self.df is None or self.df.empty:
+            return expected
         instance_names = self.df[self.df.frame_number == frame_number].instance_name
         unique_names_in_current_frame = set(instance_names.to_list())
-        return set(expected_instance_names) - unique_names_in_current_frame
+        return expected - unique_names_in_current_frame
 
     def array_to_image_data(self, img_arr):
         img_pil = PIL.Image.fromarray(img_arr)
@@ -404,6 +473,7 @@ class TracksResults:
     def clean_up(self):
         if self.cap is not None:
             self.cap.release()
+            self.cap = None
 
     def instance_center_distances(self, old_instances, cur_instances):
         """calculate the center distance between instances in the previous and current frames.
@@ -505,6 +575,8 @@ class TracksResults:
         Returns:
             pd.Dataframe: dataframe with filled instances
         """
+        if self.df is None or self.df.empty:
+            return self.df
         fill_rows = []
         missing_frames = list(
             self.get_missing_instance_frames(instance_name=instance_name)

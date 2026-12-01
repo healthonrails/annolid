@@ -4,12 +4,18 @@ import os
 from pathlib import Path
 import sys
 
+import numpy as np
 import pandas as pd
+
+from annolid.utils.logger import logger
 
 
 def get_videos(videos_dir="/data/videos/", video_file_pattern="*/*.mp4"):
-    videos = glob.glob(os.path.join(videos_dir, video_file_pattern))
-    assert len(videos) > 0
+    videos = sorted(glob.glob(os.path.join(videos_dir, video_file_pattern)))
+    if not videos:
+        raise FileNotFoundError(
+            f"No videos matched pattern {video_file_pattern!r} under {videos_dir!r}"
+        )
     return videos
 
 
@@ -47,7 +53,10 @@ def get_tracking_csvs(csv_dir="/data/csvs/", csv_file_pattern="*/*.csv"):
             or Path(cs).name.lower().endswith("_motion.csv")
         )
     ]
-    assert len(csv_files) > 0
+    if not csv_files:
+        raise FileNotFoundError(
+            f"No tracking CSVs matched pattern {csv_file_pattern!r} under {csv_dir!r}"
+        )
     for cs in sorted(csv_files):
         video_name_no_ext = _infer_video_stem_from_csv(cs)
         tracking_res[video_name_no_ext] = cs
@@ -94,55 +103,72 @@ def get_freezing_results(results_dir, video_name):
 def fill_missing_predictions(
     tracking_csv_file, excluded_instances=None, moving_window=5
 ):
-    """Fill missing predictions.
-    Use the last present location as the hidden animals' predictions.
+    """Fill missing predictions using nearby observations within ``moving_window``.
 
     Args:
-        tracking_csv_file (_type_): Tracking result csv file path
+        tracking_csv_file (str | Path): Tracking result CSV file path.
+        excluded_instances (Iterable[str], optional): Instance names to skip.
+        moving_window (int): Forward frame window to search for fill rows.
     """
     df = pd.read_csv(tracking_csv_file)
-    if "frame_number" in df.columns:
-        df = df.sort_values("frame_number").reset_index(drop=True)
-    all_instance_names = set(df.instance_name.unique())
-    count = 0
-    if excluded_instances is None:
-        excluded_instances = set([])
-    # exclude instances not interested
-    all_instance_names = all_instance_names - excluded_instances
-    print("Fill instances with names in the list:", all_instance_names)
-    missing_predictions = []
-    max_frame_number = df.frame_number.max()
-    for frame_number in df.frame_number.unique():
-        pred_instance = set(df[df.frame_number == frame_number].instance_name.unique())
-        missing_instance = all_instance_names - pred_instance
-        for instance_name in missing_instance:
-            frame_range_end = frame_number + moving_window
-            if frame_range_end > max_frame_number:
-                df_instance = df[
-                    (
-                        df.frame_number.between(
-                            max_frame_number - moving_window, max_frame_number
-                        )
-                    )
-                    & (df.instance_name == instance_name)
-                ]
+    if (
+        df.empty
+        or "frame_number" not in df.columns
+        or "instance_name" not in df.columns
+    ):
+        return df
 
-            else:
-                df_instance = df[
-                    (df.frame_number.between(frame_number, frame_range_end))
-                    & (df.instance_name == instance_name)
-                ]
-            if df_instance.shape[0] >= 1:
-                fill_value = df_instance.iloc[0].copy()
-            else:
-                # (f"No instances {instance_name} in this window")
-                # move to the next frame
+    df = df.sort_values("frame_number").reset_index(drop=True)
+    all_instance_names = set(df["instance_name"].dropna().unique())
+    excluded = set(excluded_instances or ())
+    all_instance_names -= excluded
+    if not all_instance_names:
+        return df
+
+    logger.info("Fill instances with names in the list: %s", sorted(all_instance_names))
+    window = max(0, int(moving_window))
+    max_frame_number = df["frame_number"].max()
+
+    # Pre-index per-frame presence and per-instance sorted frame positions
+    # so lookup is O(log N) instead of scanning the full DataFrame per cell.
+    present_by_frame = {
+        frame_num: set(group["instance_name"].dropna().unique())
+        for frame_num, group in df.groupby("frame_number", sort=True)
+    }
+    instance_frames: dict[object, tuple[np.ndarray, np.ndarray]] = {}
+    for inst_name in sorted(all_instance_names, key=str):
+        inst_slice = df[df["instance_name"] == inst_name]
+        if inst_slice.empty:
+            continue
+        instance_frames[inst_name] = (
+            inst_slice["frame_number"].to_numpy(),
+            inst_slice.index.to_numpy(),
+        )
+
+    missing_predictions = []
+    for frame_number, pred_instance in present_by_frame.items():
+        missing_instance = all_instance_names - pred_instance
+        if not missing_instance:
+            continue
+        frame_range_end = frame_number + window
+        if frame_range_end > max_frame_number:
+            win_lo = max_frame_number - window
+            win_hi = max_frame_number
+        else:
+            win_lo = frame_number
+            win_hi = frame_range_end
+
+        for instance_name in missing_instance:
+            indexed = instance_frames.get(instance_name)
+            if indexed is None:
                 continue
-            fill_value["frame_number"] = frame_number
-            missing_predictions.append(fill_value)
-            count += 1
-            if count % 1000 == 0:
-                print(f"Filling {count} missing {instance_name}")
+            frames_arr, row_indices = indexed
+            pos = int(np.searchsorted(frames_arr, win_lo, side="left"))
+            if pos < len(frames_arr) and frames_arr[pos] <= win_hi:
+                fill_value = df.iloc[int(row_indices[pos])].copy()
+                fill_value["frame_number"] = frame_number
+                missing_predictions.append(fill_value)
+
     if missing_predictions:
         df = pd.concat([df, pd.DataFrame(missing_predictions)], ignore_index=True)
     return df

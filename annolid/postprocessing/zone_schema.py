@@ -145,12 +145,23 @@ def _infer_access_state(description: str, flags: Mapping[str, Any]) -> str:
     return "unknown"
 
 
+def _is_explicit_zone_flag(flags: Mapping[str, Any]) -> bool:
+    raw_zone = flags.get("zone")
+    if isinstance(raw_zone, bool):
+        return raw_zone
+    if raw_zone is not None:
+        return _normalize_text(raw_zone) in {"1", "true", "yes", "zone"}
+    return False
+
+
 def _infer_semantic_type(flags: Mapping[str, Any], label: str, description: str) -> str:
     explicit = _normalize_text(
         flags.get("semantic_type") or flags.get("shape_category") or flags.get("type")
     )
     if explicit:
         return explicit
+    if _is_explicit_zone_flag(flags):
+        return "zone"
     tokens = _tokenize_text(f"{label} {description}")
     if tokens & LEGACY_ZONE_HINTS:
         return "zone"
@@ -259,7 +270,7 @@ class ZoneShapeSpec:
             flags.get("semantic_type")
             or flags.get("shape_category")
             or flags.get("type")
-        )
+        ) or ("zone" if _is_explicit_zone_flag(flags) else "")
         semantic_type = _infer_semantic_type(flags, label, description)
         zone_candidate = _has_legacy_zone_hint(shape)
         inferred_from_legacy = False

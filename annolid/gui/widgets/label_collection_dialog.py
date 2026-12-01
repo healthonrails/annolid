@@ -649,7 +649,12 @@ class LabelCollectionDialog(QtWidgets.QDialog):
             self.status_label.setText("")
             return
         index_file = Path(text)
-        if index_file.exists():
+        try:
+            exists = index_file.exists()
+        except OSError:
+            self.status_label.setText(f"Index file (unreadable path): {index_file}")
+            return
+        if exists:
             self.status_label.setText(f"Index file: {index_file}")
         else:
             self.status_label.setText(f"Index file (will be created): {index_file}")

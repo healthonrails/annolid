@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.gui.label_file import LabelFile, LabelFileError
+from annolid.utils.atomic_io import atomic_write_json
 from annolid.gui.widgets.zone_manager_utils import (
     available_arena_layout_presets,
     build_zone_popup_defaults,
@@ -39,6 +41,10 @@ class ZonePanelWidget(QtWidgets.QWidget):
         self.canvas = getattr(parent, "canvas", None)
         if self.canvas is None:
             raise ValueError("ZonePanelWidget requires a parent with a canvas.")
+        self._source_for_paths = (
+            self._current_source() or self._current_canvas_image_path()
+        )
+        self._explicit_zone_path = bool(zone_path)
         self._zone_file_path = (
             Path(zone_path)
             if zone_path
@@ -902,10 +908,22 @@ class ZonePanelWidget(QtWidgets.QWidget):
             self._sync_selected_fields()
             self._update_stats()
             return
-        if self._zone_file_path is None:
-            self._zone_file_path = zone_file_for_source(self._current_source())
-        if self._zone_policy_file_path is None:
+        current_source = self._current_source() or self._current_canvas_image_path()
+        source_changed = bool(
+            current_source and current_source != self._source_for_paths
+        )
+        if source_changed:
+            self._source_for_paths = current_source
+            self._zone_file_path = zone_file_for_source(current_source)
             self._zone_policy_file_path = self._default_policy_path()
+            self._explicit_zone_path = False
+        else:
+            if self._zone_file_path is None:
+                self._zone_file_path = zone_file_for_source(current_source)
+            if self._zone_policy_file_path is None:
+                self._zone_policy_file_path = self._default_policy_path()
+            if current_source and not self._source_for_paths:
+                self._source_for_paths = current_source
         self._update_source_label()
         self._update_save_target_label()
         self.canvas.setEditing(True)
@@ -915,13 +933,25 @@ class ZonePanelWidget(QtWidgets.QWidget):
         self._publish_zone_defaults()
         self._update_stats()
 
+    def _dialog_start_dir(self) -> str:
+        if self._zone_file_path is not None:
+            parent_dir = self._zone_file_path.parent
+            if parent_dir.exists():
+                return str(parent_dir)
+        source = self._current_source() or self._current_canvas_image_path()
+        if source:
+            source_dir = Path(source).parent
+            if source_dir.exists():
+                return str(source_dir)
+        return str(Path.home())
+
     def open_zone_file(self) -> None:
         if not self._confirm_discard_changes():
             return
         filename, _ = QtWidgets.QFileDialog.getOpenFileName(
             self,
             "Open Zone JSON",
-            str(Path.home()),
+            self._dialog_start_dir(),
             "LabelMe JSON (*.json)",
         )
         if not filename:
@@ -955,9 +985,9 @@ class ZonePanelWidget(QtWidgets.QWidget):
             current = [
                 shape for shape in self.canvas.shapes if not is_zone_shape(shape)
             ]
-            self.canvas.loadShapes(current + shapes, replace=True)
+            self._load_shapes_to_canvas(current + shapes, replace=True)
         else:
-            self.canvas.loadShapes(shapes, replace=False)
+            self._load_shapes_to_canvas(shapes, replace=False)
         self._refresh_shape_list(select_shape=shapes[0] if shapes else None)
         self._set_status(f"Loaded {len(shapes)} zone(s) from {filename}.")
         self._dirty = False
@@ -1146,10 +1176,19 @@ class ZonePanelWidget(QtWidgets.QWidget):
             "mode": mode,
             "zones": zones,
         }
-        if self.policy_start_frame_spin.value() >= 0:
-            rule["start_frame"] = int(self.policy_start_frame_spin.value())
-        if self.policy_end_frame_spin.value() >= 0:
-            rule["end_frame"] = int(self.policy_end_frame_spin.value())
+        start_frame = int(self.policy_start_frame_spin.value())
+        end_frame = int(self.policy_end_frame_spin.value())
+        if start_frame >= 0 and end_frame >= 0 and start_frame > end_frame:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Invalid frame range",
+                "Start frame must be less than or equal to end frame.",
+            )
+            return
+        if start_frame >= 0:
+            rule["start_frame"] = start_frame
+        if end_frame >= 0:
+            rule["end_frame"] = end_frame
         self._add_zone_policy_table_row(rule)
         self._policy_dirty = True
         self._set_status(f"Added zone policy rule '{rule['name']}'.")
@@ -1228,11 +1267,13 @@ class ZonePanelWidget(QtWidgets.QWidget):
             )
             return False
         payload = self._zone_policy_payload()
-        self._zone_policy_file_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            self._zone_policy_file_path.write_text(
-                json.dumps(payload, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
+            atomic_write_json(
+                self._zone_policy_file_path,
+                payload,
+                indent=2,
+                sort_keys=True,
+                trailing_newline=True,
             )
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "Save failed", str(exc))
@@ -1521,6 +1562,12 @@ class ZonePanelWidget(QtWidgets.QWidget):
             width = abs(coords[1][0] - coords[0][0])
             height = abs(coords[1][1] - coords[0][1])
             return float(width * height)
+        if shape_type == "circle" and len(coords) >= 2:
+            radius = math.hypot(
+                coords[1][0] - coords[0][0],
+                coords[1][1] - coords[0][1],
+            )
+            return float(math.pi * radius * radius)
         if len(coords) < 3:
             return 0.0
         area = 0.0

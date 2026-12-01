@@ -472,3 +472,97 @@ def test_repair_tracks_cli_governor_mode(
     assert payload["mode"] == "governor"
     assert payload["dry_run"] is True
     assert payload["proposed_correction_count"] == 2
+
+
+def test_repair_tracks_cli_end_frame_and_yaml_policy(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    session_dir = tmp_path / "window_gov"
+    session_dir.mkdir()
+    frame_paths: dict[int, Path] = {}
+    for fnum in range(4):
+        frame_paths[fnum] = _write_labelme_frame(
+            session_dir,
+            fnum,
+            [
+                _poly_shape("beta", 85.0, 50.0, w=10.0, h=10.0, track_id="2"),
+                _poly_shape("alpha", 15.0, 50.0, w=10.0, h=10.0, track_id="1"),
+            ],
+        )
+
+    yaml_policy = tmp_path / "policy.yaml"
+    yaml_policy.write_text(
+        "\n".join(
+            [
+                "rules:",
+                "  - name: alpha_right",
+                "    assign_label: alpha",
+                "    conditions:",
+                "      - metric: centroid_x",
+                "        op: gte",
+                "        value: 70.0",
+                "  - name: beta_left",
+                "    assign_label: beta",
+                "    conditions:",
+                "      - metric: centroid_x",
+                "        op: lte",
+                "        value: 30.0",
+                "canonical_track_ids:",
+                "  alpha: '1'",
+                "  beta: '2'",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rc = engine_cli.main(
+        [
+            "repair-tracks",
+            str(session_dir),
+            "--mode",
+            "governor",
+            "--policy",
+            str(yaml_policy),
+            "--start-frame",
+            "1",
+            "--end-frame",
+            "2",
+            "--apply",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["scanned_files"] == 2
+    assert payload["updated_files"] == 2
+    assert payload["proposed_correction_count"] == 2
+
+    # Frames 0 and 3 outside [1, 2] remain untouched; frames 1 and 2 are repaired.
+    f0 = json.loads(frame_paths[0].read_text(encoding="utf-8"))
+    f1 = json.loads(frame_paths[1].read_text(encoding="utf-8"))
+    f3 = json.loads(frame_paths[3].read_text(encoding="utf-8"))
+    assert f0["shapes"][0]["label"] == "beta"
+    assert f1["shapes"][0]["label"] == "alpha"
+    assert f3["shapes"][0]["label"] == "beta"
+
+    # Invalid YAML policy (bad operator) fails cleanly with exit code 2.
+    bad_yaml = tmp_path / "bad_policy.yaml"
+    bad_yaml.write_text(
+        "rules:\n  - name: bad\n    assign_label: alpha\n    conditions:\n      - metric: x\n        op: ge\n        value: 10\n",
+        encoding="utf-8",
+    )
+    assert (
+        engine_cli.main(
+            [
+                "repair-tracks",
+                str(session_dir),
+                "--mode",
+                "governor",
+                "--policy",
+                str(bad_yaml),
+            ]
+        )
+        == 2
+    )
+    capsys.readouterr()

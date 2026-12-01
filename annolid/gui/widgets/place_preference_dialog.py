@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import sys
 import time
@@ -609,8 +610,10 @@ class TrackingAnalyzerDialog(QDialog):
         self.use_session_button.setEnabled(not running)
         self.zone_path_button.setEnabled(not running)
         self.autodetect_zone_button.setEnabled(not running)
+        self.zone_policy_path_button.setEnabled(not running)
         self.video_path_edit.setEnabled(not running)
         self.zone_path_edit.setEnabled(not running)
+        self.zone_policy_path_edit.setEnabled(not running)
         self.fps_edit.setEnabled(not running)
         self.profile_combo.setEnabled(not running)
         self.output_mode_combo.setEnabled(not running)
@@ -713,12 +716,24 @@ class TrackingAnalyzerDialog(QDialog):
                 "Not required for this export mode"
             )
 
+    @staticmethod
+    def _parse_optional_fps(text: str) -> float | None:
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            return None
+        try:
+            fps = float(cleaned)
+        except ValueError as exc:
+            raise ValueError("FPS must be a positive number.") from exc
+        if not math.isfinite(fps) or fps <= 0:
+            raise ValueError("FPS must be a positive number.")
+        return fps
+
     def _build_analyzer(self, assay_profile=None):
         video_path = self.video_path_edit.text().strip()
         zone_path = self.zone_path_edit.text().strip() or None
         zone_policy_path = self.zone_policy_path_edit.text().strip() or None
-        fps_text = self.fps_edit.text().strip()
-        fps = float(fps_text) if fps_text else None
+        fps = self._parse_optional_fps(self.fps_edit.text())
         selected_profile = (
             assay_profile
             if assay_profile is not None
@@ -748,8 +763,7 @@ class TrackingAnalyzerDialog(QDialog):
         video_path = self.video_path_edit.text().strip()
         zone_path = self.zone_path_edit.text().strip() or None
         zone_policy_path = self.zone_policy_path_edit.text().strip() or None
-        fps_text = self.fps_edit.text().strip()
-        fps = float(fps_text) if fps_text else None
+        fps = self._parse_optional_fps(self.fps_edit.text())
         if not video_path:
             raise ValueError("A video path is required.")
         profile = assay_profile or self._selected_assay_profile()
@@ -788,10 +802,18 @@ class TrackingAnalyzerDialog(QDialog):
         fps = None
         zone_file = None
         if os.path.exists(video_path):
+            video = None
             try:
-                fps = CV2Video(video_path).get_fps()
+                video = CV2Video(video_path)
+                fps = video.get_fps()
             except Exception:
                 fps = None
+            finally:
+                if video is not None:
+                    try:
+                        video.release()
+                    except Exception:
+                        pass
             zone_file = self._infer_zone_file_for_video(
                 video_path, preferred_zone_file=preferred_zone_file
             )
@@ -1055,18 +1077,24 @@ class TrackingAnalyzerDialog(QDialog):
 
     def _run_selected_export(self):
         spec = self._selected_mode_spec()
+        status_prefix = str(spec["status_prefix"])
         profile_mode = str(spec.get("assay_profile") or "selected")
         assay_profile = (
             "generic" if profile_mode == "generic" else self._selected_assay_profile()
         )
-        latency_reference = (
-            self._latency_reference_frame()
-            if bool(spec.get("requires_latency"))
-            else None
-        )
+        try:
+            latency_reference = (
+                self._latency_reference_frame()
+                if bool(spec.get("requires_latency"))
+                else None
+            )
+        except ValueError as exc:
+            self._set_status(f"{status_prefix} failed: {exc}", busy=False)
+            QtWidgets.QMessageBox.warning(self, f"{status_prefix} failed", str(exc))
+            return
         self._run_export_async(
             str(spec["method"]),
-            status_prefix=str(spec["status_prefix"]),
+            status_prefix=status_prefix,
             assay_profile=assay_profile,
             latency_reference_frame=latency_reference,
         )
@@ -1093,11 +1121,18 @@ class TrackingAnalyzerDialog(QDialog):
         )
 
     def export_social_summary(self):
+        status_prefix = "Social summary export"
+        try:
+            latency_reference = self._latency_reference_frame()
+        except ValueError as exc:
+            self._set_status(f"{status_prefix} failed: {exc}", busy=False)
+            QtWidgets.QMessageBox.warning(self, f"{status_prefix} failed", str(exc))
+            return
         self._run_export_sync(
             "save_social_summary_report",
-            status_prefix="Social summary export",
+            status_prefix=status_prefix,
             assay_profile=self._selected_assay_profile(),
-            latency_reference_frame=self._latency_reference_frame(),
+            latency_reference_frame=latency_reference,
         )
 
     def run_analysis_without_gui(self, video_path, zone_path=None, fps=None):

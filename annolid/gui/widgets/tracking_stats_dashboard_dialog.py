@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
 
+from annolid.gui.widgets._qc_ui_helpers import SortableTableWidgetItem, infer_sort_key
 from annolid.utils.logger import logger
 
 if TYPE_CHECKING:
@@ -194,19 +195,22 @@ class TrackingStatsDashboardWidget(QtWidgets.QWidget):
         frame.setFrameShape(QtWidgets.QFrame.StyledPanel)
         frame.setStyleSheet(
             "#trackingStatsCard {"
-            "  border: 1px solid #2b3f56;"
-            "  border-radius: 10px;"
-            "  background-color: #13283b;"
-            "  color: #e5edf5;"
+            "  border: 1px solid palette(mid);"
+            "  border-radius: 8px;"
+            "  background-color: palette(base);"
             "}"
         )
         layout = QtWidgets.QVBoxLayout(frame)
         layout.setContentsMargins(12, 10, 12, 10)
         title_label = QtWidgets.QLabel(title)
-        title_label.setStyleSheet("font-size: 11px; color: #9ec0df;")
+        title_label.setStyleSheet(
+            "font-size: 11px; color: palette(mid); font-weight: 600;"
+        )
         value_label = QtWidgets.QLabel(value)
         value_label.setObjectName("valueLabel")
-        value_label.setStyleSheet("font-size: 22px; font-weight: 700; color: #f7fbff;")
+        value_label.setStyleSheet(
+            "font-size: 20px; font-weight: 700; color: palette(text);"
+        )
         layout.addWidget(title_label)
         layout.addWidget(value_label)
         frame._value_label = value_label  # type: ignore[attr-defined]
@@ -266,8 +270,12 @@ class TrackingStatsDashboardWidget(QtWidgets.QWidget):
             for col_idx, col_name in enumerate(columns):
                 value = row.get(col_name, "")
                 if pd.isna(value):
-                    value = ""
-                item = QtWidgets.QTableWidgetItem(str(value))
+                    text = ""
+                    skey = None
+                else:
+                    text = str(value)
+                    skey = infer_sort_key(value)
+                item = SortableTableWidgetItem(text, sort_key=skey)
                 table.setItem(row_idx, col_idx, item)
         table.resizeColumnsToContents()
         table.setSortingEnabled(was_sorting)
@@ -403,6 +411,33 @@ class TrackingStatsDashboardWidget(QtWidgets.QWidget):
         self._worker_thread = None
         self._worker = None
 
+    def shutdown(self, wait_ms: int = 5000) -> None:
+        """Stop and clean up any active background worker thread before close."""
+        worker = self._worker
+        thread = self._worker_thread
+        if worker is not None:
+            try:
+                worker.finished.disconnect(self._on_async_finished)
+            except (RuntimeError, TypeError):
+                pass
+        if thread is not None:
+            try:
+                thread.finished.disconnect(self._clear_worker_refs)
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                if thread.isRunning():
+                    thread.quit()
+                    thread.wait(max(0, int(wait_ms)))
+            except RuntimeError:
+                pass
+        self._worker_thread = None
+        self._worker = None
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
+        self.shutdown()
+        super().closeEvent(event)
+
     @QtCore.Slot(object, str)
     def _on_async_finished(self, artifacts: object, error: str) -> None:
         self.run_btn.setEnabled(True)
@@ -504,3 +539,10 @@ class TrackingStatsDashboardDialog(QtWidgets.QDialog):
             self.jumpToVideoFrameRequested.emit
         )
         layout.addWidget(self.dashboard)
+
+    def shutdown(self, wait_ms: int = 5000) -> None:
+        self.dashboard.shutdown(wait_ms=wait_ms)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
+        self.dashboard.shutdown()
+        super().closeEvent(event)

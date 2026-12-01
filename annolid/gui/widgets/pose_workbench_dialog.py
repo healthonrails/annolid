@@ -17,10 +17,16 @@ import contextlib
 from pathlib import Path
 from typing import Any, Callable, List, Optional
 
-from qtpy import QtCore, QtWidgets
+from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.annotation.pose_schema import find_pose_schema_in_dir
 from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.widgets._qc_ui_helpers import (
+    SortableTableWidgetItem,
+    apply_status_label_style,
+    infer_sort_key,
+    severity_color,
+)
 
 _RETIRING_WORKBENCH_WORKERS: List[QtCore.QThread] = []
 
@@ -73,7 +79,7 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         self._last_eval_report = None
         self._last_kinematics_report = None
         self._last_qc_report = None
-        self._qc_reviewed_keys: set[tuple[int, str, str]] = set()
+        self._qc_reviewed_keys: set[tuple[int, str, str, str, int]] = set()
         self._qc_visible_flags: list[Any] = []
         self._qc_table_populating: bool = False
         self._last_outlier_output_dir: Optional[str] = None
@@ -814,7 +820,62 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
             "e.g. nose,neck,spine,tail_base,tail_tip ; tail_base,tail_mid,tail_tip"
         )
         chain_row.addWidget(self.qc_chains_edit, 1)
+        self.qc_thresholds_toggle_btn = QtWidgets.QToolButton()
+        self.qc_thresholds_toggle_btn.setText("Thresholds ▸")
+        self.qc_thresholds_toggle_btn.setCheckable(True)
+        self.qc_thresholds_toggle_btn.toggled.connect(self._toggle_qc_thresholds)
+        chain_row.addWidget(self.qc_thresholds_toggle_btn)
         cfg_v.addLayout(chain_row)
+
+        self.qc_thresholds_box = QtWidgets.QWidget()
+        thr_row = QtWidgets.QHBoxLayout(self.qc_thresholds_box)
+        thr_row.setContentsMargins(0, 2, 0, 0)
+        thr_row.setSpacing(6)
+
+        self.qc_bone_mad_spin = QtWidgets.QDoubleSpinBox()
+        self.qc_bone_mad_spin.setRange(1.0, 20.0)
+        self.qc_bone_mad_spin.setSingleStep(0.5)
+        self.qc_bone_mad_spin.setDecimals(1)
+        self.qc_bone_mad_spin.setValue(4.0)
+
+        self.qc_extent_mad_spin = QtWidgets.QDoubleSpinBox()
+        self.qc_extent_mad_spin.setRange(1.0, 20.0)
+        self.qc_extent_mad_spin.setSingleStep(0.5)
+        self.qc_extent_mad_spin.setDecimals(1)
+        self.qc_extent_mad_spin.setValue(4.0)
+
+        self.qc_chimera_ratio_spin = QtWidgets.QDoubleSpinBox()
+        self.qc_chimera_ratio_spin.setRange(1.2, 10.0)
+        self.qc_chimera_ratio_spin.setSingleStep(0.2)
+        self.qc_chimera_ratio_spin.setDecimals(1)
+        self.qc_chimera_ratio_spin.setValue(2.6)
+
+        self.qc_dup_score_spin = QtWidgets.QDoubleSpinBox()
+        self.qc_dup_score_spin.setRange(0.1, 1.0)
+        self.qc_dup_score_spin.setSingleStep(0.05)
+        self.qc_dup_score_spin.setDecimals(2)
+        self.qc_dup_score_spin.setValue(0.55)
+
+        self.qc_chain_angle_spin = QtWidgets.QDoubleSpinBox()
+        self.qc_chain_angle_spin.setRange(45.0, 180.0)
+        self.qc_chain_angle_spin.setSingleStep(5.0)
+        self.qc_chain_angle_spin.setDecimals(0)
+        self.qc_chain_angle_spin.setSuffix("°")
+        self.qc_chain_angle_spin.setValue(135.0)
+
+        thr_row.addWidget(QtWidgets.QLabel("Bone MAD:"))
+        thr_row.addWidget(self.qc_bone_mad_spin)
+        thr_row.addWidget(QtWidgets.QLabel("Extent MAD:"))
+        thr_row.addWidget(self.qc_extent_mad_spin)
+        thr_row.addWidget(QtWidgets.QLabel("Chimera Bridge:"))
+        thr_row.addWidget(self.qc_chimera_ratio_spin)
+        thr_row.addWidget(QtWidgets.QLabel("Dup Score:"))
+        thr_row.addWidget(self.qc_dup_score_spin)
+        thr_row.addWidget(QtWidgets.QLabel("Chain Turn:"))
+        thr_row.addWidget(self.qc_chain_angle_spin)
+        thr_row.addStretch(1)
+        self.qc_thresholds_box.setVisible(False)
+        cfg_v.addWidget(self.qc_thresholds_box)
         layout.addWidget(cfg_box)
 
         ctrl_row = QtWidgets.QHBoxLayout()
@@ -822,11 +883,17 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         self.qc_run_btn.clicked.connect(self._run_qc)
         ctrl_row.addWidget(self.qc_run_btn)
 
-        ctrl_row.addWidget(QtWidgets.QLabel("Filter issue:"))
+        ctrl_row.addWidget(QtWidgets.QLabel("Filter:"))
         self.qc_filter_combo = QtWidgets.QComboBox()
         self.qc_filter_combo.addItem("All Issues", "all")
         self.qc_filter_combo.currentIndexChanged.connect(self._render_qc_table)
         ctrl_row.addWidget(self.qc_filter_combo)
+
+        self.qc_search_edit = QtWidgets.QLineEdit()
+        self.qc_search_edit.setClearButtonEnabled(True)
+        self.qc_search_edit.setPlaceholderText("Search instance, keypoint, or details…")
+        self.qc_search_edit.textChanged.connect(lambda _txt: self._render_qc_table())
+        ctrl_row.addWidget(self.qc_search_edit, 1)
 
         self.qc_hide_reviewed_cb = QtWidgets.QCheckBox("Hide reviewed")
         self.qc_hide_reviewed_cb.setChecked(False)
@@ -835,18 +902,41 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
 
         self.qc_reviewed_label = QtWidgets.QLabel("0 / 0 reviewed")
         ctrl_row.addWidget(self.qc_reviewed_label)
-        ctrl_row.addStretch(1)
+        layout.addLayout(ctrl_row)
+
+        nav_row = QtWidgets.QHBoxLayout()
+        self.qc_prev_btn = QtWidgets.QPushButton("◀ Prev Issue")
+        self.qc_prev_btn.setEnabled(False)
+        self.qc_prev_btn.clicked.connect(lambda: self._step_qc_issue(-1))
+        nav_row.addWidget(self.qc_prev_btn)
+
+        self.qc_next_unreviewed_btn = QtWidgets.QPushButton("Next Unreviewed ▶")
+        self.qc_next_unreviewed_btn.setEnabled(False)
+        self.qc_next_unreviewed_btn.clicked.connect(self._jump_next_unreviewed_qc)
+        nav_row.addWidget(self.qc_next_unreviewed_btn)
+
+        self.qc_mark_all_btn = QtWidgets.QPushButton("Mark Visible Reviewed")
+        self.qc_mark_all_btn.setEnabled(False)
+        self.qc_mark_all_btn.clicked.connect(self._mark_visible_qc_reviewed)
+        nav_row.addWidget(self.qc_mark_all_btn)
+
+        self.qc_clear_reviewed_btn = QtWidgets.QPushButton("Clear Reviewed")
+        self.qc_clear_reviewed_btn.setEnabled(False)
+        self.qc_clear_reviewed_btn.clicked.connect(self._clear_qc_reviewed)
+        nav_row.addWidget(self.qc_clear_reviewed_btn)
+
+        nav_row.addStretch(1)
 
         self.qc_queue_btn = QtWidgets.QPushButton("Send Flagged to Queue")
         self.qc_queue_btn.setEnabled(False)
         self.qc_queue_btn.clicked.connect(self._send_qc_to_queue)
-        ctrl_row.addWidget(self.qc_queue_btn)
+        nav_row.addWidget(self.qc_queue_btn)
 
         self.qc_export_btn = QtWidgets.QPushButton("Export JSON/CSV…")
         self.qc_export_btn.setEnabled(False)
         self.qc_export_btn.clicked.connect(self._export_qc_report)
-        ctrl_row.addWidget(self.qc_export_btn)
-        layout.addLayout(ctrl_row)
+        nav_row.addWidget(self.qc_export_btn)
+        layout.addLayout(nav_row)
 
         self.qc_summary_label = QtWidgets.QLabel(
             "Run Label QC to detect left/right flips, mixed animal parts, duplicate/split instances, "
@@ -861,6 +951,8 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         )
         self.qc_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.qc_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.qc_table.setAlternatingRowColors(True)
+        self.qc_table.setSortingEnabled(True)
         self.qc_table.horizontalHeader().setStretchLastSection(True)
         self.qc_table.setToolTip(
             "Double-click any row to jump the canvas to that frame and mark it reviewed"
@@ -883,26 +975,39 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         if owner is None:
             return
 
+        cand_dir: Optional[Path] = None
         video_file = getattr(owner, "video_file", None)
         if video_file and Path(str(video_file)).is_file():
             vp = str(Path(str(video_file)).resolve())
             for edit in (self.out_vid_edit, self.ren_vid_edit):
                 if not edit.text().strip():
                     edit.setText(vp)
-            cand_dir = Path(vp).with_suffix("")
-            if cand_dir.is_dir():
-                c_str = str(cand_dir)
-                for edit in (
-                    self.eval_pred_edit,
-                    self.filter_src_edit,
-                    self.out_src_edit,
-                    self.kin_src_edit,
-                    self.ren_pose_edit,
-                    self.swap_dir_edit,
-                    self.qc_src_edit,
-                ):
-                    if not edit.text().strip():
-                        edit.setText(c_str)
+            maybe_dir = Path(vp).with_suffix("")
+            if maybe_dir.is_dir():
+                cand_dir = maybe_dir
+
+        if cand_dir is None:
+            for attr in ("video_results_folder", "annotation_dir"):
+                raw_dir = getattr(owner, attr, None)
+                if raw_dir and str(raw_dir).strip():
+                    maybe_dir = Path(str(raw_dir)).expanduser()
+                    if maybe_dir.is_dir():
+                        cand_dir = maybe_dir.resolve()
+                        break
+
+        if cand_dir is not None:
+            c_str = str(cand_dir)
+            for edit in (
+                self.eval_pred_edit,
+                self.filter_src_edit,
+                self.out_src_edit,
+                self.kin_src_edit,
+                self.ren_pose_edit,
+                self.swap_dir_edit,
+                self.qc_src_edit,
+            ):
+                if not edit.text().strip():
+                    edit.setText(c_str)
 
         cur_frame = getattr(owner, "current_frame_number", None)
         if isinstance(cur_frame, int) and cur_frame >= 0:
@@ -1482,12 +1587,23 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
 
         self._start_job("render_video", _job)
 
+    def _toggle_qc_thresholds(self, checked: bool) -> None:
+        self.qc_thresholds_box.setVisible(bool(checked))
+        self.qc_thresholds_toggle_btn.setText(
+            "Thresholds ▾" if checked else "Thresholds ▸"
+        )
+
     def _reset_qc_defaults(self) -> None:
         self.qc_user_only_cb.setChecked(True)
         self.qc_exclude_occluded_cb.setChecked(True)
         for key, cb in self.qc_detector_cbs.items():
             cb.setChecked(key != "chain_order")
         self.qc_chains_edit.clear()
+        self.qc_bone_mad_spin.setValue(4.0)
+        self.qc_extent_mad_spin.setValue(4.0)
+        self.qc_chimera_ratio_spin.setValue(2.6)
+        self.qc_dup_score_spin.setValue(0.55)
+        self.qc_chain_angle_spin.setValue(135.0)
 
     def _build_qc_config(self):
         from annolid.postprocessing.pose_label_qc import PoseLabelQCConfig
@@ -1504,15 +1620,20 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
             exclude_occluded_geometry=bool(self.qc_exclude_occluded_cb.isChecked()),
             detect_lr_flip=bool(self.qc_detector_cbs["lr_flip"].isChecked()),
             detect_chimera=bool(self.qc_detector_cbs["chimera"].isChecked()),
+            chimera_bridge_ratio=float(self.qc_chimera_ratio_spin.value()),
             detect_duplicate_split=bool(
                 self.qc_detector_cbs["duplicate_split"].isChecked()
             ),
+            duplicate_score_threshold=float(self.qc_dup_score_spin.value()),
             detect_bone_outliers=bool(self.qc_detector_cbs["bone_outlier"].isChecked()),
+            bone_mad_threshold=float(self.qc_bone_mad_spin.value()),
             detect_pose_extent=bool(self.qc_detector_cbs["pose_extent"].isChecked()),
+            extent_mad_threshold=float(self.qc_extent_mad_spin.value()),
             detect_chain_order=bool(
                 self.qc_detector_cbs["chain_order"].isChecked() or chains
             ),
             ordered_chains=tuple(chains),
+            chain_turn_angle_deg=float(self.qc_chain_angle_spin.value()),
             detect_negative_conflicts=bool(
                 self.qc_detector_cbs["negative_conflict"].isChecked()
             ),
@@ -1554,16 +1675,47 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
             self.qc_filter_combo.addItem(f"{label} ({count})", issue_type)
         self.qc_filter_combo.blockSignals(False)
 
-        warn_suffix = f" | Note: {report.warnings[0]}" if report.warnings else ""
+        warn_suffix = (
+            f" | Note: {'; '.join(report.warnings)}" if report.warnings else ""
+        )
         self.qc_summary_label.setText(
             f"Scanned {report.frames_scanned} frame(s), {report.instances_scanned} instance(s) "
             f"-> {len(report.flags)} issue(s) across {len(report.flagged_frames)} frame(s)"
             f"{warn_suffix}"
         )
+        apply_status_label_style(
+            self.qc_summary_label, "warning" if report.flags else "passed"
+        )
         self._render_qc_table()
         self.status_label.setText(
             f"Pose Label QC found {len(report.flags)} issue(s) across {len(report.flagged_frames)} frame(s)."
         )
+
+    def _qc_flag_for_row(self, row: int) -> Any:
+        rev_item = self.qc_table.item(row, 0)
+        if rev_item is not None:
+            flag = rev_item.data(QtCore.Qt.UserRole + 1)
+            if flag is not None:
+                return flag
+        if 0 <= row < len(self._qc_visible_flags):
+            return self._qc_visible_flags[row]
+        return None
+
+    def _apply_qc_row_reviewed_style(self, row: int, reviewed: bool) -> None:
+        pal = self.qc_table.palette()
+        muted = pal.color(QtGui.QPalette.Disabled, QtGui.QPalette.Text)
+        normal = pal.color(QtGui.QPalette.Active, QtGui.QPalette.Text)
+        brush = QtGui.QBrush(muted if reviewed else normal)
+        for col in range(1, self.qc_table.columnCount()):
+            cell = self.qc_table.item(row, col)
+            if cell is None:
+                continue
+            if not reviewed and col == 4:
+                sev_col = severity_color("warning", widget=self.qc_table)
+                if sev_col is not None:
+                    cell.setForeground(QtGui.QBrush(sev_col))
+                    continue
+            cell.setForeground(brush)
 
     def _render_qc_table(self) -> None:
         report = self._last_qc_report
@@ -1571,10 +1723,18 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
             self.qc_table.setRowCount(0)
             self._qc_visible_flags = []
             self.qc_reviewed_label.setText("0 / 0 reviewed")
+            for btn in (
+                self.qc_prev_btn,
+                self.qc_next_unreviewed_btn,
+                self.qc_mark_all_btn,
+                self.qc_clear_reviewed_btn,
+            ):
+                btn.setEnabled(False)
             return
 
         selected_type = str(self.qc_filter_combo.currentData() or "all")
         hide_reviewed = bool(self.qc_hide_reviewed_cb.isChecked())
+        query = self.qc_search_edit.text().strip().lower()
 
         visible_flags = []
         for fl in report.flags:
@@ -1582,40 +1742,56 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
                 continue
             if hide_reviewed and fl.review_key in self._qc_reviewed_keys:
                 continue
+            if query:
+                hay = " ".join(
+                    [
+                        str(fl.frame_index),
+                        str(fl.instance_name),
+                        str(fl.issue_label),
+                        str(fl.issue_type),
+                        " ".join(fl.keypoints),
+                        str(fl.details),
+                    ]
+                ).lower()
+                if query not in hay:
+                    continue
             visible_flags.append(fl)
 
         self._qc_visible_flags = visible_flags
+        was_sorting = self.qc_table.isSortingEnabled()
+        self.qc_table.setSortingEnabled(False)
         self._qc_table_populating = True
         try:
             self.qc_table.setRowCount(len(visible_flags))
             for r_i, fl in enumerate(visible_flags):
-                rev_item = QtWidgets.QTableWidgetItem()
+                is_reviewed = fl.review_key in self._qc_reviewed_keys
+                rev_item = SortableTableWidgetItem("", sort_key=1 if is_reviewed else 0)
                 rev_item.setFlags(
                     QtCore.Qt.ItemIsEnabled
                     | QtCore.Qt.ItemIsSelectable
                     | QtCore.Qt.ItemIsUserCheckable
                 )
                 rev_item.setCheckState(
-                    QtCore.Qt.Checked
-                    if fl.review_key in self._qc_reviewed_keys
-                    else QtCore.Qt.Unchecked
+                    QtCore.Qt.Checked if is_reviewed else QtCore.Qt.Unchecked
                 )
                 rev_item.setData(QtCore.Qt.UserRole, fl.review_key)
+                rev_item.setData(QtCore.Qt.UserRole + 1, fl)
                 self.qc_table.setItem(r_i, 0, rev_item)
 
                 vals = (
-                    str(fl.frame_index),
-                    fl.instance_name,
-                    f"{fl.score:.2f}",
-                    fl.issue_label,
-                    fl.details,
+                    (str(fl.frame_index), float(fl.frame_index)),
+                    (fl.instance_name, str(fl.instance_name).lower()),
+                    (f"{fl.score:.2f}", float(fl.score)),
+                    (fl.issue_label, str(fl.issue_label).lower()),
+                    (fl.details, infer_sort_key(fl.details)),
                 )
-                for c_offset, txt in enumerate(vals, start=1):
-                    self.qc_table.setItem(
-                        r_i, c_offset, QtWidgets.QTableWidgetItem(txt)
-                    )
+                for c_offset, (txt, skey) in enumerate(vals, start=1):
+                    item = SortableTableWidgetItem(txt, sort_key=skey)
+                    self.qc_table.setItem(r_i, c_offset, item)
+                self._apply_qc_row_reviewed_style(r_i, is_reviewed)
         finally:
             self._qc_table_populating = False
+            self.qc_table.setSortingEnabled(was_sorting)
         self._update_qc_reviewed_counter()
 
     def _update_qc_reviewed_counter(self) -> None:
@@ -1623,6 +1799,12 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         total = len(report.flags) if report is not None else 0
         reviewed = len(self._qc_reviewed_keys)
         self.qc_reviewed_label.setText(f"{reviewed} / {total} reviewed")
+        has_rows = self.qc_table.rowCount() > 0
+        self.qc_prev_btn.setEnabled(has_rows)
+        self.qc_next_unreviewed_btn.setEnabled(has_rows)
+        self.qc_mark_all_btn.setEnabled(has_rows)
+        self.qc_clear_reviewed_btn.setEnabled(reviewed > 0)
+        self.qc_queue_btn.setEnabled(bool(self._qc_visible_flags or total))
 
     def _on_qc_table_item_changed(self, item: QtWidgets.QTableWidgetItem) -> None:
         if self._qc_table_populating or item.column() != 0:
@@ -1630,17 +1812,22 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         key = item.data(QtCore.Qt.UserRole)
         if not isinstance(key, tuple):
             return
-        if item.checkState() == QtCore.Qt.Checked:
+        is_checked = item.checkState() == QtCore.Qt.Checked
+        if is_checked:
             self._qc_reviewed_keys.add(key)
         else:
             self._qc_reviewed_keys.discard(key)
+        self._apply_qc_row_reviewed_style(item.row(), is_checked)
         self._update_qc_reviewed_counter()
         if self.qc_hide_reviewed_cb.isChecked():
             QtCore.QTimer.singleShot(0, self._render_qc_table)
 
-    def _on_qc_table_double_clicked(self, row: int, _col: int) -> None:
-        if 0 <= row < len(self._qc_visible_flags):
-            fl = self._qc_visible_flags[row]
+    def _activate_qc_row(self, row: int, *, mark_reviewed: bool = True) -> None:
+        fl = self._qc_flag_for_row(row)
+        if fl is None:
+            return
+        self.qc_table.selectRow(row)
+        if mark_reviewed:
             self._qc_reviewed_keys.add(fl.review_key)
             rev_item = self.qc_table.item(row, 0)
             if rev_item is not None:
@@ -1649,13 +1836,53 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
                     rev_item.setCheckState(QtCore.Qt.Checked)
                 finally:
                     self._qc_table_populating = False
+            self._apply_qc_row_reviewed_style(row, True)
             self._update_qc_reviewed_counter()
-            self.jumpToFrameRequested.emit(max(0, int(fl.frame_index)))
-            if self.qc_hide_reviewed_cb.isChecked():
-                QtCore.QTimer.singleShot(0, self._render_qc_table)
+        self.jumpToFrameRequested.emit(max(0, int(fl.frame_index)))
+        if mark_reviewed and self.qc_hide_reviewed_cb.isChecked():
+            QtCore.QTimer.singleShot(0, self._render_qc_table)
+
+    def _on_qc_table_double_clicked(self, row: int, _col: int) -> None:
+        self._activate_qc_row(row, mark_reviewed=True)
+
+    def _step_qc_issue(self, delta: int) -> None:
+        count = self.qc_table.rowCount()
+        if count <= 0:
+            return
+        cur = self.qc_table.currentRow()
+        nxt = (cur + delta) % count if cur >= 0 else 0
+        self._activate_qc_row(nxt, mark_reviewed=False)
+
+    def _jump_next_unreviewed_qc(self) -> None:
+        count = self.qc_table.rowCount()
+        if count <= 0:
+            return
+        start = max(0, self.qc_table.currentRow() + 1)
+        for offset in range(count):
+            row = (start + offset) % count
+            fl = self._qc_flag_for_row(row)
+            if fl is not None and fl.review_key not in self._qc_reviewed_keys:
+                self._activate_qc_row(row, mark_reviewed=True)
+                return
+        self.status_label.setText("All visible QC issues have been reviewed.")
+
+    def _mark_visible_qc_reviewed(self) -> None:
+        for row in range(self.qc_table.rowCount()):
+            fl = self._qc_flag_for_row(row)
+            if fl is not None:
+                self._qc_reviewed_keys.add(fl.review_key)
+        self._render_qc_table()
+
+    def _clear_qc_reviewed(self) -> None:
+        self._qc_reviewed_keys.clear()
+        self._render_qc_table()
 
     def _send_qc_to_queue(self) -> None:
-        flags = list(self._qc_visible_flags)
+        flags = [
+            fl
+            for row in range(self.qc_table.rowCount())
+            if (fl := self._qc_flag_for_row(row)) is not None
+        ]
         if not flags and self._last_qc_report is not None:
             flags = list(self._last_qc_report.flags)
         if not flags:
@@ -1688,14 +1915,28 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
     def _export_qc_report(self) -> None:
         if self._last_qc_report is None:
             return
+        start_dir = self.qc_src_edit.text().strip()
+        base_dir = (
+            str(Path(start_dir).parent)
+            if start_dir and Path(start_dir).exists()
+            else str(Path.home())
+        )
         out_dir = QtWidgets.QFileDialog.getExistingDirectory(
-            self, "Select Output Folder for Pose Label QC Report", str(Path.home())
+            self, "Select Output Folder for Pose Label QC Report", base_dir
         )
         if not out_dir:
             return
         from annolid.postprocessing.pose_label_qc import write_pose_label_qc_report
 
-        artifacts = write_pose_label_qc_report(self._last_qc_report, out_dir)
+        try:
+            artifacts = write_pose_label_qc_report(self._last_qc_report, out_dir)
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Export Failed",
+                f"Could not export Pose Label QC report:\n{exc}",
+            )
+            return
         self.status_label.setText(f"QC report exported to {artifacts['json']}")
 
     def _run_swap(self, *, dry_run: bool) -> None:

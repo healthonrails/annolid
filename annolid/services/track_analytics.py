@@ -10,10 +10,15 @@ from typing import Any, Dict, List, Mapping, Optional
 
 from annolid.core.behavior.spec import ProjectSchema, load_behavior_spec
 from annolid.postprocessing.identity_governor import (
+    FolderInspectionSummary,
     GovernorPolicy,
     IdentityCorrection,
     IdentityGovernorResult,
+    PolicyValidationReport,
+    correction_to_dict,
+    inspect_annotation_folder,
     run_identity_governor,
+    validate_governor_policy,
 )
 from annolid.postprocessing.temporal_identity_repair import run_temporal_identity_repair
 from annolid.postprocessing.tracking_reports import (
@@ -49,8 +54,12 @@ __all__ = [
     "ReviewBout",
     "TrackQCReport",
     "TrackingStatsArtifacts",
+    "FolderInspectionSummary",
     "IdentityCorrection",
     "IdentityGovernorResult",
+    "PolicyValidationReport",
+    "inspect_annotation_folder",
+    "validate_governor_policy",
     "run_track_qc",
     "run_track_qc_cli",
     "run_track_repair",
@@ -92,6 +101,11 @@ def _load_governor_policy(policy_path: Path | str) -> GovernorPolicy:
     if not isinstance(payload, Mapping):
         raise ValueError(
             f"Governor policy file '{resolved}' must contain a JSON/YAML object."
+        )
+    validation = validate_governor_policy(payload)
+    if not validation.is_valid:
+        raise ValueError(
+            f"Invalid governor policy '{resolved}': {'; '.join(validation.errors)}"
         )
     return GovernorPolicy.from_dict(payload)
 
@@ -231,17 +245,7 @@ def run_track_qc_cli(
 
 
 def _correction_to_dict(correction: IdentityCorrection) -> Dict[str, Any]:
-    return {
-        "track_id": correction.track_id,
-        "frame_start": int(correction.frame_start),
-        "frame_end": int(correction.frame_end),
-        "observed_label": correction.observed_label,
-        "corrected_label": correction.corrected_label,
-        "rule_name": correction.rule_name,
-        "rule_frame_start": int(correction.rule_frame_start),
-        "rule_frame_end": int(correction.rule_frame_end),
-        "observation_count": int(correction.observation_count),
-    }
+    return correction_to_dict(correction)
 
 
 def _enrich_repair_report_provenance(
@@ -256,7 +260,9 @@ def _enrich_repair_report_provenance(
     if not isinstance(existing, dict):
         return
     existing["provenance"] = dict(provenance)
-    atomic_write_json(report_path, existing, indent=2, ensure_ascii=False)
+    atomic_write_json(
+        report_path, existing, indent=2, ensure_ascii=False, trailing_newline=True
+    )
 
 
 def run_track_repair(
@@ -265,7 +271,8 @@ def run_track_repair(
     mode: str = "temporal",
     apply_changes: bool = False,
     report_path: Optional[Path | str] = None,
-    start_frame: int = 0,
+    start_frame: Optional[int] = None,
+    end_frame: Optional[int] = None,
     expected_instance_count: Optional[int] = None,
     max_gap_frames: int = 5,
     max_match_distance: float = 80.0,
@@ -291,6 +298,13 @@ def run_track_repair(
             f"Unsupported repair mode '{mode}'. Expected 'temporal' or 'governor'."
         )
 
+    from annolid.postprocessing._identity_common import normalize_frame_bounds
+
+    norm_start, effective_end = normalize_frame_bounds(
+        start_frame, end_frame, default_start=0
+    )
+    effective_start = 0 if norm_start is None else norm_start
+
     provenance: Dict[str, Any] = {
         "schema": "track_repair/v1",
         "annolid_version": str(get_version() or "0.0.0"),
@@ -298,7 +312,8 @@ def run_track_repair(
         "mode": mode_norm,
         "apply_changes": bool(apply_changes),
         "parameters": {
-            "start_frame": int(start_frame),
+            "start_frame": int(effective_start),
+            "end_frame": effective_end,
             "expected_instance_count": expected_instance_count,
             "max_gap_frames": int(max_gap_frames),
             "max_match_distance": float(max_match_distance),
@@ -310,12 +325,14 @@ def run_track_repair(
     if mode_norm == "temporal":
         result = run_temporal_identity_repair(
             resolved_dir,
-            start_frame=max(0, int(start_frame)),
+            start_frame=effective_start,
+            end_frame=effective_end,
             expected_instance_count=expected_instance_count,
             max_gap_frames=max(0, int(max_gap_frames)),
             max_match_distance=max(0.0, float(max_match_distance)),
             apply_changes=bool(apply_changes),
             report_path=report_path,
+            provenance=provenance,
         )
     else:
         if policy_path is None:
@@ -334,9 +351,11 @@ def run_track_repair(
             zone_file=resolved_zone,
             apply_changes=bool(apply_changes),
             report_path=report_path,
+            start_frame=start_frame,
+            end_frame=effective_end,
+            provenance=provenance,
         )
 
-    _enrich_repair_report_provenance(result.report_path, provenance)
     return result
 
 
@@ -353,17 +372,25 @@ def _format_repair_summary_table(result: IdentityGovernorResult, *, mode: str) -
         ),
         f"Audit report: {result.report_path}",
     ]
+    if result.quality_event_counts:
+        summary_bits = ", ".join(
+            f"{issue}={count}"
+            for issue, count in sorted(result.quality_event_counts.items())
+        )
+        lines.append(f"Quality events (frames): {summary_bits}")
+    for warning in result.warnings:
+        lines.append(f"Warning: {warning}")
     if result.proposed_corrections:
         lines.append("")
         lines.append(
-            f"{'Frames':<16} {'Track':<12} {'Observed':<18} {'Corrected':<18} {'Rule'}"
+            f"{'Frames':<16} {'Track':<12} {'Observed':<18} {'Corrected':<18} {'Count':>6}  {'Rule'}"
         )
-        lines.append("-" * 86)
+        lines.append("-" * 94)
         for corr in result.proposed_corrections[:30]:
             span = f"{corr.frame_start}..{corr.frame_end}"
             lines.append(
                 f"{span:<16} {corr.track_id:<12} {corr.observed_label:<18} "
-                f"{corr.corrected_label:<18} {corr.rule_name}"
+                f"{corr.corrected_label:<18} {int(corr.observation_count):>6}  {corr.rule_name}"
             )
         if len(result.proposed_corrections) > 30:
             lines.append(
@@ -380,7 +407,8 @@ def run_track_repair_cli(
     report_path: Optional[Path | str] = None,
     json_out: Optional[Path | str] = None,
     json_stdout: bool = False,
-    start_frame: int = 0,
+    start_frame: Optional[int] = None,
+    end_frame: Optional[int] = None,
     expected_instance_count: Optional[int] = None,
     max_gap_frames: int = 5,
     max_match_distance: float = 80.0,
@@ -395,6 +423,7 @@ def run_track_repair_cli(
             apply_changes=apply_changes,
             report_path=report_path,
             start_frame=start_frame,
+            end_frame=end_frame,
             expected_instance_count=expected_instance_count,
             max_gap_frames=max_gap_frames,
             max_match_distance=max_match_distance,
@@ -416,6 +445,9 @@ def run_track_repair_cli(
         "updated_files": int(result.updated_files),
         "updated_shapes": int(result.updated_shapes),
         "report_path": str(result.report_path),
+        "warnings": list(result.warnings),
+        "quality_event_counts": dict(result.quality_event_counts),
+        "stats": dict(result.stats),
         "proposed_corrections": [
             _correction_to_dict(c) for c in result.proposed_corrections
         ],

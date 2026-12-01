@@ -6,6 +6,10 @@ from typing import Any, Dict, List, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
 
+from annolid.gui.widgets._qc_ui_helpers import (
+    SortableTableWidgetItem,
+    apply_severity_style,
+)
 from annolid.services.project_workspace import (
     PROJECT_CONFIG_FILENAME,
     audit_project_annotations,
@@ -40,6 +44,13 @@ class FileAuditWidget(QtWidgets.QWidget):
         self.search_edit.setPlaceholderText("Filter by filename or status…")
         self.search_edit.textChanged.connect(lambda _text: self._apply_filter())
 
+        self.btn_open_selected = QtWidgets.QPushButton("Open Selected")
+        self.btn_open_selected.setToolTip(
+            "Open the selected annotation file in Annolid"
+        )
+        self.btn_open_selected.setEnabled(False)
+        self.btn_open_selected.clicked.connect(self._open_selected_row)
+
         self.btn_export_csv = QtWidgets.QPushButton("Export CSV…")
         self.btn_export_csv.setToolTip("Export displayed file audit rows to CSV")
         self.btn_export_csv.clicked.connect(lambda: self.export_csv())
@@ -49,6 +60,7 @@ class FileAuditWidget(QtWidgets.QWidget):
         filter_layout.addWidget(self.btn_valid)
         filter_layout.addWidget(self.btn_issues)
         filter_layout.addWidget(self.search_edit, 1)
+        filter_layout.addWidget(self.btn_open_selected)
         filter_layout.addWidget(self.btn_export_csv)
         self.layout.addLayout(filter_layout)
 
@@ -65,10 +77,13 @@ class FileAuditWidget(QtWidgets.QWidget):
         )
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self.table.setAlternatingRowColors(True)
+        self.table.setSortingEnabled(True)
         self.table.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
         self.table.itemDoubleClicked.connect(self._on_item_double_clicked)
+        self.table.itemSelectionChanged.connect(self._update_selection_actions)
         self.layout.addWidget(self.table)
 
         # Data storage
@@ -105,50 +120,105 @@ class FileAuditWidget(QtWidgets.QWidget):
         total = len(self.items)
         valid = sum(1 for item in self.items if item.get("status") == "valid")
         issues = total - valid
+        breakdown_parts: List[str] = []
+        if issues > 0:
+            counts: Dict[str, int] = {}
+            for item in self.items:
+                st = str(item.get("status") or "")
+                if st != "valid":
+                    counts[st] = counts.get(st, 0) + 1
+            for st, cnt in sorted(counts.items()):
+                breakdown_parts.append(f"{cnt} {st.replace('_', ' ')}")
+        suffix = f" ({', '.join(breakdown_parts)})" if breakdown_parts else ""
         if shown_count != total:
             self.summary_label.setText(
-                f"Showing: {shown_count}/{total} | Valid: {valid} | Issues: {issues}"
+                f"Showing: {shown_count}/{total} | Valid: {valid} | Issues: {issues}{suffix}"
             )
         else:
             self.summary_label.setText(
-                f"Total: {total} | Valid: {valid} | Issues: {issues}"
+                f"Total: {total} | Valid: {valid} | Issues: {issues}{suffix}"
             )
 
+    def _update_selection_actions(self) -> None:
+        self.btn_open_selected.setEnabled(bool(self.table.selectedItems()))
+
+    def _open_selected_row(self) -> None:
+        selected = self.table.selectedItems()
+        if not selected:
+            return
+        self._on_item_double_clicked(selected[0])
+
     def _apply_filter(self):
+        was_sorting = self.table.isSortingEnabled()
+        self.table.setSortingEnabled(False)
         self.table.setRowCount(0)
         filtered = self._filtered_items()
         self.table.setRowCount(len(filtered))
         for row, item in enumerate(filtered):
-            status_item = QtWidgets.QTableWidgetItem()
-            if item["status"] == "valid":
-                status_item.setText("✅")
-                status_item.setToolTip("Valid annotation pair")
-            elif item["status"] == "missing_image":
+            status = str(item.get("status") or "")
+            is_negative = bool(item.get("is_negative", False))
+            status_rank = {
+                "error": 4,
+                "missing_image": 3,
+                "negative_conflict": 3,
+                "empty": 2,
+                "valid": 0,
+            }.get(status, 1)
+            status_item = SortableTableWidgetItem("", sort_key=status_rank)
+            if status == "valid":
+                status_item.setText("🟦" if is_negative else "✅")
+                status_item.setToolTip(
+                    "Valid negative (background) frame"
+                    if is_negative
+                    else "Valid annotation pair"
+                )
+            elif status == "missing_image":
                 status_item.setText("❌")
                 status_item.setToolTip("Missing image file")
+            elif status == "negative_conflict":
+                status_item.setText("⛔")
+                status_item.setToolTip(
+                    "Marked as Negative (Background) frame but still has non-zone shapes"
+                )
             else:
                 status_item.setText("⚠️")
-                status_item.setToolTip(str(item["status"]))
+                status_item.setToolTip(status or "issue")
             status_item.setTextAlignment(QtCore.Qt.AlignCenter)
             self.table.setItem(row, 0, status_item)
 
             json_path = Path(item["json_path"])
-            fname_item = QtWidgets.QTableWidgetItem(json_path.name)
+            fname_item = SortableTableWidgetItem(
+                json_path.name, sort_key=json_path.name.lower()
+            )
             fname_item.setToolTip(str(json_path))
             self.table.setItem(row, 1, fname_item)
 
-            img_text = "Yes" if item.get("image_path") else "Missing"
-            img_item = QtWidgets.QTableWidgetItem(img_text)
-            if not item.get("image_path"):
-                img_item.setForeground(QtGui.QColor("#ef5350"))
+            has_img = bool(item.get("image_path"))
+            if has_img:
+                img_text = "Yes (Negative)" if is_negative else "Yes"
+            else:
+                img_text = "Missing"
+            img_item = SortableTableWidgetItem(img_text, sort_key=0 if has_img else 1)
+            if not has_img:
+                apply_severity_style(img_item, "missing_image", widget=self.table)
+            elif is_negative and status == "valid":
+                apply_severity_style(img_item, "negative", widget=self.table)
             self.table.setItem(row, 2, img_item)
 
-            shape_item = QtWidgets.QTableWidgetItem(str(item.get("shape_count", 0)))
+            shape_count = int(item.get("shape_count", 0) or 0)
+            shape_item = SortableTableWidgetItem(
+                str(shape_count), sort_key=float(shape_count)
+            )
+            shape_item.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+            if status == "negative_conflict":
+                apply_severity_style(shape_item, "negative_conflict", widget=self.table)
             self.table.setItem(row, 3, shape_item)
 
             fname_item.setData(QtCore.Qt.UserRole, item)
 
+        self.table.setSortingEnabled(was_sorting)
         self._update_summary(len(filtered))
+        self._update_selection_actions()
 
     def _on_item_double_clicked(self, item: QtWidgets.QTableWidgetItem) -> None:
         if item is None:
@@ -202,13 +272,18 @@ class FileAuditWidget(QtWidgets.QWidget):
         return target
 
     def _show_context_menu(self, position):
-        menu = QtWidgets.QMenu()
+        menu = QtWidgets.QMenu(self)
         selected = self.table.selectedItems()
         if not selected:
             return
 
         row = selected[0].row()
-        item_data = self.table.item(row, 1).data(QtCore.Qt.UserRole)
+        name_item = self.table.item(row, 1)
+        if name_item is None:
+            return
+        item_data = name_item.data(QtCore.Qt.UserRole)
+        if not isinstance(item_data, dict):
+            return
         json_path = Path(item_data["json_path"])
 
         action_open = menu.addAction("Open File")
@@ -223,13 +298,13 @@ class FileAuditWidget(QtWidgets.QWidget):
         elif action == action_reveal:
             self._reveal_file(json_path)
         elif action == action_delete:
-            self._delete_file(json_path, row)
+            self._delete_file(json_path)
 
     def _reveal_file(self, path: Path):
         url = QtCore.QUrl.fromLocalFile(str(path.parent))
         QtGui.QDesktopServices.openUrl(url)
 
-    def _delete_file(self, path: Path, row: int):
+    def _delete_file(self, path: Path):
         confirm = QtWidgets.QMessageBox.question(
             self,
             "Confirm Delete",
@@ -239,7 +314,6 @@ class FileAuditWidget(QtWidgets.QWidget):
         if confirm == QtWidgets.QMessageBox.Yes:
             try:
                 path.unlink()
-                self.table.removeRow(row)
                 self.items = [i for i in self.items if Path(i["json_path"]) != path]
                 self._apply_filter()
             except Exception as e:
@@ -385,6 +459,7 @@ class FileAuditDialog(QtWidgets.QDialog):
     def _on_scan_or_cancel_clicked(self) -> None:
         if self._scan_thread is not None and self._scan_thread.isRunning():
             self.cancel_scan(wait_ms=0)
+            self.scan_btn.setEnabled(False)
             self.status_label.setText("Cancelling scan…")
             return
         folder = self.dir_edit.text().strip()
@@ -504,6 +579,7 @@ class FileAuditDialog(QtWidgets.QDialog):
             except RuntimeError:
                 pass
         self.scan_btn.setText("Scan")
+        self.scan_btn.setEnabled(True)
         self.browse_btn.setEnabled(True)
         if token != self._scan_token:
             if self._scan_thread is None:

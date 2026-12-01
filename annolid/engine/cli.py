@@ -949,6 +949,8 @@ def _cmd_track_qc(args: argparse.Namespace) -> int:
 def _cmd_repair_tracks(args: argparse.Namespace) -> int:
     from annolid.services.track_analytics import run_track_repair_cli
 
+    raw_start = getattr(args, "start_frame", None)
+    raw_end = getattr(args, "end_frame", None)
     return int(
         run_track_repair_cli(
             annotation_dir=args.annotation_dir,
@@ -957,7 +959,8 @@ def _cmd_repair_tracks(args: argparse.Namespace) -> int:
             report_path=getattr(args, "report_out", None),
             json_out=getattr(args, "json_out", None),
             json_stdout=bool(getattr(args, "json", False)),
-            start_frame=int(getattr(args, "start_frame", 0)),
+            start_frame=int(raw_start) if raw_start is not None else None,
+            end_frame=int(raw_end) if raw_end is not None else None,
             expected_instance_count=getattr(args, "expected_instances", None),
             max_gap_frames=int(getattr(args, "max_gap_frames", 5)),
             max_match_distance=float(getattr(args, "max_match_distance", 80.0)),
@@ -1598,12 +1601,17 @@ def _cmd_pose_qc(args: argparse.Namespace) -> int:
             getattr(args, "no_negative_conflicts", False)
         ),
     )
-    report = run_pose_label_qc(
-        args.source,
-        source_format=str(args.source_format or "auto"),
-        pose_schema=args.pose_schema,
-        config=cfg,
-    )
+    try:
+        report = run_pose_label_qc(
+            args.source,
+            source_format=str(args.source_format or "auto"),
+            pose_schema=args.pose_schema,
+            config=cfg,
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
     artifacts: dict[str, str] = {}
     if args.output_dir:
         artifacts = write_pose_label_qc_report(report, args.output_dir)
@@ -1617,6 +1625,8 @@ def _cmd_pose_qc(args: argparse.Namespace) -> int:
         print(format_pose_label_qc_table(report))
         if artifacts:
             print(f"\nQC report written to: {artifacts.get('json') or args.output_dir}")
+    if bool(getattr(args, "strict", False)) and report.flags:
+        return 2
     return 0
 
 
@@ -4818,8 +4828,14 @@ def _build_root_parser() -> argparse.ArgumentParser:
     repair_tracks_p.add_argument(
         "--start-frame",
         type=int,
-        default=0,
-        help="Reference anchor start frame for temporal repair (default: 0).",
+        default=None,
+        help="Inclusive start frame for repair (also the reference anchor start in temporal mode; default: 0).",
+    )
+    repair_tracks_p.add_argument(
+        "--end-frame",
+        type=int,
+        default=None,
+        help="Optional inclusive end frame bound for repair (default: all frames).",
     )
     repair_tracks_p.add_argument(
         "--expected-instances",
@@ -6221,6 +6237,11 @@ def _build_root_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="Emit machine-readable JSON summary.",
+    )
+    pose_qc_p.add_argument(
+        "--strict",
+        action="store_true",
+        help="Return exit code 2 when any pose label QC flags are detected.",
     )
     pose_qc_p.set_defaults(_handler=_cmd_pose_qc)
 

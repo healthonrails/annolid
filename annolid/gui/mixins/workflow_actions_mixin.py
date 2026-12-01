@@ -16,6 +16,100 @@ from annolid.gui.widgets.glitter2_dialog import Glitter2Dialog
 from annolid.utils.logger import logger
 
 
+class _QualityControlExportWorker(QtCore.QObject):
+    """Background worker exporting tracking CSV frames to LabelMe JSON without blocking UI."""
+
+    progress = QtCore.Signal(int, str)
+    finished = QtCore.Signal(int, bool, str)
+
+    def __init__(
+        self,
+        *,
+        video_file: str,
+        tracking_results: str,
+        output_dir: str,
+        skip_frames: int = 30,
+        keypoint_area_threshold: int = 265,
+        key_frames: bool = False,
+        swap_left_right: bool = False,
+        score_threshold: float = 0.01,
+    ) -> None:
+        super().__init__()
+        self._video_file = str(video_file)
+        self._tracking_results = str(tracking_results)
+        self._output_dir = str(output_dir)
+        self._skip_frames = max(1, int(skip_frames or 1))
+        self._keypoint_area_threshold = int(keypoint_area_threshold)
+        self._key_frames = bool(key_frames)
+        self._swap_left_right = bool(swap_left_right)
+        self._score_threshold = float(score_threshold)
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    @QtCore.Slot()
+    def run(self) -> None:
+        from annolid.postprocessing.quality_control import TracksResults
+
+        exported_count = 0
+        error_message = ""
+        cancelled = False
+        try:
+            with TracksResults(self._video_file, self._tracking_results) as trs:
+                for pct, msg in trs.to_labelme_json(
+                    self._output_dir,
+                    keypoint_area_threshold=self._keypoint_area_threshold,
+                    key_frames=self._key_frames,
+                    skip_frames=self._skip_frames,
+                    swap_left_right_by_arena_half=self._swap_left_right,
+                    score_threshold=self._score_threshold,
+                    cancel_check=self._cancel_event.is_set,
+                ):
+                    msg_str = str(msg or "")
+                    if msg_str.endswith(".json"):
+                        exported_count += 1
+                    elif msg_str == "Cancelled":
+                        cancelled = True
+                        break
+                    self.progress.emit(int(round(float(pct))), msg_str)
+                    if self._cancel_event.is_set():
+                        trs.stop()
+                        cancelled = True
+                        break
+        except Exception as exc:
+            logger.exception("Quality Control LabelMe conversion failed")
+            error_message = str(exc) or exc.__class__.__name__
+        finally:
+            self.finished.emit(
+                exported_count,
+                bool(cancelled or self._cancel_event.is_set()),
+                error_message,
+            )
+
+
+class _QualityControlExportBridge(QtCore.QObject):
+    """Main-thread QObject receiver ensuring Qt widgets are updated on the GUI thread."""
+
+    def __init__(self, on_progress, on_finished, parent=None) -> None:
+        super().__init__(parent)
+        self._on_progress = on_progress
+        self._on_finished = on_finished
+
+    @QtCore.Slot(int, str)
+    def handle_progress(self, pct: int, label: str) -> None:
+        self._on_progress(pct, label)
+
+    @QtCore.Slot(int, bool, str)
+    def handle_finished(
+        self, exported_count: int, cancelled: bool, error_message: str
+    ) -> None:
+        self._on_finished(exported_count, cancelled, error_message)
+
+
 class _Glitter2ExportWorker(QtCore.QObject):
     """Background worker executing Glitter2 NIX export without blocking the UI thread."""
 
@@ -387,21 +481,55 @@ class WorkflowActionsMixin:
         dialog.activateWindow()
         return dialog
 
-    def quality_control(self):
+    def quality_control(self, *, async_export: bool = True):
         from annolid.gui.widgets.quality_control_dialog import QualityControlDialog
         from annolid.postprocessing.quality_control import TracksResults
 
-        video_file = None
-        tracking_results = None
-        skip_num_frames = None
-        qc_dialog = QualityControlDialog()
+        existing_thread = getattr(self, "_qc_export_thread", None)
+        if existing_thread is not None:
+            try:
+                if existing_thread.isRunning():
+                    QtWidgets.QMessageBox.information(
+                        self,
+                        "Quality Control Export",
+                        "A Quality Control conversion is already in progress.",
+                    )
+                    return False
+            except RuntimeError:
+                self._qc_export_thread = None
 
-        if qc_dialog.exec_():
-            video_file = qc_dialog.video_file
-            tracking_results = qc_dialog.tracking_results
-            skip_num_frames = qc_dialog.skip_num_frames
-        else:
-            return
+        initial_video = None
+        raw_video = str(getattr(self, "video_file", "") or "").strip()
+        if raw_video and Path(raw_video).is_file():
+            initial_video = raw_video
+        suffix = str(
+            getattr(self, "_pred_res_folder_suffix", "_pred_res") or "_pred_res"
+        )
+
+        try:
+            qc_dialog = QualityControlDialog(
+                parent=self,
+                initial_video_file=initial_video,
+                default_output_suffix=suffix,
+            )
+        except TypeError:
+            qc_dialog = QualityControlDialog()
+
+        if not qc_dialog.exec_():
+            return False
+
+        video_file = str(getattr(qc_dialog, "video_file", "") or "").strip() or None
+        tracking_results = (
+            str(getattr(qc_dialog, "tracking_results", "") or "").strip() or None
+        )
+        skip_num_frames = max(1, int(getattr(qc_dialog, "skip_num_frames", 30) or 30))
+        score_threshold = float(getattr(qc_dialog, "score_threshold", 0.01))
+        keypoint_area_threshold = int(
+            getattr(qc_dialog, "keypoint_area_threshold", 265)
+        )
+        key_frames = bool(getattr(qc_dialog, "key_frames", False))
+        swap_left_right = bool(getattr(qc_dialog, "swap_left_right", False))
+        explicit_out = str(getattr(qc_dialog, "output_dir", "") or "").strip() or None
 
         if video_file is None or tracking_results is None:
             QtWidgets.QMessageBox.about(
@@ -409,32 +537,170 @@ class WorkflowActionsMixin:
                 "No input video or tracking results",
                 "Please select both a video file and tracking results first.",
             )
-            return
-        out_dir = (
-            f"{str(Path(video_file).with_suffix(''))}{self._pred_res_folder_suffix}"
-        )
-        out_dir = Path(out_dir)
-        out_dir.mkdir(exist_ok=True, parents=True)
-        trs = TracksResults(video_file, tracking_results)
-        label_json_gen = trs.to_labelme_json(str(out_dir), skip_frames=skip_num_frames)
+            return False
 
-        try:
-            if label_json_gen is not None:
-                pwj = ProgressingWindow(label_json_gen)
-                pwj.exec_()
-                if (
-                    getattr(pwj, "runner_thread", None) is not None
-                    and pwj.runner_thread.isRunning()
-                ):
-                    trs._is_running = False
-                    pwj.running_submitted.emit("stopped")
-                    pwj.runner_thread.requestInterruption()
-                    pwj.runner_thread.quit()
-                    pwj.runner_thread.wait(2000)
-        except Exception:
-            logger.debug("Quality control runner cleanup failed", exc_info=True)
-        finally:
-            self.importDirImages(str(out_dir))
+        out_dir = (
+            Path(explicit_out).expanduser()
+            if explicit_out
+            else Path(f"{str(Path(video_file).with_suffix(''))}{suffix}")
+        )
+        out_dir.mkdir(exist_ok=True, parents=True)
+
+        if not async_export:
+            exported_count = 0
+            try:
+                with TracksResults(video_file, tracking_results) as trs:
+                    for _pct, msg in trs.to_labelme_json(
+                        str(out_dir),
+                        keypoint_area_threshold=keypoint_area_threshold,
+                        key_frames=key_frames,
+                        skip_frames=skip_num_frames,
+                        swap_left_right_by_arena_half=swap_left_right,
+                        score_threshold=score_threshold,
+                    ):
+                        if str(msg or "").endswith(".json"):
+                            exported_count += 1
+            except Exception as exc:
+                self._handle_qc_export_result(
+                    out_dir, 0, cancelled=False, error_message=str(exc)
+                )
+                return False
+            self._handle_qc_export_result(
+                out_dir, exported_count, cancelled=False, error_message=""
+            )
+            return exported_count > 0
+
+        worker = _QualityControlExportWorker(
+            video_file=video_file,
+            tracking_results=tracking_results,
+            output_dir=str(out_dir),
+            skip_frames=skip_num_frames,
+            keypoint_area_threshold=keypoint_area_threshold,
+            key_frames=key_frames,
+            swap_left_right=swap_left_right,
+            score_threshold=score_threshold,
+        )
+        thread = QtCore.QThread(self)
+        worker.moveToThread(thread)
+
+        progress = QtWidgets.QProgressDialog(
+            "Converting tracking results to LabelMe frames…",
+            "Cancel",
+            0,
+            100,
+            self,
+        )
+        progress.setWindowTitle("Quality Control Export")
+        progress.setWindowModality(QtCore.Qt.WindowModal)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setMinimumDuration(0)
+        progress.canceled.connect(worker.cancel, QtCore.Qt.DirectConnection)
+
+        def _on_progress(pct: int, label: str) -> None:
+            if getattr(self, "_qc_export_progress", None) is not progress:
+                return
+            try:
+                progress.setValue(max(0, min(100, int(pct))))
+                if label:
+                    progress.setLabelText(f"Exporting for QC: {label}")
+            except RuntimeError:
+                pass
+
+        def _on_finished(
+            exported_count: int, cancelled: bool, error_message: str
+        ) -> None:
+            if getattr(self, "_qc_export_progress", None) is progress:
+                self._qc_export_progress = None
+            try:
+                progress.canceled.disconnect()
+            except Exception:
+                pass
+            try:
+                progress.close()
+                progress.deleteLater()
+            except RuntimeError:
+                pass
+
+            if getattr(self, "_qc_export_thread", None) is thread:
+                self._qc_export_thread = None
+            if getattr(self, "_qc_export_worker", None) is worker:
+                self._qc_export_worker = None
+            if getattr(self, "_qc_export_bridge", None) is bridge:
+                self._qc_export_bridge = None
+            try:
+                thread.quit()
+                thread.wait(2000)
+                thread.deleteLater()
+            except RuntimeError:
+                pass
+            try:
+                worker.deleteLater()
+            except RuntimeError:
+                pass
+            try:
+                bridge.deleteLater()
+            except RuntimeError:
+                pass
+
+            self._handle_qc_export_result(
+                out_dir,
+                exported_count,
+                cancelled=cancelled,
+                error_message=error_message,
+            )
+
+        bridge = _QualityControlExportBridge(_on_progress, _on_finished, parent=self)
+        worker.progress.connect(bridge.handle_progress, QtCore.Qt.QueuedConnection)
+        worker.finished.connect(bridge.handle_finished, QtCore.Qt.QueuedConnection)
+        thread.started.connect(worker.run)
+
+        self._qc_export_worker = worker
+        self._qc_export_thread = thread
+        self._qc_export_bridge = bridge
+        self._qc_export_progress = progress
+        progress.show()
+        thread.start()
+        return True
+
+    def _handle_qc_export_result(
+        self,
+        out_dir: Path,
+        exported_count: int,
+        *,
+        cancelled: bool = False,
+        error_message: str = "",
+    ) -> None:
+        status_bar = self.statusBar() if hasattr(self, "statusBar") else None
+        if cancelled:
+            if status_bar is not None:
+                status_bar.showMessage("Quality Control export cancelled.", 4000)
+            return
+        if error_message:
+            if status_bar is not None:
+                status_bar.showMessage("Quality Control export failed.", 4000)
+            QtWidgets.QMessageBox.critical(
+                self,
+                "Quality Control Export Failed",
+                f"Failed to convert tracking results to LabelMe:\n{error_message}",
+            )
+            return
+        if exported_count <= 0:
+            if status_bar is not None:
+                status_bar.showMessage(
+                    "Quality Control export produced 0 frames.", 4000
+                )
+            QtWidgets.QMessageBox.information(
+                self,
+                "Quality Control Export",
+                "No frames matched the selected sampling interval and confidence threshold.",
+            )
+            return
+        if status_bar is not None:
+            status_bar.showMessage(
+                f"Exported {exported_count} frame(s) to {out_dir}.", 5000
+            )
+        self.importDirImages(str(out_dir))
 
     def glitter2(self, *, async_export: bool = True):
         """

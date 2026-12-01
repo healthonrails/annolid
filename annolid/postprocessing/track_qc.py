@@ -88,6 +88,7 @@ _RECOMMENDED_ACTION_BY_CODE = {
     "identity_swap_suspect": "verify_identity_or_swap",
     "duplicate_instance": "deduplicate_or_relabel_instance",
     "ambiguous_keypoint_ownership": "assign_keypoint_group_or_instance",
+    "body_part_missing_parent": "link_or_relabel_body_part_parent",
     "body_part_outside_instance": "clamp_or_resegment_body_part",
     "body_part_overlap": "resolve_sibling_body_part_overlap",
     "spatial_overlap": "inspect_close_contact_masks",
@@ -99,6 +100,20 @@ _RECOMMENDED_ACTION_BY_CODE = {
     "count_mismatch": "verify_missing_or_extra_animal",
     "low_confidence": "confirm_low_confidence_prediction",
 }
+_NON_ANNOTATION_JSON_NAMES = frozenset(
+    {
+        "project.annolid.json",
+        "pose_schema.json",
+        "pose_label_qc.json",
+        "identity_governor_report.json",
+        "temporal_identity_repair_report.json",
+    }
+)
+_NON_ANNOTATION_JSON_SUFFIXES = (
+    "_tracking_stats.json",
+    "_zones.json",
+    ".segments.json",
+)
 
 
 class TrackQCComputationError(Exception):
@@ -235,6 +250,19 @@ class TrackQCReport:
     def has_errors(self) -> bool:
         return self.error_count > 0
 
+    @property
+    def passed(self) -> bool:
+        return self.error_count == 0
+
+    @property
+    def issue_counts(self) -> Dict[str, int]:
+        return dict(Counter(item.code for item in self.issues))
+
+    def is_clean(self, *, strict: bool = False) -> bool:
+        if strict:
+            return self.error_count == 0 and self.warning_count == 0
+        return self.error_count == 0
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "source_path": self.source_path,
@@ -284,6 +312,38 @@ def _safe_int(value: Any) -> Optional[int]:
         return int(float(value))
     except (TypeError, ValueError):
         return None
+
+
+def _is_annotation_frame_json_name(name: str) -> bool:
+    low = str(name or "").lower()
+    if not low.endswith(".json"):
+        return False
+    if low in _NON_ANNOTATION_JSON_NAMES:
+        return False
+    return not any(low.endswith(suffix) for suffix in _NON_ANNOTATION_JSON_SUFFIXES)
+
+
+def _extract_group_id_key(
+    shape: Mapping[str, Any], *, include_track_id: bool = False
+) -> str:
+    gid_val = shape.get("group_id")
+    if gid_val is None and include_track_id:
+        gid_val = shape.get("track_id")
+    gid_int = _safe_int(gid_val)
+    if gid_int is not None:
+        return str(gid_int)
+    if gid_val is not None and not isinstance(gid_val, bool):
+        return str(gid_val).strip()
+    return ""
+
+
+def _valid_shapely_polygon(coords: Sequence[Tuple[float, float]]) -> Any:
+    if _ShapelyPolygon is None or len(coords) < 3:
+        return None
+    poly = _ShapelyPolygon(coords)
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+    return poly
 
 
 def _frame_number_from_filename(name: str) -> Optional[int]:
@@ -544,17 +604,7 @@ def _evaluate_frame_body_part_issues(
         parent_name = extract_body_part_parent_instance(bp_shape)
         part_name = extract_body_part_label(bp_shape) or "part"
         if not parent_name:
-            gid_val = bp_shape.get("group_id")
-            gid_int = _safe_int(gid_val)
-            gid_key = (
-                str(gid_int)
-                if gid_int is not None
-                else (
-                    str(gid_val).strip()
-                    if gid_val is not None and not isinstance(gid_val, bool)
-                    else ""
-                )
-            )
+            gid_key = _extract_group_id_key(bp_shape)
             if gid_key and frame_group_instances.get(gid_key):
                 parent_name = str(frame_group_instances[gid_key])
         bp_obs = _InstanceObservation(
@@ -590,21 +640,18 @@ def _evaluate_frame_body_part_issues(
             and len(parent_obs.polygon) >= 3
         ):
             try:
-                p_part = _ShapelyPolygon(poly)
-                if not p_part.is_valid:
-                    p_part = p_part.buffer(0)
-                p_parent_list = []
-                for p_coords in parent_polys_by_name.get(
-                    parent_name, [parent_obs.polygon]
-                ):
-                    cand_p = _ShapelyPolygon(p_coords)
-                    if not cand_p.is_valid:
-                        cand_p = cand_p.buffer(0)
-                    p_parent_list.append(cand_p)
-                p_parent = p_parent_list[0]
-                for extra_parent in p_parent_list[1:]:
-                    p_parent = p_parent.union(extra_parent)
-                if p_part.area > 0.0:
+                p_part = _valid_shapely_polygon(poly)
+                p_parent_list = [
+                    _valid_shapely_polygon(p_coords)
+                    for p_coords in parent_polys_by_name.get(
+                        parent_name, [parent_obs.polygon]
+                    )
+                ]
+                p_parent_list = [p for p in p_parent_list if p is not None]
+                if p_part is not None and p_parent_list and p_part.area > 0.0:
+                    p_parent = p_parent_list[0]
+                    for extra_parent in p_parent_list[1:]:
+                        p_parent = p_parent.union(extra_parent)
                     outside_ratio = max(
                         0.0, float(p_part.difference(p_parent).area / p_part.area)
                     )
@@ -625,7 +672,7 @@ def _evaluate_frame_body_part_issues(
                                 metrics={"outside_area_ratio": outside_ratio},
                             )
                         )
-            except Exception:
+            except (TypeError, ValueError, RuntimeError):
                 pass
         siblings_by_parent[parent_name or "__unscoped__"].append((part_name, bp_obs))
 
@@ -661,6 +708,61 @@ def _evaluate_frame_body_part_issues(
     return found_issues
 
 
+def _iter_dual_storage_frame_payloads(
+    annotation_dir: Path,
+) -> List[Tuple[int, Mapping[str, Any]]]:
+    """Load frame payloads from per-frame JSON files and any AnnotationStore NDJSON sidecars.
+
+    Per-frame disk JSON files take precedence over AnnotationStore entries for the
+    same frame number so dual-storage directories never double-count a frame.
+    """
+    frames_by_num: Dict[int, Mapping[str, Any]] = {}
+
+    for name in sorted(os.listdir(annotation_dir)):
+        if not _is_annotation_frame_json_name(name):
+            continue
+        frame_num = _frame_number_from_filename(name)
+        if frame_num is None:
+            continue
+        frame_path = annotation_dir / name
+        if not frame_path.is_file():
+            continue
+        try:
+            payload = load_labelme_json(frame_path)
+        except (FileNotFoundError, AnnotationStoreError, ValueError, OSError):
+            continue
+        if isinstance(payload, Mapping):
+            frames_by_num[frame_num] = payload
+
+    store_paths: List[Path] = sorted(annotation_dir.glob("*_annotations.ndjson"))
+    default_store = AnnotationStore.for_frame_path(
+        annotation_dir / f"{annotation_dir.name}_000000000.json"
+    )
+    if (
+        default_store.store_path.is_file()
+        and default_store.store_path not in store_paths
+    ):
+        store_paths.append(default_store.store_path)
+
+    for store_path in store_paths:
+        try:
+            store = AnnotationStore(store_path)
+            records = store.iter_records()
+        except (AnnotationStoreError, ValueError, OSError):
+            continue
+        for raw_fno, payload in records.items():
+            try:
+                frame_num = int(raw_fno)
+            except (TypeError, ValueError):
+                continue
+            if frame_num in frames_by_num:
+                continue
+            if isinstance(payload, Mapping):
+                frames_by_num[frame_num] = payload
+
+    return sorted(frames_by_num.items(), key=lambda item: item[0])
+
+
 def _load_labelme_dir_observations(
     annotation_dir: Path,
     *,
@@ -672,16 +774,6 @@ def _load_labelme_dir_observations(
     Dict[int, List[Dict[str, Any]]],
     List[TrackQCIssue],
 ]:
-    json_names = {
-        name for name in os.listdir(annotation_dir) if name.lower().endswith(".json")
-    }
-    store = AnnotationStore.for_frame_path(
-        annotation_dir / f"{annotation_dir.name}_000000000.json"
-    )
-    if store.store_path.exists():
-        for frame_idx in store.iter_frames():
-            json_names.add(f"{annotation_dir.name}_{int(frame_idx):09d}.json")
-
     observations: List[_InstanceObservation] = []
     keypoints_by_frame: Dict[int, Dict[str, Dict[str, Tuple[float, float]]]] = (
         defaultdict(lambda: defaultdict(dict))
@@ -702,17 +794,7 @@ def _load_labelme_dir_observations(
         ]
     ] = []
 
-    for name in sorted(json_names):
-        frame_num = _frame_number_from_filename(name)
-        if frame_num is None:
-            continue
-        frame_path = annotation_dir / name
-        try:
-            payload = load_labelme_json(frame_path)
-        except (FileNotFoundError, AnnotationStoreError, ValueError):
-            continue
-        if not isinstance(payload, Mapping):
-            continue
+    for frame_num, payload in _iter_dual_storage_frame_payloads(annotation_dir):
         shapes = payload.get("shapes")
         if not isinstance(shapes, list):
             continue
@@ -740,21 +822,7 @@ def _load_labelme_dir_observations(
             instance = _resolve_instance_label(shape)
             if not instance:
                 continue
-            gid_val = (
-                shape.get("group_id")
-                if shape.get("group_id") is not None
-                else shape.get("track_id")
-            )
-            gid_int = _safe_int(gid_val)
-            gid_key = (
-                str(gid_int)
-                if gid_int is not None
-                else (
-                    str(gid_val).strip()
-                    if gid_val is not None and not isinstance(gid_val, bool)
-                    else ""
-                )
-            )
+            gid_key = _extract_group_id_key(shape, include_track_id=True)
             if gid_key:
                 if gid_key not in frame_group_instances:
                     frame_group_instances[gid_key] = instance
@@ -887,17 +955,7 @@ def _load_labelme_dir_observations(
                             or ""
                         ).strip()
             if not explicit_inst:
-                gid_val = shape.get("group_id")
-                gid_int = _safe_int(gid_val)
-                gid_key = (
-                    str(gid_int)
-                    if gid_int is not None
-                    else (
-                        str(gid_val).strip()
-                        if gid_val is not None and not isinstance(gid_val, bool)
-                        else ""
-                    )
-                )
+                gid_key = _extract_group_id_key(shape)
                 if gid_key:
                     mapped_inst = frame_group_instances.get(gid_key)
                     explicit_inst = mapped_inst if mapped_inst else f"group_{gid_key}"
@@ -1241,16 +1299,13 @@ def _observation_iou(a: _InstanceObservation, b: _InstanceObservation) -> float:
         return 0.0
     if _ShapelyPolygon is not None and len(a.polygon) >= 3 and len(b.polygon) >= 3:
         try:
-            p1 = _ShapelyPolygon(a.polygon)
-            p2 = _ShapelyPolygon(b.polygon)
-            if not p1.is_valid:
-                p1 = p1.buffer(0)
-            if not p2.is_valid:
-                p2 = p2.buffer(0)
-            union_area = float(p1.union(p2).area)
-            if union_area > 0.0:
-                return float(p1.intersection(p2).area) / union_area
-        except Exception:
+            p1 = _valid_shapely_polygon(a.polygon)
+            p2 = _valid_shapely_polygon(b.polygon)
+            if p1 is not None and p2 is not None:
+                union_area = float(p1.union(p2).area)
+                if union_area > 0.0:
+                    return float(p1.intersection(p2).area) / union_area
+        except (TypeError, ValueError, RuntimeError):
             return box_iou
     return box_iou
 
@@ -1405,99 +1460,10 @@ def _build_review_queue(
     return tuple(bouts)
 
 
-def evaluate_track_qc(
-    input_path: Path | str,
-    *,
-    pose_schema: Optional[PoseSchema] = None,
-    project_schema: Optional[ProjectSchema] = None,
-    expected_instances: Optional[int] = None,
-    fps: Optional[float] = None,
-    max_speed_px_per_frame: Optional[float] = None,
-    speed_mad_z: float = 6.0,
-    min_jump_px: float = 25.0,
-    max_area_ratio: float = 2.5,
-    min_area_px: float = 16.0,
-    overlap_iou_threshold: float = 0.25,
-    close_contact_px: float = 80.0,
-    swap_margin_px: float = 10.0,
-    max_swap_lookahead_frames: int = 10,
-    max_edge_stretch_ratio: float = 2.5,
-    min_edge_shrink_ratio: float = 0.30,
-    min_edge_baseline_px: float = 5.0,
-    min_score: float = 0.35,
-    bout_merge_gap_frames: int = 5,
-    top_k_review: Optional[int] = 25,
-) -> TrackQCReport:
-    """Evaluate tracking quality and build a prioritized active-learning review queue."""
-    resolved = Path(input_path).expanduser().resolve()
-    if not resolved.exists():
-        raise FileNotFoundError(f"Tracking input not found: {resolved}")
-
-    effective_pose_schema = resolve_pose_schema(
-        pose_schema=pose_schema,
-        project_schema=project_schema,
-    )
-
-    ambiguous_by_frame: Dict[int, List[Dict[str, Any]]] = {}
-    extra_issues: List[TrackQCIssue] = []
-    if resolved.is_dir():
-        source_kind = "labelme_dir"
-        (
-            observations,
-            keypoints_by_frame,
-            seen_frames,
-            ambiguous_by_frame,
-            extra_issues,
-        ) = _load_labelme_dir_observations(
-            resolved,
-            pose_schema=effective_pose_schema,
-        )
-    elif resolved.is_file():
-        source_kind = "tracking_csv"
-        observations, keypoints_by_frame, seen_frames = _load_tracking_csv_observations(
-            resolved,
-            pose_schema=effective_pose_schema,
-        )
-    else:
-        raise TrackQCComputationError(f"Unsupported tracking input path: {resolved}")
-
-    all_frames = sorted(
-        set(seen_frames)
-        | {obs.frame for obs in observations}
-        | set(keypoints_by_frame.keys())
-        | set(ambiguous_by_frame.keys())
-    )
-    if not all_frames:
-        return TrackQCReport(
-            source_path=str(resolved),
-            source_kind=source_kind,
-            frame_min=None,
-            frame_max=None,
-            total_frame_span=0,
-            observed_frame_count=0,
-            expected_instances=int(expected_instances or 0),
-            fps=fps,
-            instances=(),
-            issues=(),
-            review_queue=(),
-        )
-
-    frame_min = int(all_frames[0])
-    frame_max = int(all_frames[-1])
-    total_span = frame_max - frame_min + 1
-
-    obs_by_frame: Dict[int, List[_InstanceObservation]] = defaultdict(list)
-    for obs in observations:
-        obs_by_frame[obs.frame].append(obs)
-
-    known_instances = sorted({obs.instance for obs in observations})
-    inferred_expected = (
-        int(expected_instances)
-        if expected_instances is not None and int(expected_instances) > 0
-        else len(known_instances)
-    )
-
-    issues: List[TrackQCIssue] = list(extra_issues)
+def _build_ambiguous_keypoint_issues(
+    ambiguous_by_frame: Mapping[int, Sequence[Mapping[str, Any]]],
+) -> List[TrackQCIssue]:
+    found: List[TrackQCIssue] = []
     for frame in sorted(ambiguous_by_frame):
         ambig_items = ambiguous_by_frame[frame]
         if not ambig_items:
@@ -1517,7 +1483,7 @@ def evaluate_track_qc(
         )
         if len(ambig_items) > 4:
             labels_preview += f", ... (+{len(ambig_items) - 4} more)"
-        issues.append(
+        found.append(
             TrackQCIssue(
                 severity="warning",
                 code="ambiguous_keypoint_ownership",
@@ -1533,11 +1499,23 @@ def evaluate_track_qc(
                 metrics={"ambiguous_keypoints": float(len(ambig_items))},
             )
         )
+    return found
 
+
+def _evaluate_frame_level_anomalies(
+    obs_by_frame: Mapping[int, Sequence[_InstanceObservation]],
+    *,
+    min_score: float,
+    overlap_iou_threshold: float,
+) -> Tuple[
+    List[TrackQCIssue],
+    Counter[str],
+    Dict[str, List[_InstanceObservation]],
+]:
+    issues: List[TrackQCIssue] = []
     duplicate_frames_by_inst: Counter[str] = Counter()
     canonical_by_inst: Dict[str, List[_InstanceObservation]] = defaultdict(list)
 
-    # 1. Per-frame duplicate instances, low confidence, recovery flags, and spatial overlaps.
     for frame in sorted(obs_by_frame):
         frame_obs = obs_by_frame[frame]
         by_inst: Dict[str, List[_InstanceObservation]] = defaultdict(list)
@@ -1636,51 +1614,76 @@ def evaluate_track_qc(
                         )
                     )
 
-    # Extra-animal count mismatch (when expected_instances is explicitly configured).
-    if expected_instances is not None and int(expected_instances) > 0:
-        exp = int(expected_instances)
-        extra_frames = [
-            frame
-            for frame, items in sorted(obs_by_frame.items())
-            if len({o.instance for o in items}) > exp
-        ]
-        for seg_start, seg_end in _group_contiguous_frames(extra_frames):
-            peak_count = max(
-                len({o.instance for o in obs_by_frame[f]})
-                for f in range(seg_start, seg_end + 1)
-                if f in obs_by_frame
-            )
-            involved = tuple(
-                sorted(
-                    {
-                        o.instance
-                        for f in range(seg_start, seg_end + 1)
-                        for o in obs_by_frame.get(f, ())
-                    }
-                )
-            )
-            issues.append(
-                TrackQCIssue(
-                    severity="warning",
-                    code="count_mismatch",
-                    message=(
-                        f"Observed up to {peak_count} distinct instances vs expected {exp} "
-                        f"across frames {seg_start}..{seg_end}."
-                    ),
-                    frame_start=seg_start,
-                    frame_end=seg_end,
-                    anchor_frame=seg_start,
-                    instances=involved,
-                    score=4.5,
-                    metrics={
-                        "observed_instances": float(peak_count),
-                        "expected_instances": float(exp),
-                    },
-                )
-            )
+    return issues, duplicate_frames_by_inst, canonical_by_inst
 
-    # 2. Per-instance trajectory checks: missing gaps, velocity spikes, area jumps, summaries.
+
+def _evaluate_count_mismatches(
+    obs_by_frame: Mapping[int, Sequence[_InstanceObservation]],
+    *,
+    expected_instances: Optional[int],
+) -> List[TrackQCIssue]:
+    if expected_instances is None or int(expected_instances) <= 0:
+        return []
+    exp = int(expected_instances)
+    extra_frames = [
+        frame
+        for frame, items in sorted(obs_by_frame.items())
+        if len({o.instance for o in items}) > exp
+    ]
+    issues: List[TrackQCIssue] = []
+    for seg_start, seg_end in _group_contiguous_frames(extra_frames):
+        peak_count = max(
+            len({o.instance for o in obs_by_frame[f]})
+            for f in range(seg_start, seg_end + 1)
+            if f in obs_by_frame
+        )
+        involved = tuple(
+            sorted(
+                {
+                    o.instance
+                    for f in range(seg_start, seg_end + 1)
+                    for o in obs_by_frame.get(f, ())
+                }
+            )
+        )
+        issues.append(
+            TrackQCIssue(
+                severity="warning",
+                code="count_mismatch",
+                message=(
+                    f"Observed up to {peak_count} distinct instances vs expected {exp} "
+                    f"across frames {seg_start}..{seg_end}."
+                ),
+                frame_start=seg_start,
+                frame_end=seg_end,
+                anchor_frame=seg_start,
+                instances=involved,
+                score=4.5,
+                metrics={
+                    "observed_instances": float(peak_count),
+                    "expected_instances": float(exp),
+                },
+            )
+        )
+    return issues
+
+
+def _evaluate_instance_trajectories(
+    known_instances: Sequence[str],
+    canonical_by_inst: Mapping[str, Sequence[_InstanceObservation]],
+    duplicate_frames_by_inst: Counter[str],
+    *,
+    frame_min: int,
+    frame_max: int,
+    max_speed_px_per_frame: Optional[float],
+    speed_mad_z: float,
+    min_jump_px: float,
+    max_area_ratio: float,
+    min_area_px: float,
+) -> Tuple[List[TrackQCIssue], List[InstanceTrackSummary]]:
+    issues: List[TrackQCIssue] = []
     instance_summaries: List[InstanceTrackSummary] = []
+    total_span = frame_max - frame_min + 1
     full_frame_set = set(range(frame_min, frame_max + 1))
 
     for inst_name in known_instances:
@@ -1813,254 +1816,437 @@ def evaluate_track_qc(
             )
         )
 
-    # 3. Pairwise trajectory-crossing / close-contact identity-swap detector.
-    if len(known_instances) >= 2:
-        obs_lookup: Dict[str, Dict[int, _InstanceObservation]] = {
-            inst: {o.frame: o for o in canonical_by_inst[inst]}
-            for inst in known_instances
-        }
-        for inst_a, inst_b in combinations(known_instances, 2):
-            map_a = obs_lookup[inst_a]
-            map_b = obs_lookup[inst_b]
-            shared_frames = sorted(set(map_a) & set(map_b))
-            if len(shared_frames) < 2:
+    return issues, instance_summaries
+
+
+def _evaluate_identity_swaps(
+    known_instances: Sequence[str],
+    canonical_by_inst: Mapping[str, Sequence[_InstanceObservation]],
+    *,
+    close_contact_px: float,
+    min_jump_px: float,
+    swap_margin_px: float,
+    max_swap_lookahead_frames: int,
+) -> List[TrackQCIssue]:
+    if len(known_instances) < 2:
+        return []
+    issues: List[TrackQCIssue] = []
+    obs_lookup: Dict[str, Dict[int, _InstanceObservation]] = {
+        inst: {o.frame: o for o in canonical_by_inst[inst]} for inst in known_instances
+    }
+    lookahead = max(1, int(max_swap_lookahead_frames))
+    for inst_a, inst_b in combinations(known_instances, 2):
+        map_a = obs_lookup[inst_a]
+        map_b = obs_lookup[inst_b]
+        shared_frames = sorted(set(map_a) & set(map_b))
+        if len(shared_frames) < 2:
+            continue
+
+        for idx in range(1, len(shared_frames)):
+            t1 = shared_frames[idx - 1]
+            t2 = shared_frames[idx]
+            dt = t2 - t1
+            if dt < 1 or dt > lookahead:
                 continue
 
-            for idx in range(1, len(shared_frames)):
-                t1 = shared_frames[idx - 1]
-                t2 = shared_frames[idx]
-                dt = t2 - t1
-                if dt < 1 or dt > max(1, int(max_swap_lookahead_frames)):
-                    continue
+            a1, a2 = map_a[t1], map_a[t2]
+            b1, b2 = map_b[t1], map_b[t2]
 
-                a1, a2 = map_a[t1], map_a[t2]
-                b1, b2 = map_b[t1], map_b[t2]
-
-                # Estimate expected positions at t2 using prior velocity when available.
-                pred_a = a1.centroid
-                pred_b = b1.centroid
-                if idx >= 2:
-                    t0 = shared_frames[idx - 2]
-                    dt_prev = t1 - t0
-                    if 1 <= dt_prev <= max(1, int(max_swap_lookahead_frames)):
-                        a0 = map_a[t0]
-                        b0 = map_b[t0]
-                        va_x = (a1.centroid[0] - a0.centroid[0]) / float(dt_prev)
-                        va_y = (a1.centroid[1] - a0.centroid[1]) / float(dt_prev)
-                        vb_x = (b1.centroid[0] - b0.centroid[0]) / float(dt_prev)
-                        vb_y = (b1.centroid[1] - b0.centroid[1]) / float(dt_prev)
-                        # Damped extrapolation avoids overshooting on sharp turns.
-                        damp = 0.5
-                        pred_a = (
-                            a1.centroid[0] + damp * va_x * dt,
-                            a1.centroid[1] + damp * va_y * dt,
-                        )
-                        pred_b = (
-                            b1.centroid[0] + damp * vb_x * dt,
-                            b1.centroid[1] + damp * vb_y * dt,
-                        )
-
-                sep_prev = math.hypot(
-                    a1.centroid[0] - b1.centroid[0],
-                    a1.centroid[1] - b1.centroid[1],
-                )
-                sep_curr = math.hypot(
-                    a2.centroid[0] - b2.centroid[0],
-                    a2.centroid[1] - b2.centroid[1],
-                )
-                had_close_contact = (
-                    min(sep_prev, sep_curr) <= float(close_contact_px)
-                    or _observation_iou(a1, b1) > 0.0
-                    or _observation_iou(a2, b2) > 0.0
-                )
-
-                keep_cost = math.hypot(
-                    a2.centroid[0] - pred_a[0], a2.centroid[1] - pred_a[1]
-                ) + math.hypot(b2.centroid[0] - pred_b[0], b2.centroid[1] - pred_b[1])
-                swap_cost = math.hypot(
-                    a2.centroid[0] - pred_b[0], a2.centroid[1] - pred_b[1]
-                ) + math.hypot(b2.centroid[0] - pred_a[0], b2.centroid[1] - pred_a[1])
-
-                step_a = math.hypot(
-                    a2.centroid[0] - a1.centroid[0],
-                    a2.centroid[1] - a1.centroid[1],
-                )
-                step_b = math.hypot(
-                    b2.centroid[0] - b1.centroid[0],
-                    b2.centroid[1] - b1.centroid[1],
-                )
-                min_required_jump = (
-                    max(8.0, 0.5 * float(min_jump_px))
-                    if had_close_contact
-                    else float(min_jump_px)
-                )
-
-                if (
-                    max(step_a, step_b) >= min_required_jump
-                    and swap_cost + float(swap_margin_px) < keep_cost
-                    and swap_cost <= 0.65 * keep_cost
-                ):
-                    advantage = keep_cost - swap_cost
-                    issues.append(
-                        TrackQCIssue(
-                            severity="error",
-                            code="identity_swap_suspect",
-                            message=(
-                                f"Suspected identity swap between '{inst_a}' and '{inst_b}' "
-                                f"across frames {t1}->{t2} (swap cost {swap_cost:.1f}px vs "
-                                f"keep cost {keep_cost:.1f}px)."
-                            ),
-                            frame_start=t1,
-                            frame_end=t2,
-                            anchor_frame=t2,
-                            instances=(inst_a, inst_b),
-                            score=9.5 + min(6.0, advantage / 20.0),
-                            metrics={
-                                "keep_cost_px": float(keep_cost),
-                                "swap_cost_px": float(swap_cost),
-                                "cost_advantage_px": float(advantage),
-                                "min_separation_px": float(min(sep_prev, sep_curr)),
-                            },
-                        )
+            # Estimate expected positions at t2 using prior velocity when available.
+            pred_a = a1.centroid
+            pred_b = b1.centroid
+            if idx >= 2:
+                t0 = shared_frames[idx - 2]
+                dt_prev = t1 - t0
+                if 1 <= dt_prev <= lookahead:
+                    a0 = map_a[t0]
+                    b0 = map_b[t0]
+                    va_x = (a1.centroid[0] - a0.centroid[0]) / float(dt_prev)
+                    va_y = (a1.centroid[1] - a0.centroid[1]) / float(dt_prev)
+                    vb_x = (b1.centroid[0] - b0.centroid[0]) / float(dt_prev)
+                    vb_y = (b1.centroid[1] - b0.centroid[1]) / float(dt_prev)
+                    # Damped extrapolation avoids overshooting on sharp turns.
+                    damp = 0.5
+                    pred_a = (
+                        a1.centroid[0] + damp * va_x * dt,
+                        a1.centroid[1] + damp * va_y * dt,
+                    )
+                    pred_b = (
+                        b1.centroid[0] + damp * vb_x * dt,
+                        b1.centroid[1] + damp * vb_y * dt,
                     )
 
-    # 4. Anatomical PoseSchema skeleton edge-length outlier check.
-    if effective_pose_schema is not None and keypoints_by_frame:
-        canonical_edges = effective_pose_schema.base_edges()
-    else:
-        canonical_edges = []
-    if canonical_edges and keypoints_by_frame:
-        edge_samples: Dict[Tuple[str, str, str], List[Tuple[int, float]]] = defaultdict(
-            list
-        )
-        for frame in sorted(keypoints_by_frame):
-            for inst_name, kp_map in sorted(keypoints_by_frame[frame].items()):
-                for src_kp, dst_kp in canonical_edges:
-                    if src_kp in kp_map and dst_kp in kp_map:
-                        p1 = kp_map[src_kp]
-                        p2 = kp_map[dst_kp]
-                        length = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-                        edge_samples[(inst_name, src_kp, dst_kp)].append(
-                            (frame, length)
-                        )
-
-        stretch_limit = max(1.2, float(max_edge_stretch_ratio))
-        shrink_limit = max(0.0, min(0.95, float(min_edge_shrink_ratio)))
-        for (inst_name, src_kp, dst_kp), samples in sorted(edge_samples.items()):
-            if len(samples) < 3:
-                continue
-            med_len = float(median(length for _f, length in samples))
-            if med_len < float(min_edge_baseline_px):
-                continue
-            display_inst = "" if inst_name == "__single__" else inst_name
-            for frame, length in samples:
-                stretch = length / med_len
-                if stretch >= stretch_limit:
-                    sev = "error" if stretch >= stretch_limit * 1.5 else "warning"
-                    inst_tuple = (display_inst,) if display_inst else ()
-                    prefix = f"'{display_inst}' " if display_inst else ""
-                    issues.append(
-                        TrackQCIssue(
-                            severity=sev,
-                            code="anatomical_edge_outlier",
-                            message=(
-                                f"Anatomical edge {prefix}{src_kp}->{dst_kp} stretched "
-                                f"{stretch:.2f}x median ({length:.1f}px vs {med_len:.1f}px) "
-                                f"on frame {frame}."
-                            ),
-                            frame_start=frame,
-                            frame_end=frame,
-                            anchor_frame=frame,
-                            instances=inst_tuple,
-                            score=(7.5 if sev == "error" else 4.5)
-                            + min(5.0, stretch - stretch_limit),
-                            metrics={
-                                "edge_length_px": float(length),
-                                "median_edge_length_px": med_len,
-                                "stretch_ratio": float(stretch),
-                            },
-                        )
-                    )
-                elif shrink_limit > 0.0 and stretch <= shrink_limit:
-                    sev = "error" if stretch <= shrink_limit * 0.5 else "warning"
-                    inst_tuple = (display_inst,) if display_inst else ()
-                    prefix = f"'{display_inst}' " if display_inst else ""
-                    issues.append(
-                        TrackQCIssue(
-                            severity=sev,
-                            code="anatomical_edge_outlier",
-                            message=(
-                                f"Anatomical edge {prefix}{src_kp}->{dst_kp} collapsed to "
-                                f"{stretch:.2f}x median ({length:.1f}px vs {med_len:.1f}px) "
-                                f"on frame {frame}."
-                            ),
-                            frame_start=frame,
-                            frame_end=frame,
-                            anchor_frame=frame,
-                            instances=inst_tuple,
-                            score=(6.5 if sev == "error" else 4.0)
-                            + min(4.0, (shrink_limit - stretch) * 5.0),
-                            metrics={
-                                "edge_length_px": float(length),
-                                "median_edge_length_px": med_len,
-                                "stretch_ratio": float(stretch),
-                            },
-                        )
-                    )
-
-    # 5. Per-keypoint velocity / jump spike check across pose tracks.
-    if keypoints_by_frame:
-        kp_trajectories: Dict[Tuple[str, str], List[Tuple[int, float, float]]] = (
-            defaultdict(list)
-        )
-        for frame in sorted(keypoints_by_frame):
-            for inst_name, kp_map in sorted(keypoints_by_frame[frame].items()):
-                for kp_name, (kx, ky) in sorted(kp_map.items()):
-                    kp_trajectories[(inst_name, kp_name)].append(
-                        (frame, float(kx), float(ky))
-                    )
-        for (inst_name, kp_name), pts in sorted(kp_trajectories.items()):
-            if len(pts) < 4:
-                continue
-            steps: List[Tuple[int, int, float]] = []
-            for (f0, x0, y0), (f1, x1, y1) in zip(pts, pts[1:]):
-                dt = max(1, int(f1) - int(f0))
-                spd = math.hypot(x1 - x0, y1 - y0) / float(dt)
-                steps.append((int(f0), int(f1), spd))
-            spd_vals = [s for _, _, s in steps]
-            med_spd = float(median(spd_vals))
-            mad_spd = float(median([abs(v - med_spd) for v in spd_vals]))
-            robust_sigma = max(1.4826 * mad_spd, 2.0)
-            kp_jump_thr = max(
-                float(min_jump_px), med_spd + float(speed_mad_z) * robust_sigma
+            sep_prev = math.hypot(
+                a1.centroid[0] - b1.centroid[0],
+                a1.centroid[1] - b1.centroid[1],
             )
-            display_inst = "" if inst_name == "__single__" else inst_name
-            inst_tuple = (display_inst,) if display_inst else ()
-            prefix = f"'{display_inst}' " if display_inst else ""
-            for f0, f1, spd in steps:
-                if spd > kp_jump_thr:
-                    z = (spd - med_spd) / robust_sigma
-                    sev = "error" if spd >= kp_jump_thr * 1.8 else "warning"
-                    issues.append(
-                        TrackQCIssue(
-                            severity=sev,
-                            code="keypoint_velocity_spike",
-                            message=(
-                                f"Keypoint {prefix}{kp_name} jumped {spd:.1f}px/frame "
-                                f"(median={med_spd:.1f}px/frame) across frames {f0}->{f1}."
-                            ),
-                            frame_start=f0,
-                            frame_end=f1,
-                            anchor_frame=f1,
-                            instances=inst_tuple,
-                            score=(6.0 if sev == "error" else 3.8) + min(4.0, z / 5.0),
-                            metrics={
-                                "speed_px_per_frame": float(spd),
-                                "median_speed_px_per_frame": med_spd,
-                                "threshold_px_per_frame": kp_jump_thr,
-                            },
-                        )
+            sep_curr = math.hypot(
+                a2.centroid[0] - b2.centroid[0],
+                a2.centroid[1] - b2.centroid[1],
+            )
+            had_close_contact = (
+                min(sep_prev, sep_curr) <= float(close_contact_px)
+                or _observation_iou(a1, b1) > 0.0
+                or _observation_iou(a2, b2) > 0.0
+            )
+
+            keep_cost = math.hypot(
+                a2.centroid[0] - pred_a[0], a2.centroid[1] - pred_a[1]
+            ) + math.hypot(b2.centroid[0] - pred_b[0], b2.centroid[1] - pred_b[1])
+            swap_cost = math.hypot(
+                a2.centroid[0] - pred_b[0], a2.centroid[1] - pred_b[1]
+            ) + math.hypot(b2.centroid[0] - pred_a[0], b2.centroid[1] - pred_a[1])
+
+            step_a = math.hypot(
+                a2.centroid[0] - a1.centroid[0],
+                a2.centroid[1] - a1.centroid[1],
+            )
+            step_b = math.hypot(
+                b2.centroid[0] - b1.centroid[0],
+                b2.centroid[1] - b1.centroid[1],
+            )
+            min_required_jump = (
+                max(8.0, 0.5 * float(min_jump_px))
+                if had_close_contact
+                else float(min_jump_px)
+            )
+
+            if (
+                max(step_a, step_b) >= min_required_jump
+                and swap_cost + float(swap_margin_px) < keep_cost
+                and swap_cost <= 0.65 * keep_cost
+            ):
+                advantage = keep_cost - swap_cost
+                issues.append(
+                    TrackQCIssue(
+                        severity="error",
+                        code="identity_swap_suspect",
+                        message=(
+                            f"Suspected identity swap between '{inst_a}' and '{inst_b}' "
+                            f"across frames {t1}->{t2} (swap cost {swap_cost:.1f}px vs "
+                            f"keep cost {keep_cost:.1f}px)."
+                        ),
+                        frame_start=t1,
+                        frame_end=t2,
+                        anchor_frame=t2,
+                        instances=(inst_a, inst_b),
+                        score=9.5 + min(6.0, advantage / 20.0),
+                        metrics={
+                            "keep_cost_px": float(keep_cost),
+                            "swap_cost_px": float(swap_cost),
+                            "cost_advantage_px": float(advantage),
+                            "min_separation_px": float(min(sep_prev, sep_curr)),
+                        },
                     )
+                )
+    return issues
+
+
+def _evaluate_anatomical_edge_outliers(
+    keypoints_by_frame: Mapping[int, Mapping[str, Mapping[str, Tuple[float, float]]]],
+    *,
+    pose_schema: Optional[PoseSchema],
+    max_edge_stretch_ratio: float,
+    min_edge_shrink_ratio: float,
+    min_edge_baseline_px: float,
+) -> List[TrackQCIssue]:
+    canonical_edges = (
+        pose_schema.base_edges()
+        if pose_schema is not None and keypoints_by_frame
+        else []
+    )
+    if not canonical_edges:
+        return []
+    edge_samples: Dict[Tuple[str, str, str], List[Tuple[int, float]]] = defaultdict(
+        list
+    )
+    for frame in sorted(keypoints_by_frame):
+        for inst_name, kp_map in sorted(keypoints_by_frame[frame].items()):
+            for src_kp, dst_kp in canonical_edges:
+                if src_kp in kp_map and dst_kp in kp_map:
+                    p1 = kp_map[src_kp]
+                    p2 = kp_map[dst_kp]
+                    length = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+                    edge_samples[(inst_name, src_kp, dst_kp)].append((frame, length))
+
+    issues: List[TrackQCIssue] = []
+    stretch_limit = max(1.2, float(max_edge_stretch_ratio))
+    shrink_limit = max(0.0, min(0.95, float(min_edge_shrink_ratio)))
+    for (inst_name, src_kp, dst_kp), samples in sorted(edge_samples.items()):
+        if len(samples) < 3:
+            continue
+        med_len = float(median(length for _f, length in samples))
+        if med_len < float(min_edge_baseline_px):
+            continue
+        display_inst = "" if inst_name == "__single__" else inst_name
+        inst_tuple = (display_inst,) if display_inst else ()
+        prefix = f"'{display_inst}' " if display_inst else ""
+        for frame, length in samples:
+            stretch = length / med_len
+            if stretch >= stretch_limit:
+                sev = "error" if stretch >= stretch_limit * 1.5 else "warning"
+                issues.append(
+                    TrackQCIssue(
+                        severity=sev,
+                        code="anatomical_edge_outlier",
+                        message=(
+                            f"Anatomical edge {prefix}{src_kp}->{dst_kp} stretched "
+                            f"{stretch:.2f}x median ({length:.1f}px vs {med_len:.1f}px) "
+                            f"on frame {frame}."
+                        ),
+                        frame_start=frame,
+                        frame_end=frame,
+                        anchor_frame=frame,
+                        instances=inst_tuple,
+                        score=(7.5 if sev == "error" else 4.5)
+                        + min(5.0, stretch - stretch_limit),
+                        metrics={
+                            "edge_length_px": float(length),
+                            "median_edge_length_px": med_len,
+                            "stretch_ratio": float(stretch),
+                        },
+                    )
+                )
+            elif shrink_limit > 0.0 and stretch <= shrink_limit:
+                sev = "error" if stretch <= shrink_limit * 0.5 else "warning"
+                issues.append(
+                    TrackQCIssue(
+                        severity=sev,
+                        code="anatomical_edge_outlier",
+                        message=(
+                            f"Anatomical edge {prefix}{src_kp}->{dst_kp} collapsed to "
+                            f"{stretch:.2f}x median ({length:.1f}px vs {med_len:.1f}px) "
+                            f"on frame {frame}."
+                        ),
+                        frame_start=frame,
+                        frame_end=frame,
+                        anchor_frame=frame,
+                        instances=inst_tuple,
+                        score=(6.5 if sev == "error" else 4.0)
+                        + min(4.0, (shrink_limit - stretch) * 5.0),
+                        metrics={
+                            "edge_length_px": float(length),
+                            "median_edge_length_px": med_len,
+                            "stretch_ratio": float(stretch),
+                        },
+                    )
+                )
+    return issues
+
+
+def _evaluate_keypoint_velocity_spikes(
+    keypoints_by_frame: Mapping[int, Mapping[str, Mapping[str, Tuple[float, float]]]],
+    *,
+    min_jump_px: float,
+    speed_mad_z: float,
+) -> List[TrackQCIssue]:
+    if not keypoints_by_frame:
+        return []
+    kp_trajectories: Dict[Tuple[str, str], List[Tuple[int, float, float]]] = (
+        defaultdict(list)
+    )
+    for frame in sorted(keypoints_by_frame):
+        for inst_name, kp_map in sorted(keypoints_by_frame[frame].items()):
+            for kp_name, (kx, ky) in sorted(kp_map.items()):
+                kp_trajectories[(inst_name, kp_name)].append(
+                    (frame, float(kx), float(ky))
+                )
+
+    issues: List[TrackQCIssue] = []
+    for (inst_name, kp_name), pts in sorted(kp_trajectories.items()):
+        if len(pts) < 4:
+            continue
+        steps: List[Tuple[int, int, float]] = []
+        for (f0, x0, y0), (f1, x1, y1) in zip(pts, pts[1:]):
+            dt = max(1, int(f1) - int(f0))
+            spd = math.hypot(x1 - x0, y1 - y0) / float(dt)
+            steps.append((int(f0), int(f1), spd))
+        spd_vals = [s for _, _, s in steps]
+        med_spd = float(median(spd_vals))
+        mad_spd = float(median([abs(v - med_spd) for v in spd_vals]))
+        robust_sigma = max(1.4826 * mad_spd, 2.0)
+        kp_jump_thr = max(
+            float(min_jump_px), med_spd + float(speed_mad_z) * robust_sigma
+        )
+        display_inst = "" if inst_name == "__single__" else inst_name
+        inst_tuple = (display_inst,) if display_inst else ()
+        prefix = f"'{display_inst}' " if display_inst else ""
+        for f0, f1, spd in steps:
+            if spd > kp_jump_thr:
+                z = (spd - med_spd) / robust_sigma
+                sev = "error" if spd >= kp_jump_thr * 1.8 else "warning"
+                issues.append(
+                    TrackQCIssue(
+                        severity=sev,
+                        code="keypoint_velocity_spike",
+                        message=(
+                            f"Keypoint {prefix}{kp_name} jumped {spd:.1f}px/frame "
+                            f"(median={med_spd:.1f}px/frame) across frames {f0}->{f1}."
+                        ),
+                        frame_start=f0,
+                        frame_end=f1,
+                        anchor_frame=f1,
+                        instances=inst_tuple,
+                        score=(6.0 if sev == "error" else 3.8) + min(4.0, z / 5.0),
+                        metrics={
+                            "speed_px_per_frame": float(spd),
+                            "median_speed_px_per_frame": med_spd,
+                            "threshold_px_per_frame": kp_jump_thr,
+                        },
+                    )
+                )
+    return issues
+
+
+def evaluate_track_qc(
+    input_path: Path | str,
+    *,
+    pose_schema: Optional[PoseSchema] = None,
+    project_schema: Optional[ProjectSchema] = None,
+    expected_instances: Optional[int] = None,
+    fps: Optional[float] = None,
+    max_speed_px_per_frame: Optional[float] = None,
+    speed_mad_z: float = 6.0,
+    min_jump_px: float = 25.0,
+    max_area_ratio: float = 2.5,
+    min_area_px: float = 16.0,
+    overlap_iou_threshold: float = 0.25,
+    close_contact_px: float = 80.0,
+    swap_margin_px: float = 10.0,
+    max_swap_lookahead_frames: int = 10,
+    max_edge_stretch_ratio: float = 2.5,
+    min_edge_shrink_ratio: float = 0.30,
+    min_edge_baseline_px: float = 5.0,
+    min_score: float = 0.35,
+    bout_merge_gap_frames: int = 5,
+    top_k_review: Optional[int] = 25,
+) -> TrackQCReport:
+    """Evaluate tracking quality and build a prioritized active-learning review queue."""
+    resolved = Path(input_path).expanduser().resolve()
+    if not resolved.exists():
+        raise FileNotFoundError(f"Tracking input not found: {resolved}")
+
+    effective_pose_schema = resolve_pose_schema(
+        pose_schema=pose_schema,
+        project_schema=project_schema,
+    )
+
+    ambiguous_by_frame: Dict[int, List[Dict[str, Any]]] = {}
+    extra_issues: List[TrackQCIssue] = []
+    if resolved.is_dir():
+        source_kind = "labelme_dir"
+        (
+            observations,
+            keypoints_by_frame,
+            seen_frames,
+            ambiguous_by_frame,
+            extra_issues,
+        ) = _load_labelme_dir_observations(
+            resolved,
+            pose_schema=effective_pose_schema,
+        )
+    elif resolved.is_file():
+        source_kind = "tracking_csv"
+        observations, keypoints_by_frame, seen_frames = _load_tracking_csv_observations(
+            resolved,
+            pose_schema=effective_pose_schema,
+        )
+    else:
+        raise TrackQCComputationError(f"Unsupported tracking input path: {resolved}")
+
+    all_frames = sorted(
+        set(seen_frames)
+        | {obs.frame for obs in observations}
+        | set(keypoints_by_frame.keys())
+        | set(ambiguous_by_frame.keys())
+    )
+    if not all_frames:
+        return TrackQCReport(
+            source_path=str(resolved),
+            source_kind=source_kind,
+            frame_min=None,
+            frame_max=None,
+            total_frame_span=0,
+            observed_frame_count=0,
+            expected_instances=int(expected_instances or 0),
+            fps=fps,
+            instances=(),
+            issues=(),
+            review_queue=(),
+        )
+
+    frame_min = int(all_frames[0])
+    frame_max = int(all_frames[-1])
+    total_span = frame_max - frame_min + 1
+
+    obs_by_frame: Dict[int, List[_InstanceObservation]] = defaultdict(list)
+    for obs in observations:
+        obs_by_frame[obs.frame].append(obs)
+
+    known_instances = sorted({obs.instance for obs in observations})
+    inferred_expected = (
+        int(expected_instances)
+        if expected_instances is not None and int(expected_instances) > 0
+        else len(known_instances)
+    )
+
+    issues: List[TrackQCIssue] = list(extra_issues)
+    issues.extend(_build_ambiguous_keypoint_issues(ambiguous_by_frame))
+
+    frame_issues, duplicate_frames_by_inst, canonical_by_inst = (
+        _evaluate_frame_level_anomalies(
+            obs_by_frame,
+            min_score=min_score,
+            overlap_iou_threshold=overlap_iou_threshold,
+        )
+    )
+    issues.extend(frame_issues)
+    issues.extend(
+        _evaluate_count_mismatches(
+            obs_by_frame,
+            expected_instances=expected_instances,
+        )
+    )
+
+    traj_issues, instance_summaries = _evaluate_instance_trajectories(
+        known_instances,
+        canonical_by_inst,
+        duplicate_frames_by_inst,
+        frame_min=frame_min,
+        frame_max=frame_max,
+        max_speed_px_per_frame=max_speed_px_per_frame,
+        speed_mad_z=speed_mad_z,
+        min_jump_px=min_jump_px,
+        max_area_ratio=max_area_ratio,
+        min_area_px=min_area_px,
+    )
+    issues.extend(traj_issues)
+    issues.extend(
+        _evaluate_identity_swaps(
+            known_instances,
+            canonical_by_inst,
+            close_contact_px=close_contact_px,
+            min_jump_px=min_jump_px,
+            swap_margin_px=swap_margin_px,
+            max_swap_lookahead_frames=max_swap_lookahead_frames,
+        )
+    )
+    issues.extend(
+        _evaluate_anatomical_edge_outliers(
+            keypoints_by_frame,
+            pose_schema=effective_pose_schema,
+            max_edge_stretch_ratio=max_edge_stretch_ratio,
+            min_edge_shrink_ratio=min_edge_shrink_ratio,
+            min_edge_baseline_px=min_edge_baseline_px,
+        )
+    )
+    issues.extend(
+        _evaluate_keypoint_velocity_spikes(
+            keypoints_by_frame,
+            min_jump_px=min_jump_px,
+            speed_mad_z=speed_mad_z,
+        )
+    )
 
     issues.sort(
         key=lambda item: (

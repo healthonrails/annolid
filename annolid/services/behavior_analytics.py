@@ -134,13 +134,16 @@ def run_behavior_qc(
     events_csv: Path | str,
     *,
     schema_path: Optional[Path | str] = None,
+    schema: Optional[ProjectSchema] = None,
     strict_schema: bool = False,
 ) -> EthogramQCReport:
     """Validate a behavior event CSV file against ethogram and schema rules."""
-    schema = _load_optional_schema(schema_path)
+    resolved_schema = (
+        schema if schema is not None else _load_optional_schema(schema_path)
+    )
     return validate_behavior_csv(
         Path(events_csv),
-        schema=schema,
+        schema=resolved_schema,
         strict_schema=strict_schema,
     )
 

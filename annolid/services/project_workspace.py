@@ -90,7 +90,15 @@ exports/
 """
 
 _INVALID_NAME_CHARS = frozenset({"\x00", "/", "\\", "\n", "\r", "\t"})
-_NON_ANNOTATION_JSON_NAMES = frozenset({PROJECT_CONFIG_FILENAME, "pose_schema.json"})
+_NON_ANNOTATION_JSON_NAMES = frozenset(
+    {
+        PROJECT_CONFIG_FILENAME,
+        "pose_schema.json",
+        "pose_label_qc.json",
+        "identity_governor_report.json",
+        "temporal_identity_repair_report.json",
+    }
+)
 _EXPORT_COPY_CHUNK_BYTES = 1024 * 1024
 
 
@@ -106,6 +114,7 @@ def is_non_annotation_json(path: Path) -> bool:
         name in _NON_ANNOTATION_JSON_NAMES
         or low.endswith("_tracking_stats.json")
         or low.endswith(".segments.json")
+        or low.endswith("_zones.json")
     )
 
 
@@ -934,6 +943,11 @@ def scan_annotation_audit(
     json_files.sort()
     ndjson_files.sort()
 
+    from annolid.annotation.negative_frames import (
+        has_non_zone_shapes,
+        is_negative_frame_payload,
+    )
+
     items: List[Dict[str, Any]] = []
     detected_labels: set[str] = set()
     for jf in json_files:
@@ -947,6 +961,7 @@ def scan_annotation_audit(
             }
         status = "valid"
         shapes_len = 0
+        is_negative = False
         image_abs_path: Optional[Path] = None
         try:
             with open(jf, "r", encoding="utf-8") as fh:
@@ -962,7 +977,11 @@ def scan_annotation_audit(
                     status = "error"
                 else:
                     shapes_len = len(shapes)
-                    if not shapes and status == "valid":
+                    is_negative = is_negative_frame_payload(data)
+                    if is_negative:
+                        if has_non_zone_shapes(data):
+                            status = "negative_conflict"
+                    elif not shapes and status == "valid":
                         status = "empty"
                     for shape in shapes:
                         if isinstance(shape, Mapping):
@@ -978,6 +997,7 @@ def scan_annotation_audit(
                 "image_path": image_abs_path,
                 "status": status,
                 "shape_count": shapes_len,
+                "is_negative": is_negative,
             }
         )
 

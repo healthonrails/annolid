@@ -214,8 +214,66 @@ def atomic_write_private_json(
     )
 
 
+def atomic_write_dataframe_csv(
+    path: Union[str, Path],
+    dataframe: Any,
+    *,
+    index: bool = False,
+    encoding: str = "utf-8",
+    mode: Optional[int] = None,
+    **to_csv_kwargs: Any,
+) -> None:
+    """Atomically write a pandas-like DataFrame to CSV via a sibling temp file."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    existing_mode: Optional[int] = None
+    if mode is None:
+        try:
+            if target.exists():
+                existing_mode = target.stat().st_mode & 0o777
+        except OSError:
+            existing_mode = None
+
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding=encoding,
+            newline="",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            dataframe.to_csv(fh, index=index, **to_csv_kwargs)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+
+        target_mode = mode if mode is not None else existing_mode
+        if target_mode is not None:
+            try:
+                os.chmod(tmp_path, target_mode)
+            except OSError:
+                pass
+
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 __all__ = [
     "atomic_write_bytes",
+    "atomic_write_dataframe_csv",
     "atomic_write_json",
     "atomic_write_private_json",
     "atomic_write_private_text",

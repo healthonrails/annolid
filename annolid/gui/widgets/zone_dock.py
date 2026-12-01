@@ -36,6 +36,9 @@ class ZoneDockWidget(QtWidgets.QDockWidget):
             pass
         self._zone_panel.close_button.clicked.connect(self.close)
         self.setWidget(self._zone_panel)
+        clear_defaults = getattr(self._zone_panel, "_clear_zone_defaults", None)
+        if callable(clear_defaults):
+            clear_defaults()
         self.visibilityChanged.connect(self._on_visibility_changed)
 
     @property
@@ -48,6 +51,10 @@ class ZoneDockWidget(QtWidgets.QDockWidget):
     def _on_visibility_changed(self, visible: bool) -> None:
         if visible:
             self._zone_panel.refresh_from_current_canvas()
+        else:
+            clear_defaults = getattr(self._zone_panel, "_clear_zone_defaults", None)
+            if callable(clear_defaults):
+                clear_defaults()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if bool(getattr(self._zone_panel, "_dirty", False)):

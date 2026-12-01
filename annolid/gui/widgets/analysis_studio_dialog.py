@@ -18,11 +18,16 @@ from annolid.behavior.cohort import (
 )
 from annolid.behavior.ethogram import write_ethogram_svg
 from annolid.behavior.irr import write_irr_disagreements_csv
+from annolid.behavior.qc import write_qc_issues_csv, write_qc_report_json
 from annolid.behavior.time_budget import (
     _read_event_rows,
     compute_binned_time_budget,
     extract_behavior_intervals,
     summarize_intervals,
+)
+from annolid.gui.widgets._qc_ui_helpers import (
+    apply_status_label_style,
+    populate_sortable_table,
 )
 from annolid.services.behavior_analytics import (
     run_behavior_cohort,
@@ -82,24 +87,16 @@ def _fill_table_rows(
     rows: Sequence[Sequence[Any]],
     *,
     frame_targets: Optional[Sequence[Optional[int]]] = None,
+    severity_col: Optional[int] = None,
+    row_payloads: Optional[Sequence[Any]] = None,
 ) -> None:
-    was_sorting = table.isSortingEnabled()
-    table.setSortingEnabled(False)
-    table.setRowCount(len(rows))
-    for r_idx, row in enumerate(rows):
-        target_frame = (
-            frame_targets[r_idx]
-            if frame_targets is not None and r_idx < len(frame_targets)
-            else None
-        )
-        for c_idx, cell in enumerate(row):
-            txt = "—" if cell is None else str(cell)
-            item = QtWidgets.QTableWidgetItem(txt)
-            if target_frame is not None and c_idx == 0:
-                item.setData(QtCore.Qt.UserRole, int(target_frame))
-            table.setItem(r_idx, c_idx, item)
-    table.resizeColumnsToContents()
-    table.setSortingEnabled(was_sorting)
+    populate_sortable_table(
+        table,
+        rows,
+        frame_targets=frame_targets,
+        severity_col=severity_col,
+        row_payloads=row_payloads,
+    )
 
 
 def _fmt_num(val: Any, digits: int = 3, suffix: str = "") -> str:
@@ -115,6 +112,8 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
     """Non-blocking 6-tab workbench for QC, Kinematics, Ethograms, IRR, Cohorts, and Reports."""
 
     jumpToFrameRequested = QtCore.Signal(int)
+    queueFramesRequested = QtCore.Signal(list, str, dict)
+    openIdentityGovernorRequested = QtCore.Signal(str)
 
     _TAB_INDEX_BY_KEY = {
         "report": 0,
@@ -138,6 +137,7 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
         self._active_worker: Optional[_CallableWorker] = None
         self._shutting_down: bool = False
         self._last_report_artifacts: Optional[UnifiedReportArtifacts] = None
+        self._last_track_qc_result: Optional[Dict[str, Any]] = None
         self._last_kinematics_report: Any = None
         self._last_behavior_result: Optional[Dict[str, Any]] = None
         self._last_irr_report: Any = None
@@ -347,6 +347,7 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
     def _build_track_qc_tab(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget(self)
         lay = QtWidgets.QVBoxLayout(page)
+        lay.setSpacing(6)
 
         ctrl = QtWidgets.QHBoxLayout()
         self.expected_instances_spin = QtWidgets.QSpinBox(page)
@@ -358,58 +359,236 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
                 "track_qc", self._prepare_track_qc_job, is_preparer=True
             )
         )
+        self.tqc_thresholds_toggle_btn = QtWidgets.QToolButton(page)
+        self.tqc_thresholds_toggle_btn.setText("Thresholds ▸")
+        self.tqc_thresholds_toggle_btn.setCheckable(True)
+        self.tqc_thresholds_toggle_btn.toggled.connect(self._toggle_tqc_thresholds)
+
+        self.tqc_export_btn = QtWidgets.QPushButton("Export QC…", page)
+        self.tqc_export_btn.setToolTip(
+            "Export track_qc_report.json, track_qc_issues.csv, and track_qc_review_queue.csv"
+        )
+        self.tqc_export_btn.setEnabled(False)
+        self.tqc_export_btn.clicked.connect(self._export_track_qc_bundle)
+
+        self.tqc_queue_btn = QtWidgets.QPushButton("Send to Queue", page)
+        self.tqc_queue_btn.setToolTip(
+            "Send visible review-queue anchor frames to the Frame Selection Queue"
+        )
+        self.tqc_queue_btn.setEnabled(False)
+        self.tqc_queue_btn.clicked.connect(self._send_track_qc_to_queue)
+
+        self.tqc_repair_btn = QtWidgets.QPushButton("Repair Identities…", page)
+        self.tqc_repair_btn.setToolTip(
+            "Open Identity Governor for temporal or policy-based identity repair"
+        )
+        self.tqc_repair_btn.clicked.connect(self._request_identity_governor)
+
         ctrl.addWidget(QtWidgets.QLabel("Expected Instances:"))
         ctrl.addWidget(self.expected_instances_spin)
         ctrl.addWidget(self.run_track_qc_btn)
+        ctrl.addWidget(self.tqc_thresholds_toggle_btn)
         ctrl.addStretch(1)
+        ctrl.addWidget(self.tqc_queue_btn)
+        ctrl.addWidget(self.tqc_export_btn)
+        ctrl.addWidget(self.tqc_repair_btn)
         lay.addLayout(ctrl)
 
-        splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical, page)
-        self.tqc_instances_table = _configure_table(
-            QtWidgets.QTableWidget(splitter),
-            [
-                "Instance",
-                "Observed Frames",
-                "Coverage %",
-                "Gaps",
-                "Longest Gap (f)",
-                "Median Speed (px/f)",
-                "P95 Speed (px/f)",
-            ],
+        # Collapsible QC threshold tuning panel
+        self.tqc_thresholds_box = QtWidgets.QGroupBox("Track QC Thresholds", page)
+        thr_lay = QtWidgets.QHBoxLayout(self.tqc_thresholds_box)
+        thr_lay.setContentsMargins(8, 6, 8, 6)
+        thr_lay.setSpacing(8)
+
+        self.tqc_min_score_spin = QtWidgets.QDoubleSpinBox(self.tqc_thresholds_box)
+        self.tqc_min_score_spin.setRange(0.0, 1.0)
+        self.tqc_min_score_spin.setSingleStep(0.05)
+        self.tqc_min_score_spin.setDecimals(2)
+        self.tqc_min_score_spin.setValue(0.35)
+
+        self.tqc_overlap_iou_spin = QtWidgets.QDoubleSpinBox(self.tqc_thresholds_box)
+        self.tqc_overlap_iou_spin.setRange(0.0, 1.0)
+        self.tqc_overlap_iou_spin.setSingleStep(0.05)
+        self.tqc_overlap_iou_spin.setDecimals(2)
+        self.tqc_overlap_iou_spin.setValue(0.25)
+
+        self.tqc_area_ratio_spin = QtWidgets.QDoubleSpinBox(self.tqc_thresholds_box)
+        self.tqc_area_ratio_spin.setRange(1.1, 20.0)
+        self.tqc_area_ratio_spin.setSingleStep(0.25)
+        self.tqc_area_ratio_spin.setDecimals(2)
+        self.tqc_area_ratio_spin.setValue(2.50)
+
+        self.tqc_min_jump_spin = QtWidgets.QDoubleSpinBox(self.tqc_thresholds_box)
+        self.tqc_min_jump_spin.setRange(1.0, 1000.0)
+        self.tqc_min_jump_spin.setSingleStep(5.0)
+        self.tqc_min_jump_spin.setDecimals(1)
+        self.tqc_min_jump_spin.setValue(25.0)
+
+        self.tqc_merge_gap_spin = QtWidgets.QSpinBox(self.tqc_thresholds_box)
+        self.tqc_merge_gap_spin.setRange(0, 200)
+        self.tqc_merge_gap_spin.setValue(5)
+
+        self.tqc_reset_thresholds_btn = QtWidgets.QPushButton(
+            "Defaults", self.tqc_thresholds_box
         )
-        self.tqc_instances_table.setSortingEnabled(True)
+        self.tqc_reset_thresholds_btn.clicked.connect(self._reset_tqc_thresholds)
+
+        thr_lay.addWidget(QtWidgets.QLabel("Min Conf:"))
+        thr_lay.addWidget(self.tqc_min_score_spin)
+        thr_lay.addWidget(QtWidgets.QLabel("Overlap IoU:"))
+        thr_lay.addWidget(self.tqc_overlap_iou_spin)
+        thr_lay.addWidget(QtWidgets.QLabel("Max Area Ratio:"))
+        thr_lay.addWidget(self.tqc_area_ratio_spin)
+        thr_lay.addWidget(QtWidgets.QLabel("Min Jump (px):"))
+        thr_lay.addWidget(self.tqc_min_jump_spin)
+        thr_lay.addWidget(QtWidgets.QLabel("Merge Gap (f):"))
+        thr_lay.addWidget(self.tqc_merge_gap_spin)
+        thr_lay.addStretch(1)
+        thr_lay.addWidget(self.tqc_reset_thresholds_btn)
+        self.tqc_thresholds_box.setVisible(False)
+        lay.addWidget(self.tqc_thresholds_box)
+
+        # KPI summary cards
+        kpi_row = QtWidgets.QHBoxLayout()
+        self.tqc_gate_val = self._make_kpi_card("Quality Gate")
+        self.tqc_errors_val = self._make_kpi_card("Errors")
+        self.tqc_warnings_val = self._make_kpi_card("Warnings")
+        self.tqc_bouts_val = self._make_kpi_card("Review Bouts")
+        self.tqc_instances_val = self._make_kpi_card("Instances")
+        for v in (
+            self.tqc_gate_val,
+            self.tqc_errors_val,
+            self.tqc_warnings_val,
+            self.tqc_bouts_val,
+            self.tqc_instances_val,
+        ):
+            kpi_row.addWidget(v._card_frame)  # type: ignore[attr-defined]
+        lay.addLayout(kpi_row)
+
+        # Filter bar for Review Queue and All Issues
+        filter_row = QtWidgets.QHBoxLayout()
+        self.tqc_severity_filter_combo = QtWidgets.QComboBox(page)
+        self.tqc_severity_filter_combo.addItem("All Severities", "all")
+        self.tqc_severity_filter_combo.addItem("Errors", "error")
+        self.tqc_severity_filter_combo.addItem("Warnings", "warning")
+        self.tqc_severity_filter_combo.addItem("Info", "info")
+        self.tqc_severity_filter_combo.currentIndexChanged.connect(
+            self._render_track_qc_filtered_tables
+        )
+
+        self.tqc_code_filter_combo = QtWidgets.QComboBox(page)
+        self.tqc_code_filter_combo.addItem("All Issue Types", "all")
+        self.tqc_code_filter_combo.currentIndexChanged.connect(
+            self._render_track_qc_filtered_tables
+        )
+
+        self.tqc_search_edit = QtWidgets.QLineEdit(page)
+        self.tqc_search_edit.setClearButtonEnabled(True)
+        self.tqc_search_edit.setPlaceholderText(
+            "Filter bouts/issues by instance, code, action, or summary…"
+        )
+        self.tqc_search_edit.textChanged.connect(
+            lambda _txt: self._render_track_qc_filtered_tables()
+        )
+
+        filter_row.addWidget(QtWidgets.QLabel("Severity:"))
+        filter_row.addWidget(self.tqc_severity_filter_combo)
+        filter_row.addWidget(QtWidgets.QLabel("Issue:"))
+        filter_row.addWidget(self.tqc_code_filter_combo)
+        filter_row.addWidget(self.tqc_search_edit, 1)
+        lay.addLayout(filter_row)
+
+        self.tqc_subtabs = QtWidgets.QTabWidget(page)
 
         self.tqc_review_table = _configure_table(
-            QtWidgets.QTableWidget(splitter),
+            QtWidgets.QTableWidget(self.tqc_subtabs),
             [
                 "Rank",
-                "Start Frame",
-                "End Frame",
-                "Priority Score",
+                "Anchor Frame",
+                "Window",
+                "Severity",
+                "Risk Score",
+                "Recommended Action",
                 "Instances",
-                "Issue Kinds",
+                "Issue Codes",
                 "Summary",
             ],
         )
         self.tqc_review_table.setSortingEnabled(True)
+        self.tqc_review_table.setToolTip(
+            "Double-click a review bout to jump to its highest-risk anchor frame"
+        )
         self.tqc_review_table.cellDoubleClicked.connect(
             lambda r, _c: self._emit_row_frame(self.tqc_review_table, r, fallback_col=1)
         )
 
+        self.tqc_issues_table = _configure_table(
+            QtWidgets.QTableWidget(self.tqc_subtabs),
+            [
+                "Anchor Frame",
+                "Severity",
+                "Code",
+                "Window",
+                "Score",
+                "Instances",
+                "Details",
+            ],
+        )
+        self.tqc_issues_table.setSortingEnabled(True)
+        self.tqc_issues_table.setToolTip(
+            "Double-click any detected issue to jump to its anchor frame"
+        )
+        self.tqc_issues_table.cellDoubleClicked.connect(
+            lambda r, _c: self._emit_row_frame(self.tqc_issues_table, r, fallback_col=0)
+        )
+
+        self.tqc_instances_table = _configure_table(
+            QtWidgets.QTableWidget(self.tqc_subtabs),
+            [
+                "Instance",
+                "Observed Frames",
+                "Missing Frames",
+                "Coverage %",
+                "Duplicates",
+                "Gaps",
+                "Longest Gap (f)",
+                "Median Speed (px/f)",
+                "Max Speed (px/f)",
+            ],
+        )
+        self.tqc_instances_table.setSortingEnabled(True)
+
         self.tqc_gaps_table = _configure_table(
-            QtWidgets.QTableWidget(splitter),
+            QtWidgets.QTableWidget(self.tqc_subtabs),
             ["Instance", "Start Frame", "End Frame", "Duration (f)", "Duration (s)"],
         )
         self.tqc_gaps_table.setSortingEnabled(True)
+        self.tqc_gaps_table.setToolTip(
+            "Double-click any tracking gap to jump to its start frame"
+        )
         self.tqc_gaps_table.cellDoubleClicked.connect(
             lambda r, _c: self._emit_row_frame(self.tqc_gaps_table, r, fallback_col=1)
         )
 
-        splitter.addWidget(self.tqc_instances_table)
-        splitter.addWidget(self.tqc_review_table)
-        splitter.addWidget(self.tqc_gaps_table)
-        lay.addWidget(splitter, 1)
+        self.tqc_subtabs.addTab(self.tqc_review_table, "Review Queue (0)")
+        self.tqc_subtabs.addTab(self.tqc_issues_table, "All Issues (0)")
+        self.tqc_subtabs.addTab(self.tqc_instances_table, "Instances (0)")
+        self.tqc_subtabs.addTab(self.tqc_gaps_table, "Tracking Gaps (0)")
+        lay.addWidget(self.tqc_subtabs, 1)
         return page
+
+    def _toggle_tqc_thresholds(self, checked: bool) -> None:
+        self.tqc_thresholds_box.setVisible(bool(checked))
+        self.tqc_thresholds_toggle_btn.setText(
+            "Thresholds ▾" if checked else "Thresholds ▸"
+        )
+
+    def _reset_tqc_thresholds(self) -> None:
+        self.tqc_min_score_spin.setValue(0.35)
+        self.tqc_overlap_iou_spin.setValue(0.25)
+        self.tqc_area_ratio_spin.setValue(2.50)
+        self.tqc_min_jump_spin.setValue(25.0)
+        self.tqc_merge_gap_spin.setValue(5)
 
     def _build_kinematics_tab(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget(self)
@@ -554,9 +733,52 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
         ctrl.addWidget(self.export_transitions_btn)
         lay.addLayout(ctrl)
 
-        splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical, page)
+        qc_ctrl = QtWidgets.QHBoxLayout()
+        self.beh_use_project_schema_cb = QtWidgets.QCheckBox(
+            "Validate with active Project Schema", page
+        )
+        self.beh_use_project_schema_cb.setChecked(True)
+        self.beh_use_project_schema_cb.setToolTip(
+            "Check subjects, behaviors, modifiers, point-vs-state usage, and exclusive_with overlaps against the active Project Schema"
+        )
+        self.beh_strict_schema_cb = QtWidgets.QCheckBox("Strict schema", page)
+        self.beh_strict_schema_cb.setChecked(False)
+        self.beh_strict_schema_cb.setToolTip(
+            "Promote undeclared subjects, behaviors, and modifiers from warnings to errors"
+        )
+        self.beh_qc_severity_combo = QtWidgets.QComboBox(page)
+        self.beh_qc_severity_combo.addItem("All QC Alerts", "all")
+        self.beh_qc_severity_combo.addItem("Errors Only", "error")
+        self.beh_qc_severity_combo.addItem("Warnings Only", "warning")
+        self.beh_qc_severity_combo.currentIndexChanged.connect(
+            self._render_behavior_qc_table
+        )
+        self.export_beh_qc_btn = QtWidgets.QPushButton("Export QC Report…", page)
+        self.export_beh_qc_btn.setToolTip(
+            "Export Ethogram QC report JSON and issues CSV"
+        )
+        self.export_beh_qc_btn.setEnabled(False)
+        self.export_beh_qc_btn.clicked.connect(self._export_behavior_qc_report)
+
+        qc_ctrl.addWidget(self.beh_use_project_schema_cb)
+        qc_ctrl.addWidget(self.beh_strict_schema_cb)
+        qc_ctrl.addSpacing(10)
+        qc_ctrl.addWidget(QtWidgets.QLabel("QC Filter:"))
+        qc_ctrl.addWidget(self.beh_qc_severity_combo)
+        qc_ctrl.addStretch(1)
+        qc_ctrl.addWidget(self.export_beh_qc_btn)
+        lay.addLayout(qc_ctrl)
+
+        self.beh_qc_summary_label = QtWidgets.QLabel(
+            "Run Time Budget & Ethogram QC to inspect intervals, binned budgets, and schema/ethogram consistency alerts.",
+            page,
+        )
+        self.beh_qc_summary_label.setWordWrap(True)
+        lay.addWidget(self.beh_qc_summary_label)
+
+        self.beh_subtabs = QtWidgets.QTabWidget(page)
         self.beh_summary_table = _configure_table(
-            QtWidgets.QTableWidget(splitter),
+            QtWidgets.QTableWidget(self.beh_subtabs),
             [
                 "Subject",
                 "Behavior",
@@ -573,7 +795,7 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
         self.beh_summary_table.setSortingEnabled(True)
 
         self.beh_binned_table = _configure_table(
-            QtWidgets.QTableWidget(splitter),
+            QtWidgets.QTableWidget(self.beh_subtabs),
             [
                 "Bin #",
                 "Window (s)",
@@ -587,11 +809,12 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
         self.beh_binned_table.setSortingEnabled(True)
 
         self.beh_qc_table = _configure_table(
-            QtWidgets.QTableWidget(splitter),
+            QtWidgets.QTableWidget(self.beh_subtabs),
             [
                 "Approx Frame",
                 "Severity",
-                "Kind",
+                "Code",
+                "Line",
                 "Subject",
                 "Behavior",
                 "Time (s)",
@@ -599,14 +822,17 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
             ],
         )
         self.beh_qc_table.setSortingEnabled(True)
+        self.beh_qc_table.setToolTip(
+            "Double-click a timestamped alert row to jump the canvas to its approximate frame"
+        )
         self.beh_qc_table.cellDoubleClicked.connect(
             lambda r, _c: self._emit_row_frame(self.beh_qc_table, r, fallback_col=0)
         )
 
-        splitter.addWidget(self.beh_summary_table)
-        splitter.addWidget(self.beh_binned_table)
-        splitter.addWidget(self.beh_qc_table)
-        lay.addWidget(splitter, 1)
+        self.beh_subtabs.addTab(self.beh_summary_table, "Time Budget (0)")
+        self.beh_subtabs.addTab(self.beh_binned_table, "Binned (0)")
+        self.beh_subtabs.addTab(self.beh_qc_table, "Ethogram QC (0)")
+        lay.addWidget(self.beh_subtabs, 1)
         return page
 
     def _build_irr_tab(self) -> QtWidgets.QWidget:
@@ -1097,46 +1323,119 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
 
         return _job
 
+    def _resolve_owner_pose_schema_path(self, track_in: Path) -> Optional[Path]:
+        """Resolve PoseSchema path on the GUI thread before launching background jobs."""
+        from annolid.annotation.pose_schema import find_pose_schema_in_dir
+
+        owner = getattr(self, "_owner_window", None)
+        if owner is not None:
+            raw_ps = getattr(owner, "pose_schema_path", None)
+            if raw_ps:
+                p = Path(str(raw_ps)).expanduser()
+                if p.is_file():
+                    return p
+            seq = getattr(owner, "keypoint_sequencer", None)
+            if seq is not None and callable(getattr(seq, "schema_path", None)):
+                sp = seq.schema_path()
+                if sp and Path(sp).is_file():
+                    return Path(sp)
+        return find_pose_schema_in_dir(track_in, search_parent=True)
+
+    @staticmethod
+    def _fallback_gaps_from_track_qc(
+        tqc: Any, raw_src: Path, fps_val: Optional[float]
+    ) -> Dict[str, Any]:
+        """Build a gap-summary dictionary from TrackQCReport when pandas is unavailable."""
+        gaps_by_inst: Dict[str, List[Dict[str, Any]]] = {}
+        for issue in getattr(tqc, "issues", ()):
+            if getattr(issue, "code", "") != "missing_instance_gap":
+                continue
+            inst_name = issue.instances[0] if issue.instances else ""
+            if not inst_name:
+                continue
+            dur = max(1, int(issue.frame_end) - int(issue.frame_start) + 1)
+            gaps_by_inst.setdefault(inst_name, []).append(
+                {
+                    "start_frame": int(issue.frame_start),
+                    "end_frame": int(issue.frame_end),
+                    "duration_frames": dur,
+                    "duration_seconds": (
+                        round(dur / float(fps_val), 4)
+                        if fps_val and fps_val > 0
+                        else None
+                    ),
+                }
+            )
+        inst_rows: List[Dict[str, Any]] = []
+        total_events = 0
+        for inst in getattr(tqc, "instances", ()):
+            igaps = sorted(
+                gaps_by_inst.get(inst.instance, []),
+                key=lambda g: int(g["start_frame"]),
+            )
+            total_events += len(igaps)
+            longest = max((int(g["duration_frames"]) for g in igaps), default=0)
+            inst_rows.append(
+                {
+                    "instance": inst.instance,
+                    "observed_frames": int(inst.observed_frames),
+                    "missing_frames": int(inst.missing_frames),
+                    "coverage_ratio": round(float(inst.coverage_ratio), 6),
+                    "gap_count": len(igaps),
+                    "longest_gap_frames": longest,
+                    "longest_gap_seconds": (
+                        round(longest / float(fps_val), 4)
+                        if fps_val and fps_val > 0
+                        else None
+                    ),
+                    "gaps": igaps,
+                }
+            )
+        return {
+            "schema": "tracking_gap_report/v1",
+            "video_path": str(raw_src),
+            "total_frames": int(getattr(tqc, "total_frame_span", 0) or 0),
+            "fps": round(float(fps_val), 4) if fps_val and fps_val > 0 else None,
+            "total_gap_events": total_events,
+            "instances": inst_rows,
+        }
+
     def _prepare_track_qc_job(self) -> Callable[[], Dict[str, Any]]:
         track_in = self._resolve_tracking_input()
         exp = int(self.expected_instances_spin.value())
         fps_val = self._effective_fps()
         raw_src = Path(self.source_edit.text().strip()).expanduser().resolve()
+        pose_schema_candidate = self._resolve_owner_pose_schema_path(track_in)
+        min_score = float(self.tqc_min_score_spin.value())
+        overlap_iou = float(self.tqc_overlap_iou_spin.value())
+        max_area_ratio = float(self.tqc_area_ratio_spin.value())
+        min_jump_px = float(self.tqc_min_jump_spin.value())
+        merge_gap = int(self.tqc_merge_gap_spin.value())
 
         def _job() -> Dict[str, Any]:
-            _require_pandas_analytics("Track QC & Gap Audit")
-            from annolid.annotation.pose_schema import find_pose_schema_in_dir
-            from annolid.postprocessing.tracking_reports import summarize_tracking_gaps
             from annolid.services.track_analytics import run_track_qc
-
-            pose_schema_candidate: Optional[Path] = None
-            owner = getattr(self, "_owner_window", None)
-            if owner is not None:
-                raw_ps = getattr(owner, "pose_schema_path", None)
-                if raw_ps:
-                    p = Path(str(raw_ps)).expanduser()
-                    if p.is_file():
-                        pose_schema_candidate = p
-                if pose_schema_candidate is None:
-                    seq = getattr(owner, "keypoint_sequencer", None)
-                    if seq is not None and callable(getattr(seq, "schema_path", None)):
-                        sp = seq.schema_path()
-                        if sp and Path(sp).is_file():
-                            pose_schema_candidate = Path(sp)
-            if pose_schema_candidate is None:
-                pose_schema_candidate = find_pose_schema_in_dir(
-                    track_in, search_parent=True
-                )
 
             tqc = run_track_qc(
                 track_in,
                 pose_schema_path=pose_schema_candidate,
                 expected_instances=exp if exp > 0 else None,
                 fps=fps_val,
-                top_k_review=30,
+                min_score=min_score,
+                overlap_iou_threshold=overlap_iou,
+                max_area_ratio=max_area_ratio,
+                min_jump_px=min_jump_px,
+                bout_merge_gap_frames=merge_gap,
+                top_k_review=50,
             )
-            gaps = summarize_tracking_gaps(raw_src, fps=fps_val)
-            return {"track_qc": tqc, "gaps": gaps}
+            try:
+                from annolid.postprocessing.tracking_reports import (
+                    summarize_tracking_gaps,
+                )
+
+                gaps = summarize_tracking_gaps(raw_src, fps=fps_val)
+            except ModuleNotFoundError:
+                gaps = self._fallback_gaps_from_track_qc(tqc, raw_src, fps_val)
+            return {"track_qc": tqc, "gaps": gaps, "track_input": str(track_in)}
 
         return _job
 
@@ -1171,6 +1470,13 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
         exclude_behaviors = [
             x.strip() for x in excl_raw.split(",") if x.strip()
         ] or None
+        use_schema = bool(self.beh_use_project_schema_cb.isChecked())
+        strict_schema = bool(self.beh_strict_schema_cb.isChecked())
+        owner_schema = (
+            getattr(self._owner_window, "project_schema", None)
+            if (use_schema and self._owner_window is not None)
+            else None
+        )
 
         def _job() -> Dict[str, Any]:
             try:
@@ -1185,7 +1491,11 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
                     compute_binned_time_budget(intervals, bin_w) if bin_w > 0 else []
                 )
                 transitions = compute_observation_transitions(intervals)
-                qc_report = run_behavior_qc(ev_path)
+                qc_report = run_behavior_qc(
+                    ev_path,
+                    schema=owner_schema,
+                    strict_schema=strict_schema,
+                )
                 return {
                     "intervals": intervals,
                     "transitions": transitions,
@@ -1194,6 +1504,7 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
                     "binned": binned,
                     "warnings": warnings,
                     "qc": qc_report,
+                    "used_schema": owner_schema is not None,
                 }
             finally:
                 if is_temp:
@@ -1411,7 +1722,9 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
                 or (sections.get("track_qc") or {}).get("instances")
                 or []
             )
-            self.rep_status_val.setText(str(payload.get("overall_status", "PASS")))
+            overall_status = str(payload.get("overall_status", "PASS"))
+            self.rep_status_val.setText(overall_status)
+            apply_status_label_style(self.rep_status_val, overall_status)
             self.rep_frames_val.setText(str(src.get("total_frames", 0)))
             self.rep_fps_val.setText(_fmt_num(src.get("fps"), 2))
             self.rep_instances_val.setText(str(len(inst_list)))
@@ -1428,39 +1741,85 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
             return
 
         if task_name == "track_qc" and isinstance(result, dict):
+            self._last_track_qc_result = result
             tqc = result["track_qc"]
             gaps = result["gaps"]
+            self.tqc_export_btn.setEnabled(True)
+            self.tqc_queue_btn.setEnabled(bool(tqc.review_queue))
+
+            gate = (
+                "FAIL" if tqc.has_errors else ("WARN" if tqc.warning_count else "PASS")
+            )
+            self.tqc_gate_val.setText(gate)
+            apply_status_label_style(self.tqc_gate_val, gate)
+            self.tqc_errors_val.setText(str(tqc.error_count))
+            apply_status_label_style(
+                self.tqc_errors_val, "error" if tqc.error_count else ""
+            )
+            self.tqc_warnings_val.setText(str(tqc.warning_count))
+            apply_status_label_style(
+                self.tqc_warnings_val, "warning" if tqc.warning_count else ""
+            )
+            self.tqc_bouts_val.setText(str(len(tqc.review_queue)))
+            self.tqc_instances_val.setText(str(len(tqc.instances)))
+
+            gap_stats_by_inst = {
+                str(info.get("instance", "")): info
+                for info in (gaps.get("instances") or [])
+            }
             _fill_table_rows(
                 self.tqc_instances_table,
                 [
                     [
                         inst.instance,
                         inst.observed_frames,
-                        f"{inst.coverage_ratio * 100.0:.1f}%",
                         inst.missing_frames,
+                        f"{inst.coverage_ratio * 100.0:.1f}%",
                         inst.duplicate_frames,
+                        int(
+                            gap_stats_by_inst.get(inst.instance, {}).get(
+                                "gap_count",
+                                sum(
+                                    1
+                                    for iss in tqc.issues
+                                    if iss.code == "missing_instance_gap"
+                                    and inst.instance in iss.instances
+                                ),
+                            )
+                        ),
+                        int(
+                            gap_stats_by_inst.get(inst.instance, {}).get(
+                                "longest_gap_frames",
+                                max(
+                                    (
+                                        int(iss.frame_end) - int(iss.frame_start) + 1
+                                        for iss in tqc.issues
+                                        if iss.code == "missing_instance_gap"
+                                        and inst.instance in iss.instances
+                                    ),
+                                    default=0,
+                                ),
+                            )
+                        ),
                         _fmt_num(inst.median_speed_px_per_frame, 2),
                         _fmt_num(inst.max_speed_px_per_frame, 2),
                     ]
                     for inst in tqc.instances
                 ],
             )
-            _fill_table_rows(
-                self.tqc_review_table,
-                [
-                    [
-                        b.rank,
-                        b.frame_start,
-                        b.frame_end,
-                        _fmt_num(b.risk_score, 2),
-                        ", ".join(b.instances),
-                        ", ".join(b.issue_codes),
-                        b.summary,
-                    ]
-                    for b in tqc.review_queue
-                ],
-                frame_targets=[int(b.frame_start) for b in tqc.review_queue],
+            self.tqc_subtabs.setTabText(2, f"Instances ({len(tqc.instances)})")
+
+            self.tqc_code_filter_combo.blockSignals(True)
+            self.tqc_code_filter_combo.clear()
+            self.tqc_code_filter_combo.addItem(
+                f"All Issue Types ({len(tqc.issues)})", "all"
             )
+            for code, count in sorted(tqc.issue_counts.items()):
+                self.tqc_code_filter_combo.addItem(f"{code} ({count})", code)
+            self.tqc_code_filter_combo.blockSignals(False)
+
+            self._render_track_qc_filtered_tables()
+
             gap_rows: List[List[Any]] = []
             gap_frames: List[int] = []
             for inst_info in gaps.get("instances") or []:
@@ -1478,8 +1837,10 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
                         ]
                     )
             _fill_table_rows(self.tqc_gaps_table, gap_rows, frame_targets=gap_frames)
+            self.tqc_subtabs.setTabText(3, f"Tracking Gaps ({len(gap_rows)})")
             self.status_label.setText(
-                f"Track QC complete: {tqc.error_count} error(s), {tqc.warning_count} warning(s), {len(tqc.review_queue)} review bout(s)."
+                f"Track QC complete ({gate}): {tqc.error_count} error(s), "
+                f"{tqc.warning_count} warning(s), {len(tqc.review_queue)} review bout(s)."
             )
             return
 
@@ -1553,6 +1914,7 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
             has_intervals = bool(result.get("intervals"))
             self.export_ethogram_svg_btn.setEnabled(has_intervals)
             self.export_transitions_btn.setEnabled(bool(result.get("transitions")))
+            self.export_beh_qc_btn.setEnabled(result.get("qc") is not None)
             summary = result["summary"]
             binned = result["binned"]
             qc = result["qc"]
@@ -1574,6 +1936,7 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
                     for r in summary
                 ],
             )
+            self.beh_subtabs.setTabText(0, f"Time Budget ({len(summary)})")
             _fill_table_rows(
                 self.beh_binned_table,
                 [
@@ -1595,27 +1958,26 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
                     for idx, b in enumerate(binned)
                 ],
             )
-            qc_frames = [
-                int(round(float(iss.timestamp or 0.0) * eff_fps)) for iss in qc.issues
-            ]
-            _fill_table_rows(
-                self.beh_qc_table,
-                [
-                    [
-                        frm,
-                        iss.severity,
-                        iss.code,
-                        iss.subject or "",
-                        iss.behavior or "",
-                        _fmt_num(iss.timestamp, 3),
-                        iss.message,
-                    ]
-                    for frm, iss in zip(qc_frames, qc.issues)
-                ],
-                frame_targets=qc_frames,
+            self.beh_subtabs.setTabText(1, f"Binned ({len(binned)})")
+
+            qc_status = (
+                "FAILED"
+                if qc.error_count
+                else ("WARN" if qc.warning_count else "PASSED")
             )
+            schema_note = (
+                " | Project Schema checked" if result.get("used_schema") else ""
+            )
+            self.beh_qc_summary_label.setText(
+                f"Ethogram QC: {qc_status} | Errors: {qc.error_count} | "
+                f"Warnings: {qc.warning_count} | Valid Intervals: {qc.valid_interval_count} | "
+                f"Point Events: {qc.point_event_count}{schema_note}"
+            )
+            apply_status_label_style(self.beh_qc_summary_label, qc_status)
+            self._render_behavior_qc_table()
             self.status_label.setText(
-                f"Behavior analysis complete: {len(summary)} subject-behavior row(s), {len(qc.issues)} QC alert(s)."
+                f"Behavior analysis complete ({qc_status}): {len(summary)} subject-behavior row(s), "
+                f"{len(qc.issues)} QC alert(s)."
             )
             return
 
@@ -1735,6 +2097,271 @@ class AnalysisStudioWidget(QtWidgets.QWidget):
                 f"Cohort analysis complete ({d.get('analysis_unit', 'recording')} unit): "
                 f"{len(d.get('comparisons') or [])} comparison row(s)."
             )
+
+    # ------------------------------------------------------------------
+    # QC Filtering, Queue & Export Helpers
+    # ------------------------------------------------------------------
+    def _filtered_track_qc_bouts(self) -> List[Any]:
+        res = self._last_track_qc_result
+        if not res:
+            return []
+        tqc = res["track_qc"]
+        sev = str(self.tqc_severity_filter_combo.currentData() or "all")
+        code = str(self.tqc_code_filter_combo.currentData() or "all")
+        query = self.tqc_search_edit.text().strip().lower()
+        out = []
+        for bout in tqc.review_queue:
+            if sev != "all" and str(bout.max_severity).lower() != sev:
+                continue
+            if code != "all" and code not in bout.issue_codes:
+                continue
+            if query:
+                hay = " ".join(
+                    [
+                        " ".join(bout.instances),
+                        " ".join(bout.issue_codes),
+                        bout.recommended_action,
+                        bout.summary,
+                    ]
+                ).lower()
+                if query not in hay:
+                    continue
+            out.append(bout)
+        return out
+
+    def _filtered_track_qc_issues(self) -> List[Any]:
+        res = self._last_track_qc_result
+        if not res:
+            return []
+        tqc = res["track_qc"]
+        sev = str(self.tqc_severity_filter_combo.currentData() or "all")
+        code = str(self.tqc_code_filter_combo.currentData() or "all")
+        query = self.tqc_search_edit.text().strip().lower()
+        out = []
+        for iss in tqc.issues:
+            if sev != "all" and str(iss.severity).lower() != sev:
+                continue
+            if code != "all" and iss.code != code:
+                continue
+            if query:
+                hay = " ".join([" ".join(iss.instances), iss.code, iss.message]).lower()
+                if query not in hay:
+                    continue
+            out.append(iss)
+        return out
+
+    def _render_track_qc_filtered_tables(self) -> None:
+        bouts = self._filtered_track_qc_bouts()
+        _fill_table_rows(
+            self.tqc_review_table,
+            [
+                [
+                    b.rank,
+                    b.anchor_frame,
+                    f"{b.frame_start}..{b.frame_end}",
+                    str(b.max_severity).upper(),
+                    _fmt_num(b.risk_score, 2),
+                    b.recommended_action,
+                    ", ".join(b.instances),
+                    ", ".join(b.issue_codes),
+                    b.summary,
+                ]
+                for b in bouts
+            ],
+            frame_targets=[int(b.anchor_frame) for b in bouts],
+            severity_col=3,
+        )
+        self.tqc_subtabs.setTabText(0, f"Review Queue ({len(bouts)})")
+
+        issues = self._filtered_track_qc_issues()
+        _fill_table_rows(
+            self.tqc_issues_table,
+            [
+                [
+                    iss.anchor_frame,
+                    str(iss.severity).upper(),
+                    iss.code,
+                    (
+                        str(iss.frame_start)
+                        if iss.frame_start == iss.frame_end
+                        else f"{iss.frame_start}..{iss.frame_end}"
+                    ),
+                    _fmt_num(iss.score, 2),
+                    ", ".join(iss.instances),
+                    iss.message,
+                ]
+                for iss in issues
+            ],
+            frame_targets=[int(iss.anchor_frame) for iss in issues],
+            severity_col=1,
+        )
+        self.tqc_subtabs.setTabText(1, f"All Issues ({len(issues)})")
+        self.tqc_queue_btn.setEnabled(bool(bouts))
+
+    def _render_behavior_qc_table(self) -> None:
+        if not self._last_behavior_result:
+            return
+        qc = self._last_behavior_result.get("qc")
+        if qc is None:
+            return
+        eff_fps = self._effective_fps() or 30.0
+        sev = str(self.beh_qc_severity_combo.currentData() or "all")
+        filtered = [
+            iss for iss in qc.issues if sev == "all" or str(iss.severity).lower() == sev
+        ]
+        qc_frames: List[Optional[int]] = [
+            int(round(float(iss.timestamp) * eff_fps))
+            if iss.timestamp is not None
+            else None
+            for iss in filtered
+        ]
+        _fill_table_rows(
+            self.beh_qc_table,
+            [
+                [
+                    frm,
+                    str(iss.severity).upper(),
+                    iss.code,
+                    iss.line_number,
+                    iss.subject or "",
+                    iss.behavior or "",
+                    _fmt_num(iss.timestamp, 3),
+                    iss.message,
+                ]
+                for frm, iss in zip(qc_frames, filtered)
+            ],
+            frame_targets=qc_frames,
+            severity_col=1,
+        )
+        self.beh_subtabs.setTabText(2, f"Ethogram QC ({len(filtered)})")
+
+    def _export_track_qc_bundle(
+        self, output_dir: Optional[Path | str] = None
+    ) -> Optional[Dict[str, Path]]:
+        res = self._last_track_qc_result
+        if not res:
+            return None
+        tqc = res["track_qc"]
+        if output_dir is None:
+            chosen = QtWidgets.QFileDialog.getExistingDirectory(
+                self,
+                "Select Output Folder for Track QC Report",
+                str(Path(self.source_edit.text().strip() or Path.cwd()).parent),
+            )
+            if not chosen:
+                return None
+            out_dir = Path(chosen)
+        else:
+            out_dir = Path(output_dir)
+
+        from annolid.postprocessing.track_qc import (
+            write_review_queue_csv,
+            write_track_qc_issues_csv,
+            write_track_qc_report_json,
+        )
+
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            json_path = write_track_qc_report_json(
+                tqc, out_dir / "track_qc_report.json"
+            )
+            issues_path = write_track_qc_issues_csv(
+                tqc.issues, out_dir / "track_qc_issues.csv"
+            )
+            queue_path = write_review_queue_csv(
+                tqc.review_queue, out_dir / "track_qc_review_queue.csv"
+            )
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(
+                self, "Export Failed", f"Could not export Track QC report:\n{exc}"
+            )
+            return None
+        self.status_label.setText(f"Track QC bundle exported to {out_dir}")
+        return {
+            "json": json_path,
+            "issues_csv": issues_path,
+            "review_queue_csv": queue_path,
+        }
+
+    def _send_track_qc_to_queue(self) -> None:
+        bouts = self._filtered_track_qc_bouts()
+        if not bouts and self._last_track_qc_result:
+            bouts = list(self._last_track_qc_result["track_qc"].review_queue)
+        if not bouts:
+            return
+        reasons_map: Dict[int, str] = {}
+        ordered_frames: List[int] = []
+        seen: set[int] = set()
+        for bout in bouts:
+            f_idx = int(bout.anchor_frame)
+            codes = ", ".join(bout.issue_codes)
+            entry = f"[{str(bout.max_severity).upper()}] {codes}: {bout.summary}"
+            if f_idx in reasons_map:
+                reasons_map[f_idx] = f"{reasons_map[f_idx]} | {entry}"
+            else:
+                reasons_map[f_idx] = entry
+            if f_idx not in seen:
+                seen.add(f_idx)
+                ordered_frames.append(f_idx)
+        video_path = ""
+        if self._owner_window is not None:
+            video_path = str(getattr(self._owner_window, "video_file", "") or "")
+        if not video_path:
+            raw = self.source_edit.text().strip()
+            if raw and Path(raw).is_file() and Path(raw).suffix.lower() != ".csv":
+                video_path = raw
+        self.queueFramesRequested.emit(ordered_frames, video_path, reasons_map)
+        self.status_label.setText(
+            f"Queued {len(ordered_frames)} Track QC anchor frame(s) in Frame Selection Queue."
+        )
+
+    def _request_identity_governor(self) -> None:
+        target = ""
+        if self._last_track_qc_result and self._last_track_qc_result.get("track_input"):
+            cand = Path(str(self._last_track_qc_result["track_input"]))
+            target = str(cand if cand.is_dir() else cand.parent)
+        elif self.source_edit.text().strip():
+            cand = Path(self.source_edit.text().strip()).expanduser()
+            if cand.is_dir():
+                target = str(cand)
+            elif cand.with_suffix("").is_dir():
+                target = str(cand.with_suffix(""))
+            else:
+                target = str(cand.parent)
+        self.openIdentityGovernorRequested.emit(target)
+
+    def _export_behavior_qc_report(
+        self, output_dir: Optional[Path | str] = None
+    ) -> Optional[Dict[str, Path]]:
+        if not self._last_behavior_result:
+            return None
+        qc = self._last_behavior_result.get("qc")
+        if qc is None:
+            return None
+        if output_dir is None:
+            chosen = QtWidgets.QFileDialog.getExistingDirectory(
+                self,
+                "Select Output Folder for Ethogram QC Report",
+                str(Path(self.events_csv_edit.text().strip() or Path.cwd()).parent),
+            )
+            if not chosen:
+                return None
+            out_dir = Path(chosen)
+        else:
+            out_dir = Path(output_dir)
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            json_path = out_dir / "behavior_qc_report.json"
+            csv_path = out_dir / "behavior_qc_issues.csv"
+            write_qc_report_json(qc, json_path)
+            write_qc_issues_csv(qc, csv_path)
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(
+                self, "Export Failed", f"Could not export Ethogram QC report:\n{exc}"
+            )
+            return None
+        self.status_label.setText(f"Ethogram QC report exported to {out_dir}")
+        return {"json": json_path, "csv": csv_path}
 
     # ------------------------------------------------------------------
     # Export & Open Helpers
@@ -1873,6 +2500,8 @@ class AnalysisStudioDialog(QtWidgets.QDialog):
     """Non-modal top-level dialog hosting ``AnalysisStudioWidget``."""
 
     jumpToFrameRequested = QtCore.Signal(int)
+    queueFramesRequested = QtCore.Signal(list, str, dict)
+    openIdentityGovernorRequested = QtCore.Signal(str)
 
     def __init__(
         self,
@@ -1893,6 +2522,10 @@ class AnalysisStudioDialog(QtWidgets.QDialog):
             parent=self,
         )
         self.studio.jumpToFrameRequested.connect(self.jumpToFrameRequested.emit)
+        self.studio.queueFramesRequested.connect(self.queueFramesRequested.emit)
+        self.studio.openIdentityGovernorRequested.connect(
+            self.openIdentityGovernorRequested.emit
+        )
         self.studio.select_tab(initial_tab)
         lay.addWidget(self.studio)
 

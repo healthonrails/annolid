@@ -34,27 +34,33 @@ def load_zone_occupancy_policy(path: str | Path | None) -> dict[str, Any]:
     return payload
 
 
-def zone_column_name_map(zone_specs: Sequence[ZoneShapeSpec]) -> dict[str, str]:
+def zone_spec_columns(
+    zone_specs: Sequence[ZoneShapeSpec],
+) -> list[tuple[ZoneShapeSpec, str]]:
     seen: dict[str, int] = {}
-    mapping: dict[str, str] = {}
+    pairs: list[tuple[ZoneShapeSpec, str]] = []
     for spec in zone_specs:
         base = str(spec.display_label or spec.label or "zone").strip() or "zone"
         count = seen.get(base, 0) + 1
         seen[base] = count
         column = base if count == 1 else f"{base}_{count}"
-        mapping[spec.display_label] = column
-        mapping[base] = column
+        pairs.append((spec, column))
+    return pairs
+
+
+def zone_column_name_map(zone_specs: Sequence[ZoneShapeSpec]) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for spec, column in zone_spec_columns(zone_specs):
+        base = str(spec.display_label or spec.label or "zone").strip() or "zone"
+        mapping.setdefault(spec.display_label, column)
+        mapping.setdefault(base, column)
         mapping[column] = column
     return mapping
 
 
 def zone_group_map(zone_specs: Sequence[ZoneShapeSpec]) -> dict[str, set[str]]:
     groups: dict[str, set[str]] = {}
-    column_map = zone_column_name_map(zone_specs)
-    for spec in zone_specs:
-        column = column_map.get(spec.display_label)
-        if not column:
-            continue
+    for spec, column in zone_spec_columns(zone_specs):
         flags = dict(spec.flags or {})
         tokens = {
             str(flags.get("zone_group") or "").strip(),
@@ -73,12 +79,12 @@ def ensure_zone_columns(
     zone_specs: Sequence[ZoneShapeSpec],
 ) -> pd.DataFrame:
     output = dataframe.copy()
-    column_map = zone_column_name_map(zone_specs)
-    for column in dict.fromkeys(column_map.values()):
+    spec_columns = zone_spec_columns(zone_specs)
+    for _, column in spec_columns:
         if column not in output.columns:
             output[column] = 0
 
-    if output.empty or not zone_specs:
+    if output.empty or not spec_columns:
         return output
     if "cx" not in output.columns or "cy" not in output.columns:
         return output
@@ -86,10 +92,7 @@ def ensure_zone_columns(
     xs = pd.to_numeric(output["cx"], errors="coerce").to_numpy(dtype=np.float64)
     ys = pd.to_numeric(output["cy"], errors="coerce").to_numpy(dtype=np.float64)
 
-    for spec in zone_specs:
-        column = column_map.get(spec.display_label)
-        if not column:
-            continue
+    for spec, column in spec_columns:
         existing_values = output[column].fillna(0).astype(str)
         if existing_values.isin({"1", "1.0", "true", "True"}).any():
             continue

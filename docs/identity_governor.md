@@ -22,33 +22,37 @@ It is generic by design:
 
 ## What It Does
 
-Given a folder of LabelMe-style frame JSON files, the governor:
+Given a folder of LabelMe-style frame JSON files and/or `AnnotationStore` (`*_annotations.ndjson`) records, the governor:
 
-1. reads per-shape observations (`label`, `instance_label`, IDs, geometry),
-2. computes metrics per frame (distance, zone, area),
-3. evaluates your rules to produce identity evidence,
-4. backtracks to the last ambiguous frame when configured,
-5. forward-propagates through short uncertainty gaps,
-6. writes a report (always),
-7. optionally rewrites JSON atomically (apply mode).
+1. reads whole-animal observations (`label`, `instance_label`, explicit IDs including `0`, or label-only identities, while excluding zone shapes, body-part polygons, and pose keypoints from animal matching),
+2. computes per-frame geometry, motion, pairwise distance, and vectorized zone metrics,
+3. validates policy syntax, operators, aliases, and zone references,
+4. evaluates your rules to produce identity evidence with per-rule streak thresholds,
+5. backtracks through ambiguity windows and forward-propagates safely without overlapping or conflicting spans,
+6. audits post-repair duplicate-label conflicts and keeps child body-part polygons and pose keypoints synchronized during swaps,
+7. writes an atomic JSON audit report (always) and optionally rewrites disk JSON and `AnnotationStore` records atomically (apply mode).
 
 ## Current Interface
 
-Current entry point is Python API:
+Python API:
 
 - `annolid.postprocessing.run_identity_governor`
 - `annolid.postprocessing.IdentityGovernor`
 - `annolid.postprocessing.GovernorPolicy`
+- `annolid.postprocessing.validate_governor_policy`
+- `annolid.postprocessing.inspect_annotation_folder`
 - `annolid.postprocessing.run_temporal_identity_repair`
+
+CLI entry point:
+
+- `annolid-run repair-tracks <annotation_dir> [--mode temporal|governor] [--start-frame N] [--end-frame M] [--policy policy.json|policy.yaml] [--zones zones.json] [--apply]`
 
 GUI entry points:
 
 - `Video Tools -> Identity Governor...`
 - `Analysis -> Identity Governor...`
 
-If these menu items are not visible, update Annolid to a build that includes the
-Identity Governor dialog. Older builds may only have the Python post-processing
-API, or may not include the temporal repair mode.
+The GUI dialog runs dry-run previews and apply passes in a background worker thread, supports both per-frame `.json` and `*_annotations.ndjson` folders, loads/saves JSON or YAML policies, provides **Inspect Folder** (with automatic `*_zones.json` discovery) and **Validate** controls, supports optional inclusive `Start` / `End` frame bounds, displays **Corrections** and **Diagnostics** tabs, and lets you double-click any correction or diagnostic row to jump straight to that frame in the viewer.
 
 Built-in GUI policy snippets:
 
@@ -280,14 +284,18 @@ Example:
 {"metric": "zone.inside.right_zone", "op": "eq", "value": true}
 ```
 
-### Geometry Metrics
+### Geometry and Motion Metrics
 
 - `area` (shape area in pixels)
-- `x`, `y` (shape centroid)
+- `width`, `height` (bounding-box dimensions in pixels)
+- `aspect_ratio` (`max(width, height) / min(width, height)`)
+- `x`, `y` (shape centroid; `centroid_x` and `centroid_y` are also supported)
+- `speed` (per-frame centroid displacement in pixels/frame for the track)
+- `frame_number`, `track_id`, `label`
 
 ## Condition Operators
 
-Supported operators:
+Supported operators (validated up front before execution):
 
 - `eq`, `==`
 - `ne`, `!=`
@@ -295,18 +303,20 @@ Supported operators:
 - `gte`, `>=`
 - `lt`, `<`
 - `lte`, `<=`
-- `in`
-- `not_in`
+- `in` (requires a list value)
+- `not_in` (requires a list value)
 
 ## Scope and Safety Controls
 
+- `start_frame` / `end_frame`: optional inclusive frame range bounds (API, CLI `--start-frame`/`--end-frame`, and GUI)
 - `interesting_labels`: only evaluate listed labels
 - `interesting_track_ids`: only evaluate listed track IDs
-- `min_streak_frames`: require evidence persistence before correction
+- `min_streak_frames`: per-rule evidence persistence before correction (counted in distinct frames)
 - `ambiguity_conditions`: define what counts as uncertain overlap
-- `max_backtrack_frames`: bound reverse extension
+- `max_backtrack_frames`: bound reverse extension (set `0` to disable backtracking)
 - `max_forward_gap_frames`: allow short forward missing gaps
-- `min_correction_span_frames`: minimum relabeled span length
+- `min_correction_span_frames`: minimum relabeled span length (in distinct frames)
+- Post-repair duplicate-label audit: dry-run and apply reports flag any frame where two tracks would receive the same label after applying corrections
 
 ## ID Repair Behavior
 

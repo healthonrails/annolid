@@ -13,6 +13,10 @@ _EXPORTS = {
     "BehaviorAnalyzer": ("annolid.postprocessing.glitter", "BehaviorAnalyzer"),
     "CompiledZone": ("annolid.postprocessing.glitter", "CompiledZone"),
     "EvidenceRule": ("annolid.postprocessing.identity_governor", "EvidenceRule"),
+    "FolderInspectionSummary": (
+        "annolid.postprocessing.identity_governor",
+        "FolderInspectionSummary",
+    ),
     "GlitterExportResult": ("annolid.postprocessing.glitter", "GlitterExportResult"),
     "GlitterNixExporter": ("annolid.postprocessing.glitter", "GlitterNixExporter"),
     "GovernorPolicy": ("annolid.postprocessing.identity_governor", "GovernorPolicy"),
@@ -29,9 +33,33 @@ _EXPORTS = {
         "IdentityGovernorResult",
     ),
     "MetricCondition": ("annolid.postprocessing.identity_governor", "MetricCondition"),
+    "PolicyValidationReport": (
+        "annolid.postprocessing.identity_governor",
+        "PolicyValidationReport",
+    ),
+    "SUPPORTED_OPERATORS": (
+        "annolid.postprocessing.identity_governor",
+        "SUPPORTED_OPERATORS",
+    ),
+    "correction_to_dict": (
+        "annolid.postprocessing.identity_governor",
+        "correction_to_dict",
+    ),
+    "inspect_annotation_folder": (
+        "annolid.postprocessing.identity_governor",
+        "inspect_annotation_folder",
+    ),
+    "merge_contiguous_corrections": (
+        "annolid.postprocessing.identity_governor",
+        "merge_contiguous_corrections",
+    ),
     "run_identity_governor": (
         "annolid.postprocessing.identity_governor",
         "run_identity_governor",
+    ),
+    "validate_governor_policy": (
+        "annolid.postprocessing.identity_governor",
+        "validate_governor_policy",
     ),
     "run_temporal_identity_repair": (
         "annolid.postprocessing.temporal_identity_repair",
