@@ -523,9 +523,7 @@ class VectorOverlayMixin:
                 canvas = getattr(self, "canvas", None)
                 try:
                     large_image_view.set_shapes(
-                        self._cloneVectorOverlayShapes(
-                            list(getattr(canvas, "shapes", []) or [])
-                        )
+                        list(getattr(canvas, "shapes", []) or [])
                     )
                 except Exception:
                     pass
@@ -874,8 +872,8 @@ class VectorOverlayMixin:
             self._refreshVectorOverlayDock()
         if mark_dirty:
             self.setDirty()
-        if sync_large_image and hasattr(self, "_syncLargeImageDocument"):
-            self._syncLargeImageDocument()
+        if sync_large_image:
+            self._queueVectorOverlayLargeImageRefresh(sync_document=True)
         return True
 
     def _onFitModeApplied(self, mode: str) -> None:
@@ -909,8 +907,7 @@ class VectorOverlayMixin:
         if canvas is not None and hasattr(canvas, "update"):
             canvas.update()
         self._refreshVectorOverlayDock()
-        if hasattr(self, "_syncLargeImageDocument"):
-            self._syncLargeImageDocument()
+        self._queueVectorOverlayLargeImageRefresh(sync_document=True)
         self.setDirty()
 
     def _pairVectorOverlayFromDock(self, overlay_id: str) -> None:
@@ -945,6 +942,13 @@ class VectorOverlayMixin:
     def _selectCurrentVectorOverlayPair(self, pair_id: str | None) -> None:
         overlay_id = self._currentVectorOverlayId()
         self._applySelectedVectorOverlayPairHighlight(overlay_id, pair_id or None)
+
+    def _setSelectedVectorOverlayLandmarkPair(self, pair_id: str | None) -> None:
+        normalized = str(pair_id or "") or None
+        if normalized is None:
+            self._applySelectedVectorOverlayPairHighlight(None, None)
+            return
+        self._selectCurrentVectorOverlayPair(normalized)
 
     def _overlay_id_for_pair_id(self, pair_id: str) -> str:
         target_pair_id = str(pair_id or "")
@@ -1334,6 +1338,7 @@ class VectorOverlayMixin:
             shape_count=current_record.shape_count,
             metadata=metadata,
             source_shapes=list(current_record.source_shapes or []),
+            editable_shapes=list(current_record.editable_shapes or []),
             landmark_pairs=list(current_record.landmark_pairs or []),
         )
         records = self._overlay_records()
@@ -1795,6 +1800,7 @@ class VectorOverlayMixin:
         if canvas is not None:
             canvas.update()
         self._sync_overlay_record_landmark_pairs(overlay_id)
+        self._queueVectorOverlayLargeImageRefresh(sync_document=True)
         self._applySelectedVectorOverlayPairHighlight(overlay_id, pair_id)
         self._refreshVectorOverlayDock()
         if hasattr(self, "setDirty"):
@@ -1817,6 +1823,7 @@ class VectorOverlayMixin:
             if canvas is not None:
                 canvas.update()
             self._sync_overlay_record_landmark_pairs(overlay_id)
+            self._queueVectorOverlayLargeImageRefresh(sync_document=True)
             if str(
                 getattr(self, "_selected_overlay_landmark_pair_id", "") or ""
             ) == str(pair_id):

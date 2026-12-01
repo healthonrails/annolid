@@ -24,8 +24,29 @@ def is_large_tiff_path(path: str | Path) -> bool:
     return bool(normalize_suffixes(Path(path)) & TIFF_SUFFIXES)
 
 
+def normalize_array_to_uint8(array: np.ndarray) -> np.ndarray:
+    arr = np.asarray(array)
+    if arr.dtype == np.uint8:
+        return arr
+    if arr.dtype == np.bool_:
+        return arr.astype(np.uint8) * 255
+    arr_f32 = arr.astype(np.float32)
+    finite_mask = np.isfinite(arr_f32)
+    if not np.any(finite_mask):
+        return np.zeros(arr.shape, dtype=np.uint8)
+    finite = arr_f32[finite_mask]
+    low = float(finite.min())
+    high = float(finite.max())
+    if high <= low:
+        return np.zeros(arr.shape, dtype=np.uint8)
+    clean = np.where(finite_mask, arr_f32, low)
+    return np.clip((clean - low) * 255.0 / (high - low), 0, 255).astype(np.uint8)
+
+
 def array_to_qimage(array: np.ndarray) -> QtGui.QImage:
     arr = np.asarray(array)
+    if arr.ndim == 3 and arr.shape[2] == 1:
+        arr = arr[:, :, 0]
     if arr.ndim == 2:
         mode = "L"
     elif arr.ndim == 3 and arr.shape[2] in (3, 4):
@@ -33,45 +54,34 @@ def array_to_qimage(array: np.ndarray) -> QtGui.QImage:
     else:
         raise ValueError(f"Unsupported image array shape: {arr.shape}")
 
-    if arr.dtype != np.uint8:
-        arr = arr.astype(np.float32)
-        finite = arr[np.isfinite(arr)]
-        if finite.size == 0:
-            arr = np.zeros(arr.shape, dtype=np.uint8)
-        else:
-            low = float(finite.min())
-            high = float(finite.max())
-            if high <= low:
-                arr = np.zeros(arr.shape, dtype=np.uint8)
-            else:
-                arr = np.clip((arr - low) * 255.0 / (high - low), 0, 255).astype(
-                    np.uint8
-                )
+    height, width = int(arr.shape[0]), int(arr.shape[1])
+    if width <= 0 or height <= 0:
+        return QtGui.QImage()
 
-    image = Image.fromarray(arr, mode=mode)
-    buffer = image.tobytes("raw", mode)
+    arr = np.ascontiguousarray(normalize_array_to_uint8(arr))
+    buffer = arr.tobytes()
     if mode == "L":
         qimage = QtGui.QImage(
             buffer,
-            image.width,
-            image.height,
-            image.width,
+            width,
+            height,
+            width,
             QtGui.QImage.Format_Grayscale8,
         )
     elif mode == "RGB":
         qimage = QtGui.QImage(
             buffer,
-            image.width,
-            image.height,
-            image.width * 3,
+            width,
+            height,
+            width * 3,
             QtGui.QImage.Format_RGB888,
         )
     else:
         qimage = QtGui.QImage(
             buffer,
-            image.width,
-            image.height,
-            image.width * 4,
+            width,
+            height,
+            width * 4,
             QtGui.QImage.Format_RGBA8888,
         )
     return qimage.copy()

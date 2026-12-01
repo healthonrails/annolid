@@ -27,7 +27,7 @@ class ViewerLayerModel:
     visible: bool = True
     opacity: float = 1.0
     locked: bool = False
-    z_index: int = 0
+    z_index: float = 0
     transform: AffineTransform = field(default_factory=AffineTransform)
 
 
@@ -95,17 +95,19 @@ def raster_label_layer_from_state(
     if not source_path:
         return None
     name = Path(source_path).stem or "Label Overlay"
+    raw_opacity = data.get("opacity")
+    raw_page_index = data.get("page_index")
     return RasterLabelLayer(
         id="label_image_overlay",
         name=name,
         visible=bool(data.get("visible", True)),
-        opacity=float(data.get("opacity", 0.45) or 0.45),
+        opacity=0.45 if raw_opacity is None else float(raw_opacity),
         locked=True,
         z_index=20,
         transform=affine_transform_from_dict(data.get("transform")),
         mapping_table=dict(mapping_table or {}),
         source_path=source_path,
-        page_index=int(data.get("page_index", 0) or 0),
+        page_index=0 if raw_page_index is None else int(raw_page_index),
     )
 
 
@@ -123,6 +125,7 @@ def vector_overlay_layer_from_record(
     metadata = dict(data.get("metadata") or {})
     name = str(metadata.get("layer_name") or Path(source_path).stem or overlay_id)
     shape_items = list(shapes or [])
+    raw_shape_count = data.get("shape_count")
     return VectorOverlayLayer(
         id=overlay_id,
         name=name,
@@ -136,6 +139,8 @@ def vector_overlay_layer_from_record(
         source_kind=str(
             data.get("source_kind") or metadata.get("source_kind") or "svg"
         ),
-        shape_count=int(data.get("shape_count", len(shape_items)) or len(shape_items)),
+        shape_count=(
+            len(shape_items) if raw_shape_count is None else int(raw_shape_count)
+        ),
         metadata=metadata,
     )

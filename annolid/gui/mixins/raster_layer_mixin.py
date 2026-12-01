@@ -10,11 +10,48 @@ from annolid.gui.status import post_window_status
 from annolid.gui.viewer_layers import AffineTransform, RasterImageLayer
 
 
+def _opt_float(mapping: dict | None, key: str, default: float) -> float:
+    raw = (mapping or {}).get(key)
+    return float(default) if raw is None else float(raw)
+
+
+def _opt_int(mapping: dict | None, key: str, default: int) -> int:
+    raw = (mapping or {}).get(key)
+    return int(default) if raw is None else int(raw)
+
+
+def _find_raster_layer_record(records: list[dict], layer_id: str) -> dict | None:
+    target = str(layer_id or "")
+    for record in records:
+        if str((record or {}).get("id") or "") == target:
+            return record
+    return None
+
+
+def _normalized_path_key(raw_path: str | Path) -> str:
+    text = str(raw_path or "").strip()
+    if not text:
+        return ""
+    path = Path(text).expanduser()
+    try:
+        return str(path.resolve())
+    except Exception:
+        return str(path)
+
+
 class RasterLayerMixin:
+    def _mark_raster_layers_dirty(self) -> None:
+        if hasattr(self, "setDirty"):
+            try:
+                self.setDirty()
+            except Exception:
+                pass
+
     def _base_raster_layer_z_index(self) -> float:
         raster = getattr(self, "currentRasterImageLayer", lambda: None)()
         try:
-            return float(getattr(raster, "z_index", -100.0) or -100.0)
+            raw_z = getattr(raster, "z_index", None)
+            return -100.0 if raw_z is None else float(raw_z)
         except Exception:
             return -100.0
 
@@ -74,6 +111,7 @@ class RasterLayerMixin:
         if not isinstance(getattr(self, "otherData", None), dict):
             self.otherData = {}
         self.otherData["base_raster_visible"] = bool(visible)
+        self._mark_raster_layers_dirty()
         if hasattr(self, "_syncLargeImageDocument"):
             self._syncLargeImageDocument()
         return True
@@ -107,8 +145,13 @@ class RasterLayerMixin:
             return 0
         records = list(self._raster_layer_records())
         existing_sources = {
-            str((record or {}).get("source_path") or "").strip() for record in records
+            _normalized_path_key((record or {}).get("source_path") or "")
+            for record in records
         }
+        next_z = (
+            max([9.0] + [_opt_float(record, "z_index", 9.0) for record in records])
+            + 1.0
+        )
         added = 0
         for source_path in normalized_paths:
             if source_path in existing_sources:
@@ -123,7 +166,7 @@ class RasterLayerMixin:
                     "visible": True,
                     "opacity": 1.0,
                     "page_index": 0,
-                    "z_index": 10 + len(records),
+                    "z_index": float(next_z),
                     "tx": 0.0,
                     "ty": 0.0,
                     "sx": 1.0,
@@ -131,11 +174,13 @@ class RasterLayerMixin:
                     "rotation_deg": 0.0,
                 }
             )
+            next_z += 1.0
             added += 1
         if added <= 0:
             return 0
         self._set_raster_layer_records(records)
         self._restoreRasterImageLayersFromState()
+        self._mark_raster_layers_dirty()
         return int(added)
 
     def rasterOverlayLayers(self) -> list[RasterImageLayer]:
@@ -149,7 +194,7 @@ class RasterLayerMixin:
         layers: list[RasterImageLayer] = []
         ordered_layers = sorted(
             state_layers,
-            key=lambda item: float((item or {}).get("z_index", 0.0) or 0.0),
+            key=lambda item: _opt_float(item, "z_index", 0.0),
         )
         for index, record in enumerate(ordered_layers):
             layer_id = str(record.get("id") or "")
@@ -165,18 +210,17 @@ class RasterLayerMixin:
                     id=layer_id,
                     name=name,
                     visible=bool(record.get("visible", True)),
-                    opacity=float(record.get("opacity", 1.0) or 1.0),
+                    opacity=max(0.0, min(1.0, _opt_float(record, "opacity", 1.0))),
                     locked=False,
-                    z_index=int(
-                        float(record.get("z_index", 10 + index) or (10 + index))
-                    ),
+                    z_index=_opt_float(record, "z_index", float(10 + index)),
                     transform=AffineTransform(
-                        tx=float(record.get("tx", 0.0) or 0.0),
-                        ty=float(record.get("ty", 0.0) or 0.0),
-                        sx=max(1e-6, float(record.get("sx", 1.0) or 1.0)),
-                        sy=max(1e-6, float(record.get("sy", 1.0) or 1.0)),
+                        tx=_opt_float(record, "tx", 0.0),
+                        ty=_opt_float(record, "ty", 0.0),
+                        sx=max(1e-6, _opt_float(record, "sx", 1.0)),
+                        sy=max(1e-6, _opt_float(record, "sy", 1.0)),
+                        rotation_deg=_opt_float(record, "rotation_deg", 0.0),
                     ),
-                    backend_page_index=int(record.get("page_index", 0) or 0),
+                    backend_page_index=_opt_int(record, "page_index", 0),
                     channel=None,
                 )
             )
@@ -226,15 +270,11 @@ class RasterLayerMixin:
         if not changed:
             return False
         records = list(self._raster_layer_records())
-        updated = False
-        for record in records:
-            if str((record or {}).get("id") or "") != layer_id:
-                continue
-            record["visible"] = bool(visible)
-            updated = True
-            break
-        if updated:
+        target_record = _find_raster_layer_record(records, layer_id)
+        if target_record is not None:
+            target_record["visible"] = bool(visible)
             self._set_raster_layer_records(records)
+        self._mark_raster_layers_dirty()
         if hasattr(self, "_syncLargeImageDocument"):
             self._syncLargeImageDocument()
         return True
@@ -256,15 +296,11 @@ class RasterLayerMixin:
         if not changed:
             return False
         records = list(self._raster_layer_records())
-        updated = False
-        for record in records:
-            if str((record or {}).get("id") or "") != layer_id:
-                continue
-            record["opacity"] = float(normalized)
-            updated = True
-            break
-        if updated:
+        target_record = _find_raster_layer_record(records, layer_id)
+        if target_record is not None:
+            target_record["opacity"] = float(normalized)
             self._set_raster_layer_records(records)
+        self._mark_raster_layers_dirty()
         if hasattr(self, "_syncLargeImageDocument"):
             self._syncLargeImageDocument()
         return True
@@ -284,41 +320,29 @@ class RasterLayerMixin:
             return False
         self._ensure_raster_alignment_context(layer_id)
         records = list(self._raster_layer_records())
-        target_record: dict | None = None
-        for record in records:
-            if str((record or {}).get("id") or "") != layer_id:
-                continue
-            target_record = record
-            break
+        target_record = _find_raster_layer_record(records, layer_id)
         if target_record is None:
             return False
 
-        next_tx = float(target_record.get("tx", 0.0) if tx is None else tx)
-        next_ty = float(target_record.get("ty", 0.0) if ty is None else ty)
-        next_sx = max(1e-6, float(target_record.get("sx", 1.0) if sx is None else sx))
-        next_sy = max(1e-6, float(target_record.get("sy", 1.0) if sy is None else sy))
-        next_rotation = float(
-            target_record.get("rotation_deg", 0.0)
-            if rotation_deg is None
-            else rotation_deg
-        )
+        cur_tx = _opt_float(target_record, "tx", 0.0)
+        cur_ty = _opt_float(target_record, "ty", 0.0)
+        cur_sx = max(1e-6, _opt_float(target_record, "sx", 1.0))
+        cur_sy = max(1e-6, _opt_float(target_record, "sy", 1.0))
+        cur_rotation = _opt_float(target_record, "rotation_deg", 0.0)
+
+        next_tx = cur_tx if tx is None else float(tx)
+        next_ty = cur_ty if ty is None else float(ty)
+        next_sx = max(1e-6, cur_sx if sx is None else float(sx))
+        next_sy = max(1e-6, cur_sy if sy is None else float(sy))
+        next_rotation = cur_rotation if rotation_deg is None else float(rotation_deg)
         if (
-            abs(float(target_record.get("tx", 0.0) or 0.0) - next_tx) < 1e-9
-            and abs(float(target_record.get("ty", 0.0) or 0.0) - next_ty) < 1e-9
-            and abs(float(target_record.get("sx", 1.0) or 1.0) - next_sx) < 1e-9
-            and abs(float(target_record.get("sy", 1.0) or 1.0) - next_sy) < 1e-9
-            and abs(
-                float(target_record.get("rotation_deg", 0.0) or 0.0) - next_rotation
-            )
-            < 1e-9
+            abs(cur_tx - next_tx) < 1e-9
+            and abs(cur_ty - next_ty) < 1e-9
+            and abs(cur_sx - next_sx) < 1e-9
+            and abs(cur_sy - next_sy) < 1e-9
+            and abs(cur_rotation - next_rotation) < 1e-9
         ):
             return False
-
-        target_record["tx"] = float(next_tx)
-        target_record["ty"] = float(next_ty)
-        target_record["sx"] = float(next_sx)
-        target_record["sy"] = float(next_sy)
-        target_record["rotation_deg"] = float(next_rotation)
 
         large_view = getattr(self, "large_image_view", None)
         if large_view is not None and hasattr(
@@ -337,7 +361,13 @@ class RasterLayerMixin:
             if not changed:
                 return False
 
+        target_record["tx"] = float(next_tx)
+        target_record["ty"] = float(next_ty)
+        target_record["sx"] = float(next_sx)
+        target_record["sy"] = float(next_sy)
+        target_record["rotation_deg"] = float(next_rotation)
         self._set_raster_layer_records(records)
+        self._mark_raster_layers_dirty()
         if hasattr(self, "_syncLargeImageDocument"):
             self._syncLargeImageDocument()
         return True
@@ -375,17 +405,13 @@ class RasterLayerMixin:
         if abs(scale_factor - 1.0) < 1e-9:
             return False
         records = list(self._raster_layer_records())
-        target_record: dict | None = None
-        for record in records:
-            if str((record or {}).get("id") or "") == layer_id:
-                target_record = record
-                break
+        target_record = _find_raster_layer_record(records, layer_id)
         if target_record is None:
             return False
-        tx = float(target_record.get("tx", 0.0) or 0.0)
-        ty = float(target_record.get("ty", 0.0) or 0.0)
-        sx = max(1e-6, float(target_record.get("sx", 1.0) or 1.0))
-        sy = max(1e-6, float(target_record.get("sy", 1.0) or 1.0))
+        tx = _opt_float(target_record, "tx", 0.0)
+        ty = _opt_float(target_record, "ty", 0.0)
+        sx = max(1e-6, _opt_float(target_record, "sx", 1.0))
+        sy = max(1e-6, _opt_float(target_record, "sy", 1.0))
         next_sx = max(1e-6, sx * scale_factor)
         next_sy = max(1e-6, sy * scale_factor)
         next_tx = tx
@@ -402,7 +428,7 @@ class RasterLayerMixin:
                 ty=float(next_ty),
                 sx=float(next_sx),
                 sy=float(next_sy),
-                rotation_deg=float(target_record.get("rotation_deg", 0.0) or 0.0),
+                rotation_deg=_opt_float(target_record, "rotation_deg", 0.0),
             )
         )
 
@@ -417,20 +443,16 @@ class RasterLayerMixin:
         if not layer_id:
             return False
         records = list(self._raster_layer_records())
-        target_record: dict | None = None
-        for record in records:
-            if str((record or {}).get("id") or "") == layer_id:
-                target_record = record
-                break
+        target_record = _find_raster_layer_record(records, layer_id)
         if target_record is None:
             return False
         full_w, full_h = self._rasterContentSize()
         if full_w <= 0.0 or full_h <= 0.0:
             return False
-        sx = max(1e-6, float(target_record.get("sx", 1.0) or 1.0))
-        sy = max(1e-6, float(target_record.get("sy", 1.0) or 1.0))
-        next_tx = float(target_record.get("tx", 0.0) or 0.0)
-        next_ty = float(target_record.get("ty", 0.0) or 0.0)
+        sx = max(1e-6, _opt_float(target_record, "sx", 1.0))
+        sy = max(1e-6, _opt_float(target_record, "sy", 1.0))
+        next_tx = _opt_float(target_record, "tx", 0.0)
+        next_ty = _opt_float(target_record, "ty", 0.0)
         horizontal_mode = str(horizontal or "").strip().lower()
         vertical_mode = str(vertical or "").strip().lower()
         if horizontal_mode == "left":
@@ -452,7 +474,7 @@ class RasterLayerMixin:
                 ty=float(next_ty),
                 sx=float(sx),
                 sy=float(sy),
-                rotation_deg=float(target_record.get("rotation_deg", 0.0) or 0.0),
+                rotation_deg=_opt_float(target_record, "rotation_deg", 0.0),
             )
         )
 
@@ -461,14 +483,10 @@ class RasterLayerMixin:
         if not layer_id:
             return False
         records = list(self._raster_layer_records())
-        target_record: dict | None = None
-        for record in records:
-            if str((record or {}).get("id") or "") == layer_id:
-                target_record = record
-                break
+        target_record = _find_raster_layer_record(records, layer_id)
         if target_record is None:
             return False
-        current_rotation = float(target_record.get("rotation_deg", 0.0) or 0.0)
+        current_rotation = _opt_float(target_record, "rotation_deg", 0.0)
         next_rotation = current_rotation + float(delta_deg)
         while next_rotation > 180.0:
             next_rotation -= 360.0
@@ -477,10 +495,10 @@ class RasterLayerMixin:
         return bool(
             self.setRasterImageLayerTransform(
                 layer_id,
-                tx=float(target_record.get("tx", 0.0) or 0.0),
-                ty=float(target_record.get("ty", 0.0) or 0.0),
-                sx=float(target_record.get("sx", 1.0) or 1.0),
-                sy=float(target_record.get("sy", 1.0) or 1.0),
+                tx=_opt_float(target_record, "tx", 0.0),
+                ty=_opt_float(target_record, "ty", 0.0),
+                sx=_opt_float(target_record, "sx", 1.0),
+                sy=_opt_float(target_record, "sy", 1.0),
                 rotation_deg=float(next_rotation),
             )
         )
@@ -490,30 +508,58 @@ class RasterLayerMixin:
         if not layer_id:
             return False
         records = list(self._raster_layer_records())
-        target_record: dict | None = None
-        for record in records:
-            if str((record or {}).get("id") or "") != layer_id:
-                continue
-            target_record = record
-            break
+        target_record = _find_raster_layer_record(records, layer_id)
         if target_record is None:
             return False
         source_path = Path(str(target_record.get("source_path") or "")).expanduser()
         if not source_path.exists():
             return False
+        large_view = getattr(self, "large_image_view", None)
+        runtime = (
+            large_view._raster_overlay_runtime(layer_id)
+            if large_view is not None and hasattr(large_view, "_raster_overlay_runtime")
+            else None
+        )
         normalized_page = max(0, int(page_index))
-        try:
-            backend = open_large_image(source_path)
-            page_count = int(getattr(backend, "get_page_count", lambda: 1)() or 1)
-            normalized_page = max(0, min(normalized_page, max(0, page_count - 1)))
-        except Exception:
-            pass
-        current_page = int(target_record.get("page_index", 0) or 0)
+        if runtime is not None and getattr(runtime, "backend", None) is not None:
+            try:
+                page_count = int(
+                    getattr(runtime.backend, "get_page_count", lambda: 1)() or 1
+                )
+                normalized_page = max(0, min(normalized_page, max(0, page_count - 1)))
+            except Exception:
+                pass
+        else:
+            temp_backend = None
+            try:
+                temp_backend = open_large_image(source_path)
+                page_count = int(
+                    getattr(temp_backend, "get_page_count", lambda: 1)() or 1
+                )
+                normalized_page = max(0, min(normalized_page, max(0, page_count - 1)))
+            except Exception:
+                pass
+            finally:
+                if temp_backend is not None and hasattr(temp_backend, "close"):
+                    try:
+                        temp_backend.close()
+                    except Exception:
+                        pass
+        current_page = _opt_int(target_record, "page_index", 0)
         if current_page == normalized_page:
             return False
         target_record["page_index"] = int(normalized_page)
+        target_record["page_locked"] = True
         self._set_raster_layer_records(records)
-        self._restoreRasterImageLayersFromState()
+        if (
+            runtime is not None
+            and large_view is not None
+            and hasattr(large_view, "set_raster_overlay_layer_page")
+        ):
+            large_view.set_raster_overlay_layer_page(layer_id, int(normalized_page))
+        else:
+            self._restoreRasterImageLayersFromState()
+        self._mark_raster_layers_dirty()
         if hasattr(self, "_syncLargeImageDocument"):
             self._syncLargeImageDocument()
         return True
@@ -525,22 +571,18 @@ class RasterLayerMixin:
         if not layer_id:
             return False
         records = list(self._raster_layer_records())
-        target_record: dict | None = None
-        for record in records:
-            if str((record or {}).get("id") or "") == layer_id:
-                target_record = record
-                break
+        target_record = _find_raster_layer_record(records, layer_id)
         if target_record is None:
             return False
-        next_tx = float(target_record.get("tx", 0.0) or 0.0) + float(dx)
-        next_ty = float(target_record.get("ty", 0.0) or 0.0) + float(dy)
+        next_tx = _opt_float(target_record, "tx", 0.0) + float(dx)
+        next_ty = _opt_float(target_record, "ty", 0.0) + float(dy)
         return bool(
             self.setRasterImageLayerTransform(
                 layer_id,
                 tx=next_tx,
                 ty=next_ty,
-                sx=float(target_record.get("sx", 1.0) or 1.0),
-                sy=float(target_record.get("sy", 1.0) or 1.0),
+                sx=_opt_float(target_record, "sx", 1.0),
+                sy=_opt_float(target_record, "sy", 1.0),
             )
         )
 
@@ -569,33 +611,33 @@ class RasterLayerMixin:
         target_z = float(getattr(target_layer, "z_index", 0.0) or 0.0)
         base_z = self._base_raster_layer_z_index()
         if step < 0:
-            # Move "up" toward the front of the stack: raise z-order.
+            # Move "up" toward the front of the stack: place directly above target_layer.
             next_index = min(len(ordered) - 1, target_index + 1)
             if next_index == target_index:
                 new_z = target_z + 1.0
             else:
                 next_z = float(getattr(ordered[next_index], "z_index", 0.0) or 0.0)
-                new_z = max(target_z + 0.1, next_z + 0.1)
+                if next_z > target_z:
+                    new_z = (target_z + next_z) * 0.5
+                else:
+                    new_z = target_z + 0.5
         else:
-            # Move "down" toward the back of the stack: lower z-order.
+            # Move "down" toward the back of the stack: place directly below target_layer
+            # while staying above the base raster image.
             prev_index = max(0, target_index - 1)
             if prev_index == target_index:
                 new_z = target_z - 1.0
             else:
                 prev_z = float(getattr(ordered[prev_index], "z_index", 0.0) or 0.0)
-                new_z = min(target_z - 0.1, prev_z - 0.1)
+                if prev_z < target_z:
+                    new_z = (target_z + prev_z) * 0.5
+                else:
+                    new_z = target_z - 0.5
             new_z = max(base_z + 0.1, new_z)
         records = list(self._raster_layer_records())
-        updated = False
-        for record in records:
-            if str((record or {}).get("id") or "") != layer_id:
-                continue
-            record["z_index"] = float(new_z)
-            updated = True
-            break
-        if not updated:
+        target_record = _find_raster_layer_record(records, layer_id)
+        if target_record is None:
             return False
-        self._set_raster_layer_records(records)
         large_view = getattr(self, "large_image_view", None)
         if large_view is not None and hasattr(
             large_view, "set_raster_overlay_layer_z_index"
@@ -603,8 +645,13 @@ class RasterLayerMixin:
             changed = bool(large_view.set_raster_overlay_layer_z_index(layer_id, new_z))
             if not changed:
                 return False
+            target_record["z_index"] = float(new_z)
+            self._set_raster_layer_records(records)
         else:
+            target_record["z_index"] = float(new_z)
+            self._set_raster_layer_records(records)
             self._restoreRasterImageLayersFromState()
+        self._mark_raster_layers_dirty()
         if hasattr(self, "_syncLargeImageDocument"):
             self._syncLargeImageDocument()
         return True
@@ -635,16 +682,9 @@ class RasterLayerMixin:
                 float(getattr(ordered[0], "z_index", 0.0) or 0.0) - 1.0,
             )
         records = list(self._raster_layer_records())
-        updated = False
-        for record in records:
-            if str((record or {}).get("id") or "") != layer_id:
-                continue
-            record["z_index"] = float(target_z)
-            updated = True
-            break
-        if not updated:
+        target_record = _find_raster_layer_record(records, layer_id)
+        if target_record is None:
             return False
-        self._set_raster_layer_records(records)
         large_view = getattr(self, "large_image_view", None)
         if large_view is not None and hasattr(
             large_view, "set_raster_overlay_layer_z_index"
@@ -654,8 +694,13 @@ class RasterLayerMixin:
             )
             if not changed:
                 return False
+            target_record["z_index"] = float(target_z)
+            self._set_raster_layer_records(records)
         else:
+            target_record["z_index"] = float(target_z)
+            self._set_raster_layer_records(records)
             self._restoreRasterImageLayersFromState()
+        self._mark_raster_layers_dirty()
         if hasattr(self, "_syncLargeImageDocument"):
             self._syncLargeImageDocument()
         return True
@@ -666,23 +711,17 @@ class RasterLayerMixin:
         if not layer_id or not normalized:
             return False
         records = list(self._raster_layer_records())
-        updated = False
-        for record in records:
-            if str((record or {}).get("id") or "") != layer_id:
-                continue
-            if str((record or {}).get("name") or "") == normalized:
-                return False
-            record["name"] = normalized
-            updated = True
-            break
-        if not updated:
+        target_record = _find_raster_layer_record(records, layer_id)
+        if target_record is None or str(target_record.get("name") or "") == normalized:
             return False
+        target_record["name"] = normalized
         self._set_raster_layer_records(records)
         large_view = getattr(self, "large_image_view", None)
         if large_view is not None and hasattr(
             large_view, "set_raster_overlay_layer_name"
         ):
             large_view.set_raster_overlay_layer_name(layer_id, normalized)
+        self._mark_raster_layers_dirty()
         if hasattr(self, "_syncLargeImageDocument"):
             self._syncLargeImageDocument()
         return True
@@ -699,13 +738,6 @@ class RasterLayerMixin:
         ]
         if len(kept) == len(records):
             return False
-        for idx, item in enumerate(
-            sorted(
-                kept,
-                key=lambda record: float((record or {}).get("z_index", 0.0) or 0.0),
-            )
-        ):
-            item["z_index"] = 10 + idx
         self._set_raster_layer_records(kept)
         large_view = getattr(self, "large_image_view", None)
         if large_view is not None and hasattr(
@@ -714,6 +746,7 @@ class RasterLayerMixin:
             large_view.remove_raster_overlay_layer(layer_id)
         else:
             self._restoreRasterImageLayersFromState()
+        self._mark_raster_layers_dirty()
         if hasattr(self, "_syncLargeImageDocument"):
             self._syncLargeImageDocument()
         return True
@@ -731,6 +764,9 @@ class RasterLayerMixin:
             if hasattr(large_view, "clear_raster_overlay_layers"):
                 large_view.clear_raster_overlay_layers()
             return
+        existing_runtimes = dict(
+            getattr(large_view, "_raster_overlay_layers", {}) or {}
+        )
         layer_payloads: list[dict] = []
         base_backend = getattr(self, "large_image_backend", None)
         base_page = int(getattr(base_backend, "get_current_page", lambda: 0)() or 0)
@@ -738,7 +774,7 @@ class RasterLayerMixin:
         valid_records: list[dict] = []
         ordered_records = sorted(
             records,
-            key=lambda item: float((item or {}).get("z_index", 0.0) or 0.0),
+            key=lambda item: _opt_float(item, "z_index", 0.0),
         )
         for index, record in enumerate(ordered_records):
             source_path = str((record or {}).get("source_path") or "").strip()
@@ -747,18 +783,35 @@ class RasterLayerMixin:
             path = Path(source_path).expanduser()
             if not path.exists():
                 continue
-            try:
-                backend = open_large_image(path)
-            except Exception:
-                continue
-            target_page = int(record.get("page_index", 0) or 0)
+            layer_id = str(record.get("id") or "")
+            if not layer_id:
+                layer_id = f"raster_overlay_{uuid4().hex[:10]}"
+            path_key = _normalized_path_key(path)
+            existing_runtime = existing_runtimes.get(layer_id)
+            if (
+                existing_runtime is not None
+                and getattr(existing_runtime, "backend", None) is not None
+                and _normalized_path_key(getattr(existing_runtime, "source_path", ""))
+                == path_key
+            ):
+                backend = existing_runtime.backend
+            else:
+                try:
+                    backend = open_large_image(path)
+                except Exception:
+                    continue
+            target_page = _opt_int(record, "page_index", 0)
             try:
                 overlay_page_count = int(
                     getattr(backend, "get_page_count", lambda: 1)() or 1
                 )
             except Exception:
                 overlay_page_count = 1
-            if overlay_page_count == base_page_count and overlay_page_count > 1:
+            if (
+                overlay_page_count == base_page_count
+                and overlay_page_count > 1
+                and not bool(record.get("page_locked", False))
+            ):
                 target_page = base_page
             target_page = max(0, min(target_page, max(0, overlay_page_count - 1)))
             try:
@@ -767,13 +820,15 @@ class RasterLayerMixin:
                 target_page = int(
                     getattr(backend, "get_current_page", lambda: 0)() or 0
                 )
-            layer_id = str(record.get("id") or "")
-            if not layer_id:
-                layer_id = f"raster_overlay_{uuid4().hex[:10]}"
             layer_name = str(record.get("name") or path.name or layer_id)
-            opacity = max(0.0, min(1.0, float(record.get("opacity", 1.0) or 1.0)))
+            opacity = max(0.0, min(1.0, _opt_float(record, "opacity", 1.0)))
             visible = bool(record.get("visible", True))
-            z_index = float(record.get("z_index", 10 + index) or (10 + index))
+            z_index = _opt_float(record, "z_index", float(10 + index))
+            tx = _opt_float(record, "tx", 0.0)
+            ty = _opt_float(record, "ty", 0.0)
+            sx = max(1e-6, _opt_float(record, "sx", 1.0))
+            sy = max(1e-6, _opt_float(record, "sy", 1.0))
+            rotation_deg = _opt_float(record, "rotation_deg", 0.0)
             layer_payloads.append(
                 {
                     "id": layer_id,
@@ -784,29 +839,30 @@ class RasterLayerMixin:
                     "opacity": opacity,
                     "z_index": z_index,
                     "page_index": int(target_page),
-                    "tx": float(record.get("tx", 0.0) or 0.0),
-                    "ty": float(record.get("ty", 0.0) or 0.0),
-                    "sx": max(1e-6, float(record.get("sx", 1.0) or 1.0)),
-                    "sy": max(1e-6, float(record.get("sy", 1.0) or 1.0)),
-                    "rotation_deg": float(record.get("rotation_deg", 0.0) or 0.0),
+                    "tx": tx,
+                    "ty": ty,
+                    "sx": sx,
+                    "sy": sy,
+                    "rotation_deg": rotation_deg,
                 }
             )
-            valid_records.append(
-                {
-                    "id": layer_id,
-                    "name": layer_name,
-                    "source_path": str(path),
-                    "visible": visible,
-                    "opacity": opacity,
-                    "z_index": z_index,
-                    "page_index": int(target_page),
-                    "tx": float(record.get("tx", 0.0) or 0.0),
-                    "ty": float(record.get("ty", 0.0) or 0.0),
-                    "sx": max(1e-6, float(record.get("sx", 1.0) or 1.0)),
-                    "sy": max(1e-6, float(record.get("sy", 1.0) or 1.0)),
-                    "rotation_deg": float(record.get("rotation_deg", 0.0) or 0.0),
-                }
-            )
+            valid_record = {
+                "id": layer_id,
+                "name": layer_name,
+                "source_path": str(path),
+                "visible": visible,
+                "opacity": opacity,
+                "z_index": z_index,
+                "page_index": int(target_page),
+                "tx": tx,
+                "ty": ty,
+                "sx": sx,
+                "sy": sy,
+                "rotation_deg": rotation_deg,
+            }
+            if bool(record.get("page_locked", False)):
+                valid_record["page_locked"] = True
+            valid_records.append(valid_record)
         if hasattr(large_view, "set_raster_overlay_layers"):
             large_view.set_raster_overlay_layers(layer_payloads)
         self._set_raster_layer_records(valid_records)

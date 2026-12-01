@@ -114,3 +114,13 @@ class LargeImageBackend(ABC):
     def set_page(self, page_index: int) -> None:
         if int(page_index) != 0:
             raise IndexError("This backend only exposes page 0")
+
+    def close(self) -> None:
+        """Release any open file handles or decoded caches held by the backend."""
+        return None
+
+    def __enter__(self) -> "LargeImageBackend":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()

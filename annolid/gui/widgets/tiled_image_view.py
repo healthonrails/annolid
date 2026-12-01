@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass, field
 import math
 from pathlib import Path
 from time import perf_counter
@@ -18,6 +17,23 @@ from annolid.gui.large_image_modes import (
 )
 from annolid.gui.mixins.shared_polygon_edit_mixin import SharedPolygonEditMixin
 from annolid.gui.widgets.canvas_overlays import BehaviorOverlayMixin
+from annolid.gui.widgets.tiled_graphics_items import (
+    _LandmarkPairEndpointItem,
+    _LandmarkPairItem,
+    _RasterOverlayRuntime,
+    _ShapeGraphicsItem,
+)
+from annolid.gui.widgets.tiled_overlay_geometry import (
+    TileCache,
+    TileKey,
+    compute_raster_overlay_handles,
+    normalize_angle_deg,
+    overlay_affine_matrix,
+    overlay_level_affine_components,
+    overlay_scene_from_local,
+    tile_scene_metrics,
+    visible_tile_keys_for_rect,
+)
 from annolid.gui.shape import Shape
 from annolid.gui.shape_geometry import (
     circle_from_three_points,
@@ -40,313 +56,14 @@ CURSOR_MOVE = QtCore.Qt.ClosedHandCursor
 CURSOR_GRAB = QtCore.Qt.OpenHandCursor
 
 
-@dataclass(frozen=True)
-class TileKey:
-    level: int
-    tx: int
-    ty: int
+def _opt_float(mapping: dict, key: str, default: float) -> float:
+    raw = mapping.get(key)
+    return float(default) if raw is None else float(raw)
 
 
-class TileCache:
-    def __init__(self, max_items: int = 128):
-        self.max_items = max(1, int(max_items))
-        self._items: OrderedDict[TileKey, QtGui.QImage] = OrderedDict()
-
-    def get(self, key: TileKey):
-        image = self._items.get(key)
-        if image is not None:
-            self._items.move_to_end(key)
-        return image
-
-    def put(self, key: TileKey, image):
-        self._items[key] = image
-        self._items.move_to_end(key)
-        self.trim(self.max_items)
-
-    def trim(self, max_items: int | None = None):
-        limit = self.max_items if max_items is None else max(1, int(max_items))
-        while len(self._items) > limit:
-            self._items.popitem(last=False)
-
-    def __len__(self) -> int:
-        return len(self._items)
-
-
-@dataclass
-class _RasterOverlayRuntime:
-    layer_id: str
-    name: str
-    backend: LargeImageBackend
-    source_path: str
-    visible: bool = True
-    opacity: float = 1.0
-    z_index: float = 10.0
-    page_index: int = 0
-    tx: float = 0.0
-    ty: float = 0.0
-    sx: float = 1.0
-    sy: float = 1.0
-    rotation_deg: float = 0.0
-    tile_cache: TileCache = field(default_factory=TileCache)
-    tile_scheduler: TileRequestScheduler | None = None
-    tile_items: dict[TileKey, QtWidgets.QGraphicsPixmapItem] = field(
-        default_factory=dict
-    )
-    last_level: int = 0
-    last_visible_tile_count: int = 0
-    current_visible_keys: tuple[TileKey, ...] = ()
-
-
-class _LandmarkPairItem(QtWidgets.QGraphicsLineItem):
-    def __init__(self, pair_id: str, x1: float, y1: float, x2: float, y2: float):
-        super().__init__(x1, y1, x2, y2)
-        self.pair_id = str(pair_id or "")
-
-    @staticmethod
-    def pair_pen(*, selected: bool = False) -> QtGui.QPen:
-        color = (
-            QtGui.QColor(255, 140, 0, 240)
-            if selected
-            else QtGui.QColor(255, 215, 0, 220)
-        )
-        pen = QtGui.QPen(color)
-        pen.setWidthF(3.0 if selected else 2.0)
-        pen.setStyle(QtCore.Qt.DashLine)
-        return pen
-
-    def set_selected(self, selected: bool) -> None:
-        self.setPen(self.pair_pen(selected=selected))
-        self.setZValue(95.0 if selected else 90.0)
-
-
-class _LandmarkPairEndpointItem(QtWidgets.QGraphicsEllipseItem):
-    def __init__(self, pair_id: str, center: QtCore.QPointF, radius: float = 7.0):
-        super().__init__(
-            center.x() - radius,
-            center.y() - radius,
-            radius * 2.0,
-            radius * 2.0,
-        )
-        self.pair_id = str(pair_id or "")
-        self._center = QtCore.QPointF(center)
-        self._radius = float(radius)
-        self.set_selected(False)
-
-    def set_selected(self, selected: bool) -> None:
-        fill = (
-            QtGui.QColor(255, 140, 0, 180)
-            if selected
-            else QtGui.QColor(255, 215, 0, 110)
-        )
-        outline = QtGui.QColor(255, 255, 255, 230)
-        pen = QtGui.QPen(outline)
-        pen.setWidthF(2.0 if selected else 1.5)
-        self.setPen(pen)
-        self.setBrush(QtGui.QBrush(fill))
-        self.setZValue(96.0 if selected else 91.0)
-
-
-class _ShapeGraphicsItem(QtWidgets.QGraphicsItem):
-    def __init__(
-        self,
-        shape,
-        *,
-        content_size: tuple[int, int],
-        current_scale: float,
-    ):
-        super().__init__()
-        self._ann_shape = shape
-        self.content_size = tuple(content_size or (0, 0))
-        self.current_scale = max(0.01, float(current_scale))
-        self.setAcceptedMouseButtons(QtCore.Qt.NoButton)
-
-    def set_current_scale(self, current_scale: float) -> None:
-        normalized = max(0.01, float(current_scale))
-        if abs(normalized - self.current_scale) < 1e-6:
-            return
-        self.prepareGeometryChange()
-        self.current_scale = normalized
-        self.update()
-
-    def sync_shape_geometry(self) -> None:
-        # Shape points are mutated externally while editing. Notify QGraphicsView
-        # about geometry changes before repainting to avoid stale cached bounds.
-        self.prepareGeometryChange()
-        self.update()
-
-    def _visual_metrics(self) -> float:
-        width, height = self.content_size
-        diagonal = math.hypot(float(width or 0), float(height or 0))
-        diagonal_factor = min(
-            1.0, max(0.0, (diagonal - 2048.0) / max(1.0, 32768.0 - 2048.0))
-        )
-        scale = max(0.01, self.current_scale)
-        point_pixels = 6.0 + (1.25 * diagonal_factor)
-        if scale < 0.2:
-            point_pixels += 2.0
-        elif scale < 0.5:
-            point_pixels += 1.0
-        elif scale > 8.0:
-            point_pixels -= 3.25
-        elif scale > 5.0:
-            point_pixels -= 2.5
-        elif scale > 4.0:
-            point_pixels -= 2.0
-        elif scale > 2.0:
-            point_pixels -= 1.5
-        elif scale > 1.0:
-            point_pixels -= 0.75
-        point_pixels = min(9.0, max(2.0, point_pixels))
-        return point_pixels
-
-    def _effective_highlight_settings(self) -> dict:
-        base = dict(getattr(self._ann_shape, "_highlightSettings", {}) or {})
-        if not base:
-            return base
-        scale = max(0.01, self.current_scale)
-        if scale >= 8.0:
-            near_scale = 1.4
-            move_scale = 1.15
-        elif scale >= 4.0:
-            near_scale = 1.7
-            move_scale = 1.2
-        elif scale >= 2.0:
-            near_scale = 2.2
-            move_scale = 1.3
-        else:
-            near_scale = 2.8
-            move_scale = 1.4
-        if getattr(Shape, "NEAR_VERTEX", None) in base:
-            _, near_shape = base[Shape.NEAR_VERTEX]
-            base[Shape.NEAR_VERTEX] = (near_scale, near_shape)
-        if getattr(Shape, "MOVE_VERTEX", None) in base:
-            _, move_shape = base[Shape.MOVE_VERTEX]
-            base[Shape.MOVE_VERTEX] = (move_scale, move_shape)
-        return base
-
-    def _effective_vertex_render_overrides(self) -> dict:
-        scale = max(0.01, self.current_scale)
-        if scale >= 8.0:
-            return {
-                "highlight_settings": self._effective_highlight_settings(),
-                "glow_scale": 1.2,
-                "halo_scale": 0.7,
-                "glow_alpha_mult": 0.35,
-                "halo_alpha_mult": 0.3,
-                "inner_alpha_mult": 0.85,
-                "highlight_lighter": 112,
-            }
-        if scale >= 4.0:
-            return {
-                "highlight_settings": self._effective_highlight_settings(),
-                "glow_scale": 1.3,
-                "halo_scale": 0.8,
-                "glow_alpha_mult": 0.45,
-                "halo_alpha_mult": 0.38,
-                "inner_alpha_mult": 0.9,
-                "highlight_lighter": 116,
-            }
-        if scale >= 2.0:
-            return {
-                "highlight_settings": self._effective_highlight_settings(),
-                "glow_scale": 1.45,
-                "halo_scale": 0.92,
-                "glow_alpha_mult": 0.6,
-                "halo_alpha_mult": 0.5,
-                "inner_alpha_mult": 0.95,
-                "highlight_lighter": 122,
-            }
-        return {"highlight_settings": self._effective_highlight_settings()}
-
-    def boundingRect(self) -> QtCore.QRectF:
-        rect = self._ann_shape.boundingRect()
-        if rect is None or not rect.isValid():
-            points = list(getattr(self._ann_shape, "points", []) or [])
-            if not points:
-                return QtCore.QRectF()
-            point = points[0]
-            rect = QtCore.QRectF(float(point.x()), float(point.y()), 0.0, 0.0)
-        margin = max(8.0, self._visual_metrics() * 2.75)
-        top_margin = margin
-        right_margin = margin
-        if getattr(self._ann_shape, "label", None) and bool(
-            getattr(Shape, "show_label_names", True)
-        ):
-            inv_scale = 1.0 / max(float(self.current_scale or 1.0), 0.01)
-            top_margin = max(top_margin, 28.0 * inv_scale)
-            right_margin = max(right_margin, 140.0 * inv_scale)
-        return rect.adjusted(-margin, -top_margin, right_margin, margin)
-
-    def shape(self) -> QtGui.QPainterPath:
-        path = QtGui.QPainterPath()
-        rect = self.boundingRect()
-        if rect.isValid():
-            path.addRect(rect)
-        return path
-
-    def contains(self, point: QtCore.QPointF) -> bool:
-        try:
-            return self.shape().contains(point)
-        except Exception:
-            return False
-
-    def paint(self, painter, option, widget=None) -> None:
-        _ = option
-        _ = widget
-        other = dict(getattr(self._ann_shape, "other_data", {}) or {})
-        width, height = self.content_size
-        original_line = getattr(self._ann_shape, "line_color", None)
-        original_fill = getattr(self._ann_shape, "fill_color", None)
-        original_fill_flag = bool(getattr(self._ann_shape, "fill", False))
-        original_scale = getattr(self._ann_shape, "scale", Shape.scale)
-        original_point_size = getattr(self._ann_shape, "point_size", Shape.point_size)
-        had_vertex_render_overrides = hasattr(
-            self._ann_shape, "_vertex_render_overrides"
-        )
-        original_vertex_render_overrides = dict(
-            getattr(self._ann_shape, "_vertex_render_overrides", {}) or {}
-        )
-        try:
-            point_pixels = self._visual_metrics()
-            stroke = QtGui.QColor(
-                str(
-                    other.get("brain3d_overlay_stroke")
-                    or other.get("overlay_stroke")
-                    or ""
-                )
-            )
-            fill = QtGui.QColor(
-                str(
-                    other.get("brain3d_overlay_fill") or other.get("overlay_fill") or ""
-                )
-            )
-            if stroke.isValid():
-                stroke.setAlpha(max(stroke.alpha(), 220))
-                self._ann_shape.line_color = stroke
-            if fill.isValid():
-                fill.setAlpha(max(fill.alpha(), 80))
-                self._ann_shape.fill_color = fill
-                self._ann_shape.fill = True
-            elif getattr(self._ann_shape, "selected", False):
-                self._ann_shape.fill = True
-            self._ann_shape.scale = self.current_scale
-            self._ann_shape.point_size = point_pixels
-            self._ann_shape._vertex_render_overrides = (
-                self._effective_vertex_render_overrides()
-            )
-            self._ann_shape.paint(painter, width or None, height or None)
-        finally:
-            self._ann_shape.line_color = original_line
-            self._ann_shape.fill_color = original_fill
-            self._ann_shape.fill = original_fill_flag
-            self._ann_shape.scale = original_scale
-            self._ann_shape.point_size = original_point_size
-            if had_vertex_render_overrides:
-                self._ann_shape._vertex_render_overrides = (
-                    original_vertex_render_overrides
-                )
-            elif hasattr(self._ann_shape, "_vertex_render_overrides"):
-                delattr(self._ann_shape, "_vertex_render_overrides")
+def _opt_int(mapping: dict, key: str, default: int) -> int:
+    raw = mapping.get(key)
+    return int(default) if raw is None else int(raw)
 
 
 class TiledImageView(
@@ -753,10 +470,10 @@ class TiledImageView(
         self._label_page_index = int(page_index or 0)
         if isinstance(transform, dict):
             self._label_transform = {
-                "tx": float(transform.get("tx", 0.0) or 0.0),
-                "ty": float(transform.get("ty", 0.0) or 0.0),
-                "sx": max(1e-6, float(transform.get("sx", 1.0) or 1.0)),
-                "sy": max(1e-6, float(transform.get("sy", 1.0) or 1.0)),
+                "tx": _opt_float(transform, "tx", 0.0),
+                "ty": _opt_float(transform, "ty", 0.0),
+                "sx": max(1e-6, _opt_float(transform, "sx", 1.0)),
+                "sy": max(1e-6, _opt_float(transform, "sy", 1.0)),
             }
         else:
             self._label_transform = {"tx": 0.0, "ty": 0.0, "sx": 1.0, "sy": 1.0}
@@ -815,7 +532,8 @@ class TiledImageView(
         if abs(normalized - self._label_overlay_opacity) < 1e-6:
             return
         self._label_overlay_opacity = normalized
-        self._label_tile_cache = TileCache()
+        self._label_tile_cache.clear()
+        self._label_tile_scheduler.reset()
         self._clear_label_tile_items()
         self._refresh_visible_tiles_now()
         self._notify_host_large_image_document_changed()
@@ -837,7 +555,7 @@ class TiledImageView(
         self.clear_raster_overlay_layers(notify=False)
         ordered_layers = sorted(
             list(layers or []),
-            key=lambda layer: float((layer or {}).get("z_index", 0.0) or 0.0),
+            key=lambda layer: _opt_float(layer or {}, "z_index", 0.0),
         )
         for layer in ordered_layers:
             layer_id = str(layer.get("id") or "").strip()
@@ -850,14 +568,14 @@ class TiledImageView(
                 backend=backend,
                 source_path=str(layer.get("source_path") or ""),
                 visible=bool(layer.get("visible", True)),
-                opacity=max(0.0, min(1.0, float(layer.get("opacity", 1.0) or 1.0))),
-                z_index=float(layer.get("z_index", 10.0) or 10.0),
-                page_index=int(layer.get("page_index", 0) or 0),
-                tx=float(layer.get("tx", 0.0) or 0.0),
-                ty=float(layer.get("ty", 0.0) or 0.0),
-                sx=max(1e-6, float(layer.get("sx", 1.0) or 1.0)),
-                sy=max(1e-6, float(layer.get("sy", 1.0) or 1.0)),
-                rotation_deg=float(layer.get("rotation_deg", 0.0) or 0.0),
+                opacity=max(0.0, min(1.0, _opt_float(layer, "opacity", 1.0))),
+                z_index=_opt_float(layer, "z_index", 10.0),
+                page_index=_opt_int(layer, "page_index", 0),
+                tx=_opt_float(layer, "tx", 0.0),
+                ty=_opt_float(layer, "ty", 0.0),
+                sx=max(1e-6, _opt_float(layer, "sx", 1.0)),
+                sy=max(1e-6, _opt_float(layer, "sy", 1.0)),
+                rotation_deg=_opt_float(layer, "rotation_deg", 0.0),
             )
             runtime.tile_scheduler = TileRequestScheduler(
                 cache_get=runtime.tile_cache.get,
@@ -1074,6 +792,42 @@ class TiledImageView(
             )
         return state
 
+    def _reset_raster_overlay_runtime_tiles(
+        self, runtime: _RasterOverlayRuntime
+    ) -> None:
+        self._remove_stale_tile_items(
+            runtime.tile_items, list(runtime.tile_items.keys())
+        )
+        runtime.tile_cache.clear()
+        if runtime.tile_scheduler is not None:
+            runtime.tile_scheduler.reset()
+        runtime.current_visible_keys = ()
+        runtime.last_visible_tile_count = 0
+
+    def set_raster_overlay_layer_page(self, layer_id: str, page_index: int) -> bool:
+        runtime = self._raster_overlay_layers.get(str(layer_id or ""))
+        if runtime is None:
+            return False
+        backend = runtime.backend
+        try:
+            page_count = max(
+                1, int(getattr(backend, "get_page_count", lambda: 1)() or 1)
+            )
+        except Exception:
+            page_count = 1
+        normalized = max(0, min(int(page_index), page_count - 1))
+        if int(runtime.page_index) == normalized:
+            return False
+        try:
+            backend.set_page(normalized)
+        except Exception:
+            return False
+        runtime.page_index = normalized
+        self._reset_raster_overlay_runtime_tiles(runtime)
+        self.refresh_visible_tiles()
+        self._notify_host_large_image_document_changed()
+        return True
+
     def sync_raster_overlay_pages(
         self,
         *,
@@ -1096,10 +850,7 @@ class TiledImageView(
             except Exception:
                 continue
             runtime.page_index = int(base_page)
-            runtime.tile_cache = TileCache()
-            runtime.tile_items.clear()
-            runtime.current_visible_keys = ()
-            runtime.last_visible_tile_count = 0
+            self._reset_raster_overlay_runtime_tiles(runtime)
             changed = True
         if changed:
             self.refresh_visible_tiles()
@@ -1113,7 +864,8 @@ class TiledImageView(
         if normalized == self._selected_label_value:
             return
         self._selected_label_value = normalized
-        self._label_tile_cache = TileCache()
+        self._label_tile_cache.clear()
+        self._label_tile_scheduler.reset()
         self._clear_label_tile_items()
         self.refresh_visible_tiles()
         self._notify_host_large_image_document_changed()
@@ -1363,14 +1115,7 @@ class TiledImageView(
     def _overlay_affine_matrix(
         *, sx: float, sy: float, rotation_deg: float
     ) -> tuple[float, float, float, float]:
-        theta = math.radians(float(rotation_deg))
-        cos_t = math.cos(theta)
-        sin_t = math.sin(theta)
-        m11 = float(sx) * cos_t
-        m12 = float(sx) * sin_t
-        m21 = -float(sy) * sin_t
-        m22 = float(sy) * cos_t
-        return m11, m12, m21, m22
+        return overlay_affine_matrix(sx=sx, sy=sy, rotation_deg=rotation_deg)
 
     def _overlay_scene_from_local(
         self,
@@ -1383,22 +1128,15 @@ class TiledImageView(
         sy: float,
         rotation_deg: float,
     ) -> QtCore.QPointF:
-        full_w = max(1.0, float(self._content_size[0] or 1))
-        full_h = max(1.0, float(self._content_size[1] or 1))
-        center_local_x = full_w * 0.5
-        center_local_y = full_h * 0.5
-        center_scene_x = float(tx) + ((full_w * float(sx)) * 0.5)
-        center_scene_y = float(ty) + ((full_h * float(sy)) * 0.5)
-        m11, m12, m21, m22 = self._overlay_affine_matrix(
-            sx=float(sx),
-            sy=float(sy),
-            rotation_deg=float(rotation_deg),
-        )
-        dx = float(local_x) - center_local_x
-        dy = float(local_y) - center_local_y
-        return QtCore.QPointF(
-            center_scene_x + (m11 * dx) + (m21 * dy),
-            center_scene_y + (m12 * dx) + (m22 * dy),
+        return overlay_scene_from_local(
+            content_size=self._content_size,
+            local_x=local_x,
+            local_y=local_y,
+            tx=tx,
+            ty=ty,
+            sx=sx,
+            sy=sy,
+            rotation_deg=rotation_deg,
         )
 
     def _raster_overlay_scene_corners(
@@ -1435,164 +1173,11 @@ class TiledImageView(
     def _raster_overlay_arrow_handles(
         self, runtime: _RasterOverlayRuntime
     ) -> dict[str, dict]:
-        corners = self._raster_overlay_scene_corners(runtime)
-        nw = corners["nw"]
-        ne = corners["ne"]
-        se = corners["se"]
-        sw = corners["sw"]
-        center = self._raster_overlay_scene_center(runtime)
-        top_center = QtCore.QPointF(
-            (float(nw.x()) + float(ne.x())) * 0.5,
-            (float(nw.y()) + float(ne.y())) * 0.5,
+        return compute_raster_overlay_handles(
+            corners=self._raster_overlay_scene_corners(runtime),
+            center=self._raster_overlay_scene_center(runtime),
+            view_scale=float(self.current_scale() or 1.0),
         )
-        right_center = QtCore.QPointF(
-            (float(ne.x()) + float(se.x())) * 0.5,
-            (float(ne.y()) + float(se.y())) * 0.5,
-        )
-        bottom_center = QtCore.QPointF(
-            (float(sw.x()) + float(se.x())) * 0.5,
-            (float(sw.y()) + float(se.y())) * 0.5,
-        )
-        left_center = QtCore.QPointF(
-            (float(nw.x()) + float(sw.x())) * 0.5,
-            (float(nw.y()) + float(sw.y())) * 0.5,
-        )
-        # Keep handles visually stable across zoom levels by converting
-        # desired screen-space pixels into scene units.
-        scale = max(1e-6, float(self.current_scale() or 1.0))
-        scene_per_px = 1.0 / scale
-        margin = 14.0 * scene_per_px
-        size = 16.0 * scene_per_px
-        top_dir_x = float(top_center.x()) - float(center.x())
-        top_dir_y = float(top_center.y()) - float(center.y())
-        top_dir_norm = math.hypot(top_dir_x, top_dir_y)
-        if top_dir_norm <= 1e-9:
-            top_unit_x, top_unit_y = 0.0, -1.0
-        else:
-            top_unit_x = top_dir_x / top_dir_norm
-            top_unit_y = top_dir_y / top_dir_norm
-        rotate_center = QtCore.QPointF(
-            float(top_center.x()) + (top_unit_x * (margin + size * 1.6)),
-            float(top_center.y()) + (top_unit_y * (margin + size * 1.6)),
-        )
-        offset_x = top_unit_x * margin
-        offset_y = top_unit_y * margin
-        return {
-            "left": {
-                "center": QtCore.QPointF(
-                    float(left_center.x()) + offset_x,
-                    float(left_center.y()) + offset_y,
-                ),
-                "hit": QtCore.QRectF(
-                    float(left_center.x()) + offset_x - size,
-                    float(left_center.y()) + offset_y - size,
-                    size * 2.0,
-                    size * 2.0,
-                ),
-                "cursor": QtCore.Qt.SizeHorCursor,
-            },
-            "right": {
-                "center": QtCore.QPointF(
-                    float(right_center.x()) - offset_x,
-                    float(right_center.y()) - offset_y,
-                ),
-                "hit": QtCore.QRectF(
-                    float(right_center.x()) - offset_x - size,
-                    float(right_center.y()) - offset_y - size,
-                    size * 2.0,
-                    size * 2.0,
-                ),
-                "cursor": QtCore.Qt.SizeHorCursor,
-            },
-            "top": {
-                "center": QtCore.QPointF(
-                    float(top_center.x()) + offset_x,
-                    float(top_center.y()) + offset_y,
-                ),
-                "hit": QtCore.QRectF(
-                    float(top_center.x()) + offset_x - size,
-                    float(top_center.y()) + offset_y - size,
-                    size * 2.0,
-                    size * 2.0,
-                ),
-                "cursor": QtCore.Qt.SizeVerCursor,
-            },
-            "bottom": {
-                "center": QtCore.QPointF(
-                    float(bottom_center.x()) - offset_x,
-                    float(bottom_center.y()) - offset_y,
-                ),
-                "hit": QtCore.QRectF(
-                    float(bottom_center.x()) - offset_x - size,
-                    float(bottom_center.y()) - offset_y - size,
-                    size * 2.0,
-                    size * 2.0,
-                ),
-                "cursor": QtCore.Qt.SizeVerCursor,
-            },
-            "nw": {
-                "center": QtCore.QPointF(
-                    float(nw.x()) + (offset_x * 0.9),
-                    float(nw.y()) + (offset_y * 0.9),
-                ),
-                "hit": QtCore.QRectF(
-                    float(nw.x()) + (offset_x * 0.9) - size,
-                    float(nw.y()) + (offset_y * 0.9) - size,
-                    size * 2.0,
-                    size * 2.0,
-                ),
-                "cursor": QtCore.Qt.SizeFDiagCursor,
-            },
-            "ne": {
-                "center": QtCore.QPointF(
-                    float(ne.x()) + (offset_x * 0.9),
-                    float(ne.y()) + (offset_y * 0.9),
-                ),
-                "hit": QtCore.QRectF(
-                    float(ne.x()) + (offset_x * 0.9) - size,
-                    float(ne.y()) + (offset_y * 0.9) - size,
-                    size * 2.0,
-                    size * 2.0,
-                ),
-                "cursor": QtCore.Qt.SizeBDiagCursor,
-            },
-            "sw": {
-                "center": QtCore.QPointF(
-                    float(sw.x()) - (offset_x * 0.9),
-                    float(sw.y()) - (offset_y * 0.9),
-                ),
-                "hit": QtCore.QRectF(
-                    float(sw.x()) - (offset_x * 0.9) - size,
-                    float(sw.y()) - (offset_y * 0.9) - size,
-                    size * 2.0,
-                    size * 2.0,
-                ),
-                "cursor": QtCore.Qt.SizeBDiagCursor,
-            },
-            "se": {
-                "center": QtCore.QPointF(
-                    float(se.x()) - (offset_x * 0.9),
-                    float(se.y()) - (offset_y * 0.9),
-                ),
-                "hit": QtCore.QRectF(
-                    float(se.x()) - (offset_x * 0.9) - size,
-                    float(se.y()) - (offset_y * 0.9) - size,
-                    size * 2.0,
-                    size * 2.0,
-                ),
-                "cursor": QtCore.Qt.SizeFDiagCursor,
-            },
-            "rotate": {
-                "center": rotate_center,
-                "hit": QtCore.QRectF(
-                    float(rotate_center.x()) - size,
-                    float(rotate_center.y()) - size,
-                    size * 2.0,
-                    size * 2.0,
-                ),
-                "cursor": QtCore.Qt.OpenHandCursor,
-            },
-        }
 
     def _rotation_angle_deg(
         self, *, center: QtCore.QPointF, target: QtCore.QPointF
@@ -1603,12 +1188,7 @@ class TiledImageView(
 
     @staticmethod
     def _normalize_angle_deg(value: float) -> float:
-        angle = float(value)
-        while angle > 180.0:
-            angle -= 360.0
-        while angle <= -180.0:
-            angle += 360.0
-        return angle
+        return normalize_angle_deg(value)
 
     def _hit_raster_overlay_arrow_handle(self, scene_pos: QtCore.QPointF) -> str | None:
         selected = self._selected_raster_overlay_runtime()
@@ -3017,33 +2597,17 @@ class TiledImageView(
         sy: float = 1.0,
         rotation_deg: float = 0.0,
     ) -> tuple[QtCore.QPointF, QtGui.QTransform]:
-        full_w, full_h = self._content_size
-        level_w, level_h = backend.get_level_shape(key.level)
-        base_scale_x = full_w / max(1, level_w)
-        base_scale_y = full_h / max(1, level_h)
-        scale_x = float(base_scale_x) * float(sx)
-        scale_y = float(base_scale_y) * float(sy)
-        theta = math.radians(float(rotation_deg))
-        cos_t = math.cos(theta)
-        sin_t = math.sin(theta)
-        m11 = scale_x * cos_t
-        m12 = scale_x * sin_t
-        m21 = -scale_y * sin_t
-        m22 = scale_y * cos_t
-        center_scene_x = float(tx) + (float(full_w) * float(sx) * 0.5)
-        center_scene_y = float(ty) + (float(full_h) * float(sy) * 0.5)
-        center_level_x = float(level_w) * 0.5
-        center_level_y = float(level_h) * 0.5
-        t_x = center_scene_x - ((m11 * center_level_x) + (m21 * center_level_y))
-        t_y = center_scene_y - ((m12 * center_level_x) + (m22 * center_level_y))
-        tile_origin_x = float(key.tx * self.tile_size)
-        tile_origin_y = float(key.ty * self.tile_size)
-        position = QtCore.QPointF(
-            t_x + (m11 * tile_origin_x) + (m21 * tile_origin_y),
-            t_y + (m12 * tile_origin_x) + (m22 * tile_origin_y),
+        return tile_scene_metrics(
+            content_size=self._content_size,
+            level_size=backend.get_level_shape(key.level),
+            tile_size=self.tile_size,
+            key=key,
+            tx=tx,
+            ty=ty,
+            sx=sx,
+            sy=sy,
+            rotation_deg=rotation_deg,
         )
-        transform = QtGui.QTransform(m11, m12, m21, m22, 0.0, 0.0)
-        return position, transform
 
     def _update_existing_tile_items(
         self,
@@ -3127,95 +2691,63 @@ class TiledImageView(
         if backend is None:
             return []
         rect = self.mapToScene(self.viewport().rect()).boundingRect()
-        full_w, full_h = self._content_size
-        level_w, level_h = backend.get_level_shape(level)
-        if level_w <= 0 or level_h <= 0:
-            return []
-        scale_x = full_w / max(1, level_w)
-        scale_y = full_h / max(1, level_h)
-        scene_scale_x = max(1e-12, float(scale_x) * float(sx))
-        scene_scale_y = max(1e-12, float(scale_y) * float(sy))
-        if abs(float(rotation_deg)) > 1e-9:
-            theta = math.radians(float(rotation_deg))
-            cos_t = math.cos(theta)
-            sin_t = math.sin(theta)
-            m11 = scene_scale_x * cos_t
-            m12 = scene_scale_x * sin_t
-            m21 = -scene_scale_y * sin_t
-            m22 = scene_scale_y * cos_t
-            center_scene_x = float(tx) + (float(full_w) * float(sx) * 0.5)
-            center_scene_y = float(ty) + (float(full_h) * float(sy) * 0.5)
-            center_level_x = float(level_w) * 0.5
-            center_level_y = float(level_h) * 0.5
-            t_x = center_scene_x - ((m11 * center_level_x) + (m21 * center_level_y))
-            t_y = center_scene_y - ((m12 * center_level_x) + (m22 * center_level_y))
-            det = (m11 * m22) - (m12 * m21)
-            if abs(det) < 1e-12:
-                return []
-            inv11 = m22 / det
-            inv12 = -m12 / det
-            inv21 = -m21 / det
-            inv22 = m11 / det
-            corners = [
-                rect.topLeft(),
-                rect.topRight(),
-                rect.bottomLeft(),
-                rect.bottomRight(),
-            ]
-            level_points: list[QtCore.QPointF] = []
-            for corner in corners:
-                qx = float(corner.x()) - t_x
-                qy = float(corner.y()) - t_y
-                px = (inv11 * qx) + (inv21 * qy)
-                py = (inv12 * qx) + (inv22 * qy)
-                level_points.append(QtCore.QPointF(px, py))
-            min_x = min(point.x() for point in level_points)
-            max_x = max(point.x() for point in level_points)
-            min_y = min(point.y() for point in level_points)
-            max_y = max(point.y() for point in level_points)
-            max_tx = max(0, (level_w - 1) // self.tile_size)
-            max_ty = max(0, (level_h - 1) // self.tile_size)
-            left = max(0, int(math.floor(min_x / self.tile_size)))
-            top = max(0, int(math.floor(min_y / self.tile_size)))
-            right = min(max_tx, max(0, int(math.floor(max_x / self.tile_size))))
-            bottom = min(max_ty, max(0, int(math.floor(max_y / self.tile_size))))
-            return [
-                TileKey(level=level, tx=tx_idx, ty=ty_idx)
-                for ty_idx in range(top, bottom + 1)
-                for tx_idx in range(left, right + 1)
-            ]
-        max_tx = max(0, (level_w - 1) // self.tile_size)
-        max_ty = max(0, (level_h - 1) // self.tile_size)
-        left = max(0, int((rect.left() - float(tx)) / scene_scale_x) // self.tile_size)
-        top = max(0, int((rect.top() - float(ty)) / scene_scale_y) // self.tile_size)
-        right = min(
-            max_tx,
-            max(0, int((rect.right() - float(tx)) / scene_scale_x) // self.tile_size),
+        return visible_tile_keys_for_rect(
+            scene_rect=rect,
+            content_size=self._content_size,
+            level_size=backend.get_level_shape(level),
+            tile_size=self.tile_size,
+            level=level,
+            tx=tx,
+            ty=ty,
+            sx=sx,
+            sy=sy,
+            rotation_deg=rotation_deg,
         )
-        bottom = min(
-            max_ty,
-            max(0, int((rect.bottom() - float(ty)) / scene_scale_y) // self.tile_size),
-        )
-        return [
-            TileKey(level=level, tx=tx, ty=ty)
-            for ty in range(top, bottom + 1)
-            for tx in range(left, right + 1)
-        ]
 
     def current_scale(self) -> float:
         transform = self.transform()
         return float(transform.m11())
 
+    def _effective_scale_for_backend(
+        self,
+        backend: LargeImageBackend,
+        *,
+        sx: float = 1.0,
+        sy: float = 1.0,
+    ) -> float:
+        base_scale = max(1e-6, float(self.current_scale()))
+        scale_x = abs(float(sx))
+        scale_y = abs(float(sy))
+        full_w, full_h = self._content_size
+        if full_w > 0 and full_h > 0:
+            try:
+                level0_w, level0_h = backend.get_level_shape(0)
+            except Exception:
+                level0_w, level0_h = full_w, full_h
+            if level0_w > 0 and level0_h > 0:
+                res_ratio = max(
+                    (float(full_w) / float(level0_w)) * scale_x,
+                    (float(full_h) / float(level0_h)) * scale_y,
+                )
+                return base_scale * max(1e-6, res_ratio)
+        return base_scale * max(1e-6, max(scale_x, scale_y))
+
     def _select_level(self) -> int:
         return self._select_level_for_backend(self.backend)
 
-    def _select_level_for_backend(self, backend: LargeImageBackend | None) -> int:
+    def _select_level_for_backend(
+        self,
+        backend: LargeImageBackend | None,
+        *,
+        sx: float = 1.0,
+        sy: float = 1.0,
+    ) -> int:
         if backend is None:
             return 0
         levels = max(1, int(backend.get_level_count()))
-        scale = self.current_scale()
         if levels <= 1:
             return 0
+        scale = self._effective_scale_for_backend(backend, sx=sx, sy=sy)
         level = 0
         while level + 1 < levels and scale < 0.5:
             level += 1
@@ -3223,27 +2755,39 @@ class TiledImageView(
         return level
 
     def _prioritize_visible_keys(
-        self, keys: list[TileKey], *, backend: LargeImageBackend | None
+        self,
+        keys: list[TileKey],
+        *,
+        backend: LargeImageBackend | None,
+        tx: float = 0.0,
+        ty: float = 0.0,
+        sx: float = 1.0,
+        sy: float = 1.0,
+        rotation_deg: float = 0.0,
     ) -> tuple[TileKey, ...]:
         if not keys or backend is None:
             return tuple(keys)
         center = self.mapToScene(self.viewport().rect().center())
         try:
-            level_w, level_h = backend.get_level_shape(int(keys[0].level))
+            level_size = backend.get_level_shape(int(keys[0].level))
         except Exception:
             return tuple(keys)
-        full_w = max(1, int(self._content_size[0] or 1))
-        full_h = max(1, int(self._content_size[1] or 1))
-        scale_x = full_w / max(1, int(level_w))
-        scale_y = full_h / max(1, int(level_h))
+        m11, m12, m21, m22, t_x, t_y = overlay_level_affine_components(
+            content_size=self._content_size,
+            level_size=level_size,
+            tx=tx,
+            ty=ty,
+            sx=sx,
+            sy=sy,
+            rotation_deg=rotation_deg,
+        )
+        half_tile = self.tile_size * 0.5
 
         def _distance(tile_key: TileKey) -> float:
-            tile_center_x = (
-                (tile_key.tx * self.tile_size) + (self.tile_size / 2.0)
-            ) * scale_x
-            tile_center_y = (
-                (tile_key.ty * self.tile_size) + (self.tile_size / 2.0)
-            ) * scale_y
+            lx = (tile_key.tx * self.tile_size) + half_tile
+            ly = (tile_key.ty * self.tile_size) + half_tile
+            tile_center_x = t_x + (m11 * lx) + (m21 * ly)
+            tile_center_y = t_y + (m12 * lx) + (m22 * ly)
             return math.hypot(center.x() - tile_center_x, center.y() - tile_center_y)
 
         return tuple(sorted(keys, key=_distance))
@@ -3270,7 +2814,7 @@ class TiledImageView(
             if scheduler is None:
                 continue
             overlay_ready = scheduler.take_completed()
-            if not overlay_ready:
+            if not overlay_ready or not runtime.visible:
                 continue
             visible = tuple(
                 key for key in runtime.current_visible_keys if key in overlay_ready
@@ -3293,7 +2837,11 @@ class TiledImageView(
             )
             updated = True
         label_ready = self._label_tile_scheduler.take_completed()
-        if label_ready and self._label_backend is not None:
+        if (
+            label_ready
+            and self._label_backend is not None
+            and self._label_overlay_visible
+        ):
             visible = tuple(
                 key for key in self._current_visible_label_keys if key in label_ready
             )
@@ -3323,6 +2871,72 @@ class TiledImageView(
             self._tile_result_timer.stop()
         self._refresh_status_overlay()
 
+    def _refresh_tile_layer(
+        self,
+        *,
+        backend: LargeImageBackend,
+        level: int,
+        item_map: dict[TileKey, QtWidgets.QGraphicsPixmapItem],
+        tile_cache: TileCache,
+        scheduler: TileRequestScheduler,
+        z_value_for_key,
+        tx: float = 0.0,
+        ty: float = 0.0,
+        sx: float = 1.0,
+        sy: float = 1.0,
+        rotation_deg: float = 0.0,
+        item_opacity: float | None = None,
+        prime_count: int = 2,
+    ) -> tuple[TileKey, ...]:
+        plan = self._build_tile_render_plan(
+            backend=backend,
+            level=level,
+            current_items=item_map,
+            tx=tx,
+            ty=ty,
+            sx=sx,
+            sy=sy,
+            rotation_deg=rotation_deg,
+        )
+        ordered_visible = self._prioritize_visible_keys(
+            list(plan.visible_keys),
+            backend=backend,
+            tx=tx,
+            ty=ty,
+            sx=sx,
+            sy=sy,
+            rotation_deg=rotation_deg,
+        )
+        self._remove_stale_tile_items(item_map, plan.stale_keys)
+        tile_images = scheduler.schedule(
+            ordered_visible,
+            prefetch_keys=plan.prefetch_keys,
+            prime_keys=ordered_visible[: max(0, int(prime_count))],
+        )
+        tile_images.update(
+            {
+                key: cached
+                for key in ordered_visible
+                if (cached := tile_cache.get(key)) is not None
+            }
+        )
+        self._apply_tile_images(
+            backend=backend,
+            tile_images=tile_images,
+            visible_keys=ordered_visible,
+            item_map=item_map,
+            z_value_for_key=z_value_for_key,
+            tx=tx,
+            ty=ty,
+            sx=sx,
+            sy=sy,
+            rotation_deg=rotation_deg,
+            item_opacity=item_opacity,
+        )
+        if int(scheduler.stats().outstanding_requests) > 0:
+            self._tile_result_timer.start()
+        return ordered_visible
+
     def _refresh_visible_tiles_now(self) -> None:
         if self.backend is None:
             self._last_visible_tile_count = 0
@@ -3339,52 +2953,32 @@ class TiledImageView(
             self._refresh_visible_label_tiles()
             self._refresh_status_overlay()
             return
-        # Show the preview thumbnail when zoomed out; lazily add tiles once zoom is meaningful.
+        # Show the preview thumbnail when zoomed out on single-level base images,
+        # while still refreshing overlays (which have no thumbnail fallback).
         if self.current_scale() < 0.2 and self.backend.get_level_count() <= 1:
+            self._remove_stale_tile_items(
+                self._tile_items, list(self._tile_items.keys())
+            )
             self._last_raster_level = 0
             self._last_visible_tile_count = 0
             self._current_visible_raster_keys = ()
+            self._refresh_visible_raster_overlay_tiles()
+            self._refresh_visible_label_tiles()
             self._refresh_status_overlay()
             return
         level = self._select_level()
-        plan = self._build_tile_render_plan(
+        ordered_visible = self._refresh_tile_layer(
             backend=self.backend,
             level=level,
-            current_items=self._tile_items,
-            rotation_deg=0.0,
+            item_map=self._tile_items,
+            tile_cache=self.tile_cache,
+            scheduler=self._tile_scheduler,
+            z_value_for_key=lambda key: -10.0 - key.level,
+            prime_count=4,
         )
         self._last_raster_level = int(level)
-        self._last_visible_tile_count = len(plan.visible_keys)
-        ordered_visible = self._prioritize_visible_keys(
-            list(plan.visible_keys), backend=self.backend
-        )
+        self._last_visible_tile_count = len(ordered_visible)
         self._current_visible_raster_keys = ordered_visible
-        self._remove_stale_tile_items(self._tile_items, plan.stale_keys)
-        tile_images = self._tile_scheduler.schedule(
-            ordered_visible,
-            prefetch_keys=plan.prefetch_keys,
-            prime_keys=ordered_visible[:4],
-        )
-        tile_images.update(
-            {
-                key: cached
-                for key in ordered_visible
-                if (cached := self.tile_cache.get(key)) is not None
-            }
-        )
-        self._apply_tile_images(
-            backend=self.backend,
-            tile_images=tile_images,
-            visible_keys=ordered_visible,
-            item_map=self._tile_items,
-            z_value_for_key=lambda key: -10.0 - key.level,
-            rotation_deg=0.0,
-        )
-        if (
-            int(self.tile_scheduler_stats()["raster"].get("outstanding_requests", 0))
-            > 0
-        ):
-            self._tile_result_timer.start()
         self._refresh_visible_raster_overlay_tiles()
         self._refresh_visible_label_tiles()
         self._refresh_status_overlay()
@@ -3404,51 +2998,23 @@ class TiledImageView(
                 runtime.current_visible_keys = ()
                 continue
             backend = runtime.backend
-            if backend is None:
+            scheduler = runtime.tile_scheduler
+            if backend is None or scheduler is None:
                 continue
             if not self._content_size[0] or not self._content_size[1]:
                 continue
             # Unlike the base raster, overlays do not have a thumbnail pixmap
             # fallback. Keep scheduling visible tiles at low zoom so a checked
-            # overlay still appears when the base TIFF is hidden.
-            level = self._select_level_for_backend(backend)
-            plan = self._build_tile_render_plan(
+            # overlay still appears when zoomed out or when the base TIFF is hidden.
+            level = self._select_level_for_backend(
+                backend, sx=float(runtime.sx), sy=float(runtime.sy)
+            )
+            ordered_visible = self._refresh_tile_layer(
                 backend=backend,
                 level=level,
-                current_items=runtime.tile_items,
-                tx=float(runtime.tx),
-                ty=float(runtime.ty),
-                sx=float(runtime.sx),
-                sy=float(runtime.sy),
-                rotation_deg=float(runtime.rotation_deg),
-            )
-            runtime.last_level = int(level)
-            runtime.last_visible_tile_count = len(plan.visible_keys)
-            ordered_visible = self._prioritize_visible_keys(
-                list(plan.visible_keys), backend=backend
-            )
-            runtime.current_visible_keys = ordered_visible
-            self._remove_stale_tile_items(runtime.tile_items, plan.stale_keys)
-            scheduler = runtime.tile_scheduler
-            if scheduler is None:
-                continue
-            overlay_images = scheduler.schedule(
-                ordered_visible,
-                prefetch_keys=plan.prefetch_keys,
-                prime_keys=ordered_visible[:2],
-            )
-            overlay_images.update(
-                {
-                    key: cached
-                    for key in ordered_visible
-                    if (cached := runtime.tile_cache.get(key)) is not None
-                }
-            )
-            self._apply_tile_images(
-                backend=backend,
-                tile_images=overlay_images,
-                visible_keys=ordered_visible,
                 item_map=runtime.tile_items,
+                tile_cache=runtime.tile_cache,
+                scheduler=scheduler,
                 z_value_for_key=lambda key, z=runtime.z_index: float(z)
                 + (float(key.level) * -0.05),
                 tx=float(runtime.tx),
@@ -3457,9 +3023,11 @@ class TiledImageView(
                 sy=float(runtime.sy),
                 rotation_deg=float(runtime.rotation_deg),
                 item_opacity=runtime.opacity,
+                prime_count=2,
             )
-            if int(scheduler.stats().outstanding_requests) > 0:
-                self._tile_result_timer.start()
+            runtime.last_level = int(level)
+            runtime.last_visible_tile_count = len(ordered_visible)
+            runtime.current_visible_keys = ordered_visible
 
     def _refresh_visible_label_tiles(self) -> None:
         backend = self._label_backend
@@ -3472,56 +3040,43 @@ class TiledImageView(
             return
         if not self._content_size[0] or not self._content_size[1]:
             return
-        if self.current_scale() < 0.2 and backend.get_level_count() <= 1:
+        sx = float(self._label_transform["sx"])
+        sy = float(self._label_transform["sy"])
+        tx = float(self._label_transform["tx"])
+        ty = float(self._label_transform["ty"])
+        effective_scale = self._effective_scale_for_backend(backend, sx=sx, sy=sy)
+        try:
+            level0_w, level0_h = backend.get_level_shape(0)
+        except Exception:
+            level0_w, level0_h = self._content_size
+        is_large_single_level = backend.get_level_count() <= 1 and (
+            level0_w > self.tile_size * 4 or level0_h > self.tile_size * 4
+        )
+        if effective_scale < 0.2 and is_large_single_level:
+            self._clear_label_tile_items()
             self._last_label_level = 0
             self._last_label_visible_tile_count = 0
             self._current_visible_label_keys = ()
             self._refresh_status_overlay()
             return
-        level = self._select_level_for_backend(backend)
-        plan = self._build_tile_render_plan(
+        level = self._select_level_for_backend(backend, sx=sx, sy=sy)
+        ordered_visible = self._refresh_tile_layer(
             backend=backend,
             level=level,
-            current_items=self._label_tile_items,
-            tx=float(self._label_transform["tx"]),
-            ty=float(self._label_transform["ty"]),
-            sx=float(self._label_transform["sx"]),
-            sy=float(self._label_transform["sy"]),
+            item_map=self._label_tile_items,
+            tile_cache=self._label_tile_cache,
+            scheduler=self._label_tile_scheduler,
+            z_value_for_key=lambda key: 20.0 + float(key.level) * -0.1,
+            tx=tx,
+            ty=ty,
+            sx=sx,
+            sy=sy,
             rotation_deg=0.0,
+            prime_count=2,
         )
         self._last_label_level = int(level)
-        self._last_label_visible_tile_count = len(plan.visible_keys)
-        ordered_visible = self._prioritize_visible_keys(
-            list(plan.visible_keys), backend=backend
-        )
+        self._last_label_visible_tile_count = len(ordered_visible)
         self._current_visible_label_keys = ordered_visible
-        self._remove_stale_tile_items(self._label_tile_items, plan.stale_keys)
-        label_images = self._label_tile_scheduler.schedule(
-            ordered_visible,
-            prefetch_keys=plan.prefetch_keys,
-            prime_keys=ordered_visible[:2],
-        )
-        label_images.update(
-            {
-                key: cached
-                for key in ordered_visible
-                if (cached := self._label_tile_cache.get(key)) is not None
-            }
-        )
-        self._apply_tile_images(
-            backend=backend,
-            tile_images=label_images,
-            visible_keys=ordered_visible,
-            item_map=self._label_tile_items,
-            z_value_for_key=lambda key: 20.0 + float(key.level) * -0.1,
-            tx=float(self._label_transform["tx"]),
-            ty=float(self._label_transform["ty"]),
-            sx=float(self._label_transform["sx"]),
-            sy=float(self._label_transform["sy"]),
-            rotation_deg=0.0,
-        )
-        if int(self.tile_scheduler_stats()["label"].get("outstanding_requests", 0)) > 0:
-            self._tile_result_timer.start()
         self._refresh_status_overlay()
 
     def _load_raster_tile(self, key: TileKey) -> QtGui.QImage:
@@ -3772,24 +3327,23 @@ class TiledImageView(
         level0_w, level0_h = backend.get_level_shape(0)
         if level0_w <= 0 or level0_h <= 0:
             return None
-        sx = max(1e-6, float(self._label_transform.get("sx", 1.0) or 1.0))
-        sy = max(1e-6, float(self._label_transform.get("sy", 1.0) or 1.0))
-        tx = float(self._label_transform.get("tx", 0.0) or 0.0)
-        ty = float(self._label_transform.get("ty", 0.0) or 0.0)
+        content_w = float(self._content_size[0])
+        content_h = float(self._content_size[1])
+        sx = max(1e-6, _opt_float(self._label_transform, "sx", 1.0))
+        sy = max(1e-6, _opt_float(self._label_transform, "sy", 1.0))
+        tx = _opt_float(self._label_transform, "tx", 0.0)
+        ty = _opt_float(self._label_transform, "ty", 0.0)
         normalized_x = (float(scene_pos.x()) - tx) / sx
         normalized_y = (float(scene_pos.y()) - ty) / sy
-        x = int(
-            round(
-                (normalized_x / max(1.0, float(self._content_size[0])))
-                * max(1, level0_w - 1)
-            )
-        )
-        y = int(
-            round(
-                (normalized_y / max(1.0, float(self._content_size[1])))
-                * max(1, level0_h - 1)
-            )
-        )
+        if (
+            normalized_x < 0.0
+            or normalized_y < 0.0
+            or normalized_x >= content_w
+            or normalized_y >= content_h
+        ):
+            return None
+        x = int(math.floor((normalized_x / content_w) * float(level0_w)))
+        y = int(math.floor((normalized_y / content_h) * float(level0_h)))
         x = min(max(x, 0), max(0, level0_w - 1))
         y = min(max(y, 0), max(0, level0_h - 1))
         return x, y
@@ -3821,8 +3375,10 @@ class TiledImageView(
                 self._label_value_tile_cache.popitem(last=False)
         local_y = y - (tile_y * self.tile_size)
         local_x = x - (tile_x * self.tile_size)
-        if cached.ndim > 2:
-            cached = np.squeeze(cached)
+        while cached.ndim > 2 and cached.shape[-1] == 1:
+            cached = cached[..., 0]
+        while cached.ndim > 2 and cached.shape[0] == 1:
+            cached = cached[0]
         if cached.ndim != 2:
             return None
         if (
@@ -3917,22 +3473,21 @@ class TiledImageView(
             scale = max(1e-6, float(self.current_scale() or 1.0))
             arrow_size = 9.0 * (1.0 / scale)
             path = QtGui.QPainterPath()
-            if handle_name == "left":
-                path.moveTo(center.x() - arrow_size, center.y())
-                path.lineTo(center.x() + arrow_size, center.y() - (arrow_size * 0.75))
-                path.lineTo(center.x() + arrow_size, center.y() + (arrow_size * 0.75))
-            elif handle_name == "right":
-                path.moveTo(center.x() + arrow_size, center.y())
-                path.lineTo(center.x() - arrow_size, center.y() - (arrow_size * 0.75))
-                path.lineTo(center.x() - arrow_size, center.y() + (arrow_size * 0.75))
-            elif handle_name == "top":
-                path.moveTo(center.x(), center.y() - arrow_size)
-                path.lineTo(center.x() - (arrow_size * 0.75), center.y() + arrow_size)
-                path.lineTo(center.x() + (arrow_size * 0.75), center.y() + arrow_size)
-            elif handle_name == "bottom":
-                path.moveTo(center.x(), center.y() + arrow_size)
-                path.lineTo(center.x() - (arrow_size * 0.75), center.y() - arrow_size)
-                path.lineTo(center.x() + (arrow_size * 0.75), center.y() - arrow_size)
+            if handle_name in {"left", "right", "top", "bottom"}:
+                nx, ny = payload.get("normal", (0.0, -1.0))
+                norm = max(1e-9, math.hypot(float(nx), float(ny)))
+                ux = float(nx) / norm
+                uy = float(ny) / norm
+                px = -uy
+                py = ux
+                tip_x = center.x() + (ux * arrow_size)
+                tip_y = center.y() + (uy * arrow_size)
+                base_x = center.x() - (ux * arrow_size)
+                base_y = center.y() - (uy * arrow_size)
+                half_w = arrow_size * 0.75
+                path.moveTo(tip_x, tip_y)
+                path.lineTo(base_x + (px * half_w), base_y + (py * half_w))
+                path.lineTo(base_x - (px * half_w), base_y - (py * half_w))
             elif handle_name == "rotate":
                 painter.setBrush(QtGui.QBrush(QtGui.QColor("#0f87e8")))
                 painter.drawEllipse(center, arrow_size * 0.7, arrow_size * 0.7)
@@ -4091,18 +3646,14 @@ class TiledImageView(
         ):
             if bool(self._raster_overlay_arrow_mode):
                 handle = self._hit_raster_overlay_arrow_handle(scene_pos)
-                if handle and self._start_raster_overlay_arrow_drag(
-                    handle, self._clamp_scene_point(scene_pos)
-                ):
+                if handle and self._start_raster_overlay_arrow_drag(handle, scene_pos):
                     event.accept()
                     return
             layer_id = self._selected_raster_overlay_layer_id()
             if (
                 not bool(self._raster_overlay_arrow_mode)
                 and layer_id
-                and self._start_raster_overlay_drag(
-                    layer_id, self._clamp_scene_point(scene_pos)
-                )
+                and self._start_raster_overlay_drag(layer_id, scene_pos)
             ):
                 event.accept()
                 return
@@ -4346,9 +3897,7 @@ class TiledImageView(
             and self._raster_overlay_arrow_layer_id is not None
             and (event.buttons() & QtCore.Qt.LeftButton)
         ):
-            if self._apply_raster_overlay_arrow_drag(
-                self._clamp_scene_point(scene_pos)
-            ):
+            if self._apply_raster_overlay_arrow_drag(scene_pos):
                 event.accept()
                 return
         if (
@@ -4356,7 +3905,7 @@ class TiledImageView(
             and self._raster_overlay_drag_layer_id is not None
             and (event.buttons() & QtCore.Qt.LeftButton)
         ):
-            if self._apply_raster_overlay_drag(self._clamp_scene_point(scene_pos)):
+            if self._apply_raster_overlay_drag(scene_pos):
                 event.accept()
                 return
         if self.drawing():
@@ -4744,3 +4293,31 @@ class TiledImageView(
         self.restoreCursor()
         self.setToolTip(self.tr("Image"))
         super().leaveEvent(event)
+
+    def closeEvent(self, event):
+        for timer in (
+            getattr(self, "_tile_result_timer", None),
+            getattr(self, "_visible_tiles_refresh_timer", None),
+        ):
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+        for scheduler in (
+            getattr(self, "_tile_scheduler", None),
+            getattr(self, "_label_tile_scheduler", None),
+        ):
+            if scheduler is not None:
+                try:
+                    scheduler.shutdown()
+                except Exception:
+                    pass
+        for runtime in list(self._raster_overlay_layers.values()):
+            scheduler = runtime.tile_scheduler
+            if scheduler is not None:
+                try:
+                    scheduler.shutdown()
+                except Exception:
+                    pass
+        super().closeEvent(event)

@@ -591,10 +591,10 @@ class ViewerLayerDockWidget(QtWidgets.QDockWidget):
         layer = self._layer_map.get(layer_id, {})
         supports_opacity = bool(layer.get("supports_opacity", False))
         supports_translate = bool(layer.get("supports_translate", False))
+        raw_opacity = layer.get("opacity")
+        opacity_val = 1.0 if raw_opacity is None else float(raw_opacity)
         with QtCore.QSignalBlocker(self.opacity_slider):
-            self.opacity_slider.setValue(
-                int(round(float(layer.get("opacity", 1.0) or 1.0) * 100.0))
-            )
+            self.opacity_slider.setValue(int(round(opacity_val * 100.0)))
         self._set_opacity_enabled(supports_opacity)
         self._set_reorder_enabled(bool(layer.get("supports_reorder", False)))
         self._set_translate_enabled(supports_translate)
@@ -778,13 +778,17 @@ class ViewerLayerDockWidget(QtWidgets.QDockWidget):
         if chosen is move_bottom_action:
             self.layerMoveToBottomRequested.emit(layer_id)
 
-    def set_layers(self, layers: list[dict]) -> None:
+    def set_layers(
+        self, layers: list[dict], *, selected_layer_id: str | None = None
+    ) -> None:
         self._layer_map = {
             str(layer.get("id") or ""): dict(layer or {})
             for layer in list(layers or [])
             if str(layer.get("id") or "")
         }
-        selected_layer_id = self._current_layer_id()
+        preferred_layer_id = (
+            str(selected_layer_id or "").strip() or self._current_layer_id()
+        )
         with QtCore.QSignalBlocker(self.layer_list):
             self.layer_list.clear()
             for layer in list(layers or []):
@@ -809,10 +813,10 @@ class ViewerLayerDockWidget(QtWidgets.QDockWidget):
                 else:
                     item.setFlags(flags & ~QtCore.Qt.ItemIsUserCheckable)
                 self.layer_list.addItem(item)
-            if selected_layer_id:
+            if preferred_layer_id:
                 for index in range(self.layer_list.count()):
                     item = self.layer_list.item(index)
-                    if str(item.data(QtCore.Qt.UserRole) or "") == selected_layer_id:
+                    if str(item.data(QtCore.Qt.UserRole) or "") == preferred_layer_id:
                         self.layer_list.setCurrentItem(item)
                         break
             if self.layer_list.currentItem() is None and self.layer_list.count() > 0:

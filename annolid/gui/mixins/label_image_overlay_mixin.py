@@ -16,6 +16,51 @@ class LabelImageOverlayMixin:
     def _postLabelImageStatus(self, message: str, timeout: int = 4000) -> None:
         post_window_status(self, message, timeout)
 
+    def _mark_label_overlay_dirty(self) -> None:
+        if hasattr(self, "setDirty"):
+            try:
+                self.setDirty()
+            except Exception:
+                pass
+
+    def _sync_label_overlay_other_data(self, large_view) -> dict:
+        if not isinstance(getattr(self, "otherData", None), dict):
+            self.otherData = {}
+        state = dict(large_view.label_overlay_state() or {})
+        existing = dict(self.otherData.get("label_image_overlay") or {})
+        raw_opacity = state.get("opacity")
+        if raw_opacity is None:
+            raw_opacity = existing.get("opacity")
+        opacity = 0.45 if raw_opacity is None else float(raw_opacity)
+        raw_page = state.get("page_index")
+        if raw_page is None:
+            raw_page = existing.get("page_index")
+        page_index = 0 if raw_page is None else int(raw_page)
+        record = {
+            **existing,
+            "source_path": str(
+                state.get("source_path") or existing.get("source_path") or ""
+            ),
+            "mapping_path": str(
+                state.get("mapping_path")
+                if state.get("mapping_path") is not None
+                else (existing.get("mapping_path") or "")
+            ),
+            "opacity": max(0.0, min(1.0, opacity)),
+            "visible": bool(state.get("visible", existing.get("visible", True))),
+            "selected_label": (
+                large_view.selected_label_value()
+                if hasattr(large_view, "selected_label_value")
+                else state.get("selected_label")
+            ),
+            "page_index": page_index,
+            "transform": dict(
+                state.get("transform") or existing.get("transform") or {}
+            ),
+        }
+        self.otherData["label_image_overlay"] = record
+        return record
+
     def currentLabelImageLayer(self) -> RasterLabelLayer | None:
         large_view = getattr(self, "large_image_view", None)
         if large_view is None or not hasattr(large_view, "label_overlay_state"):
@@ -99,7 +144,8 @@ class LabelImageOverlayMixin:
         record = dict(
             (getattr(self, "otherData", {}) or {}).get("label_image_overlay") or {}
         )
-        opacity = float(record.get("opacity", 0.45) or 0.45)
+        raw_opacity = record.get("opacity")
+        opacity = 0.45 if raw_opacity is None else float(raw_opacity)
         visible = bool(record.get("visible", True))
         selected_label = record.get("selected_label")
         transform = self._default_label_overlay_transform(backend)
@@ -121,17 +167,8 @@ class LabelImageOverlayMixin:
             transform=transform,
         )
         large_view.set_selected_label_value(selected_label)
-        if not isinstance(getattr(self, "otherData", None), dict):
-            self.otherData = {}
-        self.otherData["label_image_overlay"] = {
-            "source_path": str(filename),
-            "mapping_path": mapping_path,
-            "opacity": opacity,
-            "visible": visible,
-            "selected_label": selected_label,
-            "page_index": int(selected_page),
-            "transform": dict(transform),
-        }
+        self._sync_label_overlay_other_data(large_view)
+        self._mark_label_overlay_dirty()
         if hasattr(self, "_syncLargeImageDocument"):
             self._syncLargeImageDocument()
         self._postLabelImageStatus(
@@ -172,21 +209,8 @@ class LabelImageOverlayMixin:
             )
             return
         large_view.set_label_mapping(mapping, mapping_path=filename)
-        if not isinstance(getattr(self, "otherData", None), dict):
-            self.otherData = {}
-        record = dict(self.otherData.get("label_image_overlay") or {})
-        record["mapping_path"] = str(filename)
-        record["selected_label"] = large_view.selected_label_value()
-        record["opacity"] = float(record.get("opacity", 0.45) or 0.45)
-        record["visible"] = bool(record.get("visible", True))
-        record["source_path"] = str(record.get("source_path", "") or "")
-        record["page_index"] = int(
-            large_view.label_overlay_state().get("page_index", 0) or 0
-        )
-        record["transform"] = dict(
-            large_view.label_overlay_state().get("transform") or {}
-        )
-        self.otherData["label_image_overlay"] = record
+        self._sync_label_overlay_other_data(large_view)
+        self._mark_label_overlay_dirty()
         if hasattr(self, "_syncLargeImageDocument"):
             self._syncLargeImageDocument()
         self._postLabelImageStatus(
@@ -205,8 +229,9 @@ class LabelImageOverlayMixin:
                 self.tr("Load a label image overlay before changing its opacity."),
             )
             return
+        raw_cur_opacity = large_view.label_overlay_state().get("opacity")
         current = int(
-            round(float(large_view.label_overlay_state().get("opacity", 0.45)) * 100.0)
+            round((0.45 if raw_cur_opacity is None else float(raw_cur_opacity)) * 100.0)
         )
         value, ok = QtWidgets.QInputDialog.getInt(
             self,
@@ -221,21 +246,8 @@ class LabelImageOverlayMixin:
             return
         opacity = float(value) / 100.0
         large_view.set_label_layer_opacity(opacity)
-        if not isinstance(getattr(self, "otherData", None), dict):
-            self.otherData = {}
-        record = dict(self.otherData.get("label_image_overlay") or {})
-        record["opacity"] = opacity
-        record["visible"] = bool(record.get("visible", True))
-        record["selected_label"] = large_view.selected_label_value()
-        record["mapping_path"] = str(record.get("mapping_path", "") or "")
-        record["source_path"] = str(record.get("source_path", "") or "")
-        record["page_index"] = int(
-            large_view.label_overlay_state().get("page_index", 0) or 0
-        )
-        record["transform"] = dict(
-            large_view.label_overlay_state().get("transform") or {}
-        )
-        self.otherData["label_image_overlay"] = record
+        self._sync_label_overlay_other_data(large_view)
+        self._mark_label_overlay_dirty()
         if hasattr(self, "_syncLargeImageDocument"):
             self._syncLargeImageDocument()
         self._postLabelImageStatus(
@@ -251,19 +263,15 @@ class LabelImageOverlayMixin:
         ):
             return False
         visible_flag = bool(visible)
+        previous_visible = (
+            bool(large_view.label_layer_visible())
+            if hasattr(large_view, "label_layer_visible")
+            else None
+        )
         large_view.set_label_layer_visible(visible_flag)
-        if not isinstance(getattr(self, "otherData", None), dict):
-            self.otherData = {}
-        record = dict(self.otherData.get("label_image_overlay") or {})
-        state = dict(large_view.label_overlay_state() or {})
-        record["visible"] = visible_flag
-        record["selected_label"] = large_view.selected_label_value()
-        record["opacity"] = float(state.get("opacity", 0.45) or 0.45)
-        record["mapping_path"] = str(state.get("mapping_path", "") or "")
-        record["source_path"] = str(state.get("source_path", "") or "")
-        record["page_index"] = int(state.get("page_index", 0) or 0)
-        record["transform"] = dict(state.get("transform") or {})
-        self.otherData["label_image_overlay"] = record
+        self._sync_label_overlay_other_data(large_view)
+        if previous_visible != visible_flag:
+            self._mark_label_overlay_dirty()
         self._syncLabelImageOverlayActionState()
         if hasattr(self, "_syncLargeImageDocument"):
             self._syncLargeImageDocument()
@@ -279,10 +287,17 @@ class LabelImageOverlayMixin:
 
     def clearLabelImageOverlay(self, _value: bool = False) -> None:
         large_view = getattr(self, "large_image_view", None)
+        had_overlay = (
+            large_view is not None
+            and getattr(large_view, "label_layer_backend", lambda: None)() is not None
+        )
         if large_view is not None:
             large_view.clear_label_layer()
         if isinstance(getattr(self, "otherData", None), dict):
-            self.otherData.pop("label_image_overlay", None)
+            removed = self.otherData.pop("label_image_overlay", None)
+            had_overlay = had_overlay or (removed is not None)
+        if had_overlay:
+            self._mark_label_overlay_dirty()
         if hasattr(self, "_syncLargeImageDocument"):
             self._syncLargeImageDocument()
         self._postLabelImageStatus(self.tr("Cleared label image overlay"))
@@ -341,9 +356,10 @@ class LabelImageOverlayMixin:
                 mapping = load_label_mapping_csv(mapping_path)
             except Exception:
                 mapping = {}
+        raw_opacity = record.get("opacity")
         large_view.set_label_layer(
             backend,
-            opacity=float(record.get("opacity", 0.45) or 0.45),
+            opacity=0.45 if raw_opacity is None else float(raw_opacity),
             mapping=mapping,
             source_path=str(path),
             mapping_path=mapping_path,

@@ -41,7 +41,10 @@ def optimized_large_image_cache_path(source_path: str | Path) -> Path:
 
 
 def resolve_fresh_optimized_large_image_path(source_path: str | Path) -> Path | None:
-    cache_path = optimized_large_image_cache_path(source_path)
+    try:
+        cache_path = optimized_large_image_cache_path(source_path)
+    except OSError:
+        return None
     return cache_path if cache_path.exists() else None
 
 
@@ -137,8 +140,9 @@ def format_large_image_cache_size(size_bytes: int) -> str:
 
 def pyvips_optimization_available() -> tuple[bool, str | None]:
     try:
-        import pyvips  # noqa: F401
+        from .vips_backend import import_pyvips
 
+        import_pyvips()
         return True, None
     except Exception as exc:
         return False, str(exc)
@@ -153,7 +157,9 @@ def optimize_large_tiff_for_viewing(
     max_cache_entries: int = DEFAULT_LARGE_IMAGE_CACHE_MAX_ENTRIES,
     max_cache_size_bytes: int = DEFAULT_LARGE_IMAGE_CACHE_MAX_SIZE_BYTES,
 ) -> Path:
-    import pyvips
+    from .vips_backend import import_pyvips
+
+    pyvips = import_pyvips()
 
     source = Path(source_path).expanduser().resolve()
     target = (
@@ -167,6 +173,9 @@ def optimize_large_tiff_for_viewing(
     import tempfile
 
     image = pyvips.Image.new_from_file(str(source), access="sequential")
+    image_format = str(getattr(image, "format", "uchar") or "uchar").lower()
+    image_bands = int(getattr(image, "bands", 3) or 3)
+    use_jpeg = image_format == "uchar" and image_bands in {1, 3}
     tmp_fd, tmp_name = tempfile.mkstemp(
         prefix=f".{target.name}.",
         suffix=".tmp.tif",
@@ -175,18 +184,19 @@ def optimize_large_tiff_for_viewing(
     os.close(tmp_fd)
     tmp_path = Path(tmp_name)
     try:
-        image.tiffsave(
-            str(tmp_path),
-            tile=True,
-            pyramid=True,
-            subifd=True,
-            bigtiff=True,
-            tile_width=max(128, int(tile_size)),
-            tile_height=max(128, int(tile_size)),
-            compression="jpeg",
-            Q=max(1, min(100, int(jpeg_quality))),
-            properties=True,
-        )
+        save_kwargs: dict[str, object] = {
+            "tile": True,
+            "pyramid": True,
+            "subifd": True,
+            "bigtiff": True,
+            "tile_width": max(128, int(tile_size)),
+            "tile_height": max(128, int(tile_size)),
+            "compression": "jpeg" if use_jpeg else "deflate",
+            "properties": True,
+        }
+        if use_jpeg:
+            save_kwargs["Q"] = max(1, min(100, int(jpeg_quality)))
+        image.tiffsave(str(tmp_path), **save_kwargs)
         os.replace(str(tmp_path), str(target))
     except Exception:
         try:

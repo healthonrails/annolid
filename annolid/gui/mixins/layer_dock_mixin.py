@@ -112,6 +112,8 @@ class LayerDockMixin:
         for layer in list(getattr(self, "viewerLayerModels", lambda: [])() or []):
             details = []
             page_index = 0
+            source_path = ""
+            rotation_deg = 0.0
             is_base_raster = (
                 isinstance(layer, RasterImageLayer) and str(layer.id) == "raster_image"
             )
@@ -129,19 +131,23 @@ class LayerDockMixin:
                 or is_raster_overlay
             )
             if isinstance(layer, RasterImageLayer):
-                source_path = ""
                 page_index = int(layer.backend_page_index)
-                rotation_deg = 0.0
+                rotation_deg = float(
+                    getattr(getattr(layer, "transform", None), "rotation_deg", 0.0)
+                    or 0.0
+                )
                 for record in list(
                     getattr(self, "_raster_layer_records", lambda: [])() or []
                 ):
                     if str((record or {}).get("id") or "") != str(layer.id):
                         continue
                     source_path = self._rasterOverlaySettingsPath(record)
-                    page_index = int(
-                        (record or {}).get("page_index", page_index) or page_index
-                    )
-                    rotation_deg = float((record or {}).get("rotation_deg", 0.0) or 0.0)
+                    raw_page = (record or {}).get("page_index")
+                    if raw_page is not None:
+                        page_index = int(raw_page)
+                    raw_rot = (record or {}).get("rotation_deg")
+                    if raw_rot is not None:
+                        rotation_deg = float(raw_rot)
                     break
                 if str(layer.id) == "raster_image":
                     details.append("Base raster image")
@@ -221,7 +227,7 @@ class LayerDockMixin:
     def _refreshViewerLayerDock(self) -> None:
         dock = self._ensureViewerLayerDock()
         entries = self._viewerLayerEntries()
-        dock.set_layers(entries)
+        dock.set_layers(entries, selected_layer_id=self.selectedViewerLayerId())
         dock.setVisible(bool(entries))
 
     def selectedViewerLayerId(self) -> str | None:
@@ -314,18 +320,27 @@ class LayerDockMixin:
         ):
             return False
         large_view.set_label_layer_opacity(float(opacity))
-        if not isinstance(getattr(self, "otherData", None), dict):
-            self.otherData = {}
-        state = dict(large_view.label_overlay_state() or {})
-        record = dict(self.otherData.get("label_image_overlay") or {})
-        record["opacity"] = float(state.get("opacity", opacity) or opacity)
-        record["visible"] = bool(state.get("visible", True))
-        record["selected_label"] = state.get("selected_label")
-        record["mapping_path"] = str(state.get("mapping_path", "") or "")
-        record["source_path"] = str(state.get("source_path", "") or "")
-        record["page_index"] = int(state.get("page_index", 0) or 0)
-        record["transform"] = dict(state.get("transform") or {})
-        self.otherData["label_image_overlay"] = record
+        if hasattr(self, "_sync_label_overlay_other_data"):
+            self._sync_label_overlay_other_data(large_view)
+        else:
+            if not isinstance(getattr(self, "otherData", None), dict):
+                self.otherData = {}
+            state = dict(large_view.label_overlay_state() or {})
+            record = dict(self.otherData.get("label_image_overlay") or {})
+            raw_opacity = state.get("opacity")
+            record["opacity"] = (
+                float(opacity) if raw_opacity is None else float(raw_opacity)
+            )
+            record["visible"] = bool(state.get("visible", True))
+            record["selected_label"] = state.get("selected_label")
+            record["mapping_path"] = str(state.get("mapping_path", "") or "")
+            record["source_path"] = str(state.get("source_path", "") or "")
+            raw_page = state.get("page_index")
+            record["page_index"] = 0 if raw_page is None else int(raw_page)
+            record["transform"] = dict(state.get("transform") or {})
+            self.otherData["label_image_overlay"] = record
+        if hasattr(self, "setDirty"):
+            self.setDirty()
         if hasattr(self, "_syncLargeImageDocument"):
             self._syncLargeImageDocument()
         return True
@@ -374,7 +389,7 @@ class LayerDockMixin:
         ):
             changed = bool(
                 self.setRasterImageLayerTransform(
-                    layer_id, tx=0.0, ty=0.0, sx=1.0, sy=1.0
+                    layer_id, tx=0.0, ty=0.0, sx=1.0, sy=1.0, rotation_deg=0.0
                 )
             )
         if changed:

@@ -13,6 +13,13 @@ from annolid.utils.annotation_compat import utils
 from annolid.infrastructure import AnnotationStoreError, load_labelme_json
 from annolid.infrastructure.persistence import atomic_write_json
 
+_LARGE_TIFF_SUFFIXES = (".tif", ".tiff", ".ome.tif", ".ome.tiff", ".btf", ".tf8")
+
+
+def _is_large_tiff_path(path: str) -> bool:
+    lowered = str(path or "").lower()
+    return lowered.endswith(_LARGE_TIFF_SUFFIXES)
+
 
 @contextlib.contextmanager
 def _allow_large_pil_images():
@@ -108,9 +115,11 @@ class LabelFile(object):
             ):
                 # relative path from label file to relative path from cwd
                 resolved_image_path = osp.join(osp.dirname(filename), data["imagePath"])
-                if osp.exists(resolved_image_path):
+                if osp.exists(resolved_image_path) and not _is_large_tiff_path(
+                    resolved_image_path
+                ):
                     imageData = self.load_image_file(resolved_image_path)
-                else:
+                elif not osp.exists(resolved_image_path):
                     logger.warning(
                         "Referenced image file not found for %s: %s",
                         filename,

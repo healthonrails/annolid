@@ -44,6 +44,7 @@ class TileRequestScheduler:
         self._load_tile = load_tile
         self._async_load = bool(async_load)
         self._generation = 0
+        self._reset_generation = 0
         self._pending: dict[K, tuple[int, Future[T]]] = {}
         self._completed: dict[K, tuple[int, T]] = {}
         self._lock = threading.Lock()
@@ -58,17 +59,19 @@ class TileRequestScheduler:
         )
 
     def reset(self) -> None:
-        self._generation += 1
         with self._lock:
+            self._generation += 1
+            self._reset_generation = self._generation
             for _key, (_generation, future) in list(self._pending.items()):
                 future.cancel()
             self._pending.clear()
             self._completed.clear()
-        self._stats = TileSchedulerStats()
+            self._stats = TileSchedulerStats()
 
     def stats(self) -> TileSchedulerStats:
-        stats = TileSchedulerStats(**self._stats.__dict__)
-        stats.outstanding_requests = len(self._pending)
+        with self._lock:
+            stats = TileSchedulerStats(**self._stats.__dict__)
+            stats.outstanding_requests = len(self._pending)
         stats.cache_misses = max(
             0,
             int(stats.visible_requests)
@@ -78,8 +81,9 @@ class TileRequestScheduler:
         return stats
 
     def begin_generation(self) -> int:
-        self._generation += 1
-        return self._generation
+        with self._lock:
+            self._generation += 1
+            return self._generation
 
     def schedule(
         self,
@@ -114,20 +118,31 @@ class TileRequestScheduler:
 
     def take_completed(self) -> dict[K, T]:
         ready: dict[K, T] = {}
-        current_generation = self._generation
         with self._lock:
+            current_generation = self._generation
+            reset_generation = self._reset_generation
             items = list(self._completed.items())
             self._completed.clear()
+        stale_count = 0
         for key, (generation, tile) in items:
+            if generation < reset_generation:
+                stale_count += 1
+                continue
             self._cache_put(key, tile)
             if generation == current_generation:
                 ready[key] = tile
             else:
-                self._stats.stale_skips += 1
+                stale_count += 1
+        if stale_count:
+            with self._lock:
+                self._stats.stale_skips += stale_count
         return ready
 
     def shutdown(self) -> None:
-        executor = self._executor
+        self.reset()
+        with self._lock:
+            executor = self._executor
+            self._executor = None
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)
 
@@ -144,44 +159,68 @@ class TileRequestScheduler:
         self, key: K, *, generation: int, prefetch: bool, force_sync: bool
     ) -> T | None:
         cached = self._cache_get(key)
-        if prefetch:
-            self._stats.prefetch_requests += 1
-        else:
-            self._stats.visible_requests += 1
-        if cached is not None:
-            self._stats.cache_hits += 1
-            return cached
         with self._lock:
-            if key in self._pending:
+            if prefetch:
+                self._stats.prefetch_requests += 1
+            else:
+                self._stats.visible_requests += 1
+            if cached is not None:
+                self._stats.cache_hits += 1
+                return cached
+            pending_entry = self._pending.get(key)
+            if pending_entry is not None:
+                # Keep an in-flight tile eligible for the latest viewport generation
+                # so panning doesn't drop a tile that is still visible when it completes.
+                self._pending[key] = (generation, pending_entry[1])
                 return None
         if not self._async_load or force_sync or self._executor is None:
-            self._stats.loads_started += 1
+            with self._lock:
+                self._stats.loads_started += 1
             tile = self._load_tile(key)
+            with self._lock:
+                self._stats.loads_completed += 1
+                if generation < self._reset_generation:
+                    self._stats.stale_skips += 1
+                    return None
+                is_current = generation == self._generation
             self._cache_put(key, tile)
-            self._stats.loads_completed += 1
-            if generation != self._generation:
-                self._stats.stale_skips += 1
+            if not is_current:
+                with self._lock:
+                    self._stats.stale_skips += 1
                 return None
             return tile
-        self._stats.loads_started += 1
-        future = self._executor.submit(self._load_tile, key)
         with self._lock:
+            if self._executor is None:
+                return None
+            self._stats.loads_started += 1
+            future = self._executor.submit(self._load_tile, key)
             self._pending[key] = (generation, future)
 
         def _on_done(
             done: Future[T], *, tile_key: K = key, tile_generation: int = generation
         ) -> None:
             with self._lock:
-                self._pending.pop(tile_key, None)
+                pending = self._pending.get(tile_key)
+                if pending is not None and pending[1] is done:
+                    effective_generation = pending[0]
+                    self._pending.pop(tile_key, None)
+                else:
+                    effective_generation = tile_generation
+                if effective_generation < self._reset_generation:
+                    self._stats.stale_skips += 1
+                    return
             if done.cancelled():
                 return
             try:
                 tile = done.result()
             except Exception:
                 return
-            self._stats.loads_completed += 1
             with self._lock:
-                self._completed[tile_key] = (tile_generation, tile)
+                if effective_generation < self._reset_generation:
+                    self._stats.stale_skips += 1
+                    return
+                self._stats.loads_completed += 1
+                self._completed[tile_key] = (effective_generation, tile)
 
         future.add_done_callback(_on_done)
         return None

@@ -52,15 +52,24 @@ class OpenSlideBackend(LargeImageBackend):
         resolved = Path(path) if path is not None else self.path
         if resolved is None:
             return None
-        slide = self._opened_slide() if path is None else self.open(resolved)._slide
-        if slide is None:
-            return None
-        return LargeImageMetadata(
-            backend_name=self.name,
-            width=int(slide.dimensions[0]),
-            height=int(slide.dimensions[1]),
-            levels=int(slide.level_count),
-        )
+        temporary = None
+        if path is None:
+            slide = self._opened_slide()
+        else:
+            temporary = self.open(resolved)
+            slide = temporary._slide
+        try:
+            if slide is None:
+                return None
+            return LargeImageMetadata(
+                backend_name=self.name,
+                width=int(slide.dimensions[0]),
+                height=int(slide.dimensions[1]),
+                levels=int(slide.level_count),
+            )
+        finally:
+            if temporary is not None:
+                temporary.close()
 
     def get_level_count(self) -> int:
         slide = self._opened_slide()
@@ -71,9 +80,33 @@ class OpenSlideBackend(LargeImageBackend):
         dims = slide.level_dimensions[int(level)]
         return int(dims[0]), int(dims[1])
 
+    def _level_to_level0_origin(
+        self, slide, x: int, y: int, level: int
+    ) -> tuple[int, int]:
+        if level == 0:
+            return int(x), int(y)
+        downsamples = getattr(slide, "level_downsamples", None)
+        if downsamples is not None and 0 <= level < len(downsamples):
+            factor = float(downsamples[level])
+            return int(round(float(x) * factor)), int(round(float(y) * factor))
+        base_w, base_h = slide.level_dimensions[0]
+        lvl_w, lvl_h = slide.level_dimensions[level]
+        scale_x = float(base_w) / max(1.0, float(lvl_w))
+        scale_y = float(base_h) / max(1.0, float(lvl_h))
+        return int(round(float(x) * scale_x)), int(round(float(y) * scale_y))
+
     def read_region(self, x: int, y: int, w: int, h: int, level: int = 0):
         slide = self._opened_slide()
-        region = slide.read_region((int(x), int(y)), int(level), (int(w), int(h)))
+        lvl = int(level)
+        lvl_w, lvl_h = self.get_level_shape(lvl)
+        x0 = max(0, int(x))
+        y0 = max(0, int(y))
+        width = max(0, min(int(w), lvl_w - x0))
+        height = max(0, min(int(h), lvl_h - y0))
+        if width <= 0 or height <= 0:
+            return np.zeros((0, 0, 4), dtype=np.uint8)
+        loc_x, loc_y = self._level_to_level0_origin(slide, x0, y0, lvl)
+        region = slide.read_region((loc_x, loc_y), lvl, (width, height))
         return np.asarray(region.convert("RGBA"))
 
     def get_thumbnail(self, max_size: int = 2048):
@@ -84,8 +117,11 @@ class OpenSlideBackend(LargeImageBackend):
     def load(self, path: str | Path | None = None) -> LargeImageLoadResult:
         if path is not None:
             opened = self.open(Path(path))
-            metadata = opened.probe()
-            thumbnail = opened.get_thumbnail()
+            try:
+                metadata = opened.probe()
+                thumbnail = opened.get_thumbnail()
+            finally:
+                opened.close()
         else:
             metadata = self.probe()
             thumbnail = self.get_thumbnail()
@@ -93,6 +129,17 @@ class OpenSlideBackend(LargeImageBackend):
             qimage=array_to_qimage(np.asarray(thumbnail)),
             metadata=metadata,
         )
+
+    def close(self) -> None:
+        slide = self._slide
+        self._slide = None
+        if slide is not None:
+            close_fn = getattr(slide, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     def capabilities(self) -> LargeImageBackendCapabilities:
         slide = self._opened_slide() if self.path is not None else None

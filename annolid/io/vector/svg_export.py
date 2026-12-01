@@ -10,6 +10,7 @@ from annolid.gui.overlay import (
     overlay_transform_to_dict,
     vector_shape_to_dict,
 )
+from annolid.utils.atomic_io import atomic_write_text
 
 
 def _shape_points_attribute(shape: VectorShape) -> str:
@@ -44,7 +45,7 @@ def export_overlay_document_json(document: OverlayDocument, path: str | Path) ->
             for shape in document.shapes
         ],
     }
-    resolved.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    atomic_write_text(resolved, json.dumps(payload, indent=2))
     return resolved
 
 
@@ -58,6 +59,8 @@ def export_overlay_document_labelme(
             shape_type = "polygon"
         elif shape.kind == "point":
             shape_type = "point"
+        elif shape.kind == "polyline" and len(shape.points) > 2:
+            shape_type = "linestrip"
         else:
             shape_type = "line"
         other_data = {}
@@ -104,7 +107,7 @@ def export_overlay_document_labelme(
             }
         },
     }
-    resolved.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    atomic_write_text(resolved, json.dumps(payload, indent=2))
     return resolved
 
 
@@ -161,5 +164,6 @@ def export_overlay_document_svg(document: OverlayDocument, path: str | Path) -> 
             attrs["points"] = _shape_points_attribute(shape)
             attrs.setdefault("fill", "none")
             ET.SubElement(group, "polyline", attrs)
-    ET.ElementTree(svg).write(resolved, encoding="utf-8", xml_declaration=True)
+    svg_text = ET.tostring(svg, encoding="unicode", xml_declaration=True)
+    atomic_write_text(resolved, svg_text)
     return resolved

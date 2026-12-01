@@ -99,68 +99,7 @@ def _extract_pdf_text_labels(path: Path) -> list[dict[str, object]]:
         if document.page_count < 1:
             return []
         page = document.load_page(0)
-        items: list[dict[str, object]] = []
-        # Prefer line/span extraction because Illustrator/PDF labels often split
-        # poorly in "words" mode (single-character fragments).
-        text_dict = page.get_text("dict")
-        blocks = (
-            list(text_dict.get("blocks") or []) if isinstance(text_dict, dict) else []
-        )
-        for block in blocks:
-            if not isinstance(block, dict):
-                continue
-            if int(block.get("type", 0) or 0) != 0:
-                continue
-            for line in list(block.get("lines") or []):
-                spans = list((line or {}).get("spans") or [])
-                if not spans:
-                    continue
-                parts = []
-                x0 = y0 = x1 = y1 = None
-                for span in spans:
-                    text = str((span or {}).get("text") or "").strip()
-                    if not text:
-                        continue
-                    parts.append(text)
-                    bbox = list((span or {}).get("bbox") or [])
-                    if len(bbox) >= 4:
-                        sx0, sy0, sx1, sy1 = map(float, bbox[:4])
-                        x0 = sx0 if x0 is None else min(x0, sx0)
-                        y0 = sy0 if y0 is None else min(y0, sy0)
-                        x1 = sx1 if x1 is None else max(x1, sx1)
-                        y1 = sy1 if y1 is None else max(y1, sy1)
-                merged = " ".join(part for part in parts if part).strip()
-                if not merged or x0 is None or y0 is None or x1 is None or y1 is None:
-                    continue
-                items.append(
-                    {
-                        "text": merged,
-                        "center": ((x0 + x1) / 2.0, (y0 + y1) / 2.0),
-                        "bbox": (x0, y0, x1, y1),
-                    }
-                )
-        if items:
-            return items
-
-        items: list[dict[str, object]] = []
-        for word in page.get_text("words"):
-            if len(word) < 5:
-                continue
-            x0, y0, x1, y1, text = word[:5]
-            text = str(text or "").strip()
-            if not text:
-                continue
-            items.append(
-                {
-                    "text": text,
-                    "center": (
-                        (float(x0) + float(x1)) / 2.0,
-                        (float(y0) + float(y1)) / 2.0,
-                    ),
-                    "bbox": (float(x0), float(y0), float(x1), float(y1)),
-                }
-            )
-        return items
+        return _extract_pdf_text_labels_from_page(page)
     finally:
         document.close()
 
@@ -198,6 +137,20 @@ def _extract_pdf_page_box(path: Path) -> tuple[float, float, float, float] | Non
         document.close()
 
 
+def _extract_pdf_art_box_from_page(
+    page,
+) -> tuple[float, float, float, float] | None:
+    rect = getattr(page, "artbox", None) or None
+    if rect is None:
+        return None
+    return (
+        float(rect.x0),
+        float(rect.y0),
+        float(rect.x1),
+        float(rect.y1),
+    )
+
+
 def _extract_pdf_art_box(path: Path) -> tuple[float, float, float, float] | None:
     signature = _path_signature(path)
     cache_key = str(path.expanduser())
@@ -218,18 +171,7 @@ def _extract_pdf_art_box(path: Path) -> tuple[float, float, float, float] | None
         if document.page_count < 1:
             return None
         page = document.load_page(0)
-        rect = getattr(page, "artbox", None)
-        if rect is None:
-            return None
-        rect = rect or None
-        if rect is None:
-            return None
-        return (
-            float(rect.x0),
-            float(rect.y0),
-            float(rect.x1),
-            float(rect.y1),
-        )
+        return _extract_pdf_art_box_from_page(page)
     finally:
         document.close()
 
@@ -335,6 +277,7 @@ def _pdf_like_to_svg_and_labels_with_pymupdf(
             if rect is not None
             else None
         )
+        art_box = _extract_pdf_art_box_from_page(page)
         signature = _path_signature(path)
         if signature is not None:
             _PDF_LIKE_CACHE[str(path.expanduser())] = (
@@ -342,7 +285,7 @@ def _pdf_like_to_svg_and_labels_with_pymupdf(
                 svg_text,
                 list(text_items),
                 page_box,
-                _extract_pdf_art_box(path),
+                art_box,
             )
         return svg_text, text_items, page_box
     finally:

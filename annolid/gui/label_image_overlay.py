@@ -118,8 +118,10 @@ def colorize_label_image(
     selected_label: int | None = None,
 ) -> np.ndarray:
     arr = np.asarray(labels)
-    if arr.ndim > 2:
-        arr = np.squeeze(arr)
+    while arr.ndim > 2 and arr.shape[-1] == 1:
+        arr = arr[..., 0]
+    while arr.ndim > 2 and arr.shape[0] == 1:
+        arr = arr[0]
     if arr.ndim != 2:
         raise ValueError(f"Expected a 2D label image, got shape {arr.shape}")
     label_values = arr.astype(np.int64, copy=False)

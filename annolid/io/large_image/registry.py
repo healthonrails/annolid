@@ -85,6 +85,9 @@ class QtImageBackend(LargeImageBackend):
         self.path = Path(path) if path is not None else None
 
     def can_handle(self, path: Path) -> bool:
+        reader = QtGui.QImageReader(str(path))
+        if reader.canRead():
+            return True
         qimage = QtGui.QImage(str(path))
         return not qimage.isNull()
 
@@ -95,6 +98,14 @@ class QtImageBackend(LargeImageBackend):
         resolved = Path(path) if path is not None else self.path
         if resolved is None:
             return None
+        reader = QtGui.QImageReader(str(resolved))
+        size = reader.size()
+        if size.isValid() and size.width() > 0 and size.height() > 0:
+            return LargeImageMetadata(
+                backend_name=self.name,
+                width=int(size.width()),
+                height=int(size.height()),
+            )
         qimage = QtGui.QImage(str(resolved))
         if qimage.isNull():
             return None
@@ -177,7 +188,16 @@ class PillowImageBackend(LargeImageBackend):
         resolved = Path(path) if path is not None else self.path
         if resolved is None:
             return None
-        return load_with_pillow(resolved).metadata
+        from PIL import Image
+
+        with Image.open(resolved) as image:
+            return LargeImageMetadata(
+                backend_name=self.name,
+                width=int(image.width),
+                height=int(image.height),
+                channels=len(image.getbands()),
+                dtype="uint8",
+            )
 
     def get_level_count(self) -> int:
         return 1
@@ -261,6 +281,7 @@ def sniff_large_image(path: str | Path) -> dict[str, object]:
         info["channels"] = probe.channels
         info["dtype"] = probe.dtype
         info["levels"] = probe.levels
+        info["page_count"] = probe.page_count
         info["is_ome"] = probe.is_ome
         info["is_pyramidal"] = (probe.levels or 1) > 1
         info["huge_2d"] = max(probe.width, probe.height) >= 8192
@@ -303,23 +324,32 @@ def _probe_large_tiff_with_available_backend(
         try:
             if not backend.can_handle(path):
                 continue
-            return backend.open(path).probe()
+            opened = backend.open(path)
+            try:
+                return opened.probe()
+            finally:
+                opened.close()
         except Exception:
             continue
     return None
 
 
-def open_large_image(path: str | Path) -> LargeImageBackend:
-    resolved = Path(path)
-    info = sniff_large_image(resolved)
+def _open_large_image_with_info(
+    resolved: Path, info: dict[str, object]
+) -> LargeImageBackend:
     support = dict(info.get("backend_support") or {})
     candidates: list[LargeImageBackend] = []
-    if bool(info.get("openslide_compatible")) and bool(
-        support.get("openslide", {}).get("usable")
+    has_multiple_pages = int(info.get("page_count") or 1) > 1
+    if (
+        not has_multiple_pages
+        and bool(info.get("openslide_compatible"))
+        and bool(support.get("openslide", {}).get("usable"))
     ):
         candidates.append(OpenSlideBackend())
-    if (bool(info.get("is_pyramidal")) or bool(info.get("huge_2d"))) and bool(
-        support.get("pyvips", {}).get("usable")
+    if (
+        not has_multiple_pages
+        and (bool(info.get("is_pyramidal")) or bool(info.get("huge_2d")))
+        and bool(support.get("pyvips", {}).get("usable"))
     ):
         candidates.append(VipsBackend())
     if bool(support.get("tifffile", {}).get("usable")):
@@ -333,6 +363,12 @@ def open_large_image(path: str | Path) -> LargeImageBackend:
         except Exception:
             continue
     return PillowImageBackend().open(resolved)
+
+
+def open_large_image(path: str | Path) -> LargeImageBackend:
+    resolved = Path(path)
+    info = sniff_large_image(resolved)
+    return _open_large_image_with_info(resolved, info)
 
 
 def _ordered_backends_for_path(path: Path) -> list[LargeImageBackend]:
@@ -349,9 +385,12 @@ def _ordered_backends_for_path(path: Path) -> list[LargeImageBackend]:
 def load_image_with_backends(path: str | Path) -> LargeImageLoadResult:
     resolved = Path(path)
     if is_large_tiff_path(resolved):
-        backend = open_large_image(resolved)
-        result = backend.load()
         info = sniff_large_image(resolved)
+        backend = _open_large_image_with_info(resolved, info)
+        try:
+            result = backend.load()
+        finally:
+            backend.close()
         if result.metadata is not None:
             metadata = replace(
                 result.metadata,
@@ -374,7 +413,11 @@ def load_image_with_backends(path: str | Path) -> LargeImageLoadResult:
         if not backend.can_handle(resolved):
             continue
         try:
-            return backend.open(resolved).load()
+            opened = backend.open(resolved)
+            try:
+                return opened.load()
+            finally:
+                opened.close()
         except Exception:
             continue
     return load_with_pillow(resolved)
@@ -404,7 +447,11 @@ def probe_large_image(path: str | Path):
         if not backend.can_handle(resolved):
             continue
         try:
-            return backend.open(resolved).probe()
+            opened = backend.open(resolved)
+            try:
+                return opened.probe()
+            finally:
+                opened.close()
         except Exception:
             continue
     return None

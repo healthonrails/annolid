@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import logging
 import threading
 from pathlib import Path
@@ -14,9 +15,11 @@ from .base import (
     LargeImageLoadResult,
     LargeImageMetadata,
 )
-from .common import array_to_qimage, is_large_tiff_path
+from .common import array_to_qimage, is_large_tiff_path, normalize_array_to_uint8
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_CACHED_PAGES = 8
 
 
 def _extract_physical_pixel_metadata(
@@ -69,14 +72,22 @@ def _normalize_tiff_array_axes(arr: np.ndarray, axes: str = "") -> np.ndarray:
 class TiffFileBackend(LargeImageBackend):
     name = "tifffile"
 
-    def __init__(self, path: str | Path | None = None):
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        max_cached_pages: int = DEFAULT_MAX_CACHED_PAGES,
+    ):
         self.path = Path(path) if path is not None else None
         self._metadata_cache: Optional[LargeImageMetadata] = None
         self._level_shapes_cache: dict[int, tuple[int, int]] = {}
+        self._page_shapes_cache: dict[int, tuple[int, int]] = {}
         self._level_memmap_cache: dict[int, np.ndarray] = {}
+        self._raw_level_memmap_cache: dict[int, np.ndarray] = {}
         self._level_array_cache: dict[int, np.ndarray] = {}
         self._active_page_index: int = 0
-        self._page_array_cache: dict[int, np.ndarray] = {}
+        self._max_cached_pages: int = max(1, int(max_cached_pages))
+        self._page_array_cache: OrderedDict[int, np.ndarray] = OrderedDict()
         self._cache_lock = threading.RLock()
         self._memmap_failure_logged_levels: set[int] = set()
 
@@ -178,11 +189,13 @@ class TiffFileBackend(LargeImageBackend):
         normalized_page = max(0, int(page_index))
         with self._cache_lock:
             cached = self._page_array_cache.get(normalized_page)
-        if cached is not None:
-            return cached
+            if cached is not None:
+                self._page_array_cache.move_to_end(normalized_page)
+                return cached
         import tifffile
 
         path = self._require_path()
+        page_axes = ""
         with tifffile.TiffFile(path) as tif:
             series_list = list(getattr(tif, "series", []) or [])
             series = series_list[0] if series_list else None
@@ -191,32 +204,67 @@ class TiffFileBackend(LargeImageBackend):
                 if series is not None
                 else None
             )
+            series_axes = (
+                self._series_axes(series, level=0) if series is not None else ""
+            )
             if len(tif.pages) <= 1 and stack_axis is not None:
+                axis_index = int(stack_axis[0])
                 arr = self._series_page_array_from_stack(
-                    series, normalized_page, axis_index=stack_axis[0]
+                    series, normalized_page, axis_index=axis_index
                 )
+                if series_axes and 0 <= axis_index < len(series_axes):
+                    page_axes = series_axes[:axis_index] + series_axes[axis_index + 1 :]
+                else:
+                    page_axes = series_axes
             else:
                 page = tif.pages[normalized_page]
+                page_axes = str(getattr(page, "axes", "") or "")
                 try:
                     arr = np.asarray(page.asarray())
                 except Exception as exc:
                     if not _is_missing_codec_error(exc):
                         raise
                     arr = self._page_array_with_pillow(normalized_page)
-        arr = _normalize_tiff_array_axes(
-            arr,
-            self._series_axes(series, level=0) if series is not None else "",
-        )
+        arr = _normalize_tiff_array_axes(arr, page_axes)
         with self._cache_lock:
             self._page_array_cache[normalized_page] = arr
+            self._page_array_cache.move_to_end(normalized_page)
+            while len(self._page_array_cache) > self._max_cached_pages:
+                self._page_array_cache.popitem(last=False)
+        return arr
+
+    def _raw_memmap_level_array(self, level: int = 0) -> np.ndarray | None:
+        with self._cache_lock:
+            cached = self._raw_level_memmap_cache.get(level)
+            if cached is not None:
+                return cached
+        path = self._require_path()
+        try:
+            arr = np.asarray(__import__("tifffile").memmap(path, series=0, level=level))
+        except Exception as exc:
+            with self._cache_lock:
+                first_failure = level not in self._memmap_failure_logged_levels
+                if first_failure:
+                    self._memmap_failure_logged_levels.add(level)
+            if first_failure:
+                logger.info(
+                    "Large TIFF tifffile memmap unavailable path=%s level=%d reason=%s",
+                    str(path),
+                    int(level),
+                    str(exc),
+                )
+            return None
+        with self._cache_lock:
+            self._raw_level_memmap_cache[level] = arr
         return arr
 
     def _series_page_array_from_stack(
         self, series: Any, page_index: int, *, axis_index: int
     ) -> np.ndarray:
-        arr = self._memmap_level_array(level=0)
+        arr = self._raw_memmap_level_array(level=0)
         if arr is None:
-            arr = self._select_series_array(series, level=0)
+            target = self._series_level(series, level=0)
+            arr = np.asarray(target.asarray())
         if axis_index < 0 or axis_index >= arr.ndim:
             raise IndexError(f"Invalid stack axis: {axis_index}")
         if page_index < 0 or page_index >= int(arr.shape[axis_index]):
@@ -238,26 +286,14 @@ class TiffFileBackend(LargeImageBackend):
             cached = self._level_memmap_cache.get(level)
             if cached is not None:
                 return cached
-        path = self._require_path()
-        try:
-            arr = np.asarray(__import__("tifffile").memmap(path, series=0, level=level))
-        except Exception as exc:
-            with self._cache_lock:
-                first_failure = level not in self._memmap_failure_logged_levels
-                if first_failure:
-                    self._memmap_failure_logged_levels.add(level)
-            if first_failure:
-                logger.info(
-                    "Large TIFF tifffile memmap unavailable path=%s level=%d reason=%s",
-                    str(path),
-                    int(level),
-                    str(exc),
-                )
+        raw_arr = self._raw_memmap_level_array(level=level)
+        if raw_arr is None:
             return None
+        path = self._require_path()
         with __import__("tifffile").TiffFile(path) as tif:
             series = tif.series[0] if tif.series else None
             axes = self._series_axes(series, level=level) if series is not None else ""
-        arr = _normalize_tiff_array_axes(arr, axes)
+        arr = _normalize_tiff_array_axes(raw_arr, axes)
         with self._cache_lock:
             self._level_memmap_cache[level] = arr
             self._level_array_cache[level] = arr
@@ -273,7 +309,13 @@ class TiffFileBackend(LargeImageBackend):
         path = self._require_path()
         with tifffile.TiffFile(path) as tif:
             series = tif.series[0]
-            image = self._select_series_array(series, level=level)
+            try:
+                image = self._select_series_array(series, level=level)
+            except Exception as exc:
+                if int(level) == 0 and _is_missing_codec_error(exc):
+                    image = self._page_array_with_pillow(0)
+                else:
+                    raise
         logger.info(
             "Large TIFF tifffile using decoded level cache path=%s level=%d shape=%s",
             str(path),
@@ -358,6 +400,9 @@ class TiffFileBackend(LargeImageBackend):
     def get_level_count(self) -> int:
         if self._page_stack_enabled():
             return 1
+        metadata = self.probe()
+        if metadata is not None and metadata.levels is not None:
+            return max(1, int(metadata.levels))
         import tifffile
 
         path = self._require_path()
@@ -366,10 +411,42 @@ class TiffFileBackend(LargeImageBackend):
             levels = list(getattr(series, "levels", []) or [])
             return len(levels) if levels else 1
 
+    def _page_shape(self, page_index: int) -> tuple[int, int]:
+        normalized_page = max(0, int(page_index))
+        with self._cache_lock:
+            cached = self._page_shapes_cache.get(normalized_page)
+        if cached is not None:
+            return cached
+        import tifffile
+
+        path = self._require_path()
+        with tifffile.TiffFile(path) as tif:
+            series_list = list(getattr(tif, "series", []) or [])
+            series = series_list[0] if series_list else None
+            stack_axis = (
+                self._series_stack_page_axis(series, level=0)
+                if series is not None
+                else None
+            )
+            if len(tif.pages) <= 1 and stack_axis is not None and series is not None:
+                size = self._normalized_level_shape(series, level=0)
+            else:
+                page = tif.pages[normalized_page]
+                img_w = getattr(page, "imagewidth", None)
+                img_h = getattr(page, "imagelength", None)
+                if img_w and img_h:
+                    size = (int(img_w), int(img_h))
+                else:
+                    size = self._normalized_level_shape(page, level=0)
+        with self._cache_lock:
+            self._page_shapes_cache[normalized_page] = size
+        return size
+
     def get_level_shape(self, level: int) -> tuple[int, int]:
         if self._page_stack_enabled():
-            image = self._page_array(self.get_current_page())
-            return int(image.shape[1]), int(image.shape[0])
+            if int(level) != 0:
+                raise IndexError(f"Invalid TIFF pyramid level: {level}")
+            return self._page_shape(self.get_current_page())
         import tifffile
 
         with self._cache_lock:
@@ -394,6 +471,10 @@ class TiffFileBackend(LargeImageBackend):
         y0 = max(0, int(y))
         x1 = min(int(x + w), image.shape[1])
         y1 = min(int(y + h), image.shape[0])
+        if x1 <= x0 or y1 <= y0:
+            if image.ndim == 3:
+                return np.zeros((0, 0, image.shape[2]), dtype=image.dtype)
+            return np.zeros((0, 0), dtype=image.dtype)
         return image[y0:y1, x0:x1]
 
     def get_thumbnail(self, max_size: int = 2048):
@@ -410,9 +491,12 @@ class TiffFileBackend(LargeImageBackend):
         if max(height, width) > max_size:
             step = max(1, int(np.ceil(max(height, width) / float(max_size))))
             image = image[::step, ::step]
-        pil_image = Image.fromarray(
-            image.astype(np.uint8) if image.dtype == np.bool_ else image
-        )
+        image_arr = np.asarray(image)
+        if image_arr.ndim == 3 and image_arr.shape[2] == 1:
+            image_arr = image_arr[:, :, 0]
+        if image_arr.dtype != np.uint8:
+            image_arr = normalize_array_to_uint8(image_arr)
+        pil_image = Image.fromarray(image_arr)
         if pil_image.mode not in {"L", "RGB", "RGBA"}:
             pil_image = pil_image.convert("RGBA")
         pil_image.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
@@ -437,14 +521,26 @@ class TiffFileBackend(LargeImageBackend):
 
     def get_current_page(self) -> int:
         page_count = self.get_page_count()
-        return min(max(0, int(self._active_page_index or 0)), page_count - 1)
+        with self._cache_lock:
+            active = int(self._active_page_index or 0)
+        return min(max(0, active), page_count - 1)
 
     def set_page(self, page_index: int) -> None:
         page_count = self.get_page_count()
         normalized = int(page_index)
         if normalized < 0 or normalized >= page_count:
             raise IndexError(f"Invalid TIFF page index: {page_index}")
-        self._active_page_index = normalized
+        with self._cache_lock:
+            self._active_page_index = normalized
+
+    def close(self) -> None:
+        with self._cache_lock:
+            self._page_array_cache.clear()
+            self._level_array_cache.clear()
+            self._level_memmap_cache.clear()
+            self._raw_level_memmap_cache.clear()
+            self._level_shapes_cache.clear()
+            self._page_shapes_cache.clear()
 
     def capabilities(self) -> LargeImageBackendCapabilities:
         metadata = self.probe()
