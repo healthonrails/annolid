@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Optional
 
 from qtpy import QtCore
 
+from annolid.gui.qt_threads import configure_worker_thread_stack
 from annolid.utils.logger import logger
 
 if TYPE_CHECKING:
@@ -286,17 +288,33 @@ class TrackingDataController:
             return sorted(candidates)
 
         video_name_lower = video_name.lower()
-        for candidate in search_root.glob(f"{video_name}*.csv"):
-            if candidate in seen_paths:
-                continue
-            name_lower = candidate.name.lower()
-            if name_lower == f"{video_name_lower}_tracking.csv":
-                continue
-            if name_lower == f"{video_name_lower}_labels.csv":
-                continue
-            if not self._is_likely_behavior_csv(candidate, video_name):
-                continue
-            candidates.append(candidate)
+        try:
+            with os.scandir(search_root) as it:
+                for entry in it:
+                    name_lower = entry.name.lower()
+                    if not (
+                        name_lower.startswith(video_name_lower)
+                        and name_lower.endswith(".csv")
+                    ):
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                    except OSError:
+                        continue
+                    candidate = Path(entry.path)
+                    if candidate in seen_paths:
+                        continue
+                    if name_lower == f"{video_name_lower}_tracking.csv":
+                        continue
+                    if name_lower == f"{video_name_lower}_labels.csv":
+                        continue
+                    if not self._is_likely_behavior_csv(candidate, video_name):
+                        continue
+                    candidates.append(candidate)
+                    seen_paths.add(candidate)
+        except OSError:
+            pass
         return sorted(candidates)
 
     def _build_tracking_context(
@@ -625,7 +643,7 @@ class TrackingDataController:
         thread_parent = (
             self._window if isinstance(self._window, QtCore.QObject) else None
         )
-        thread = QtCore.QThread(thread_parent)
+        thread = configure_worker_thread_stack(QtCore.QThread(thread_parent))
         worker = _TrackingSidecarWorker(
             request_token=request_token,
             behavior_candidates=behavior_candidates,
@@ -648,7 +666,7 @@ class TrackingDataController:
         thread.finished.connect(thread.deleteLater)
         self._sidecar_worker = worker
         self._sidecar_thread = thread
-        thread.start(priority=QtCore.QThread.LowPriority)
+        thread.start()
 
     def _cleanup_sidecar_worker_handles(self) -> None:
         self._sidecar_worker = None

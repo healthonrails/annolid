@@ -65,6 +65,8 @@ class AnnotationLoadingMixin:
     _FRAME_LABEL_CACHE_MAX_ENTRIES = 48
     _FRAME_STORE_HAS_FRAME_CACHE_KEY = "_frame_store_has_frame_cache"
     _FRAME_STORE_HAS_FRAME_CACHE_MAX_ENTRIES = 2048
+    _FRAME_STORE_PROBED_RECORD_CACHE_KEY = "_frame_store_probed_record_cache"
+    _FRAME_STORE_PROBED_RECORD_CACHE_MAX_ENTRIES = 16
     _FRAME_LABEL_SOURCE_INDEX_CACHE_KEY = "_frame_label_source_index_cache"
     _FRAME_LABEL_PREFETCH_QUEUE_KEY = "_frame_label_prefetch_queue"
     _FRAME_LABEL_PREFETCH_ACTIVE_KEY = "_frame_label_prefetch_active"
@@ -2044,7 +2046,34 @@ class AnnotationLoadingMixin:
                 ):
                     cache.move_to_end(cache_key)
                     return cached_has_frame, store_path, store_signature
-            has_frame = bool(store.get_frame_fast(frame_number))
+            record = store.get_frame_fast(frame_number)
+            has_frame = bool(record)
+            if isinstance(record, dict):
+                record_cache = getattr(
+                    self, self._FRAME_STORE_PROBED_RECORD_CACHE_KEY, None
+                )
+                if not isinstance(record_cache, OrderedDict):
+                    record_cache = OrderedDict()
+                    setattr(
+                        self,
+                        self._FRAME_STORE_PROBED_RECORD_CACHE_KEY,
+                        record_cache,
+                    )
+                rec_key = (str(store_path), int(frame_number), store_signature)
+                record_cache[rec_key] = record
+                record_cache.move_to_end(rec_key)
+                max_rec_entries = max(
+                    1,
+                    int(
+                        getattr(
+                            self,
+                            "_FRAME_STORE_PROBED_RECORD_CACHE_MAX_ENTRIES",
+                            16,
+                        )
+                    ),
+                )
+                while len(record_cache) > max_rec_entries:
+                    record_cache.popitem(last=False)
             cache[cache_key] = {
                 "has_frame": bool(has_frame),
                 "signature": store_signature,
@@ -2196,7 +2225,35 @@ class AnnotationLoadingMixin:
             if frame_number is None:
                 return None
             store = AnnotationStore.for_frame_path(candidate)
-            record = store.get_frame_fast(frame_number)
+            record = None
+            record_cache = getattr(
+                self, self._FRAME_STORE_PROBED_RECORD_CACHE_KEY, None
+            )
+            if isinstance(record_cache, OrderedDict) and record_cache:
+                store_path = Path(store.store_path)
+                buf_count, buf_write_ns = (
+                    store.active_buffer_signature()
+                    if hasattr(store, "active_buffer_signature")
+                    else (0, -1)
+                )
+                try:
+                    st = store_path.stat()
+                    mtime_ns = int(getattr(st, "st_mtime_ns", 0))
+                    file_size = int(getattr(st, "st_size", 0))
+                except OSError:
+                    mtime_ns = -1
+                    file_size = -1
+                store_signature: tuple[int, ...] = (
+                    (mtime_ns, file_size)
+                    if buf_count == 0 and buf_write_ns < 0
+                    else (mtime_ns, file_size, int(buf_count), int(buf_write_ns))
+                )
+                rec_key = (str(store_path), int(frame_number), store_signature)
+                cached_record = record_cache.pop(rec_key, None)
+                if isinstance(cached_record, dict):
+                    record = cached_record
+            if record is None:
+                record = store.get_frame_fast(frame_number)
             if not isinstance(record, dict):
                 return None
             shapes = []
@@ -2445,6 +2502,7 @@ class AnnotationLoadingMixin:
         for cache_key in (
             self._FRAME_LABEL_CACHE_KEY,
             self._FRAME_STORE_HAS_FRAME_CACHE_KEY,
+            self._FRAME_STORE_PROBED_RECORD_CACHE_KEY,
             self._FRAME_LABEL_SOURCE_INDEX_CACHE_KEY,
             self._TRACKING_SHAPE_CACHE_KEY,
             self._ZONE_OVERLAY_FILE_CACHE_KEY,

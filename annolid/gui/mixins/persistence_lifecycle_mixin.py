@@ -1704,7 +1704,11 @@ class PersistenceLifecycleMixin:
         title = "Annolid"
         if self.filename is not None:
             title = self.getTitle()
-        self.setWindowTitle(title)
+        if (
+            not callable(getattr(self, "windowTitle", None))
+            or self.windowTitle() != title
+        ):
+            self.setWindowTitle(title)
 
         if self.hasLabelFile():
             self.actions.deleteFile.setEnabled(True)

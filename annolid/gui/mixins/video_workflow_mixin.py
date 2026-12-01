@@ -9,6 +9,7 @@ import os
 from qtpy import QtCore, QtWidgets
 
 from annolid.data import videos
+from annolid.gui.qt_threads import configure_worker_thread_stack
 from annolid.io.large_image.common import is_large_tiff_path
 from annolid.gui.widgets.youtube_dialog import YouTubeVideoDialog
 from annolid.gui.widgets.video_slider import VideoSlider
@@ -479,7 +480,7 @@ class VideoWorkflowMixin:
                     self.frame_loader.frame_error.connect(self._on_frame_load_error)
                 setattr(self.frame_loader, "_annolid_signals_connected", True)
             if not self.frame_worker.isRunning():
-                self.frame_worker.start(priority=QtCore.QThread.NormalPriority)
+                self.frame_worker.start()
             _log_step("connect_frame_loader")
 
             # Prioritize first-frame paint; defer expensive enrichment work so the
@@ -779,7 +780,7 @@ class VideoWorkflowMixin:
                 setattr(self, "_video_open_sidecar_callbacks", callbacks)
 
             thread_parent = self if isinstance(self, QtCore.QObject) else None
-            thread = QtCore.QThread(thread_parent)
+            thread = configure_worker_thread_stack(QtCore.QThread(thread_parent))
             worker = _VideoOpenSidecarWorker(
                 token=preload_token,
                 results_dir=Path(results_dir),
@@ -801,7 +802,7 @@ class VideoWorkflowMixin:
             thread.finished.connect(thread.deleteLater)
             setattr(self, "_video_open_sidecar_worker", worker)
             setattr(self, "_video_open_sidecar_thread", thread)
-            thread.start(priority=QtCore.QThread.LowPriority)
+            thread.start()
 
         QtCore.QTimer.singleShot(0, _launch_preload_worker)
 

@@ -577,8 +577,14 @@ class BehaviorInteractionMixin:
                     dot_idx = name.rfind(".")
                     if dot_idx <= 0:
                         continue
-                    if name[dot_idx:].lower() in image_exts:
-                        found.append(Path(entry.path))
+                    if name[dot_idx:].lower() not in image_exts:
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                    except OSError:
+                        continue
+                    found.append(Path(entry.path))
         except OSError:
             return []
         found.sort(key=lambda p: p.name)

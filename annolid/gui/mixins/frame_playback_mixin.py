@@ -132,6 +132,24 @@ class FramePlaybackMixin:
                 return False
         return False
 
+    def _is_active_drag_scrubbing(self) -> bool:
+        """Return True once the user actually dragged past click-jitter threshold.
+
+        Pure clicks on the slider bar should decode and enrich immediately in one
+        pass without flashing an unannotated preview frame or accepting stale
+        frames from a prior click.
+        """
+        if not self._is_slider_scrubbing_active():
+            return False
+        seekbar = getattr(self, "seekbar", None)
+        has_dragged_fn = getattr(seekbar, "hasDragged", None)
+        if callable(has_dragged_fn):
+            try:
+                return bool(has_dragged_fn())
+            except Exception:
+                return True
+        return True
+
     def _sync_frame_side_panels(self, frame_number: int) -> None:
         if hasattr(self, "_refresh_ethogram_active_badges"):
             try:
@@ -232,16 +250,18 @@ class FramePlaybackMixin:
                 start_playing()
 
     def _on_frame_loaded(self, frame_idx: int, qimage: QtGui.QImage) -> None:
-        """Render frame updates with lag tolerance during playback and live scrubbing.
+        """Render frame updates with lag tolerance during playback and active dragging.
 
         In active playback/tracking runs, decoder throughput can lag behind
-        timer-driven frame requests. During slider dragging, mouse events outpace
-        random seeks, so we also allow freshly decoded preview frames to paint
-        immediately rather than freezing the canvas until mouse release. We keep
-        strict frame matching when paused and not scrubbing.
+        timer-driven frame requests. During active slider dragging (once moved
+        past click jitter), mouse events outpace random seeks, so we also allow
+        freshly decoded preview frames to paint immediately rather than freezing
+        the canvas until mouse release. For paused jumps and pure slider clicks,
+        we drop stale frames and render the exact target with full annotations.
         """
-        is_scrubbing = self._is_slider_scrubbing_active()
+        is_active_drag = self._is_active_drag_scrubbing()
         current = getattr(self, "frame_number", None)
+        loaded_matches_current = True
         if current is not None:
             try:
                 current_idx = int(current)
@@ -249,9 +269,10 @@ class FramePlaybackMixin:
             except Exception:
                 current_idx = current
                 loaded_idx = frame_idx
-            if loaded_idx != current_idx:
+            loaded_matches_current = loaded_idx == current_idx
+            if not loaded_matches_current:
                 is_playing = bool(getattr(self, "isPlaying", False))
-                if not is_playing and not is_scrubbing:
+                if not is_playing and not is_active_drag:
                     logger.debug(
                         "Dropping stale frame %s while paused (current=%s)",
                         loaded_idx,
@@ -260,7 +281,7 @@ class FramePlaybackMixin:
                     return
                 if (
                     is_playing
-                    and not is_scrubbing
+                    and not is_active_drag
                     and int(loaded_idx) > int(current_idx)
                 ):
                     logger.debug(
@@ -277,7 +298,9 @@ class FramePlaybackMixin:
             self.current_frame_time_stamp = resolved_ts
         frame_path = self._frame_image_path(frame_idx)
         self._last_rendered_frame_number = int(frame_idx)
-        self._last_rendered_was_scrub_preview = bool(is_scrubbing)
+        self._last_rendered_was_scrub_preview = bool(
+            is_active_drag or not loaded_matches_current
+        )
         self.image_to_canvas(qimage, frame_path, frame_idx)
 
     def _frame_image_path(self, frame_number: int) -> Path:
@@ -338,16 +361,18 @@ class FramePlaybackMixin:
         if not self._confirm_unsaved_before_frame_change(frame_number):
             return
         self.frame_number = frame_number
-        self._sync_frame_jump_input(frame_number)
-        self._sync_seekbar_value(frame_number)
-        if getattr(self, "timeline_panel", None) is not None:
-            self.timeline_panel.set_current_frame(frame_number)
         self.filename = str(self._frame_image_path(frame_number))
         self.current_frame_time_stamp = self._resolve_frame_timestamp_ms(frame_number)
-        if not self._is_slider_scrubbing_active():
-            self._sync_frame_side_panels(frame_number)
+        self._sync_frame_jump_input(frame_number)
+        self._sync_seekbar_value(frame_number)
+        # Dispatch frame decode before timeline/side-panel updates so OpenCV seeking
+        # overlaps with UI synchronization on cache misses and cache hits paint first.
         if self.frame_loader is not None:
             self.frame_loader.request(frame_number)
+        if getattr(self, "timeline_panel", None) is not None:
+            self.timeline_panel.set_current_frame(frame_number)
+        if not self._is_slider_scrubbing_active():
+            self._sync_frame_side_panels(frame_number)
 
     def load_tracking_results(
         self, cur_video_folder, video_filename, *, non_blocking=True

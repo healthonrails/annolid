@@ -1090,3 +1090,517 @@ def test_embedding_widget_defers_hidden_large_list_and_timeline_coalesces_signal
     assert changes["count"] == 1
     assert len(model.tracks) == 1
     assert len(model.events) == 1
+
+
+def test_video_slider_click_suppresses_release_jitter_and_accepts_edge_clicks() -> None:
+    _ensure_qapp()
+    slider = VideoSlider(min=0, max=100_000)
+    slider.resize(400, 40)
+    slider.resizeEvent()
+
+    emitted: list[int] = []
+    slider.valueChanged.connect(emitted.append)
+
+    # Pure click with 2px finger drift before release must not jump/double-seek.
+    slider.mousePressEvent(
+        QtGui.QMouseEvent(
+            QtCore.QEvent.MouseButtonPress,
+            QtCore.QPointF(200.0, 25.0),
+            QtCore.Qt.LeftButton,
+            QtCore.Qt.LeftButton,
+            QtCore.Qt.NoModifier,
+        )
+    )
+    assert slider.isDragging() is True
+    assert slider.hasDragged() is False
+    clicked_frame = int(slider.value())
+    assert len(emitted) == 1
+
+    # 2px sub-threshold move is ignored as click jitter.
+    slider.mouseMoveEvent(
+        QtGui.QMouseEvent(
+            QtCore.QEvent.MouseMove,
+            QtCore.QPointF(202.0, 25.0),
+            QtCore.Qt.NoButton,
+            QtCore.Qt.LeftButton,
+            QtCore.Qt.NoModifier,
+        )
+    )
+    assert slider.hasDragged() is False
+    assert int(slider.value()) == clicked_frame
+    assert len(emitted) == 1
+
+    slider.mouseReleaseEvent(
+        QtGui.QMouseEvent(
+            QtCore.QEvent.MouseButtonRelease,
+            QtCore.QPointF(202.0, 25.0),
+            QtCore.Qt.LeftButton,
+            QtCore.Qt.NoButton,
+            QtCore.Qt.NoModifier,
+        )
+    )
+    assert slider.isDragging() is False
+    assert slider.hasDragged() is False
+    assert int(slider.value()) == clicked_frame
+    assert len(emitted) == 1
+
+    # Click in the bottom-right margin of the widget rect (outside shrunk box_rect) still works.
+    margin_pt = QtCore.QPointF(float(slider.width() - 1), float(slider.height() - 1))
+    slider.mousePressEvent(
+        QtGui.QMouseEvent(
+            QtCore.QEvent.MouseButtonPress,
+            margin_pt,
+            QtCore.Qt.LeftButton,
+            QtCore.Qt.LeftButton,
+            QtCore.Qt.NoModifier,
+        )
+    )
+    slider.mouseReleaseEvent(
+        QtGui.QMouseEvent(
+            QtCore.QEvent.MouseButtonRelease,
+            margin_pt,
+            QtCore.Qt.LeftButton,
+            QtCore.Qt.NoButton,
+            QtCore.Qt.NoModifier,
+        )
+    )
+    assert int(slider.value()) == 100_000
+
+
+def test_slider_click_overlaps_decode_and_renders_immediately_without_flash() -> None:
+    _ensure_qapp()
+    from annolid.gui.mixins.canvas_workflow_mixin import CanvasWorkflowMixin
+
+    slider = VideoSlider(min=0, max=10_000)
+    slider.resize(400, 40)
+    slider.resizeEvent()
+
+    events_order: list[str] = []
+
+    class _FakeCanvas:
+        def __init__(self) -> None:
+            self.shapes = []
+            self.defer_flags: list[bool] = []
+
+        def setEnabled(self, _e: bool) -> None:
+            return
+
+        def setPatchSimilarityOverlay(self, _o) -> None:
+            return
+
+        def loadPixmap(self, _pix, *, defer_ai_sync: bool = False) -> None:
+            self.defer_flags.append(bool(defer_ai_sync))
+
+    class _ClickHost(FramePlaybackMixin, CanvasWorkflowMixin):
+        def __init__(self) -> None:
+            self.num_frames = 10_001
+            self.frame_number = 0
+            self.isPlaying = False
+            self._suppress_audio_seek = False
+            self.video_results_folder = None
+            self.filename = ""
+            self.video_file = "/tmp/long.mp4"
+            self.video_loader = SimpleNamespace(get_time_stamp=lambda: 0.0)
+            self.canvas = _FakeCanvas()
+            self._viewer_stack = None
+            self._config = {"keep_prev": False, "keep_prev_scale": False}
+            self._fit_window_applied_video_key = "/tmp/long.mp4"
+            self.zoom_values = {}
+            self.zoomMode = 0
+            self.zoomWidget = SimpleNamespace(value=lambda: 100)
+            self.scroll_values = {}
+            self.caption_widget = None
+            self.seekbar = slider
+            self.frameJumpInput = None
+            self.timeline_panel = SimpleNamespace(
+                set_current_frame=lambda f: events_order.append(f"timeline:{f}")
+            )
+            self.requests: list[int] = []
+            self.frame_loader = SimpleNamespace(
+                request=lambda f: (
+                    self.requests.append(int(f)),
+                    events_order.append(f"decode:{f}"),
+                ),
+                set_scrubbing=lambda _flag: None,
+            )
+            self.enriched: list[int] = []
+
+        def resetState(self, clear_trails: bool = True) -> None:  # noqa: ARG002
+            return
+
+        def _deactivate_pca_map(self) -> None:
+            return
+
+        def setClean(self) -> None:
+            return
+
+        def setFitWindow(self, _v: bool) -> None:
+            return
+
+        def adjustScale(self, initial: bool = False) -> None:  # noqa: ARG002
+            return
+
+        def setZoom(self, _v: int) -> None:
+            return
+
+        def setScroll(self, _o, _v) -> None:
+            return
+
+        def _update_audio_playhead(self, _f: int) -> None:
+            return
+
+        def _active_audio_loader(self, ensure_ready: bool = False):  # noqa: ARG002
+            return None
+
+        def _update_embedding_query_frame(self) -> None:
+            events_order.append(f"side:{self.frame_number}")
+
+        def _run_frame_enrichment(
+            self, *, frame_number: int, filename: Path, qimage
+        ) -> bool:  # noqa: ARG002
+            self.enriched.append(int(frame_number))
+            return True
+
+    host = _ClickHost()
+    slider.sliderPressed.connect(host._on_seekbar_slider_pressed)
+    slider.sliderReleased.connect(host._on_seekbar_slider_released)
+    slider.valueChanged.connect(host.set_frame_number)
+
+    # Direct programmatic jump starts decode BEFORE timeline & side panels.
+    host.set_frame_number(42)
+    assert events_order == ["decode:42", "timeline:42", "side:42"]
+
+    # Click on slider bar without dragging: decode starts immediately on press.
+    host.requests.clear()
+    host.enriched.clear()
+    click_pt = QtCore.QPointF(200.0, 25.0)
+    slider.mousePressEvent(
+        QtGui.QMouseEvent(
+            QtCore.QEvent.MouseButtonPress,
+            click_pt,
+            QtCore.Qt.LeftButton,
+            QtCore.Qt.LeftButton,
+            QtCore.Qt.NoModifier,
+        )
+    )
+    target = int(host.frame_number)
+    assert host.requests == [target]
+
+    # A stale frame from an earlier click is dropped while holding a pure click.
+    qimg = QtGui.QImage(8, 8, QtGui.QImage.Format_RGB888)
+    host._on_frame_loaded(42, qimg)
+    assert host.enriched == []
+
+    # Exact clicked frame paints with full enrichment immediately (no blank scrub flash)
+    # and defers heavy AI model sync for video frames.
+    host._on_frame_loaded(target, qimg)
+    assert host.enriched == [target]
+    assert host._last_rendered_was_scrub_preview is False
+    assert host.canvas.defer_flags[-1] is True
+
+    # Mouse release does not re-request decode or redundantly re-enrich.
+    slider.mouseReleaseEvent(
+        QtGui.QMouseEvent(
+            QtCore.QEvent.MouseButtonRelease,
+            click_pt,
+            QtCore.Qt.LeftButton,
+            QtCore.Qt.NoButton,
+            QtCore.Qt.NoModifier,
+        )
+    )
+    assert host.requests == [target]
+    assert host.enriched == [target]
+
+
+def test_canvas_load_pixmap_defers_ai_and_sam_encoding_when_requested() -> None:
+    _ensure_qapp()
+    import numpy as np
+    from annolid.gui.widgets.canvas import Canvas
+
+    class _TrackingAiModel:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def set_image(self, image) -> None:  # noqa: ARG002
+            self.calls += 1
+
+    class _TrackingSamPredictor:
+        def __init__(self) -> None:
+            self.set_image_calls = 0
+
+        def set_image(self, image) -> None:  # noqa: ARG002
+            self.set_image_calls += 1
+
+        def predict(self, **_kwargs):
+            mask = np.ones((1, 8, 8), dtype=bool)
+            scores = np.array([1.0], dtype=np.float32)
+            logits = np.zeros((1, 4, 4), dtype=np.float32)
+            return mask, scores, logits
+
+    canvas = Canvas()
+    try:
+        ai_model = _TrackingAiModel()
+        sam_pred = _TrackingSamPredictor()
+        canvas._ai_model = ai_model
+        canvas.sam_predictor = sam_pred
+        canvas.sam_config = {"maxside": 512}
+        canvas.createMode = "polygonSAM"
+
+        img = QtGui.QImage(8, 8, QtGui.QImage.Format_RGB32)
+        img.fill(QtGui.QColor(30, 60, 90))
+        canvas.loadPixmap(
+            QtGui.QPixmap.fromImage(img),
+            clear_shapes=True,
+            defer_ai_sync=True,
+        )
+
+        # Neither encoder runs synchronously during video frame navigation.
+        assert ai_model.calls == 0
+        assert sam_pred.set_image_calls == 0
+        assert canvas._ai_model_image_dirty is True
+        assert canvas._sam_embedding_dirty is True
+
+        # Lazy sync runs on first AI prompt and first legacy SAM prompt.
+        assert canvas._ensure_ai_model_initialized() is True
+        assert ai_model.calls == 1
+        assert canvas._ai_model_image_dirty is False
+
+        canvas.samPrompt(np.array([[2.0, 2.0]]), np.array([1]))
+        assert sam_pred.set_image_calls == 1
+        assert canvas._sam_embedding_dirty is False
+    finally:
+        canvas.close()
+
+
+def test_load_predict_shapes_reads_ndjson_store_once_per_clicked_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ensure_qapp()
+    results_dir = tmp_path / "clip"
+    results_dir.mkdir()
+    store = AnnotationStore(results_dir / "clip_annotations.ndjson")
+    store.put_frame(
+        15,
+        {
+            "version": "annolid",
+            "flags": {},
+            "shapes": [
+                {
+                    "label": "mouse",
+                    "shape_type": "polygon",
+                    "points": [[1.0, 1.0], [5.0, 1.0], [5.0, 5.0]],
+                }
+            ],
+            "imagePath": "clip_000000015.png",
+            "otherData": {},
+        },
+    )
+
+    class _LoadHost(AnnotationLoadingMixin):
+        def __init__(self) -> None:
+            self.video_results_folder = results_dir
+            self.annotation_dir = results_dir
+            self.video_file = str(tmp_path / "clip.mp4")
+            self.filename = str(results_dir / "clip_000000015.png")
+            self.caption_widget = None
+            self.zone_path = None
+            self._display_zones_on_all_frames = False
+            self._pred_res_folder_suffix = "_pred"
+            self._config = {"keep_prev": False, "label_flags": None}
+            self.frame_number = 15
+            self.num_frames = 100
+            self.canvas = SimpleNamespace(
+                shapes=[],
+                shapesBackups=[],
+                setBehaviorText=lambda _v: None,
+                setCaption=lambda _v: None,
+            )
+            self.loaded: list = []
+
+        def loadShapes(self, shapes, replace=True) -> None:  # noqa: ARG002
+            self.loaded = list(shapes)
+
+        def update_flags_from_file(self, _lf) -> None:
+            return
+
+        def _enqueue_neighbor_label_prefetch(self, _f, _p) -> None:
+            return
+
+    host = _LoadHost()
+    orig_fast = AnnotationStore.get_frame_fast
+    calls = {"count": 0}
+
+    def _counting_fast(self: AnnotationStore, frame_idx: int):
+        calls["count"] += 1
+        return orig_fast(self, frame_idx)
+
+    monkeypatch.setattr(AnnotationStore, "get_frame_fast", _counting_fast)
+
+    assert host.loadPredictShapes(15, str(results_dir / "clip_000000015.png")) is True
+    assert len(host.loaded) == 1
+    assert host.loaded[0].label == "mouse"
+    assert calls["count"] == 1
+
+
+def test_frame_selection_queue_set_current_frame_skips_unqueued_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ensure_qapp()
+    widget = FrameSelectionQueueWidget()
+    widget._items_by_frame = {10: SimpleNamespace(frame_index=10)}
+    item_calls = {"count": 0}
+    orig_item = widget.frame_list.item
+
+    def _counting_item(row: int):
+        item_calls["count"] += 1
+        return orig_item(row)
+
+    monkeypatch.setattr(widget.frame_list, "item", _counting_item)
+    widget.set_current_frame(999)
+    assert item_calls["count"] == 0
+
+
+def test_video_slider_linux_x11_modifiers_and_sloppy_focus_drag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ensure_qapp()
+    slider = VideoSlider(min=0, max=1000)
+    slider.resize(400, 40)
+    slider.resizeEvent()
+
+    linux_extra_mods = QtCore.Qt.KeypadModifier
+    group_switch = getattr(QtCore.Qt, "GroupSwitchModifier", None)
+    if group_switch is not None:
+        linux_extra_mods = linux_extra_mods | group_switch
+
+    # Left-clicking with NumLock/Keypad/XKB GroupSwitch bits set must still seek & drag.
+    slider.mousePressEvent(
+        QtGui.QMouseEvent(
+            QtCore.QEvent.MouseButtonPress,
+            QtCore.QPointF(200.0, 25.0),
+            QtCore.Qt.LeftButton,
+            QtCore.Qt.LeftButton,
+            linux_extra_mods,
+        )
+    )
+    assert slider.isDragging() is True
+    assert int(slider.value()) > 0
+
+    # Linux focus-follows-mouse hover FocusOut while LeftButton is held preserves drag.
+    monkeypatch.setattr(
+        QtWidgets.QApplication,
+        "mouseButtons",
+        staticmethod(lambda: QtCore.Qt.LeftButton),
+    )
+    slider.focusOutEvent(
+        QtGui.QFocusEvent(QtCore.QEvent.FocusOut, QtCore.Qt.MouseFocusReason)
+    )
+    assert slider.isDragging() is True
+
+    # Modal/popup FocusOut still cancels the drag even if LeftButton is reported held.
+    slider.focusOutEvent(
+        QtGui.QFocusEvent(QtCore.QEvent.FocusOut, QtCore.Qt.PopupFocusReason)
+    )
+    assert slider.isDragging() is False
+
+
+def test_linux_case_variant_behavior_csv_and_embedding_dir_symlink_guard(
+    tmp_path: Path,
+) -> None:
+    from annolid.gui.mixins.behavior_interaction_mixin import BehaviorInteractionMixin
+
+    # Case-variant uppercase .CSV sidecar must be discovered on case-sensitive Linux ext4/XFS.
+    ts_upper = tmp_path / "trial_timestamps.CSV"
+    ts_upper.write_text(
+        "Recording time,Behavior,Event\n0.0,grooming,state start\n",
+        encoding="utf-8",
+    )
+    dummy_window = SimpleNamespace(
+        behavior_controller=SimpleNamespace(clear=lambda: None),
+        behavior_log_widget=SimpleNamespace(clear=lambda: None),
+        pinned_flags={},
+        _df=None,
+        _labels_df=None,
+        video_results_folder=tmp_path / "trial",
+    )
+    controller = TrackingDataController(dummy_window)
+    discovered = controller._discover_behavior_files(
+        search_root=tmp_path,
+        video_name="trial",
+        allow_directory_scan=True,
+    )
+    assert ts_upper in discovered
+
+    # _scan_embedding_image_files must skip directories and broken symlinks ending in .png.
+    results_dir = tmp_path / "trial"
+    results_dir.mkdir()
+    real_img = results_dir / "trial_000000001.png"
+    real_img.write_bytes(b"png")
+    (results_dir / "subdir.png").mkdir()
+    broken_link = results_dir / "dangling.png"
+    try:
+        os.symlink(results_dir / "nonexistent_target.png", broken_link)
+    except (OSError, NotImplementedError):
+        pass
+
+    scanned = BehaviorInteractionMixin._scan_embedding_image_files(results_dir)
+    assert [p.name for p in scanned] == ["trial_000000001.png"]
+
+
+def test_sidecar_qthreads_avoid_pyqt5_incompatible_priority_kwarg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ensure_qapp()
+    import annolid.gui.controllers.tracking_data as tracking_data_mod
+
+    started_calls: list[tuple[tuple, dict]] = []
+    stack_sizes: list[int] = []
+
+    class _StrictQThread:
+        def __init__(self, _parent=None) -> None:
+            self.started = SimpleNamespace(connect=lambda *_a, **_kw: None)
+            self.finished = SimpleNamespace(connect=lambda *_a, **_kw: None)
+
+        def setStackSize(self, size: int) -> None:
+            stack_sizes.append(int(size))
+
+        def start(self) -> None:  # Rejects keyword `priority=...` like Linux PyQt5 SIP
+            started_calls.append(((), {}))
+
+        def isRunning(self) -> bool:
+            return False
+
+        def quit(self) -> None:
+            return
+
+        def wait(self, _ms: int = 0) -> bool:
+            return True
+
+        def deleteLater(self) -> None:
+            return
+
+    monkeypatch.setattr(tracking_data_mod.QtCore, "QThread", _StrictQThread)
+    monkeypatch.setattr(
+        tracking_data_mod._TrackingSidecarWorker,
+        "moveToThread",
+        lambda self, _t: None,
+    )
+
+    video_path = tmp_path / "linux_vid.mp4"
+    video_path.write_bytes(b"")
+    ts_csv = tmp_path / "linux_vid_timestamps.csv"
+    ts_csv.write_text("Recording time,Behavior,Event\n", encoding="utf-8")
+
+    dummy_window = SimpleNamespace(
+        behavior_controller=SimpleNamespace(clear=lambda: None),
+        behavior_log_widget=SimpleNamespace(clear=lambda: None),
+        pinned_flags={},
+        _df=None,
+        _labels_df=None,
+        video_results_folder=tmp_path / "linux_vid",
+    )
+    controller = TrackingDataController(dummy_window)
+    controller.load_tracking_results_async(tmp_path, str(video_path))
+
+    assert len(started_calls) == 1
+    assert stack_sizes and stack_sizes[0] >= 8 * 1024 * 1024

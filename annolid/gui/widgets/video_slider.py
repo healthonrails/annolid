@@ -261,6 +261,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
     heightUpdated = QtCore.Signal()
 
     _MAX_EVENT_MARK_LABELS = 64
+    _DRAG_THRESHOLD_PX = 3
 
     def __init__(
         self,
@@ -309,10 +310,13 @@ class VideoSlider(QtWidgets.QGraphicsView):
         )
         self._mark_val_set: set = set()
         self._data_mark_val_set: set = set()
+        self._snap_mark_val_set: set = set()
         self._sorted_mark_vals: Optional[List[float]] = None
         self._mark_index_dirty: bool = False
         self._active_drag_cleanup: Optional[Callable[[], None]] = None
         self._is_dragging_handle: bool = False
+        self._drag_moved: bool = False
+        self._press_pos: Optional[QtCore.QPoint] = None
         self._event_mark_label_count: int = 0
 
         # Add border rect
@@ -422,9 +426,12 @@ class VideoSlider(QtWidgets.QGraphicsView):
         self._val_main = normalized_val
         x = self._toPos(normalized_val)
         self.handle.setPos(x, 0)
-        self.ensureVisible(x, 0, self._handle_width, 0, 3, 0)
-        if hasattr(self, "input_value"):
-            # Update input text value only when changed to avoid redundant relayouts
+        if float(getattr(self, "zoom_factor", 1) or 1) > 1.0:
+            self.ensureVisible(x, 0, self._handle_width, 0, 3, 0)
+        if bool(getattr(self, "_frame_input_visible", True)) and hasattr(
+            self, "input_value"
+        ):
+            # Update input text value only when visible and changed to avoid relayout churn.
             text = str(normalized_val)
             if self.input_value.text() != text:
                 self.input_value.setText(text)
@@ -457,6 +464,8 @@ class VideoSlider(QtWidgets.QGraphicsView):
             cleanup()
         elif bool(getattr(self, "_is_dragging_handle", False)):
             self._is_dragging_handle = False
+            self._drag_moved = False
+            self._press_pos = None
             self.unsetCursor()
             self.sliderReleased.emit()
 
@@ -821,6 +830,9 @@ class VideoSlider(QtWidgets.QGraphicsView):
         self._data_mark_val_set = {
             m.val for m in marks if m.mark_type not in _NON_DATA_MARK_TYPES
         }
+        self._snap_mark_val_set = {
+            m.val for m in marks if m.mark_type not in ("tick", "tick_column")
+        }
         self._sorted_mark_vals = None
         self._mark_index_dirty = False
 
@@ -840,6 +852,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
         self._event_mark_label_count = 0
         self._mark_val_set = set()
         self._data_mark_val_set = set()
+        self._snap_mark_val_set = set()
         self._sorted_mark_vals = None
         self._mark_index_dirty = False
 
@@ -941,6 +954,8 @@ class VideoSlider(QtWidgets.QGraphicsView):
             self._mark_val_set.add(new_mark.val)
             if new_mark.mark_type not in _NON_DATA_MARK_TYPES:
                 self._data_mark_val_set.add(new_mark.val)
+            if new_mark.mark_type not in ("tick", "tick_column"):
+                self._snap_mark_val_set.add(new_mark.val)
         self._sorted_mark_vals = None
 
         v_top_pad = self._header_height + 1
@@ -1112,12 +1127,19 @@ class VideoSlider(QtWidgets.QGraphicsView):
     def _get_sorted_mark_vals(self) -> List[float]:
         self._ensure_mark_index()
         if self._sorted_mark_vals is None:
-            self._sorted_mark_vals = sorted(self._mark_val_set)
+            self._sorted_mark_vals = sorted(self._snap_mark_val_set)
         return self._sorted_mark_vals
 
     def isDragging(self) -> bool:
-        """Return True while the user is actively dragging the slider handle."""
+        """Return True while the user is holding/dragging the slider handle."""
         return bool(getattr(self, "_is_dragging_handle", False))
+
+    def hasDragged(self) -> bool:
+        """Return True once the current press moved past the click-jitter threshold."""
+        return bool(
+            getattr(self, "_is_dragging_handle", False)
+            and getattr(self, "_drag_moved", False)
+        )
 
     def moveHandle(self, x, y):
         """Move handle in response to mouse position.
@@ -1132,8 +1154,11 @@ class VideoSlider(QtWidgets.QGraphicsView):
 
         val = self._toVal(x)
 
-        # Snap to nearby mark within handle using strict O(log N) binary search.
-        sorted_vals = self._get_sorted_mark_vals()
+        # Snap to nearby non-tick mark within handle using strict O(log N) binary search,
+        # while keeping exact left/right boundary clicks pinned to min/max.
+        sorted_vals = (
+            self._get_sorted_mark_vals() if 0.0 < x < float(self._slider_width) else []
+        )
         if sorted_vals:
             half_w = self.handle.rect().width() / 2.0
             handle_left = self._toVal(x - half_w)
@@ -1291,14 +1316,50 @@ class VideoSlider(QtWidgets.QGraphicsView):
     def setFrameInputVisible(self, visible: bool) -> None:
         self._frame_input_visible = bool(visible)
         try:
+            if self._frame_input_visible and hasattr(self, "input_value"):
+                text = str(self._val_main)
+                if self.input_value.text() != text:
+                    self.input_value.setText(text)
             self.input_value.setVisible(self._frame_input_visible)
         except Exception:
             pass
 
+    @staticmethod
+    def _action_modifiers(event) -> QtCore.Qt.KeyboardModifiers:
+        """Mask out Linux X11/Wayland NumLock/XKB bits (Keypad/GroupSwitch)."""
+        mask = (
+            QtCore.Qt.ShiftModifier
+            | QtCore.Qt.ControlModifier
+            | QtCore.Qt.AltModifier
+            | QtCore.Qt.MetaModifier
+        )
+        return event.modifiers() & mask
+
+    @staticmethod
+    def _event_pos(event) -> QtCore.QPoint:
+        position_fn = getattr(event, "position", None)
+        if callable(position_fn):
+            try:
+                return position_fn().toPoint()
+            except Exception:
+                pass
+        return event.pos()
+
+    @staticmethod
+    def _event_global_pos(event) -> QtCore.QPoint:
+        global_pos_fn = getattr(event, "globalPosition", None)
+        if callable(global_pos_fn):
+            try:
+                return global_pos_fn().toPoint()
+            except Exception:
+                pass
+        return event.globalPos()
+
     def _update_cursor_for_event(self, event):
-        if event.modifiers() == QtCore.Qt.ShiftModifier:
+        mods = self._action_modifiers(event)
+        if mods == QtCore.Qt.ShiftModifier:
             self.setCursor(QtCore.Qt.CrossCursor)
-        elif event.modifiers() == QtCore.Qt.AltModifier:
+        elif mods == QtCore.Qt.AltModifier:
             self.setCursor(QtCore.Qt.SizeHorCursor)
         else:
             self.unsetCursor()
@@ -1347,36 +1408,50 @@ class VideoSlider(QtWidgets.QGraphicsView):
         """
         if event.button() != QtCore.Qt.LeftButton:
             return
-        scenePos = self.mapToScene(event.pos())
+        event_pos = self._event_pos(event)
+        scenePos = self.mapToScene(event_pos)
 
         # Do nothing if not enabled
         if not self.enabled():
             return
-        # Do nothing if click outside slider area
-        if not self.box_rect.contains(scenePos):
+        # Accept clicks anywhere inside the slider viewport/widget (including edge/bottom
+        # margins under Linux Fusion/Breeze/GTK frame borders) as long as the slider has
+        # positive width; mapMouseXToHandleX clamps cleanly to [min, max].
+        viewport = self.viewport()
+        viewport_rect = viewport.rect() if viewport is not None else self.rect()
+        if self.box_rect.width() <= 0 or (
+            not self.box_rect.contains(scenePos)
+            and not viewport_rect.contains(event_pos)
+            and not self.rect().contains(event_pos)
+        ):
             return
+
+        # Dismiss any hover tooltip before starting a drag so Wayland/X11 popup
+        # dismissal cannot trigger spurious focus/deactivation events mid-scrub.
+        QtWidgets.QToolTip.hideText()
 
         move_function = None
         release_function = None
         started_handle_drag = False
 
         self._update_cursor_for_event(event)
+        mods = self._action_modifiers(event)
 
         # Shift : selection
-        if event.modifiers() == QtCore.Qt.ShiftModifier:
+        if mods == QtCore.Qt.ShiftModifier:
             move_function = self.moveSelectionAnchor
             release_function = self.releaseSelectionAnchor
 
             self.clearSelection()
 
         # No modifier : go to frame
-        elif event.modifiers() == QtCore.Qt.NoModifier:
+        elif mods == QtCore.Qt.NoModifier:
             move_function = self.moveHandle
             release_function = None
             started_handle_drag = True
 
         # Alt (option) : zoom
-        elif event.modifiers() == QtCore.Qt.AltModifier:
+        elif mods == QtCore.Qt.AltModifier:
             move_function = self.moveZoomDrag
             release_function = self.releaseZoomDrag
 
@@ -1390,6 +1465,8 @@ class VideoSlider(QtWidgets.QGraphicsView):
 
         if started_handle_drag:
             self._is_dragging_handle = True
+            self._drag_moved = False
+            self._press_pos = QtCore.QPoint(event_pos)
             self.sliderPressed.emit()
 
         # Connect to signals
@@ -1400,6 +1477,8 @@ class VideoSlider(QtWidgets.QGraphicsView):
             was_dragging_handle = bool(getattr(self, "_is_dragging_handle", False))
             self._active_drag_cleanup = None
             self._is_dragging_handle = False
+            self._drag_moved = False
+            self._press_pos = None
             self.unsetCursor()
             if move_function is not None:
                 try:
@@ -1437,17 +1516,28 @@ class VideoSlider(QtWidgets.QGraphicsView):
             self.cancelDrag()
             return
 
-        scenePos = self.mapToScene(event.pos())
+        event_pos = self._event_pos(event)
+        if self._is_dragging_handle and not self._drag_moved:
+            press_pos = getattr(self, "_press_pos", None)
+            if press_pos is not None:
+                if abs(event_pos.x() - press_pos.x()) < int(self._DRAG_THRESHOLD_PX):
+                    # Ignore 1-2px click jitter so a quick click never triggers a second
+                    # seek right before mouseReleaseEvent.
+                    event.accept()
+                    return
+            self._drag_moved = True
+
+        scenePos = self.mapToScene(event_pos)
 
         # Update cursor type based on current modifier key
         self._update_cursor_for_event(event)
 
         # Show hover tooltip only when not actively dragging the handle; repeated
-        # native QToolTip popups during drag cause focus/paint jitter on macOS/Windows.
+        # native QToolTip popups during drag cause focus/paint jitter on macOS/Windows/Linux.
         if self._get_val_tooltip and not self._is_dragging_handle:
             hover_frame_idx = self._toVal(self.mapMouseXToHandleX(scenePos.x()))
             tooltip = self._get_val_tooltip(hover_frame_idx)
-            QtWidgets.QToolTip.showText(event.globalPos(), tooltip, self)
+            QtWidgets.QToolTip.showText(self._event_global_pos(event), tooltip, self)
 
         self.mouseMoved.emit(scenePos.x(), scenePos.y())
         if self._is_dragging_handle:
@@ -1455,18 +1545,41 @@ class VideoSlider(QtWidgets.QGraphicsView):
 
     def mouseReleaseEvent(self, event):
         """Override method to emit mouseReleased signal on release."""
-        scenePos = self.mapToScene(event.pos())
+        event_pos = self._event_pos(event)
+        scenePos = self.mapToScene(event_pos)
         if self._is_dragging_handle and event.button() == QtCore.Qt.LeftButton:
-            # Ensure the exact release coordinate is reflected even when OS mouse
-            # move events were coalesced prior to release.
-            self.moveHandle(scenePos.x(), scenePos.y())
+            press_pos = getattr(self, "_press_pos", None)
+            moved_far = bool(self._drag_moved) or (
+                press_pos is not None
+                and abs(event_pos.x() - press_pos.x()) >= int(self._DRAG_THRESHOLD_PX)
+            )
+            if moved_far:
+                # Ensure the exact release coordinate is reflected even when OS mouse
+                # move events were coalesced prior to release.
+                self.moveHandle(scenePos.x(), scenePos.y())
 
         self.mouseReleased.emit(scenePos.x(), scenePos.y())
         event.accept()
 
     def focusOutEvent(self, event):
-        """Cancel any active drag if focus leaves the slider (e.g., modal dialog)."""
-        self.cancelDrag()
+        """Cancel any active drag if focus leaves the slider (e.g., modal dialog).
+
+        On Linux focus-follows-mouse/sloppy-focus WMs (i3, Sway, Hyprland, KDE),
+        moving vertically outside the slim slider bar while still holding the left
+        mouse button can fire a non-popup FocusOut without releasing the mouse;
+        preserve the drag in that case while still canceling on modal/window loss.
+        """
+        reason = event.reason() if event is not None else None
+        left_held = bool(QtWidgets.QApplication.mouseButtons() & QtCore.Qt.LeftButton)
+        if not (
+            left_held
+            and reason
+            not in (
+                QtCore.Qt.PopupFocusReason,
+                QtCore.Qt.ActiveWindowFocusReason,
+            )
+        ):
+            self.cancelDrag()
         super(VideoSlider, self).focusOutEvent(event)
 
     def hideEvent(self, event):
@@ -1499,7 +1612,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
         Args:
             event
         """
-        scenePos = self.mapToScene(event.pos())
+        scenePos = self.mapToScene(self._event_pos(event))
 
         # Do nothing if not enabled
         if not self.enabled():
@@ -1508,7 +1621,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
         if not self.box_rect.contains(scenePos):
             return
 
-        if event.modifiers() == QtCore.Qt.ShiftModifier:
+        if self._action_modifiers(event) == QtCore.Qt.ShiftModifier:
             self.contiguousSelectionMarksAroundVal(self._toVal(scenePos.x()))
 
     def leaveEvent(self, event):

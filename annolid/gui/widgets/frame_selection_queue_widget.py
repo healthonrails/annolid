@@ -540,7 +540,10 @@ class FrameSelectionQueueWidget(QtWidgets.QWidget):
 
     def set_current_frame(self, frame_index: Optional[int]) -> None:
         self._current_frame = int(frame_index) if frame_index is not None else None
-        if self._current_frame is None:
+        if (
+            self._current_frame is None
+            or self._current_frame not in self._items_by_frame
+        ):
             return
         for row in range(self.frame_list.count()):
             item = self.frame_list.item(row)

@@ -2616,7 +2616,7 @@ class Canvas(
             return True
         return False
 
-    def loadPixmap(self, pixmap, clear_shapes=True):
+    def loadPixmap(self, pixmap, clear_shapes=True, *, defer_ai_sync: bool = False):
         guard_prompt_state = self._has_active_ai_prompt_state()
         previous_signature = (
             self._ai_model_image_signature_value() if guard_prompt_state else None
@@ -2653,7 +2653,7 @@ class Canvas(
             ):
                 self._clear_ai_prompt_state()
         if self._ai_model is not None and not self.pixmap.isNull():
-            if self._inflight_prompt_workers:
+            if defer_ai_sync or self._inflight_prompt_workers:
                 self._ai_model_image_dirty = True
             else:
                 self._sync_ai_model_image(force=bool(self._ai_model_image_dirty))
@@ -2675,7 +2675,10 @@ class Canvas(
             and not self.pixmap.isNull()
             and self.sam_predictor
         ):
-            self.samEmbedding()
+            if defer_ai_sync:
+                self._sam_embedding_dirty = True
+            else:
+                self.samEmbedding()
         self.update()
 
     def closeEvent(self, event):

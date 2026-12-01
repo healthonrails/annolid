@@ -1729,6 +1729,7 @@ class CanvasAiPromptMixin:
             interpolation=cv2.INTER_LINEAR,
         )
         self.sam_predictor.set_image(image)
+        self._sam_embedding_dirty = False
         self.update()
 
     def samPrompt(self, points, labels):
@@ -1742,7 +1743,9 @@ class CanvasAiPromptMixin:
                 )
                 self._sam_predictor_missing_logged = True
             return
-        if not hasattr(self, "sam_image_scale"):
+        if not hasattr(self, "sam_image_scale") or bool(
+            getattr(self, "_sam_embedding_dirty", False)
+        ):
             try:
                 self.samEmbedding()
             except Exception:

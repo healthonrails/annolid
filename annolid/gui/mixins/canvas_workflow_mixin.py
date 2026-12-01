@@ -85,10 +85,14 @@ class CanvasWorkflowMixin:
         self.filename = str(filename)
         self.image = qimage
         self.imageData = qimage
-        is_scrubbing = bool(
-            callable(getattr(self, "_is_slider_scrubbing_active", None))
-            and self._is_slider_scrubbing_active()
-        )
+        active_drag_fn = getattr(self, "_is_active_drag_scrubbing", None)
+        if callable(active_drag_fn):
+            is_scrubbing = bool(active_drag_fn())
+        else:
+            is_scrubbing = bool(
+                callable(getattr(self, "_is_slider_scrubbing_active", None))
+                and self._is_slider_scrubbing_active()
+            )
         sync_frame_jump = getattr(self, "_sync_frame_jump_input", None)
         if callable(sync_frame_jump):
             display_frame = (
@@ -98,7 +102,15 @@ class CanvasWorkflowMixin:
             )
             sync_frame_jump(display_frame)
         pixmap = QtGui.QPixmap.fromImage(qimage)
-        self.canvas.loadPixmap(pixmap)
+        defer_ai_sync = bool(
+            is_scrubbing
+            or getattr(self, "isPlaying", False)
+            or getattr(self, "video_loader", None) is not None
+        )
+        try:
+            self.canvas.loadPixmap(pixmap, defer_ai_sync=defer_ai_sync)
+        except TypeError:
+            self.canvas.loadPixmap(pixmap)
         self.setClean()
 
         video_file_key_for_zoom = (
