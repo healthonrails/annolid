@@ -16,7 +16,20 @@ class AudioLoader:
     """
 
     def __init__(self, file_path: str, fps: float = 29.97):
+        self._source_path = str(file_path)
         self._buffer = AudioBuffer.from_file(file_path, fps=float(fps))
+
+    @property
+    def source_path(self) -> str:
+        return str(self._buffer.source_path or self._source_path)
+
+    @property
+    def buffer(self) -> AudioBuffer:
+        return self._buffer
+
+    @property
+    def num_channels(self) -> int:
+        return int(getattr(self._buffer, "num_channels", 1) or 1)
 
     @property
     def audio_data(self):

@@ -133,6 +133,9 @@ def _prepare_audio_array(samples) -> Optional[np.ndarray]:
     elif arr.ndim == 2:
         if arr.shape[0] == 0 or arr.shape[1] == 0:
             return None
+        # Normalize librosa-style (channels, frames) to PortAudio (frames, channels).
+        if arr.shape[0] <= 8 and arr.shape[1] > arr.shape[0]:
+            arr = arr.T
         arr = np.ascontiguousarray(arr)
     else:
         arr = np.ascontiguousarray(arr.reshape(-1))
@@ -236,12 +239,18 @@ def _start_output_stream_locked(arr: np.ndarray, sample_rate: int) -> bool:
 
     channels = 1 if arr.ndim == 1 else int(arr.shape[1])
     total_frames = int(arr.shape[0])
-    fade_samples = min(total_frames, max(0, int(round(sample_rate * 0.004))))
-    fade_ramp = (
+    fade_samples = min(total_frames // 2, max(0, int(round(sample_rate * 0.004))))
+    fade_in_ramp = (
         np.linspace(0.0, 1.0, fade_samples, dtype=np.float32)
         if fade_samples > 1
         else None
     )
+    fade_out_ramp = (
+        np.linspace(1.0, 0.0, fade_samples, dtype=np.float32)
+        if fade_samples > 1
+        else None
+    )
+    fade_out_start = total_frames - fade_samples
     cursor = [0]
     _PLAYBACK_GENERATION += 1
     gen = _PLAYBACK_GENERATION
@@ -261,13 +270,25 @@ def _start_output_stream_locked(arr: np.ndarray, sample_rate: int) -> bool:
         else:
             outdata[:take, :channels] = chunk
 
-        if fade_ramp is not None and pos < fade_samples:
+        if fade_in_ramp is not None and pos < fade_samples:
             fade_end = min(take, fade_samples - pos)
-            ramp_slice = fade_ramp[pos : pos + fade_end]
+            ramp_slice = fade_in_ramp[pos : pos + fade_end]
             if channels == 1:
                 outdata[:fade_end, 0] *= ramp_slice
             else:
                 outdata[:fade_end, :channels] *= ramp_slice[:, np.newaxis]
+
+        if fade_out_ramp is not None and pos + take > fade_out_start:
+            ov_start = max(pos, fade_out_start)
+            ov_end = pos + take
+            out_off = ov_start - pos
+            out_end = ov_end - pos
+            ramp_off = ov_start - fade_out_start
+            ramp_slice = fade_out_ramp[ramp_off : ramp_off + (out_end - out_off)]
+            if channels == 1:
+                outdata[out_off:out_end, 0] *= ramp_slice
+            else:
+                outdata[out_off:out_end, :channels] *= ramp_slice[:, np.newaxis]
 
         if take < frames:
             outdata[take:].fill(0)

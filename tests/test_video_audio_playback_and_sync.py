@@ -525,13 +525,19 @@ def test_audio_widget_downsampling_click_play_all_wav_fallback_and_lean_mode(
         widget.close()
         assert stop_calls["count"] >= before_close
 
-    # Lean install fallback when matplotlib is unavailable does not crash.
-    monkeypatch.setattr(audio_widget_mod, "Figure", None)
-    monkeypatch.setattr(audio_widget_mod, "FigureCanvas", None)
+    # Lean install mode works natively without matplotlib (renders waveform + spectrogram via Qt).
+    def _block_matplotlib(name, *args, **kwargs):
+        if name == "matplotlib" or name.startswith("matplotlib."):
+            raise ImportError("no matplotlib")
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_matplotlib)
     lean_widget = AudioWidget(str(tmp_path / "clip.mp4"), audio_loader=loader)
     try:
-        assert lean_widget._has_matplotlib is False
         assert lean_widget._duration_sec > 0.0
+        assert lean_widget.canvas.has_audio is True
+        lean_widget.resize(640, 320)
+        assert not lean_widget.canvas.splitter.grab().isNull()
     finally:
         lean_widget.close()
 

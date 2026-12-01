@@ -5,14 +5,20 @@ import math
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
+import tempfile
 from typing import List, Optional, Sequence, Tuple
 import warnings
+import wave
 
 import numpy as np
 
 DEFAULT_FFMPEG_AUDIO_TIMEOUT_SEC = 60.0
+DEFAULT_FFPROBE_TIMEOUT_SEC = 5.0
 _RESAMPLE_CHUNK_SAMPLES = 262_144
+_IEEE_FLOAT_GUID = b"\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+_PCM_GUID = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 
 
 class AudioLoadError(RuntimeError):
@@ -52,6 +58,261 @@ def _resolve_ffmpeg_binary() -> Optional[str]:
         pass
 
     return None
+
+
+def _resolve_ffprobe_binary() -> Optional[str]:
+    """Resolve ffprobe from PATH or adjacent to the resolved ffmpeg binary."""
+    found = shutil.which("ffprobe")
+    if found:
+        return found
+    ffmpeg = _resolve_ffmpeg_binary()
+    if ffmpeg:
+        ffmpeg_path = Path(ffmpeg)
+        probe_name = (
+            "ffprobe.exe" if ffmpeg_path.suffix.lower() == ".exe" else "ffprobe"
+        )
+        sibling = ffmpeg_path.with_name(probe_name)
+        if sibling.is_file():
+            return str(sibling)
+    return None
+
+
+def _probe_audio_stream_metadata(
+    file_path: str,
+    *,
+    timeout: float = DEFAULT_FFPROBE_TIMEOUT_SEC,
+) -> Tuple[Optional[int], Optional[int]]:
+    """Best-effort ffprobe query returning ``(sample_rate, channels)``."""
+    ffprobe = _resolve_ffprobe_binary()
+    if not ffprobe:
+        return None, None
+    cmd = [
+        ffprobe,
+        "-v",
+        "error",
+        "-select_streams",
+        "a:0",
+        "-show_entries",
+        "stream=sample_rate,channels",
+        "-of",
+        "default=nw=1:nk=1",
+        file_path,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    if proc.returncode != 0 or not proc.stdout:
+        return None, None
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    sr: Optional[int] = None
+    ch: Optional[int] = None
+    # ffprobe preserves entry order (sample_rate, channels) or prints integers.
+    for idx, val in enumerate(lines[:2]):
+        try:
+            parsed = int(float(val))
+        except ValueError:
+            continue
+        if idx == 0 and parsed > 0:
+            sr = parsed
+        elif idx == 1 and parsed > 0:
+            ch = parsed
+    return sr, ch
+
+
+def _infer_channel_count(samples: np.ndarray) -> int:
+    arr = np.asarray(samples)
+    if arr.ndim != 2 or arr.size == 0:
+        return 1
+    if arr.shape[0] <= 8 and arr.shape[1] > arr.shape[0]:
+        return int(arr.shape[0])
+    return int(arr.shape[1])
+
+
+def _normalize_samples_for_write(samples: np.ndarray) -> Tuple[np.ndarray, int]:
+    """Normalize 1D or 2D audio into finite float32 shaped ``(N,)`` or ``(N, C)``."""
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size == 0:
+        return np.empty(0, dtype=np.float32), 1
+    if arr.ndim == 2:
+        if arr.shape[0] <= 8 and arr.shape[1] > arr.shape[0]:
+            arr = arr.T
+        channels = int(arr.shape[1])
+        if channels == 1:
+            arr = arr[:, 0]
+    elif arr.ndim > 2:
+        arr = arr.reshape(-1)
+        channels = 1
+    else:
+        channels = 1
+    if not np.isfinite(arr).all():
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+    return np.ascontiguousarray(arr, dtype=np.float32), channels
+
+
+def _load_audio_wav_native(
+    file_path: str,
+) -> Optional[Tuple[np.ndarray, int, int]]:
+    """Decode uncompressed PCM (8/16/24/32-bit) or IEEE float WAV without external deps.
+
+    Preserves the exact native sample rate (including ultrasonic 192–384 kHz files).
+    Returns ``None`` if the file uses an unsupported/compressed WAV codec so callers
+    can fall back to soundfile, librosa, or ffmpeg.
+    """
+    path = Path(file_path)
+    if path.suffix.lower() != ".wav" or not path.is_file():
+        return None
+
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(12)
+            if len(header) < 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+                return None
+            audio_format: Optional[int] = None
+            channels = 0
+            sample_rate = 0
+            bits_per_sample = 0
+            data_bytes: Optional[bytes] = None
+            while True:
+                chunk_hdr = fh.read(8)
+                if len(chunk_hdr) < 8:
+                    break
+                chunk_id, chunk_size = struct.unpack("<4sI", chunk_hdr)
+                if chunk_id == b"fmt ":
+                    fmt_body = fh.read(chunk_size)
+                    if len(fmt_body) < 16:
+                        return None
+                    (
+                        audio_format,
+                        channels,
+                        sample_rate,
+                        _byte_rate,
+                        _block_align,
+                        bits_per_sample,
+                    ) = struct.unpack("<HHIIHH", fmt_body[:16])
+                    if audio_format == 0xFFFE and len(fmt_body) >= 40:
+                        subformat = fmt_body[24:40]
+                        if subformat == _PCM_GUID:
+                            audio_format = 1
+                        elif subformat == _IEEE_FLOAT_GUID:
+                            audio_format = 3
+                elif chunk_id == b"data":
+                    data_bytes = fh.read(chunk_size)
+                else:
+                    fh.seek(chunk_size, os.SEEK_CUR)
+                if chunk_size % 2 == 1:
+                    fh.seek(1, os.SEEK_CUR)
+    except OSError:
+        return None
+
+    if (
+        audio_format not in (1, 3)
+        or channels <= 0
+        or sample_rate <= 0
+        or not data_bytes
+    ):
+        return None
+
+    bytes_per_sample = bits_per_sample // 8
+    frame_stride = bytes_per_sample * channels
+    if bytes_per_sample <= 0 or frame_stride <= 0:
+        return None
+    usable = (len(data_bytes) // frame_stride) * frame_stride
+    if usable <= 0:
+        return None
+    view = memoryview(data_bytes)[:usable]
+
+    if audio_format == 1:
+        if bits_per_sample == 8:
+            samples = (
+                np.frombuffer(view, dtype=np.uint8).astype(np.float32)
+                - np.float32(128.0)
+            ) / np.float32(128.0)
+        elif bits_per_sample == 16:
+            samples = np.frombuffer(view, dtype="<i2").astype(np.float32) / np.float32(
+                32768.0
+            )
+        elif bits_per_sample == 24:
+            raw = np.frombuffer(view, dtype=np.uint8).reshape(-1, 3)
+            vals = (
+                raw[:, 0].astype(np.int32)
+                | (raw[:, 1].astype(np.int32) << 8)
+                | (raw[:, 2].astype(np.int32) << 16)
+            )
+            vals = np.where(vals >= 0x800000, vals - 0x1000000, vals)
+            samples = vals.astype(np.float32) / np.float32(8388608.0)
+        elif bits_per_sample == 32:
+            samples = np.frombuffer(view, dtype="<i4").astype(np.float32) / np.float32(
+                2147483648.0
+            )
+        else:
+            return None
+    elif audio_format == 3:
+        if bits_per_sample == 32:
+            samples = np.frombuffer(view, dtype="<f4").astype(np.float32, copy=True)
+        elif bits_per_sample == 64:
+            samples = np.frombuffer(view, dtype="<f8").astype(np.float32)
+        else:
+            return None
+    else:
+        return None
+
+    if channels > 1:
+        samples = samples.reshape(-1, channels)
+    return _to_mono_float32(samples), int(sample_rate), int(channels)
+
+
+def write_audio_file_atomic(
+    save_path: str | Path, samples: np.ndarray, sample_rate: int
+) -> None:
+    """Atomically write mono/stereo float samples to WAV (stdlib) or FLAC/OGG (soundfile)."""
+    sr = int(sample_rate)
+    if sr <= 0:
+        raise ValueError(f"Invalid sample rate: {sample_rate}")
+    arr, channels = _normalize_samples_for_write(samples)
+    if arr.size == 0:
+        raise ValueError("Cannot write empty audio buffer.")
+
+    target = Path(save_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    suffix = target.suffix.lower() or ".wav"
+
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent), prefix=f".{target.stem}_", suffix=suffix
+    )
+    os.close(fd)
+    try:
+        sf = None
+        if suffix != ".wav":
+            try:
+                import soundfile as sf  # type: ignore
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Saving '{suffix}' audio requires the optional 'soundfile' package."
+                ) from exc
+
+        if sf is not None:
+            sf.write(tmp_name, arr, sr)
+        else:
+            pcm16 = np.clip(np.round(arr * 32767.0), -32768, 32767).astype("<i2")
+            with wave.open(tmp_name, "wb") as wf:
+                wf.setnchannels(channels)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm16.tobytes())
+        os.replace(tmp_name, str(target))
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _to_mono_float32(samples: np.ndarray) -> np.ndarray:
@@ -162,6 +423,9 @@ class AudioBuffer:
     sample_rate: int
     fps: float = 29.97
     playhead_sample: int = 0
+    source_path: Optional[str] = None
+    num_channels: int = 1
+    native_sample_rate: Optional[int] = None
 
     @classmethod
     def from_file(
@@ -174,12 +438,18 @@ class AudioBuffer:
     ) -> "AudioBuffer":
         """Load audio from an audio/video file.
 
-        Prefers `librosa` when available, but falls back to decoding via `ffmpeg`
-        (which is commonly available in Annolid environments) for video files or
-        when librosa's backend cannot open the media.
+        Decode priority for non-video audio files:
+        1. Zero-dependency native WAV reader (preserves ultrasonic sample rates).
+        2. `soundfile` when installed (fast, preserves native sample rate for WAV/FLAC/OGG).
+        3. `librosa` when installed.
+        4. `ffmpeg` (with best-effort `ffprobe` native sample-rate preservation).
+
+        Video containers decode directly through `ffmpeg`.
         """
         data: np.ndarray
         sr: int
+        eff_fps = float(fps) if fps and fps > 0 else 29.97
+        suffix = Path(file_path).suffix.lower()
 
         # Video containers are best handled by ffmpeg to avoid librosa's
         # deprecated audioread fallback path.
@@ -197,39 +467,106 @@ class AudioBuffer:
             ".ts",
             ".m2ts",
         }
-        looks_like_video = Path(file_path).suffix.lower() in video_suffixes
+        looks_like_video = suffix in video_suffixes
 
-        try:
-            import librosa  # type: ignore
-        except Exception:
-            librosa = None  # type: ignore
-
-        if librosa is not None and not looks_like_video:
-            try:
-                with warnings.catch_warnings():
-                    warnings.filterwarnings(
-                        "ignore",
-                        message=r".*librosa\.core\.audio\.__audioread_load.*",
-                        category=FutureWarning,
-                    )
-                    data, sr = librosa.load(file_path, sr=sample_rate, mono=True)
-                return cls(
-                    audio_data=_to_mono_float32(np.asarray(data)),
-                    sample_rate=int(sr),
-                    fps=float(fps) if fps and fps > 0 else 29.97,
+        def _finalize(
+            raw_samples: np.ndarray,
+            native_sr: int,
+            channels: int,
+        ) -> "AudioBuffer":
+            mono = _to_mono_float32(raw_samples)
+            out_sr = int(native_sr)
+            if (
+                sample_rate is not None
+                and int(sample_rate) > 0
+                and int(sample_rate) != out_sr
+            ):
+                target_len = max(
+                    1, int(round(mono.shape[0] * (float(sample_rate) / float(out_sr))))
                 )
-            except Exception:
-                # Fall back to ffmpeg below.
-                pass
+                mono = _resample_linear_float32(mono, target_len)
+                out_sr = int(sample_rate)
+            return cls(
+                audio_data=mono,
+                sample_rate=out_sr,
+                fps=eff_fps,
+                source_path=str(file_path),
+                num_channels=max(1, int(channels)),
+                native_sample_rate=int(native_sr),
+            )
 
-        target_sr = (
-            int(sample_rate) if sample_rate is not None else int(ffmpeg_sample_rate)
-        )
+        if not looks_like_video:
+            # 1. Zero-dependency native WAV reader (handles 8/16/24/32-bit PCM & IEEE float)
+            if suffix == ".wav":
+                wav_decoded = _load_audio_wav_native(file_path)
+                if wav_decoded is not None:
+                    wav_samples, wav_sr, wav_ch = wav_decoded
+                    return _finalize(wav_samples, wav_sr, wav_ch)
+
+            # 2. Fast soundfile path (FLAC/OGG/AIFF/non-standard WAV without librosa import)
+            try:
+                import soundfile as sf  # type: ignore
+            except Exception:
+                sf = None  # type: ignore
+            if sf is not None:
+                try:
+                    sf_data, sf_sr = sf.read(
+                        file_path, dtype="float32", always_2d=False
+                    )
+                    if sf_sr and int(sf_sr) > 0 and np.asarray(sf_data).size > 0:
+                        return _finalize(
+                            np.asarray(sf_data),
+                            int(sf_sr),
+                            _infer_channel_count(sf_data),
+                        )
+                except Exception:
+                    pass
+
+            # 3. Librosa fallback (e.g. MP3/M4A if soundfile couldn't open)
+            try:
+                import librosa  # type: ignore
+            except Exception:
+                librosa = None  # type: ignore
+            if librosa is not None:
+                try:
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings(
+                            "ignore",
+                            message=r".*librosa\.core\.audio\.__audioread_load.*",
+                            category=FutureWarning,
+                        )
+                        data, sr = librosa.load(file_path, sr=sample_rate, mono=True)
+                    return cls(
+                        audio_data=_to_mono_float32(np.asarray(data)),
+                        sample_rate=int(sr),
+                        fps=eff_fps,
+                        source_path=str(file_path),
+                        num_channels=1,
+                        native_sample_rate=int(sr),
+                    )
+                except Exception:
+                    pass
+
+        probed_sr: Optional[int] = None
+        probed_ch: Optional[int] = None
+        if sample_rate is None:
+            probed_sr, probed_ch = _probe_audio_stream_metadata(file_path)
+            target_sr = (
+                int(probed_sr)
+                if probed_sr and probed_sr > 0
+                else int(ffmpeg_sample_rate)
+            )
+        else:
+            target_sr = int(sample_rate)
+
         data, sr = _load_audio_ffmpeg(file_path, sample_rate=target_sr, channels=1)
         return cls(
-            audio_data=np.asarray(data),
+            audio_data=np.asarray(data, dtype=np.float32),
             sample_rate=int(sr),
-            fps=float(fps) if fps and fps > 0 else 29.97,
+            fps=eff_fps,
+            source_path=str(file_path),
+            num_channels=max(1, int(probed_ch or 1)),
+            native_sample_rate=int(probed_sr or sr),
         )
 
     @property
@@ -244,6 +581,17 @@ class AudioBuffer:
             return 0
         samples = int(round(frame_index / float(self.fps) * self.sample_rate))
         return max(0, min(samples, int(self.audio_data.shape[0])))
+
+    def time_to_frame_index(self, time_s: float) -> int:
+        if not self.fps or float(self.fps) <= 0.0:
+            return 0
+        return max(0, int(round(max(0.0, float(time_s)) * float(self.fps))))
+
+    def frame_for_sample_index(self, sample_index: int) -> int:
+        if self.sample_rate <= 0 or not self.fps or float(self.fps) <= 0.0:
+            return 0
+        sec = max(0, int(sample_index)) / float(self.sample_rate)
+        return max(0, int(round(sec * float(self.fps))))
 
     def samples_for_frame(self, frame_index: int) -> np.ndarray:
         start = self.frame_to_sample_index(frame_index)
@@ -281,6 +629,24 @@ class AudioBuffer:
             return None, None
         end = start + (1.0 / float(self.fps))
         return start, end
+
+    def peak_dbfs(self) -> Optional[float]:
+        """Compute full-buffer peak amplitude in dBFS."""
+        if self.audio_data.size == 0:
+            return None
+        peak = float(np.max(np.abs(self.audio_data)))
+        if peak <= 1e-6:
+            return -120.0
+        return 20.0 * math.log10(min(1.0, peak))
+
+    def rms_dbfs(self) -> Optional[float]:
+        """Compute full-buffer RMS level in dBFS."""
+        if self.audio_data.size == 0:
+            return None
+        rms = float(np.sqrt(np.mean(np.square(self.audio_data, dtype=np.float64))))
+        if rms <= 1e-6:
+            return -120.0
+        return 20.0 * math.log10(min(1.0, rms))
 
     def rms_dbfs_at_time(
         self, time_s: float, *, window_s: float = 0.05
