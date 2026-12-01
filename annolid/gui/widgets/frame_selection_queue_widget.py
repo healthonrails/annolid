@@ -16,9 +16,7 @@ import cv2
 import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
 
-from annolid.annotation.negative_frames import discover_negative_frame_indices
 from annolid.core.media.video import CV2Video, read_capture_frame_bgr
-from annolid.data.frame_sampling import discover_labeled_frame_indices
 from annolid.gui.qt_compat import configure_compact_combo
 from annolid.services.frame_selection import (
     FrameSelectionResult,
@@ -442,7 +440,11 @@ class FrameSelectionQueueWidget(QtWidgets.QWidget):
             self._start_thumbnail_worker()
 
     def refresh_labeled_status(self) -> None:
-        """Re-scan dual annotation storage to refresh labeled/negative/pending badges."""
+        """Inspect dual annotation storage for queued frames without scanning the entire video."""
+        if not self._items_by_frame:
+            self._labeled_frames = set()
+            self._negative_frames = set()
+            return
         if self._annotation_dir is None:
             self._labeled_frames = {
                 idx
@@ -451,18 +453,62 @@ class FrameSelectionQueueWidget(QtWidgets.QWidget):
             }
             self._negative_frames = set()
             return
-        discovered = discover_labeled_frame_indices(
-            self._annotation_dir, require_shapes=True, include_negative=True
+
+        folder = Path(self._annotation_dir)
+        if not folder.is_dir():
+            self._labeled_frames = set()
+            self._negative_frames = set()
+            return
+
+        from annolid.annotation.negative_frames import (
+            is_labeled_frame_payload,
+            is_negative_frame_payload,
         )
-        negatives, _conflicts = discover_negative_frame_indices(self._annotation_dir)
-        self._negative_frames = {
-            idx for idx in self._items_by_frame if idx in negatives
-        }
-        self._labeled_frames = {
-            idx
-            for idx in self._items_by_frame
-            if idx in discovered or idx in self._negative_frames
-        }
+        from annolid.infrastructure import AnnotationStore, load_labelme_json
+
+        queued_indices = sorted(int(idx) for idx in self._items_by_frame)
+        labeled: set[int] = set()
+        negatives: set[int] = set()
+
+        # 1. Targeted per-frame JSON lookups for queued frames only.
+        stem = folder.name
+        for idx in queued_indices:
+            for candidate in (
+                folder / f"{stem}_{idx:09d}.json",
+                folder / f"{idx:09d}.json",
+            ):
+                if not candidate.is_file():
+                    continue
+                try:
+                    payload = load_labelme_json(candidate)
+                except Exception:
+                    continue
+                if is_negative_frame_payload(payload):
+                    negatives.add(idx)
+                    labeled.add(idx)
+                elif is_labeled_frame_payload(payload, include_negative=True):
+                    labeled.add(idx)
+                break
+
+        # 2. Targeted NDJSON AnnotationStore lookups for queued frames only.
+        remaining = [idx for idx in queued_indices if idx not in negatives]
+        if remaining:
+            try:
+                stub = folder / f"{stem}_000000000.json"
+                store = AnnotationStore.for_frame_path(stub)
+                if store.store_path.is_file():
+                    records = store.get_frames_fast(remaining)
+                    for idx, record in records.items():
+                        if is_negative_frame_payload(record):
+                            negatives.add(int(idx))
+                            labeled.add(int(idx))
+                        elif is_labeled_frame_payload(record, include_negative=True):
+                            labeled.add(int(idx))
+            except Exception:
+                pass
+
+        self._negative_frames = negatives
+        self._labeled_frames = labeled
 
     def mark_frame_labeled(
         self,

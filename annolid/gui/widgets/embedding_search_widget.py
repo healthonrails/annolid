@@ -22,6 +22,8 @@ class EmbeddingSearchWidget(QtWidgets.QWidget):
     markFramesRequested = QtCore.Signal(list)
     clearMarkedFramesRequested = QtCore.Signal()
 
+    _DEFER_HIDDEN_LIST_THRESHOLD = 500
+
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent)
         # Capture a stable reference before Qt reparents this widget (e.g. when
@@ -37,6 +39,7 @@ class EmbeddingSearchWidget(QtWidgets.QWidget):
         self._is_running: bool = False
         self._search_started_monotonic: Optional[float] = None
         self._all_files: List[Path] = []
+        self._file_list_dirty: bool = False
         self._video_path: Optional[Path] = None
         self._annotation_dir: Optional[Path] = None
         self._query_frame_index: Optional[int] = None
@@ -257,11 +260,32 @@ class EmbeddingSearchWidget(QtWidgets.QWidget):
 
     def set_files(self, files: List[Path]) -> None:
         """Populate the file list with available frame image paths."""
-        self._all_files = sorted(Path(f).resolve() for f in files)
+        parent_cache: dict[Path, Path] = {}
+        normalized: List[Path] = []
+        for raw_path in files:
+            p = Path(raw_path)
+            parent = p.parent
+            resolved_parent = parent_cache.get(parent)
+            if resolved_parent is None:
+                try:
+                    resolved_parent = parent.resolve()
+                except OSError:
+                    resolved_parent = parent
+                parent_cache[parent] = resolved_parent
+            normalized.append(resolved_parent / p.name)
+        self._all_files = sorted(normalized)
+        if (
+            not self.isVisible()
+            and len(self._all_files) > self._DEFER_HIDDEN_LIST_THRESHOLD
+        ):
+            self._file_list_dirty = True
+            return
+        self._file_list_dirty = False
         self._refresh_file_list()
 
     def clear_files(self) -> None:
         self._all_files = []
+        self._file_list_dirty = False
         self._refresh_file_list()
 
     def set_video_path(self, path: Optional[Path]) -> None:
@@ -735,6 +759,13 @@ class EmbeddingSearchWidget(QtWidgets.QWidget):
         super().closeEvent(event)
 
     # type: ignore[override]
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        if self._file_list_dirty:
+            self._file_list_dirty = False
+            self._refresh_file_list()
+
+    # type: ignore[override]
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
         super().resizeEvent(event)
         self._update_image_label()
@@ -754,20 +785,27 @@ class EmbeddingSearchWidget(QtWidgets.QWidget):
             self._image_label.setToolTip("")
 
     def _refresh_file_list(self) -> None:
-        self._file_list.clear()
-        if not self._all_files:
-            return
-        filter_text = self._file_filter.text().strip().lower()
-        for path in self._all_files:
-            name = path.name
-            if filter_text and filter_text not in name.lower():
-                continue
-            item = QtWidgets.QListWidgetItem(name)
-            item.setToolTip(str(path))
-            item.setData(QtCore.Qt.UserRole, str(path))
-            self._file_list.addItem(item)
+        updates_enabled = self._file_list.updatesEnabled()
+        self._file_list.setUpdatesEnabled(False)
+        try:
+            with QtCore.QSignalBlocker(self._file_list):
+                self._file_list.clear()
+                if not self._all_files:
+                    return
+                filter_text = self._file_filter.text().strip().lower()
+                for path in self._all_files:
+                    name = path.name
+                    if filter_text and filter_text not in name.lower():
+                        continue
+                    item = QtWidgets.QListWidgetItem(name)
+                    item.setToolTip(str(path))
+                    item.setData(QtCore.Qt.UserRole, str(path))
+                    self._file_list.addItem(item)
+        finally:
+            self._file_list.setUpdatesEnabled(updates_enabled)
 
     def _apply_file_filter(self) -> None:
+        self._file_list_dirty = False
         self._refresh_file_list()
 
     def _on_file_selected(self) -> None:

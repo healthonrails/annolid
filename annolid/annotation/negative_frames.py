@@ -162,17 +162,27 @@ def discover_negative_frame_indices(
             if has_non_zone_shapes(payload):
                 conflicts.add(int(fidx))
 
-    # 2. NDJSON AnnotationStore.
+    # 2. NDJSON AnnotationStore (streaming binary filter avoids parsing non-negative frames).
     try:
         stub = folder / f"{folder.name}_000000000.json"
         store = AnnotationStore.for_frame_path(stub)
         if store.store_path.is_file():
-            for fidx in store.iter_frames():
-                record = store.get_frame(int(fidx))
-                if is_negative_frame_payload(record):
+            if hasattr(store, "scan_records_containing_bytes"):
+                matched_records = store.scan_records_containing_bytes(
+                    (NEGATIVE_FRAME_FLAG.encode("utf-8"),),
+                    record_predicate=is_negative_frame_payload,
+                )
+                for fidx, record in matched_records.items():
                     negatives.add(int(fidx))
                     if has_non_zone_shapes(record):
                         conflicts.add(int(fidx))
+            else:
+                for fidx in store.iter_frames():
+                    record = store.get_frame(int(fidx))
+                    if is_negative_frame_payload(record):
+                        negatives.add(int(fidx))
+                        if has_non_zone_shapes(record):
+                            conflicts.add(int(fidx))
     except Exception:
         pass
 

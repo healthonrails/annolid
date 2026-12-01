@@ -120,14 +120,127 @@ class FramePlaybackMixin:
             except Exception:
                 pass
 
+    def _is_slider_scrubbing_active(self) -> bool:
+        if bool(getattr(self, "_is_slider_scrubbing", False)):
+            return True
+        seekbar = getattr(self, "seekbar", None)
+        is_dragging_fn = getattr(seekbar, "isDragging", None)
+        if callable(is_dragging_fn):
+            try:
+                return bool(is_dragging_fn())
+            except Exception:
+                return False
+        return False
+
+    def _sync_frame_side_panels(self, frame_number: int) -> None:
+        if hasattr(self, "_refresh_ethogram_active_badges"):
+            try:
+                self._refresh_ethogram_active_badges(frame_number)
+            except Exception:
+                pass
+        if hasattr(self, "_sync_boris_media_and_streams"):
+            try:
+                self._sync_boris_media_and_streams(frame_number)
+            except Exception:
+                pass
+        self._update_audio_playhead(frame_number)
+        if self.isPlaying and not self._suppress_audio_seek:
+            if hasattr(self, "_play_synchronized_video_audio"):
+                self._play_synchronized_video_audio(frame_number)
+            else:
+                audio_loader = self._active_audio_loader()
+                if audio_loader:
+                    audio_loader.play(start_frame=frame_number)
+            if hasattr(self, "_anchor_playback_clock"):
+                self._anchor_playback_clock(frame_number)
+        if self.caption_widget is not None:
+            self.caption_widget.set_image_path(self.filename)
+        should_refresh_embedding = True
+        if bool(getattr(self, "isPlaying", False)):
+            stride = int(getattr(self, "_PLAYBACK_EMBEDDING_SYNC_STRIDE", 5) or 5)
+            stride = max(1, stride)
+            should_refresh_embedding = (int(frame_number) % stride) == 0
+        if should_refresh_embedding:
+            self._update_embedding_query_frame()
+        queue_widget = getattr(self, "frame_selection_queue_widget", None)
+        if queue_widget is not None and not bool(getattr(self, "isPlaying", False)):
+            try:
+                queue_widget.set_current_frame(frame_number)
+            except Exception:
+                pass
+
+    def _on_seekbar_slider_pressed(self) -> None:
+        self._is_slider_scrubbing = True
+        was_playing = bool(getattr(self, "isPlaying", False))
+        self._resume_playback_after_scrub = was_playing
+        if was_playing:
+            stop_playing = getattr(self, "stopPlaying", None)
+            if callable(stop_playing):
+                stop_playing()
+            else:
+                self.isPlaying = False
+        frame_loader = getattr(self, "frame_loader", None)
+        set_scrubbing = getattr(frame_loader, "set_scrubbing", None)
+        if callable(set_scrubbing):
+            set_scrubbing(True)
+
+    def _on_seekbar_slider_released(self) -> None:
+        self._is_slider_scrubbing = False
+        setattr(self, "_scrub_enrichment_token", "")
+        frame_loader = getattr(self, "frame_loader", None)
+        set_scrubbing = getattr(frame_loader, "set_scrubbing", None)
+        if callable(set_scrubbing):
+            set_scrubbing(False)
+
+        target_frame = getattr(self, "frame_number", None)
+        if target_frame is not None and getattr(self, "video_loader", None) is not None:
+            target_idx = int(target_frame)
+            self.filename = str(self._frame_image_path(target_idx))
+            self.current_frame_time_stamp = self._resolve_frame_timestamp_ms(target_idx)
+            self._sync_frame_jump_input(target_idx)
+            self._sync_seekbar_value(target_idx)
+            if getattr(self, "timeline_panel", None) is not None:
+                self.timeline_panel.set_current_frame(target_idx)
+            self._sync_frame_side_panels(target_idx)
+            same_frame_preview_only = (
+                getattr(self, "_last_rendered_frame_number", None) == target_idx
+                and bool(getattr(self, "_last_rendered_was_scrub_preview", False))
+                and not bool((getattr(self, "_config", None) or {}).get("keep_prev"))
+                and getattr(self, "image", None) is not None
+                and callable(getattr(self, "_run_frame_enrichment", None))
+            )
+            if same_frame_preview_only:
+                self._run_frame_enrichment(
+                    frame_number=target_idx,
+                    filename=Path(self.filename),
+                    qimage=self.image,
+                )
+                self._last_rendered_was_scrub_preview = False
+            else:
+                needs_final_render = getattr(
+                    self, "_last_rendered_frame_number", None
+                ) != target_idx or bool(
+                    getattr(self, "_last_rendered_was_scrub_preview", False)
+                )
+                if needs_final_render and frame_loader is not None:
+                    frame_loader.request(target_idx)
+
+        if bool(getattr(self, "_resume_playback_after_scrub", False)):
+            self._resume_playback_after_scrub = False
+            start_playing = getattr(self, "startPlaying", None)
+            if callable(start_playing):
+                start_playing()
+
     def _on_frame_loaded(self, frame_idx: int, qimage: QtGui.QImage) -> None:
-        """Render frame updates with a bounded-lag tolerance during playback.
+        """Render frame updates with lag tolerance during playback and live scrubbing.
 
         In active playback/tracking runs, decoder throughput can lag behind
-        timer-driven frame requests. Strict matching can drop emitted frames and
-        make per-frame predictions appear missing. We keep strict matching when
-        paused/seeking, and allow any non-future decoded frame while playing.
+        timer-driven frame requests. During slider dragging, mouse events outpace
+        random seeks, so we also allow freshly decoded preview frames to paint
+        immediately rather than freezing the canvas until mouse release. We keep
+        strict frame matching when paused and not scrubbing.
         """
+        is_scrubbing = self._is_slider_scrubbing_active()
         current = getattr(self, "frame_number", None)
         if current is not None:
             try:
@@ -138,14 +251,18 @@ class FramePlaybackMixin:
                 loaded_idx = frame_idx
             if loaded_idx != current_idx:
                 is_playing = bool(getattr(self, "isPlaying", False))
-                if not is_playing:
+                if not is_playing and not is_scrubbing:
                     logger.debug(
                         "Dropping stale frame %s while paused (current=%s)",
                         loaded_idx,
                         current_idx,
                     )
                     return
-                if int(loaded_idx) > int(current_idx):
+                if (
+                    is_playing
+                    and not is_scrubbing
+                    and int(loaded_idx) > int(current_idx)
+                ):
                     logger.debug(
                         "Dropping future frame %s while playing (current=%s)",
                         loaded_idx,
@@ -159,6 +276,8 @@ class FramePlaybackMixin:
         if resolved_ts is not None:
             self.current_frame_time_stamp = resolved_ts
         frame_path = self._frame_image_path(frame_idx)
+        self._last_rendered_frame_number = int(frame_idx)
+        self._last_rendered_was_scrub_preview = bool(is_scrubbing)
         self.image_to_canvas(qimage, frame_path, frame_idx)
 
     def _frame_image_path(self, frame_number: int) -> Path:
@@ -187,11 +306,26 @@ class FramePlaybackMixin:
             if not bool(getattr(self, "dirty", False)):
                 return True
         may_continue = getattr(self, "mayContinue", None)
-        if callable(may_continue) and not may_continue():
-            if current_frame is not None:
-                self._sync_frame_jump_input(int(current_frame))
-                self._sync_seekbar_value(int(current_frame))
-            return False
+        if callable(may_continue):
+            # Never auto-resume playback behind an unsaved-changes confirmation modal.
+            self._resume_playback_after_scrub = False
+            if not may_continue():
+                self._is_slider_scrubbing = False
+                frame_loader = getattr(self, "frame_loader", None)
+                set_scrubbing = getattr(frame_loader, "set_scrubbing", None)
+                if callable(set_scrubbing):
+                    set_scrubbing(False)
+                seekbar = getattr(self, "seekbar", None)
+                cancel_drag = getattr(seekbar, "cancelDrag", None)
+                if callable(cancel_drag):
+                    try:
+                        cancel_drag()
+                    except Exception:
+                        pass
+                if current_frame is not None:
+                    self._sync_frame_jump_input(int(current_frame))
+                    self._sync_seekbar_value(int(current_frame))
+                return False
         return True
 
     def set_frame_number(self, frame_number):
@@ -208,43 +342,10 @@ class FramePlaybackMixin:
         self._sync_seekbar_value(frame_number)
         if getattr(self, "timeline_panel", None) is not None:
             self.timeline_panel.set_current_frame(frame_number)
-        if hasattr(self, "_refresh_ethogram_active_badges"):
-            try:
-                self._refresh_ethogram_active_badges(frame_number)
-            except Exception:
-                pass
-        if hasattr(self, "_sync_boris_media_and_streams"):
-            try:
-                self._sync_boris_media_and_streams(frame_number)
-            except Exception:
-                pass
         self.filename = str(self._frame_image_path(frame_number))
         self.current_frame_time_stamp = self._resolve_frame_timestamp_ms(frame_number)
-        self._update_audio_playhead(frame_number)
-        if self.isPlaying and not self._suppress_audio_seek:
-            if hasattr(self, "_play_synchronized_video_audio"):
-                self._play_synchronized_video_audio(frame_number)
-            else:
-                audio_loader = self._active_audio_loader()
-                if audio_loader:
-                    audio_loader.play(start_frame=frame_number)
-            if hasattr(self, "_anchor_playback_clock"):
-                self._anchor_playback_clock(frame_number)
-        if self.caption_widget is not None:
-            self.caption_widget.set_image_path(self.filename)
-        should_refresh_embedding = True
-        if bool(getattr(self, "isPlaying", False)):
-            stride = int(getattr(self, "_PLAYBACK_EMBEDDING_SYNC_STRIDE", 5) or 5)
-            stride = max(1, stride)
-            should_refresh_embedding = (int(frame_number) % stride) == 0
-        if should_refresh_embedding:
-            self._update_embedding_query_frame()
-        queue_widget = getattr(self, "frame_selection_queue_widget", None)
-        if queue_widget is not None and not bool(getattr(self, "isPlaying", False)):
-            try:
-                queue_widget.set_current_frame(frame_number)
-            except Exception:
-                pass
+        if not self._is_slider_scrubbing_active():
+            self._sync_frame_side_panels(frame_number)
         if self.frame_loader is not None:
             self.frame_loader.request(frame_number)
 

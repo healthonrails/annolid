@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 import time
-from typing import Callable
+from typing import Any, Callable, Optional
 import os
 
 from qtpy import QtCore, QtWidgets
@@ -13,6 +14,146 @@ from annolid.gui.widgets.youtube_dialog import YouTubeVideoDialog
 from annolid.gui.widgets.video_slider import VideoSlider
 from annolid.gui.window_base import QT5
 from annolid.utils.logger import logger
+
+
+class _VideoOpenSidecarWorker(QtCore.QObject):
+    """Run heavy open-time directory/sidecar scans completely off the GUI thread."""
+
+    finished = QtCore.Signal(object, str)
+
+    def __init__(
+        self,
+        *,
+        token: str,
+        results_dir: Path,
+        video_filename: str,
+        depth_ndjson_path: Optional[Path],
+        flow_ndjson_path: Optional[Path],
+        scan_embedding_files: bool,
+        seed_scanner: Optional[Callable[[Path], set[int]]] = None,
+        missing_scanner: Optional[Callable[[Path], set[int]]] = None,
+        embedding_scanner: Optional[Callable[[Path], list[Path]]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        super().__init__()
+        self._token = str(token)
+        self._results_dir = Path(results_dir)
+        self._video_filename = str(video_filename)
+        self._depth_ndjson_path = depth_ndjson_path
+        self._flow_ndjson_path = flow_ndjson_path
+        self._scan_embedding_files = bool(scan_embedding_files)
+        self._seed_scanner = seed_scanner
+        self._missing_scanner = missing_scanner
+        self._embedding_scanner = embedding_scanner
+        self._cancel_event = cancel_event or threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    @QtCore.Slot()
+    def run(self) -> None:
+        payload: dict[str, Any] = {
+            "cancelled": False,
+            "seed_frames": None,
+            "missing_frames": None,
+            "embedding_files": None,
+            "depth_index": None,
+            "flow_index": None,
+        }
+        try:
+            if self._cancel_event.is_set():
+                payload["cancelled"] = True
+                return
+            if self._seed_scanner is not None:
+                try:
+                    payload["seed_frames"] = self._seed_scanner(self._results_dir)
+                except Exception:
+                    logger.debug(
+                        "Background manual-seed scan failed for %s.",
+                        self._results_dir,
+                        exc_info=True,
+                    )
+            if self._cancel_event.is_set():
+                payload["cancelled"] = True
+                return
+            if self._missing_scanner is not None:
+                try:
+                    payload["missing_frames"] = self._missing_scanner(self._results_dir)
+                except Exception:
+                    logger.debug(
+                        "Background missing-instance scan failed for %s.",
+                        self._results_dir,
+                        exc_info=True,
+                    )
+            if self._cancel_event.is_set():
+                payload["cancelled"] = True
+                return
+            if self._scan_embedding_files and self._embedding_scanner is not None:
+                try:
+                    payload["embedding_files"] = self._embedding_scanner(
+                        self._results_dir
+                    )
+                except Exception:
+                    logger.debug(
+                        "Background embedding image scan failed for %s.",
+                        self._results_dir,
+                        exc_info=True,
+                    )
+            if self._cancel_event.is_set():
+                payload["cancelled"] = True
+                return
+            if (
+                self._depth_ndjson_path is not None
+                and self._depth_ndjson_path.is_file()
+            ):
+                try:
+                    from annolid.gui.widgets.depth_manager import DepthManager
+
+                    payload["depth_index"] = DepthManager.index_depth_ndjson_file(
+                        self._depth_ndjson_path,
+                        cancel_event=self._cancel_event,
+                    )
+                except Exception:
+                    logger.debug(
+                        "Background depth NDJSON index failed for %s.",
+                        self._depth_ndjson_path,
+                        exc_info=True,
+                    )
+            if self._cancel_event.is_set():
+                payload["cancelled"] = True
+                return
+            if self._flow_ndjson_path is not None and self._flow_ndjson_path.is_file():
+                try:
+                    from annolid.gui.widgets.optical_flow_tool import OpticalFlowTool
+
+                    payload["flow_index"] = OpticalFlowTool.index_flow_ndjson_file(
+                        self._flow_ndjson_path,
+                        cancel_event=self._cancel_event,
+                    )
+                except Exception:
+                    logger.debug(
+                        "Background optical-flow NDJSON index failed for %s.",
+                        self._flow_ndjson_path,
+                        exc_info=True,
+                    )
+            if self._cancel_event.is_set():
+                payload["cancelled"] = True
+        finally:
+            self.finished.emit(payload, self._token)
+
+
+class _VideoOpenSidecarCallbacks(QtCore.QObject):
+    """Ensure video-open sidecar callbacks execute on the GUI thread."""
+
+    def __init__(self, window: Any, parent=None) -> None:
+        super().__init__(parent)
+        self._window = window
+
+    @QtCore.Slot(object, str)
+    def on_finished(self, payload: object, token: str) -> None:
+        handler = getattr(self._window, "_handle_video_open_sidecar_finished", None)
+        if callable(handler):
+            handler(payload if isinstance(payload, dict) else {}, str(token))
 
 
 class VideoWorkflowMixin:
@@ -119,6 +260,13 @@ class VideoWorkflowMixin:
                     stop_playing()
                 else:
                     self.isPlaying = False
+            self._cancel_video_open_sidecar_worker()
+            setattr(self, "_is_slider_scrubbing", False)
+            setattr(self, "_resume_playback_after_scrub", False)
+            setattr(self, "_pending_initial_store_enrichment", None)
+            setattr(self, "_last_rendered_frame_number", None)
+            setattr(self, "_last_rendered_was_scrub_preview", False)
+            setattr(self, "_scrub_enrichment_token", "")
             self._cleanup_audio_ui()
             _log_step("cleanup_audio_ui")
             cur_video_folder = Path(video_filename).parent
@@ -138,7 +286,6 @@ class VideoWorkflowMixin:
             self.behavior_controller.attach_annotation_store_for_video(
                 self.video_results_folder
             )
-            self._refresh_embedding_file_list()
             _log_step("setup_paths_and_embedding")
             previous_video_loader = getattr(self, "video_loader", None)
             try:
@@ -257,6 +404,14 @@ class VideoWorkflowMixin:
             logger.info(f"FPS: {self.fps}, Total number of frames: {self.num_frames}")
 
             self.seekbar.valueChanged.connect(lambda f: self.set_frame_number(int(f)))
+            if hasattr(self.seekbar, "sliderPressed") and hasattr(
+                self, "_on_seekbar_slider_pressed"
+            ):
+                self.seekbar.sliderPressed.connect(self._on_seekbar_slider_pressed)
+            if hasattr(self.seekbar, "sliderReleased") and hasattr(
+                self, "_on_seekbar_slider_released"
+            ):
+                self.seekbar.sliderReleased.connect(self._on_seekbar_slider_released)
 
             self.seekbar.setMinimum(0)
             self.seekbar.setMaximum(max_frame_index)
@@ -344,6 +499,7 @@ class VideoWorkflowMixin:
                 programmatic_call=programmatic_call,
                 cur_video_folder=cur_video_folder,
                 video_filename=video_filename,
+                sidecars_preloaded_async=True,
             )
             foreground_elapsed = (time.perf_counter() - start_ts) * 1000.0
             logger.info(
@@ -363,6 +519,7 @@ class VideoWorkflowMixin:
         programmatic_call: bool,
         cur_video_folder: Path,
         video_filename: str,
+        sidecars_preloaded_async: bool = False,
     ) -> None:
         """Run non-critical open tasks after first-frame readiness."""
         open_token = f"{video_filename}|{time.time_ns()}"
@@ -371,7 +528,18 @@ class VideoWorkflowMixin:
         task_queue: list[tuple[str, Callable[[], None]]] = []
 
         def _refresh_seed_marks() -> None:
-            self._refresh_manual_seed_slider_marks(self.video_results_folder)
+            results_dir = getattr(self, "video_results_folder", None)
+            if results_dir is not None:
+                self._refresh_manual_seed_slider_marks(results_dir)
+
+        def _refresh_missing_marks() -> None:
+            results_dir = getattr(self, "video_results_folder", None)
+            if results_dir is not None:
+                self._refresh_missing_instance_slider_marks_from_tracking_stats(
+                    results_dir
+                )
+
+        def _restore_label_queue() -> None:
             queue_widget = getattr(self, "frame_selection_queue_widget", None)
             if queue_widget is not None:
                 try:
@@ -392,15 +560,19 @@ class VideoWorkflowMixin:
                         exc_info=True,
                     )
 
-        def _refresh_missing_marks() -> None:
-            self._refresh_missing_instance_slider_marks_from_tracking_stats(
-                self.video_results_folder
-            )
-
         def _prefetch_neighbor_labels() -> None:
             prefetch_fn = getattr(self, "_prefetch_label_for_frame", None)
             if not callable(prefetch_fn):
                 return
+            should_defer_cold = getattr(
+                self, "_should_defer_cold_store_enrichment", None
+            )
+            if callable(should_defer_cold):
+                try:
+                    if should_defer_cold(frame_number=0, filename=None):
+                        return
+                except Exception:
+                    pass
             total_frames = int(getattr(self, "num_frames", 0) or 0)
             if total_frames <= 1:
                 return
@@ -442,16 +614,25 @@ class VideoWorkflowMixin:
                 if self.caption_widget is not None:
                     self.caption_widget.set_video_segments([])
 
-        task_queue.append(("refresh_manual_seed_slider_marks", _refresh_seed_marks))
-        task_queue.append(
-            (
-                "refresh_missing_instance_slider_marks",
-                _refresh_missing_marks,
+        if sidecars_preloaded_async:
+            # Seed/missing-instance marks are already scanned off-thread by
+            # `_VideoOpenSidecarWorker`. Launch async tracking/behavior/store-index
+            # worker FIRST so it runs off-thread in parallel with UI setup.
+            task_queue.append(("load_tracking_results", _load_tracking))
+            task_queue.append(("restore_label_queue", _restore_label_queue))
+            task_queue.append(
+                ("prefetch_neighbor_annotations", _prefetch_neighbor_labels)
             )
-        )
-        task_queue.append(("prefetch_neighbor_annotations", _prefetch_neighbor_labels))
-        task_queue.append(("load_tracking_results", _load_tracking))
-        task_queue.append(("finalize_segments", _finalize_segments))
+            task_queue.append(("finalize_segments", _finalize_segments))
+        else:
+            task_queue.append(("refresh_manual_seed_marks", _refresh_seed_marks))
+            task_queue.append(("refresh_missing_marks", _refresh_missing_marks))
+            task_queue.append(
+                ("prefetch_neighbor_annotations", _prefetch_neighbor_labels)
+            )
+            task_queue.append(("load_tracking_results", _load_tracking))
+            task_queue.append(("restore_label_queue", _restore_label_queue))
+            task_queue.append(("finalize_segments", _finalize_segments))
 
         def _drain(index: int = 0) -> None:
             active_video = str(getattr(self, "video_file", "") or "")
@@ -485,49 +666,226 @@ class VideoWorkflowMixin:
 
         QtCore.QTimer.singleShot(0, _drain)
 
-    def _schedule_video_sidecar_preload(self, video_filename: str) -> None:
-        """Preload optional sidecar records after initial frame/UI are ready."""
-        preload_token = str(video_filename or "")
-        setattr(self, "_pending_video_sidecar_preload", preload_token)
+    def _cancel_video_open_sidecar_worker(self) -> None:
+        """Stop any in-flight video-open directory/sidecar worker safely."""
+        setattr(self, "_video_open_sidecar_token", "")
+        worker = getattr(self, "_video_open_sidecar_worker", None)
+        thread = getattr(self, "_video_open_sidecar_thread", None)
+        setattr(self, "_video_open_sidecar_worker", None)
+        setattr(self, "_video_open_sidecar_thread", None)
+        if worker is not None:
+            try:
+                worker.cancel()
+            except Exception:
+                pass
+        if thread is not None:
+            try:
+                thread.quit()
+                if QtCore.QThread.currentThread() is not thread:
+                    thread.wait(200)
+            except Exception:
+                pass
+        if worker is not None:
+            try:
+                worker.deleteLater()
+            except Exception:
+                pass
 
-        def _run_preload() -> None:
+    def _schedule_video_sidecar_preload(self, video_filename: str) -> None:
+        """Preload directory/seed/embedding/depth/flow sidecars off the GUI thread."""
+        preload_token = f"{video_filename}|{time.time_ns()}"
+        setattr(self, "_pending_video_sidecar_preload", preload_token)
+        setattr(self, "_video_open_sidecar_token", preload_token)
+        setattr(self, "_video_open_sidecar_started_ts", time.perf_counter())
+
+        def _launch_preload_worker() -> None:
             active_video = str(getattr(self, "video_file", "") or "")
             pending_token = str(
                 getattr(self, "_pending_video_sidecar_preload", "") or ""
             )
             if (
                 not active_video
-                or active_video != preload_token
+                or active_video != str(video_filename or "")
                 or pending_token != preload_token
             ):
                 return
-            start_ts = time.perf_counter()
-            if getattr(self, "depth_manager", None) is not None:
-                try:
-                    self.depth_manager.load_depth_ndjson_records()
-                except Exception:
-                    logger.debug(
-                        "Deferred depth sidecar preload failed for %s.",
-                        active_video,
-                        exc_info=True,
-                    )
-            if getattr(self, "optical_flow_manager", None) is not None:
-                try:
-                    self.optical_flow_manager.load_records(active_video)
-                except Exception:
-                    logger.debug(
-                        "Deferred optical-flow sidecar preload failed for %s.",
-                        active_video,
-                        exc_info=True,
-                    )
-            elapsed_ms = (time.perf_counter() - start_ts) * 1000.0
-            logger.info(
-                "Deferred sidecar preload completed in %.1fms for %s.",
-                elapsed_ms,
-                active_video,
-            )
 
-        QtCore.QTimer.singleShot(0, _run_preload)
+            results_dir = getattr(self, "video_results_folder", None)
+            if results_dir is None:
+                results_dir = Path(active_video).with_suffix("")
+
+            depth_manager = getattr(self, "depth_manager", None)
+            depth_path: Optional[Path] = None
+            depth_uses_async = False
+            if depth_manager is not None:
+                resolve_depth = getattr(
+                    depth_manager, "resolve_depth_ndjson_path", None
+                )
+                apply_depth = getattr(
+                    depth_manager, "apply_indexed_depth_records", None
+                )
+                if callable(resolve_depth) and callable(apply_depth):
+                    depth_uses_async = True
+                    try:
+                        depth_path = resolve_depth()
+                    except Exception:
+                        depth_path = None
+                else:
+                    try:
+                        depth_manager.load_depth_ndjson_records()
+                    except Exception:
+                        logger.debug(
+                            "Deferred depth sidecar preload failed for %s.",
+                            active_video,
+                            exc_info=True,
+                        )
+
+            flow_manager = getattr(self, "optical_flow_manager", None)
+            flow_path: Optional[Path] = None
+            flow_uses_async = False
+            if flow_manager is not None:
+                resolve_flow = getattr(flow_manager, "resolve_flow_ndjson_path", None)
+                apply_flow = getattr(flow_manager, "apply_indexed_records", None)
+                if callable(resolve_flow) and callable(apply_flow):
+                    flow_uses_async = True
+                    try:
+                        flow_path = resolve_flow(active_video)
+                    except Exception:
+                        flow_path = None
+                else:
+                    try:
+                        flow_manager.load_records(active_video)
+                    except Exception:
+                        logger.debug(
+                            "Deferred optical-flow sidecar preload failed for %s.",
+                            active_video,
+                            exc_info=True,
+                        )
+
+            setattr(self, "_video_open_sidecar_depth_async", depth_uses_async)
+            setattr(self, "_video_open_sidecar_flow_async", flow_uses_async)
+
+            seed_scanner = getattr(self, "_discover_manual_seed_frames", None)
+            missing_scanner = getattr(
+                self, "_discover_missing_instance_frames_from_tracking_stats", None
+            )
+            embedding_scanner = getattr(self, "_scan_embedding_image_files", None)
+            has_embedding_widget = hasattr(self, "embedding_search_widget")
+
+            callbacks = getattr(self, "_video_open_sidecar_callbacks", None)
+            if callbacks is None:
+                cb_parent = self if isinstance(self, QtCore.QObject) else None
+                callbacks = _VideoOpenSidecarCallbacks(self, parent=cb_parent)
+                setattr(self, "_video_open_sidecar_callbacks", callbacks)
+
+            thread_parent = self if isinstance(self, QtCore.QObject) else None
+            thread = QtCore.QThread(thread_parent)
+            worker = _VideoOpenSidecarWorker(
+                token=preload_token,
+                results_dir=Path(results_dir),
+                video_filename=active_video,
+                depth_ndjson_path=depth_path,
+                flow_ndjson_path=flow_path,
+                scan_embedding_files=has_embedding_widget,
+                seed_scanner=seed_scanner if callable(seed_scanner) else None,
+                missing_scanner=missing_scanner if callable(missing_scanner) else None,
+                embedding_scanner=(
+                    embedding_scanner if callable(embedding_scanner) else None
+                ),
+            )
+            worker.moveToThread(thread)
+            thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
+            worker.finished.connect(callbacks.on_finished, QtCore.Qt.QueuedConnection)
+            worker.finished.connect(thread.quit)
+            thread.finished.connect(worker.deleteLater)
+            thread.finished.connect(thread.deleteLater)
+            setattr(self, "_video_open_sidecar_worker", worker)
+            setattr(self, "_video_open_sidecar_thread", thread)
+            thread.start(priority=QtCore.QThread.LowPriority)
+
+        QtCore.QTimer.singleShot(0, _launch_preload_worker)
+
+    def _handle_video_open_sidecar_finished(
+        self, payload: dict[str, Any], token: str
+    ) -> None:
+        if str(token) != str(getattr(self, "_video_open_sidecar_token", "") or ""):
+            return
+        setattr(self, "_video_open_sidecar_worker", None)
+        setattr(self, "_video_open_sidecar_thread", None)
+        if payload.get("cancelled"):
+            return
+
+        results_dir = getattr(self, "video_results_folder", None)
+        seed_frames = payload.get("seed_frames")
+        if seed_frames is not None and results_dir is not None:
+            try:
+                self._refresh_manual_seed_slider_marks(
+                    results_dir, prediscovered_frames=seed_frames
+                )
+            except Exception:
+                logger.debug(
+                    "Failed applying background manual seed marks.", exc_info=True
+                )
+
+        missing_frames = payload.get("missing_frames")
+        if missing_frames is not None and results_dir is not None:
+            try:
+                self._refresh_missing_instance_slider_marks_from_tracking_stats(
+                    results_dir, prediscovered_frames=missing_frames
+                )
+            except Exception:
+                logger.debug(
+                    "Failed applying background missing-instance marks.", exc_info=True
+                )
+
+        embedding_files = payload.get("embedding_files")
+        if embedding_files is not None and hasattr(
+            self, "_refresh_embedding_file_list"
+        ):
+            try:
+                self._refresh_embedding_file_list(prediscovered_files=embedding_files)
+            except Exception:
+                logger.debug(
+                    "Failed applying background embedding file list.", exc_info=True
+                )
+
+        if bool(getattr(self, "_video_open_sidecar_depth_async", False)):
+            depth_manager = getattr(self, "depth_manager", None)
+            if depth_manager is not None and hasattr(
+                depth_manager, "apply_indexed_depth_records"
+            ):
+                depth_index = payload.get("depth_index")
+                if isinstance(depth_index, tuple) and len(depth_index) == 3:
+                    d_path, d_offsets, d_bad = depth_index
+                    depth_manager.apply_indexed_depth_records(
+                        d_path, d_offsets, bad_lines=int(d_bad)
+                    )
+                else:
+                    depth_manager.apply_indexed_depth_records(None, {})
+
+        if bool(getattr(self, "_video_open_sidecar_flow_async", False)):
+            flow_manager = getattr(self, "optical_flow_manager", None)
+            if flow_manager is not None and hasattr(
+                flow_manager, "apply_indexed_records"
+            ):
+                flow_index = payload.get("flow_index")
+                if isinstance(flow_index, tuple) and len(flow_index) == 4:
+                    f_path, f_offsets, f_mag_max, f_bad = flow_index
+                    flow_manager.apply_indexed_records(
+                        f_path, f_offsets, f_mag_max, bad_lines=int(f_bad)
+                    )
+                else:
+                    flow_manager.apply_indexed_records(None, {}, None)
+
+        started_ts = float(
+            getattr(self, "_video_open_sidecar_started_ts", time.perf_counter())
+        )
+        elapsed_ms = (time.perf_counter() - started_ts) * 1000.0
+        logger.info(
+            "Background sidecar/directory preload completed in %.1fms for %s.",
+            elapsed_ms,
+            str(getattr(self, "video_file", "") or ""),
+        )
 
     def _confirm_video_switch(self, *, programmatic_call: bool) -> bool:
         if programmatic_call or not (self.dirty or self.video_loader is not None):

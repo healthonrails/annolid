@@ -559,19 +559,46 @@ class BehaviorInteractionMixin:
         except Exception:
             pass
 
-    def _refresh_embedding_file_list(self) -> None:
+    @staticmethod
+    def _scan_embedding_image_files(folder: Path) -> list[Path]:
+        """Collect image files from a video results folder in a single scandir pass."""
+        image_exts = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+        if not folder.is_dir():
+            return []
+        try:
+            resolved_root = folder.resolve()
+        except OSError:
+            resolved_root = folder
+        found: list[Path] = []
+        try:
+            with os.scandir(resolved_root) as it:
+                for entry in it:
+                    name = entry.name
+                    dot_idx = name.rfind(".")
+                    if dot_idx <= 0:
+                        continue
+                    if name[dot_idx:].lower() in image_exts:
+                        found.append(Path(entry.path))
+        except OSError:
+            return []
+        found.sort(key=lambda p: p.name)
+        return found
+
+    def _refresh_embedding_file_list(
+        self, *, prediscovered_files: Optional[list[Path]] = None
+    ) -> None:
         if not hasattr(self, "embedding_search_widget"):
             return
-        files: list[Path] = []
-        base = getattr(self, "video_results_folder", None)
-        if base:
-            try:
-                base_path = Path(base)
-                patterns = ("*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp")
-                for pat in patterns:
-                    files.extend(sorted(base_path.glob(pat)))
-            except Exception:
-                files = []
+        if prediscovered_files is not None:
+            files = list(prediscovered_files)
+        else:
+            files = []
+            base = getattr(self, "video_results_folder", None)
+            if base:
+                try:
+                    files = self._scan_embedding_image_files(Path(base))
+                except Exception:
+                    files = []
         if files:
             self.embedding_search_widget.set_files(files)
         else:

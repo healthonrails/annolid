@@ -4,6 +4,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 import threading
 from typing import Dict, Optional, Tuple
 
@@ -30,6 +31,10 @@ FlowPreferences = OpticalFlowPreferences
 _MAX_DECODED_FLOW_CACHE = 16
 _MAX_RENDERED_OVERLAY_CACHE = 16
 _ROBUST_GLOBAL_MAG_MIN_FRAMES = 5
+_FLOW_FRAME_INDEX_BYTES_RE = re.compile(rb'"frame_index"\s*:\s*(-?\d+)')
+_FLOW_SCALE_MAX_LOCAL_BYTES_RE = re.compile(
+    rb'"scale"\s*:\s*\{[^{}]{0,128}"max"\s*:\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)'
+)
 
 
 @dataclass
@@ -211,34 +216,125 @@ class OpticalFlowTool(QtCore.QObject):
         except Exception:
             pass
 
-    def load_records(self, video_file: Optional[str] = None) -> None:
-        path = self._flow_ndjson_path(video_file)
-        if not path:
-            self._records = {}
-            self._record_offsets = {}
-            self._indexed_ndjson_path = None
-            self._decoded_flow_cache.clear()
-            self._rendered_overlay_cache.clear()
-            self._global_mag_max = None
-            return
-        self._load_records_from_path(path)
+    def resolve_flow_ndjson_path(
+        self, video_file: Optional[str] = None
+    ) -> Optional[Path]:
+        """Return the optical-flow NDJSON path for the active video, if any."""
+        return self._flow_ndjson_path(video_file)
 
-    def _load_records_from_path(self, path: Path) -> None:
-        """Index NDJSON frame byte offsets without holding base64 payloads in RAM."""
+    @staticmethod
+    def _extract_mag_max_fast(raw_line: bytes) -> Tuple[bool, Optional[float]]:
+        """Extract `scale.max` via bounded C `bytes.find()` without scanning base64 blobs.
+
+        Returns `(resolved, mag_max)`. When `resolved` is False, the caller falls back
+        to full `json.loads()` for non-standard record structures.
+        """
+        line_len = len(raw_line)
+        for key in (b'"flow_mag_raw"', b'"flow_magnitude"'):
+            key_pos = raw_line.find(key)
+            if key_pos < 0:
+                continue
+            colon_pos = raw_line.find(b":", key_pos + len(key))
+            if colon_pos < 0:
+                return False, None
+            val_pos = colon_pos + 1
+            while val_pos < line_len and raw_line[val_pos] in (32, 9, 10, 13):
+                val_pos += 1
+            if val_pos >= line_len:
+                return False, None
+            if raw_line[val_pos] != 123:  # ord('{')
+                continue
+            first_close = raw_line.find(b"}", val_pos + 1)
+            if first_close < 0:
+                return False, None
+            scale_pos = raw_line.find(b'"scale"', val_pos + 1, first_close)
+            if scale_pos >= 0:
+                scale_match = _FLOW_SCALE_MAX_LOCAL_BYTES_RE.match(
+                    raw_line, scale_pos, min(line_len, scale_pos + 256)
+                )
+                if scale_match is None:
+                    return False, None
+                try:
+                    parsed_max = float(scale_match.group(1))
+                except (TypeError, ValueError):
+                    return True, None
+                if np.isfinite(parsed_max) and parsed_max > 0.0:
+                    return True, parsed_max
+                return True, None
+            if raw_line.find(b"{", val_pos + 1, first_close) < 0:
+                continue
+            return False, None
+        return True, None
+
+    @classmethod
+    def _extract_flow_index_and_mag_max(
+        cls, raw_line: bytes
+    ) -> Tuple[Optional[int], Optional[float]]:
+        """Extract `(frame_index, mag_max)` without decoding huge base64 flow payloads."""
+        frame_index: Optional[int] = None
+        head = raw_line[:512]
+        match = _FLOW_FRAME_INDEX_BYTES_RE.search(head)
+        if match is not None:
+            try:
+                frame_index = int(match.group(1))
+            except (TypeError, ValueError):
+                frame_index = None
+        if frame_index is None and len(raw_line) > 512:
+            tail = raw_line[-512:]
+            match = _FLOW_FRAME_INDEX_BYTES_RE.search(tail)
+            if match is not None:
+                try:
+                    frame_index = int(match.group(1))
+                except (TypeError, ValueError):
+                    frame_index = None
+
+        if frame_index is not None:
+            resolved, mag_max = cls._extract_mag_max_fast(raw_line)
+            if resolved:
+                return frame_index, mag_max
+
+        try:
+            data = json.loads(raw_line.decode("utf-8"))
+        except Exception:
+            return None, None
+        if not isinstance(data, dict):
+            return None, None
+        try:
+            parsed_frame = int(data.get("frame_index", -1))
+        except (TypeError, ValueError):
+            return None, None
+        mag_val: Optional[float] = None
+        other = data.get("otherData") or {}
+        if isinstance(other, dict):
+            mag_info = other.get("flow_mag_raw") or other.get("flow_magnitude") or {}
+            scale = mag_info.get("scale") if isinstance(mag_info, dict) else None
+            if isinstance(scale, dict):
+                try:
+                    parsed_max = float(scale.get("max", 0.0))
+                    if np.isfinite(parsed_max) and parsed_max > 0.0:
+                        mag_val = parsed_max
+                except (TypeError, ValueError):
+                    mag_val = None
+        return parsed_frame, mag_val
+
+    @classmethod
+    def index_flow_ndjson_file(
+        cls,
+        path: Optional[Path],
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[Optional[Path], Dict[int, int], Optional[float], int]:
+        """Pure-Python byte-offset indexer safe to invoke off the GUI thread."""
         offsets: Dict[int, int] = {}
         frame_mag_maxes: list[float] = []
         bad_lines = 0
-        self._records = {}
-        self._decoded_flow_cache.clear()
-        self._rendered_overlay_cache.clear()
-        if not path.exists():
-            self._record_offsets = offsets
-            self._indexed_ndjson_path = None
-            self._global_mag_max = None
-            return
+        if not path or not path.exists():
+            return None, offsets, None, 0
         try:
             with path.open("rb") as fh:
                 while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return None, {}, None, 0
                     offset = fh.tell()
                     raw_line = fh.readline()
                     if not raw_line:
@@ -246,69 +342,77 @@ class OpticalFlowTool(QtCore.QObject):
                     stripped = raw_line.strip()
                     if not stripped:
                         continue
-                    try:
-                        data = json.loads(stripped.decode("utf-8"))
-                    except Exception:
-                        bad_lines += 1
-                        continue
-                    if not isinstance(data, dict):
-                        bad_lines += 1
-                        continue
-                    try:
-                        frame_index = int(data.get("frame_index", -1))
-                    except (TypeError, ValueError):
+                    frame_index, mag_max = cls._extract_flow_index_and_mag_max(stripped)
+                    if frame_index is None:
                         bad_lines += 1
                         continue
                     if frame_index >= 0:
                         offsets[frame_index] = offset
-                        other = data.get("otherData") or {}
-                        if isinstance(other, dict):
-                            mag_info = (
-                                other.get("flow_mag_raw")
-                                or other.get("flow_magnitude")
-                                or {}
-                            )
-                            scale = (
-                                mag_info.get("scale")
-                                if isinstance(mag_info, dict)
-                                else None
-                            )
-                            if isinstance(scale, dict):
-                                try:
-                                    mag_max = float(scale.get("max", 0.0))
-                                    if np.isfinite(mag_max) and mag_max > 0.0:
-                                        frame_mag_maxes.append(mag_max)
-                                except (TypeError, ValueError):
-                                    pass
+                        if mag_max is not None:
+                            frame_mag_maxes.append(mag_max)
         except OSError:
             logger.warning(
                 "Failed to index optical-flow NDJSON at %s.",
                 path,
                 exc_info=True,
             )
-            offsets = {}
-            frame_mag_maxes = []
-            path = None
+            return None, {}, None, bad_lines
 
+        global_mag_max: Optional[float] = None
+        if len(frame_mag_maxes) >= _ROBUST_GLOBAL_MAG_MIN_FRAMES:
+            global_mag_max = float(np.percentile(frame_mag_maxes, 95.0, method="lower"))
+        elif frame_mag_maxes:
+            global_mag_max = float(max(frame_mag_maxes))
+        resolved_mag_max = (
+            global_mag_max
+            if (global_mag_max is not None and global_mag_max > 0.0)
+            else None
+        )
+        return (path if offsets else None), offsets, resolved_mag_max, bad_lines
+
+    def apply_indexed_records(
+        self,
+        path: Optional[Path],
+        offsets: Dict[int, int],
+        global_mag_max: Optional[float],
+        *,
+        bad_lines: int = 0,
+    ) -> None:
+        """Apply precomputed optical-flow NDJSON offsets on the GUI thread."""
+        self._records = {}
+        self._decoded_flow_cache.clear()
+        self._rendered_overlay_cache.clear()
         if bad_lines > 0:
             logger.warning(
                 "Skipped %d malformed record(s) while indexing optical-flow NDJSON %s.",
                 bad_lines,
                 path,
             )
-        global_mag_max: Optional[float] = None
-        if len(frame_mag_maxes) >= _ROBUST_GLOBAL_MAG_MIN_FRAMES:
-            # Use lower 95th percentile across frames so a single glitch/scene-cut
-            # spike cannot linearly interpolate into stabilized HSV playback.
-            global_mag_max = float(np.percentile(frame_mag_maxes, 95.0, method="lower"))
-        elif frame_mag_maxes:
-            global_mag_max = float(max(frame_mag_maxes))
-        self._record_offsets = offsets
-        self._indexed_ndjson_path = path if offsets else None
+        self._record_offsets = dict(offsets or {})
+        self._indexed_ndjson_path = path if self._record_offsets else None
         self._global_mag_max = (
             global_mag_max
             if (global_mag_max is not None and global_mag_max > 0.0)
             else None
+        )
+
+    def load_records(self, video_file: Optional[str] = None) -> None:
+        path = self._flow_ndjson_path(video_file)
+        if not path:
+            self.apply_indexed_records(None, {}, None)
+            return
+        self._load_records_from_path(path)
+
+    def _load_records_from_path(self, path: Path) -> None:
+        """Index NDJSON frame byte offsets without holding base64 payloads in RAM."""
+        resolved_path, offsets, global_mag_max, bad_lines = self.index_flow_ndjson_file(
+            path
+        )
+        self.apply_indexed_records(
+            resolved_path,
+            offsets,
+            global_mag_max,
+            bad_lines=bad_lines,
         )
 
     def _read_indexed_record(self, frame_number: int) -> Optional[Dict[str, object]]:

@@ -121,17 +121,23 @@ class PredictionProgressMixin:
         return frames
 
     def _refresh_missing_instance_slider_marks_from_tracking_stats(
-        self, folder_path: str | Path
+        self,
+        folder_path: str | Path,
+        *,
+        prediscovered_frames: set[int] | None = None,
     ) -> None:
         if not self.seekbar:
             return
         if self.num_frames is None:
             return
 
-        folder = Path(folder_path)
-        tracked_frames = self._discover_missing_instance_frames_from_tracking_stats(
-            folder
-        )
+        if prediscovered_frames is not None:
+            tracked_frames = set(prediscovered_frames)
+        else:
+            folder = Path(folder_path)
+            tracked_frames = self._discover_missing_instance_frames_from_tracking_stats(
+                folder
+            )
         valid_frames = {
             int(frame)
             for frame in tracked_frames
@@ -150,6 +156,8 @@ class PredictionProgressMixin:
             self.seekbar.addMark(
                 VideoSliderMark(mark_type="missing_instance", val=frame), update=False
             )
+        if hasattr(self.seekbar, "_update_visual_positions"):
+            self.seekbar._update_visual_positions()
         self.seekbar.blockSignals(False)
         self.seekbar.update()
 
@@ -224,36 +232,52 @@ class PredictionProgressMixin:
         self.seekbar.update()
         self._prediction_marks_signature = signature
 
-    def _discover_manual_seed_frames(self, folder_path: Path) -> set[int]:
-        """Return frame indices that have manual seed image+json pairs."""
-        seeds: set[int] = set()
+    @staticmethod
+    def _discover_manual_seed_frames(folder_path: Path) -> set[int]:
+        """Return frame indices that have manual seed image+json pairs via one scandir pass."""
         if not folder_path.exists() or not folder_path.is_dir():
-            return seeds
+            return set()
 
-        stem = folder_path.name
-        stem_prefix = f"{stem}_"
-        stem_prefix_lower = stem_prefix.lower()
-        for png_path in folder_path.glob("*.png"):
-            name_lower = png_path.stem.lower()
-            if not name_lower.startswith(stem_prefix_lower):
-                continue
-            suffix = name_lower[len(stem_prefix_lower) :]
-            if len(suffix) != 9 or not suffix.isdigit():
-                continue
-            frame_idx = int(suffix)
-            if png_path.with_suffix(".json").exists():
-                seeds.add(frame_idx)
-        return seeds
+        stem_prefix_lower = f"{folder_path.name}_".lower()
+        prefix_len = len(stem_prefix_lower)
+        png_frames: set[int] = set()
+        json_frames: set[int] = set()
+        try:
+            with os.scandir(folder_path) as it:
+                for entry in it:
+                    name = entry.name
+                    name_lower = name.lower()
+                    if not name_lower.startswith(stem_prefix_lower):
+                        continue
+                    if name_lower.endswith(".png"):
+                        suffix = name_lower[prefix_len:-4]
+                        if len(suffix) == 9 and suffix.isdigit():
+                            png_frames.add(int(suffix))
+                    elif name_lower.endswith(".json"):
+                        suffix = name_lower[prefix_len:-5]
+                        if len(suffix) == 9 and suffix.isdigit():
+                            json_frames.add(int(suffix))
+        except OSError:
+            return set()
+        return png_frames & json_frames
 
-    def _refresh_manual_seed_slider_marks(self, folder_path: str | Path) -> None:
+    def _refresh_manual_seed_slider_marks(
+        self,
+        folder_path: str | Path,
+        *,
+        prediscovered_frames: set[int] | None = None,
+    ) -> None:
         """Synchronize `manual_seed` marks on the seekbar with current seed files."""
         if not self.seekbar:
             return
         if self.num_frames is None:
             return
 
-        folder = Path(folder_path)
-        seed_frames = self._discover_manual_seed_frames(folder)
+        if prediscovered_frames is not None:
+            seed_frames = set(prediscovered_frames)
+        else:
+            folder = Path(folder_path)
+            seed_frames = self._discover_manual_seed_frames(folder)
         valid_seed_frames = {
             int(frame)
             for frame in seed_frames
@@ -276,7 +300,11 @@ class PredictionProgressMixin:
         for mark in to_remove:
             self.seekbar.removeMark(mark)
         for frame in to_add:
-            self.seekbar.addMark(VideoSliderMark(mark_type="manual_seed", val=frame))
+            self.seekbar.addMark(
+                VideoSliderMark(mark_type="manual_seed", val=frame), update=False
+            )
+        if hasattr(self.seekbar, "_update_visual_positions"):
+            self.seekbar._update_visual_positions()
         self.seekbar.blockSignals(False)
         self.seekbar.update()
 

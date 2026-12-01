@@ -109,6 +109,16 @@ class LifecycleMixin:
                 except RuntimeError:
                     logger.info(message)
 
+        cancel_open_sidecars = getattr(self, "_cancel_video_open_sidecar_worker", None)
+        if callable(cancel_open_sidecars):
+            try:
+                cancel_open_sidecars()
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug(
+                    "Failed stopping video-open sidecar worker during cleanup: %s",
+                    exc,
+                )
+
         tracking_controller = getattr(self, "tracking_data_controller", None)
         if tracking_controller is not None:
             try:

@@ -46,6 +46,24 @@ class OpticalFlowManager(QtCore.QObject):
     def load_records(self, video_file: Optional[str] = None) -> None:
         self.optical_flow_tool.load_records(video_file)
 
+    def resolve_flow_ndjson_path(self, video_file: Optional[str] = None):
+        return self.optical_flow_tool.resolve_flow_ndjson_path(video_file)
+
+    def apply_indexed_records(
+        self,
+        path,
+        offsets,
+        global_mag_max: Optional[float],
+        *,
+        bad_lines: int = 0,
+    ) -> None:
+        self.optical_flow_tool.apply_indexed_records(
+            path,
+            offsets,
+            global_mag_max,
+            bad_lines=bad_lines,
+        )
+
     def update_overlay_for_frame(
         self, frame_number: int, frame_rgb: Optional[np.ndarray] = None
     ) -> None:

@@ -261,56 +261,75 @@ class BehaviorEventLogWidget(QtWidgets.QWidget):
             event for event in self._events if self._passes_filters(event)
         ]
         self._display_events = display_events
-        self._table.clearSelection()
-        self._table.setCurrentCell(-1, -1)
-        self._table.setRowCount(len(display_events))
+        fg_brushes = {
+            "start": QtGui.QBrush(QtGui.QColor("#2E7D32")),
+            "point": QtGui.QBrush(QtGui.QColor("#B45309")),
+            "end": QtGui.QBrush(QtGui.QColor("#C62828")),
+        }
+        bg_brushes: dict[str, Optional[QtGui.QBrush]] = {}
+        col_count = self._table.columnCount()
+        updates_were_enabled = self._table.updatesEnabled()
+        self._table.setUpdatesEnabled(False)
+        try:
+            with QtCore.QSignalBlocker(self._table):
+                self._table.clearSelection()
+                self._table.setCurrentCell(-1, -1)
+                self._table.setRowCount(len(display_events))
 
-        for row, event in enumerate(display_events):
-            self._table.setItem(row, 0, self._make_item(str(row + 1)))
-            self._table.setItem(row, 1, self._make_item(event.behavior))
-            self._table.setItem(row, 2, self._make_item(event.event.title()))
-            subject_text = self._normalize_subject(event.subject)
-            self._table.setItem(row, 3, self._make_item(subject_text))
-            modifiers_text = ", ".join(event.modifiers) if event.modifiers else "—"
-            self._table.setItem(row, 4, self._make_item(modifiers_text))
-            category_text = self._normalize_category(event.category)
-            self._table.setItem(row, 5, self._make_item(category_text))
+                for row, event in enumerate(display_events):
+                    fg_brush = fg_brushes.get(event.event, fg_brushes["end"])
+                    if event.behavior not in bg_brushes:
+                        behavior_color = self._color_for_behavior(event.behavior)
+                        if behavior_color is not None:
+                            behavior_color.setAlpha(50)
+                            bg_brushes[event.behavior] = QtGui.QBrush(behavior_color)
+                        else:
+                            bg_brushes[event.behavior] = None
+                    bg_brush = bg_brushes[event.behavior]
 
-            time_seconds = self._resolve_time_seconds(event)
-            self._table.setItem(row, 6, self._make_item(_format_seconds(time_seconds)))
-            self._table.setItem(row, 7, self._make_item(str(event.frame)))
+                    subject_text = self._normalize_subject(event.subject)
+                    modifiers_text = (
+                        ", ".join(event.modifiers) if event.modifiers else "—"
+                    )
+                    category_text = self._normalize_category(event.category)
+                    time_seconds = self._resolve_time_seconds(event)
+                    duration_text = durations.get(id(event), "—")
+                    status = (
+                        "Confirmed"
+                        if getattr(event, "confirmed", True)
+                        else "Unconfirmed"
+                    )
+                    issue = self._pairing_issues.get(id(event))
+                    if issue:
+                        status += f" · {issue}"
+                    comment_text = (
+                        getattr(event, "comment", None) or ""
+                    ).strip() or "—"
 
-            duration_text = durations.get(id(event), "—")
-            self._table.setItem(row, 8, self._make_item(duration_text))
-            status = "Confirmed" if getattr(event, "confirmed", True) else "Unconfirmed"
-            issue = self._pairing_issues.get(id(event))
-            if issue:
-                status += f" · {issue}"
-            self._table.setItem(row, 9, self._make_item(status))
-            comment_text = (getattr(event, "comment", None) or "").strip() or "—"
-            self._table.setItem(row, 10, self._make_item(comment_text))
+                    row_values = (
+                        str(row + 1),
+                        event.behavior,
+                        event.event.title(),
+                        subject_text,
+                        modifiers_text,
+                        category_text,
+                        _format_seconds(time_seconds),
+                        str(event.frame),
+                        duration_text,
+                        status,
+                        comment_text,
+                    )
+                    for column in range(col_count):
+                        item = self._make_item(row_values[column])
+                        item.setForeground(fg_brush)
+                        if bg_brush is not None:
+                            item.setBackground(bg_brush)
+                        self._table.setItem(row, column, item)
 
-            # Apply a subtle color cue for start/point/end events to improve scanning.
-            if event.event == "start":
-                color = QtGui.QColor("#2E7D32")
-            elif event.event == "point":
-                color = QtGui.QColor("#B45309")
-            else:
-                color = QtGui.QColor("#C62828")
-            for column in range(self._table.columnCount()):
-                item = self._table.item(row, column)
-                if item is not None:
-                    item.setForeground(QtGui.QBrush(color))
-
-            behavior_color = self._color_for_behavior(event.behavior)
-            if behavior_color is not None:
-                behavior_color.setAlpha(50)
-                for column in range(self._table.columnCount()):
-                    item = self._table.item(row, column)
-                    if item is not None:
-                        item.setBackground(QtGui.QBrush(behavior_color))
-            if selected is event or selected == event:
-                self._table.selectRow(row)
+                    if selected is event or selected == event:
+                        self._table.selectRow(row)
+        finally:
+            self._table.setUpdatesEnabled(updates_were_enabled)
 
         self._undo_button.setEnabled(bool(self._events))
         self._clear_button.setEnabled(bool(self._events))

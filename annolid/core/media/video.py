@@ -862,13 +862,27 @@ class CV2Video:
                     self._fps = fps if (math.isfinite(fps) and fps > 0) else 0.0
             return float(self._fps)
 
-    def _read_bgr_at_index_locked(self, frame_index: int):
+    def _read_bgr_at_index_locked(
+        self,
+        frame_index: int,
+        *,
+        max_forward_grab_skip: Optional[int] = None,
+    ):
         """Position capture to `frame_index` and read BGR frame while holding `_lock`."""
+        effective_grab_skip = (
+            self._max_forward_grab_skip
+            if max_forward_grab_skip is None
+            else (
+                0
+                if self._max_forward_grab_skip <= 0
+                else max(0, int(max_forward_grab_skip))
+            )
+        )
         ok, frame_bgr, next_expected, grab_disabled = read_capture_frame_bgr(
             self.cap,
             frame_index,
             expected_next=self._next_frame_index,
-            max_forward_grab_skip=self._max_forward_grab_skip,
+            max_forward_grab_skip=effective_grab_skip,
             grab_skip_disabled=self._grab_skip_disabled,
         )
         self._next_frame_index = next_expected
@@ -891,7 +905,12 @@ class CV2Video:
                 ts_val = (float(frame_index) / fps) * 1000.0
         return ts_val
 
-    def load_frame(self, frame_number: int):
+    def load_frame(
+        self,
+        frame_number: int,
+        *,
+        max_forward_grab_skip: Optional[int] = None,
+    ):
         frame_index = int(frame_number)
         with self._lock:
             if self._released or self.cap is None:
@@ -908,7 +927,10 @@ class CV2Video:
                 self.current_frame_timestamp = self._first_frame_timestamp_msec
                 return self._first_frame.copy()
 
-            ok, frame_bgr = self._read_bgr_at_index_locked(frame_index)
+            ok, frame_bgr = self._read_bgr_at_index_locked(
+                frame_index,
+                max_forward_grab_skip=max_forward_grab_skip,
+            )
             if not ok or frame_bgr is None:
                 self._last_frame_index = None
                 self._next_frame_index = None

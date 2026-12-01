@@ -1,0 +1,1092 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pandas as pd
+import pytest
+from qtpy import QtCore, QtGui, QtWidgets
+
+from annolid.gui.behavior_controller import BehaviorController
+from annolid.gui.controllers.tracking_data import TrackingDataController
+from annolid.gui.mixins.annotation_loading_mixin import AnnotationLoadingMixin
+from annolid.gui.mixins.frame_playback_mixin import FramePlaybackMixin
+from annolid.gui.mixins.prediction_progress_mixin import PredictionProgressMixin
+from annolid.gui.widgets.behavior_log import BehaviorEventLogWidget
+from annolid.gui.widgets.depth_manager import DepthManager
+from annolid.gui.widgets.frame_selection_queue_widget import FrameSelectionQueueWidget
+from annolid.gui.widgets.optical_flow_tool import OpticalFlowTool
+from annolid.gui.widgets.video_slider import VideoSlider
+from annolid.gui.workers import LoadFrameThread
+from annolid.postprocessing.zone_schema import build_zone_shape
+from annolid.utils.annotation_store import AnnotationStore
+
+
+def _ensure_qapp() -> QtWidgets.QApplication:
+    app = QtWidgets.QApplication.instance()
+    if app is None:
+        app = QtWidgets.QApplication([])
+    return app
+
+
+def test_load_events_from_rows_syncs_slider_once_with_slider_attached() -> None:
+    _ensure_qapp()
+    slider = VideoSlider(min=0, max=20000)
+    ctrl = BehaviorController(lambda _b: (64, 160, 220))
+    ctrl.attach_slider(slider)
+
+    sync_calls = {"count": 0}
+    orig_sync = ctrl.sync_marks
+
+    def _counting_sync(*args, **kwargs):
+        sync_calls["count"] += 1
+        return orig_sync(*args, **kwargs)
+
+    ctrl.sync_marks = _counting_sync  # type: ignore[method-assign]
+
+    rows = []
+    for idx in range(100):
+        t0 = idx * 1.0
+        t1 = idx * 1.0 + 0.5
+        beh = "grooming" if idx % 2 == 0 else "rearing"
+        rows.append((t0, t0, "Subject 1", beh, "state start"))
+        rows.append((t1, t1, "Subject 1", beh, "state stop"))
+
+    ctrl.load_events_from_rows(
+        rows,
+        time_to_frame=lambda t: int(round(t * 30.0)),
+        persist=False,
+    )
+
+    assert sync_calls["count"] == 1
+    assert ctrl.events_count == 200
+    assert ctrl.behavior_names == {"grooming", "rearing"}
+
+    # Re-attaching the exact same slider instance must not redundantly rebuild marks.
+    ctrl.attach_slider(slider)
+    assert sync_calls["count"] == 1
+
+
+def test_load_events_from_store_uses_binary_scan_and_respects_latest_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ensure_qapp()
+    results_dir = tmp_path / "long_vid"
+    results_dir.mkdir()
+    store_path = results_dir / "long_vid_annotations.ndjson"
+
+    with store_path.open("w", encoding="utf-8") as fh:
+        for frame in range(300):
+            other: dict = {}
+            if frame == 5:
+                other["annolid_behavior"] = {
+                    "version": 1,
+                    "events": [
+                        {"behavior": "sniff", "event": "start", "timestamp": 0.5}
+                    ],
+                }
+            elif frame == 20:
+                other["annolid_behavior"] = {
+                    "version": 1,
+                    "events": [{"behavior": "sniff", "event": "end", "timestamp": 2.0}],
+                }
+            elif frame == 25:
+                other["annolid_behavior"] = {
+                    "version": 1,
+                    "events": [
+                        {"behavior": "deleted_beh", "event": "point", "timestamp": 2.5}
+                    ],
+                }
+            rec = {
+                "version": "annolid",
+                "flags": {},
+                "shapes": [{"label": "mouse", "points": [[1, 2], [3, 4]]}],
+                "imagePath": f"long_vid_{frame:09d}.png",
+                "otherData": other,
+                "frame": frame,
+            }
+            fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        # Append a newer record for frame 25 with behavior events cleared.
+        cleared_rec = {
+            "frame": 25,
+            "version": "annolid",
+            "flags": {},
+            "shapes": [{"label": "mouse", "points": [[1, 2], [3, 4]]}],
+            "imagePath": "long_vid_000000025.png",
+            "otherData": {},
+        }
+        fh.write(json.dumps(cleared_rec, separators=(",", ":")) + "\n")
+
+    AnnotationStore.invalidate_cache()
+    store = AnnotationStore(store_path)
+
+    def _fail_load_records(self, force_reload: bool = False):  # noqa: ARG001
+        raise AssertionError(
+            "Full _load_records() should not run during behavior scan."
+        )
+
+    monkeypatch.setattr(AnnotationStore, "_load_records", _fail_load_records)
+
+    slider = VideoSlider(min=0, max=500)
+    ctrl = BehaviorController(lambda _b: (100, 180, 90))
+    ctrl.attach_slider(slider)
+    ctrl.attach_annotation_store(store)
+
+    sync_calls = {"count": 0}
+    orig_sync = ctrl.sync_marks
+
+    def _counting_sync(*args, **kwargs):
+        sync_calls["count"] += 1
+        return orig_sync(*args, **kwargs)
+
+    ctrl.sync_marks = _counting_sync  # type: ignore[method-assign]
+    ctrl.load_events_from_store()
+
+    assert sync_calls["count"] == 1
+    assert ctrl.behavior_names == {"sniff"}
+    assert ctrl.events_count == 2
+    assert store.has_cached_index() is True
+
+
+def test_tracking_data_controller_timestamps_csv_does_not_bloat_ndjson_on_open(
+    tmp_path: Path,
+) -> None:
+    _ensure_qapp()
+    video_path = tmp_path / "session.mp4"
+    video_path.write_bytes(b"")
+    results_dir = tmp_path / "session"
+    results_dir.mkdir()
+
+    store = AnnotationStore(results_dir / "session_annotations.ndjson")
+    store.put_frames(
+        {
+            0: {"version": "annolid", "flags": {}, "shapes": [], "otherData": {}},
+            30: {"version": "annolid", "flags": {}, "shapes": [], "otherData": {}},
+        }
+    )
+    size_before = store.store_path.stat().st_size
+
+    ts_csv = tmp_path / "session_timestamps.csv"
+    pd.DataFrame(
+        [
+            {
+                "Trial time": 0.0,
+                "Recording time": 0.0,
+                "Subject": "Subject 1",
+                "Behavior": "explore",
+                "Event": "state start",
+            },
+            {
+                "Trial time": 1.0,
+                "Recording time": 1.0,
+                "Subject": "Subject 1",
+                "Behavior": "explore",
+                "Event": "state stop",
+            },
+        ]
+    ).to_csv(ts_csv, index=False)
+
+    slider = VideoSlider(min=0, max=1000)
+    beh_ctrl = BehaviorController(lambda _b: (50, 120, 200))
+    beh_ctrl.attach_annotation_store_for_video(results_dir)
+    beh_ctrl.attach_slider(slider)
+    log_widget = BehaviorEventLogWidget(color_getter=lambda _b: (50, 120, 200))
+
+    window = SimpleNamespace(
+        behavior_controller=beh_ctrl,
+        behavior_log_widget=log_widget,
+        pinned_flags={},
+        _df=None,
+        _labels_df=None,
+        video_results_folder=results_dir,
+        seekbar=slider,
+        fps=30.0,
+        loadFlags=lambda flags: None,
+        _load_behavior=lambda *_a, **_kw: None,
+    )
+    controller = TrackingDataController(window)
+    controller.load_tracking_results(tmp_path, str(video_path))
+
+    assert beh_ctrl.events_count == 2
+    assert store.store_path.stat().st_size == size_before
+
+
+def test_annotation_store_cache_stays_warm_through_symlink_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_dir = tmp_path / "real_folder"
+    real_dir.mkdir()
+    link_dir = tmp_path / "linked_folder"
+    try:
+        os.symlink(real_dir, link_dir, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlinks are unavailable in this environment.")
+
+    AnnotationStore.invalidate_cache()
+    store_via_link = AnnotationStore(link_dir / "linked_folder_annotations.ndjson")
+    store_via_link.put_frames(
+        {
+            0: {"version": "annolid", "shapes": [], "flags": {}, "otherData": {}},
+            1: {"version": "annolid", "shapes": [], "flags": {}, "otherData": {}},
+        }
+    )
+
+    # Warm both full records cache and latest offsets cache via symlinked path.
+    assert store_via_link.get_frame_fast(0) is not None
+    assert store_via_link.has_cached_index() is True
+
+    # Appending another frame must update the canonical cache entry rather than missing it.
+    store_via_link.put_frame(
+        2, {"version": "annolid", "shapes": [], "flags": {}, "otherData": {}}
+    )
+    assert store_via_link.has_cached_index() is True
+
+    orig_open = Path.open
+    full_scans = {"count": 0}
+
+    def _counting_open(path_self: Path, mode="r", *args, **kwargs):
+        if path_self == store_via_link.store_path and "rb" in str(mode):
+            full_scans["count"] += 1
+        return orig_open(path_self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _counting_open)
+    assert store_via_link.has_frame_fast(2) is True
+    assert full_scans["count"] == 0
+
+
+def test_annotation_store_prefix_and_suffix_frame_parse_skips_json_loads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fail_loads(*_args, **_kwargs):
+        raise AssertionError(
+            "json.loads should not be called for prefix/suffix frame keys"
+        )
+
+    monkeypatch.setattr("annolid.utils.annotation_store.json.loads", _fail_loads)
+    huge_payload = "x" * 20000
+    prefix_line = f'{{"frame":42,"blob":"{huge_payload}"}}\n'.encode("utf-8")
+    suffix_line = f'{{"blob":"{huge_payload}","frame":99}}\n'.encode("utf-8")
+
+    assert AnnotationStore._frame_number_from_raw_bytes(prefix_line) == 42
+    assert AnnotationStore._frame_number_from_raw_bytes(suffix_line) == 99
+
+
+def test_video_slider_drag_signals_and_live_canvas_frame_sync() -> None:
+    _ensure_qapp()
+    slider = VideoSlider(min=0, max=1000)
+    slider.resize(400, 40)
+    slider.resizeEvent()
+
+    pressed = []
+    released = []
+    values = []
+    slider.sliderPressed.connect(lambda: pressed.append(slider.isDragging()))
+    slider.sliderReleased.connect(lambda: released.append(slider.isDragging()))
+    slider.valueChanged.connect(values.append)
+
+    class _FakeFrameLoader:
+        def __init__(self) -> None:
+            self.requests: list[int] = []
+            self.scrub_states: list[bool] = []
+
+        def request(self, frame_number: int) -> None:
+            self.requests.append(int(frame_number))
+
+        def set_scrubbing(self, active: bool) -> None:
+            self.scrub_states.append(bool(active))
+
+    class _ScrubHost(FramePlaybackMixin):
+        def __init__(self) -> None:
+            self.num_frames = 1001
+            self.frame_number = 0
+            self.timeline_panel = None
+            self.isPlaying = True
+            self._suppress_audio_seek = False
+            self.video_results_folder = None
+            self.filename = ""
+            self.video_loader = SimpleNamespace(get_time_stamp=lambda: 0.0)
+            self.frame_loader = _FakeFrameLoader()
+            self.caption_widget = None
+            self.seekbar = slider
+            self.frameJumpInput = None
+            self.step_size = 1
+            self.rendered: list[tuple[int, bool]] = []
+            self.side_syncs: list[int] = []
+            self.start_calls = 0
+            self.stop_calls = 0
+
+        def startPlaying(self) -> None:
+            self.start_calls += 1
+            self.isPlaying = True
+
+        def stopPlaying(self) -> None:
+            self.stop_calls += 1
+            self.isPlaying = False
+
+        def _update_audio_playhead(self, _frame_number: int) -> None:
+            return
+
+        def _active_audio_loader(self, ensure_ready: bool = False):  # noqa: ARG002
+            return None
+
+        def _update_embedding_query_frame(self) -> None:
+            self.side_syncs.append(int(self.frame_number))
+
+        def image_to_canvas(self, _qimage, _path, frame_number: int) -> None:
+            self.rendered.append(
+                (int(frame_number), self._is_slider_scrubbing_active())
+            )
+
+    host = _ScrubHost()
+    slider.sliderPressed.connect(host._on_seekbar_slider_pressed)
+    slider.sliderReleased.connect(host._on_seekbar_slider_released)
+    slider.valueChanged.connect(host.set_frame_number)
+
+    # Simulate dragging the slider handle across frames while playback was active.
+    press_pos = QtCore.QPointF(80.0, 25.0)
+    move_pos = QtCore.QPointF(240.0, 25.0)
+    release_pos = QtCore.QPointF(300.0, 25.0)
+
+    press_ev = QtGui.QMouseEvent(
+        QtCore.QEvent.MouseButtonPress,
+        press_pos,
+        QtCore.Qt.LeftButton,
+        QtCore.Qt.LeftButton,
+        QtCore.Qt.NoModifier,
+    )
+    slider.mousePressEvent(press_ev)
+    assert pressed == [True]
+    assert slider.isDragging() is True
+    assert host.stop_calls == 1
+    assert host.isPlaying is False
+    assert host.frame_loader.scrub_states == [True]
+
+    move_ev = QtGui.QMouseEvent(
+        QtCore.QEvent.MouseMove,
+        move_pos,
+        QtCore.Qt.NoButton,
+        QtCore.Qt.LeftButton,
+        QtCore.Qt.NoModifier,
+    )
+    slider.mouseMoveEvent(move_ev)
+
+    # While dragging, a slightly lagging decoded frame (different from current host.frame_number)
+    # must STILL paint to canvas instead of being dropped as stale!
+    lagging_frame = max(0, int(host.frame_number) - 50)
+    assert lagging_frame != int(host.frame_number)
+    host._on_frame_loaded(lagging_frame, QtGui.QImage(8, 8, QtGui.QImage.Format_RGB888))
+    assert host.rendered == [(lagging_frame, True)]
+    assert host.side_syncs == []  # deferred during drag
+
+    release_ev = QtGui.QMouseEvent(
+        QtCore.QEvent.MouseButtonRelease,
+        release_pos,
+        QtCore.Qt.LeftButton,
+        QtCore.Qt.NoButton,
+        QtCore.Qt.NoModifier,
+    )
+    slider.mouseReleaseEvent(release_ev)
+
+    assert released == [False]
+    assert slider.isDragging() is False
+    assert host.frame_loader.scrub_states == [True, False]
+    # Final target frame must be requested on release and side panels synced.
+    assert host.frame_loader.requests[-1] == int(host.frame_number)
+    assert host.side_syncs == [int(host.frame_number)]
+    # Playback resumes automatically since it was playing before the drag.
+    assert host.start_calls == 1
+    assert host.isPlaying is True
+
+
+def test_load_frame_thread_monotonic_seq_and_scrub_prefetch_suppression() -> None:
+    _ensure_qapp()
+    import numpy as np
+
+    class _StubLoader:
+        def total_frames(self) -> int:
+            return 100
+
+        def load_frame(self, idx: int):
+            arr = np.zeros((4, 4, 3), dtype=np.uint8)
+            arr[:, :, 0] = idx % 255
+            return arr
+
+        def get_time_stamp(self):
+            return 0.0
+
+    fl = LoadFrameThread(prefetch_enabled=True, prefetch_ahead=3)
+    emitted: list[int] = []
+    fl.res_frame.connect(lambda idx, _img: emitted.append(int(idx)))
+    fl.set_video_loader(_StubLoader())
+
+    # Cache frame 0 first.
+    fl.request(0)
+    fl.load()
+    assert emitted == [0]
+
+    # Enable scrubbing: prefetch must be suppressed.
+    fl.set_scrubbing(True)
+    fl.request(50)
+    assert fl._prefetch_queue == LoadFrameThread()._prefetch_queue
+
+    # Simulate cache hit on newer request (frame 0) while older request (50) finishes decoding:
+    # set up frame 50 with seq=2 in queue, then request cached frame 0 with seq=3.
+    fl.frame_queue.clear()
+    fl._queued_frame_seqs.clear()
+    fl._request_seq = 10
+    fl.frame_queue.append(50)
+    fl._queued_frame_seqs[50] = 10
+    fl._last_emitted_seq = 11  # newer cached frame already emitted
+
+    emitted.clear()
+    fl.load()
+    # Frame 50 gets cached, but must NOT overwrite newer already-emitted frame 0.
+    assert emitted == []
+    assert fl.get_cached_frame(50) is not None
+    fl.shutdown()
+
+
+def test_manual_seed_marks_and_zone_dir_cache_scale_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ensure_qapp()
+    folder = tmp_path / "clip"
+    folder.mkdir()
+    for idx in range(80):
+        (folder / f"clip_{idx:09d}.png").write_bytes(b"")
+        shapes = []
+        if idx == 10:
+            shapes.append(
+                build_zone_shape(
+                    "arena_zone",
+                    [[0, 0], [10, 0], [10, 10], [0, 10]],
+                    zone_kind="chamber",
+                )
+            )
+        (folder / f"clip_{idx:09d}.json").write_text(
+            json.dumps({"shapes": shapes}), encoding="utf-8"
+        )
+
+    # 1. Manual seed marks must call _update_visual_positions once, not M times.
+    slider = VideoSlider(min=0, max=1000)
+    pos_calls = {"count": 0}
+    orig_pos = slider._update_visual_positions
+
+    def _counting_pos():
+        pos_calls["count"] += 1
+        return orig_pos()
+
+    slider._update_visual_positions = _counting_pos  # type: ignore[method-assign]
+
+    class _SeedHost(PredictionProgressMixin):
+        def __init__(self) -> None:
+            self.seekbar = slider
+            self.num_frames = 1000
+
+    seed_host = _SeedHost()
+    seed_host._refresh_manual_seed_slider_marks(folder)
+    assert len(slider.getMarks(mark_type="manual_seed")) == 80
+    assert pos_calls["count"] == 1
+
+    # 2. Persistent zone directory cache avoids re-parsing all 80 JSONs on subsequent frames.
+    class _ZoneHost(AnnotationLoadingMixin):
+        def __init__(self) -> None:
+            self._config = {"label_flags": {}}
+            self.canvas = SimpleNamespace(shapes=[])
+            self.zone_path = None
+            self.video_file = None
+            self.filename = None
+
+    zone_host = _ZoneHost()
+    first = zone_host._persistent_zone_shapes_for_frame(folder / "clip_000000000.png")
+    assert [s.label for s in first] == ["arena_zone"]
+
+    parse_calls = {"count": 0}
+    orig_load_zone = zone_host._load_zone_payloads_from_file
+
+    def _counting_load_zone(p: Path):
+        parse_calls["count"] += 1
+        return orig_load_zone(p)
+
+    monkeypatch.setattr(zone_host, "_load_zone_payloads_from_file", _counting_load_zone)
+    second = zone_host._persistent_zone_shapes_for_frame(folder / "clip_000000050.png")
+    assert [s.label for s in second] == ["arena_zone"]
+    assert parse_calls["count"] == 0
+
+
+def test_depth_and_flow_ndjson_binary_indexers_skip_json_loads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    depth_path = tmp_path / "sample_depth.ndjson"
+    flow_path = tmp_path / "sample_optical_flow.ndjson"
+    blob = "A" * 50000
+
+    with depth_path.open("w", encoding="utf-8") as fh:
+        for idx in (0, 5, 12):
+            fh.write(
+                json.dumps({"frame_index": idx, "png_b64": blob}, separators=(",", ":"))
+                + "\n"
+            )
+
+    with flow_path.open("w", encoding="utf-8") as fh:
+        for idx, mag_max in ((0, 2.5), (1, 5.0), (2, 7.5), (3, 10.0), (4, 12.5)):
+            fh.write(
+                json.dumps(
+                    {
+                        "frame_index": idx,
+                        "otherData": {
+                            "flow_mag_raw": {"scale": {"min": 0.0, "max": mag_max}},
+                            "blob": blob,
+                        },
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n"
+            )
+
+    def _fail_loads(*_args, **_kwargs):
+        raise AssertionError(
+            "json.loads should not run on standard indexed NDJSON lines"
+        )
+
+    monkeypatch.setattr("annolid.gui.widgets.depth_manager.json.loads", _fail_loads)
+    monkeypatch.setattr("annolid.gui.widgets.optical_flow_tool.json.loads", _fail_loads)
+
+    d_path, d_offsets, d_bad = DepthManager.index_depth_ndjson_file(depth_path)
+    assert d_path == depth_path
+    assert sorted(d_offsets.keys()) == [0, 5, 12]
+    assert d_bad == 0
+
+    f_path, f_offsets, f_mag_max, f_bad = OpticalFlowTool.index_flow_ndjson_file(
+        flow_path
+    )
+    assert f_path == flow_path
+    assert sorted(f_offsets.keys()) == [0, 1, 2, 3, 4]
+    assert f_mag_max == pytest.approx(10.0)
+    assert f_bad == 0
+
+
+def test_frame_selection_queue_refresh_targets_only_queued_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ensure_qapp()
+    results_dir = tmp_path / "long_vid"
+    results_dir.mkdir()
+    store = AnnotationStore(results_dir / "long_vid_annotations.ndjson")
+    store.put_frames(
+        {
+            idx: {
+                "version": "annolid",
+                "flags": {"negative_frame": True} if idx == 40 else {},
+                "shapes": [{"label": "mouse", "points": [[0, 0], [1, 1]]}]
+                if idx == 10
+                else [],
+                "otherData": {},
+            }
+            for idx in range(100)
+        }
+    )
+    AnnotationStore.invalidate_cache()
+
+    def _fail_load_records(self, force_reload: bool = False):  # noqa: ARG001
+        raise AssertionError("Queue refresh must not parse entire AnnotationStore.")
+
+    monkeypatch.setattr(AnnotationStore, "_load_records", _fail_load_records)
+
+    widget = FrameSelectionQueueWidget()
+    widget._annotation_dir = results_dir
+    widget._items_by_frame = {
+        10: SimpleNamespace(frame_index=10, already_labeled=False),
+        20: SimpleNamespace(frame_index=20, already_labeled=False),
+        40: SimpleNamespace(frame_index=40, already_labeled=False),
+    }
+    widget.refresh_labeled_status()
+
+    assert widget._labeled_frames == {10, 40}
+    assert widget._negative_frames == {40}
+
+
+def test_video_slider_cancels_drag_on_os_interruptions_and_modal_cancel() -> None:
+    _ensure_qapp()
+    slider = VideoSlider(min=0, max=1000)
+    slider.resize(400, 40)
+    slider.resizeEvent()
+
+    released = []
+    slider.sliderReleased.connect(lambda: released.append(slider.isDragging()))
+
+    def _start_drag() -> None:
+        ev = QtGui.QMouseEvent(
+            QtCore.QEvent.MouseButtonPress,
+            QtCore.QPointF(100.0, 25.0),
+            QtCore.Qt.LeftButton,
+            QtCore.Qt.LeftButton,
+            QtCore.Qt.NoModifier,
+        )
+        slider.mousePressEvent(ev)
+        assert slider.isDragging() is True
+
+    _start_drag()
+    slider.focusOutEvent(QtGui.QFocusEvent(QtCore.QEvent.FocusOut))
+    assert slider.isDragging() is False
+    assert len(released) == 1
+
+    _start_drag()
+    slider.hideEvent(QtGui.QHideEvent())
+    assert slider.isDragging() is False
+    assert len(released) == 2
+
+    _start_drag()
+    slider.setEnabled(False)
+    assert slider.isDragging() is False
+    assert len(released) == 3
+    slider.setEnabled(True)
+
+    ungrab_type = getattr(QtCore.QEvent, "UngrabMouse", None)
+    if ungrab_type is not None:
+        _start_drag()
+        slider.event(QtCore.QEvent(ungrab_type))
+        assert slider.isDragging() is False
+        assert len(released) == 4
+
+    # Dirty unsaved-change cancel during slider scrub must cancel drag and never resume playback.
+    class _DirtyHost(FramePlaybackMixin):
+        def __init__(self) -> None:
+            self.num_frames = 1001
+            self.frame_number = 25
+            self.dirty = True
+            self.isPlaying = True
+            self._suppress_audio_seek = False
+            self._is_slider_scrubbing = True
+            self._resume_playback_after_scrub = True
+            self.seekbar = slider
+            self.frameJumpInput = None
+            self.timeline_panel = None
+            self.video_results_folder = None
+            self.filename = "frame_25.png"
+            self.video_loader = SimpleNamespace(get_time_stamp=lambda: 0.0)
+            self.caption_widget = None
+            self.scrub_states: list[bool] = []
+            self.frame_loader = SimpleNamespace(
+                request=lambda _f: None,
+                set_scrubbing=lambda flag: self.scrub_states.append(bool(flag)),
+            )
+            self.start_calls = 0
+            self.enrichment_calls: list[int] = []
+            self.image = QtGui.QImage(4, 4, QtGui.QImage.Format_RGB888)
+
+        def mayContinue(self) -> bool:
+            return False
+
+        def startPlaying(self) -> None:
+            self.start_calls += 1
+            self.isPlaying = True
+
+        def stopPlaying(self) -> None:
+            self.isPlaying = False
+
+        def _update_audio_playhead(self, _f: int) -> None:
+            return
+
+        def _active_audio_loader(self, ensure_ready: bool = False):  # noqa: ARG002
+            return None
+
+        def _update_embedding_query_frame(self) -> None:
+            return
+
+        def _run_frame_enrichment(
+            self, *, frame_number: int, filename: Path, qimage
+        ) -> bool:  # noqa: ARG002
+            self.enrichment_calls.append(int(frame_number))
+            return True
+
+    host = _DirtyHost()
+    slider.setValue(25)
+    _start_drag()
+    slider.sliderReleased.connect(host._on_seekbar_slider_released)
+    assert host._confirm_unsaved_before_frame_change(200) is False
+    assert slider.isDragging() is False
+    assert host._is_slider_scrubbing is False
+    assert host._resume_playback_after_scrub is False
+    assert host.start_calls == 0
+    assert slider.value() == 25
+    assert False in host.scrub_states
+
+    # When exact target frame is already rendered as scrub preview, release enriches in-place
+    # without redundantly re-requesting a decode from frame_loader.
+    requested: list[int] = []
+    host.frame_loader = SimpleNamespace(
+        request=lambda f: requested.append(int(f)),
+        set_scrubbing=lambda _flag: None,
+    )
+    host._last_rendered_frame_number = 25
+    host._last_rendered_was_scrub_preview = True
+    host._on_seekbar_slider_released()
+    assert requested == []
+    assert host.enrichment_calls == [25]
+    assert host._last_rendered_was_scrub_preview is False
+
+
+def test_load_frame_thread_deduplicates_active_decode_and_uses_scrub_grab_skip() -> (
+    None
+):
+    _ensure_qapp()
+    import threading
+    import numpy as np
+
+    entered = threading.Event()
+    allow_finish = threading.Event()
+    calls: list[tuple[int, object]] = []
+
+    class _BlockingLoader:
+        def total_frames(self) -> int:
+            return 200
+
+        def load_frame(self, idx: int, *, max_forward_grab_skip=None):
+            calls.append((int(idx), max_forward_grab_skip))
+            if int(idx) == 40:
+                entered.set()
+                assert allow_finish.wait(timeout=5.0)
+            arr = np.zeros((4, 4, 3), dtype=np.uint8)
+            arr[:, :, 0] = int(idx) % 255
+            return arr
+
+        def get_time_stamp(self):
+            return 0.0
+
+    fl = LoadFrameThread(prefetch_enabled=False)
+    emitted: list[int] = []
+    fl.res_frame.connect(lambda idx, _img: emitted.append(int(idx)))
+    fl.set_video_loader(_BlockingLoader())
+
+    fl.request(40)
+    worker = threading.Thread(target=fl.load)
+    worker.start()
+    assert entered.wait(timeout=5.0)
+
+    # Requesting the same frame while it is actively being decoded must not enqueue a duplicate.
+    fl.request(40)
+    assert list(fl.frame_queue) == []
+    allow_finish.set()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+    _ensure_qapp().processEvents()
+
+    assert emitted == [40]
+    assert calls == [(40, None)]
+
+    # Scrubbing mode passes widened max_forward_grab_skip to loaders that accept it.
+    fl.set_scrubbing(True)
+    fl.request(90)
+    fl.load()
+    assert calls[-1] == (90, LoadFrameThread._SCRUB_MAX_FORWARD_GRAB_SKIP)
+
+    # Legacy loaders without max_forward_grab_skip kwarg must still work during scrubbing.
+    class _LegacyLoader:
+        def total_frames(self) -> int:
+            return 200
+
+        def load_frame(self, idx: int):
+            arr = np.zeros((4, 4, 3), dtype=np.uint8)
+            arr[:, :, 1] = int(idx) % 255
+            return arr
+
+    fl.set_video_loader(_LegacyLoader())
+    fl.set_scrubbing(True)
+    fl.request(12)
+    fl.load()
+    assert emitted[-1] == 12
+
+
+def test_cv2video_load_frame_supports_per_call_max_forward_grab_skip() -> None:
+    import threading
+    import cv2
+    import numpy as np
+    from annolid.core.media.video import CV2Video
+
+    class _FakeCap:
+        def __init__(self, total: int = 100) -> None:
+            self.total = total
+            self.pos = 0
+            self.grab_calls = 0
+            self.seek_calls = 0
+
+        def isOpened(self) -> bool:
+            return True
+
+        def get(self, prop_id: int) -> float:
+            if prop_id == cv2.CAP_PROP_POS_FRAMES:
+                return float(self.pos)
+            if prop_id == cv2.CAP_PROP_FPS:
+                return 30.0
+            if prop_id == cv2.CAP_PROP_POS_MSEC:
+                return (self.pos / 30.0) * 1000.0
+            return 0.0
+
+        def set(self, prop_id: int, val: float) -> bool:
+            if prop_id == cv2.CAP_PROP_POS_FRAMES:
+                self.pos = int(val)
+                self.seek_calls += 1
+                return True
+            return False
+
+        def grab(self) -> bool:
+            if self.pos >= self.total:
+                return False
+            self.pos += 1
+            self.grab_calls += 1
+            return True
+
+        def read(self):
+            if self.pos >= self.total:
+                return False, None
+            frame = np.full((4, 4, 3), self.pos % 255, dtype=np.uint8)
+            self.pos += 1
+            return True, frame
+
+        def release(self) -> None:
+            return
+
+    video = CV2Video.__new__(CV2Video)
+    video.video_file = Path("fake.mp4")
+    video.cap = _FakeCap(100)
+    video._lock = threading.RLock()
+    video._released = False
+    video._frame_count = 100
+    video.frame_count = 100
+    video._fps = 30.0
+    video.current_frame_timestamp_msec = None
+    video.current_frame_timestamp = None
+    video._last_frame_index = None
+    video._next_frame_index = 0
+    video._max_forward_grab_skip = 16
+    video._grab_skip_disabled = False
+    video._cache_first_frame = False
+    video._first_frame = None
+    video._first_frame_timestamp_msec = None
+    video._width = 4
+    video._height = 4
+
+    # Frame 0 -> sequential read (next_expected=1).
+    video.load_frame(0)
+    assert video.cap.seek_calls == 0
+
+    # Jump 1 -> 30 (delta=29 > default 16) falls back to explicit seek.
+    video.load_frame(30)
+    assert video.cap.seek_calls == 1
+    assert video.cap.grab_calls == 0
+
+    # Jump 31 -> 55 (delta=24 <= 48) with scrub override grabs forward instead of seeking.
+    video.load_frame(55, max_forward_grab_skip=48)
+    assert video.cap.seek_calls == 1
+    assert video.cap.grab_calls == 24
+
+    # Explicit opt-out (_max_forward_grab_skip=0) is never overridden by caller hint.
+    video._max_forward_grab_skip = 0
+    video._grab_skip_disabled = True
+    video.load_frame(65, max_forward_grab_skip=48)
+    assert video.cap.seek_calls == 2
+
+
+def test_zone_cache_invalidation_detects_inplace_json_edit(tmp_path: Path) -> None:
+    _ensure_qapp()
+    folder = tmp_path / "clip"
+    folder.mkdir()
+    img_path = folder / "clip_000000000.png"
+    json_path = folder / "clip_000000000.json"
+    img_path.write_bytes(b"")
+    json_path.write_text(json.dumps({"shapes": []}), encoding="utf-8")
+
+    class _ZoneHost(AnnotationLoadingMixin):
+        def __init__(self) -> None:
+            self.canvas = SimpleNamespace(shapes=[])
+            self.zone_path = None
+            self.video_file = str(tmp_path / "clip.mp4")
+            self.filename = str(folder / "clip_000000010.png")
+            self._display_zones_on_all_frames = True
+
+    host = _ZoneHost()
+    assert host._persistent_zone_shapes_for_frame(folder / "clip_000000010.png") == []
+
+    # Edit existing JSON in place (parent directory mtime stays unchanged on NTFS/ext4/APFS).
+    zone = build_zone_shape("new_zone", [[1.0, 1.0], [5.0, 1.0], [5.0, 5.0]])
+    json_path.write_text(json.dumps({"shapes": [zone]}), encoding="utf-8")
+
+    # Explicit invalidation (wired into saveLabels / ZonePanelWidget) refreshes immediately.
+    host._invalidate_zone_overlay_cache(folder)
+    refreshed = host._persistent_zone_shapes_for_frame(folder / "clip_000000010.png")
+    assert [s.label for s in refreshed] == ["new_zone"]
+
+
+def test_cold_store_deferral_guard_and_fallback_prevent_orphaned_frame0(
+    tmp_path: Path,
+) -> None:
+    _ensure_qapp()
+    from annolid.gui.mixins.canvas_workflow_mixin import CanvasWorkflowMixin
+
+    results_dir = tmp_path / "long_vid"
+    results_dir.mkdir()
+    store_path = results_dir / "long_vid_annotations.ndjson"
+    store_path.write_text('{"frame":0,"shapes":[]}\n', encoding="utf-8")
+    AnnotationStore.invalidate_cache()
+
+    class _Host(CanvasWorkflowMixin):
+        _COLD_STORE_DEFER_BYTES = 1
+
+        def __init__(self, controller) -> None:
+            self.tracking_data_controller = controller
+            self.video_results_folder = results_dir
+            self.frame_number = 0
+            self.filename = str(results_dir / "long_vid_000000000.png")
+            self.enriched: list[int] = []
+
+        def _run_frame_enrichment(
+            self, *, frame_number: int, filename: Path, qimage
+        ) -> bool:  # noqa: ARG002
+            self.enriched.append(int(frame_number))
+            return True
+
+    # Without tracking_data_controller, deferral must not activate.
+    host_no_ctrl = _Host(controller=None)
+    assert (
+        host_no_ctrl._should_defer_cold_store_enrichment(
+            frame_number=0,
+            filename=Path(host_no_ctrl.filename),
+        )
+        is False
+    )
+
+    # With an idle tracking_data_controller, fallback applies pending enrichment safely.
+    idle_ctrl = SimpleNamespace(is_sidecar_loading=lambda: False)
+    host_idle = _Host(controller=idle_ctrl)
+    assert (
+        host_idle._should_defer_cold_store_enrichment(
+            frame_number=0,
+            filename=Path(host_idle.filename),
+        )
+        is True
+    )
+    qimg = QtGui.QImage(4, 4, QtGui.QImage.Format_RGB888)
+    host_idle._pending_initial_store_enrichment = (0, host_idle.filename, qimg)
+    host_idle._cold_store_fallback_token = "tok1"
+    host_idle._run_cold_store_enrichment_fallback(
+        token="tok1",
+        frame_number=0,
+        filename=host_idle.filename,
+    )
+    assert host_idle.enriched == [0]
+    assert host_idle._pending_initial_store_enrichment is None
+
+
+def test_optical_flow_indexer_handles_realistic_layouts_without_json_loads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flow_path = tmp_path / "realistic_optical_flow.ndjson"
+    huge_b64 = "A" * 120000
+    records = [
+        # Standard flow_runner.py layout: flow_dx_raw & flow_dy_raw precede flow_mag_raw.
+        {
+            "otherData": {
+                "flow_dx_raw": {
+                    "dtype": "int16",
+                    "shape": [64, 64],
+                    "scale": {"min": -5.0, "max": 99.0},
+                    "data": huge_b64,
+                },
+                "flow_dy_raw": {
+                    "dtype": "int16",
+                    "shape": [64, 64],
+                    "scale": {"min": -5.0, "max": 88.0},
+                    "data": huge_b64,
+                },
+                "flow_mag_raw": {
+                    "dtype": "uint16",
+                    "shape": [64, 64],
+                    "scale": {"min": 0.0, "max": 6.5},
+                    "compressed": True,
+                    "data": huge_b64,
+                },
+            },
+            "frame_index": 0,
+            "video_name": "vid",
+        },
+        # Sorted-keys layout: huge "data" precedes "scale" inside flow_mag_raw.
+        {
+            "frame_index": 1,
+            "otherData": {
+                "flow_mag_raw": {
+                    "compressed": True,
+                    "data": huge_b64,
+                    "dtype": "uint16",
+                    "scale": {"max": 11.25, "min": 0.0},
+                    "shape": [64, 64],
+                }
+            },
+        },
+        # flow_mag_raw without scale followed by flow_dx_raw WITH scale: must NOT steal dx scale.
+        {
+            "frame_index": 2,
+            "otherData": {
+                "flow_mag_raw": {"dtype": "float32", "data": huge_b64},
+                "flow_dx_raw": {
+                    "dtype": "int16",
+                    "scale": {"min": -1.0, "max": 77.0},
+                    "data": huge_b64,
+                },
+            },
+        },
+    ]
+    with flow_path.open("w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+
+    def _fail_loads(*_args, **_kwargs):
+        raise AssertionError("json.loads should not run on realistic flow records")
+
+    monkeypatch.setattr("annolid.gui.widgets.optical_flow_tool.json.loads", _fail_loads)
+
+    resolved_path, offsets, global_mag_max, bad_lines = (
+        OpticalFlowTool.index_flow_ndjson_file(flow_path)
+    )
+    assert resolved_path == flow_path
+    assert sorted(offsets.keys()) == [0, 1, 2]
+    assert bad_lines == 0
+    # Max of [6.5, 11.25] (must not include 77.0 / 88.0 / 99.0 from flow_dx_raw/flow_dy_raw).
+    assert global_mag_max == pytest.approx(11.25)
+
+
+def test_embedding_widget_defers_hidden_large_list_and_timeline_coalesces_signal(
+    tmp_path: Path,
+) -> None:
+    _ensure_qapp()
+    from annolid.gui.widgets.embedding_search_widget import EmbeddingSearchWidget
+    from annolid.gui.widgets.timeline_panel import (
+        TimelineEvent,
+        TimelineModel,
+        TimelineTrack,
+    )
+
+    widget = EmbeddingSearchWidget()
+    assert widget.isVisible() is False
+    files = [tmp_path / f"frame_{i:06d}.png" for i in range(600)]
+    widget.set_files(files)
+    assert widget._file_list_dirty is True
+    assert widget._file_list.count() == 0
+
+    widget.show()
+    assert widget._file_list_dirty is False
+    assert widget._file_list.count() == 600
+    widget.close()
+
+    model = TimelineModel()
+    changes = {"count": 0}
+    model.changed.connect(lambda: changes.__setitem__("count", changes["count"] + 1))
+    model.set_tracks_and_events(
+        [TimelineTrack(track_id="b1", label="b1")],
+        [TimelineEvent(track_id="b1", start_frame=0, end_frame=10, label="b1")],
+    )
+    assert changes["count"] == 1
+    assert len(model.tracks) == 1
+    assert len(model.events) == 1

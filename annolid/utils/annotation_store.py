@@ -748,16 +748,24 @@ class AnnotationStore:
         return False
 
     @classmethod
-    def _cache_get(cls, path: Path) -> Optional[Dict[str, Any]]:
+    def _cache_get_locked(
+        cls, path: Path, *, promote: bool = True
+    ) -> Optional[Dict[str, Any]]:
         key = cls._canonical_path_key(path)
+        entry = cls._CACHE.get(key)
+        matched_key = key
+        if entry is None and key != path:
+            entry = cls._CACHE.get(path)
+            matched_key = path
+        if entry is not None and promote:
+            cls._CACHE.pop(matched_key, None)
+            cls._CACHE[key] = entry
+        return entry
+
+    @classmethod
+    def _cache_get(cls, path: Path) -> Optional[Dict[str, Any]]:
         with cls._CACHE_LOCK:
-            entry = cls._CACHE.get(key)
-            if entry is None and key != path:
-                entry = cls._CACHE.get(path)
-            if entry is not None:
-                cls._CACHE.pop(key, None)
-                cls._CACHE[key] = entry
-            return entry
+            return cls._cache_get_locked(path, promote=True)
 
     @classmethod
     def _cache_set(cls, path: Path, entry: Dict[str, Any]) -> None:
@@ -1048,10 +1056,16 @@ class AnnotationStore:
 
     @classmethod
     def _frame_number_from_raw_line(cls, raw_line: str) -> Optional[int]:
-        for pattern in (cls._FRAME_FIRST_PATTERN, cls._FRAME_LAST_PATTERN):
-            match = pattern.search(raw_line)
-            if match is None:
-                continue
+        head = raw_line[:128]
+        match = cls._FRAME_FIRST_PATTERN.search(head)
+        if match is not None:
+            try:
+                return int(match.group(1))
+            except (TypeError, ValueError):
+                return None
+        tail = raw_line[-128:] if len(raw_line) > 128 else raw_line
+        match = cls._FRAME_LAST_PATTERN.search(tail)
+        if match is not None:
             try:
                 return int(match.group(1))
             except (TypeError, ValueError):
@@ -1067,17 +1081,23 @@ class AnnotationStore:
 
     @classmethod
     def _frame_number_from_raw_bytes(cls, raw_line: bytes) -> Optional[int]:
-        if b'"frame"' not in raw_line:
-            return None
-        for pattern in (cls._FRAME_FIRST_BYTES_PATTERN, cls._FRAME_LAST_BYTES_PATTERN):
-            match = pattern.search(raw_line)
-            if match is None:
-                continue
+        head = raw_line[:128]
+        match = cls._FRAME_FIRST_BYTES_PATTERN.search(head)
+        if match is not None:
+            try:
+                return int(match.group(1))
+            except (TypeError, ValueError):
+                return None
+        tail = raw_line[-128:] if len(raw_line) > 128 else raw_line
+        match = cls._FRAME_LAST_BYTES_PATTERN.search(tail)
+        if match is not None:
             try:
                 return int(match.group(1))
             except (TypeError, ValueError):
                 return None
 
+        if b'"frame"' not in raw_line:
+            return None
         try:
             payload = json.loads(raw_line.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -1272,10 +1292,18 @@ class AnnotationStore:
             except (TypeError, ValueError):
                 frame_key = frame
                 offset_frame_key = None
+            first_key = next(iter(record), None)
+            if first_key == "frame":
+                serializable_record = record
+            else:
+                serializable_record = {"frame": record["frame"]}
+                for k, v in record.items():
+                    if k != "frame":
+                        serializable_record[k] = v
             raw_line = (
-                json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode(
-                    "utf-8"
-                )
+                json.dumps(
+                    serializable_record, ensure_ascii=False, separators=(",", ":")
+                ).encode("utf-8")
                 + b"\n"
             )
             encoded_entries.append((frame_key, offset_frame_key, record, raw_line))
@@ -1334,7 +1362,9 @@ class AnnotationStore:
 
             # Keep the cache in sync without re-reading the entire file (O(K) append).
             with AnnotationStore._CACHE_LOCK:
-                cached = AnnotationStore._CACHE.get(self.store_path)
+                cached = AnnotationStore._cache_get_locked(
+                    self.store_path, promote=False
+                )
                 if cached:
                     cache_signature_matches = False
                     if pre_append_stat is not None:
@@ -1519,7 +1549,9 @@ class AnnotationStore:
                 )
 
             with AnnotationStore._CACHE_LOCK:
-                prev_cached = AnnotationStore._CACHE.get(self.store_path)
+                prev_cached = AnnotationStore._cache_get_locked(
+                    self.store_path, promote=False
+                )
                 prev_records = (
                     dict(prev_cached["records"])
                     if pre_update_stat is not None
@@ -1656,7 +1688,9 @@ class AnnotationStore:
                 return 0
 
             with AnnotationStore._CACHE_LOCK:
-                prev_cached = AnnotationStore._CACHE.get(self.store_path)
+                prev_cached = AnnotationStore._cache_get_locked(
+                    self.store_path, promote=False
+                )
                 prev_records = (
                     dict(prev_cached["records"])
                     if pre_compact_stat is not None
@@ -1763,7 +1797,9 @@ class AnnotationStore:
 
         signature = self._stat_signature(stat)
         with AnnotationStore._CACHE_LOCK:
-            cached_existing = AnnotationStore._CACHE.get(self.store_path)
+            cached_existing = AnnotationStore._cache_get_locked(
+                self.store_path, promote=False
+            )
             if isinstance(cached_existing, dict):
                 latest_offsets = cached_existing.get("latest_frame_offsets")
                 if cached_existing.get(
@@ -1771,10 +1807,8 @@ class AnnotationStore:
                 ) == signature and isinstance(latest_offsets, dict):
                     if not isinstance(cached_existing.get("latest_frame_cache"), dict):
                         cached_existing["latest_frame_cache"] = {}
-                    # Promote LRU position.
-                    AnnotationStore._CACHE[self.store_path] = (
-                        AnnotationStore._CACHE.pop(self.store_path)
-                    )
+                    # Promote LRU position under canonical key.
+                    AnnotationStore._cache_get_locked(self.store_path, promote=True)
                     return latest_offsets, cached_existing, signature
 
         latest_offsets: Dict[int, int] = {}
@@ -1818,7 +1852,7 @@ class AnnotationStore:
             file_unchanged = False
 
         with AnnotationStore._CACHE_LOCK:
-            current = AnnotationStore._CACHE.get(self.store_path)
+            current = AnnotationStore._cache_get_locked(self.store_path, promote=False)
             if file_unchanged:
                 cache_entry = dict(current) if isinstance(current, dict) else {}
                 cache_entry["mtime"] = stat.st_mtime
@@ -1843,6 +1877,228 @@ class AnnotationStore:
             "has_legacy_frameless": has_legacy_frameless,
         }
         return latest_offsets, ephemeral_entry, signature
+
+    def has_cached_index(self) -> bool:
+        """Return True when the store's offset map or full records are already cached."""
+        if not self.store_path.exists():
+            return True
+        try:
+            stat = self.store_path.stat()
+        except OSError:
+            return False
+        signature = self._stat_signature(stat)
+        with AnnotationStore._CACHE_LOCK:
+            cached = AnnotationStore._cache_get_locked(self.store_path, promote=False)
+            if not isinstance(cached, dict):
+                return False
+            if cached.get("migration_in_memory") and isinstance(
+                cached.get("records"), dict
+            ):
+                return True
+            if cached.get("records_complete") and self._cache_matches_stat(
+                cached, stat, signature_key="signature"
+            ):
+                return True
+            return cached.get("latest_offset_signature") == signature and isinstance(
+                cached.get("latest_frame_offsets"), dict
+            )
+
+    def prewarm_index(self) -> bool:
+        """Build or reuse the lightweight binary offset index (safe on worker threads)."""
+        offsets, _entry, _sig = self._ensure_latest_offsets()
+        return offsets is not None
+
+    def scan_records_containing_bytes(
+        self,
+        needles: Iterable[bytes],
+        *,
+        record_predicate: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    ) -> Dict[int, Dict[str, Any]]:
+        """Stream-scan latest records containing any byte needle without full JSON parse.
+
+        Preserves exact latest-row semantics: if a later line for the same frame
+        no longer contains any needle, the earlier match is cleared. Also warms
+        the store's byte-offset cache during the same sequential pass.
+        """
+        needle_tuple = tuple(bytes(n) for n in needles if n)
+        if not needle_tuple:
+            return {}
+
+        buffered = self._snapshot_buffered_records()
+        cached_records = self._cached_records_or_empty()
+        if cached_records:
+            matched: Dict[int, Dict[str, Any]] = {}
+            for frame_key, rec in cached_records.items():
+                if not isinstance(rec, dict):
+                    continue
+                try:
+                    f_int = int(frame_key)
+                except (TypeError, ValueError):
+                    continue
+                if record_predicate is not None:
+                    if record_predicate(rec):
+                        matched[f_int] = rec
+                else:
+                    matched[f_int] = rec
+            for frame_key, rec in buffered.items():
+                if not isinstance(rec, dict):
+                    continue
+                try:
+                    f_int = int(frame_key)
+                except (TypeError, ValueError):
+                    continue
+                if record_predicate is None or record_predicate(rec):
+                    matched[f_int] = rec
+                else:
+                    matched.pop(f_int, None)
+            return matched
+
+        if not self.store_path.exists():
+            matched = {}
+            for frame_key, rec in buffered.items():
+                if not isinstance(rec, dict):
+                    continue
+                try:
+                    f_int = int(frame_key)
+                except (TypeError, ValueError):
+                    continue
+                if record_predicate is None or record_predicate(rec):
+                    matched[f_int] = rec
+            return matched
+
+        try:
+            stat = self.store_path.stat()
+        except OSError:
+            return {}
+        signature = self._stat_signature(stat)
+
+        latest_offsets: Dict[int, int] = {}
+        matched_latest_offsets: Dict[int, int] = {}
+        total_lines = 0
+        has_legacy_frameless = False
+
+        try:
+            with self.store_path.open("rb") as fh:
+                while True:
+                    line_offset = int(fh.tell())
+                    raw_line = fh.readline()
+                    if raw_line == b"":
+                        break
+                    line_frame = self._frame_number_from_raw_bytes(raw_line)
+                    if line_frame is None:
+                        stripped = raw_line.strip()
+                        if (
+                            not has_legacy_frameless
+                            and stripped.startswith(b"{")
+                            and b'"frame"' not in stripped
+                        ):
+                            try:
+                                parsed = json.loads(stripped.decode("utf-8"))
+                            except (UnicodeDecodeError, json.JSONDecodeError):
+                                parsed = None
+                            if (
+                                isinstance(parsed, dict)
+                                and self._explicit_frame_for_record(parsed) is None
+                            ):
+                                has_legacy_frameless = True
+                        continue
+                    total_lines += 1
+                    latest_offsets[line_frame] = line_offset
+                    if any(needle in raw_line for needle in needle_tuple):
+                        matched_latest_offsets[line_frame] = line_offset
+                    else:
+                        matched_latest_offsets.pop(line_frame, None)
+        except OSError:
+            return {}
+
+        if has_legacy_frameless:
+            loaded = self._load_records()
+            matched = {}
+            for frame_key, rec in loaded.items():
+                if not isinstance(rec, dict):
+                    continue
+                try:
+                    f_int = int(frame_key)
+                except (TypeError, ValueError):
+                    continue
+                if record_predicate is None or record_predicate(rec):
+                    matched[f_int] = rec
+            for frame_key, rec in buffered.items():
+                if not isinstance(rec, dict):
+                    continue
+                try:
+                    f_int = int(frame_key)
+                except (TypeError, ValueError):
+                    continue
+                if record_predicate is None or record_predicate(rec):
+                    matched[f_int] = rec
+                else:
+                    matched.pop(f_int, None)
+            return matched
+
+        # Publish the warmed offset index into the shared cache when unchanged.
+        try:
+            post_stat = self.store_path.stat()
+            file_unchanged = self._stat_signature(post_stat) == signature
+        except OSError:
+            file_unchanged = False
+
+        if file_unchanged:
+            with AnnotationStore._CACHE_LOCK:
+                current = AnnotationStore._cache_get_locked(
+                    self.store_path, promote=False
+                )
+                if not (
+                    isinstance(current, dict)
+                    and current.get("latest_offset_signature") == signature
+                    and isinstance(current.get("latest_frame_offsets"), dict)
+                ):
+                    cache_entry = dict(current) if isinstance(current, dict) else {}
+                    cache_entry["mtime"] = stat.st_mtime
+                    cache_entry["size"] = stat.st_size
+                    cache_entry["signature"] = signature
+                    cache_entry["latest_frame_offsets"] = latest_offsets
+                    cache_entry["latest_offset_signature"] = signature
+                    cache_entry["latest_total_lines"] = total_lines
+                    cache_entry["latest_frame_cache"] = {}
+                    cache_entry["has_legacy_frameless"] = False
+                    AnnotationStore._cache_set(self.store_path, cache_entry)
+
+        results: Dict[int, Dict[str, Any]] = {}
+        if matched_latest_offsets:
+            seeks = sorted(
+                ((offset, frame) for frame, offset in matched_latest_offsets.items()),
+                key=lambda item: item[0],
+            )
+            try:
+                with self.store_path.open("rb") as fh:
+                    for offset, frame in seeks:
+                        fh.seek(offset)
+                        raw_line = fh.readline()
+                        try:
+                            data = json.loads(raw_line.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            continue
+                        if not isinstance(data, dict):
+                            continue
+                        if record_predicate is not None and not record_predicate(data):
+                            continue
+                        results[int(frame)] = data
+            except OSError:
+                pass
+
+        for frame_key, rec in buffered.items():
+            if not isinstance(rec, dict):
+                continue
+            try:
+                f_int = int(frame_key)
+            except (TypeError, ValueError):
+                continue
+            if record_predicate is None or record_predicate(rec):
+                results[f_int] = rec
+            else:
+                results.pop(f_int, None)
+        return results
 
     def stats(self) -> Dict[str, Any]:
         """Return lightweight store metrics (unique frames, total/redundant lines, size)."""
@@ -1969,7 +2225,9 @@ class AnnotationStore:
 
             if explicit == frame_key and isinstance(data, dict):
                 with AnnotationStore._CACHE_LOCK:
-                    current = AnnotationStore._CACHE.get(self.store_path)
+                    current = AnnotationStore._cache_get_locked(
+                        self.store_path, promote=False
+                    )
                     if (
                         isinstance(current, dict)
                         and current.get("latest_offset_signature") == sig
@@ -2083,7 +2341,9 @@ class AnnotationStore:
 
             if decoded:
                 with AnnotationStore._CACHE_LOCK:
-                    current = AnnotationStore._CACHE.get(self.store_path)
+                    current = AnnotationStore._cache_get_locked(
+                        self.store_path, promote=False
+                    )
                     if (
                         isinstance(current, dict)
                         and current.get("latest_offset_signature") == sig
@@ -2432,8 +2692,6 @@ def _load_from_store(path: Path) -> Dict[str, Any]:
     store = AnnotationStore.for_frame_path(path)
     record = store.get_frame_fast(frame)
     if record is None:
-        record = store.get_frame(frame)
-    if record is None:
         raise AnnotationStoreError(
             f"Frame {frame} not present in store {store.store_path}"
         )
@@ -2451,8 +2709,11 @@ def _resolve_stub(data: Dict[str, Any], source: Union[str, Path]) -> Dict[str, A
 
     store = AnnotationStore.for_frame_path(source, annotation_store)
     record = store.get_frame_fast(frame)
-    if record is None:
-        record = store.get_frame(frame)
+    if record is None and not isinstance(frame, int):
+        try:
+            int(frame)
+        except (TypeError, ValueError):
+            record = store.get_frame(frame)
     if record is None:
         raise AnnotationStoreError(
             f"Frame {frame} not present in store {store.store_path}"

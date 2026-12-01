@@ -710,6 +710,7 @@ class LoadFrameThread(QtCore.QObject):
     _DEFAULT_CACHE_MAX_BYTES = 64 * 1024 * 1024
     _MIN_CACHE_ENTRIES = 1
     _DEFAULT_PREFETCH_AHEAD = 3
+    _SCRUB_MAX_FORWARD_GRAB_SKIP = 48
 
     @classmethod
     def _resolve_default_cache_bytes(cls) -> int:
@@ -761,7 +762,13 @@ class LoadFrameThread(QtCore.QObject):
         self._is_processing = False
         self._process_scheduled = False
         self._active_frame_number: Optional[int] = None
+        self._active_request_seq = 0
+        self._active_generation = -1
         self._generation = 0
+        self._scrubbing = False
+        self._request_seq = 0
+        self._last_emitted_seq = 0
+        self._queued_frame_seqs: Dict[int, int] = {}
 
         # Idle lookahead prefetch state (always preempted by demand requests).
         self._prefetch_enabled = bool(prefetch_enabled)
@@ -794,6 +801,12 @@ class LoadFrameThread(QtCore.QObject):
             previous_loader = self._video_loader
             self._video_loader = loader
             self._generation += 1
+            self._scrubbing = False
+            self._request_seq = 0
+            self._last_emitted_seq = 0
+            self._active_request_seq = 0
+            self._active_generation = -1
+            self._queued_frame_seqs.clear()
             self.frame_queue.clear()
             self._prefetch_queue.clear()
             self._frame_cache.clear()
@@ -850,10 +863,23 @@ class LoadFrameThread(QtCore.QObject):
                 self._last_frame = newest
                 self._last_frame_bytes = self._qimage_byte_size(newest)
 
+    def set_scrubbing(self, active: bool) -> None:
+        """Toggle interactive slider-scrubbing mode to prioritize demand seeks over prefetch."""
+        flag = bool(active)
+        with self.working_lock:
+            self._scrubbing = flag
+            if flag:
+                self._prefetch_queue.clear()
+
     def clear_cache(self) -> None:
         """Clear cached frames and cancel pending prefetch work."""
         with self.working_lock:
             self._generation += 1
+            self._request_seq = 0
+            self._last_emitted_seq = 0
+            self._active_request_seq = 0
+            self._active_generation = -1
+            self._queued_frame_seqs.clear()
             self._frame_cache.clear()
             self._timestamp_cache.clear()
             self._cache_bytes = 0
@@ -967,6 +993,7 @@ class LoadFrameThread(QtCore.QObject):
         if (
             not self._prefetch_enabled
             or self._prefetch_ahead <= 0
+            or self._scrubbing
             or self._shutting_down
             or self._video_loader is None
         ):
@@ -1015,9 +1042,20 @@ class LoadFrameThread(QtCore.QObject):
         return False
 
     def _decode_frame_from_loader(
-        self, video_loader, frame_number: int
+        self, video_loader, frame_number: int, *, scrubbing: bool = False
     ) -> Tuple[QtGui.QImage, Optional[float]]:
-        frame = video_loader.load_frame(frame_number)
+        if scrubbing:
+            try:
+                frame = video_loader.load_frame(
+                    frame_number,
+                    max_forward_grab_skip=self._SCRUB_MAX_FORWARD_GRAB_SKIP,
+                )
+            except TypeError as exc:
+                if "max_forward_grab_skip" not in str(exc):
+                    raise
+                frame = video_loader.load_frame(frame_number)
+        else:
+            frame = video_loader.load_frame(frame_number)
         timestamp_ms = None
         get_ts = getattr(video_loader, "get_time_stamp", None)
         if callable(get_ts):
@@ -1036,28 +1074,40 @@ class LoadFrameThread(QtCore.QObject):
             if self._shutting_down or not self.frame_queue:
                 return
             frame_number = int(self.frame_queue.popleft())
+            request_seq = int(
+                self._queued_frame_seqs.pop(frame_number, self._request_seq)
+            )
             video_loader = self._video_loader
             generation = self._generation
+            scrubbing = bool(self._scrubbing)
             self._is_processing = True
             self._active_frame_number = frame_number
+            self._active_request_seq = request_seq
+            self._active_generation = generation
 
         decoded_ok = False
         try:
+            should_emit_cached = False
             with self.working_lock:
                 cached_frame = self._frame_cache.get(frame_number)
                 if cached_frame is not None:
                     self._frame_cache.move_to_end(frame_number)
+                    effective_seq = max(request_seq, self._active_request_seq)
+                    if effective_seq >= self._last_emitted_seq:
+                        self._last_emitted_seq = effective_seq
+                        should_emit_cached = True
 
             if cached_frame is not None:
                 decoded_ok = True
-                self.res_frame.emit(frame_number, cached_frame)
+                if should_emit_cached:
+                    self.res_frame.emit(frame_number, cached_frame)
             elif video_loader is None:
                 logger.debug(
                     "Skipping frame %s load: no active video loader.", frame_number
                 )
             else:
                 qimage, timestamp_ms = self._decode_frame_from_loader(
-                    video_loader, frame_number
+                    video_loader, frame_number, scrubbing=scrubbing
                 )
                 should_emit = False
                 with self.working_lock:
@@ -1066,8 +1116,11 @@ class LoadFrameThread(QtCore.QObject):
                             frame_number, qimage, timestamp_ms=timestamp_ms
                         )
                         self._last_frame = qimage
-                        should_emit = True
                         decoded_ok = True
+                        effective_seq = max(request_seq, self._active_request_seq)
+                        if effective_seq >= self._last_emitted_seq:
+                            self._last_emitted_seq = effective_seq
+                            should_emit = True
                 if should_emit:
                     self.res_frame.emit(frame_number, qimage)
 
@@ -1084,6 +1137,8 @@ class LoadFrameThread(QtCore.QObject):
             trigger_prefetch = False
             with self.working_lock:
                 self._active_frame_number = None
+                self._active_request_seq = 0
+                self._active_generation = -1
                 self._is_processing = False
                 has_more = bool(self.frame_queue) and not self._shutting_down
                 if has_more and not self._process_scheduled:
@@ -1128,6 +1183,8 @@ class LoadFrameThread(QtCore.QObject):
                 return
             self._is_processing = True
             self._active_frame_number = target_frame
+            self._active_request_seq = 0
+            self._active_generation = generation
 
         try:
             qimage, timestamp_ms = self._decode_frame_from_loader(
@@ -1149,6 +1206,8 @@ class LoadFrameThread(QtCore.QObject):
             trigger_more_prefetch = False
             with self.working_lock:
                 self._active_frame_number = None
+                self._active_request_seq = 0
+                self._active_generation = -1
                 self._is_processing = False
                 if self.frame_queue and not self._shutting_down:
                     if not self._process_scheduled:
@@ -1199,6 +1258,8 @@ class LoadFrameThread(QtCore.QObject):
         with self.working_lock:
             if self._shutting_down:
                 return
+            self._request_seq += 1
+            request_seq = self._request_seq
             prev_step = int(self._last_request_step or 1)
             delta = (
                 frame_number - self._last_requested_frame
@@ -1214,8 +1275,10 @@ class LoadFrameThread(QtCore.QObject):
             cached_frame = self._frame_cache.get(frame_number)
             if cached_frame is not None:
                 self._frame_cache.move_to_end(frame_number)
+                self._last_emitted_seq = max(self._last_emitted_seq, request_seq)
                 # Drop any stale uncached demand requests so they cannot overwrite.
                 self.frame_queue.clear()
+                self._queued_frame_seqs.clear()
                 if not self._is_processing:
                     should_schedule_prefetch = self._enqueue_prefetch_locked(
                         frame_number
@@ -1227,34 +1290,54 @@ class LoadFrameThread(QtCore.QObject):
                     if self._active_frame_number is not None
                     else None
                 )
-                is_unit_sequential = (
+                if (
                     is_processing
-                    and active_frame is not None
-                    and frame_number > active_frame
-                    and (frame_number - active_frame) <= 2
-                )
-                is_strided_sequential = (
-                    is_processing
-                    and active_frame is not None
-                    and prev_step >= 2
-                    and delta == prev_step
-                    and frame_number > active_frame
-                    and (frame_number - active_frame) <= prev_step * 2
-                )
-                is_sequential_playback = is_unit_sequential or is_strided_sequential
-
-                # During sequential playback, keep near-future requests in FIFO order
-                # so decode stays smooth. For scrubbing/jumps, keep only the latest.
-                if is_sequential_playback:
-                    if frame_number not in self.frame_queue:
-                        self.frame_queue.append(frame_number)
-                else:
+                    and active_frame == frame_number
+                    and self._active_request_seq > 0
+                    and self._active_generation == self._generation
+                ):
+                    # Exact target frame is already being demand-decoded on the worker;
+                    # discard any superseded queued frames and bump its sequence so it
+                    # emits once when the in-flight decode completes.
                     self.frame_queue.clear()
-                    self.frame_queue.append(frame_number)
+                    self._queued_frame_seqs.clear()
+                    self._active_request_seq = max(
+                        self._active_request_seq, request_seq
+                    )
+                else:
+                    is_unit_sequential = (
+                        not self._scrubbing
+                        and is_processing
+                        and active_frame is not None
+                        and frame_number > active_frame
+                        and (frame_number - active_frame) <= 2
+                    )
+                    is_strided_sequential = (
+                        not self._scrubbing
+                        and is_processing
+                        and active_frame is not None
+                        and prev_step >= 2
+                        and delta == prev_step
+                        and frame_number > active_frame
+                        and (frame_number - active_frame) <= prev_step * 2
+                    )
+                    is_sequential_playback = is_unit_sequential or is_strided_sequential
 
-                if not is_processing and not self._process_scheduled:
-                    self._process_scheduled = True
-                    should_trigger = True
+                    # During sequential playback, keep near-future requests in FIFO order
+                    # so decode stays smooth. For scrubbing/jumps, keep only the latest.
+                    if is_sequential_playback:
+                        if frame_number not in self.frame_queue:
+                            self.frame_queue.append(frame_number)
+                        self._queued_frame_seqs[frame_number] = request_seq
+                    else:
+                        self.frame_queue.clear()
+                        self._queued_frame_seqs.clear()
+                        self.frame_queue.append(frame_number)
+                        self._queued_frame_seqs[frame_number] = request_seq
+
+                    if not is_processing and not self._process_scheduled:
+                        self._process_scheduled = True
+                        should_trigger = True
 
         if cached_frame is not None:
             self.res_frame.emit(frame_number, cached_frame)
@@ -1271,6 +1354,12 @@ class LoadFrameThread(QtCore.QObject):
         with self.working_lock:
             self._shutting_down = True
             self._generation += 1
+            self._scrubbing = False
+            self._request_seq = 0
+            self._last_emitted_seq = 0
+            self._active_request_seq = 0
+            self._active_generation = -1
+            self._queued_frame_seqs.clear()
             self.frame_queue.clear()
             self._prefetch_queue.clear()
             self._frame_cache.clear()

@@ -252,11 +252,15 @@ class VideoSlider(QtWidgets.QGraphicsView):
     mousePressed = QtCore.Signal(float, float)
     mouseMoved = QtCore.Signal(float, float)
     mouseReleased = QtCore.Signal(float, float)
+    sliderPressed = QtCore.Signal()
+    sliderReleased = QtCore.Signal()
     keyPress = QtCore.Signal(QKeyEvent)
     keyRelease = QtCore.Signal(QKeyEvent)
     valueChanged = QtCore.Signal(int)
     selectionChanged = QtCore.Signal(int, int)
     heightUpdated = QtCore.Signal()
+
+    _MAX_EVENT_MARK_LABELS = 64
 
     def __init__(
         self,
@@ -271,6 +275,10 @@ class VideoSlider(QtWidgets.QGraphicsView):
         super(VideoSlider, self).__init__(*args, **kwargs)
 
         self.scene = QtWidgets.QGraphicsScene()
+        # Slider tracks all marks in Python dicts/bisect structures and never relies
+        # on QGraphicsScene spatial BSP queries; NoIndex avoids O(N^2) BSP churn
+        # when loading hundreds or thousands of tracking/behavior marks.
+        self.scene.setItemIndexMethod(QtWidgets.QGraphicsScene.NoIndex)
         self.setScene(self.scene)
         self.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
 
@@ -304,6 +312,8 @@ class VideoSlider(QtWidgets.QGraphicsView):
         self._sorted_mark_vals: Optional[List[float]] = None
         self._mark_index_dirty: bool = False
         self._active_drag_cleanup: Optional[Callable[[], None]] = None
+        self._is_dragging_handle: bool = False
+        self._event_mark_label_count: int = 0
 
         # Add border rect
         outline_rect = QtCore.QRectF(0, 0, 200, self._min_height - 3)
@@ -433,10 +443,22 @@ class VideoSlider(QtWidgets.QGraphicsView):
     def setEnabled(self, val: float) -> float:
         """Set whether the slider is enabled."""
         self._enabled = val
+        if not val:
+            self.cancelDrag()
 
     def enabled(self):
         """Returns whether slider is enabled."""
         return self._enabled
+
+    def cancelDrag(self) -> None:
+        """Cancel any in-progress mouse drag and notify listeners cleanly."""
+        cleanup = getattr(self, "_active_drag_cleanup", None)
+        if cleanup is not None:
+            cleanup()
+        elif bool(getattr(self, "_is_dragging_handle", False)):
+            self._is_dragging_handle = False
+            self.unsetCursor()
+            self.sliderReleased.emit()
 
     # Methods for working with visual positions (mapping to and from, redrawing)
 
@@ -815,6 +837,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
         self._marks_storage = _TrackedMarkSet(on_change=self._invalidate_mark_index)
         self._mark_items = dict()  # holds visual Qt object for plotting mark
         self._mark_labels = dict()
+        self._event_mark_label_count = 0
         self._mark_val_set = set()
         self._data_mark_val_set = set()
         self._sorted_mark_vals = None
@@ -879,6 +902,10 @@ class VideoSlider(QtWidgets.QGraphicsView):
         if mark in self._mark_labels:
             self.scene.removeItem(self._mark_labels[mark])
             del self._mark_labels[mark]
+            if mark.mark_type in ("event_start", "event_end"):
+                self._event_mark_label_count = max(
+                    0, getattr(self, "_event_mark_label_count", 0) - 1
+                )
         if mark in self._mark_items:
             self.scene.removeItem(self._mark_items[mark])
             del self._mark_items[mark]
@@ -949,14 +976,23 @@ class VideoSlider(QtWidgets.QGraphicsView):
                 # Show tick mark behind other slider marks
                 item.setZValue(0)
 
-                # Add a text label to show in header area
-                mark_label_text = (
-                    # sci notation if large
-                    f"{new_mark.val + self.tick_index_offset:g}"
+                should_add_label = new_mark.mark_type == "tick" or (
+                    getattr(self, "_event_mark_label_count", 0)
+                    < int(self._MAX_EVENT_MARK_LABELS)
                 )
-                self._mark_labels[new_mark] = self.scene.addSimpleText(
-                    mark_label_text, self._base_font
-                )
+                if should_add_label:
+                    # Add a text label to show in header area
+                    mark_label_text = (
+                        # sci notation if large
+                        f"{new_mark.val + self.tick_index_offset:g}"
+                    )
+                    self._mark_labels[new_mark] = self.scene.addSimpleText(
+                        mark_label_text, self._base_font
+                    )
+                    if new_mark.mark_type in ("event_start", "event_end"):
+                        self._event_mark_label_count = (
+                            getattr(self, "_event_mark_label_count", 0) + 1
+                        )
             else:
                 # Show in front of tick marks and behind track lines
                 item.setZValue(1)
@@ -1079,6 +1115,10 @@ class VideoSlider(QtWidgets.QGraphicsView):
             self._sorted_mark_vals = sorted(self._mark_val_set)
         return self._sorted_mark_vals
 
+    def isDragging(self) -> bool:
+        """Return True while the user is actively dragging the slider handle."""
+        return bool(getattr(self, "_is_dragging_handle", False))
+
     def moveHandle(self, x, y):
         """Move handle in response to mouse position.
 
@@ -1092,23 +1132,31 @@ class VideoSlider(QtWidgets.QGraphicsView):
 
         val = self._toVal(x)
 
-        # Snap to nearby mark within handle using O(log N) binary search.
+        # Snap to nearby mark within handle using strict O(log N) binary search.
         sorted_vals = self._get_sorted_mark_vals()
         if sorted_vals:
             half_w = self.handle.rect().width() / 2.0
             handle_left = self._toVal(x - half_w)
             handle_right = self._toVal(x + half_w)
-            lo = bisect.bisect_right(sorted_vals, handle_left)
-            hi = bisect.bisect_left(sorted_vals, handle_right)
-            if lo < hi:
-                marks_in_handle = sorted_vals[lo:hi]
-                marks_in_handle.sort(key=lambda m: (abs(m - val), m > val))
-                val = marks_in_handle[0]
+            pos = bisect.bisect_left(sorted_vals, val)
+            candidates = []
+            if pos < len(sorted_vals):
+                cand = sorted_vals[pos]
+                if handle_left < cand < handle_right:
+                    candidates.append(cand)
+            if pos > 0:
+                cand = sorted_vals[pos - 1]
+                if handle_left < cand < handle_right:
+                    candidates.append(cand)
+            if candidates:
+                val = min(candidates, key=lambda m: (abs(m - val), m > val))
+
+        val = int(max(self._val_min, min(self._val_max, int(round(float(val))))))
 
         old = self.value()
         self.setValue(val)
 
-        if old != val:
+        if old != self._val_main:
             self.valueChanged.emit(self._val_main)
 
     @property
@@ -1297,6 +1345,8 @@ class VideoSlider(QtWidgets.QGraphicsView):
         Args:
             event
         """
+        if event.button() != QtCore.Qt.LeftButton:
+            return
         scenePos = self.mapToScene(event.pos())
 
         # Do nothing if not enabled
@@ -1308,6 +1358,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
 
         move_function = None
         release_function = None
+        started_handle_drag = False
 
         self._update_cursor_for_event(event)
 
@@ -1322,6 +1373,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
         elif event.modifiers() == QtCore.Qt.NoModifier:
             move_function = self.moveHandle
             release_function = None
+            started_handle_drag = True
 
         # Alt (option) : zoom
         elif event.modifiers() == QtCore.Qt.AltModifier:
@@ -1336,12 +1388,18 @@ class VideoSlider(QtWidgets.QGraphicsView):
         if self._active_drag_cleanup is not None:
             self._active_drag_cleanup()
 
+        if started_handle_drag:
+            self._is_dragging_handle = True
+            self.sliderPressed.emit()
+
         # Connect to signals
         if move_function is not None:
             self.mouseMoved.connect(move_function)
 
         def _cleanup_drag():
+            was_dragging_handle = bool(getattr(self, "_is_dragging_handle", False))
             self._active_drag_cleanup = None
+            self._is_dragging_handle = False
             self.unsetCursor()
             if move_function is not None:
                 try:
@@ -1352,6 +1410,8 @@ class VideoSlider(QtWidgets.QGraphicsView):
                 self.mouseReleased.disconnect(done)
             except (RuntimeError, TypeError):
                 pass
+            if was_dragging_handle:
+                self.sliderReleased.emit()
 
         def done(x, y):
             _cleanup_drag()
@@ -1367,27 +1427,71 @@ class VideoSlider(QtWidgets.QGraphicsView):
 
         if bool(getattr(self, "_frame_input_visible", True)):
             self.input_value.setText(str(self._val_main))
+        event.accept()
 
     def mouseMoveEvent(self, event):
         """Override method to emit mouseMoved signal on drag."""
+        if self._active_drag_cleanup is not None and not (
+            event.buttons() & QtCore.Qt.LeftButton
+        ):
+            self.cancelDrag()
+            return
+
         scenePos = self.mapToScene(event.pos())
 
         # Update cursor type based on current modifier key
         self._update_cursor_for_event(event)
 
-        # Show tooltip with information about frame under mouse
-        if self._get_val_tooltip:
+        # Show hover tooltip only when not actively dragging the handle; repeated
+        # native QToolTip popups during drag cause focus/paint jitter on macOS/Windows.
+        if self._get_val_tooltip and not self._is_dragging_handle:
             hover_frame_idx = self._toVal(self.mapMouseXToHandleX(scenePos.x()))
             tooltip = self._get_val_tooltip(hover_frame_idx)
             QtWidgets.QToolTip.showText(event.globalPos(), tooltip, self)
 
         self.mouseMoved.emit(scenePos.x(), scenePos.y())
+        if self._is_dragging_handle:
+            event.accept()
 
     def mouseReleaseEvent(self, event):
         """Override method to emit mouseReleased signal on release."""
         scenePos = self.mapToScene(event.pos())
+        if self._is_dragging_handle and event.button() == QtCore.Qt.LeftButton:
+            # Ensure the exact release coordinate is reflected even when OS mouse
+            # move events were coalesced prior to release.
+            self.moveHandle(scenePos.x(), scenePos.y())
 
         self.mouseReleased.emit(scenePos.x(), scenePos.y())
+        event.accept()
+
+    def focusOutEvent(self, event):
+        """Cancel any active drag if focus leaves the slider (e.g., modal dialog)."""
+        self.cancelDrag()
+        super(VideoSlider, self).focusOutEvent(event)
+
+    def hideEvent(self, event):
+        """Cancel any active drag if the slider is hidden mid-scrub."""
+        self.cancelDrag()
+        super(VideoSlider, self).hideEvent(event)
+
+    def changeEvent(self, event):
+        """Cancel any active drag if the widget is disabled or window deactivated."""
+        etype = event.type() if event is not None else None
+        if etype == QtCore.QEvent.EnabledChange and not self.isEnabled():
+            self.cancelDrag()
+        elif etype == QtCore.QEvent.ActivationChange and not self.isActiveWindow():
+            self.cancelDrag()
+        super(VideoSlider, self).changeEvent(event)
+
+    def event(self, event):
+        """Cancel any active drag if the OS ungrabs the mouse or deactivates the window."""
+        if event is not None:
+            etype = event.type()
+            ungrab_type = getattr(QtCore.QEvent, "UngrabMouse", None)
+            deactivate_type = getattr(QtCore.QEvent, "WindowDeactivate", None)
+            if etype in (ungrab_type, deactivate_type):
+                self.cancelDrag()
+        return super(VideoSlider, self).event(event)
 
     def mouseDoubleClickEvent(self, event):
         """Override method to move handle for mouse double-click.

@@ -995,6 +995,12 @@ class ZonePanelWidget(QtWidgets.QWidget):
         parent = getattr(self, "_owner_window", None) or self.parent()
         if parent is not None:
             setattr(parent, "zone_path", str(self._zone_file_path))
+            invalidate_zones = getattr(parent, "_invalidate_zone_overlay_cache", None)
+            if callable(invalidate_zones):
+                try:
+                    invalidate_zones(self._zone_file_path.parent)
+                except Exception:
+                    pass
         if self._zone_policy_file_path is None:
             self._zone_policy_file_path = self._default_policy_path()
         self._update_save_target_label()
@@ -2104,6 +2110,12 @@ class ZonePanelWidget(QtWidgets.QWidget):
         parent = getattr(self, "_owner_window", None) or self.parent()
         if parent is not None:
             setattr(parent, "zone_path", str(self._zone_file_path))
+            invalidate_zones = getattr(parent, "_invalidate_zone_overlay_cache", None)
+            if callable(invalidate_zones):
+                try:
+                    invalidate_zones(self._zone_file_path.parent)
+                except Exception:
+                    pass
         return True
 
     # ------------------------------------------------------------------ #

@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import re
 import threading
 from typing import Dict, Optional, Tuple
 
@@ -26,6 +27,7 @@ from annolid.utils.qt2cv import convert_qt_image_to_rgb_cv_image
 
 _MAX_DEPTH_OVERLAY_CACHE = 16
 _DEPTH_PERCENTILE_MAX_SAMPLES = 65536
+_DEPTH_FRAME_INDEX_BYTES_RE = re.compile(rb'"frame_index"\s*:\s*(-?\d+)')
 
 
 class DepthManager(QtCore.QObject):
@@ -284,20 +286,54 @@ class DepthManager(QtCore.QObject):
             with contextlib.suppress(Exception):
                 self.update_overlay_for_frame(int(frame_num))
 
-    def load_depth_ndjson_records(self) -> None:
-        """Index depth NDJSON byte offsets without holding base64 PNG payloads in RAM."""
-        path = self._depth_ndjson_path()
+    @staticmethod
+    def _extract_frame_index_from_raw_bytes(raw_line: bytes) -> Optional[int]:
+        """Extract `frame_index` from an NDJSON line without decoding base64 PNG payloads."""
+        head = raw_line[:512]
+        match = _DEPTH_FRAME_INDEX_BYTES_RE.search(head)
+        if match is not None:
+            try:
+                return int(match.group(1))
+            except (TypeError, ValueError):
+                return None
+        if len(raw_line) > 512:
+            tail = raw_line[-512:]
+            match = _DEPTH_FRAME_INDEX_BYTES_RE.search(tail)
+            if match is not None:
+                try:
+                    return int(match.group(1))
+                except (TypeError, ValueError):
+                    return None
+        if b'"frame_index"' not in raw_line:
+            return None
+        try:
+            data = json.loads(raw_line.decode("utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        try:
+            return int(data.get("frame_index", -1))
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def index_depth_ndjson_file(
+        cls,
+        path: Optional[Path],
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[Optional[Path], Dict[int, int], int]:
+        """Pure-Python byte-offset indexer safe to invoke off the GUI thread."""
         offsets: Dict[int, int] = {}
-        self._depth_ndjson_records = {}
-        self._depth_overlay_cache.clear()
         if not path or not path.exists():
-            self._depth_record_offsets = offsets
-            self._depth_ndjson_file = None
-            return
+            return None, offsets, 0
         bad_lines = 0
         try:
             with path.open("rb") as fh:
                 while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return None, {}, 0
                     offset = fh.tell()
                     raw_line = fh.readline()
                     if not raw_line:
@@ -305,17 +341,8 @@ class DepthManager(QtCore.QObject):
                     stripped = raw_line.strip()
                     if not stripped:
                         continue
-                    try:
-                        data = json.loads(stripped.decode("utf-8"))
-                    except Exception:
-                        bad_lines += 1
-                        continue
-                    if not isinstance(data, dict):
-                        bad_lines += 1
-                        continue
-                    try:
-                        frame_index = int(data.get("frame_index", -1))
-                    except (TypeError, ValueError):
+                    frame_index = cls._extract_frame_index_from_raw_bytes(stripped)
+                    if frame_index is None:
                         bad_lines += 1
                         continue
                     if frame_index >= 0:
@@ -326,16 +353,37 @@ class DepthManager(QtCore.QObject):
                 path,
                 exc_info=True,
             )
-            offsets = {}
-            path = None
+            return None, {}, bad_lines
+        return (path if offsets else None), offsets, bad_lines
+
+    def resolve_depth_ndjson_path(self) -> Optional[Path]:
+        """Return the depth NDJSON path for the active video, if any."""
+        return self._depth_ndjson_path()
+
+    def apply_indexed_depth_records(
+        self,
+        path: Optional[Path],
+        offsets: Dict[int, int],
+        *,
+        bad_lines: int = 0,
+    ) -> None:
+        """Apply precomputed depth NDJSON offsets on the GUI thread."""
+        self._depth_ndjson_records = {}
+        self._depth_overlay_cache.clear()
         if bad_lines > 0:
             logger.warning(
                 "Skipped %d malformed record(s) while indexing depth NDJSON %s.",
                 bad_lines,
                 path,
             )
-        self._depth_record_offsets = offsets
-        self._depth_ndjson_file = path if offsets else None
+        self._depth_record_offsets = dict(offsets or {})
+        self._depth_ndjson_file = path if self._depth_record_offsets else None
+
+    def load_depth_ndjson_records(self) -> None:
+        """Index depth NDJSON byte offsets without holding base64 PNG payloads in RAM."""
+        path = self._depth_ndjson_path()
+        resolved_path, offsets, bad_lines = self.index_depth_ndjson_file(path)
+        self.apply_indexed_depth_records(resolved_path, offsets, bad_lines=bad_lines)
 
     def _read_depth_record(self, frame_number: int) -> Optional[Dict[str, object]]:
         if frame_number in self._depth_ndjson_records:

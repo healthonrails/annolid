@@ -93,6 +93,10 @@ class BehaviorTimeline:
 
     def __init__(self) -> None:
         self._events: Dict[InternalStorageKeyType, BehaviorEvent] = {}
+        self._slot_keys: Dict[
+            Tuple[int, str, str, str], List[InternalStorageKeyType]
+        ] = {}
+        self._frame_keys: Dict[int, List[InternalStorageKeyType]] = {}
         self._ranges: Dict[str, List[Tuple[int, Optional[int]]]] = {}
         self._subject_ranges: Dict[
             Tuple[str, str], List[Tuple[int, Optional[int]]]
@@ -102,6 +106,8 @@ class BehaviorTimeline:
 
     def clear(self) -> None:
         self._events.clear()
+        self._slot_keys.clear()
+        self._frame_keys.clear()
         self._ranges.clear()
         self._subject_ranges.clear()
         self._behaviors.clear()
@@ -130,23 +136,20 @@ class BehaviorTimeline:
             )
             return [k5] if k5 in self._events else []
         if len(key) == 4:
-            f_val = int(key[0])
-            s_val = str(key[1] or "").strip()
-            beh_val = str(key[2])
-            ev_val = str(key[3])
+            slot = (
+                int(key[0]),
+                str(key[1] or "").strip(),
+                str(key[2]),
+                str(key[3]),
+            )
             return sorted(
-                sk
-                for sk in self._events.keys()
-                if sk[0] == f_val
-                and sk[1] == s_val
-                and sk[2] == beh_val
-                and sk[3] == ev_val
+                sk for sk in self._slot_keys.get(slot, ()) if sk in self._events
             )
         f_val, beh_val, ev_val = int(key[0]), str(key[1]), str(key[2])
         return sorted(
             sk
-            for sk in self._events.keys()
-            if sk[0] == f_val and sk[2] == beh_val and sk[3] == ev_val
+            for sk in self._frame_keys.get(f_val, ())
+            if sk[2] == beh_val and sk[3] == ev_val and sk in self._events
         )
 
     def record_event(
@@ -177,25 +180,24 @@ class BehaviorTimeline:
 
         f_int = int(frame)
         s_norm = (subject or "").strip()
-        same_slot = [
-            (sk, evt)
-            for sk, evt in self._events.items()
-            if sk[0] == f_int
-            and sk[1] == s_norm
-            and sk[2] == behavior
-            and sk[3] == canonical
-        ]
-        for _sk, existing in same_slot:
-            if existing.timestamp is None and timestamp is None:
-                return existing
-            if (
-                existing.timestamp is not None
-                and timestamp is not None
-                and abs(float(existing.timestamp) - float(timestamp)) <= 1e-6
-            ):
-                return existing
+        slot_key = (f_int, s_norm, behavior, canonical)
+        existing_slot_keys = self._slot_keys.get(slot_key)
+        used_seqs: Set[int] = set()
+        if existing_slot_keys:
+            for sk in existing_slot_keys:
+                existing = self._events.get(sk)
+                if existing is None:
+                    continue
+                used_seqs.add(sk[4])
+                if existing.timestamp is None and timestamp is None:
+                    return existing
+                if (
+                    existing.timestamp is not None
+                    and timestamp is not None
+                    and abs(float(existing.timestamp) - float(timestamp)) <= 1e-6
+                ):
+                    return existing
 
-        used_seqs = {sk[4] for sk, _ in same_slot}
         seq = 0 if 0 not in used_seqs else (max(used_seqs) + 1)
 
         event = BehaviorEvent(
@@ -213,7 +215,10 @@ class BehaviorTimeline:
             subframe_seq=seq,
         )
 
-        self._events[(f_int, s_norm, behavior, canonical, seq)] = event
+        storage_key = (f_int, s_norm, behavior, canonical, seq)
+        self._events[storage_key] = event
+        self._slot_keys.setdefault(slot_key, []).append(storage_key)
+        self._frame_keys.setdefault(f_int, []).append(storage_key)
         self._behaviors.add(behavior)
         if rebuild:
             self._rebuild_behavior(behavior)
@@ -221,13 +226,34 @@ class BehaviorTimeline:
             self._pending_rebuild.add(behavior)
         return event
 
+    def _drop_indexed_key(self, sk: InternalStorageKeyType) -> None:
+        slot_key = (sk[0], sk[1], sk[2], sk[3])
+        slot_list = self._slot_keys.get(slot_key)
+        if slot_list is not None:
+            try:
+                slot_list.remove(sk)
+            except ValueError:
+                pass
+            if not slot_list:
+                self._slot_keys.pop(slot_key, None)
+        frame_list = self._frame_keys.get(sk[0])
+        if frame_list is not None:
+            try:
+                frame_list.remove(sk)
+            except ValueError:
+                pass
+            if not frame_list:
+                self._frame_keys.pop(sk[0], None)
+
     def remove_event(self, key: EventKeyType) -> Optional[BehaviorEvent]:
         matched_keys = self._resolve_storage_keys(key)
         if not matched_keys:
             return None
         event = self._events.pop(matched_keys[-1], None)
+        self._drop_indexed_key(matched_keys[-1])
         for extra_k in matched_keys[:-1]:
             self._events.pop(extra_k, None)
+            self._drop_indexed_key(extra_k)
         if event is None:
             return None
 
@@ -403,8 +429,9 @@ class BehaviorTimeline:
         """Return sorted unique (behavior, subject) pairs for point events at exact frame."""
         frame_int = int(frame)
         pairs: Set[Tuple[str, Optional[str]]] = set()
-        for evt in self._events.values():
-            if evt.frame == frame_int and evt.event == "point":
+        for sk in self._frame_keys.get(frame_int, ()):
+            evt = self._events.get(sk)
+            if evt is not None and evt.event == "point":
                 behavior = str(evt.behavior or "").strip()
                 if not behavior:
                     continue
@@ -491,7 +518,12 @@ class BehaviorTimeline:
         return True, dirty_frames
 
     def events_at_frame(self, frame: int) -> List[BehaviorEvent]:
-        return [evt for evt in self._events.values() if evt.frame == frame]
+        frame_int = int(frame)
+        return [
+            evt
+            for sk in self._frame_keys.get(frame_int, ())
+            if (evt := self._events.get(sk)) is not None
+        ]
 
     def iter_ranges(self) -> Iterable[Tuple[str, int, Optional[int]]]:
         for behavior, ranges in self._ranges.items():
@@ -662,13 +694,14 @@ class BehaviorMarkManager:
         self._highlighted_mark = None
         self._highlighted_behavior_key = None
 
-    def clear_behavior_marks(self) -> None:
+    def clear_behavior_marks(self, *, update: bool = True) -> None:
         if self._slider is not None:
             for mark in list(self._behavior_marks.values()) + list(
                 self._interval_marks.values()
             ):
                 self._slider.removeMark(mark)
-            self._slider._update_visual_positions()
+            if update:
+                self._slider._update_visual_positions()
         self._behavior_marks.clear()
         self._interval_marks.clear()
         self.clear_highlight()
@@ -711,7 +744,7 @@ class BehaviorMarkManager:
             self.clear_highlight()
             return
 
-        self.clear_behavior_marks()
+        self.clear_behavior_marks(update=False)
         for event in events:
             self._create_behavior_mark(event, highlight=highlight_key == event.mark_key)
         for behavior, start, end in ranges:
@@ -881,6 +914,8 @@ class BehaviorController:
         return self.marks.highlighted_behavior_key
 
     def attach_slider(self, slider: Optional[VideoSlider]) -> None:
+        if self.marks.slider is slider:
+            return
         self.marks.attach_slider(slider)
         if slider is not None:
             self.sync_marks()
@@ -962,6 +997,7 @@ class BehaviorController:
         comment: Optional[str] = None,
         persist: bool = True,
         notify: bool = True,
+        sync_marks: bool = True,
     ) -> Optional[BehaviorEvent]:
         event = self.timeline.record_event(
             behavior,
@@ -979,7 +1015,8 @@ class BehaviorController:
         )
         if event is None:
             return None
-        self.sync_marks(highlight_key=event.mark_key if highlight else None)
+        if sync_marks:
+            self.sync_marks(highlight_key=event.mark_key if highlight else None)
         if persist:
             self._persist_frame(event.frame)
         if notify:
@@ -1305,6 +1342,7 @@ class BehaviorController:
                 comment=comment,
                 persist=False,
                 notify=False,
+                sync_marks=False,
             )
             frames_to_persist.add(frame)
 
@@ -1315,24 +1353,67 @@ class BehaviorController:
             self._persist_frames(frames_to_persist)
         self._notify_listeners()
 
+    @classmethod
+    def _record_has_behavior_data(cls, record: Dict[str, Any]) -> bool:
+        other = record.get("otherData")
+        if not isinstance(other, dict):
+            return False
+        if isinstance(other.get(cls.BEHAVIOR_STORE_KEY), dict):
+            return True
+        if other.get("behavior_active") or other.get("behavior_completed"):
+            return True
+        return False
+
+    @classmethod
+    def extract_behavior_records_from_store(
+        cls, store: AnnotationStore
+    ) -> Dict[int, Dict[str, Any]]:
+        """Stream-scan an AnnotationStore for frames containing behavior data only."""
+        if hasattr(store, "scan_records_containing_bytes"):
+            return store.scan_records_containing_bytes(
+                (
+                    b'"annolid_behavior"',
+                    b'"behavior_active"',
+                    b'"behavior_completed"',
+                ),
+                record_predicate=cls._record_has_behavior_data,
+            )
+        matched: Dict[int, Dict[str, Any]] = {}
+        for frame in store.iter_frames():
+            try:
+                frame_idx = int(frame)
+            except (TypeError, ValueError):
+                continue
+            record = store.get_frame(frame)
+            if isinstance(record, dict) and cls._record_has_behavior_data(record):
+                matched[frame_idx] = record
+        return matched
+
     def load_events_from_store(
         self,
         store: Optional[AnnotationStore] = None,
+        *,
+        preloaded_records: Optional[Mapping[int, Dict[str, Any]]] = None,
     ) -> None:
         target_store = store or self._annotation_store
-        if target_store is None:
+        if preloaded_records is None and target_store is None:
             return
 
         self.timeline.clear()
         loaded_behavior_events = False
         pending_agent: Dict[tuple, int] = {}
-        frames = sorted(target_store.iter_frames())
-        for frame in frames:
+        if preloaded_records is not None:
+            records_by_frame: Mapping[int, Dict[str, Any]] = preloaded_records
+        else:
+            assert target_store is not None
+            records_by_frame = self.extract_behavior_records_from_store(target_store)
+
+        for frame in sorted(records_by_frame.keys()):
             try:
                 frame_index = int(frame)
             except (TypeError, ValueError):
                 continue
-            record = target_store.get_frame(frame)
+            record = records_by_frame.get(frame)
             if not record:
                 continue
             other = record.get("otherData") or {}
@@ -1386,6 +1467,7 @@ class BehaviorController:
                     comment=str(comment) if comment else None,
                     persist=False,
                     notify=False,
+                    sync_marks=False,
                 )
 
         self.timeline.flush_pending()
@@ -1428,6 +1510,7 @@ class BehaviorController:
                 highlight=False,
                 persist=False,
                 notify=False,
+                sync_marks=False,
             )
 
         for entry in completed:
@@ -1455,6 +1538,7 @@ class BehaviorController:
                 highlight=False,
                 persist=False,
                 notify=False,
+                sync_marks=False,
             )
             self.record_event(
                 str(behavior),
@@ -1467,6 +1551,7 @@ class BehaviorController:
                 highlight=False,
                 persist=False,
                 notify=False,
+                sync_marks=False,
             )
 
     @staticmethod
@@ -1482,16 +1567,10 @@ class BehaviorController:
             return "+".join(ids)
         return str(track_ids)
 
-    def _persist_frames(self, frames: Iterable[int]) -> None:
-        if self._annotation_store is None:
-            return
-        for frame in sorted({int(value) for value in frames if value is not None}):
-            self._persist_frame(frame)
-
-    def _persist_frame(self, frame: int) -> None:
-        if self._annotation_store is None:
-            return
-        record = self._load_store_record(frame)
+    def _build_persisted_frame_record(
+        self, frame: int, existing_record: Optional[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        record = dict(existing_record) if existing_record else {"frame": frame}
         other = dict(record.get("otherData") or {})
         events = [
             event.to_store_dict() for event in self.timeline.events_at_frame(frame)
@@ -1512,12 +1591,60 @@ class BehaviorController:
         record.setdefault("imagePath", "")
         record.setdefault("imageHeight", None)
         record.setdefault("imageWidth", None)
+        return record
+
+    def _persist_frames(self, frames: Iterable[int]) -> None:
+        if self._annotation_store is None:
+            return
+        unique_frames = sorted({int(value) for value in frames if value is not None})
+        if not unique_frames:
+            return
+        if len(unique_frames) == 1:
+            self._persist_frame(unique_frames[0])
+            return
+
+        existing_map: Dict[int, Dict[str, Any]] = {}
+        if hasattr(self._annotation_store, "get_frames_fast"):
+            existing_map = self._annotation_store.get_frames_fast(unique_frames)
+        else:
+            for frame in unique_frames:
+                rec = self._annotation_store.get_frame(frame)
+                if isinstance(rec, dict):
+                    existing_map[frame] = rec
+
+        records_to_write: Dict[int, Dict[str, Any]] = {}
+        for frame in unique_frames:
+            existing = existing_map.get(frame)
+            if existing is None and self._frame_record_provider is not None:
+                try:
+                    existing = self._frame_record_provider(frame)
+                except Exception:
+                    existing = None
+            records_to_write[frame] = self._build_persisted_frame_record(
+                frame, existing
+            )
+
+        if hasattr(self._annotation_store, "put_frames"):
+            self._annotation_store.put_frames(records_to_write)
+        else:
+            for frame in unique_frames:
+                self._annotation_store.append_frame(records_to_write[frame])
+
+    def _persist_frame(self, frame: int) -> None:
+        if self._annotation_store is None:
+            return
+        record = self._build_persisted_frame_record(
+            frame, self._load_store_record(frame)
+        )
         self._annotation_store.append_frame(record)
 
     def _load_store_record(self, frame: int) -> Dict[str, Any]:
         record: Optional[Dict[str, Any]] = None
         if self._annotation_store is not None:
-            record = self._annotation_store.get_frame(frame)
+            if hasattr(self._annotation_store, "get_frame_fast"):
+                record = self._annotation_store.get_frame_fast(frame)
+            else:
+                record = self._annotation_store.get_frame(frame)
         if record is None and self._frame_record_provider is not None:
             try:
                 record = self._frame_record_provider(frame)

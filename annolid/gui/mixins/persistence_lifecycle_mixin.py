@@ -349,6 +349,12 @@ class PersistenceLifecycleMixin:
             )
             if _is_backup_copy:
                 return True
+            invalidate_zones = getattr(self, "_invalidate_zone_overlay_cache", None)
+            if callable(invalidate_zones):
+                try:
+                    invalidate_zones(Path(filename).parent)
+                except Exception:
+                    pass
             if has_zone_shapes:
                 self.zone_path = filename
 

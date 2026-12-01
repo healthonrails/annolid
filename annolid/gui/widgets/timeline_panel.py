@@ -73,6 +73,15 @@ class TimelineModel(QtCore.QObject):
         self._events = list(events)
         self.changed.emit()
 
+    def set_tracks_and_events(
+        self,
+        tracks: Iterable[TimelineTrack],
+        events: Iterable[TimelineEvent],
+    ) -> None:
+        self._tracks = list(tracks)
+        self._events = list(events)
+        self.changed.emit()
+
     def clear(self) -> None:
         self._tracks = []
         self._events = []
@@ -1076,8 +1085,7 @@ class TimelinePanel(QtWidgets.QWidget):
             return
         event_list = list(self._behavior_controller.iter_events())
         tracks, events = self._build_tracks_and_events(event_list)
-        self._model.set_tracks(tracks)
-        self._model.set_events(events)
+        self._model.set_tracks_and_events(tracks, events)
         self._refresh_track_list(tracks)
 
     def _refresh_behavior_rows(self) -> None:
@@ -1144,8 +1152,7 @@ class TimelinePanel(QtWidgets.QWidget):
                     )
                 )
 
-        self._model.set_tracks(tracks)
-        self._model.set_events(events)
+        self._model.set_tracks_and_events(tracks, events)
         self._refresh_track_list(tracks)
 
     def clear(self) -> None:

@@ -153,7 +153,7 @@ class SchemaBehaviorLoaderMixin:
 
         self._apply_loaded_pose_schema(resolved_schema, resolved_path)
 
-    def _load_behavior(self, behavior_csv_file: str) -> None:
+    def _load_behavior(self, behavior_csv_file: str, *, persist: bool = True) -> None:
         """Load behavior events from Annolid CSV, BORIS CSV/TSV, or .boris project."""
         from annolid.behavior.boris_io import import_boris_project
         from annolid.behavior.event_utils import ParsedEventRow, read_parsed_event_rows
@@ -221,10 +221,17 @@ class SchemaBehaviorLoaderMixin:
         def time_to_frame(time_value: float) -> int:
             return int(round(time_value * fps))
 
-        self.behavior_controller.load_events_from_rows(
-            valid_rows,
-            time_to_frame=time_to_frame,
-        )
+        try:
+            self.behavior_controller.load_events_from_rows(
+                valid_rows,
+                time_to_frame=time_to_frame,
+                persist=bool(persist),
+            )
+        except TypeError:
+            self.behavior_controller.load_events_from_rows(
+                valid_rows,
+                time_to_frame=time_to_frame,
+            )
         if getattr(self, "seekbar", None) is not None:
             self.behavior_controller.attach_slider(self.seekbar)
         fps_for_log = self.fps if self.fps and self.fps > 0 else fps

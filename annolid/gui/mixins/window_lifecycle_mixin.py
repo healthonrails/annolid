@@ -175,6 +175,18 @@ class WindowLifecycleMixin:
         self.behavior_controller.attach_annotation_store(None)
 
     def _closefile_reset_tracking_prediction_state(self) -> None:
+        cancel_open_sidecars = getattr(self, "_cancel_video_open_sidecar_worker", None)
+        if callable(cancel_open_sidecars):
+            try:
+                cancel_open_sidecars()
+            except Exception:
+                pass
+        setattr(self, "_is_slider_scrubbing", False)
+        setattr(self, "_resume_playback_after_scrub", False)
+        setattr(self, "_pending_initial_store_enrichment", None)
+        setattr(self, "_last_rendered_frame_number", None)
+        setattr(self, "_last_rendered_was_scrub_preview", False)
+        setattr(self, "_scrub_enrichment_token", "")
         self._df = None
         self._df_deeplabcut = None
         self._df_deeplabcut_scorer = None

@@ -38,11 +38,13 @@ class _TrackingSidecarWorker(QtCore.QObject):
         request_token: str,
         behavior_candidates: list[Path],
         labels_file_path: Optional[Path],
+        annotation_store_path: Optional[Path] = None,
     ) -> None:
         super().__init__()
         self._request_token = str(request_token)
         self._behavior_candidates = list(behavior_candidates or [])
         self._labels_file_path = labels_file_path
+        self._annotation_store_path = annotation_store_path
 
     @QtCore.Slot()
     def run(self) -> None:
@@ -50,6 +52,7 @@ class _TrackingSidecarWorker(QtCore.QObject):
             payload = TrackingDataController._build_sidecar_payload(
                 behavior_candidates=self._behavior_candidates,
                 labels_file_path=self._labels_file_path,
+                annotation_store_path=self._annotation_store_path,
             )
         except Exception as exc:
             self.failed.emit(str(exc), self._request_token)
@@ -111,6 +114,18 @@ class TrackingDataController:
     @property
     def tracking_dataframe(self) -> "pd.DataFrame | None":
         return self._tracking_df
+
+    def is_sidecar_loading(self) -> bool:
+        """Return True while a background sidecar/store indexing thread is running."""
+        if not self._sidecar_request_token:
+            return False
+        thread = self._sidecar_thread
+        if thread is None:
+            return False
+        try:
+            return bool(thread.isRunning())
+        except RuntimeError:
+            return False
 
     def tracking_rows_for_frame(self, frame_number: int) -> list[dict]:
         """Return tracking rows for a frame using the precomputed frame cache."""
@@ -399,7 +414,11 @@ class TrackingDataController:
 
     @classmethod
     def _build_sidecar_payload(
-        cls, *, behavior_candidates: list[Path], labels_file_path: Optional[Path]
+        cls,
+        *,
+        behavior_candidates: list[Path],
+        labels_file_path: Optional[Path],
+        annotation_store_path: Optional[Path] = None,
     ) -> dict:
         payload: dict = {
             "loaded_behavior": False,
@@ -407,6 +426,8 @@ class TrackingDataController:
             "behavior_rows": None,
             "fallback_behavior_path": None,
             "labels_df": None,
+            "store_behavior_scanned": False,
+            "store_behavior_records": None,
         }
         required_columns = {"Recording time", "Event", "Behavior"}
         for candidate in list(behavior_candidates or []):
@@ -452,6 +473,31 @@ class TrackingDataController:
             except Exception as exc:
                 logger.error(
                     "Failed to load labels data from %s: %s", labels_file_path, exc
+                )
+
+        if annotation_store_path is not None and annotation_store_path.is_file():
+            try:
+                from annolid.gui.behavior_controller import BehaviorController
+                from annolid.infrastructure import AnnotationStore
+
+                store = AnnotationStore(annotation_store_path)
+                if (
+                    not payload["loaded_behavior"]
+                    and not payload["fallback_behavior_path"]
+                ):
+                    payload["store_behavior_records"] = (
+                        BehaviorController.extract_behavior_records_from_store(store)
+                    )
+                    payload["store_behavior_scanned"] = True
+                else:
+                    # Pre-warm the binary frame-offset index off the UI thread so
+                    # frame lookups and scrubbing do not stall on large NDJSON stores.
+                    store.prewarm_index()
+            except Exception as exc:
+                logger.debug(
+                    "Background annotation-store behavior/index scan failed for %s: %s",
+                    annotation_store_path,
+                    exc,
                 )
 
         return payload
@@ -515,6 +561,17 @@ class TrackingDataController:
                 continue
         return frame_indices
 
+    def _active_annotation_store_path(self) -> Optional[Path]:
+        results_dir = getattr(self._window, "video_results_folder", None)
+        if not results_dir:
+            return None
+        try:
+            folder = Path(results_dir)
+            store_path = folder / f"{folder.name}_annotations.ndjson"
+            return store_path if store_path.is_file() else None
+        except Exception:
+            return None
+
     def load_tracking_results(
         self, cur_video_folder: Path, video_filename: str
     ) -> None:
@@ -522,9 +579,11 @@ class TrackingDataController:
         video_name, behavior_candidates, labels_file_path = (
             self._build_tracking_context(cur_video_folder, video_filename)
         )
+        annotation_store_path = self._active_annotation_store_path()
         payload = self._build_sidecar_payload(
             behavior_candidates=behavior_candidates,
             labels_file_path=labels_file_path,
+            annotation_store_path=annotation_store_path,
         )
         self._apply_sidecar_payload(
             payload=payload,
@@ -539,6 +598,7 @@ class TrackingDataController:
         video_name, behavior_candidates, labels_file_path = (
             self._build_tracking_context(cur_video_folder, video_filename)
         )
+        annotation_store_path = self._active_annotation_store_path()
         request_token = (
             f"{Path(video_filename).resolve()}|{time.time_ns()}"
             if video_filename
@@ -548,8 +608,13 @@ class TrackingDataController:
         self._sidecar_video_name = video_name
         self._sidecar_behavior_candidates = list(behavior_candidates)
 
-        # If no sidecars exist, avoid spinning a thread and complete immediately.
-        if not behavior_candidates and labels_file_path is None:
+        # If no sidecars or annotation store exist, avoid spinning a thread.
+        if (
+            not behavior_candidates
+            and labels_file_path is None
+            and annotation_store_path is None
+        ):
+            self._sidecar_request_token = ""
             self._apply_sidecar_payload(
                 payload={},
                 video_name=video_name,
@@ -565,6 +630,7 @@ class TrackingDataController:
             request_token=request_token,
             behavior_candidates=behavior_candidates,
             labels_file_path=labels_file_path,
+            annotation_store_path=annotation_store_path,
         )
         worker.moveToThread(thread)
         thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
@@ -639,7 +705,18 @@ class TrackingDataController:
         def time_to_frame(time_value: float) -> int:
             return int(round(float(time_value) * float(fps)))
 
-        w.behavior_controller.load_events_from_rows(rows, time_to_frame=time_to_frame)
+        # Read-only sidecar open should not rewrite/bloat *_annotations.ndjson on disk.
+        try:
+            w.behavior_controller.load_events_from_rows(
+                rows,
+                time_to_frame=time_to_frame,
+                persist=False,
+            )
+        except TypeError:
+            w.behavior_controller.load_events_from_rows(
+                rows,
+                time_to_frame=time_to_frame,
+            )
         w.behavior_controller.attach_slider(w.seekbar)
         fps_for_log = w.fps if w.fps and w.fps > 0 else 29.97
         w.behavior_log_widget.set_events(
@@ -651,10 +728,25 @@ class TrackingDataController:
             current_flags[str(behavior)] = False
         w.loadFlags(current_flags)
 
-    def _fallback_load_behavior_from_store(self) -> bool:
+    def _fallback_load_behavior_from_store(
+        self,
+        *,
+        preloaded_records: Optional[dict] = None,
+        store_already_scanned: bool = False,
+    ) -> bool:
         w = self._window
+        if store_already_scanned and not preloaded_records:
+            return False
         try:
-            w.behavior_controller.load_events_from_store()
+            if preloaded_records is not None:
+                try:
+                    w.behavior_controller.load_events_from_store(
+                        preloaded_records=preloaded_records
+                    )
+                except TypeError:
+                    w.behavior_controller.load_events_from_store()
+            else:
+                w.behavior_controller.load_events_from_store()
         except Exception as exc:
             logger.debug(
                 "Failed to load behavior events from annotation store: %s", exc
@@ -696,7 +788,10 @@ class TrackingDataController:
         elif fallback_behavior_path:
             try:
                 logger.info("Loading behavior data from: %s", fallback_behavior_path)
-                w._load_behavior(str(fallback_behavior_path))
+                try:
+                    w._load_behavior(str(fallback_behavior_path), persist=False)
+                except TypeError:
+                    w._load_behavior(str(fallback_behavior_path))
                 loaded_behavior = True
             except Exception as exc:
                 logger.error(
@@ -718,10 +813,25 @@ class TrackingDataController:
             )
 
         if not loaded_behavior:
-            self._fallback_load_behavior_from_store()
+            self._fallback_load_behavior_from_store(
+                preloaded_records=payload.get("store_behavior_records"),
+                store_already_scanned=bool(payload.get("store_behavior_scanned")),
+            )
 
         labels_df = payload.get("labels_df")
         if labels_df is not None and isinstance(labels_df, pd.DataFrame):
             w._labels_df = labels_df
             if self._tracking_df is None:
                 w._df = labels_df
+
+        apply_pending_store = getattr(
+            w, "_apply_pending_initial_store_enrichment", None
+        )
+        if callable(apply_pending_store):
+            try:
+                apply_pending_store()
+            except Exception:
+                logger.debug(
+                    "Failed applying deferred initial store enrichment.",
+                    exc_info=True,
+                )

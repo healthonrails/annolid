@@ -59,7 +59,8 @@ class AnnotationLoadingMixin:
     _ZONE_OVERLAY_CACHE_MTIME_KEY = "_zone_overlay_cache_mtime_ns"
     _ZONE_OVERLAY_CACHE_PAYLOADS_KEY = "_zone_overlay_cache_payloads"
     _ZONE_OVERLAY_FILE_CACHE_KEY = "_zone_overlay_file_cache"
-    _ZONE_OVERLAY_FILE_CACHE_MAX_ENTRIES = 64
+    _ZONE_OVERLAY_FILE_CACHE_MAX_ENTRIES = 1024
+    _ZONE_OVERLAY_DIR_CACHE_KEY = "_zone_overlay_dir_cache"
     _FRAME_LABEL_CACHE_KEY = "_frame_label_cache"
     _FRAME_LABEL_CACHE_MAX_ENTRIES = 48
     _FRAME_STORE_HAS_FRAME_CACHE_KEY = "_frame_store_has_frame_cache"
@@ -267,13 +268,152 @@ class AnnotationLoadingMixin:
         setattr(self, self._ZONE_OVERLAY_CACHE_PAYLOADS_KEY, stored)
         return [dict(payload) for payload in stored]
 
+    def _load_manual_dir_zone_payloads(self, directory: Path) -> list[dict]:
+        """Return cached zone payloads across manual `.png`+`.json` pairs in `directory`.
+
+        Avoids re-statting or re-parsing hundreds/thousands of frame JSONs on every
+        frame navigation while immediately detecting added/removed files or edits
+        to any zone-bearing JSON file.
+        """
+        try:
+            dir_stat = directory.stat()
+            dir_sig = (
+                int(getattr(dir_stat, "st_mtime_ns", 0)),
+                int(getattr(dir_stat, "st_size", 0)),
+            )
+        except OSError:
+            return []
+
+        dir_key = str(directory)
+        dir_cache = getattr(self, self._ZONE_OVERLAY_DIR_CACHE_KEY, None)
+        if isinstance(dir_cache, dict):
+            cached = dir_cache.get(dir_key)
+            if isinstance(cached, dict) and cached.get("dir_sig") == dir_sig:
+                zone_file_sigs = cached.get("zone_file_sigs") or ()
+                valid = True
+                for zpath_str, expected_sig in zone_file_sigs:
+                    try:
+                        st = Path(zpath_str).stat()
+                        actual_sig = (
+                            int(getattr(st, "st_mtime_ns", 0)),
+                            int(getattr(st, "st_size", 0)),
+                        )
+                    except OSError:
+                        valid = False
+                        break
+                    if actual_sig != expected_sig:
+                        valid = False
+                        break
+                if valid:
+                    return [dict(p) for p in (cached.get("payloads") or ())]
+
+        payloads: list[dict] = []
+        zone_file_sigs: list[tuple[str, tuple[int, int]]] = []
+        for json_path in self._manual_pair_json_paths_for_dir(directory):
+            file_payloads = self._load_zone_payloads_from_file(json_path)
+            if file_payloads:
+                payloads.extend(file_payloads)
+                try:
+                    st = json_path.stat()
+                    zone_file_sigs.append(
+                        (
+                            str(json_path),
+                            (
+                                int(getattr(st, "st_mtime_ns", 0)),
+                                int(getattr(st, "st_size", 0)),
+                            ),
+                        )
+                    )
+                except OSError:
+                    pass
+
+        if not isinstance(dir_cache, dict):
+            dir_cache = {}
+            setattr(self, self._ZONE_OVERLAY_DIR_CACHE_KEY, dir_cache)
+        dir_cache[dir_key] = {
+            "dir_sig": dir_sig,
+            "zone_file_sigs": tuple(zone_file_sigs),
+            "payloads": [dict(p) for p in payloads],
+        }
+        return [dict(p) for p in payloads]
+
+    def _invalidate_zone_overlay_cache(self, directory: Optional[Path] = None) -> None:
+        """Invalidate cached manual-directory and per-file zone overlay payloads.
+
+        In-place edits to an existing `.json` file do not bump the parent
+        directory's `mtime` on Windows NTFS, Linux ext4, or macOS APFS, so
+        explicit invalidation ensures newly added or removed zones appear on
+        other frames immediately.
+        """
+        dir_cache = getattr(self, self._ZONE_OVERLAY_DIR_CACHE_KEY, None)
+        file_cache = getattr(self, self._ZONE_OVERLAY_FILE_CACHE_KEY, None)
+        if directory is None:
+            if isinstance(dir_cache, dict):
+                dir_cache.clear()
+            if isinstance(file_cache, OrderedDict):
+                file_cache.clear()
+            return
+
+        target_dir = Path(directory)
+        target_keys = {str(target_dir)}
+        try:
+            target_keys.add(str(target_dir.resolve()))
+        except OSError:
+            pass
+
+        if isinstance(dir_cache, dict):
+            for key in list(dir_cache.keys()):
+                if key in target_keys:
+                    dir_cache.pop(key, None)
+                    continue
+                try:
+                    if str(Path(key).resolve()) in target_keys:
+                        dir_cache.pop(key, None)
+                except OSError:
+                    pass
+
+        if isinstance(file_cache, OrderedDict):
+            for key in list(file_cache.keys()):
+                parent = Path(key).parent
+                if str(parent) in target_keys:
+                    file_cache.pop(key, None)
+                    continue
+                try:
+                    if str(parent.resolve()) in target_keys:
+                        file_cache.pop(key, None)
+                except OSError:
+                    pass
+
     def _persistent_zone_shapes_for_frame(
         self, frame_path: Optional[Path]
     ) -> list[Shape]:
         if not self._display_zones_on_all_frames_enabled():
             return []
         zone_shapes = self._clone_zone_shapes(getattr(self.canvas, "shapes", []) or [])
-        for zone_file in self._zone_overlay_candidate_files(frame_path):
+
+        explicit_candidates: list[Path] = []
+        seen_explicit: set[Path] = set()
+
+        def _append_explicit(path_value) -> None:
+            if not path_value:
+                return
+            path = Path(path_value).expanduser()
+            if path in seen_explicit:
+                return
+            if not (path.exists() and path.is_file()):
+                return
+            seen_explicit.add(path)
+            explicit_candidates.append(path)
+
+        zone_path = getattr(self, "zone_path", None)
+        if zone_path:
+            _append_explicit(zone_path)
+        _append_explicit(zone_file_for_source(getattr(self, "video_file", None)))
+        _append_explicit(zone_file_for_source(getattr(self, "filename", None)))
+        if frame_path is not None:
+            _append_explicit(zone_file_for_source(frame_path))
+
+        for zone_file in explicit_candidates:
             for payload in self._load_zone_payloads_from_file(zone_file):
                 try:
                     zone_shapes.append(zone_payload_to_shape(payload))
@@ -281,6 +421,17 @@ class AnnotationLoadingMixin:
                     logger.debug(
                         "Failed to materialize zone payload from %s",
                         zone_file,
+                        exc_info=True,
+                    )
+
+        if frame_path is not None:
+            for payload in self._load_manual_dir_zone_payloads(frame_path.parent):
+                try:
+                    zone_shapes.append(zone_payload_to_shape(payload))
+                except Exception:
+                    logger.debug(
+                        "Failed to materialize cached manual zone payload from %s",
+                        frame_path.parent,
                         exc_info=True,
                     )
         if not zone_shapes:
@@ -2046,8 +2197,6 @@ class AnnotationLoadingMixin:
                 return None
             store = AnnotationStore.for_frame_path(candidate)
             record = store.get_frame_fast(frame_number)
-            if record is None:
-                record = store.get_frame(frame_number)
             if not isinstance(record, dict):
                 return None
             shapes = []
@@ -2299,6 +2448,7 @@ class AnnotationLoadingMixin:
             self._FRAME_LABEL_SOURCE_INDEX_CACHE_KEY,
             self._TRACKING_SHAPE_CACHE_KEY,
             self._ZONE_OVERLAY_FILE_CACHE_KEY,
+            self._ZONE_OVERLAY_DIR_CACHE_KEY,
             self._FRAME_LABEL_PREFETCH_QUEUE_KEY,
         ):
             cache = getattr(self, cache_key, None)

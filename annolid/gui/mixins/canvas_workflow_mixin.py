@@ -22,6 +22,9 @@ class CanvasWorkflowMixin:
     """Canvas rendering and brightness/contrast workflow mixin."""
 
     _FIRST_FRAME_ENRICHMENT_DELAY_MS = 150
+    _SCRUB_ENRICHMENT_DELAY_MS = 60
+    _COLD_STORE_DEFER_BYTES = 4 * 1024 * 1024
+    _COLD_STORE_FALLBACK_DELAY_MS = 1500
 
     def image_to_canvas(self, qimage, filename, frame_number):
         render_started_ts = time.perf_counter()
@@ -82,9 +85,18 @@ class CanvasWorkflowMixin:
         self.filename = str(filename)
         self.image = qimage
         self.imageData = qimage
+        is_scrubbing = bool(
+            callable(getattr(self, "_is_slider_scrubbing_active", None))
+            and self._is_slider_scrubbing_active()
+        )
         sync_frame_jump = getattr(self, "_sync_frame_jump_input", None)
         if callable(sync_frame_jump):
-            sync_frame_jump(int(frame_number))
+            display_frame = (
+                int(getattr(self, "frame_number", frame_number))
+                if is_scrubbing
+                else int(frame_number)
+            )
+            sync_frame_jump(display_frame)
         pixmap = QtGui.QPixmap.fromImage(qimage)
         self.canvas.loadPixmap(pixmap)
         self.setClean()
@@ -139,11 +151,39 @@ class CanvasWorkflowMixin:
                 self.loadShapes(carry, replace=False)
                 self.setDirty()
 
+        if is_scrubbing:
+            self._schedule_scrub_enrichment(
+                frame_number=int(frame_number),
+                filename=filename,
+                qimage=qimage,
+                delay_ms=int(self._SCRUB_ENRICHMENT_DELAY_MS),
+            )
+            return
+
         should_defer_enrichment = bool(
             getattr(self, "_defer_first_frame_enrichment", False)
         ) and bool(getattr(self, "video_file", None))
         if should_defer_enrichment:
             setattr(self, "_defer_first_frame_enrichment", False)
+            if self._should_defer_cold_store_enrichment(
+                frame_number=int(frame_number),
+                filename=filename,
+            ):
+                setattr(
+                    self,
+                    "_pending_initial_store_enrichment",
+                    (int(frame_number), str(filename), qimage),
+                )
+                self._schedule_cold_store_enrichment_fallback(
+                    frame_number=int(frame_number),
+                    filename=str(filename),
+                )
+                logger.info(
+                    "Frame %s painted in %.1fms; deferring cold annotation-store load until background index is ready.",
+                    frame_number,
+                    (time.perf_counter() - render_started_ts) * 1000.0,
+                )
+                return
             label_loaded = self._run_fast_annotation_enrichment(
                 frame_number=int(frame_number),
                 filename=filename,
@@ -168,6 +208,158 @@ class CanvasWorkflowMixin:
             qimage=qimage,
         )
         _apply_keep_prev_if_needed(label_loaded)
+
+    def _should_defer_cold_store_enrichment(
+        self,
+        *,
+        frame_number: int,
+        filename: Path,
+    ) -> bool:
+        """Return True when frame 0 would stall on scanning a large cold NDJSON store."""
+        _ = frame_number
+        if getattr(self, "tracking_data_controller", None) is None:
+            return False
+        results_dir = getattr(self, "video_results_folder", None)
+        if not results_dir:
+            return False
+        try:
+            folder = Path(results_dir)
+            store_path = folder / f"{folder.name}_annotations.ndjson"
+            if not store_path.is_file():
+                return False
+            if store_path.stat().st_size < int(self._COLD_STORE_DEFER_BYTES):
+                return False
+            if filename is not None and Path(filename).with_suffix(".json").is_file():
+                return False
+            from annolid.infrastructure import AnnotationStore
+
+            store = AnnotationStore(store_path)
+            return not store.has_cached_index()
+        except Exception:
+            return False
+
+    def _schedule_cold_store_enrichment_fallback(
+        self,
+        *,
+        frame_number: int,
+        filename: str,
+    ) -> None:
+        """Guard against orphaned cold-store deferral if no sidecar worker runs."""
+        token = f"{frame_number}|{filename}|{time.time_ns()}"
+        setattr(self, "_cold_store_fallback_token", token)
+        delay_ms = max(250, int(getattr(self, "_COLD_STORE_FALLBACK_DELAY_MS", 1500)))
+        QtCore.QTimer.singleShot(
+            delay_ms,
+            lambda: self._run_cold_store_enrichment_fallback(
+                token=token,
+                frame_number=int(frame_number),
+                filename=str(filename),
+            ),
+        )
+
+    def _run_cold_store_enrichment_fallback(
+        self,
+        *,
+        token: str,
+        frame_number: int,
+        filename: str,
+    ) -> None:
+        if str(getattr(self, "_cold_store_fallback_token", "") or "") != str(token):
+            return
+        pending = getattr(self, "_pending_initial_store_enrichment", None)
+        if not pending:
+            return
+        try:
+            pending_frame, pending_filename, _ = pending
+        except Exception:
+            return
+        if int(pending_frame) != int(frame_number) or str(pending_filename) != str(
+            filename
+        ):
+            return
+        controller = getattr(self, "tracking_data_controller", None)
+        is_loading_fn = getattr(controller, "is_sidecar_loading", None)
+        if callable(is_loading_fn):
+            try:
+                if is_loading_fn():
+                    delay_ms = max(
+                        250, int(getattr(self, "_COLD_STORE_FALLBACK_DELAY_MS", 1500))
+                    )
+                    QtCore.QTimer.singleShot(
+                        delay_ms,
+                        lambda: self._run_cold_store_enrichment_fallback(
+                            token=token,
+                            frame_number=int(frame_number),
+                            filename=str(filename),
+                        ),
+                    )
+                    return
+            except Exception:
+                pass
+        self._apply_pending_initial_store_enrichment()
+
+    def _apply_pending_initial_store_enrichment(self) -> None:
+        """Populate frame-0 annotations once background NDJSON indexing finishes."""
+        pending = getattr(self, "_pending_initial_store_enrichment", None)
+        if not pending:
+            return
+        setattr(self, "_pending_initial_store_enrichment", None)
+        try:
+            pending_frame, pending_filename, pending_qimage = pending
+        except Exception:
+            return
+        current_frame = getattr(self, "frame_number", None)
+        try:
+            if current_frame is None or int(current_frame) != int(pending_frame):
+                return
+        except Exception:
+            return
+        if str(getattr(self, "filename", "") or "") != str(pending_filename):
+            return
+        self._run_frame_enrichment(
+            frame_number=int(pending_frame),
+            filename=Path(pending_filename),
+            qimage=pending_qimage,
+        )
+
+    def _schedule_scrub_enrichment(
+        self,
+        *,
+        frame_number: int,
+        filename: Path,
+        qimage: QtGui.QImage,
+        delay_ms: int,
+    ) -> None:
+        token = f"{frame_number}|{filename}|{time.time_ns()}"
+        setattr(self, "_scrub_enrichment_token", token)
+        QtCore.QTimer.singleShot(
+            max(0, int(delay_ms)),
+            lambda: self._run_scheduled_scrub_enrichment(
+                token=token,
+                frame_number=frame_number,
+                filename=filename,
+                qimage=qimage,
+            ),
+        )
+
+    def _run_scheduled_scrub_enrichment(
+        self,
+        *,
+        token: str,
+        frame_number: int,
+        filename: Path,
+        qimage: QtGui.QImage,
+    ) -> None:
+        if str(getattr(self, "_scrub_enrichment_token", "") or "") != str(token):
+            return
+        if getattr(self, "_last_rendered_frame_number", None) != int(frame_number):
+            return
+        self._run_frame_enrichment(
+            frame_number=int(frame_number),
+            filename=filename,
+            qimage=qimage,
+        )
+        setattr(self, "_last_rendered_was_scrub_preview", False)
 
     def _run_fast_annotation_enrichment(
         self,
