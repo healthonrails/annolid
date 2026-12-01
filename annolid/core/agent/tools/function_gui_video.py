@@ -246,6 +246,65 @@ class GuiLabelBehaviorSegmentsTool(FunctionTool):
         return await _run_callback(self._label_behavior_segments_callback, **kwargs)
 
 
+class GuiDescribeVideoBehaviorTool(FunctionTool):
+    def __init__(
+        self, describe_video_behavior_callback: Optional[ActionCallback] = None
+    ):
+        self._describe_video_behavior_callback = describe_video_behavior_callback
+
+    @property
+    def name(self) -> str:
+        return "gui_describe_video_behavior"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Describe observable animal behavior in a video segment (narrative summary) "
+            "or generate a timestamped per-step behavior timeline, saving sidecar/CSV/log "
+            "outputs and syncing to the Annolid Caption & Timeline UI."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Video path (optional; defaults to the currently open video).",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["summary", "timeline"],
+                    "default": "summary",
+                },
+                "start_sec": {"type": "number", "minimum": 0.0},
+                "end_sec": {"type": "number", "minimum": 0.0},
+                "start_frame": {"type": "integer", "minimum": 0},
+                "end_frame": {"type": "integer", "minimum": 0},
+                "sample_count": {"type": "integer", "minimum": 1, "default": 5},
+                "step_seconds": {"type": "integer", "minimum": 1, "default": 1},
+                "batch_size": {"type": "integer", "minimum": 1, "default": 12},
+                "subject_term": {
+                    "type": "string",
+                    "description": "Organism term used in prompts (e.g. mouse, fly, zebrafish, animal).",
+                },
+                "video_description": {"type": "string"},
+                "instance_count": {"type": "integer", "minimum": 1},
+                "experiment_context": {"type": "string"},
+                "behavior_definitions": {"type": "string"},
+                "focus_points": {"type": "string"},
+                "prompt": {"type": "string"},
+                "overwrite_existing": {"type": "boolean", "default": False},
+                "sync_to_gui": {"type": "boolean", "default": True},
+            },
+            "required": [],
+        }
+
+    async def execute(self, **kwargs: Any) -> str:
+        return await _run_callback(self._describe_video_behavior_callback, **kwargs)
+
+
 class GuiBehaviorCatalogTool(FunctionTool):
     def __init__(self, behavior_catalog_callback: Optional[ActionCallback] = None):
         self._behavior_catalog_callback = behavior_catalog_callback

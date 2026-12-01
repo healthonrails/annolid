@@ -88,6 +88,7 @@ from .tool_handlers_openers import (
 )
 from .tool_handlers_video import open_video_tool, resolve_video_path_for_gui_tool
 from .tool_handlers_video_workflow import (
+    describe_video_behavior_tool,
     label_behavior_segments_tool,
     segment_track_video_tool,
 )
@@ -267,6 +268,7 @@ __all__ = [
     "open_video_tool",
     "resolve_video_path_for_gui_tool",
     "segment_track_video_tool",
+    "describe_video_behavior_tool",
     "label_behavior_segments_tool",
     "set_frame_tool",
     "set_chat_prompt_tool",

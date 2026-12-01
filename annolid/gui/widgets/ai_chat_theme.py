@@ -208,7 +208,7 @@ def build_chat_widget_stylesheet(is_dark: bool) -> str:
         QToolButton#talkButton:hover {{
             background: {t["hover_subtle"]};
         }}
-        QToolButton#stopButton {{
+        QPushButton#stopButton, QToolButton#stopButton {{
             border: 1px solid {t["stop_border"]};
             border-radius: 10px;
             padding: 4px 8px;
@@ -216,8 +216,31 @@ def build_chat_widget_stylesheet(is_dark: bool) -> str:
             color: {t["stop_fg"]};
             font-weight: 600;
         }}
-        QToolButton#stopButton:hover {{
+        QPushButton#stopButton:hover, QToolButton#stopButton:hover {{
             background: {t["stop_hover_bg"]};
+        }}
+        QPushButton#stopButton:disabled, QToolButton#stopButton:disabled {{
+            color: {t["subtitle_fg"]};
+            background: {t["bg_input"]};
+            border: 1px solid {t["border_main"]};
+        }}
+        QFrame#behaviorProgressBarFrame {{
+            background: {t["bg_input"]};
+            border: 1px solid {t["border_main"]};
+            border-radius: 10px;
+        }}
+        QProgressBar#behaviorProgressBar {{
+            border: 1px solid {t["border_main"]};
+            border-radius: 6px;
+            background: {t["bg_main"]};
+            color: {t["fg_main"]};
+            font-size: 10px;
+            font-weight: 600;
+            text-align: center;
+        }}
+        QProgressBar#behaviorProgressBar::chunk {{
+            background: {t["bubble_user_border"]};
+            border-radius: 5px;
         }}
         QFrame#attachmentChipBar {{
             background: {t["attachment_bg"]};

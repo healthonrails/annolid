@@ -1,12 +1,19 @@
-import os
-import time
+"""Provider-configured standalone video behavior analysis agent."""
+
+from __future__ import annotations
+
 from dataclasses import dataclass
+import logging
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 from typing import Any, Sequence
 
 from PIL import Image
 
+from annolid.behavior.describe_timeline import sample_uniform_frame_indices
+from annolid.behavior.segment_labeling import infer_behavior_subject_term
 from annolid.core.media.video import CV2Video
 from annolid.core.models.adapters.llm_chat import LLMChatAdapter
 from annolid.core.models.base import ModelRequest
@@ -15,11 +22,13 @@ from annolid.utils.llm_settings import (
     resolve_llm_config,
 )
 
+logger = logging.getLogger(__name__)
+
 LEGACY_PROFILE_NAME = "behavior_agent"
 SYSTEM_PROMPT = """
 Task: Video Behavior Analysis
 
-You will be provided with a video depicting mouse behavior. Your goal is to describe the video and classify the behaviors observed with sufficient detail to ensure accurate behavior identification. Use the behavior list provided below to identify and rank the top 5 behaviors most confidently observed.
+You will be provided with a video depicting animal behavior. Your goal is to describe the video and classify the behaviors observed with sufficient detail to ensure accurate behavior identification. Use the behavior list provided below to identify and rank the top 5 behaviors most confidently observed.
 
 Behavior List
     •   A. Approach
@@ -32,7 +41,7 @@ Behavior List
     •   H. Rearing
     •   I. Grooming
     •   J. FP Mouse Mounting Stimulus Mouse
-    •   K. FP Mouse Snigging Excretions
+    •   K. FP Mouse Sniffing Environment / Objects
     •   L. FP Mouse Tail Rattling
     •   M. Others
 
@@ -58,11 +67,9 @@ Example Output
 4. F (Withdrawal): The FP mouse retreats after interaction.
 5. M (Others): General movement across the enclosure.
 
-...
-
 Important Notes for Classification
     •   Use context clues (e.g., proximity, positioning, and movement) to distinguish between similar behaviors.
-    •   Pay close attention to mice body parts like nose, tailbase, paws and other moving body parts.
+    •   Pay close attention to visible body parts such as head, nose, limbs/paws, torso, and tail.
     •   If multiple behaviors occur simultaneously, prioritize based on relevance to overall interaction.
 """
 
@@ -92,6 +99,7 @@ class BehaviorVideoAgent:
         system_prompt: str,
         *,
         llm_profile: str | None = None,
+        api_key: str | None = None,
     ) -> None:
         self._provider = str(provider).strip().lower()
         self._model_name = model_name
@@ -101,20 +109,29 @@ class BehaviorVideoAgent:
             if llm_profile is not None and str(llm_profile).strip()
             else None
         )
+        self._api_key = api_key
         self._model = None
+        self._genai_client = None
         self._chat_adapter = None
 
         if self._provider == "gemini":
             try:
-                import google.generativeai as genai  # type: ignore
-            except ImportError as exc:
-                raise ImportError(
-                    "The 'google-generativeai' package is required for Gemini providers."
-                ) from exc
+                from google import genai as modern_genai  # type: ignore
 
-            self._model = genai.GenerativeModel(
-                model_name=model_name, system_instruction=system_prompt
-            )
+                client_kwargs = {"api_key": api_key} if api_key else {}
+                self._genai_client = modern_genai.Client(**client_kwargs)
+            except ImportError:
+                try:
+                    import google.generativeai as legacy_genai  # type: ignore
+                except ImportError as exc:
+                    raise ImportError(
+                        "Gemini requires either 'google-genai' or 'google-generativeai'."
+                    ) from exc
+                if api_key:
+                    legacy_genai.configure(api_key=api_key)
+                self._model = legacy_genai.GenerativeModel(
+                    model_name=model_name, system_instruction=system_prompt
+                )
         else:
             self._chat_adapter = LLMChatAdapter(
                 profile=self._llm_profile,
@@ -125,6 +142,20 @@ class BehaviorVideoAgent:
     def run(self, prompt: str, videos: Sequence[Any]) -> AgentRunResult:
         if not videos:
             raise ValueError("At least one uploaded video is required.")
+        if self._genai_client is not None:
+            from google.genai import types  # type: ignore
+
+            cfg = (
+                types.GenerateContentConfig(system_instruction=self._system_prompt)
+                if hasattr(types, "GenerateContentConfig")
+                else {"system_instruction": self._system_prompt}
+            )
+            response = self._genai_client.models.generate_content(
+                model=self._model_name,
+                contents=[prompt, *videos],
+                config=cfg,
+            )
+            return AgentRunResult(content=str(getattr(response, "text", "") or ""))
         if self._model is None:
             raise RuntimeError("BehaviorVideoAgent is not initialized.")
 
@@ -135,57 +166,70 @@ class BehaviorVideoAgent:
     def _sample_frame_indices(self, total_frames: int, max_frames: int) -> list[int]:
         if total_frames <= 0:
             return []
-        if total_frames <= max_frames:
-            return list(range(total_frames))
-        if max_frames == 1:
-            return [0]
+        return sample_uniform_frame_indices(
+            0, total_frames - 1, max(1, int(max_frames))
+        )
 
-        step = (total_frames - 1) / float(max_frames - 1)
-        indices = {int(round(i * step)) for i in range(max_frames)}
-        ordered = sorted(indices)
-        cursor = 0
-        while len(ordered) < max_frames and cursor < total_frames:
-            if cursor not in indices:
-                ordered.append(cursor)
-            cursor += 1
-        ordered.sort()
-        return ordered[:max_frames]
-
-    def run_from_video_path(self, video_path: str, user_prompt: str) -> AgentRunResult:
+    def run_from_video_path(
+        self,
+        video_path: str,
+        user_prompt: str,
+        *,
+        max_frames: int = 8,
+        subject_term: str = "",
+    ) -> AgentRunResult:
         if self._provider == "gemini":
+            prompt = (
+                "First analyze this video and then answer the following question using "
+                f"the video analysis: {user_prompt}\n\n"
+                "Provide a comprehensive response focusing on observable, actionable facts."
+            )
+            if self._genai_client is not None:
+                logger.info(
+                    "Uploading video to Gemini via google-genai: %s", video_path
+                )
+                video_file = self._genai_client.files.upload(file=video_path)
+                while (
+                    str(getattr(getattr(video_file, "state", None), "name", ""))
+                    == "PROCESSING"
+                ):
+                    time.sleep(2)
+                    video_file = self._genai_client.files.get(name=video_file.name)
+                return self.run(prompt, videos=[video_file])
+
             try:
                 from google.generativeai import get_file, upload_file  # type: ignore
             except ImportError as exc:
                 raise ImportError(
-                    "The 'google-generativeai' package is required for Gemini video analysis."
+                    "The 'google-genai' or 'google-generativeai' package is required for Gemini video analysis."
                 ) from exc
 
-            print("Uploading video...")
+            logger.info("Uploading video to Gemini: %s", video_path)
             video_file = upload_file(video_path)
             while video_file.state.name == "PROCESSING":
                 time.sleep(2)
                 video_file = get_file(video_file.name)
-
-            prompt = f"""
-            First analyze this video and then answer the following question using
-            the video analysis: {user_prompt}
-
-            Provide a comprehensive response focusing on practical, actionable information.
-            """
-            print("Analyzing video and performing research...")
             return self.run(prompt, videos=[video_file])
 
         if self._chat_adapter is None:
             raise RuntimeError("BehaviorVideoAgent is not initialized.")
 
+        resolved_subject = infer_behavior_subject_term(
+            video_path,
+            explicit_subject_term=subject_term,
+            context_text=user_prompt,
+        )
         video = CV2Video(video_path)
         frame_notes: list[str] = []
         try:
-            fps = max(1.0, float(video.fps() or 0.0))
+            fps = max(1.0, float(video.get_fps() or 0.0))
             frame_indices = self._sample_frame_indices(
-                video.total_frames(), max_frames=8
+                video.total_frames(), max_frames=max(1, int(max_frames or 8))
             )
-            caption_prompt = "Describe mouse positions, interactions, and behavior cues in this frame."
+            caption_prompt = (
+                f"Describe observable {resolved_subject} positions, posture, "
+                "interactions, and behavior cues in this frame."
+            )
 
             with TemporaryDirectory(prefix="annolid_behavior_frames_") as tmp_dir:
                 for idx in frame_indices:
@@ -280,20 +324,12 @@ def initialize_agent(
     )
     ensure_provider_env(config)
 
-    if config.provider == "gemini":
-        try:
-            import google.generativeai as genai  # type: ignore
-        except ImportError as exc:
-            raise ImportError(
-                "The 'google-generativeai' package is required for Gemini providers."
-            ) from exc
-        genai.configure(api_key=config.api_key)
-
     return BehaviorVideoAgent(
         provider=config.provider,
         model_name=config.model,
         system_prompt=SYSTEM_PROMPT,
         llm_profile=config.profile,
+        api_key=getattr(config, "api_key", None),
     )
 
 
@@ -320,20 +356,3 @@ def process_video_with_agent(video_path, user_prompt, agent):
 
     except Exception as e:
         return f"An error occurred: {str(e)}"
-
-
-if __name__ == "__main__":
-    # Example usage
-    # Replace with your video file path
-    video_path = os.path.expanduser("Stimulus Mouse Sniffing FP Mouse_3.16-7.64.mp4")
-    user_prompt = (
-        """Describe the main activities and classify behavior in this video."""
-    )
-
-    # Initialize the agent
-    agent = initialize_agent()
-
-    # Process the video and get the result
-    response = process_video_with_agent(video_path, user_prompt, agent)
-    print("Agent Response:")
-    print(response)

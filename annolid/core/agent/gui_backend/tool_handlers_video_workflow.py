@@ -35,6 +35,33 @@ def _video_fps(path: Path) -> float:
         return 0.0
 
 
+_ORIG_VIDEO_FPS = _video_fps
+_ORIG_VIDEO_TOTAL_FRAMES = _video_total_frames
+
+
+def _video_fps_and_total_frames(path: Path) -> tuple[float, int]:
+    """Read FPS and frame count in one VideoCapture open unless helpers are patched."""
+    if (
+        _video_fps is not _ORIG_VIDEO_FPS
+        or _video_total_frames is not _ORIG_VIDEO_TOTAL_FRAMES
+    ):
+        return _video_fps(path), _video_total_frames(path)
+    try:
+        import cv2  # type: ignore
+
+        cap = cv2.VideoCapture(str(path))
+        if not cap.isOpened():
+            return 0.0, 0
+        try:
+            fps = max(0.0, float(cap.get(cv2.CAP_PROP_FPS) or 0.0))
+            total = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+            return fps, total
+        finally:
+            cap.release()
+    except Exception:
+        return 0.0, 0
+
+
 def segment_track_video_tool(
     *,
     path: str,
@@ -217,10 +244,9 @@ def label_behavior_segments_tool(
     max_seg = max(0, int(max_segments or 0))
     if mode_norm == "uniform" and resolved_path is not None:
         resolved_video = Path(resolved_path)
-        video_fps = _video_fps(resolved_video)
+        video_fps, total_frames = _video_fps_and_total_frames(resolved_video)
         if seconds > 0.0 and video_fps > 0.0:
             frames = max(1, int(round(seconds * video_fps)))
-        total_frames = _video_total_frames(resolved_video)
         if total_frames > 1:
             if fixed_interval_mode and max_seg <= 0:
                 max_seg = max(1, int((total_frames + frames - 1) // frames))
@@ -644,6 +670,140 @@ def score_aggression_bouts_tool(
             else ("default" if resolved_artifacts is not None else "none")
         ),
     }
+
+
+def describe_video_behavior_tool(
+    *,
+    path: str = "",
+    mode: str = "summary",
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None,
+    start_frame: Optional[int] = None,
+    end_frame: Optional[int] = None,
+    sample_count: int = 5,
+    step_seconds: int = 1,
+    batch_size: int = 12,
+    subject_term: str = "",
+    video_description: str = "",
+    instance_count: Optional[int] = None,
+    experiment_context: str = "",
+    behavior_definitions: str = "",
+    focus_points: str = "",
+    prompt: str = "",
+    overwrite_existing: bool = False,
+    sync_to_gui: bool = True,
+    llm_provider: str = "",
+    llm_model: str = "",
+    settings: Optional[Dict[str, Any]] = None,
+    resolve_video_path: Callable[[str], Optional[Path]],
+    get_active_video_path: Optional[Callable[[], Optional[Path]]] = None,
+    invoke_apply_description: Optional[Callable[[str], bool]] = None,
+    headless_runner: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Describe observable behavior for a video segment or stepped timeline."""
+    raw_path = str(path or "").strip()
+    resolved_path: Optional[Path] = None
+    if raw_path:
+        resolved_path = resolve_video_path(raw_path)
+        if resolved_path is None:
+            return {
+                "ok": False,
+                "error": "Video not found from provided path/text.",
+                "input": raw_path,
+            }
+    elif callable(get_active_video_path):
+        resolved_path = get_active_video_path()
+
+    if resolved_path is None:
+        return {
+            "ok": False,
+            "error": "No video path provided and no active video is loaded.",
+        }
+
+    mode_norm = str(mode or "summary").strip().lower()
+    if mode_norm not in {"summary", "timeline"}:
+        return {"ok": False, "error": "mode must be 'summary' or 'timeline'"}
+
+    try:
+        instance_count_val = (
+            int(instance_count)
+            if instance_count is not None and int(instance_count) > 0
+            else None
+        )
+    except Exception:
+        instance_count_val = None
+
+    if headless_runner is None:
+        from annolid.behavior.describe_timeline import describe_video_behavior_headless
+
+        runner = describe_video_behavior_headless
+    else:
+        runner = headless_runner
+
+    try:
+        result = runner(
+            video_path=str(resolved_path),
+            mode=mode_norm,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            start_frame=start_frame,
+            end_frame=end_frame,
+            sample_count=max(1, int(sample_count or 5)),
+            step_seconds=max(1, int(step_seconds or 1)),
+            batch_size=max(1, int(batch_size or 12)),
+            subject_term=str(subject_term or "").strip(),
+            video_description=str(video_description or "").strip(),
+            instance_count=instance_count_val,
+            experiment_context=str(experiment_context or "").strip(),
+            behavior_definitions=str(behavior_definitions or "").strip(),
+            focus_points=str(focus_points or "").strip(),
+            prompt=str(prompt or "").strip(),
+            overwrite_existing=bool(overwrite_existing),
+            provider=str(llm_provider or "").strip(),
+            model=str(llm_model or "").strip(),
+            settings=settings,
+        )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"Failed to describe video behavior: {exc}",
+            "video_path": str(resolved_path),
+        }
+
+    if not isinstance(result, dict):
+        return {
+            "ok": False,
+            "error": "Behavior description returned an unexpected response.",
+            "video_path": str(resolved_path),
+        }
+
+    if (
+        bool(result.get("ok", False))
+        and bool(sync_to_gui)
+        and callable(invoke_apply_description)
+    ):
+        sync_payload = {
+            "video_path": str(result.get("video_path") or resolved_path),
+            "mode": str(result.get("mode") or mode_norm),
+            "description": str(result.get("description") or ""),
+            "step_seconds": int(result.get("step_seconds") or step_seconds or 1),
+            "end_frame": int(result.get("end_frame") or 0),
+            "points": list(result.get("points") or []),
+            "total_points": int(result.get("total_points") or 0),
+            "skipped_points": int(result.get("skipped_points") or 0),
+            "overwrite_existing": bool(overwrite_existing),
+            "prompt": str(prompt or ""),
+            "final": True,
+        }
+        try:
+            synced = bool(
+                invoke_apply_description(json.dumps(sync_payload, ensure_ascii=False))
+            )
+            result["synced_to_gui"] = synced
+        except Exception:
+            result["synced_to_gui"] = False
+
+    return result
 
 
 def _resolve_artifact_ndjson_path(

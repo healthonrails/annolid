@@ -143,6 +143,78 @@ def _extract_bibtex_payload(text: str) -> str:
     return raw.strip()
 
 
+def _parse_time_token_to_seconds(token: str) -> float | None:
+    raw = str(token or "").strip()
+    if not raw:
+        return None
+    hms_match = re.fullmatch(r"(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?", raw)
+    if hms_match is not None:
+        h = int(hms_match.group(1))
+        m = int(hms_match.group(2))
+        s = int(hms_match.group(3))
+        frac = float(f"0.{hms_match.group(4)}") if hms_match.group(4) else 0.0
+        return float(h * 3600 + m * 60 + s) + frac
+    ms_match = re.fullmatch(r"(\d{1,2}):(\d{2})(?:\.(\d+))?", raw)
+    if ms_match is not None:
+        m = int(ms_match.group(1))
+        s = int(ms_match.group(2))
+        frac = float(f"0.{ms_match.group(3)}") if ms_match.group(3) else 0.0
+        return float(m * 60 + s) + frac
+    sec_match = re.fullmatch(
+        r"(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)?", raw, re.I
+    )
+    if sec_match is not None:
+        return float(sec_match.group(1))
+    return None
+
+
+def _extract_time_range_seconds(text: str) -> tuple[float | None, float | None]:
+    raw = str(text or "")
+    if not raw:
+        return None, None
+    range_match = re.search(
+        r"\bfrom\s+(?P<start>\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds)?)"
+        r"\s+(?:to|-|–)\s+"
+        r"(?P<end>\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds)?)\b",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if range_match is None:
+        return None, None
+    start_s = _parse_time_token_to_seconds(range_match.group("start"))
+    end_s = _parse_time_token_to_seconds(range_match.group("end"))
+    return start_s, end_s
+
+
+def _extract_frame_range(text: str) -> tuple[int | None, int | None]:
+    raw = str(text or "")
+    if not raw:
+        return None, None
+    match = re.search(
+        r"\bframes?\s+(?P<start>\d+)\s*(?:to|-|–)\s*(?P<end>\d+)\b",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if match is None:
+        return None, None
+    return int(match.group("start")), int(match.group("end"))
+
+
+def _extract_sample_frame_count(text: str) -> int | None:
+    raw = str(text or "")
+    if not raw:
+        return None
+    match = re.search(
+        r"\bsample\s+(?P<count>\d+)\s+frames?\b",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    count = int(match.group("count"))
+    return count if count > 0 else None
+
+
 def _extract_segment_seconds(text: str) -> float | None:
     raw = str(text or "")
     if not raw:
@@ -926,6 +998,79 @@ def parse_direct_gui_command(prompt: str) -> Dict[str, Any]:
                     "sample_frames_per_segment": frames_per_grid,
                     "overwrite_existing": overwrite,
                     **_extract_behavior_context_args(text),
+                },
+            }
+
+    describe_behavior_match = re.search(
+        r"\bdescribe\b(?:\s+(?P<subject_hint>[A-Za-z][A-Za-z0-9_-]{1,32}))?"
+        r"\s+(?:behavior|behaviour)s?(?:\s+timeline)?\b(?:\s+(?:in|for|of|on)\s+(?P<path>.+))?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if describe_behavior_match:
+        raw_path = str(describe_behavior_match.group("path") or "").strip()
+        path_text = _trim_video_path_to_extension(raw_path) if raw_path else ""
+        if path_text.lower().startswith("video "):
+            path_text = path_text[6:].strip()
+        has_video_ext = bool(
+            path_text
+            and re.search(
+                r"\.(?:mp4|avi|mov|mkv|m4v|wmv|flv|webm)\b",
+                path_text,
+                flags=re.IGNORECASE,
+            )
+        )
+        mentions_current_video = bool(
+            re.search(r"\b(?:current|active|this|loaded)\s+video\b", lower)
+        )
+        if has_video_ext or mentions_current_video:
+            step_seconds_raw = _extract_segment_seconds(text)
+            every_match = re.search(
+                r"\bevery\s+(?P<step>\d+)\s*(?:s|sec|secs|second|seconds)\b",
+                text,
+                flags=re.IGNORECASE,
+            )
+            step_seconds = (
+                max(1, int(every_match.group("step")))
+                if every_match is not None
+                else (
+                    max(1, int(round(step_seconds_raw)))
+                    if step_seconds_raw is not None and "timeline" in lower
+                    else 1
+                )
+            )
+            is_timeline = bool("timeline" in lower or every_match is not None)
+            start_sec, end_sec = _extract_time_range_seconds(text)
+            start_frame, end_frame = _extract_frame_range(text)
+            sample_count = _extract_sample_frame_count(text)
+            context_args = _extract_behavior_context_args(text)
+            subject_hint = str(
+                describe_behavior_match.group("subject_hint") or ""
+            ).strip()
+            if (
+                subject_hint
+                and subject_hint.lower()
+                not in {"the", "a", "an", "this", "animal", "video"}
+                and not context_args.get("subject_term")
+            ):
+                context_args["subject_term"] = subject_hint.lower()
+            return {
+                "name": "describe_video_behavior",
+                "args": {
+                    "path": path_text if has_video_ext else "",
+                    "mode": "timeline" if is_timeline else "summary",
+                    "start_sec": start_sec,
+                    "end_sec": end_sec,
+                    "start_frame": start_frame,
+                    "end_frame": end_frame,
+                    "sample_count": sample_count or 5,
+                    "step_seconds": step_seconds,
+                    "overwrite_existing": bool(
+                        "overwrite" in lower
+                        or "regenerate" in lower
+                        or "replace" in lower
+                    ),
+                    **context_args,
                 },
             }
 

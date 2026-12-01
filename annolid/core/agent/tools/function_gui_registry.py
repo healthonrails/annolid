@@ -57,6 +57,7 @@ from .function_gui_video import (
     GuiSetAiTextPromptTool,
     GuiRunAiTextSegmentationTool,
     GuiSegmentTrackVideoTool,
+    GuiDescribeVideoBehaviorTool,
     GuiLabelBehaviorSegmentsTool,
     GuiBehaviorCatalogTool,
     GuiStartRealtimeStreamTool,
@@ -123,6 +124,7 @@ def register_annolid_gui_tools(
     set_ai_text_prompt_callback: Optional[ActionCallback] = None,
     run_ai_text_segmentation_callback: Optional[ActionCallback] = None,
     segment_track_video_callback: Optional[ActionCallback] = None,
+    describe_video_behavior_callback: Optional[ActionCallback] = None,
     label_behavior_segments_callback: Optional[ActionCallback] = None,
     process_video_behaviors_callback: Optional[ActionCallback] = None,
     score_aggression_bouts_callback: Optional[ActionCallback] = None,
@@ -238,6 +240,11 @@ def register_annolid_gui_tools(
     registry.register(
         GuiSegmentTrackVideoTool(
             segment_track_video_callback=segment_track_video_callback
+        )
+    )
+    registry.register(
+        GuiDescribeVideoBehaviorTool(
+            describe_video_behavior_callback=describe_video_behavior_callback
         )
     )
     registry.register(

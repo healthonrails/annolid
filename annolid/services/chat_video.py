@@ -12,6 +12,7 @@ from annolid.core.agent.gui_backend.tool_handlers_video import (
 from annolid.core.agent.gui_backend.tool_handlers_video_workflow import (
     score_aggression_bouts_tool as gui_score_aggression_bouts_tool,
     behavior_catalog_tool as gui_behavior_catalog_tool,
+    describe_video_behavior_tool as gui_describe_video_behavior_tool,
     label_behavior_segments_tool as gui_label_behavior_segments_tool,
     process_video_behaviors_tool as gui_process_video_behaviors_tool,
     segment_track_video_tool as gui_segment_track_video_tool,
@@ -52,6 +53,10 @@ def sam3_agent_video_track_tool(
     return parsed if isinstance(parsed, dict) else {}
 
 
+def describe_chat_video_behavior_tool(**kwargs: Any) -> dict[str, Any]:
+    return gui_describe_video_behavior_tool(**kwargs)
+
+
 def label_chat_behavior_segments_tool(**kwargs: Any) -> dict[str, Any]:
     return gui_label_behavior_segments_tool(**kwargs)
 
@@ -70,6 +75,7 @@ def score_chat_aggression_bouts_tool(**kwargs: Any) -> dict[str, Any]:
 
 __all__ = [
     "behavior_catalog_tool",
+    "describe_chat_video_behavior_tool",
     "label_chat_behavior_segments_tool",
     "open_chat_video_tool",
     "process_chat_video_behaviors_tool",

@@ -590,12 +590,14 @@ def build_segment_frame_grid(
     tile_height: int | None = None,
     annotate: bool = True,
     annotation_position: str = "overlay",
+    video: "CV2Video | None" = None,
 ) -> SegmentFrameGridResult:
     """Sample a video segment and stack frames into one RGB image grid."""
-    video = CV2Video(video_file)
+    owns_video = video is None
+    reader = CV2Video(video_file) if owns_video else video
     try:
-        total_frames = int(video.total_frames())
-        fps = float(video.get_fps() or 0.0)
+        total_frames = int(reader.total_frames())
+        fps = float(reader.get_fps() or 0.0)
         resolved_start, resolved_end = resolve_segment_frame_bounds(
             total_frames=total_frames,
             fps=fps,
@@ -616,13 +618,14 @@ def build_segment_frame_grid(
         frames: list[np.ndarray] = []
         timestamps: list[float | None] = []
         for index in frame_indices:
-            frames.append(video.load_frame(index))
-            timestamp = video.last_timestamp_sec()
+            frames.append(reader.load_frame(index))
+            timestamp = reader.last_timestamp_sec()
             if timestamp is None and fps > 0:
                 timestamp = float(index) / float(fps)
             timestamps.append(timestamp)
     finally:
-        video.release()
+        if owns_video:
+            reader.release()
 
     image, rows, cols = build_frame_grid_image(
         frames,

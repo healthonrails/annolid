@@ -19,6 +19,7 @@ from annolid.services.chat_tracking_stats import (
 )
 from annolid.services.chat_video import (
     behavior_catalog_tool as gui_behavior_catalog_tool,
+    describe_chat_video_behavior_tool,
     process_chat_video_behaviors_tool,
     sam3_agent_video_track_tool,
     score_chat_aggression_bouts_tool,
@@ -313,6 +314,93 @@ class StreamingChatVideoMixin:
             QtCore.Q_ARG(str, profile),
             QtCore.Q_ARG(str, provider),
             QtCore.Q_ARG(str, model),
+        )
+
+    def _resolve_active_video_path_for_gui_tool(self) -> Optional[Path]:
+        if isinstance(self.inbound, BusInboundMessage):
+            meta = dict(self.inbound.metadata or {})
+            snap_video = str(meta.get("video_file") or "").strip()
+            if snap_video:
+                cand = Path(snap_video).expanduser()
+                if cand.exists() and cand.is_file():
+                    return cand.resolve()
+        widget = self.widget
+        host = (
+            getattr(widget, "host_window_widget", None) if widget is not None else None
+        )
+        if host is not None:
+            raw_video = str(getattr(host, "video_file", "") or "").strip()
+            if raw_video:
+                cand = Path(raw_video).expanduser()
+                if cand.exists() and cand.is_file():
+                    return cand.resolve()
+        return None
+
+    def _tool_gui_describe_video_behavior(
+        self,
+        *,
+        path: str = "",
+        mode: str = "summary",
+        start_sec: Optional[float] = None,
+        end_sec: Optional[float] = None,
+        start_frame: Optional[int] = None,
+        end_frame: Optional[int] = None,
+        sample_count: int = 5,
+        step_seconds: int = 1,
+        batch_size: int = 12,
+        subject_term: str = "",
+        video_description: str = "",
+        instance_count: Optional[int] = None,
+        experiment_context: str = "",
+        behavior_definitions: str = "",
+        focus_points: str = "",
+        prompt: str = "",
+        overwrite_existing: bool = False,
+        sync_to_gui: bool = True,
+        llm_provider: str = "",
+        llm_model: str = "",
+    ) -> Dict[str, Any]:
+        resolved_provider, resolved_model = self._resolve_behavior_labeling_llm_route(
+            llm_provider=llm_provider,
+            llm_model=llm_model,
+        )
+
+        def _invoke_apply(payload_json: str) -> bool:
+            res = self._invoke_widget_json_slot(
+                "bot_apply_behavior_description_json",
+                QtCore.Q_ARG(str, payload_json),
+            )
+            if isinstance(res, dict):
+                return bool(res.get("ok", False))
+            return bool(res)
+
+        return _backend_attr(
+            "describe_chat_video_behavior_tool", describe_chat_video_behavior_tool
+        )(
+            path=path,
+            mode=mode,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            start_frame=start_frame,
+            end_frame=end_frame,
+            sample_count=sample_count,
+            step_seconds=step_seconds,
+            batch_size=batch_size,
+            subject_term=subject_term,
+            video_description=video_description,
+            instance_count=self._normalize_positive_instance_count(instance_count),
+            experiment_context=experiment_context,
+            behavior_definitions=behavior_definitions,
+            focus_points=focus_points,
+            prompt=prompt,
+            overwrite_existing=overwrite_existing,
+            sync_to_gui=sync_to_gui,
+            llm_provider=resolved_provider,
+            llm_model=resolved_model,
+            settings=getattr(self, "settings", None),
+            resolve_video_path=self._resolve_video_path_for_gui_tool,
+            get_active_video_path=self._resolve_active_video_path_for_gui_tool,
+            invoke_apply_description=_invoke_apply if sync_to_gui else None,
         )
 
     def _tool_gui_process_video_behaviors(

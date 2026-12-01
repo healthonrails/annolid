@@ -17,12 +17,15 @@ behavior", "defined list", "every 1s", or "frames per grid".
    - Saves timeline labels, exports `<video_stem>_timestamps.csv`, and writes resumable segment logs to `<video_stem>_behavior_segment_labels.json`.
    - Use `segment_mode="uniform"` with `segment_seconds=1.0` for fixed 1-second windows, and set `max_segments=0` (or omit) to process to the end of the video.
    - Use `subject_term` for the visible organism named in the prompt (e.g., `fly`, `mouse`); keep `subject` for the exported timeline subject column.
-2. **Manage the project behavior catalog first when needed**:
-   - `gui_behavior_catalog(action="list"|"add"|"update"|"remove"|"reset", ...)`
+2. **Open-ended video behavior description (summary or stepped timeline)**:
+   - `gui_describe_video_behavior(path?, mode="summary"|"timeline", start_sec?, end_sec?, start_frame?, end_frame?, sample_count?, step_seconds?, batch_size?, subject_term?, video_description?, instance_count?, experiment_context?, behavior_definitions?, focus_points?, prompt?, overwrite_existing?, sync_to_gui?)`
+   - Use when the user asks to *describe* observable behavior in a video segment or build a timestamped behavior timeline without restricting output to a fixed label list.
+3. **Manage the project behavior catalog first when needed**:
+   - `gui_behavior_catalog(action="list"|"create"|"update"|"delete"|"save", ...)`
    - Set `use_defined_behavior_list=true` when the user asks to label with their project-defined behaviors without naming explicit labels.
-3. **Combined track + label pipeline**:
+4. **Combined track + label pipeline**:
    - `gui_process_video_behaviors(path, text_prompt?, behavior_labels?, use_defined_behavior_list?, run_tracking?, run_behavior_labeling?, ...)`
-4. **Standalone frame-grid rendering for manual inspection**:
+5. **Standalone frame-grid rendering for manual inspection**:
    - `video_segment_frame_grid(path, start_sec?, end_sec?, sample_count?, columns?, annotate?)`
 
 ## Workflow

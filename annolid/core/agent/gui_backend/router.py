@@ -25,6 +25,7 @@ async def execute_direct_gui_command(
     set_frame: Callable[[int], Any],
     track_next_frames: Callable[[int], Any],
     segment_track_video: Callable[..., Any],
+    describe_video_behavior: Callable[..., Any] | None = None,
     label_behavior_segments: Callable[..., Any],
     process_video_behaviors: Callable[..., Any],
     score_aggression_bouts: Callable[..., Any],
@@ -272,6 +273,75 @@ async def execute_direct_gui_command(
                 parts.append(f"Corrected ID switches: {switches}.")
             return " ".join(parts)
         return str(payload.get("error") or "Failed to correct tracking NDJSON.")
+
+    if name == "describe_video_behavior":
+        if describe_video_behavior is None:
+            return "Video behavior description is unavailable."
+        payload = await _run(
+            describe_video_behavior,
+            path=str(args.get("path") or ""),
+            mode=str(args.get("mode") or "summary"),
+            start_sec=(
+                float(args.get("start_sec"))
+                if args.get("start_sec") not in (None, "")
+                else None
+            ),
+            end_sec=(
+                float(args.get("end_sec"))
+                if args.get("end_sec") not in (None, "")
+                else None
+            ),
+            start_frame=(
+                int(args.get("start_frame"))
+                if args.get("start_frame") not in (None, "")
+                else None
+            ),
+            end_frame=(
+                int(args.get("end_frame"))
+                if args.get("end_frame") not in (None, "")
+                else None
+            ),
+            sample_count=int(args.get("sample_count") or 5),
+            step_seconds=int(args.get("step_seconds") or 1),
+            batch_size=int(args.get("batch_size") or 12),
+            subject_term=str(args.get("subject_term") or ""),
+            video_description=str(args.get("video_description") or ""),
+            instance_count=(
+                int(args.get("instance_count"))
+                if args.get("instance_count") not in (None, "")
+                else None
+            ),
+            experiment_context=str(args.get("experiment_context") or ""),
+            behavior_definitions=str(args.get("behavior_definitions") or ""),
+            focus_points=str(args.get("focus_points") or ""),
+            prompt=str(args.get("prompt") or ""),
+            overwrite_existing=bool(args.get("overwrite_existing", False)),
+            sync_to_gui=bool(args.get("sync_to_gui", True)),
+        )
+        if payload.get("ok"):
+            mode_val = str(payload.get("mode") or "summary")
+            desc_text = str(payload.get("description") or "").strip()
+            if mode_val == "timeline":
+                parts = [
+                    f"Described {int(payload.get('described_points') or 0)} timeline point(s) "
+                    f"(every {int(payload.get('step_seconds') or 1)}s)."
+                ]
+                csv_path = str(payload.get("timestamps_csv") or "").strip()
+                if csv_path:
+                    parts.append(f"Timestamps saved to {csv_path}.")
+                log_path = str(payload.get("behavior_log_json") or "").strip()
+                if log_path:
+                    parts.append(f"Segment log saved to {log_path}.")
+                if desc_text:
+                    preview_lines = desc_text.splitlines()[:8]
+                    parts.append("\n" + "\n".join(preview_lines))
+                    if len(desc_text.splitlines()) > 8:
+                        parts.append(
+                            f"... ({len(desc_text.splitlines()) - 8} more lines)"
+                        )
+                return " ".join(parts).strip()
+            return desc_text or "Behavior description complete."
+        return str(payload.get("error") or "Failed to describe video behavior.")
 
     if name == "label_behavior_segments":
         payload = await _run(

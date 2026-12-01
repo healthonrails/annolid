@@ -287,6 +287,7 @@ DEFAULT_TOOL_PRIORITY: tuple[str, ...] = (
     "mcp_browser_wait",
     "gui_start_realtime_stream",
     "gui_stop_realtime_stream",
+    "gui_describe_video_behavior",
     "gui_label_behavior_segments",
     "gui_segment_track_video",
     "sam3_agent_video_track",

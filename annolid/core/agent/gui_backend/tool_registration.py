@@ -71,6 +71,7 @@ _WRAPPED_GUI_TOOL_SPECS: Tuple[Tuple[str, str], ...] = (
 
 _OPTIONAL_WRAPPED_GUI_TOOL_SPECS: Tuple[Tuple[str, str], ...] = (
     ("open_sim2real_studio_callback", "open_sim2real_studio"),
+    ("describe_video_behavior_callback", "describe_video_behavior"),
 )
 
 

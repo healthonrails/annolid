@@ -486,7 +486,7 @@ class AIChatWidget(
         )
         self.behavior_label_preset_button.setObjectName("quickActionButton")
         self.behavior_label_preset_button.setToolTip(
-            "Auto-label the current video in 1-second segments using 3-frame VLM voting."
+            "Auto-label the current video in 1-second segments using chronological frame-grid VLM analysis."
         )
         self.behavior_label_preset_button.clicked.connect(
             self._run_behavior_label_preset_one_second
@@ -708,6 +708,40 @@ class AIChatWidget(
         self.suggested_chip_layout.setSpacing(6)
         self.suggested_chip_layout.addStretch(1)
         layout.addWidget(self.suggested_chip_scroll)
+
+        # 2b. Compact inline progress bar for background behavior labeling / description
+        self.behavior_progress_widget = QtWidgets.QFrame(self)
+        self.behavior_progress_widget.setObjectName("behaviorProgressBarFrame")
+        self.behavior_progress_widget.setVisible(False)
+        beh_prog_row = QtWidgets.QHBoxLayout(self.behavior_progress_widget)
+        beh_prog_row.setContentsMargins(6, 3, 6, 3)
+        beh_prog_row.setSpacing(6)
+        self.behavior_progress_label = QtWidgets.QLabel(
+            "Behavior task running…", self.behavior_progress_widget
+        )
+        self.behavior_progress_label.setObjectName("chatStatusLabel")
+        beh_prog_row.addWidget(self.behavior_progress_label, 1)
+        self.behavior_progress_bar = QtWidgets.QProgressBar(
+            self.behavior_progress_widget
+        )
+        self.behavior_progress_bar.setObjectName("behaviorProgressBar")
+        self.behavior_progress_bar.setRange(0, 100)
+        self.behavior_progress_bar.setValue(0)
+        self.behavior_progress_bar.setFixedHeight(14)
+        self.behavior_progress_bar.setFixedWidth(110)
+        self.behavior_progress_bar.setTextVisible(True)
+        beh_prog_row.addWidget(self.behavior_progress_bar, 0)
+        self.behavior_stop_button = QtWidgets.QPushButton(
+            "Stop", self.behavior_progress_widget
+        )
+        self.behavior_stop_button.setObjectName("stopButton")
+        self.behavior_stop_button.setToolTip(
+            "Cooperatively stop background behavior analysis and save progress."
+        )
+        self.behavior_stop_button.setFixedHeight(22)
+        self.behavior_stop_button.clicked.connect(self._cancel_behavior_label_run)
+        beh_prog_row.addWidget(self.behavior_stop_button, 0)
+        layout.addWidget(self.behavior_progress_widget)
 
         # 3. Meta / Status Row
         meta_row = QtWidgets.QHBoxLayout()

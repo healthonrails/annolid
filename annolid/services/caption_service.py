@@ -968,6 +968,7 @@ def describe_behavior_frames_with_provider(
     on_chunk: Optional[Callable[[str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     ollama_module: Any = None,
+    stream: bool = True,
     timeout_s: Optional[float] = None,
 ) -> str:
     """Describe one or more behavior frames across any supported provider."""
@@ -983,7 +984,7 @@ def describe_behavior_frames_with_provider(
         on_chunk=on_chunk,
         cancel_event=cancel_event,
         ollama_module=ollama_module,
-        stream=True,
+        stream=bool(stream),
         timeout_s=timeout_s,
     )
 

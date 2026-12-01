@@ -12,20 +12,25 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from annolid.behavior.event_utils import parse_aggression_sub_event_counts
+from annolid.behavior.event_utils import (
+    infer_aggression_sub_event_counts_from_text,
+    parse_aggression_sub_event_counts,
+)
 from annolid.behavior.labeling_skill import behavior_labeling_prompt_guidance
 from annolid.behavior.labels import (
     NO_BEHAVIOR_LABEL,
     allowed_behavior_labels,
     canonicalize_behavior_label,
+    is_no_behavior_label,
     normalize_behavior_label_list,
+    text_indicates_no_behavior,
 )
 from annolid.behavior import prompting as behavior_prompting
 from annolid.core.agent.providers.model_capabilities import (
     is_known_text_only_model,
 )
 from annolid.behavior.timeline_sampling import format_hhmmss
-from annolid.core.media.video import build_segment_frame_grid, save_rgb_image
+from annolid.core.media.video import CV2Video, build_segment_frame_grid, save_rgb_image
 
 logger = logging.getLogger(__name__)
 _OLLAMA_MODEL_CAPABILITY_CACHE: Dict[tuple[str, str], Optional[bool]] = {}
@@ -563,6 +568,13 @@ def run_behavior_segment_vlm_worker(
         )
 
     with contextlib.ExitStack() as stack:
+        shared_video: Optional[CV2Video] = None
+        if video_path and Path(video_path).exists():
+            try:
+                shared_video = CV2Video(video_path)
+                stack.callback(shared_video.release)
+            except Exception:
+                shared_video = None
         if route_to_caption_profile:
             adapter = stack.enter_context(
                 LLMChatAdapter(
@@ -616,15 +628,21 @@ def run_behavior_segment_vlm_worker(
                             "end_frame": int(end_frame),
                         }
                     )
-                grid = build_segment_frame_grid(
-                    video_path,
-                    start_frame=start_frame,
-                    end_frame=end_frame,
-                    sample_count=max(1, int(sample_frames_per_segment)),
-                    tile_width=224,
-                    annotate=True,
-                    annotation_position="header",
-                )
+                grid_kwargs: Dict[str, Any] = {
+                    "start_frame": start_frame,
+                    "end_frame": end_frame,
+                    "sample_count": max(1, int(sample_frames_per_segment)),
+                    "tile_width": 224,
+                    "annotate": True,
+                    "annotation_position": "header",
+                }
+                if shared_video is not None:
+                    grid_kwargs["video"] = shared_video
+                try:
+                    grid = build_segment_frame_grid(video_path, **grid_kwargs)
+                except TypeError:
+                    grid_kwargs.pop("video", None)
+                    grid = build_segment_frame_grid(video_path, **grid_kwargs)
                 image_path = save_rgb_image(
                     grid.image,
                     behavior_grid_output_path(
@@ -1489,3 +1507,266 @@ def load_resumable_behavior_segment_predictions(
         "predictions": predictions,
         "skipped_predictions": skipped_predictions,
     }
+
+
+def _iter_balanced_json_objects(raw: str) -> List[str]:
+    """Extract balanced top-level JSON object slices from raw model text."""
+    candidates: List[str] = []
+    if not raw:
+        return candidates
+    depth = 0
+    start: Optional[int] = None
+    in_string = False
+    escaped = False
+    for idx, ch in enumerate(raw):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            continue
+        if ch == "{":
+            if depth == 0:
+                start = idx
+            depth += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and start is not None:
+                    candidates.append(raw[start : idx + 1].strip())
+                    start = None
+    return candidates
+
+
+def _parse_prediction_json_payload(raw: str) -> Optional[Dict[str, Any]]:
+    """Return the most relevant JSON object payload from model text, if any."""
+    candidates: List[str] = []
+    if raw.startswith("{"):
+        candidates.append(raw)
+    for match in re.finditer(
+        r"```(?:json)?\s*(\{.*?\})\s*```",
+        raw,
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        block = str(match.group(1) or "").strip()
+        if block:
+            candidates.append(block)
+    # Prefer later balanced JSON objects when a model emits notes/examples before the answer.
+    candidates.extend(reversed(_iter_balanced_json_objects(raw)))
+
+    seen: set[str] = set()
+    parsed_dicts: List[Dict[str, Any]] = []
+    for candidate in candidates:
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            payload = json.loads(candidate)
+        except Exception:
+            continue
+        if isinstance(payload, dict):
+            parsed_dicts.append(payload)
+            if any(
+                key in payload
+                for key in ("label", "behavior", "classification", "prediction")
+            ):
+                return payload
+    return parsed_dicts[0] if parsed_dicts else None
+
+
+def extract_prediction_from_model_text(
+    text: str,
+    labels: List[str],
+) -> Dict[str, Any]:
+    """Parse structured JSON or constrained text model output into a behavior prediction."""
+    raw = str(text or "").strip()
+    labels = normalize_behavior_label_list(labels)
+    if not labels:
+        return {"label": "", "confidence": 0.0}
+
+    payload = _parse_prediction_json_payload(raw)
+    if isinstance(payload, dict):
+        label_val = str(
+            payload.get("label")
+            or payload.get("behavior")
+            or payload.get("classification")
+            or payload.get("prediction")
+            or ""
+        ).strip()
+        conf_val = payload.get("confidence", 0.0)
+        try:
+            conf = float(conf_val)
+        except Exception:
+            conf = 0.0
+        description = str(payload.get("description") or "").strip()
+        if label_val:
+            canonical_label = canonicalize_behavior_label(label_val, labels)
+            if canonical_label == NO_BEHAVIOR_LABEL:
+                parsed: Dict[str, Any] = {
+                    "label": "",
+                    "classification": NO_BEHAVIOR_LABEL,
+                    "confidence": max(0.0, min(1.0, conf)),
+                    "no_behavior": True,
+                    "model_label": label_val,
+                }
+                if description:
+                    parsed["description"] = description
+                return parsed
+            if canonical_label:
+                parsed_sub_events = parse_aggression_sub_event_counts(
+                    payload.get("sub_events")
+                    or payload.get("subevents")
+                    or payload.get("aggression_sub_events")
+                )
+                if not parsed_sub_events:
+                    parsed_sub_events = infer_aggression_sub_event_counts_from_text(
+                        str(payload.get("description") or "")
+                    )
+                parsed = {
+                    "label": canonical_label,
+                    "classification": canonical_label,
+                    "confidence": max(0.0, min(1.0, conf)),
+                }
+                if description:
+                    parsed["description"] = description
+                if parsed_sub_events:
+                    parsed["aggression_sub_events"] = parsed_sub_events
+                return parsed
+            parsed = {
+                "label": "",
+                "classification": "",
+                "confidence": max(0.0, min(1.0, conf)),
+                "unmatched_label": label_val,
+                "unmatched_text": raw,
+            }
+            if description:
+                parsed["description"] = description
+            return parsed
+        no_behavior_text = " ".join(
+            str(payload.get(key) or "").strip()
+            for key in ("description", "reason", "evidence", "explanation")
+            if str(payload.get(key) or "").strip()
+        )
+        if text_indicates_no_behavior(no_behavior_text):
+            parsed = {
+                "label": "",
+                "classification": NO_BEHAVIOR_LABEL,
+                "confidence": max(0.0, min(1.0, conf)),
+                "no_behavior": True,
+                "model_label": "",
+            }
+            if description:
+                parsed["description"] = description
+            return parsed
+
+    def _label_mentioned(candidate: str, source: str) -> bool:
+        normalized_candidate = re.sub(
+            r"[^a-z0-9]+", " ", str(candidate or "").lower()
+        ).strip()
+        normalized_source = re.sub(
+            r"[^a-z0-9]+", " ", str(source or "").lower()
+        ).strip()
+        if not normalized_candidate or not normalized_source:
+            return False
+        return bool(
+            re.search(
+                rf"\b{re.escape(normalized_candidate)}\b",
+                normalized_source,
+            )
+        )
+
+    explicit_label = ""
+    explicit_match = re.search(
+        r"(?:^|[\n\r])\s*"
+        r"(?:label|classification|behavior|behaviour|prediction)"
+        r"\s*(?::|=|is)\s*[\"'`]*(?P<label>[^\n\r,;\"'`{}]+)",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if explicit_match is not None:
+        explicit_label = str(explicit_match.group("label") or "").strip()
+    else:
+        terminal_match = re.search(
+            r"(?:^|[\n\r])\s*[\"'`]*(?P<label>[A-Za-z][A-Za-z0-9 _-]{1,80})"
+            r"[\"'`]*\s*$",
+            raw,
+            flags=re.IGNORECASE,
+        )
+        if terminal_match is not None:
+            explicit_label = str(terminal_match.group("label") or "").strip()
+
+    if explicit_label:
+        canonical_label = canonicalize_behavior_label(explicit_label, labels)
+        if canonical_label == NO_BEHAVIOR_LABEL:
+            return {
+                "label": "",
+                "classification": NO_BEHAVIOR_LABEL,
+                "confidence": 0.6,
+                "description": raw,
+                "no_behavior": True,
+                "model_label": explicit_label,
+            }
+        if canonical_label:
+            return {
+                "label": canonical_label,
+                "classification": canonical_label,
+                "confidence": 0.6,
+                "description": raw,
+                "aggression_sub_events": infer_aggression_sub_event_counts_from_text(
+                    raw
+                ),
+            }
+
+    mention_fallback_blockers = (
+        "allowed label",
+        "available label",
+        "defined behavior list",
+        "choose exactly",
+        "thinking process",
+        "previous response",
+    )
+    allow_short_mention_fallback = len(raw) <= 240 and not any(
+        token in raw.lower() for token in mention_fallback_blockers
+    )
+    for candidate in labels if allow_short_mention_fallback else []:
+        if _label_mentioned(candidate, raw):
+            return {
+                "label": candidate,
+                "classification": candidate,
+                "confidence": 0.6,
+                "description": raw,
+                "aggression_sub_events": infer_aggression_sub_event_counts_from_text(
+                    raw
+                ),
+            }
+    if is_no_behavior_label(raw):
+        return {
+            "label": "",
+            "classification": NO_BEHAVIOR_LABEL,
+            "confidence": 0.6,
+            "description": raw,
+            "no_behavior": True,
+            "model_label": raw,
+        }
+    return {
+        "label": "",
+        "confidence": 0.0,
+        "unmatched_text": raw,
+        "aggression_sub_events": infer_aggression_sub_event_counts_from_text(raw),
+    }
+
+
+def extract_label_from_model_text(
+    text: str,
+    labels: List[str],
+) -> tuple[str, float]:
+    """Return ``(label, confidence)`` extracted from raw VLM text."""
+    prediction = extract_prediction_from_model_text(text, labels)
+    return str(prediction.get("label") or ""), float(
+        prediction.get("confidence") or 0.0
+    )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 from datetime import datetime
+import io
 import json
 import logging
 from pathlib import Path
@@ -17,16 +18,11 @@ from qtpy import QtCore, QtWidgets
 from annolid.behavior.event_utils import (
     aggregate_aggression_bout_summary,
     aggression_sub_event_schema,
-    infer_aggression_sub_event_counts_from_text,
     parse_aggression_sub_event_counts,
 )
 from annolid.behavior.labels import (
-    NO_BEHAVIOR_LABEL,
     behavior_label_key,
-    canonicalize_behavior_label,
-    is_no_behavior_label,
     normalize_behavior_label_list,
-    text_indicates_no_behavior,
 )
 from annolid.behavior.segment_labeling import (
     behavior_grid_output_path,
@@ -37,6 +33,8 @@ from annolid.behavior.segment_labeling import (
     behavior_label_retry_prompt,
     behavior_segment_labeling_log_path,
     behavior_segment_resume_key,
+    extract_label_from_model_text,
+    extract_prediction_from_model_text,
     infer_behavior_subject_term,
     is_likely_non_vision_model,
     load_resumable_behavior_segment_predictions,
@@ -46,6 +44,7 @@ from annolid.behavior.segment_labeling import (
 )
 from annolid.gui.widgets.behavior_slash_dialog import BehaviorSlashDialog
 from annolid.gui.workers import FlexibleWorker
+from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
 
 logger = logging.getLogger(__name__)
 
@@ -220,219 +219,11 @@ class AIChatBehaviorMixin:
             ranges, key=lambda item: (int(item["start_frame"]), int(item["end_frame"]))
         )
 
-    @staticmethod
-    def _extract_label_from_model_text(
-        text: str, labels: List[str]
-    ) -> tuple[str, float]:
-        prediction = AIChatBehaviorMixin._extract_prediction_from_model_text(
-            text, labels
-        )
-        return str(prediction.get("label") or ""), float(
-            prediction.get("confidence") or 0.0
-        )
+    _extract_label_from_model_text = staticmethod(extract_label_from_model_text)
 
-    @staticmethod
-    def _extract_prediction_from_model_text(
-        text: str,
-        labels: List[str],
-    ) -> Dict[str, Any]:
-        raw = str(text or "").strip()
-        labels = normalize_behavior_label_list(labels)
-        if not labels:
-            return {"label": "", "confidence": 0.0}
-
-        # Prefer structured JSON responses if present, including fenced blocks.
-        json_candidate = ""
-        if raw.startswith("{"):
-            json_candidate = raw
-        else:
-            fence_match = re.search(
-                r"```(?:json)?\s*(\{.*?\})\s*```",
-                raw,
-                flags=re.IGNORECASE | re.DOTALL,
-            )
-            if fence_match:
-                json_candidate = str(fence_match.group(1) or "").strip()
-            else:
-                brace_match = re.search(r"(\{.*\})", raw, flags=re.DOTALL)
-                if brace_match:
-                    json_candidate = str(brace_match.group(1) or "").strip()
-        if json_candidate:
-            try:
-                payload = json.loads(json_candidate)
-            except Exception:
-                payload = None
-            if isinstance(payload, dict):
-                label_val = str(
-                    payload.get("label")
-                    or payload.get("behavior")
-                    or payload.get("classification")
-                    or payload.get("prediction")
-                    or ""
-                ).strip()
-                conf_val = payload.get("confidence", 0.0)
-                try:
-                    conf = float(conf_val)
-                except Exception:
-                    conf = 0.0
-                description = str(payload.get("description") or "").strip()
-                if label_val:
-                    canonical_label = canonicalize_behavior_label(label_val, labels)
-                    if canonical_label == NO_BEHAVIOR_LABEL:
-                        parsed = {
-                            "label": "",
-                            "classification": NO_BEHAVIOR_LABEL,
-                            "confidence": max(0.0, min(1.0, conf)),
-                            "no_behavior": True,
-                            "model_label": label_val,
-                        }
-                        if description:
-                            parsed["description"] = description
-                        return parsed
-                    if canonical_label:
-                        parsed_sub_events = parse_aggression_sub_event_counts(
-                            payload.get("sub_events")
-                            or payload.get("subevents")
-                            or payload.get("aggression_sub_events")
-                        )
-                        if not parsed_sub_events:
-                            parsed_sub_events = (
-                                infer_aggression_sub_event_counts_from_text(
-                                    str(payload.get("description") or "")
-                                )
-                            )
-                        parsed: Dict[str, Any] = {
-                            "label": canonical_label,
-                            "classification": canonical_label,
-                            "confidence": max(0.0, min(1.0, conf)),
-                        }
-                        if description:
-                            parsed["description"] = description
-                        if parsed_sub_events:
-                            parsed["aggression_sub_events"] = parsed_sub_events
-                        return parsed
-                    parsed = {
-                        "label": "",
-                        "classification": "",
-                        "confidence": max(0.0, min(1.0, conf)),
-                        "unmatched_label": label_val,
-                        "unmatched_text": raw,
-                    }
-                    if description:
-                        parsed["description"] = description
-                    return parsed
-                no_behavior_text = " ".join(
-                    str(payload.get(key) or "").strip()
-                    for key in ("description", "reason", "evidence", "explanation")
-                    if str(payload.get(key) or "").strip()
-                )
-                if text_indicates_no_behavior(no_behavior_text):
-                    parsed = {
-                        "label": "",
-                        "classification": NO_BEHAVIOR_LABEL,
-                        "confidence": max(0.0, min(1.0, conf)),
-                        "no_behavior": True,
-                        "model_label": "",
-                    }
-                    if description:
-                        parsed["description"] = description
-                    return parsed
-
-        def _label_mentioned(candidate: str, source: str) -> bool:
-            normalized_candidate = re.sub(
-                r"[^a-z0-9]+", " ", str(candidate or "").lower()
-            ).strip()
-            normalized_source = re.sub(
-                r"[^a-z0-9]+", " ", str(source or "").lower()
-            ).strip()
-            if not normalized_candidate or not normalized_source:
-                return False
-            return bool(
-                re.search(
-                    rf"\b{re.escape(normalized_candidate)}\b",
-                    normalized_source,
-                )
-            )
-
-        explicit_label = ""
-        explicit_match = re.search(
-            r"(?:^|[\n\r])\s*"
-            r"(?:label|classification|behavior|behaviour|prediction)"
-            r"\s*(?::|=|is)\s*[\"'`]*(?P<label>[^\n\r,;\"'`{}]+)",
-            raw,
-            flags=re.IGNORECASE,
-        )
-        if explicit_match is not None:
-            explicit_label = str(explicit_match.group("label") or "").strip()
-        else:
-            terminal_match = re.search(
-                r"(?:^|[\n\r])\s*[\"'`]*(?P<label>[A-Za-z][A-Za-z0-9 _-]{1,80})"
-                r"[\"'`]*\s*$",
-                raw,
-                flags=re.IGNORECASE,
-            )
-            if terminal_match is not None:
-                explicit_label = str(terminal_match.group("label") or "").strip()
-
-        if explicit_label:
-            canonical_label = canonicalize_behavior_label(explicit_label, labels)
-            if canonical_label == NO_BEHAVIOR_LABEL:
-                return {
-                    "label": "",
-                    "classification": NO_BEHAVIOR_LABEL,
-                    "confidence": 0.6,
-                    "description": raw,
-                    "no_behavior": True,
-                    "model_label": explicit_label,
-                }
-            if canonical_label:
-                return {
-                    "label": canonical_label,
-                    "classification": canonical_label,
-                    "confidence": 0.6,
-                    "description": raw,
-                    "aggression_sub_events": infer_aggression_sub_event_counts_from_text(
-                        raw
-                    ),
-                }
-
-        mention_fallback_blockers = (
-            "allowed label",
-            "available label",
-            "defined behavior list",
-            "choose exactly",
-            "thinking process",
-            "previous response",
-        )
-        allow_short_mention_fallback = len(raw) <= 240 and not any(
-            token in raw.lower() for token in mention_fallback_blockers
-        )
-        for candidate in labels if allow_short_mention_fallback else []:
-            if _label_mentioned(candidate, raw):
-                return {
-                    "label": candidate,
-                    "classification": candidate,
-                    "confidence": 0.6,
-                    "description": raw,
-                    "aggression_sub_events": infer_aggression_sub_event_counts_from_text(
-                        raw
-                    ),
-                }
-        if is_no_behavior_label(raw):
-            return {
-                "label": "",
-                "classification": NO_BEHAVIOR_LABEL,
-                "confidence": 0.6,
-                "description": raw,
-                "no_behavior": True,
-                "model_label": raw,
-            }
-        return {
-            "label": "",
-            "confidence": 0.0,
-            "unmatched_text": raw,
-            "aggression_sub_events": infer_aggression_sub_event_counts_from_text(raw),
-        }
+    _extract_prediction_from_model_text = staticmethod(
+        extract_prediction_from_model_text
+    )
 
     @staticmethod
     def _uniform_segment_frame_indices(
@@ -567,14 +358,14 @@ class AIChatBehaviorMixin:
         rows = behavior_controller.export_rows(
             timestamp_fallback=lambda evt: estimator(evt.frame)
         )
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        with output_path.open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(
-                ["Trial time", "Recording time", "Subject", "Behavior", "Event"]
-            )
-            for row in rows:
-                writer.writerow(row)
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerow(
+            ["Trial time", "Recording time", "Subject", "Behavior", "Event"]
+        )
+        for row in rows:
+            writer.writerow(row)
+        atomic_write_text(output_path, buf.getvalue(), encoding="utf-8")
         return {"ok": True, "path": str(output_path), "rows": len(rows)}
 
     def _save_behavior_segment_labeling_log(
@@ -627,9 +418,11 @@ class AIChatBehaviorMixin:
                 "aggression_bout_summary": aggression_summary,
                 "generated_at": datetime.now().isoformat(),
             }
-            output_path.write_text(
-                json.dumps(payload, indent=2, ensure_ascii=False),
-                encoding="utf-8",
+            atomic_write_json(
+                output_path,
+                payload,
+                indent=2,
+                ensure_ascii=False,
             )
             return {
                 "ok": True,
@@ -747,6 +540,55 @@ class AIChatBehaviorMixin:
     def _clear_behavior_label_thread_refs(self) -> None:
         self._behavior_label_worker = None
         self._behavior_label_thread = None
+
+    def _set_behavior_progress_ui(
+        self,
+        *,
+        visible: bool,
+        percent: Optional[int] = None,
+        text: str = "",
+        stop_enabled: bool = True,
+    ) -> None:
+        bar_frame = getattr(self, "behavior_progress_widget", None)
+        if bar_frame is None:
+            return
+        try:
+            bar_frame.setVisible(bool(visible))
+            progress_bar = getattr(self, "behavior_progress_bar", None)
+            if progress_bar is not None and percent is not None:
+                if int(percent) < 0:
+                    progress_bar.setRange(0, 0)
+                else:
+                    if progress_bar.maximum() == 0:
+                        progress_bar.setRange(0, 100)
+                    progress_bar.setValue(max(0, min(100, int(percent))))
+            progress_label = getattr(self, "behavior_progress_label", None)
+            if progress_label is not None and text:
+                progress_label.setText(str(text))
+            stop_btn = getattr(self, "behavior_stop_button", None)
+            if stop_btn is not None:
+                stop_btn.setEnabled(bool(stop_enabled))
+        except RuntimeError:
+            pass
+
+    def _cancel_behavior_label_run(self) -> None:
+        """Cooperatively stop an active background behavior worker without blocking UI."""
+        worker = getattr(self, "_behavior_label_worker", None)
+        if worker is None:
+            self._set_behavior_progress_ui(visible=False)
+            return
+        try:
+            worker._stop()
+        except RuntimeError:
+            pass
+        self._set_behavior_progress_ui(
+            visible=True,
+            text="Stopping behavior analysis and saving progress…",
+            stop_enabled=False,
+        )
+        status_label = getattr(self, "status_label", None)
+        if status_label is not None:
+            status_label.setText("Stopping behavior analysis…")
 
     def _stop_behavior_label_worker(self, *, wait_ms: int = 3000) -> None:
         worker = getattr(self, "_behavior_label_worker", None)
@@ -1021,6 +863,8 @@ class AIChatBehaviorMixin:
         pct = max(0, min(100, int(progress_value)))
         processed = int(context.get("processed_segments") or 0)
         total = int(context.get("evaluated_segments") or 0)
+        msg = f"Behavior labeling… {pct}% ({processed}/{max(1, total)} segments)"
+        self._set_behavior_progress_ui(visible=True, percent=pct, text=msg)
         self.status_label.setText(
             f"Behavior labeling running in background… {pct}% ({processed}/{max(1, total)} segments)."
         )
@@ -1057,6 +901,11 @@ class AIChatBehaviorMixin:
                     f"Labeling behavior grid {active_index}/{max(1, total)} "
                     f"with {attempt}; {progress_value}% complete."
                 )
+            self._set_behavior_progress_ui(
+                visible=True,
+                percent=progress_value,
+                text=f"Segment {active_index}/{max(1, total)} ({status.replace('_', ' ')})",
+            )
             self.status_label.setText(message)
             self._set_bot_action_result(
                 "label_behavior_segments",
@@ -1192,6 +1041,7 @@ class AIChatBehaviorMixin:
 
     @QtCore.Slot(object)
     def _on_behavior_label_finished(self, result: object) -> None:
+        self._set_behavior_progress_ui(visible=False)
         context = dict(self._behavior_label_run_context or {})
         self._clear_behavior_label_run_context()
         if not context:
@@ -1219,11 +1069,29 @@ class AIChatBehaviorMixin:
 
         payload = dict(result or {})
         if bool(payload.get("cancelled")):
+            partial_predictions = list(context.get("predictions") or [])
+            partial_skipped = list(context.get("skipped_predictions") or [])
+            if partial_predictions or partial_skipped:
+                self._behavior_label_run_context = context
+                try:
+                    self._save_behavior_segment_progress(force_timestamps=True)
+                finally:
+                    self._behavior_label_run_context = {}
             self._set_bot_action_result(
                 "label_behavior_segments",
-                {"ok": False, "error": "Behavior labeling was cancelled."},
+                {
+                    "ok": False,
+                    "cancelled": True,
+                    "labeled_segments": len(partial_predictions),
+                    "skipped_segments": len(partial_skipped),
+                    "error": "Behavior labeling was cancelled.",
+                },
             )
-            self.status_label.setText("Behavior labeling cancelled.")
+            self.status_label.setText(
+                f"Behavior labeling cancelled (saved {len(partial_predictions)} labeled segment(s))."
+                if partial_predictions
+                else "Behavior labeling cancelled."
+            )
             return
         if bool(payload.get("rate_limited")):
             context["rate_limited"] = True
@@ -1602,6 +1470,45 @@ class AIChatBehaviorMixin:
                 logger.debug("Could not sync behavior model route.", exc_info=True)
 
         labels = list(values.get("behavior_labels") or [])
+        task_mode = str(values.get("task_mode") or "label").strip().lower()
+        if task_mode in {"describe_timeline", "describe_summary"}:
+            describe_mode = (
+                "timeline" if task_mode == "describe_timeline" else "summary"
+            )
+            self._start_behavior_describe_background(
+                video_path=str(values.get("video_path") or ""),
+                mode=describe_mode,
+                sample_count=int(values.get("sample_frames_per_segment") or 5),
+                step_seconds=max(
+                    1, int(round(float(values.get("segment_seconds") or 1.0)))
+                ),
+                llm_provider=provider,
+                llm_model=model,
+                subject_term=str(values.get("subject_term") or ""),
+                instance_count=int(values.get("instance_count") or 0),
+                video_description=str(values.get("video_description") or ""),
+                experiment_context=str(values.get("experiment_context") or ""),
+                behavior_definitions=str(values.get("behavior_definitions") or ""),
+                focus_points=str(values.get("focus_points") or ""),
+                overwrite_existing=bool(values.get("overwrite_existing", False)),
+            )
+            payload = {
+                "ok": True,
+                "opened": True,
+                "queued": True,
+                "task_mode": task_mode,
+                "mode": describe_mode,
+                "video_path": str(values.get("video_path") or ""),
+                "llm_provider": provider,
+                "llm_model": model,
+                "segment_seconds": float(values.get("segment_seconds") or 1.0),
+                "sample_frames_per_segment": int(
+                    values.get("sample_frames_per_segment") or 5
+                ),
+            }
+            self._set_bot_action_result("open_behavior_dialog", payload)
+            return
+
         self.bot_label_behavior_segments(
             video_path=str(values.get("video_path") or ""),
             behavior_labels_csv=", ".join(str(label) for label in labels),
@@ -1617,8 +1524,8 @@ class AIChatBehaviorMixin:
             llm_provider=provider,
             llm_model=model,
             video_description=str(values.get("video_description") or ""),
-            instance_count=0,
-            experiment_context="",
+            instance_count=int(values.get("instance_count") or 0),
+            experiment_context=str(values.get("experiment_context") or ""),
             behavior_definitions=str(values.get("behavior_definitions") or ""),
             focus_points=str(values.get("focus_points") or ""),
             subject_term=str(values.get("subject_term") or ""),
@@ -1637,6 +1544,244 @@ class AIChatBehaviorMixin:
             ),
         }
         self._set_bot_action_result("open_behavior_dialog", payload)
+
+    def _start_behavior_describe_background(
+        self,
+        *,
+        video_path: str,
+        mode: str = "summary",
+        sample_count: int = 5,
+        step_seconds: int = 1,
+        llm_provider: str = "",
+        llm_model: str = "",
+        subject_term: str = "",
+        instance_count: int = 0,
+        video_description: str = "",
+        experiment_context: str = "",
+        behavior_definitions: str = "",
+        focus_points: str = "",
+        overwrite_existing: bool = False,
+    ) -> None:
+        if (
+            self._behavior_label_thread is not None
+            and self._behavior_label_thread.isRunning()
+        ):
+            self.status_label.setText(
+                "A background behavior job is already running. Stop it or wait for completion."
+            )
+            return
+
+        from annolid.behavior.describe_timeline import describe_video_behavior_headless
+
+        def _worker_fn(stop_event=None, pred_worker=None):
+            def _on_progress(info: Dict[str, Any]) -> None:
+                if pred_worker is None:
+                    return
+                pct = info.get("percent")
+                if pct is not None:
+                    try:
+                        pred_worker.report_progress(int(pct))
+                    except Exception:
+                        pass
+                pred_worker.report_preview(dict(info))
+
+            return describe_video_behavior_headless(
+                video_path=video_path,
+                mode=mode,
+                sample_count=sample_count,
+                step_seconds=step_seconds,
+                subject_term=subject_term,
+                video_description=video_description,
+                instance_count=instance_count if instance_count > 0 else None,
+                experiment_context=experiment_context,
+                behavior_definitions=behavior_definitions,
+                focus_points=focus_points,
+                overwrite_existing=overwrite_existing,
+                provider=llm_provider,
+                model=llm_model,
+                settings=getattr(self, "llm_settings", None),
+                cancel_event=stop_event,
+                on_progress=_on_progress,
+            )
+
+        thread = QtCore.QThread()
+        worker = FlexibleWorker(_worker_fn)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
+        worker.progress_signal.connect(
+            self._on_behavior_describe_progress, QtCore.Qt.QueuedConnection
+        )
+        worker.preview_signal.connect(
+            self._on_behavior_describe_preview, QtCore.Qt.QueuedConnection
+        )
+        worker.finished_signal.connect(
+            self._on_behavior_describe_finished, QtCore.Qt.QueuedConnection
+        )
+        worker.finished_signal.connect(thread.quit, QtCore.Qt.QueuedConnection)
+        worker.finished_signal.connect(worker.deleteLater, QtCore.Qt.QueuedConnection)
+        thread.finished.connect(self._clear_behavior_label_thread_refs)
+        thread.finished.connect(thread.deleteLater)
+
+        self._behavior_label_worker = worker
+        self._behavior_label_thread = thread
+        self._set_behavior_progress_ui(
+            visible=True,
+            percent=0 if mode == "timeline" else -1,
+            text=f"Describing behavior ({mode})…",
+        )
+        self.status_label.setText(
+            f"Running behavior description ({mode}) in background…"
+        )
+        thread.start()
+
+    @QtCore.Slot(int)
+    def _on_behavior_describe_progress(self, progress: int) -> None:
+        pct = max(0, min(100, int(progress)))
+        self._set_behavior_progress_ui(visible=True, percent=pct)
+
+    @QtCore.Slot(object)
+    def _on_behavior_describe_preview(self, payload: object) -> None:
+        if not isinstance(payload, dict):
+            return
+        stage = str(payload.get("stage") or "").strip().lower()
+        processed = int(payload.get("processed_points") or 0)
+        total = int(payload.get("total_points") or 0)
+        pct_raw = payload.get("percent")
+        pct = max(0, min(100, int(pct_raw))) if pct_raw is not None else None
+        if stage == "decoding_frames":
+            self._set_behavior_progress_ui(
+                visible=True,
+                percent=pct,
+                text="Decoding sampled frames…",
+            )
+        elif stage == "model_request":
+            self._set_behavior_progress_ui(
+                visible=True,
+                percent=pct,
+                text="Describing sampled frames…",
+            )
+        elif stage == "starting" and total > 0:
+            self._set_behavior_progress_ui(
+                visible=True,
+                percent=pct,
+                text=f"Timeline {processed}/{total}…",
+            )
+        elif stage == "batch_complete" and total > 0:
+            latest = payload.get("latest_point")
+            ts = (
+                str(latest.get("timestamp") or "").strip()
+                if isinstance(latest, dict)
+                else ""
+            )
+            label_text = (
+                f"Timeline {processed}/{total} ({ts})"
+                if ts
+                else f"Timeline {processed}/{total}"
+            )
+            self._set_behavior_progress_ui(
+                visible=True,
+                percent=pct,
+                text=label_text,
+            )
+            if pct is not None:
+                self.status_label.setText(
+                    f"Described {processed}/{total} timeline point(s) ({pct}%)."
+                )
+
+    @QtCore.Slot(object)
+    def _on_behavior_describe_finished(self, result: object) -> None:
+        self._set_behavior_progress_ui(visible=False)
+        if isinstance(result, Exception):
+            self._set_bot_action_result(
+                "describe_video_behavior",
+                {"ok": False, "error": str(result)},
+            )
+            self.status_label.setText(f"Behavior description failed: {result}")
+            return
+        payload = dict(result or {})
+        self._set_bot_action_result("describe_video_behavior", payload)
+        if payload.get("cancelled"):
+            partial_points = list(payload.get("points") or [])
+            if payload.get("partial") and partial_points:
+                self.bot_apply_behavior_description_json(
+                    json.dumps({**payload, "final": False}, ensure_ascii=False)
+                )
+                self.status_label.setText(
+                    f"Behavior description cancelled (saved {len(partial_points)} point(s))."
+                )
+            else:
+                self.status_label.setText("Behavior description cancelled.")
+            return
+        if not payload.get("ok"):
+            self.status_label.setText(
+                f"Behavior description failed: {payload.get('error') or 'Unknown error'}"
+            )
+            return
+        self.bot_apply_behavior_description_json(
+            json.dumps({**payload, "final": True}, ensure_ascii=False)
+        )
+
+    @QtCore.Slot(str)
+    def bot_apply_behavior_description_json(self, payload_json: str = "") -> None:
+        """Apply a narrative or timeline behavior description payload to GUI widgets."""
+        try:
+            payload = json.loads(str(payload_json or "{}"))
+        except Exception as exc:
+            self._set_bot_action_result(
+                "apply_behavior_description",
+                {"ok": False, "error": f"Invalid JSON payload: {exc}"},
+            )
+            return
+        if not isinstance(payload, dict):
+            self._set_bot_action_result(
+                "apply_behavior_description",
+                {"ok": False, "error": "Invalid JSON payload type."},
+            )
+            return
+
+        host = self.host_window_widget or self.window()
+        mode = str(payload.get("mode") or "summary").strip().lower()
+        description = str(payload.get("description") or "").strip()
+        warning_text = str(payload.get("warning") or "").strip()
+        caption_widget = (
+            getattr(host, "caption_widget", None) if host is not None else None
+        )
+        behavior_widget = (
+            getattr(caption_widget, "behavior_widget", None)
+            if caption_widget is not None
+            else None
+        )
+
+        if mode == "timeline":
+            if behavior_widget is not None and hasattr(
+                behavior_widget, "merge_timeline_result"
+            ):
+                behavior_widget.merge_timeline_result(
+                    json.dumps(payload, ensure_ascii=False)
+                )
+            points = list(payload.get("points") or [])
+            if warning_text:
+                status_text = warning_text
+            elif points:
+                status_text = f"Behavior timeline complete ({len(points)} point(s))."
+            else:
+                status_text = "Behavior timeline complete."
+            self.status_label.setText(status_text)
+        else:
+            if (
+                caption_widget is not None
+                and description
+                and hasattr(caption_widget, "set_caption")
+            ):
+                try:
+                    caption_widget.set_caption(description, mark_dirty=True)
+                except TypeError:
+                    caption_widget.set_caption(description)
+            self.status_label.setText(warning_text or "Behavior description complete.")
+        self._set_bot_action_result(
+            "apply_behavior_description",
+            {"ok": True, "mode": mode},
+        )
 
     @QtCore.Slot(str, str, bool, str, int, float, int, int, str, bool, str, str, str)
     def bot_label_behavior_segments(
@@ -1706,18 +1851,21 @@ class AIChatBehaviorMixin:
             if not resolved_video_path:
                 raise RuntimeError("No video is loaded.")
 
-            import cv2  # type: ignore
+            total_frames = int(getattr(host, "num_frames", 0) or 0)
+            fps = float(getattr(host, "fps", 0.0) or 0.0)
+            if total_frames <= 0 or fps <= 0.0:
+                import cv2  # type: ignore
 
-            cap = cv2.VideoCapture(str(resolved_video_path))
-            try:
-                total_frames = int(getattr(host, "num_frames", 0) or 0)
-                fps = float(getattr(host, "fps", 0.0) or 0.0)
-                if total_frames <= 0 and cap.isOpened():
-                    total_frames = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
-                if fps <= 0.0 and cap.isOpened():
-                    fps = max(0.0, float(cap.get(cv2.CAP_PROP_FPS) or 0.0))
-            finally:
-                cap.release()
+                cap = cv2.VideoCapture(str(resolved_video_path))
+                try:
+                    if total_frames <= 0 and cap.isOpened():
+                        total_frames = max(
+                            0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                        )
+                    if fps <= 0.0 and cap.isOpened():
+                        fps = max(0.0, float(cap.get(cv2.CAP_PROP_FPS) or 0.0))
+                finally:
+                    cap.release()
 
             explicit_labels = self._normalize_behavior_labels(
                 [
@@ -2015,6 +2163,17 @@ class AIChatBehaviorMixin:
 
             self._behavior_label_worker = worker
             self._behavior_label_thread = thread
+            self._set_behavior_progress_ui(
+                visible=True,
+                percent=int(
+                    (
+                        (len(resumed_predictions) + len(resumed_skipped_predictions))
+                        * 100
+                    )
+                    / max(1, evaluated_segments)
+                ),
+                text=f"Labeling {len(intervals)} segment(s)…",
+            )
             thread.start()
         except Exception as exc:
             self._set_bot_action_result(

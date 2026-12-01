@@ -101,9 +101,25 @@ What Annolid writes:
 Prompting behavior used by Annolid Bot labeling:
 
 - The model is instructed to act as an animal behavior observer.
-- It must describe only observable mouse posture/motion facts (2–4 concise sentences).
-- It must classify each segment to exactly one label from your defined behavior list.
-- Output is constrained to strict JSON (`label`, `confidence`, `description`) before Annolid writes timeline/log outputs.
+- It must describe only observable posture/motion facts for the active subject (`animal`, `mouse`, `fly`, `zebrafish`, etc.) in 2–4 concise sentences.
+- It must classify each segment to exactly one label from your defined behavior list (or `no_behavior` when none is visible).
+- Output is constrained to strict JSON (`label`, `confidence`, `description`) before Annolid writes timeline/log outputs atomically.
+
+## Agent-Assisted Open-Ended Behavior Description
+
+You can also ask **Annolid Bot** to describe observable behavior without restricting output to a fixed label list (or pick a Describe mode in `/behavior`):
+
+```text
+Describe mouse behavior in /path/to/video.mp4 from 00:00:05 to 00:00:15
+```
+
+Or generate a per-step timestamped timeline:
+
+```text
+Describe behavior timeline in /path/to/video.mp4 every 2s
+```
+
+While background behavior labeling or description runs in **Annolid Bot**, an inline progress bar and **Stop** button let you monitor progress or cancel cleanly while saving completed intervals.
 
 ## Prompt Cookbook (Copy/Paste)
 

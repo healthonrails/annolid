@@ -10,6 +10,7 @@ import textwrap
 
 from annolid.behavior.labeling_skill import behavior_labeling_prompt_guidance
 from annolid.behavior.labels import normalize_behavior_label_list
+from annolid.utils.atomic_io import atomic_write_text
 
 _PROMPT_DIR = Path.home() / ".annolid"
 _PROMPT_FILE = _PROMPT_DIR / "behavior_prompt_template.txt"
@@ -72,8 +73,7 @@ def load_user_behavior_prompt_template() -> Optional[str]:
 
 def save_user_behavior_prompt_template(text: str) -> None:
     path = _prompt_file_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text.strip() + "\n", encoding="utf-8")
+    atomic_write_text(path, text.strip() + "\n", encoding="utf-8")
 
 
 def reset_user_behavior_prompt_template() -> None:
@@ -145,12 +145,62 @@ def build_mouse_behavior_json_prompt(
     return prompt
 
 
+def format_behavior_context_block(
+    *,
+    video_description: Optional[str] = None,
+    instance_count: Optional[int] = None,
+    experiment_context: Optional[str] = None,
+    behavior_definitions: Optional[str] = None,
+    focus_points: Optional[str] = None,
+    include_guidance_footer: bool = True,
+) -> str:
+    """Format optional structured observation context shared across behavior prompts."""
+    lines: List[str] = []
+    video_desc = str(video_description or "").strip()
+    if video_desc:
+        lines.append(f"Video context: {video_desc}")
+    if instance_count is not None:
+        try:
+            count = int(instance_count)
+        except Exception:
+            count = 0
+        if count > 0:
+            lines.append(
+                f"Track {count} instance(s) and keep individuals distinct when possible."
+            )
+    exp_ctx = str(experiment_context or "").strip()
+    if exp_ctx:
+        lines.append(f"Experiment context: {exp_ctx}")
+    beh_defs = str(behavior_definitions or "").strip()
+    if beh_defs:
+        lines.append("Behavior definitions to apply:")
+        lines.append(beh_defs)
+    focus = str(focus_points or "").strip()
+    if focus:
+        lines.append(f"Focus specifically on: {focus}")
+    if not lines:
+        return ""
+    if include_guidance_footer:
+        lines.extend(
+            [
+                "When possible, identify initiator/responder and transitions between behaviors.",
+                "If an observation is uncertain due to occlusion or blur, state that uncertainty explicitly.",
+            ]
+        )
+    return "\n".join(lines)
+
+
 def build_behavior_narrative_prompt(
     *,
     segment_label: Optional[str] = None,
     multi_view: bool = False,
     include_roi_notes: bool = False,
     subject_term: str = "animal",
+    video_description: Optional[str] = None,
+    instance_count: Optional[int] = None,
+    experiment_context: Optional[str] = None,
+    behavior_definitions: Optional[str] = None,
+    focus_points: Optional[str] = None,
 ) -> str:
     """
     Prompt for a prose-style behavior description saved as caption text.
@@ -188,7 +238,47 @@ def build_behavior_narrative_prompt(
         rendered = template.format_map(context)
     except KeyError:
         rendered = template
-    return "\n".join(line for line in rendered.splitlines() if line.strip())
+    prompt_lines = [line for line in rendered.splitlines() if line.strip()]
+    context_block = format_behavior_context_block(
+        video_description=video_description,
+        instance_count=instance_count,
+        experiment_context=experiment_context,
+        behavior_definitions=behavior_definitions,
+        focus_points=focus_points,
+    )
+    if context_block:
+        prompt_lines.append(context_block)
+    return "\n".join(prompt_lines)
+
+
+def build_behavior_timeline_batch_prompt(
+    timestamps: Sequence[str],
+    *,
+    base_prompt: Optional[str] = None,
+    subject_term: str = "animal",
+) -> str:
+    """Build a batch prompt asking for one observable line per sampled timestamp."""
+    subject = _normalize_subject_term(subject_term)
+    guidance = str(base_prompt or "").strip()
+    if not guidance:
+        guidance = build_behavior_narrative_prompt(
+            segment_label=None,
+            subject_term=subject,
+        )
+    lines = [
+        "You are an animal behavior observer.",
+        "You will receive images sampled from a video at specific timestamps, in the same order as the list below.",
+        f"For each timestamp, write EXACTLY one line describing only observable {subject} behavior at that moment.",
+        "Output format: HH:MM:SS: <description>",
+        "Do not add headings, numbering, markdown, or blank lines.",
+        "",
+        "Timestamps (in order):",
+        *[f"- {ts}" for ts in timestamps],
+        "",
+        "Guidance to follow for each line:",
+        guidance,
+    ]
+    return "\n".join(line for line in lines if line)
 
 
 def build_behavior_classification_prompt(
@@ -244,33 +334,15 @@ def build_behavior_classification_prompt(
         rendered = template
     prompt_lines = [line for line in rendered.splitlines() if line.strip()]
 
-    extra_lines: List[str] = []
-    if str(video_description or "").strip():
-        extra_lines.append(f"Video context: {str(video_description).strip()}")
-    if instance_count is not None:
-        try:
-            count = int(instance_count)
-        except Exception:
-            count = 0
-        if count > 0:
-            extra_lines.append(
-                f"Track {count} instance(s) and keep identities distinct when possible."
-            )
-    if str(experiment_context or "").strip():
-        extra_lines.append(f"Experiment context: {str(experiment_context).strip()}")
-    if str(behavior_definitions or "").strip():
-        extra_lines.append("Behavior definitions to apply:")
-        extra_lines.append(str(behavior_definitions).strip())
-    if str(focus_points or "").strip():
-        extra_lines.append(f"Focus specifically on: {str(focus_points).strip()}")
-    if extra_lines:
-        extra_lines.extend(
-            [
-                "When possible, identify initiator/responder and behavior transitions.",
-                "If uncertain due to occlusion or blur, state that uncertainty.",
-            ]
-        )
-        prompt_lines.extend(extra_lines)
+    context_block = format_behavior_context_block(
+        video_description=video_description,
+        instance_count=instance_count,
+        experiment_context=experiment_context,
+        behavior_definitions=behavior_definitions,
+        focus_points=focus_points,
+    )
+    if context_block:
+        prompt_lines.extend(context_block.splitlines())
     skill_guidance = behavior_labeling_prompt_guidance()
     if skill_guidance:
         prompt_lines.extend(["Behavior labeling skill rules:", skill_guidance])
