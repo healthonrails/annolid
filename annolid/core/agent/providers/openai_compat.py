@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
 from annolid.utils.llm_provider_catalog import is_loopback_base_url
-from annolid.utils.llm_settings import LLMConfig
+from annolid.utils.llm_settings import LLMConfig, normalize_reasoning_effort
 from annolid.utils.logger import logger
 
 from .base import (
@@ -146,6 +146,7 @@ class OpenAICompatResolved:
     model: str
     api_key: str
     base_url: str
+    reasoning_effort: str = ""
 
 
 def resolve_openai_compat(config: LLMConfig) -> OpenAICompatResolved:
@@ -154,6 +155,7 @@ def resolve_openai_compat(config: LLMConfig) -> OpenAICompatResolved:
     params = dict(config.params or {})
     api_key = str(params.get("api_key") or "").strip()
     base_url = str(params.get("base_url") or params.get("host") or "").strip()
+    reasoning_effort = normalize_reasoning_effort(params.get("reasoning_effort"))
 
     gateway = find_gateway(
         provider_name=provider_name,
@@ -178,6 +180,7 @@ def resolve_openai_compat(config: LLMConfig) -> OpenAICompatResolved:
                 model=model,
                 api_key=resolved_key,
                 base_url=base_url,
+                reasoning_effort=reasoning_effort,
             )
         else:
             raise ValueError(
@@ -227,6 +230,7 @@ def resolve_openai_compat(config: LLMConfig) -> OpenAICompatResolved:
         model=model,
         api_key=api_key,
         base_url=base_url,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -325,6 +329,12 @@ class OpenAICompatProvider(LLMProvider):
             }
             if temperature is not None:
                 payload["temperature"] = float(temperature)
+            if self._resolved.reasoning_effort and self._resolved.provider not in {
+                "ollama",
+                "vllm",
+                "lmstudio",
+            }:
+                payload["reasoning_effort"] = self._resolved.reasoning_effort
             if timeout_seconds is not None:
                 payload["timeout"] = float(timeout_seconds)
 

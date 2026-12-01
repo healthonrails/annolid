@@ -9,7 +9,16 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional
 
 from annolid.core.agent.providers import resolve_openai_compat
-from annolid.utils.llm_settings import resolve_llm_config
+from annolid.core.agent.providers.antigravity_cli_provider import (
+    resolve_antigravity_cli,
+    run_antigravity_cli_prompt,
+)
+from annolid.utils.llm_settings import (
+    load_llm_settings,
+    normalize_reasoning_effort,
+    provider_kind,
+    resolve_llm_config,
+)
 
 from ..base import ModelCapabilities, ModelRequest, ModelResponse, RuntimeModel
 
@@ -117,6 +126,7 @@ class _OpenAICompatConfig:
     model: str
     api_key: str
     base_url: str
+    reasoning_effort: str = ""
 
 
 class LLMChatAdapter(RuntimeModel):
@@ -128,6 +138,7 @@ class LLMChatAdapter(RuntimeModel):
         profile: Optional[str] = None,
         provider: Optional[str] = None,
         model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
         persist: bool = False,
         use_annolid_bot_system: bool = True,
         workspace: Optional[str] = None,
@@ -136,6 +147,7 @@ class LLMChatAdapter(RuntimeModel):
         self._profile = profile
         self._provider_override = provider
         self._model_override = model
+        self._reasoning_effort_override = normalize_reasoning_effort(reasoning_effort)
         self._persist = bool(persist)
         self._use_annolid_bot_system = bool(use_annolid_bot_system)
         self._workspace_override = str(workspace or "").strip() or None
@@ -169,7 +181,26 @@ class LLMChatAdapter(RuntimeModel):
             provider=self._provider_override,
             model=self._model_override,
             persist=self._persist,
+            reasoning_effort=self._reasoning_effort_override or None,
         )
+        resolved_kind = provider_kind(load_llm_settings(), cfg.provider)
+        if cfg.provider == "antigravity_cli" or resolved_kind == "antigravity_cli":
+            agy_resolved = resolve_antigravity_cli(cfg)
+            resolved = _OpenAICompatConfig(
+                provider=cfg.provider,
+                model=agy_resolved.model,
+                api_key="",
+                base_url=agy_resolved.cli_path,
+                reasoning_effort=agy_resolved.reasoning_effort
+                or normalize_reasoning_effort(cfg.params.get("reasoning_effort")),
+            )
+            self._config = resolved
+            if self._client_factory is not None:
+                self._client = self._client_factory(resolved)
+            else:
+                self._client = agy_resolved
+            return
+
         resolved_cfg = resolve_openai_compat(cfg)
 
         resolved = _OpenAICompatConfig(
@@ -177,6 +208,7 @@ class LLMChatAdapter(RuntimeModel):
             model=resolved_cfg.model,
             api_key=resolved_cfg.api_key,
             base_url=resolved_cfg.base_url,
+            reasoning_effort=resolved_cfg.reasoning_effort,
         )
         self._config = resolved
 
@@ -249,12 +281,85 @@ class LLMChatAdapter(RuntimeModel):
         }
         if max_tokens_value is not None:
             kwargs["max_tokens"] = max_tokens_value
+        effort = normalize_reasoning_effort(
+            request.params.get("reasoning_effort") or self._config.reasoning_effort
+        )
+        if effort and self._config.provider not in {"ollama", "vllm", "lmstudio"}:
+            kwargs["reasoning_effort"] = effort
+            if effort in {"high", "xhigh"} and (
+                max_tokens_value is None or max_tokens_value < 4096
+            ):
+                kwargs["max_tokens"] = 4096
         response_format = request.params.get("response_format")
         if isinstance(response_format, Mapping):
             kwargs["response_format"] = dict(response_format)
         extra_body = request.params.get("extra_body")
         if isinstance(extra_body, Mapping):
             kwargs["extra_body"] = dict(extra_body)
+
+        if self._config.provider == "antigravity_cli" and self._client_factory is None:
+            image_paths = (
+                [str(Path(request.image_path).expanduser().resolve())]
+                if request.image_path
+                and Path(request.image_path).expanduser().is_file()
+                else []
+            )
+            prompt_sections = []
+            for msg in messages:
+                role = str(msg.get("role") or "user").strip().lower()
+                text_val = _content_to_text(msg.get("content")) or ""
+                if not text_val.strip():
+                    continue
+                if role == "system":
+                    prompt_sections.append(f"System instructions:\n{text_val.strip()}")
+                else:
+                    prompt_sections.append(text_val.strip())
+            if image_paths:
+                img_block = "\n".join(f"- {p}" for p in image_paths)
+                prompt_sections.insert(
+                    1
+                    if prompt_sections and prompt_sections[0].startswith("System")
+                    else 0,
+                    "Attached image file(s) — inspect with `read_file` before answering:\n"
+                    f"{img_block}",
+                )
+            agy_schema = request.params.get("json_schema")
+            agy_timeout = float(request.params.get("timeout_seconds") or 240.0)
+            agy_workdir = (
+                self._workspace_override
+                or getattr(self._client, "workdir", "")
+                or str(Path.cwd())
+            )
+            agy_res = run_antigravity_cli_prompt(
+                prompt="\n\n".join(prompt_sections),
+                model=self._config.model,
+                reasoning_effort=effort,
+                cli_path=getattr(self._client, "cli_path", "")
+                or self._config.base_url
+                or "agy",
+                workdir=agy_workdir,
+                image_paths=image_paths,
+                json_schema=agy_schema
+                if isinstance(agy_schema, (Mapping, str))
+                else None,
+                timeout_seconds=agy_timeout,
+            )
+            text = str(agy_res.get("text") or "")
+            return ModelResponse(
+                task=request.task,
+                output={"text": text},
+                text=text,
+                raw=agy_res.get("raw") or agy_res,
+                meta={
+                    "provider": self._config.provider,
+                    "model": str(agy_res.get("model") or self._config.model),
+                    "finish_reason": "stop",
+                    "empty_text": not bool(text.strip()),
+                    "transport": "antigravity_cli",
+                    "usage": dict(agy_res.get("usage") or {}),
+                    "duration_seconds": float(agy_res.get("duration_seconds") or 0.0),
+                },
+            )
 
         if self._config.provider == "ollama" and self._client_factory is None:
             result = self._create_native_ollama_chat(

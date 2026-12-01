@@ -44,11 +44,26 @@ class BehaviorLabelEmptyResponseError(RuntimeError):
     """Raised when a provider repeatedly returns empty behavior-label text."""
 
 
-def behavior_label_model_controls(provider: str, model: str) -> Dict[str, Any]:
+def behavior_label_model_controls(
+    provider: str,
+    model: str,
+    *,
+    reasoning_effort: str = "",
+) -> Dict[str, Any]:
+    from annolid.utils.llm_settings import normalize_reasoning_effort
+
     provider_text = str(provider or "").strip().lower()
     controls: Dict[str, Any] = {"max_tokens": 512}
     if provider_text in {"ollama", "local"}:
         controls["extra_body"] = {"think": False}
+        return controls
+    effort = normalize_reasoning_effort(reasoning_effort)
+    if effort:
+        controls["reasoning_effort"] = effort
+        if effort in {"high", "xhigh"}:
+            controls["max_tokens"] = 4096
+        elif effort == "medium":
+            controls["max_tokens"] = 2048
     return controls
 
 
@@ -225,8 +240,11 @@ def behavior_label_attempt_plan(
     provider: str,
     model: str,
     routed_to_caption_profile: bool,
+    reasoning_effort: str = "",
 ) -> List[Dict[str, Any]]:
-    controls = behavior_label_model_controls(provider, model)
+    controls = behavior_label_model_controls(
+        provider, model, reasoning_effort=reasoning_effort
+    )
     if routed_to_caption_profile:
         return [
             {
@@ -413,7 +431,9 @@ def behavior_label_retry_prompt(prompt: str, labels: List[str]) -> str:
     )
 
 
-def behavior_grid_system_prompt(labels: List[str]) -> str:
+def behavior_grid_system_prompt(
+    labels: List[str], *, allow_reasoning: bool = False
+) -> str:
     labels_text = ", ".join(allowed_behavior_labels(labels))
     lines = [
         "You are Annolid Bot.",
@@ -422,8 +442,13 @@ def behavior_grid_system_prompt(labels: List[str]) -> str:
         f"Allowed labels: {labels_text}",
         "Classification must be exactly one allowed label.",
         "Always include a short behavior description.",
-        "Do not spend tokens on hidden reasoning; answer with the JSON object only.",
     ]
+    if allow_reasoning:
+        lines.append("Return the final answer as a single JSON object only.")
+    else:
+        lines.append(
+            "Do not spend tokens on hidden reasoning; answer with the JSON object only."
+        )
     skill_guidance = behavior_labeling_prompt_guidance()
     if skill_guidance:
         lines.extend(["Behavior labeling skill rules:", skill_guidance])
@@ -505,6 +530,7 @@ def run_behavior_segment_vlm_worker(
     fps: float,
     prediction_parser: Callable[[str, List[str]], Dict[str, Any]],
     sleep_func: Callable[[object, float], bool] = sleep_with_stop,
+    llm_reasoning_effort: str = "",
     video_description: str = "",
     instance_count: Optional[int] = None,
     experiment_context: str = "",
@@ -590,9 +616,21 @@ def run_behavior_segment_vlm_worker(
                     profile=requested_profile or None,
                     provider=requested_provider or None,
                     model=requested_model or None,
+                    reasoning_effort=str(llm_reasoning_effort or "").strip() or None,
                     persist=False,
                 )
             )
+        from annolid.utils.llm_settings import normalize_reasoning_effort
+
+        effective_reasoning_effort = normalize_reasoning_effort(llm_reasoning_effort)
+        if not effective_reasoning_effort and not route_to_caption_profile:
+            try:
+                adapter.load()
+                effective_reasoning_effort = normalize_reasoning_effort(
+                    getattr(getattr(adapter, "_config", None), "reasoning_effort", "")
+                )
+            except Exception:
+                effective_reasoning_effort = ""
         caption_rescue_adapter: Optional[LLMChatAdapter] = None
         total = max(1, len(intervals))
         for idx, item in enumerate(intervals, start=1):
@@ -669,7 +707,11 @@ def run_behavior_segment_vlm_worker(
                     focus_points=focus_points,
                 )
                 retry_prompt = behavior_label_retry_prompt(prompt, labels)
-                system_prompt = behavior_grid_system_prompt(labels)
+                system_prompt = behavior_grid_system_prompt(
+                    labels,
+                    allow_reasoning=effective_reasoning_effort
+                    in {"medium", "high", "xhigh"},
+                )
                 attempts = behavior_label_attempt_plan(
                     prompt=prompt,
                     retry_prompt=retry_prompt,
@@ -677,6 +719,7 @@ def run_behavior_segment_vlm_worker(
                     provider=primary_provider,
                     model=primary_model,
                     routed_to_caption_profile=route_to_caption_profile,
+                    reasoning_effort=effective_reasoning_effort,
                 )
 
                 def _predict_with_rate_limit(

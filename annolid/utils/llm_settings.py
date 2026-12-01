@@ -36,7 +36,52 @@ _SECRET_KEY_MARKERS = ("api_key", "token", "secret", "password", "access_key")
 _SAFE_METADATA_KEYS = {"api_key_env"}
 OPENAI_CODEX_DEFAULT_MODEL = "openai-codex/gpt-5.4"
 CODEX_CLI_DEFAULT_MODEL = "codex-cli/gpt-5.1-codex"
+ANTIGRAVITY_CLI_DEFAULT_MODEL = "gemini-4-neon-xhigh"
+DEFAULT_GEMINI_OPENAI_BASE_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/openai/"
+)
 _OPENAI_CODEX_DEFAULT_TRANSPORT = "auto"
+
+SUPPORTED_REASONING_EFFORTS: Tuple[str, ...] = (
+    "",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+)
+
+_REASONING_EFFORT_ALIASES: Dict[str, str] = {
+    "": "",
+    "default": "",
+    "auto": "",
+    "none": "none",
+    "off": "none",
+    "minimal": "minimal",
+    "min": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "med": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "x-high": "xhigh",
+    "x_high": "xhigh",
+    "extra high": "xhigh",
+    "extra_high": "xhigh",
+    "extra-high": "xhigh",
+    "extrahigh": "xhigh",
+}
+
+
+def normalize_reasoning_effort(value: Any) -> str:
+    """Normalize a reasoning/thinking effort label to a canonical API string."""
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return ""
+    compact = " ".join(raw.split())
+    return _REASONING_EFFORT_ALIASES.get(compact, "")
+
 
 _DEFAULT_MODEL_FALLBACKS: Dict[str, str] = {
     "ollama": "qwen3-vl",  # prefer a tool-friendly local VLM
@@ -44,6 +89,7 @@ _DEFAULT_MODEL_FALLBACKS: Dict[str, str] = {
     "anthropic": "claude-sonnet-4-5",
     "openai_codex": OPENAI_CODEX_DEFAULT_MODEL,
     "codex_cli": CODEX_CLI_DEFAULT_MODEL,
+    "antigravity_cli": ANTIGRAVITY_CLI_DEFAULT_MODEL,
     "openrouter": "openai/gpt-4o-mini",
     "gemini": "gemini-1.5-flash",
 }
@@ -56,6 +102,7 @@ _VALID_PROVIDER_KINDS = frozenset(
         "gemini",
         "openai_codex",
         "codex_cli",
+        "antigravity_cli",
     }
 )
 
@@ -106,6 +153,15 @@ _DEFAULT_PROVIDER_DEFINITIONS: Dict[str, Dict[str, Any]] = {
             "Type model name (e.g. codex-cli/gpt-5.1-codex) and press Add"
         ),
     },
+    "antigravity_cli": {
+        "label": "Antigravity CLI (agy)",
+        "kind": "antigravity_cli",
+        "env_keys": [],
+        "api_key_env": [],
+        "model_placeholder": (
+            "Type model slug (e.g. gemini-4-neon-xhigh, gemini-4-neon-high) and press Add"
+        ),
+    },
     "openrouter": {
         "label": "OpenRouter",
         "kind": "openai_compat",
@@ -122,7 +178,9 @@ _DEFAULT_PROVIDER_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "kind": "gemini",
         "env_keys": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         "api_key_env": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-        "model_placeholder": "Type model name (e.g. gemini-1.5-flash) and press Add",
+        "base_url_default": DEFAULT_GEMINI_OPENAI_BASE_URL,
+        "base_url_env": "GEMINI_BASE_URL",
+        "model_placeholder": "Type model name (e.g. gemini-4-neon, gemini-flash-latest) and press Add",
     },
 }
 
@@ -165,6 +223,17 @@ def _build_default_settings() -> Dict[str, Any]:
         "codex_cli": {
             "preferred_models": [
                 CODEX_CLI_DEFAULT_MODEL,
+            ],
+        },
+        "antigravity_cli": {
+            "cli_path": "agy",
+            "reasoning_effort": "xhigh",
+            "preferred_models": [
+                ANTIGRAVITY_CLI_DEFAULT_MODEL,
+                "gemini-4-neon-high",
+                "gemini-4-neon-medium",
+                "gemini-4-hydrogen-xhigh",
+                "gemini-4-carbon-high",
             ],
         },
         "openrouter": {
@@ -318,12 +387,16 @@ def _normalize_provider_definitions(
                 str(k).strip() for k in api_key_env if str(k).strip()
             ]
             if (
-                kind not in {"ollama", "openai_codex", "codex_cli"}
+                kind not in {"ollama", "openai_codex", "codex_cli", "antigravity_cli"}
                 and not base["api_key_env"]
             ):
                 base["api_key_env"] = list(base["env_keys"])
             base["base_url_default"] = str(base.get("base_url_default") or "").strip()
             base["base_url_env"] = str(base.get("base_url_env") or "").strip()
+            if kind == "gemini" and not base["base_url_default"]:
+                base["base_url_default"] = DEFAULT_GEMINI_OPENAI_BASE_URL
+            if kind == "gemini" and not base["base_url_env"]:
+                base["base_url_env"] = "GEMINI_BASE_URL"
             if kind == "openai_codex":
                 base["transport_default"] = _normalize_openai_codex_transport(
                     base.get("transport_default"),
@@ -466,6 +539,8 @@ def _normalize_resolved_model(provider: str, model: Any) -> str:
         return raw
     if provider_name == "codex_cli":
         return raw or CODEX_CLI_DEFAULT_MODEL
+    if provider_name == "antigravity_cli":
+        return raw or ANTIGRAVITY_CLI_DEFAULT_MODEL
     return raw
 
 
@@ -542,9 +617,12 @@ def _inject_env_defaults(
         openrouter_key = str(os.getenv("OPENROUTER_API_KEY") or "").strip()
         if openrouter_key:
             params["api_key"] = openrouter_key
-    if p_kind in {"openai_compat", "openai_codex", "anthropic"} and not params.get(
-        "base_url"
-    ):
+    if p_kind in {
+        "openai_compat",
+        "openai_codex",
+        "anthropic",
+        "gemini",
+    } and not params.get("base_url"):
         env_base_url = str(spec.get("base_url_env") or "").strip()
         if env_base_url:
             value = str(os.getenv(env_base_url) or "").strip()
@@ -554,6 +632,8 @@ def _inject_env_defaults(
             default_base = str(spec.get("base_url_default") or "").strip()
             if default_base:
                 params["base_url"] = default_base
+            elif p_kind == "gemini":
+                params["base_url"] = DEFAULT_GEMINI_OPENAI_BASE_URL
     if p_kind == "openai_codex":
         params["transport"] = _normalize_openai_codex_transport(
             params.get("transport"),
@@ -919,6 +999,7 @@ def resolve_llm_config(
     provider: Optional[str] = None,
     model: Optional[str] = None,
     persist: bool = True,
+    reasoning_effort: Optional[str] = None,
 ) -> LLMConfig:
     """
     Resolve the effective LLM configuration for a given profile/provider/model triple.
@@ -932,6 +1013,7 @@ def resolve_llm_config(
     settings = load_llm_settings()
     profiles = settings.get("profiles", {})
     profile_settings = profiles.get(profile or "", {})
+    agent_defaults = dict(settings.get("agent") or {})
 
     resolved_provider = (
         provider
@@ -942,6 +1024,22 @@ def resolve_llm_config(
 
     provider_block = _provider_block(settings, resolved_provider)
     provider_block = _inject_env_defaults(settings, resolved_provider, provider_block)
+
+    resolved_effort = ""
+    for candidate in (
+        reasoning_effort,
+        profile_settings.get("reasoning_effort"),
+        provider_block.get("reasoning_effort"),
+        agent_defaults.get("reasoning_effort"),
+    ):
+        normalized = normalize_reasoning_effort(candidate)
+        if normalized:
+            resolved_effort = normalized
+            break
+    if resolved_effort:
+        provider_block["reasoning_effort"] = resolved_effort
+    else:
+        provider_block.pop("reasoning_effort", None)
 
     last_models = settings.get("last_models", {})
     resolved_model = (
@@ -1143,10 +1241,13 @@ def fetch_available_models(provider: str) -> List[str]:
 
 
 __all__ = [
+    "ANTIGRAVITY_CLI_DEFAULT_MODEL",
     "AgentRuntimeConfig",
     "CODEX_CLI_DEFAULT_MODEL",
+    "DEFAULT_GEMINI_OPENAI_BASE_URL",
     "LLMConfig",
     "OPENAI_CODEX_DEFAULT_MODEL",
+    "SUPPORTED_REASONING_EFFORTS",
     "clear_session_env_vars",
     "default_settings",
     "detect_openai_codex_auth_state",
@@ -1161,6 +1262,7 @@ __all__ = [
     "load_global_env_vars",
     "load_llm_settings",
     "mark_session_env_var_active",
+    "normalize_reasoning_effort",
     "persist_global_env_vars",
     "provider_definitions",
     "provider_kind",

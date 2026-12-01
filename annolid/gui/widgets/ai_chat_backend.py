@@ -1012,9 +1012,14 @@ class StreamingChatTask(
         provider_kind_name = resolve_chat_provider_kind(
             settings=self.settings, provider=self.provider
         )
-        if provider_kind_name == "codex_cli":
-            self._emit_progress("Using Codex CLI runtime")
-            # Run off the active event loop so run_codex_cli_chat() can safely
+        if provider_kind_name in {"codex_cli", "antigravity_cli"}:
+            runtime_label = (
+                "Antigravity CLI runtime"
+                if provider_kind_name == "antigravity_cli"
+                else "Codex CLI runtime"
+            )
+            self._emit_progress(f"Using {runtime_label}")
+            # Run off the active event loop so CLI chat helpers can safely
             # invoke asyncio.run() without hitting a nested-loop RuntimeError.
             await asyncio.to_thread(
                 self._run_openai,
@@ -2753,6 +2758,7 @@ class StreamingChatTask(
                         "openai_compat",
                         "openai_codex",
                         "codex_cli",
+                        "antigravity_cli",
                         "anthropic",
                     }:
                         _user_prompt, raw = self._run_sync_call_loop_safe(
@@ -4022,7 +4028,13 @@ class StreamingChatTask(
                 return text
             raise RuntimeError("Model returned empty tutorial content.")
 
-        if kind in {"openai_compat", "openai_codex", "codex_cli", "anthropic"}:
+        if kind in {
+            "openai_compat",
+            "openai_codex",
+            "codex_cli",
+            "antigravity_cli",
+            "anthropic",
+        }:
             _user_prompt, text = await asyncio.to_thread(
                 run_chat_openai,
                 prompt=f"{system_prompt}\n\n{user_prompt}",

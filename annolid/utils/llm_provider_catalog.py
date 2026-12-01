@@ -7,8 +7,47 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
+
+DEFAULT_ANTIGRAVITY_CLI = "agy"
+_ANTIGRAVITY_CLI_SEARCH_DIRS: Tuple[str, ...] = (
+    "~/.local/bin",
+    "~/.gemini/antigravity/bin",
+    "~/.antigravity/antigravity/bin",
+    "~/Library/Application Support/Antigravity/bin",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+)
+
+
+def resolve_antigravity_cli_executable(
+    cli_path: str = DEFAULT_ANTIGRAVITY_CLI,
+) -> Optional[str]:
+    """Locate the Antigravity CLI (`agy`) binary on PATH or standard user bin dirs."""
+    candidate = (
+        str(cli_path or DEFAULT_ANTIGRAVITY_CLI).strip() or DEFAULT_ANTIGRAVITY_CLI
+    )
+    expanded = Path(candidate).expanduser()
+    if expanded.is_absolute() or "/" in candidate or "\\" in candidate:
+        if expanded.is_file() and os.access(expanded, os.X_OK):
+            return str(expanded.resolve())
+        return None
+
+    found = shutil.which(candidate)
+    if found:
+        return str(Path(found).resolve())
+
+    for raw_dir in _ANTIGRAVITY_CLI_SEARCH_DIRS:
+        try:
+            probe = Path(raw_dir).expanduser() / candidate
+            if probe.is_file() and os.access(probe, os.X_OK):
+                return str(probe.resolve())
+        except OSError:
+            continue
+    return None
+
 
 _ALLOWED_HTTP_SCHEMES = frozenset({"http", "https"})
 _MAX_PROBE_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -425,6 +464,25 @@ def inspect_provider_credential_status(
             ),
         )
 
+    if kind == "antigravity_cli":
+        cli_path = (
+            str(block_dict.get("cli_path") or DEFAULT_ANTIGRAVITY_CLI).strip()
+            or DEFAULT_ANTIGRAVITY_CLI
+        )
+        resolved = resolve_antigravity_cli_executable(cli_path)
+        configured = bool(resolved)
+        return ProviderCredentialStatus(
+            provider=provider_key,
+            kind=kind,
+            configured=configured,
+            source="cli" if configured else "missing",
+            summary=(
+                f"Antigravity CLI found at {resolved} (uses your Antigravity account; no API key required)"
+                if resolved
+                else f"Antigravity CLI executable '{cli_path}' not found"
+            ),
+        )
+
     candidate_envs: List[str] = []
     for field_name in ("api_key_env", "env_keys"):
         raw = spec.get(field_name) or []
@@ -721,7 +779,7 @@ def fetch_provider_models_live(
                 models.append(raw_name)
         return models, ""
 
-    if kind in {"openai_codex", "codex_cli"}:
+    if kind in {"openai_codex", "codex_cli", "antigravity_cli"}:
         preferred = list(block.get("preferred_models") or [])
         return [str(m).strip() for m in preferred if str(m).strip()], ""
 
@@ -788,6 +846,37 @@ def test_provider_connection(
                 else f"Codex CLI executable '{cli_path}' was not found on PATH."
             ),
             "models": [],
+            "latency_ms": (time.perf_counter() - started) * 1000.0,
+        }
+
+    if kind == "antigravity_cli":
+        block = settings_dict.get(provider_key)
+        cli_path = (
+            str((block or {}).get("cli_path") or DEFAULT_ANTIGRAVITY_CLI).strip()
+            if isinstance(block, Mapping)
+            else DEFAULT_ANTIGRAVITY_CLI
+        ) or DEFAULT_ANTIGRAVITY_CLI
+        resolved = resolve_antigravity_cli_executable(cli_path)
+        ok = bool(resolved)
+        preferred = (
+            [
+                str(m).strip()
+                for m in (block.get("preferred_models") or [])
+                if str(m).strip()
+            ]
+            if isinstance(block, Mapping)
+            else []
+        )
+        return {
+            "ok": ok,
+            "provider": provider_key,
+            "kind": kind,
+            "message": (
+                f"Antigravity CLI ready at {resolved} (uses your signed-in Antigravity account; no API key required)."
+                if resolved
+                else f"Antigravity CLI executable '{cli_path}' was not found."
+            ),
+            "models": preferred,
             "latency_ms": (time.perf_counter() - started) * 1000.0,
         }
 

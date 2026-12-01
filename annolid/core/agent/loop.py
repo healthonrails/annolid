@@ -39,11 +39,13 @@ from .meta_learning import AgentMetaLearner
 from .memory import AgentMemoryStore
 from .memory_store.flush import append_pre_compaction_flush
 from .providers import (
+    AntigravityCLIProvider,
     CodexCLIProvider,
     UnifiedLLMProvider,
     OpenAICodexProvider,
     OpenAICompatProvider,
     raise_for_error_response,
+    resolve_antigravity_cli,
     resolve_codex_cli,
     resolve_openai_codex,
     resolve_openai_compat,
@@ -3257,6 +3259,12 @@ class AgentLoop:
                 resolved = resolve_codex_cli(cfg)
                 model_name = resolved.model
                 provider_impl = CodexCLIProvider(resolved=resolved)
+            elif (
+                provider_name == "antigravity_cli" or resolved_kind == "antigravity_cli"
+            ):
+                resolved = resolve_antigravity_cli(cfg)
+                model_name = resolved.model
+                provider_impl = AntigravityCLIProvider(resolved=resolved)
             elif provider_name == "anthropic" or resolved_kind == "anthropic":
                 api_key = str(cfg.params.get("api_key") or "").strip()
                 if not api_key:
@@ -3285,6 +3293,7 @@ class AgentLoop:
                         api_base=cfg.params.get("base_url") or cfg.params.get("host"),
                         default_model=model_name,
                         extra_headers=cfg.params.get("extra_headers"),
+                        reasoning_effort=cfg.params.get("reasoning_effort"),
                     )
         except (ValueError, KeyError, ImportError) as exc:
             error_text = str(exc)

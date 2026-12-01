@@ -49,6 +49,12 @@ def format_dependency_error(
             "Codex CLI provider requires the `codex` executable. "
             "Install Codex and ensure `codex` is available on PATH."
         )
+    if kind == "antigravity_cli" and ("agy" in lowered and "executable" in lowered):
+        return (
+            "Antigravity CLI provider requires the `agy` executable. "
+            "Install it with `curl -fsSL https://antigravity.google/cli/install.sh | bash` "
+            "and sign in once with `agy`."
+        )
     if kind == "anthropic" and (
         "anthropic package is required" in lowered
         or "no module named 'anthropic'" in lowered

@@ -79,6 +79,13 @@ PROVIDERS: Tuple[ProviderSpec, ...] = (
         aliases=("codex-cli",),
     ),
     ProviderSpec(
+        name="antigravity_cli",
+        keywords=("antigravity-cli", "agy", "gemini-4-neon-xhigh"),
+        env_key="",
+        is_local=True,
+        aliases=("antigravity-cli", "agy"),
+    ),
+    ProviderSpec(
         name="anthropic",
         keywords=("anthropic", "claude"),
         env_key="ANTHROPIC_API_KEY",
@@ -96,6 +103,7 @@ PROVIDERS: Tuple[ProviderSpec, ...] = (
         name="gemini",
         keywords=("gemini",),
         env_key="GEMINI_API_KEY",
+        default_api_base="https://generativelanguage.googleapis.com/v1beta/openai/",
         model_prefix="gemini",
         skip_prefixes=("gemini/",),
     ),

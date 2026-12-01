@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any, Callable, Dict, List, Optional
 
+from annolid.utils.llm_settings import normalize_reasoning_effort
 from annolid.utils.logger import logger
 
 from .base import (
@@ -32,12 +33,14 @@ class UnifiedLLMProvider(LLMProvider):
         api_base: Optional[str] = None,
         default_model: str,
         extra_headers: Optional[Dict[str, str]] = None,
+        reasoning_effort: Optional[str] = None,
     ) -> None:
         self.provider_name = str(provider_name or "").strip().lower() or None
         self.api_key = str(api_key or "").strip() or None
         self.api_base = str(api_base or "").strip() or None
         self.default_model = str(default_model)
         self.extra_headers = dict(extra_headers or {})
+        self.reasoning_effort = normalize_reasoning_effort(reasoning_effort)
         self._openai_client: Any = None
         self._anthropic_client: Any = None
 
@@ -452,6 +455,14 @@ class UnifiedLLMProvider(LLMProvider):
         }
         if temperature is not None:
             payload["temperature"] = float(temperature)
+        if self.reasoning_effort and self._resolved_provider_name(
+            resolved_model
+        ) not in {
+            "ollama",
+            "vllm",
+            "lmstudio",
+        }:
+            payload["reasoning_effort"] = self.reasoning_effort
         if timeout_seconds is not None:
             payload["timeout"] = float(timeout_seconds)
         self._apply_model_overrides(resolved_model, payload)

@@ -11,14 +11,24 @@ import shutil
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from threading import Event as ThreadEvent
 
-from annolid.utils.llm_settings import LLMConfig
-from annolid.utils.llm_settings import provider_definitions, provider_kind
+from annolid.utils.llm_settings import (
+    DEFAULT_GEMINI_OPENAI_BASE_URL,
+    LLMConfig,
+    normalize_reasoning_effort,
+    provider_definitions,
+    provider_kind,
+)
 from annolid.utils.logger import logger
 
 from ..tool_call_utils import sanitize_tool_call_requests, tool_names_from_schemas
 from .base import LLMProvider, raise_for_error_response
 from .call_runtime import sanitize_provider_error
 from .ollama_runtime import is_tool_support_error, stream_ollama_chat
+from .antigravity_cli_provider import (
+    AntigravityCLIProvider,
+    resolve_antigravity_cli,
+    resolve_antigravity_cli_executable,
+)
 from .codex_cli_provider import CodexCLIProvider, resolve_codex_cli
 from .openai_codex_provider import OpenAICodexProvider, resolve_openai_codex
 from .openai_compat import OpenAICompatProvider, resolve_openai_compat
@@ -81,6 +91,13 @@ def dependency_error_for_kind(kind: str) -> Optional[str]:
             return (
                 "Codex CLI provider requires the `codex` executable. "
                 "Install Codex and ensure `codex` is available on PATH."
+            )
+    if kind == "antigravity_cli":
+        if resolve_antigravity_cli_executable("agy") is None:
+            return (
+                "Antigravity CLI provider requires the `agy` executable. "
+                "Install it with `curl -fsSL https://antigravity.google/cli/install.sh | bash` "
+                "and sign in once with `agy`."
             )
     if kind == "anthropic":
         if importlib.util.find_spec("anthropic") is None:
@@ -455,6 +472,58 @@ def run_codex_cli_chat(
     return user_prompt, text
 
 
+def run_antigravity_cli_chat(
+    *,
+    prompt: str,
+    image_path: str,
+    model: str,
+    provider_name: str,
+    settings: Dict[str, Any],
+    load_history_messages: Callable[[], List[Dict[str, Any]]],
+    session_id: str = "",
+    cancel_event: Optional[ThreadEvent] = None,
+    max_tokens: int = 4096,
+    timeout_s: Optional[float] = None,
+) -> Tuple[str, str]:
+    provider_key = str(provider_name or "antigravity_cli").strip().lower()
+    provider_block = dict(settings.get(provider_key, {}) or {})
+    if session_id:
+        provider_block["session_id"] = session_id
+    cfg = LLMConfig(provider=provider_key, model=model, params=provider_block)
+    resolved = resolve_antigravity_cli(cfg)
+    provider = AntigravityCLIProvider(resolved=resolved)
+    user_prompt, messages = _build_provider_messages(
+        prompt=prompt,
+        image_path=image_path,
+        load_history_messages=load_history_messages,
+        image_mode="path",
+    )
+
+    async def _chat_once() -> str:
+        return await _run_provider_text_request(
+            provider=provider,
+            provider_name=provider_key,
+            model=resolved.model,
+            messages=messages,
+            max_tokens=max_tokens,
+            timeout_s=timeout_s or 240.0,
+            temperature=None,
+            extra_chat_kwargs={"cancel_event": cancel_event}
+            if cancel_event is not None
+            else None,
+            timeout_grace_s=15.0,
+        )
+
+    try:
+        text = asyncio.run(_chat_once())
+    except asyncio.TimeoutError as exc:
+        limit = float(timeout_s) if timeout_s is not None else 240.0
+        raise TimeoutError(
+            f"Antigravity CLI request timed out after {limit:.0f}s for {provider_key}:{resolved.model}."
+        ) from exc
+    return user_prompt, text
+
+
 def run_anthropic_chat(
     *,
     prompt: str,
@@ -535,14 +604,10 @@ def run_gemini_chat(
     model: str,
     provider_name: str,
     settings: Dict[str, Any],
+    load_history_messages: Optional[Callable[[], List[Dict[str, Any]]]] = None,
+    max_tokens: int = 4096,
+    timeout_s: Optional[float] = None,
 ) -> Tuple[str, str]:
-    try:
-        import google.generativeai as genai  # type: ignore
-    except ImportError as exc:  # pragma: no cover
-        raise ImportError(
-            "The 'google-generativeai' package is required for Gemini providers."
-        ) from exc
-
     provider_key = str(provider_name or "gemini").strip().lower()
     config = dict(settings.get(provider_key, {}) or {})
     api_key = str(config.get("api_key") or "").strip()
@@ -561,8 +626,72 @@ def run_gemini_chat(
     if not api_key:
         raise ValueError("Gemini API key is missing. Configure it in settings.")
 
-    genai.configure(api_key=api_key)
     model_name = model or "gemini-1.5-flash"
+    reasoning_effort = normalize_reasoning_effort(
+        config.get("reasoning_effort")
+        or (settings.get("agent") or {}).get("reasoning_effort")
+    )
+
+    genai = None
+    if not reasoning_effort:
+        try:
+            import google.generativeai as _genai  # type: ignore
+
+            genai = _genai
+        except ImportError:
+            genai = None
+
+    if genai is None:
+        base_url = (
+            str(config.get("base_url") or "").strip() or DEFAULT_GEMINI_OPENAI_BASE_URL
+        )
+        compat_params: Dict[str, Any] = {
+            **config,
+            "api_key": api_key,
+            "base_url": base_url,
+        }
+        if reasoning_effort:
+            compat_params["reasoning_effort"] = reasoning_effort
+        cfg = LLMConfig(
+            provider=provider_key,
+            model=model_name,
+            params=compat_params,
+        )
+        resolved = resolve_openai_compat(cfg)
+        provider = OpenAICompatProvider(resolved=resolved)
+        user_prompt, messages = _build_provider_messages(
+            prompt=prompt,
+            image_path=image_path,
+            load_history_messages=load_history_messages or (lambda: []),
+            image_mode="data_url",
+        )
+        effective_max_tokens = (
+            max(int(max_tokens), 4096)
+            if reasoning_effort in {"high", "xhigh"}
+            else int(max_tokens)
+        )
+
+        async def _chat_once() -> str:
+            return await _run_provider_text_request(
+                provider=provider,
+                provider_name=provider_key,
+                model=model_name,
+                messages=messages,
+                max_tokens=effective_max_tokens,
+                timeout_s=timeout_s,
+                temperature=0.7,
+            )
+
+        try:
+            text = asyncio.run(_chat_once())
+        except asyncio.TimeoutError as exc:
+            limit = float(timeout_s) if timeout_s is not None else 0.0
+            raise TimeoutError(
+                f"Provider request timed out after {limit:.0f}s for {provider_key}:{model_name}."
+            ) from exc
+        return user_prompt, text
+
+    genai.configure(api_key=api_key)
     gm = genai.GenerativeModel(model_name)
 
     user_prompt = str(prompt or "")

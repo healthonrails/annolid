@@ -35,6 +35,7 @@ from annolid.infrastructure.agent_config import (
 from annolid.utils.llm_provider_catalog import (
     extract_ollama_model_names,
     inspect_provider_credential_status,
+    resolve_antigravity_cli_executable,
     validate_http_endpoint_url,
 )
 from annolid.utils.llm_settings import (
@@ -44,6 +45,7 @@ from annolid.utils.llm_settings import (
     global_env_path,
     load_global_env_vars,
     mark_session_env_var_active,
+    normalize_reasoning_effort,
     persist_global_env_vars,
     remove_global_env_vars,
 )
@@ -65,6 +67,7 @@ _BUILTIN_PROVIDERS = frozenset(
         "gemini",
         "openai_codex",
         "codex_cli",
+        "antigravity_cli",
     }
 )
 _VALID_PROVIDER_KINDS = frozenset(
@@ -75,6 +78,7 @@ _VALID_PROVIDER_KINDS = frozenset(
         "gemini",
         "openai_codex",
         "codex_cli",
+        "antigravity_cli",
     }
 )
 
@@ -371,6 +375,12 @@ class LLMSettingsDialog(QtWidgets.QDialog):
                 provider=provider,
                 provider_cfg=provider_cfg,
             )
+        elif kind == "antigravity_cli":
+            cli_path_edit = self._add_antigravity_cli_controls(
+                layout,
+                provider=provider,
+                provider_cfg=provider_cfg,
+            )
         elif kind == "ollama":
             default_host = str(spec.get("host_default") or "http://localhost:11434")
             host_edit = QtWidgets.QLineEdit(
@@ -388,7 +398,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         self._provider_widgets.setdefault(provider, {})["cli_path_edit"] = cli_path_edit
 
         base_url_edit: Optional[QtWidgets.QLineEdit] = None
-        if kind in {"openai_compat", "openai_codex", "anthropic"}:
+        if kind in {"openai_compat", "openai_codex", "anthropic", "gemini"}:
             default_base_url = str(spec.get("base_url_default") or "").strip()
             base_url_edit = QtWidgets.QLineEdit(
                 str(provider_cfg.get("base_url") or default_base_url)
@@ -401,6 +411,29 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         self._provider_widgets.setdefault(provider, {})["base_url_edit"] = base_url_edit
         if key_edit is not None:
             self._update_api_key_status(provider)
+
+        reasoning_combo: Optional[QtWidgets.QComboBox] = None
+        if kind in {"openai_compat", "gemini", "openai_codex", "antigravity_cli"}:
+            reasoning_combo = QtWidgets.QComboBox(self)
+            for label_text, effort_val in (
+                ("Default (model default)", ""),
+                ("None", "none"),
+                ("Minimal", "minimal"),
+                ("Low", "low"),
+                ("Medium", "medium"),
+                ("High", "high"),
+                ("Extra High (xhigh)", "xhigh"),
+            ):
+                reasoning_combo.addItem(label_text, effort_val)
+            current_effort = normalize_reasoning_effort(
+                provider_cfg.get("reasoning_effort")
+            )
+            r_idx = reasoning_combo.findData(current_effort)
+            reasoning_combo.setCurrentIndex(r_idx if r_idx >= 0 else 0)
+            layout.addRow("Reasoning effort:", reasoning_combo)
+        self._provider_widgets.setdefault(provider, {})["reasoning_effort_combo"] = (
+            reasoning_combo
+        )
 
         if kind == "openai_codex":
             transport_combo = QtWidgets.QComboBox(self)
@@ -470,6 +503,8 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         setattr(self, f"{provider}_models_list", models_list)
         if base_url_edit is not None:
             setattr(self, f"{provider}_base_url_edit", base_url_edit)
+        if reasoning_combo is not None:
+            setattr(self, f"{provider}_reasoning_effort_combo", reasoning_combo)
         if transport_combo is not None:
             setattr(self, f"{provider}_transport_combo", transport_combo)
 
@@ -977,6 +1012,65 @@ class LLMSettingsDialog(QtWidgets.QDialog):
                 f"Executable '{cli_cmd}' not found on PATH. Install Codex CLI or set full path."
             )
 
+    def _add_antigravity_cli_controls(
+        self,
+        layout: QtWidgets.QFormLayout,
+        *,
+        provider: str,
+        provider_cfg: Dict[str, Any],
+    ) -> QtWidgets.QLineEdit:
+        cli_path = str(provider_cfg.get("cli_path") or "agy").strip() or "agy"
+        cli_path_edit = QtWidgets.QLineEdit(cli_path, self)
+        cli_path_edit.setPlaceholderText("agy")
+        layout.addRow("CLI executable:", cli_path_edit)
+
+        row_widget = QtWidgets.QWidget(self)
+        row_layout = QtWidgets.QHBoxLayout(row_widget)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setSpacing(6)
+
+        status_label = make_hint_label("", row_widget, font_size_px=None)
+        row_layout.addWidget(status_label, 1)
+
+        refresh_button = QtWidgets.QToolButton(row_widget)
+        refresh_button.setText("Refresh")
+        refresh_button.clicked.connect(
+            lambda _checked=False, p=provider: self._refresh_antigravity_cli_status(p)
+        )
+        row_layout.addWidget(refresh_button, 0)
+
+        layout.addRow("CLI / account:", row_widget)
+        self._provider_widgets.setdefault(provider, {})["cli_status_label"] = (
+            status_label
+        )
+        self._provider_widgets.setdefault(provider, {})["cli_path_edit"] = cli_path_edit
+        cli_path_edit.textChanged.connect(
+            lambda _text, p=provider: self._refresh_antigravity_cli_status(p)
+        )
+        self._refresh_antigravity_cli_status(provider)
+        return cli_path_edit
+
+    def _refresh_antigravity_cli_status(self, provider: str) -> None:
+        state = self._provider_widgets.get(provider, {})
+        label = state.get("cli_status_label")
+        edit = state.get("cli_path_edit")
+        if not isinstance(label, QtWidgets.QLabel):
+            return
+        cli_cmd = (
+            edit.text().strip() if isinstance(edit, QtWidgets.QLineEdit) else ""
+        ) or "agy"
+        resolved = resolve_antigravity_cli_executable(cli_cmd)
+        if resolved:
+            apply_status_label_tone(label, "success")
+            label.setText(
+                f"Antigravity CLI ready at {resolved} (uses your Antigravity account; no API key required)"
+            )
+        else:
+            apply_status_label_tone(label, "warning")
+            label.setText(
+                f"Executable '{cli_cmd}' not found. Install Antigravity CLI (`agy`) or set full path."
+            )
+
     def _add_openai_codex_auth_controls(
         self,
         layout: QtWidgets.QFormLayout,
@@ -1407,6 +1501,8 @@ class LLMSettingsDialog(QtWidgets.QDialog):
             self._set_openai_codex_auth_status("openai_codex", data["auth"])
         elif provider == "codex_cli":
             self._refresh_codex_cli_status("codex_cli")
+        elif provider == "antigravity_cli":
+            self._refresh_antigravity_cli_status("antigravity_cli")
 
         if ok and models and action == "models":
             models_list = self._models_list_widget_for(provider)
@@ -1577,13 +1673,21 @@ class LLMSettingsDialog(QtWidgets.QDialog):
                 provider_payload["host"] = host_edit.text().strip() or default_host
 
             base_url_edit = provider_state.get("base_url_edit")
-            if kind in {"openai_compat", "openai_codex", "anthropic"} and isinstance(
-                base_url_edit, QtWidgets.QLineEdit
-            ):
+            if kind in {
+                "openai_compat",
+                "openai_codex",
+                "anthropic",
+                "gemini",
+            } and isinstance(base_url_edit, QtWidgets.QLineEdit):
                 default_base_url = str(spec.get("base_url_default") or "").strip()
                 provider_payload["base_url"] = (
                     base_url_edit.text().strip() or default_base_url
                 )
+            reasoning_combo = provider_state.get("reasoning_effort_combo")
+            if isinstance(reasoning_combo, QtWidgets.QComboBox):
+                effort_value = normalize_reasoning_effort(reasoning_combo.currentData())
+                if effort_value:
+                    provider_payload["reasoning_effort"] = effort_value
             if kind == "openai_codex":
                 transport_combo = provider_state.get("transport_combo")
                 if isinstance(transport_combo, QtWidgets.QComboBox):
@@ -1601,6 +1705,12 @@ class LLMSettingsDialog(QtWidgets.QDialog):
                     cli_path = cli_path_edit.text().strip()
                     if cli_path and cli_path != "codex":
                         provider_payload["cli_path"] = cli_path
+            if kind == "antigravity_cli":
+                cli_path_edit = provider_state.get("cli_path_edit")
+                if isinstance(cli_path_edit, QtWidgets.QLineEdit):
+                    cli_path = cli_path_edit.text().strip()
+                    if cli_path and cli_path != "agy":
+                        provider_payload["cli_path"] = cli_path
 
             updated[provider] = provider_payload
 
@@ -1610,7 +1720,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
                 if isinstance(key_edit, QtWidgets.QLineEdit)
                 else ""
             )
-            if kind not in {"openai_codex", "codex_cli", "ollama"}:
+            if kind not in {"openai_codex", "codex_cli", "antigravity_cli", "ollama"}:
                 key_envs = self._spec_api_key_envs(spec)
                 was_cleared = (
                     provider in self._cleared_api_key_providers
@@ -1631,7 +1741,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
                             env_keys_to_remove.append(env_key)
             base_url_env = str(spec.get("base_url_env") or "").strip()
             if (
-                kind in {"openai_compat", "openai_codex", "anthropic"}
+                kind in {"openai_compat", "openai_codex", "anthropic", "gemini"}
                 and isinstance(base_url_edit, QtWidgets.QLineEdit)
                 and base_url_env
             ):

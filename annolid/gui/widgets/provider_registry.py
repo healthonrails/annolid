@@ -3,6 +3,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from annolid.utils.llm_provider_catalog import extract_ollama_model_names
 from annolid.utils.llm_settings import (
+    ANTIGRAVITY_CLI_DEFAULT_MODEL,
     CODEX_CLI_DEFAULT_MODEL,
     OPENAI_CODEX_DEFAULT_MODEL,
     list_providers,
@@ -20,6 +21,7 @@ class ProviderRegistry:
         "anthropic": "claude-sonnet-4-5",
         "openai_codex": OPENAI_CODEX_DEFAULT_MODEL,
         "codex_cli": CODEX_CLI_DEFAULT_MODEL,
+        "antigravity_cli": ANTIGRAVITY_CLI_DEFAULT_MODEL,
         "openrouter": "openai/gpt-4o-mini",
         "gemini": "gemini-2.5-pro",
     }

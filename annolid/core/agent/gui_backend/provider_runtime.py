@@ -5,6 +5,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from annolid.core.agent.providers import (
     run_anthropic_chat,
+    run_antigravity_cli_chat,
     run_codex_cli_chat,
     run_gemini_chat,
     run_openai_codex_chat,
@@ -109,6 +110,21 @@ def run_fast_provider_chat(
         persist_turn(user_prompt, text)
         emit_final(text, False)
         return
+    if kind == "antigravity_cli":
+        user_prompt, text = run_antigravity_cli_chat(
+            prompt=prompt,
+            image_path=image,
+            model=model,
+            provider_name=provider,
+            settings=settings,
+            load_history_messages=load_history,
+            session_id=session_id,
+            max_tokens=320 if include_image else 640,
+            timeout_s=max(float(timeout_s or 0.0), 240.0),
+        )
+        persist_turn(user_prompt, text)
+        emit_final(text, False)
+        return
     if kind == "anthropic":
         user_prompt, text = run_anthropic_chat(
             prompt=prompt,
@@ -185,6 +201,18 @@ def run_openai_chat(
             load_history_messages=load_history_messages,
             session_id=session_id,
             timeout_s=timeout_s,
+            max_tokens=max_tokens,
+        )
+    if kind == "antigravity_cli":
+        return run_antigravity_cli_chat(
+            prompt=prompt,
+            image_path=str(image_path or ""),
+            model=model,
+            provider_name=provider_name,
+            settings=settings,
+            load_history_messages=load_history_messages,
+            session_id=session_id,
+            timeout_s=max(float(timeout_s or 0.0), 240.0),
             max_tokens=max_tokens,
         )
     if kind == "openai_codex":
