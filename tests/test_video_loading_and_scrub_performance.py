@@ -2330,28 +2330,40 @@ def test_seek_proxy_ffmpeg_sync_probe_odd_dims_nvenc_and_tmp_cleanup(
     import time
     import annolid.core.media.seek_proxy as sp
 
-    # 1. FFmpeg 5.1+/8.x vs 4.x passthrough sync option detection.
+    # 1. FFmpeg 5.1+/8.x vs 4.x passthrough sync option detection (must query `-h long`).
     sp._PASSTHROUGH_SYNC_ARGS_CACHE.clear()
-    monkeypatch.setattr(
-        sp.subprocess,
-        "run",
-        lambda *_a, **_kw: subprocess.CompletedProcess(
-            ["ffmpeg"], 0, stdout="  -fps_mode  set video sync method", stderr=""
-        ),
-    )
-    assert sp._resolve_passthrough_sync_args("/fake/ffmpeg7") == (
+    seen_help_cmds: list[list[str]] = []
+
+    def _fake_help_fps_mode(cmd, *_a, **_kw):
+        seen_help_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="  -fps_mode[:<stream_spec>]  set framerate mode", stderr=""
+        )
+
+    monkeypatch.setattr(sp.subprocess, "run", _fake_help_fps_mode)
+    assert sp._resolve_passthrough_sync_args("/fake/ffmpeg8") == (
         "-fps_mode",
         "passthrough",
     )
+    assert seen_help_cmds[-1] == ["/fake/ffmpeg8", "-hide_banner", "-h", "long"]
 
     monkeypatch.setattr(
         sp.subprocess,
         "run",
-        lambda *_a, **_kw: subprocess.CompletedProcess(
-            ["ffmpeg"], 0, stdout="  -vsync  video sync method", stderr=""
+        lambda cmd, *_a, **_kw: subprocess.CompletedProcess(
+            cmd, 0, stdout="  -vsync  video sync method", stderr=""
         ),
     )
     assert sp._resolve_passthrough_sync_args("/fake/ffmpeg4") == ("-vsync", "0")
+
+    monkeypatch.setattr(
+        sp.subprocess,
+        "run",
+        lambda cmd, *_a, **_kw: subprocess.CompletedProcess(
+            cmd, 0, stdout="  -codec  force codec", stderr=""
+        ),
+    )
+    assert sp._resolve_passthrough_sync_args("/fake/ffmpeg_minimal") == ()
 
     # 2. Odd-dimension videos pick yuv444p libx264; Linux even-dim tries h264_nvenc with -rc vbr.
     odd_profiles = sp._proxy_encoder_candidates(

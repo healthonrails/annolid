@@ -351,20 +351,22 @@ def resolve_seek_proxy_ffmpeg_binary() -> Optional[str]:
 
 
 def _resolve_passthrough_sync_args(ffmpeg_bin: str) -> tuple[str, ...]:
-    """Return ``-fps_mode passthrough`` on FFmpeg 5.1+ or ``-vsync 0`` on older builds."""
+    """Return ``-fps_mode passthrough`` on FFmpeg 5.1+ or ``-vsync 0`` on FFmpeg 4.x."""
     key = str(ffmpeg_bin)
     with _PASSTHROUGH_SYNC_ARGS_LOCK:
         cached = _PASSTHROUGH_SYNC_ARGS_CACHE.get(key)
         if cached is not None:
             return cached
 
-    args: tuple[str, ...] = ("-vsync", "0")
+    args: tuple[str, ...] = ()
     popen_extra: dict[str, object] = {}
     if os.name == "nt":
         popen_extra["creationflags"] = 0x08000000
     try:
+        # `-h long` is required: short `-h` omits both `-fps_mode` and `-vsync`
+        # on modern FFmpeg builds (where FFmpeg 8.x removed `-vsync`).
         proc = subprocess.run(
-            [ffmpeg_bin, "-hide_banner", "-h"],
+            [ffmpeg_bin, "-hide_banner", "-h", "long"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -375,8 +377,10 @@ def _resolve_passthrough_sync_args(ffmpeg_bin: str) -> tuple[str, ...]:
         help_text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
         if "-fps_mode" in help_text:
             args = ("-fps_mode", "passthrough")
+        elif "-vsync" in help_text:
+            args = ("-vsync", "0")
     except Exception:
-        args = ("-vsync", "0")
+        args = ()
 
     with _PASSTHROUGH_SYNC_ARGS_LOCK:
         _PASSTHROUGH_SYNC_ARGS_CACHE[key] = args
@@ -830,10 +834,14 @@ def build_seek_proxy(
                 continue
 
             if proc.returncode != 0:
-                stderr_text = "".join(stderr_chunks).strip()
+                stderr_lines = [
+                    line.strip()
+                    for line in "".join(stderr_chunks).splitlines()
+                    if line.strip()
+                ]
                 last_error = (
-                    stderr_text.splitlines()[-1]
-                    if stderr_text
+                    " | ".join(stderr_lines[-3:])
+                    if stderr_lines
                     else f"{encoder_name} exited with code {proc.returncode}"
                 )
                 tmp_path.unlink(missing_ok=True)
