@@ -8,12 +8,15 @@ https://github.com/murthylab/sleap/blob/1eb06f81eb8f0bc1beedd1c3dd10902f8ff9e724
 import bisect
 from dataclasses import dataclass
 import itertools
+import logging
 import numpy as np
 from qtpy import QtCore, QtWidgets, QtGui
 from qtpy.QtGui import QPen, QBrush, QColor, QKeyEvent, QPolygonF, QPainterPath
 
 
 from typing import Callable, Dict, Iterable, List, Optional, Union
+
+logger = logging.getLogger(__name__)
 
 _NON_DATA_MARK_TYPES = frozenset(("tick", "tick_column", "event_start", "event_end"))
 
@@ -391,8 +394,8 @@ class VideoSlider(QtWidgets.QGraphicsView):
             return
         try:
             validator.setRange(int(self._val_min), int(self._val_max))
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError, OverflowError, AttributeError):
+            logger.debug("Failed syncing slider input validator range", exc_info=True)
 
     @staticmethod
     def _parse_frame_input(input_text: str) -> int | None:
@@ -1321,8 +1324,11 @@ class VideoSlider(QtWidgets.QGraphicsView):
                 if self.input_value.text() != text:
                     self.input_value.setText(text)
             self.input_value.setVisible(self._frame_input_visible)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed updating slider frame input visibility",
+                exc_info=True,
+            )
 
     @staticmethod
     def _action_modifiers(event) -> QtCore.Qt.KeyboardModifiers:
@@ -1341,7 +1347,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
         if callable(position_fn):
             try:
                 return position_fn().toPoint()
-            except Exception:
+            except (RuntimeError, TypeError, AttributeError):
                 pass
         return event.pos()
 
@@ -1351,7 +1357,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
         if callable(global_pos_fn):
             try:
                 return global_pos_fn().toPoint()
-            except Exception:
+            except (RuntimeError, TypeError, AttributeError):
                 pass
         return event.globalPos()
 

@@ -1482,7 +1482,7 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         if not out:
             in_p = Path(inp).expanduser().resolve()
             out = str(
-                (in_p.parent if in_p.is_file() else in_p.parent)
+                (in_p.parent if in_p.is_file() else in_p)
                 / f"{in_p.stem}_fastpose_preds"
             )
             self.infer_out_edit.setText(out)

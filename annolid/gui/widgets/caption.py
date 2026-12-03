@@ -912,8 +912,12 @@ class CaptionWidget(QtWidgets.QWidget):
                 continue
             try:
                 doc_owner.document().setDefaultStyleSheet(css)
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError):
+                logger.debug(
+                    "Could not apply caption editor stylesheet to %r",
+                    doc_owner,
+                    exc_info=True,
+                )
 
     def _update_stats_label(self) -> None:
         if not hasattr(self, "stats_label"):
@@ -2326,8 +2330,11 @@ class CaptionWidget(QtWidgets.QWidget):
             if callable(cleanup):
                 try:
                     cleanup()
-                except Exception:
-                    pass
+                except (RuntimeError, OSError, AttributeError, TypeError):
+                    logger.debug(
+                        "Behavior widget shutdown failed during CaptionWidget teardown",
+                        exc_info=True,
+                    )
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         self.shutdown()

@@ -431,8 +431,10 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
                         value = str(item.get(key) or "").strip()
                         if value:
                             labels.append(value)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, KeyError, AttributeError):
+                logger.debug(
+                    "Failed reading behavior catalog labels from host", exc_info=True
+                )
         behavior_controller = getattr(host, "behavior_controller", None)
         names_attr = getattr(behavior_controller, "behavior_names", None)
         if names_attr is not None:
@@ -441,8 +443,11 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
                 labels.extend(
                     [str(name).strip() for name in names if str(name).strip()]
                 )
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed reading behavior_names from behavior controller",
+                    exc_info=True,
+                )
         deduped: List[str] = []
         seen: set[str] = set()
         for label in labels:
@@ -526,8 +531,11 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
                             else None
                         ),
                     )
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, ValueError, AttributeError):
+                    logger.debug(
+                        "Failed creating behavior interval in behavior controller",
+                        exc_info=True,
+                    )
             add_mark = getattr(behavior_controller, "add_generic_mark", None)
             if callable(add_mark):
                 try:
@@ -536,15 +544,18 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
                         mark_type="prediction_progress",
                         color="dodgerblue",
                     )
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, ValueError, AttributeError):
+                    logger.debug(
+                        "Failed adding prediction progress mark in behavior controller",
+                        exc_info=True,
+                    )
 
         refresh_log = getattr(host, "_refresh_behavior_log", None)
         if callable(refresh_log):
             try:
                 refresh_log()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug("Failed refreshing behavior log widget", exc_info=True)
         timeline_panel = getattr(host, "timeline_panel", None)
         timeline_visible = False
         if timeline_panel is not None:
@@ -561,8 +572,11 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
             if callable(refresh_timeline):
                 try:
                     refresh_timeline()
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, AttributeError):
+                    logger.debug(
+                        "Failed refreshing timeline panel from behavior controller",
+                        exc_info=True,
+                    )
 
     def _save_timeline_behavior_segment_log(
         self,
@@ -1212,8 +1226,12 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
                             mark_type="prediction_progress",
                             color="dodgerblue",
                         )
-                    except Exception:
-                        pass
+                    except (RuntimeError, TypeError, ValueError, AttributeError):
+                        logger.debug(
+                            "Failed adding timeline progress mark for frame %s",
+                            latest_frame,
+                            exc_info=True,
+                        )
                 seekbar = getattr(host, "seekbar", None)
                 if next_frame is not None and seekbar is not None:
                     try:
@@ -1221,8 +1239,12 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
                             getattr(seekbar, "_val_max", int(next_frame))
                         ):
                             seekbar.setValue(int(next_frame))
-                    except Exception:
-                        pass
+                    except (RuntimeError, TypeError, ValueError, AttributeError):
+                        logger.debug(
+                            "Failed updating seekbar frame to %s during timeline progress",
+                            next_frame,
+                            exc_info=True,
+                        )
 
         if total > 0:
             clamped = max(0, min(processed, total))
@@ -1364,8 +1386,11 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
                 if callable(clear_marks):
                     try:
                         clear_marks(mark_type="prediction_progress")
-                    except Exception:
-                        pass
+                    except (RuntimeError, TypeError, AttributeError):
+                        logger.debug(
+                            "Failed clearing prediction progress marks before describe run",
+                            exc_info=True,
+                        )
             task = BehaviorTimelineTask(
                 video_path=self._video_path,
                 fps=self._video_fps,

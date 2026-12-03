@@ -273,8 +273,11 @@ def _build_annolid_webengine_page_class():
                 script.setWorldId(QtWebEngineWidgets.QWebEngineScript.MainWorld)
                 script.setRunsOnSubFrames(True)
                 self.scripts().insert(script)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed installing QtWebEngine compatibility polyfill script",
+                    exc_info=True,
+                )
 
         def createWindow(  # noqa: N802 - Qt override
             self,
@@ -406,8 +409,10 @@ def _build_annolid_webengine_page_class():
                     logger.error(
                         "QtWebEngine js: %s (%s:%s)", msg, sourceID, lineNumber
                     )
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed logging QtWebEngine JS console message", exc_info=True
+                )
 
     _Page.__name__ = "_AnnolidWebEnginePage"
     return _Page
@@ -661,8 +666,10 @@ class WebViewerWidget(QtWidgets.QWidget):
                         open_url_callback=self._open_url_from_page,
                     )
                 )
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError, AttributeError):
+            logger.debug(
+                "Failed configuring custom ephemeral QtWebEngine page", exc_info=True
+            )
         # Enable Chromium built-in PDF viewer and apply restrictive WebEngine defaults.
         try:
             settings = self._web_view.settings()
@@ -683,8 +690,10 @@ class WebViewerWidget(QtWidgets.QWidget):
             _set_web_attr("JavascriptCanAccessClipboard", False)
             _set_web_attr("AllowRunningInsecureContent", False)
             _set_web_attr("AllowGeolocationOnInsecureOrigins", False)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed applying restrictive QtWebEngine settings", exc_info=True
+            )
         root.addWidget(self._web_view, 1)
 
         self.back_button.clicked.connect(self._go_back)
@@ -1690,15 +1699,21 @@ class WebViewerWidget(QtWidgets.QWidget):
                 menu = page.createStandardContextMenu()
                 if menu is not None:
                     return menu
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed creating standard context menu from WebEngine page",
+                exc_info=True,
+            )
         try:
             if hasattr(self._web_view, "createStandardContextMenu"):
                 menu = self._web_view.createStandardContextMenu()
                 if menu is not None:
                     return menu
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed creating standard context menu from WebEngine view",
+                exc_info=True,
+            )
         return QtWidgets.QMenu(self)
 
     def _is_inline_pdf_context(self) -> bool:

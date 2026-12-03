@@ -80,8 +80,11 @@ def _build_threejs_webengine_page_class():
                 script.setWorldId(QtWebEngineWidgets.QWebEngineScript.MainWorld)
                 script.setRunsOnSubFrames(True)
                 self.scripts().insert(script)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError, ValueError):
+                logger.debug(
+                    "Failed installing Three.js importmap injector script",
+                    exc_info=True,
+                )
 
         def createWindow(
             self, windowType: QtWebEngineWidgets.QWebEnginePage.WebWindowType
@@ -100,8 +103,11 @@ def _build_threejs_webengine_page_class():
                 disposed["done"] = True
                 try:
                     page.deleteLater()
-                except Exception:
-                    pass
+                except (RuntimeError, AttributeError):
+                    logger.debug(
+                        "Failed deleting Three.js popup WebEngine page",
+                        exc_info=True,
+                    )
 
             def handle_url_changed(url: QtCore.QUrl) -> None:
                 if disposed["done"]:
@@ -139,8 +145,11 @@ def _build_threejs_webengine_page_class():
                     if region_id:
                         self.region_picked.emit(region_id)
                     return False
-            except Exception:
-                pass
+            except (ValueError, TypeError, RuntimeError, AttributeError):
+                logger.debug(
+                    "Failed inspecting Three.js navigation request URL",
+                    exc_info=True,
+                )
             return super().acceptNavigationRequest(url, nav_type, is_main_frame)
 
     _Page.__name__ = "_ThreeJsWebEnginePage"
@@ -364,8 +373,11 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
             page.flybody_command_requested.connect(self.flybody_command_requested.emit)
             page.region_picked.connect(self.region_picked.emit)
             self._web_view.setPage(page)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError, ValueError):
+            logger.debug(
+                "Failed attaching custom Three.js WebEngine page",
+                exc_info=True,
+            )
         try:
             settings = self._web_view.settings()
             local_remote_attr = getattr(
@@ -382,8 +394,11 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
                 settings.setAttribute(local_remote_attr, True)
             if local_file_attr is not None:
                 settings.setAttribute(local_file_attr, True)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError, ValueError):
+            logger.debug(
+                "Failed configuring Three.js WebEngine local content attributes",
+                exc_info=True,
+            )
         layout.addWidget(self._web_view, 1)
 
     def init_viewer(
@@ -611,8 +626,11 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
         if self._web_view is not None:
             try:
                 self._web_view.setHtml("")
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError):
+                logger.debug(
+                    "Failed clearing Three.js WebEngine HTML",
+                    exc_info=True,
+                )
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         """Release WebEngine page/profile in deterministic order."""

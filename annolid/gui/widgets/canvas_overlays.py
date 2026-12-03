@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import logging
 from typing import Any, Callable, Iterable
 
 import numpy as np
@@ -18,6 +19,8 @@ from annolid.utils.palette import (
     get_instance_color_rgb,
     get_instance_palette_rgb,
 )
+
+logger = logging.getLogger(__name__)
 
 _POSE_INSTANCE_PALETTE: tuple[tuple[int, int, int], ...] = get_instance_palette_rgb(28)
 
@@ -122,8 +125,10 @@ class BehaviorOverlayMixin:
         if signal is not None and hasattr(signal, "emit"):
             try:
                 signal.emit()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed emitting behaviorOverlayChanged signal", exc_info=True
+                )
 
     def setBehaviorText(self, text):
         normalized = str(text).strip() if text is not None else None
@@ -330,7 +335,8 @@ class BehaviorOverlayMixin:
                     clipped = widget_rect.intersected(vp_in_canvas)
                     if clipped.width() >= 40.0 and clipped.height() >= 24.0:
                         visible_rect = clipped
-                except Exception:
+                except (RuntimeError, TypeError, ValueError, AttributeError):
+                    # Best-effort scroll-viewport clipping; fall back to widget rect.
                     pass
 
         pixmap = getattr(self, "pixmap", None)
@@ -347,7 +353,8 @@ class BehaviorOverlayMixin:
                 frame_visible = visible_rect.intersected(img_rect)
                 if frame_visible.width() >= 180.0 and frame_visible.height() >= 64.0:
                     return frame_visible
-            except Exception:
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                # Best-effort pixmap-bounds clipping; fall back to visible widget rect.
                 pass
         return visible_rect
 
@@ -685,8 +692,10 @@ class CanvasOverlayMixin(BehaviorOverlayMixin):
             from annolid.gui.shape import Shape
 
             Shape.show_pose_labels = self._show_pose_labels
-        except Exception:
-            pass
+        except (ImportError, AttributeError, TypeError):
+            logger.debug(
+                "Failed propagating show_pose_labels to Shape class", exc_info=True
+            )
         self.update()
 
     def showPoseLabels(self) -> bool:
@@ -1093,8 +1102,10 @@ class CanvasOverlayMixin(BehaviorOverlayMixin):
         if hasattr(self, "storeShapes"):
             try:
                 self.storeShapes()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed storing shapes before pose transform", exc_info=True
+                )
 
         for s in selected:
             px = float(s.points[0].x()) - cx
@@ -1109,8 +1120,10 @@ class CanvasOverlayMixin(BehaviorOverlayMixin):
         if hasattr(self, "shapeMoved"):
             try:
                 self.shapeMoved.emit()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed emitting shapeMoved after pose transform", exc_info=True
+                )
         self.update()
         return len(selected)
 
@@ -1311,7 +1324,8 @@ class CanvasOverlayMixin(BehaviorOverlayMixin):
                     kp_label = kp_label or known_kps_lower.get(
                         base_from_schema.lower(), base_from_schema
                     )
-            except Exception:
+            except (ValueError, TypeError, AttributeError):
+                # Fall back to heuristic pose label resolution when schema prefix parsing fails.
                 pass
 
         # 3. Fallback inference (respecting ":" hierarchy, known base keypoints, and candidates).

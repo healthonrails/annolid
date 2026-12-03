@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 import sys
@@ -19,6 +20,8 @@ from annolid.infrastructure.agent_config import (
     load_agent_config as load_config,
 )
 from annolid.utils.llm_settings import save_llm_settings
+
+logger = logging.getLogger(__name__)
 
 _CHAT_IMAGE_SUFFIXES = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
@@ -515,8 +518,11 @@ class AIChatComposerMixin:
         save_fn = _widget_module_attr("save_llm_settings", save_llm_settings)
         try:
             save_fn(self.llm_settings)
-        except Exception:
-            pass
+        except (OSError, TypeError, ValueError, RuntimeError):
+            logger.debug(
+                "Could not persist quick actions to LLM settings",
+                exc_info=True,
+            )
 
     def _set_remove_quick_action_enabled(self, enabled: bool) -> None:
         button = getattr(self, "remove_quick_action_button", None)

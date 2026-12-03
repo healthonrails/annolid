@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -20,6 +21,8 @@ from annolid.gui.widgets.settings_ui_shared import (
     make_hint_label,
     make_section_group,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class PreferencesDialog(QtWidgets.QDialog):
@@ -532,8 +535,12 @@ class PreferencesDialog(QtWidgets.QDialog):
         if settings is not None and hasattr(settings, "setValue"):
             try:
                 settings.setValue(key, value)
-            except Exception:
-                pass
+            except (RuntimeError, OSError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed writing preference setting %s",
+                    key,
+                    exc_info=True,
+                )
 
     def _load_from_window(self) -> None:
         theme = normalize_theme_name(self._read_setting("ui/theme", "", str))
@@ -662,8 +669,11 @@ class PreferencesDialog(QtWidgets.QDialog):
         if callable(on_auto_save):
             try:
                 on_auto_save(want_auto_save)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed notifying window of auto-save toggle",
+                    exc_info=True,
+                )
 
         # Session & Bot autostart
         self._write_setting(
@@ -749,8 +759,11 @@ class PreferencesDialog(QtWidgets.QDialog):
         if settings is not None and callable(getattr(settings, "sync", None)):
             try:
                 settings.sync()
-            except Exception:
-                pass
+            except (RuntimeError, OSError, AttributeError):
+                logger.debug(
+                    "Failed syncing application settings after applying preferences",
+                    exc_info=True,
+                )
 
     def _sync_menu_action(self, action_key: str, checked: bool) -> None:
         menu_ctrl = getattr(self._window, "menu_controller", None)
@@ -816,8 +829,19 @@ class PreferencesDialog(QtWidgets.QDialog):
             )
 
             tts_summary = describe_tts_settings(load_tts_settings())
-        except Exception:
-            pass
+        except (
+            ImportError,
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            RuntimeError,
+        ):
+            logger.debug(
+                "Failed loading TTS settings summary for preferences dialog",
+                exc_info=True,
+            )
         self._set_tool_summary("tts", tts_summary)
 
         self._set_tool_summary(

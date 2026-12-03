@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
@@ -17,6 +18,8 @@ from annolid.gui.keypoint_catalog import (
     normalize_keypoint_names,
 )
 from annolid.gui.qt_compat import configure_compact_combo
+
+logger = logging.getLogger(__name__)
 
 
 class _SkeletonPreviewWidget(QtWidgets.QWidget):
@@ -1098,16 +1101,22 @@ class KeypointSequencerWidget(QtWidgets.QWidget):
         if "auto_save_on_click" in raw:
             try:
                 self.autosave_checkbox.setChecked(bool(raw.get("auto_save_on_click")))
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError, TypeError):
+                logger.debug(
+                    "Failed to restore autosave_checkbox state from pose schema",
+                    exc_info=True,
+                )
 
         if "auto_advance_instance" in raw:
             try:
                 self.auto_advance_instance_checkbox.setChecked(
                     bool(raw.get("auto_advance_instance"))
                 )
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError, TypeError):
+                logger.debug(
+                    "Failed to restore auto_advance_instance_checkbox state from pose schema",
+                    exc_info=True,
+                )
 
         if "selected_instance" in raw:
             selected_instance = raw.get("selected_instance")
@@ -1827,8 +1836,12 @@ class KeypointSequencerWidget(QtWidgets.QWidget):
         if self._looks_like_instance_prefixed_schema(schema):
             try:
                 schema.normalize_prefixed_keypoints()
-            except Exception:
-                pass
+            except (ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+                logger.debug(
+                    "Failed to normalize instance-prefixed keypoints for schema %s",
+                    schema_path,
+                    exc_info=True,
+                )
         self._suspend_schema_signal = True
         try:
             self.set_pose_schema(

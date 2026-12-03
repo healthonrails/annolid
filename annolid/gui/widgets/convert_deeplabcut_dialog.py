@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 import sys
 from typing import Any, Dict, Optional
@@ -15,6 +16,8 @@ from annolid.services.export import (
     find_deeplabcut_analysis_file,
     import_deeplabcut_analysis,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class _ConversionWorker(QtCore.QObject):
@@ -682,8 +685,11 @@ class ConvertDLCDialog(QtWidgets.QDialog):
     def _cleanup_worker(self) -> None:
         try:
             set_widget_busy_cursor(self, False)
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError, TypeError):
+            logger.debug(
+                "Could not restore cursor during ConvertDLCDialog cleanup",
+                exc_info=True,
+            )
         self._thread = None
         self._worker = None
         self._set_running(False)

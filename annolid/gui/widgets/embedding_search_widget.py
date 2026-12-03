@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 from typing import Any, List, Optional
@@ -10,6 +11,8 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.gui.qt_compat import configure_compact_combo
 from annolid.infrastructure import AnnotationStore
+
+logger = logging.getLogger(__name__)
 
 
 class EmbeddingSearchWidget(QtWidgets.QWidget):
@@ -385,8 +388,11 @@ class EmbeddingSearchWidget(QtWidgets.QWidget):
                     )
                     if str(custom_repo or "").strip():
                         params["model_id"] = str(custom_repo).strip()
-                except Exception:
-                    pass
+                except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
+                    logger.debug(
+                        "Failed reading custom ONNX model ID setting",
+                        exc_info=True,
+                    )
             return params
 
         if backend == "dinov3":
@@ -527,8 +533,8 @@ class EmbeddingSearchWidget(QtWidgets.QWidget):
             return
         try:
             self._service.stop()
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug("Failed stopping embedding search service", exc_info=True)
         self._cancel_flush_timer()
         self.statusMessage.emit("Stopping search…")
         self._stop_button.setEnabled(False)
@@ -689,8 +695,12 @@ class EmbeddingSearchWidget(QtWidgets.QWidget):
             try:
                 self.jumpToFrame.emit(int(idx))
                 return
-            except Exception:
-                pass
+            except (ValueError, TypeError, RuntimeError, AttributeError):
+                logger.debug(
+                    "Failed jumping to embedding search result frame %r",
+                    idx,
+                    exc_info=True,
+                )
         uri = item.data(QtCore.Qt.UserRole)
         if not uri:
             return
@@ -754,8 +764,11 @@ class EmbeddingSearchWidget(QtWidgets.QWidget):
         try:
             if self._service is not None:
                 self._service.close()
-        except Exception:
-            pass
+        except (RuntimeError, OSError, TypeError, AttributeError):
+            logger.debug(
+                "Failed closing embedding search service on widget close",
+                exc_info=True,
+            )
         super().closeEvent(event)
 
     # type: ignore[override]

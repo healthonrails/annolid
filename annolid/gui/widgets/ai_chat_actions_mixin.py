@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import fnmatch
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -28,6 +29,8 @@ from annolid.utils.log_paths import (
     resolve_annolid_realtime_logs_root,
 )
 from annolid.utils.runs import shared_runs_root
+
+logger = logging.getLogger(__name__)
 
 
 def _safe_stream_source_for_bot(source: str) -> str:
@@ -292,15 +295,21 @@ class AIChatActionsMixin:
         if callable(sync_selection):
             try:
                 sync_selection(selected)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed syncing host shape selection after bot_select_shapes",
+                    exc_info=True,
+                )
 
         set_view = getattr(host, "_set_active_view", None)
         if callable(set_view):
             try:
                 set_view("canvas")
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed switching active view to canvas after bot_select_shapes",
+                    exc_info=True,
+                )
 
         payload = {
             "ok": True,
@@ -344,28 +353,40 @@ class AIChatActionsMixin:
         if callable(refresh_items):
             try:
                 refresh_items(selected)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed refreshing label list items after bot_set_selected_shape_label",
+                    exc_info=True,
+                )
 
         rebuild_unique = getattr(host, "_rebuild_unique_label_list", None)
         if callable(rebuild_unique):
             try:
                 rebuild_unique()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed rebuilding unique label list after bot_set_selected_shape_label",
+                    exc_info=True,
+                )
 
         set_dirty = getattr(host, "setDirty", None)
         if callable(set_dirty):
             try:
                 set_dirty()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed marking window dirty after bot_set_selected_shape_label",
+                    exc_info=True,
+                )
 
         if canvas is not None:
             try:
                 canvas.update()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed updating canvas after bot_set_selected_shape_label",
+                    exc_info=True,
+                )
 
         payload = {
             "ok": bool(updated > 0),

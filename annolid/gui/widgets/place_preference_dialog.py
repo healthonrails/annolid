@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import math
 import os
 import sys
@@ -13,6 +14,8 @@ from annolid.data.videos import CV2Video
 from annolid.gui.widgets.zone_manager_utils import zone_file_for_source
 from annolid.postprocessing.zone_assay_profiles import available_assay_profiles
 from annolid.utils.files import find_manual_labeled_json_files
+
+logger = logging.getLogger(__name__)
 
 
 class _ZoneExportWorker(QtCore.QObject):
@@ -812,8 +815,12 @@ class TrackingAnalyzerDialog(QDialog):
                 if video is not None:
                     try:
                         video.release()
-                    except Exception:
-                        pass
+                    except (OSError, RuntimeError, AttributeError, TypeError):
+                        logger.debug(
+                            "Failed to release video handle after FPS probe for %s",
+                            video_path,
+                            exc_info=True,
+                        )
             zone_file = self._infer_zone_file_for_video(
                 video_path, preferred_zone_file=preferred_zone_file
             )
@@ -947,8 +954,20 @@ class TrackingAnalyzerDialog(QDialog):
                             r_idx, c_idx, QtWidgets.QTableWidgetItem(txt)
                         )
                 self.results_preview_table.resizeColumnsToContents()
-            except Exception:
-                pass
+            except (
+                ImportError,
+                OSError,
+                ValueError,
+                TypeError,
+                KeyError,
+                RuntimeError,
+                AttributeError,
+            ):
+                logger.debug(
+                    "Could not render CSV preview for %s",
+                    csv_target,
+                    exc_info=True,
+                )
 
     def _open_last_output(self) -> None:
         if self._last_output_path and Path(self._last_output_path).exists():

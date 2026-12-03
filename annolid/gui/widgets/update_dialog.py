@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import platform
 import sys
 import threading
@@ -18,6 +19,8 @@ from annolid.services.agent_update import (
     run_agent_update,
 )
 from annolid.version import get_version
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_RELEASES_URL = "https://github.com/healthonrails/annolid/releases"
 
@@ -155,8 +158,20 @@ class StartupAutoUpdateWorker(QtCore.QThread):
             payload = check_auto_update_if_due(project=self._project)
             if isinstance(payload, dict) and payload.get("update_available"):
                 self.update_found.emit(payload)
-        except Exception:
-            pass
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            ImportError,
+            AttributeError,
+        ):
+            logger.debug(
+                "Background startup auto-update check failed for project=%s",
+                self._project,
+                exc_info=True,
+            )
 
 
 class AnnolidUpdateDialog(QtWidgets.QDialog):
@@ -774,8 +789,12 @@ class AnnolidUpdateDialog(QtWidgets.QDialog):
         url = str(self._status_payload.get("release_url") or _DEFAULT_RELEASES_URL)
         try:
             webbrowser.open(url)
-        except Exception:
-            pass
+        except (webbrowser.Error, OSError, RuntimeError, ValueError):
+            logger.debug(
+                "Failed to open releases page %s in web browser",
+                url,
+                exc_info=True,
+            )
 
     def _copy_diagnostics(self) -> None:
         lines = [
@@ -804,8 +823,11 @@ class AnnolidUpdateDialog(QtWidgets.QDialog):
             return
         try:
             QtCore.QProcess.startDetached(cmd[0], cmd[1:])
-        except Exception:
-            pass
+        except (OSError, RuntimeError, TypeError, ValueError, IndexError):
+            logger.debug(
+                "Failed to relaunch Annolid process after update",
+                exc_info=True,
+            )
         app = QtWidgets.QApplication.instance()
         if app is not None:
             app.quit()

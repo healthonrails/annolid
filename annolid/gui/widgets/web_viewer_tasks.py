@@ -32,10 +32,29 @@ from annolid.utils.safe_http import (
 )
 
 _SYNC_VALIDATED_TARGET_EXT_KEY = "annolid_validated_target"
-_SYNC_PINNED_HOST_IPS: ContextVar[dict[str, tuple[str, ...]]] = ContextVar(
+_SYNC_PINNED_HOST_IPS: ContextVar[dict[str, tuple[str, ...]] | None] = ContextVar(
     "annolid_sync_pinned_public_host_ips",
-    default={},
+    default=None,
 )
+
+
+def _safe_invoke_widget(
+    widget: QtCore.QObject | None,
+    method_name: str,
+    *args: Any,
+) -> None:
+    """Invoke a Qt slot on ``widget`` via QueuedConnection, ignoring deleted widgets."""
+    if widget is None:
+        return
+    try:
+        QtCore.QMetaObject.invokeMethod(
+            widget,
+            method_name,
+            QtCore.Qt.QueuedConnection,
+            *args,
+        )
+    except RuntimeError:
+        pass
 
 
 def _strip_host_brackets(hostname: object) -> str:
@@ -89,7 +108,7 @@ def _build_pinned_sync_httpx_transport(
             socket_options: Any | None = None,
         ) -> Any:
             host_key = _strip_host_brackets(host)
-            candidate_ips = _SYNC_PINNED_HOST_IPS.get().get(host_key)
+            candidate_ips = (_SYNC_PINNED_HOST_IPS.get() or {}).get(host_key)
             if not candidate_ips:
                 try:
                     _, candidate_ips = resolve_http_url_ips(
@@ -189,7 +208,7 @@ def _build_pinned_sync_httpx_transport(
                 except ValueError as exc:
                     raise request_error_cls(str(exc), request=request) from exc
             hostname = _strip_host_brackets(urllib.parse.urlparse(req_url).hostname)
-            updated_map = dict(_SYNC_PINNED_HOST_IPS.get())
+            updated_map = dict(_SYNC_PINNED_HOST_IPS.get() or {})
             if hostname:
                 updated_map[hostname] = pinned_ips
             token = _SYNC_PINNED_HOST_IPS.set(updated_map)
@@ -688,6 +707,7 @@ class _SavePdfTask(QtCore.QRunnable):
                             output_path=output_path,
                         )
                         if solved:
+                            content_type = "application/pdf"
                             break
                         if pow_error:
                             last_exc = RuntimeError(pow_error)
@@ -714,10 +734,9 @@ class _SavePdfTask(QtCore.QRunnable):
                     output_path.unlink()
             error = f"Failed to save PDF: {exc}"
 
-        QtCore.QMetaObject.invokeMethod(
+        _safe_invoke_widget(
             self.widget,
             "_on_pdf_saved_from_web",
-            QtCore.Qt.QueuedConnection,
             QtCore.Q_ARG(str, saved_path),
             QtCore.Q_ARG(str, message),
             QtCore.Q_ARG(str, error),
@@ -781,10 +800,9 @@ class _FetchContextImageTask(QtCore.QRunnable):
         except Exception as exc:
             error = f"Failed to fetch selected image: {exc}"
 
-        QtCore.QMetaObject.invokeMethod(
+        _safe_invoke_widget(
             self.widget,
             "_on_context_image_fetched",
-            QtCore.Qt.QueuedConnection,
             QtCore.Q_ARG(str, image_path),
             QtCore.Q_ARG(str, self.image_src),
             QtCore.Q_ARG(str, self.source_url),
@@ -836,7 +854,8 @@ class _WebSpeakTask(QtCore.QRunnable):
                     raise RuntimeError("No audio returned by TTS engine.")
                 return audio_data
 
-            with ThreadPoolExecutor(max_workers=1) as executor:
+            executor = ThreadPoolExecutor(max_workers=1)
+            try:
                 current_future = executor.submit(synthesize, chunks[0])
                 for idx in range(len(chunks)):
                     if cancelled():
@@ -845,10 +864,9 @@ class _WebSpeakTask(QtCore.QRunnable):
                     next_future = None
                     if idx + 1 < len(chunks):
                         next_future = executor.submit(synthesize, chunks[idx + 1])
-                    QtCore.QMetaObject.invokeMethod(
+                    _safe_invoke_widget(
                         self.widget,
                         "_on_speak_status",
-                        QtCore.Qt.QueuedConnection,
                         QtCore.Q_ARG(
                             str, f"Speaking selected text ({idx + 1}/{len(chunks)})…"
                         ),
@@ -861,26 +879,25 @@ class _WebSpeakTask(QtCore.QRunnable):
                     if next_future is None:
                         break
                     current_future = next_future
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
 
             if not cancelled():
-                QtCore.QMetaObject.invokeMethod(
+                _safe_invoke_widget(
                     self.widget,
                     "_on_speak_status",
-                    QtCore.Qt.QueuedConnection,
                     QtCore.Q_ARG(str, "Finished speaking selected text."),
                 )
         except Exception as exc:
-            QtCore.QMetaObject.invokeMethod(
+            _safe_invoke_widget(
                 self.widget,
                 "_on_speak_status",
-                QtCore.Qt.QueuedConnection,
                 QtCore.Q_ARG(str, f"Speak selection failed: {exc}"),
             )
         finally:
-            QtCore.QMetaObject.invokeMethod(
+            _safe_invoke_widget(
                 self.widget,
                 "_on_speak_finished",
-                QtCore.Qt.QueuedConnection,
             )
 
     @staticmethod

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -28,6 +29,8 @@ from annolid.utils.citations import (
     validate_basic_citation_fields,
     validate_citation_metadata,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _widget_module_attr(name: str, default: Any) -> Any:
@@ -659,8 +662,12 @@ class AIChatViewerCitationsMixin:
                         f"Opened Three.js model: {local_path.name}"
                     )
                     return
-        except Exception:
-            pass
+        except (OSError, RuntimeError, TypeError, ValueError, AttributeError):
+            logger.debug(
+                "Failed to open local Three.js target %s",
+                local_path,
+                exc_info=True,
+            )
 
         parsed = self._normalize_url_for_open(target)
         if parsed is not None:
@@ -671,8 +678,12 @@ class AIChatViewerCitationsMixin:
                     if bool(manager.show_url_in_viewer(normalized)):
                         self.status_label.setText(f"Opened Three.js URL: {normalized}")
                         return
-                except Exception:
-                    pass
+                except (OSError, RuntimeError, TypeError, ValueError, AttributeError):
+                    logger.debug(
+                        "Failed to open Three.js URL %s",
+                        normalized,
+                        exc_info=True,
+                    )
 
         self.status_label.setText("Bot action failed: could not open Three.js content.")
 

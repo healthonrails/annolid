@@ -9,6 +9,7 @@ export/extract the curated frames to disk at any time.
 from __future__ import annotations
 
 from collections import OrderedDict
+import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
@@ -26,6 +27,8 @@ from annolid.services.frame_selection import (
     materialize_selected_frames,
     save_frame_selection_queue,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class _ThumbnailLoaderWorker(QtCore.QThread):
@@ -504,8 +507,19 @@ class FrameSelectionQueueWidget(QtWidgets.QWidget):
                             labeled.add(int(idx))
                         elif is_labeled_frame_payload(record, include_negative=True):
                             labeled.add(int(idx))
-            except Exception:
-                pass
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                KeyError,
+                AttributeError,
+                RuntimeError,
+            ):
+                logger.debug(
+                    "Failed to query AnnotationStore for frame selection queue in %s",
+                    folder,
+                    exc_info=True,
+                )
 
         self._negative_frames = negatives
         self._labeled_frames = labeled
@@ -844,8 +858,11 @@ class FrameSelectionQueueWidget(QtWidgets.QWidget):
                 worker.requestInterruption()
                 if worker.isRunning():
                     worker.wait(1500)
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError, TypeError):
+                logger.debug(
+                    "Failed to stop frame selection thumbnail worker cleanly",
+                    exc_info=True,
+                )
 
     def _on_thumbnail_ready(self, frame_index: int, qimage: object) -> None:
         if not isinstance(qimage, QtGui.QImage) or qimage.isNull():

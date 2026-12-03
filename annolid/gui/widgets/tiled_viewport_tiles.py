@@ -1,0 +1,958 @@
+"""Viewport pan/zoom state, pyramid level-of-detail tile scheduling, async polling, and HUD status for TiledImageView."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Iterable
+
+import numpy as np
+from qtpy import QtCore, QtGui, QtWidgets
+
+from annolid.gui.label_image_overlay import colorize_label_image
+from annolid.gui.large_image_modes import large_image_draw_mode_label
+from annolid.gui.shape_geometry import shapes_bounding_box
+from annolid.gui.tile_scheduler import TileRenderPlan, TileRequestScheduler
+from annolid.gui.widgets.tiled_overlay_geometry import (
+    TileCache,
+    TileKey,
+    prefetch_tile_keys,
+    prioritize_tile_keys,
+    select_pyramid_level,
+    tile_scene_metrics,
+    visible_tile_keys_for_rect,
+)
+from annolid.io.large_image import LargeImageBackend
+from annolid.io.large_image.common import array_to_qimage
+from annolid.utils.logger import logger
+
+
+class TiledViewportTilesMixin:
+    """Tile cache/level-of-detail scheduling, async tile result polling, viewport zoom/fit, and status HUD."""
+
+    def _queue_visible_tiles_refresh(self) -> None:
+        timer = getattr(self, "_visible_tiles_refresh_timer", None)
+        if timer is None:
+            self._refresh_visible_tiles_now()
+            return
+        try:
+            timer.start()
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Failed starting visible tiles refresh timer: %s", exc)
+            self._refresh_visible_tiles_now()
+
+    def viewport_state(self) -> dict[str, float | int | str]:
+        center = self.mapToScene(self.viewport().rect().center())
+        zoom_percent = int(round(self.current_scale() * 100.0))
+        return {
+            "zoom_percent": max(1, zoom_percent),
+            "center_x": float(center.x()),
+            "center_y": float(center.y()),
+            "fit_mode": str(self._fit_mode or "manual"),
+        }
+
+    def apply_viewport_state(self, state: dict | None) -> None:
+        data = dict(state or {})
+        fit_mode = str(data.get("fit_mode", self._fit_mode or "manual") or "manual")
+        if fit_mode == "fit_window":
+            self.fit_to_window()
+        elif fit_mode == "fit_width":
+            self.fit_to_width()
+        else:
+            self.set_zoom_percent(int(data.get("zoom_percent", 100) or 100))
+        if "center_x" in data and "center_y" in data:
+            self.centerOn(
+                float(data.get("center_x", 0.0)), float(data.get("center_y", 0.0))
+            )
+            self._queue_visible_tiles_refresh()
+        self._notify_host_large_image_document_changed()
+
+    def _clear_tile_items(self) -> None:
+        for item in self._tile_items.values():
+            self._scene.removeItem(item)
+        self._tile_items.clear()
+
+    def visible_tile_keys(self, level: int = 0) -> list[TileKey]:
+        return self._visible_tile_keys_for_backend(self.backend, level=level)
+
+    def _prefetch_tile_keys(
+        self,
+        visible_keys: Iterable[TileKey],
+        *,
+        backend: LargeImageBackend | None,
+        level: int,
+        limit: int = 12,
+    ) -> list[TileKey]:
+        if backend is None:
+            return []
+        try:
+            level_size = backend.get_level_shape(level)
+        except Exception as exc:
+            logger.debug("Failed reading level %s shape for prefetch: %s", level, exc)
+            return []
+        return prefetch_tile_keys(
+            visible_keys,
+            level_size=level_size,
+            tile_size=self.tile_size,
+            limit=limit,
+        )
+
+    def _build_tile_render_plan(
+        self,
+        *,
+        backend: LargeImageBackend | None,
+        level: int,
+        current_items: dict[TileKey, QtWidgets.QGraphicsPixmapItem],
+        tx: float = 0.0,
+        ty: float = 0.0,
+        sx: float = 1.0,
+        sy: float = 1.0,
+        rotation_deg: float = 0.0,
+    ) -> TileRenderPlan[TileKey]:
+        visible_keys = tuple(
+            self._visible_tile_keys_for_backend(
+                backend,
+                level=level,
+                tx=float(tx),
+                ty=float(ty),
+                sx=float(sx),
+                sy=float(sy),
+                rotation_deg=float(rotation_deg),
+            )
+        )
+        visible_key_set = set(visible_keys)
+        stale_keys = tuple(
+            key for key in list(current_items) if key not in visible_key_set
+        )
+        prefetch_keys = tuple(
+            self._prefetch_tile_keys(visible_keys, backend=backend, level=level)
+        )
+        return TileRenderPlan(
+            visible_keys=visible_keys,
+            prefetch_keys=prefetch_keys,
+            stale_keys=stale_keys,
+        )
+
+    def _remove_stale_tile_items(
+        self,
+        items: dict[TileKey, QtWidgets.QGraphicsPixmapItem],
+        stale_keys: Iterable[TileKey],
+    ) -> None:
+        for key in stale_keys:
+            item = items.pop(key, None)
+            if item is not None:
+                self._scene.removeItem(item)
+
+    def _scene_scale_for_backend(
+        self, backend: LargeImageBackend
+    ) -> tuple[float, float]:
+        full_w, full_h = self._content_size
+        level_w, level_h = backend.get_level_shape(0)
+        scale_x = float(full_w) / max(1, int(level_w))
+        scale_y = float(full_h) / max(1, int(level_h))
+        return scale_x, scale_y
+
+    def _tile_scene_metrics(
+        self,
+        backend: LargeImageBackend,
+        key: TileKey,
+        *,
+        tx: float = 0.0,
+        ty: float = 0.0,
+        sx: float = 1.0,
+        sy: float = 1.0,
+        rotation_deg: float = 0.0,
+    ) -> tuple[QtCore.QPointF, QtGui.QTransform]:
+        return tile_scene_metrics(
+            content_size=self._content_size,
+            level_size=backend.get_level_shape(key.level),
+            tile_size=self.tile_size,
+            key=key,
+            tx=tx,
+            ty=ty,
+            sx=sx,
+            sy=sy,
+            rotation_deg=rotation_deg,
+        )
+
+    def _update_existing_tile_items(
+        self,
+        *,
+        backend: LargeImageBackend,
+        item_map: dict[TileKey, QtWidgets.QGraphicsPixmapItem],
+        z_value_for_key,
+        tx: float = 0.0,
+        ty: float = 0.0,
+        sx: float = 1.0,
+        sy: float = 1.0,
+        rotation_deg: float = 0.0,
+        item_opacity: float | None = None,
+    ) -> None:
+        for key, item in list(item_map.items()):
+            position, transform = self._tile_scene_metrics(
+                backend,
+                key,
+                tx=tx,
+                ty=ty,
+                sx=sx,
+                sy=sy,
+                rotation_deg=rotation_deg,
+            )
+            item.setPos(position)
+            item.setTransform(transform)
+            item.setZValue(float(z_value_for_key(key)))
+            if item_opacity is not None:
+                item.setOpacity(max(0.0, min(1.0, float(item_opacity))))
+
+    def _apply_tile_images(
+        self,
+        *,
+        backend: LargeImageBackend,
+        tile_images: dict[TileKey, QtGui.QImage],
+        visible_keys: Iterable[TileKey],
+        item_map: dict[TileKey, QtWidgets.QGraphicsPixmapItem],
+        z_value_for_key,
+        tx: float = 0.0,
+        ty: float = 0.0,
+        sx: float = 1.0,
+        sy: float = 1.0,
+        rotation_deg: float = 0.0,
+        item_opacity: float | None = None,
+    ) -> None:
+        for key in visible_keys:
+            if key in item_map:
+                continue
+            cached = tile_images.get(key)
+            if cached is None:
+                continue
+            item = QtWidgets.QGraphicsPixmapItem(QtGui.QPixmap.fromImage(cached))
+            position, transform = self._tile_scene_metrics(
+                backend,
+                key,
+                tx=tx,
+                ty=ty,
+                sx=sx,
+                sy=sy,
+                rotation_deg=rotation_deg,
+            )
+            item.setPos(position)
+            item.setTransform(transform)
+            item.setZValue(float(z_value_for_key(key)))
+            if item_opacity is not None:
+                item.setOpacity(max(0.0, min(1.0, float(item_opacity))))
+            self._scene.addItem(item)
+            item_map[key] = item
+
+    def _visible_tile_keys_for_backend(
+        self,
+        backend: LargeImageBackend | None,
+        *,
+        level: int = 0,
+        tx: float = 0.0,
+        ty: float = 0.0,
+        sx: float = 1.0,
+        sy: float = 1.0,
+        rotation_deg: float = 0.0,
+    ) -> list[TileKey]:
+        if backend is None:
+            return []
+        rect = self.mapToScene(self.viewport().rect()).boundingRect()
+        return visible_tile_keys_for_rect(
+            scene_rect=rect,
+            content_size=self._content_size,
+            level_size=backend.get_level_shape(level),
+            tile_size=self.tile_size,
+            level=level,
+            tx=tx,
+            ty=ty,
+            sx=sx,
+            sy=sy,
+            rotation_deg=rotation_deg,
+        )
+
+    def current_scale(self) -> float:
+        transform = self.transform()
+        return float(transform.m11())
+
+    def _effective_scale_for_backend(
+        self,
+        backend: LargeImageBackend,
+        *,
+        sx: float = 1.0,
+        sy: float = 1.0,
+    ) -> float:
+        base_scale = max(1e-6, float(self.current_scale()))
+        scale_x = abs(float(sx))
+        scale_y = abs(float(sy))
+        full_w, full_h = self._content_size
+        if full_w > 0 and full_h > 0:
+            try:
+                level0_w, level0_h = backend.get_level_shape(0)
+            except Exception as exc:
+                logger.debug(
+                    "Failed reading level 0 shape for effective scale: %s", exc
+                )
+                level0_w, level0_h = full_w, full_h
+            if level0_w > 0 and level0_h > 0:
+                res_ratio = max(
+                    (float(full_w) / float(level0_w)) * scale_x,
+                    (float(full_h) / float(level0_h)) * scale_y,
+                )
+                return base_scale * max(1e-6, res_ratio)
+        return base_scale * max(1e-6, max(scale_x, scale_y))
+
+    def _select_level(self) -> int:
+        return self._select_level_for_backend(self.backend)
+
+    def _select_level_for_backend(
+        self,
+        backend: LargeImageBackend | None,
+        *,
+        sx: float = 1.0,
+        sy: float = 1.0,
+    ) -> int:
+        if backend is None:
+            return 0
+        levels = max(1, int(backend.get_level_count()))
+        if levels <= 1:
+            return 0
+        scale = self._effective_scale_for_backend(backend, sx=sx, sy=sy)
+        return select_pyramid_level(level_count=levels, effective_scale=scale)
+
+    def _prioritize_visible_keys(
+        self,
+        keys: list[TileKey],
+        *,
+        backend: LargeImageBackend | None,
+        tx: float = 0.0,
+        ty: float = 0.0,
+        sx: float = 1.0,
+        sy: float = 1.0,
+        rotation_deg: float = 0.0,
+    ) -> tuple[TileKey, ...]:
+        if not keys or backend is None:
+            return tuple(keys)
+        center = self.mapToScene(self.viewport().rect().center())
+        try:
+            level_size = backend.get_level_shape(int(keys[0].level))
+        except Exception as exc:
+            logger.debug(
+                "Failed reading level shape while prioritizing visible tiles: %s", exc
+            )
+            return tuple(keys)
+        return prioritize_tile_keys(
+            keys,
+            center=center,
+            content_size=self._content_size,
+            level_size=level_size,
+            tile_size=self.tile_size,
+            tx=tx,
+            ty=ty,
+            sx=sx,
+            sy=sy,
+            rotation_deg=rotation_deg,
+        )
+
+    def _poll_pending_tile_results(self) -> None:
+        updated = False
+        raster_ready = self._tile_scheduler.take_completed()
+        if raster_ready and self.backend is not None and self._base_raster_visible:
+            visible = tuple(
+                key for key in self._current_visible_raster_keys if key in raster_ready
+            )
+            if visible:
+                self._apply_tile_images(
+                    backend=self.backend,
+                    tile_images={key: raster_ready[key] for key in visible},
+                    visible_keys=visible,
+                    item_map=self._tile_items,
+                    z_value_for_key=lambda key: -10.0 - key.level,
+                    rotation_deg=0.0,
+                )
+                updated = True
+        for runtime in self._raster_overlay_layers.values():
+            scheduler = runtime.tile_scheduler
+            if scheduler is None:
+                continue
+            overlay_ready = scheduler.take_completed()
+            if not overlay_ready or not runtime.visible:
+                continue
+            visible = tuple(
+                key for key in runtime.current_visible_keys if key in overlay_ready
+            )
+            if not visible:
+                continue
+            self._apply_tile_images(
+                backend=runtime.backend,
+                tile_images={key: overlay_ready[key] for key in visible},
+                visible_keys=visible,
+                item_map=runtime.tile_items,
+                z_value_for_key=lambda key, z=runtime.z_index: float(z)
+                + (float(key.level) * -0.05),
+                tx=float(runtime.tx),
+                ty=float(runtime.ty),
+                sx=float(runtime.sx),
+                sy=float(runtime.sy),
+                rotation_deg=float(runtime.rotation_deg),
+                item_opacity=runtime.opacity,
+            )
+            updated = True
+        label_ready = self._label_tile_scheduler.take_completed()
+        if (
+            label_ready
+            and self._label_backend is not None
+            and self._label_overlay_visible
+        ):
+            visible = tuple(
+                key for key in self._current_visible_label_keys if key in label_ready
+            )
+            if visible:
+                self._apply_tile_images(
+                    backend=self._label_backend,
+                    tile_images={key: label_ready[key] for key in visible},
+                    visible_keys=visible,
+                    item_map=self._label_tile_items,
+                    z_value_for_key=lambda key: 20.0 + float(key.level) * -0.1,
+                    tx=float(self._label_transform["tx"]),
+                    ty=float(self._label_transform["ty"]),
+                    sx=float(self._label_transform["sx"]),
+                    sy=float(self._label_transform["sy"]),
+                    rotation_deg=0.0,
+                )
+                updated = True
+        if updated:
+            self.viewport().update()
+            self._notify_host_large_image_document_changed()
+        stats = self.tile_scheduler_stats()
+        if (
+            not int(stats["raster"].get("outstanding_requests", 0))
+            and not int(stats["label"].get("outstanding_requests", 0))
+            and not int(stats["raster_overlays"].get("outstanding_requests", 0))
+        ):
+            self._tile_result_timer.stop()
+        self._refresh_status_overlay()
+
+    def _refresh_tile_layer(
+        self,
+        *,
+        backend: LargeImageBackend,
+        level: int,
+        item_map: dict[TileKey, QtWidgets.QGraphicsPixmapItem],
+        tile_cache: TileCache,
+        scheduler: TileRequestScheduler,
+        z_value_for_key,
+        tx: float = 0.0,
+        ty: float = 0.0,
+        sx: float = 1.0,
+        sy: float = 1.0,
+        rotation_deg: float = 0.0,
+        item_opacity: float | None = None,
+        prime_count: int = 2,
+    ) -> tuple[TileKey, ...]:
+        plan = self._build_tile_render_plan(
+            backend=backend,
+            level=level,
+            current_items=item_map,
+            tx=tx,
+            ty=ty,
+            sx=sx,
+            sy=sy,
+            rotation_deg=rotation_deg,
+        )
+        ordered_visible = self._prioritize_visible_keys(
+            list(plan.visible_keys),
+            backend=backend,
+            tx=tx,
+            ty=ty,
+            sx=sx,
+            sy=sy,
+            rotation_deg=rotation_deg,
+        )
+        self._remove_stale_tile_items(item_map, plan.stale_keys)
+        tile_images = scheduler.schedule(
+            ordered_visible,
+            prefetch_keys=plan.prefetch_keys,
+            prime_keys=ordered_visible[: max(0, int(prime_count))],
+        )
+        tile_images.update(
+            {
+                key: cached
+                for key in ordered_visible
+                if (cached := tile_cache.get(key)) is not None
+            }
+        )
+        self._apply_tile_images(
+            backend=backend,
+            tile_images=tile_images,
+            visible_keys=ordered_visible,
+            item_map=item_map,
+            z_value_for_key=z_value_for_key,
+            tx=tx,
+            ty=ty,
+            sx=sx,
+            sy=sy,
+            rotation_deg=rotation_deg,
+            item_opacity=item_opacity,
+        )
+        if int(scheduler.stats().outstanding_requests) > 0:
+            self._tile_result_timer.start()
+        return ordered_visible
+
+    def _refresh_visible_tiles_now(self) -> None:
+        if self.backend is None:
+            self._last_visible_tile_count = 0
+            self._current_visible_raster_keys = ()
+            self._refresh_status_overlay()
+            return
+        if not self._base_raster_visible:
+            self._last_visible_tile_count = 0
+            self._current_visible_raster_keys = ()
+            self._remove_stale_tile_items(
+                self._tile_items, list(self._tile_items.keys())
+            )
+            self._refresh_visible_raster_overlay_tiles()
+            self._refresh_visible_label_tiles()
+            self._refresh_status_overlay()
+            return
+        # Show the preview thumbnail when zoomed out on single-level base images,
+        # while still refreshing overlays (which have no thumbnail fallback).
+        if self.current_scale() < 0.2 and self.backend.get_level_count() <= 1:
+            self._remove_stale_tile_items(
+                self._tile_items, list(self._tile_items.keys())
+            )
+            self._last_raster_level = 0
+            self._last_visible_tile_count = 0
+            self._current_visible_raster_keys = ()
+            self._refresh_visible_raster_overlay_tiles()
+            self._refresh_visible_label_tiles()
+            self._refresh_status_overlay()
+            return
+        level = self._select_level()
+        ordered_visible = self._refresh_tile_layer(
+            backend=self.backend,
+            level=level,
+            item_map=self._tile_items,
+            tile_cache=self.tile_cache,
+            scheduler=self._tile_scheduler,
+            z_value_for_key=lambda key: -10.0 - key.level,
+            prime_count=4,
+        )
+        self._last_raster_level = int(level)
+        self._last_visible_tile_count = len(ordered_visible)
+        self._current_visible_raster_keys = ordered_visible
+        self._refresh_visible_raster_overlay_tiles()
+        self._refresh_visible_label_tiles()
+        self._refresh_status_overlay()
+
+    def refresh_visible_tiles(self) -> None:
+        self._refresh_visible_tiles_now()
+
+    def _refresh_visible_raster_overlay_tiles(self) -> None:
+        for runtime in self._raster_overlay_layers.values():
+            if not runtime.visible:
+                self._remove_stale_tile_items(
+                    runtime.tile_items,
+                    list(runtime.tile_items.keys()),
+                )
+                runtime.last_level = 0
+                runtime.last_visible_tile_count = 0
+                runtime.current_visible_keys = ()
+                continue
+            backend = runtime.backend
+            scheduler = runtime.tile_scheduler
+            if backend is None or scheduler is None:
+                continue
+            if not self._content_size[0] or not self._content_size[1]:
+                continue
+            # Unlike the base raster, overlays do not have a thumbnail pixmap
+            # fallback. Keep scheduling visible tiles at low zoom so a checked
+            # overlay still appears when zoomed out or when the base TIFF is hidden.
+            level = self._select_level_for_backend(
+                backend, sx=float(runtime.sx), sy=float(runtime.sy)
+            )
+            ordered_visible = self._refresh_tile_layer(
+                backend=backend,
+                level=level,
+                item_map=runtime.tile_items,
+                tile_cache=runtime.tile_cache,
+                scheduler=scheduler,
+                z_value_for_key=lambda key, z=runtime.z_index: float(z)
+                + (float(key.level) * -0.05),
+                tx=float(runtime.tx),
+                ty=float(runtime.ty),
+                sx=float(runtime.sx),
+                sy=float(runtime.sy),
+                rotation_deg=float(runtime.rotation_deg),
+                item_opacity=runtime.opacity,
+                prime_count=2,
+            )
+            runtime.last_level = int(level)
+            runtime.last_visible_tile_count = len(ordered_visible)
+            runtime.current_visible_keys = ordered_visible
+
+    def _refresh_visible_label_tiles(self) -> None:
+        backend = self._label_backend
+        if backend is None or not self._label_overlay_visible:
+            self._clear_label_tile_items()
+            self._last_label_level = 0
+            self._last_label_visible_tile_count = 0
+            self._current_visible_label_keys = ()
+            self._refresh_status_overlay()
+            return
+        if not self._content_size[0] or not self._content_size[1]:
+            return
+        sx = float(self._label_transform["sx"])
+        sy = float(self._label_transform["sy"])
+        tx = float(self._label_transform["tx"])
+        ty = float(self._label_transform["ty"])
+        effective_scale = self._effective_scale_for_backend(backend, sx=sx, sy=sy)
+        try:
+            level0_w, level0_h = backend.get_level_shape(0)
+        except Exception as exc:
+            logger.debug("Failed reading label backend level 0 shape: %s", exc)
+            level0_w, level0_h = self._content_size
+        is_large_single_level = backend.get_level_count() <= 1 and (
+            level0_w > self.tile_size * 4 or level0_h > self.tile_size * 4
+        )
+        if effective_scale < 0.2 and is_large_single_level:
+            self._clear_label_tile_items()
+            self._last_label_level = 0
+            self._last_label_visible_tile_count = 0
+            self._current_visible_label_keys = ()
+            self._refresh_status_overlay()
+            return
+        level = self._select_level_for_backend(backend, sx=sx, sy=sy)
+        ordered_visible = self._refresh_tile_layer(
+            backend=backend,
+            level=level,
+            item_map=self._label_tile_items,
+            tile_cache=self._label_tile_cache,
+            scheduler=self._label_tile_scheduler,
+            z_value_for_key=lambda key: 20.0 + float(key.level) * -0.1,
+            tx=tx,
+            ty=ty,
+            sx=sx,
+            sy=sy,
+            rotation_deg=0.0,
+            prime_count=2,
+        )
+        self._last_label_level = int(level)
+        self._last_label_visible_tile_count = len(ordered_visible)
+        self._current_visible_label_keys = ordered_visible
+        self._refresh_status_overlay()
+
+    def _load_raster_tile(self, key: TileKey) -> QtGui.QImage:
+        if self.backend is None:
+            return QtGui.QImage()
+        x = key.tx * self.tile_size
+        y = key.ty * self.tile_size
+        region = self.backend.read_region(
+            x, y, self.tile_size, self.tile_size, level=key.level
+        )
+        return region if isinstance(region, QtGui.QImage) else array_to_qimage(region)
+
+    def _load_raster_overlay_tile(self, layer_id: str, key: TileKey) -> QtGui.QImage:
+        runtime = self._raster_overlay_layers.get(str(layer_id or ""))
+        if runtime is None:
+            return QtGui.QImage()
+        backend = runtime.backend
+        x = key.tx * self.tile_size
+        y = key.ty * self.tile_size
+        region = backend.read_region(
+            x, y, self.tile_size, self.tile_size, level=key.level
+        )
+        return region if isinstance(region, QtGui.QImage) else array_to_qimage(region)
+
+    def _load_label_tile(self, key: TileKey) -> QtGui.QImage:
+        backend = self._label_backend
+        if backend is None:
+            return QtGui.QImage()
+        x = key.tx * self.tile_size
+        y = key.ty * self.tile_size
+        region = backend.read_region(
+            x, y, self.tile_size, self.tile_size, level=key.level
+        )
+        rgba = colorize_label_image(
+            np.asarray(region),
+            opacity=self._label_overlay_opacity,
+            selected_label=self._selected_label_value,
+        )
+        return array_to_qimage(rgba)
+
+    def tile_scheduler_stats(self) -> dict[str, dict[str, int]]:
+        raster = self._tile_scheduler.stats()
+        label = self._label_tile_scheduler.stats()
+        overlay_outstanding = 0
+        overlay_hits = 0
+        overlay_misses = 0
+        for runtime in self._raster_overlay_layers.values():
+            scheduler = runtime.tile_scheduler
+            if scheduler is None:
+                continue
+            stats = scheduler.stats()
+            overlay_outstanding += int(stats.outstanding_requests)
+            overlay_hits += int(stats.cache_hits)
+            overlay_misses += int(stats.cache_misses)
+        return {
+            "raster": dict(raster.__dict__),
+            "label": dict(label.__dict__),
+            "raster_overlays": {
+                "outstanding_requests": int(overlay_outstanding),
+                "cache_hits": int(overlay_hits),
+                "cache_misses": int(overlay_misses),
+            },
+        }
+
+    def debug_status_text(self) -> str:
+        document = None
+        host = self._host_window
+        if host is not None:
+            getter = getattr(host, "currentLargeImageDocument", None)
+            if callable(getter):
+                try:
+                    document = getter()
+                except Exception as exc:
+                    logger.debug(
+                        "Failed fetching large-image document for debug status: %s",
+                        exc,
+                    )
+                    document = None
+        backend_name = "unknown"
+        cache_name = "source"
+        page_text = "1/1"
+        surface_text = self._status_overlay_surface_text()
+        if document is not None:
+            backend_name = str(document.backend_name or backend_name)
+            page_text = "%d/%d" % (
+                int(getattr(document, "current_page", 0) or 0) + 1,
+                max(1, int(getattr(document, "page_count", 1) or 1)),
+            )
+            cache_metadata = dict(getattr(document, "cache_metadata", {}) or {})
+            cache_path = str(
+                cache_metadata.get("optimized_cache_path", "") or ""
+            ).strip()
+            if cache_path:
+                cache_name = Path(cache_path).name
+        elif self.backend is not None:
+            backend_name = str(
+                getattr(self.backend, "name", backend_name) or backend_name
+            )
+            if hasattr(self.backend, "get_current_page") and hasattr(
+                self.backend, "get_page_count"
+            ):
+                try:
+                    page_text = "%d/%d" % (
+                        int(self.backend.get_current_page() or 0) + 1,
+                        max(1, int(self.backend.get_page_count() or 1)),
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "Failed reading backend page text for debug status: %s", exc
+                    )
+                    page_text = "1/1"
+        stats = self.tile_scheduler_stats()
+        raster_stats = dict(stats.get("raster", {}) or {})
+        label_stats = dict(stats.get("label", {}) or {})
+        overlay_stats = dict(stats.get("raster_overlays", {}) or {})
+        return "\n".join(
+            [
+                surface_text,
+                "backend=%s page=%s level=%d zoom=%d%%"
+                % (
+                    backend_name,
+                    page_text,
+                    int(self._last_raster_level),
+                    int(round(self.current_scale() * 100.0)),
+                ),
+                "tiles=%d label_tiles=%d pending=%d hits=%d misses=%d"
+                % (
+                    int(self._last_visible_tile_count),
+                    int(self._last_label_visible_tile_count),
+                    int(raster_stats.get("outstanding_requests", 0))
+                    + int(label_stats.get("outstanding_requests", 0)),
+                    int(raster_stats.get("cache_hits", 0))
+                    + int(label_stats.get("cache_hits", 0)),
+                    int(raster_stats.get("cache_misses", 0))
+                    + int(label_stats.get("cache_misses", 0)),
+                ),
+                "raster_overlay_layers=%d overlay_pending=%d overlay_hits=%d overlay_misses=%d"
+                % (
+                    len(self._raster_overlay_layers),
+                    int(overlay_stats.get("outstanding_requests", 0)),
+                    int(overlay_stats.get("cache_hits", 0)),
+                    int(overlay_stats.get("cache_misses", 0)),
+                ),
+                "cache=%s" % cache_name,
+            ]
+        )
+
+    def _status_overlay_surface_text(self) -> str:
+        host = self._host_window
+        document = None
+        if host is not None:
+            getter = getattr(host, "currentLargeImageDocument", None)
+            if callable(getter):
+                try:
+                    document = getter()
+                except Exception as exc:
+                    logger.debug(
+                        "Failed fetching large-image document for status surface text: %s",
+                        exc,
+                    )
+                    document = None
+        surface = str(getattr(document, "surface", "tiled") or "tiled")
+        draw_mode = str(
+            getattr(document, "draw_mode", self.createMode or "polygon") or "polygon"
+        )
+        if surface == "canvas":
+            return "Canvas Preview | %s" % large_image_draw_mode_label(draw_mode)
+        if bool(getattr(document, "editing", True)):
+            return "Tiled Viewer | Editing"
+        return "Tiled Viewer | %s" % large_image_draw_mode_label(draw_mode)
+
+    def _position_status_overlay(self) -> None:
+        overlay = getattr(self, "_status_overlay", None)
+        if overlay is None:
+            return
+        margin = 12
+        overlay.adjustSize()
+        size = overlay.sizeHint()
+        overlay.resize(size)
+        viewport = self.viewport().rect()
+        overlay.move(
+            max(margin, viewport.left() + margin),
+            max(margin, viewport.top() + margin),
+        )
+        if self.hasBehaviorOverlay():
+            self._request_behavior_overlay_repaint()
+
+    def _refresh_status_overlay(self) -> None:
+        overlay = getattr(self, "_status_overlay", None)
+        if overlay is None:
+            return
+        if self.backend is None or not any(self._content_size):
+            overlay.set_status(surface_text="", details_text="", visible=False)
+            return
+        stats = self.tile_scheduler_stats()
+        raster_stats = dict(stats.get("raster", {}) or {})
+        label_stats = dict(stats.get("label", {}) or {})
+        details = [
+            "backend=%s page=%s level=%d zoom=%d%%"
+            % (
+                str(getattr(self.backend, "name", "unknown") or "unknown"),
+                "%d/%d"
+                % (
+                    int(getattr(self.backend, "get_current_page", lambda: 0)() or 0)
+                    + 1,
+                    max(
+                        1,
+                        int(getattr(self.backend, "get_page_count", lambda: 1)() or 1),
+                    ),
+                ),
+                int(self._last_raster_level),
+                int(round(self.current_scale() * 100.0)),
+            ),
+            "visible tiles=%d label tiles=%d"
+            % (
+                int(self._last_visible_tile_count),
+                int(self._last_label_visible_tile_count),
+            ),
+            "requests=%d hits=%d misses=%d"
+            % (
+                int(raster_stats.get("outstanding_requests", 0))
+                + int(label_stats.get("outstanding_requests", 0)),
+                int(raster_stats.get("cache_hits", 0))
+                + int(label_stats.get("cache_hits", 0)),
+                int(raster_stats.get("cache_misses", 0))
+                + int(label_stats.get("cache_misses", 0)),
+            ),
+        ]
+        host = self._host_window
+        if host is not None:
+            getter = getattr(host, "currentLargeImageDocument", None)
+            if callable(getter):
+                try:
+                    document = getter()
+                except Exception as exc:
+                    logger.debug(
+                        "Failed fetching large-image document for status overlay: %s",
+                        exc,
+                    )
+                    document = None
+                else:
+                    cache_metadata = dict(getattr(document, "cache_metadata", {}) or {})
+                    cache_path = str(
+                        cache_metadata.get("optimized_cache_path", "") or ""
+                    ).strip()
+                    details.append(
+                        "cache=%s"
+                        % (Path(cache_path).name if cache_path else "source image")
+                    )
+        overlay.set_status(
+            surface_text=self._status_overlay_surface_text(),
+            details_text="\n".join(details),
+            visible=True,
+        )
+        self._position_status_overlay()
+
+    def set_zoom_percent(self, percent: int) -> None:
+        if not self._content_size[0] or not self._content_size[1]:
+            return
+        self._fit_mode = "manual"
+        self.resetTransform()
+        factor = max(0.01, float(percent) / 100.0)
+        self.scale(factor, factor)
+        self._refresh_overlay_render_metrics()
+        self._queue_visible_tiles_refresh()
+        self._notify_host_large_image_document_changed()
+
+    def fit_to_window(self) -> None:
+        self._fit_mode = "fit_window"
+        self.fitInView(self.sceneRect(), QtCore.Qt.KeepAspectRatio)
+        self._refresh_overlay_render_metrics()
+        self._queue_visible_tiles_refresh()
+        self._notify_host_large_image_document_changed()
+
+    def fit_to_width(self) -> None:
+        self._fit_mode = "fit_width"
+        rect = self.sceneRect()
+        if rect.width() <= 0:
+            return
+        self.resetTransform()
+        viewport_width = max(1, self.viewport().width())
+        factor = viewport_width / rect.width()
+        self.scale(factor, factor)
+        self._refresh_overlay_render_metrics()
+        self._queue_visible_tiles_refresh()
+        self._notify_host_large_image_document_changed()
+
+    def fit_to_selection(self, shapes=None) -> bool:
+        target_shapes = list(
+            shapes if shapes is not None else (self.selectedShapes or [])
+        )
+        if not target_shapes:
+            return False
+        bbox = shapes_bounding_box(target_shapes)
+        if bbox is None:
+            return False
+        min_x, min_y, max_x, max_y = bbox
+        width = max(16.0, float(max_x - min_x))
+        height = max(16.0, float(max_y - min_y))
+        pad_x = width * 0.125
+        pad_y = height * 0.125
+        target_rect = QtCore.QRectF(
+            min_x - pad_x,
+            min_y - pad_y,
+            width + 2.0 * pad_x,
+            height + 2.0 * pad_y,
+        )
+        self._fit_mode = "manual"
+        self.fitInView(target_rect, QtCore.Qt.KeepAspectRatio)
+        self._refresh_overlay_render_metrics()
+        self._queue_visible_tiles_refresh()
+        self._notify_host_large_image_document_changed()
+        return True
+
+
+__all__ = [
+    "TiledViewportTilesMixin",
+]

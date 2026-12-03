@@ -978,8 +978,9 @@ class IdentityGovernorDialog(QtWidgets.QDialog):
         if apply_changes and not self._confirm_apply():
             return
 
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         self._set_running_state(True, apply_changes=apply_changes)
-        thread = QtCore.QThread(self)
         worker = _IdentityRepairWorker(
             lambda: self._execute_repair(
                 annotation_dir=annotation_dir,
@@ -991,7 +992,6 @@ class IdentityGovernorDialog(QtWidgets.QDialog):
                 apply_changes=apply_changes,
             )
         )
-        worker.moveToThread(thread)
 
         def _on_succeeded(result: IdentityGovernorResult) -> None:
             set_widget_busy_cursor(self, False)
@@ -1012,17 +1012,21 @@ class IdentityGovernorDialog(QtWidgets.QDialog):
             self._set_running_state(False)
             self._worker = None
             self._worker_thread = None
-            worker.deleteLater()
-            thread.deleteLater()
+            self._worker_bridge = None
 
+        thread, bridge = attach_worker_to_thread(
+            worker,
+            owner=self,
+            on_thread_finished=_cleanup,
+        )
         thread.started.connect(worker.run)
-        worker.succeeded.connect(_on_succeeded)
-        worker.failed.connect(_on_failed)
-        worker.finished.connect(thread.quit)
-        thread.finished.connect(_cleanup)
+        bridge.connect(worker.succeeded, _on_succeeded, arity=1)
+        bridge.connect(worker.failed, _on_failed, arity=1)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
 
         self._worker_thread = thread
         self._worker = worker
+        self._worker_bridge = bridge
         thread.start()
 
     def _run(self, *, apply_changes: bool) -> None:

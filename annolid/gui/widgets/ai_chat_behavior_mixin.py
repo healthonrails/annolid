@@ -116,8 +116,11 @@ class AIChatBehaviorMixin:
                             if str(name).strip()
                         ]
                     )
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed reading existing flag names from flag_widget",
+                    exc_info=True,
+                )
         flags_controller = getattr(host, "flags_controller", None)
         if flags_controller is not None:
             try:
@@ -130,8 +133,10 @@ class AIChatBehaviorMixin:
                             if str(name).strip()
                         ]
                     )
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed reading pinned_flags from flags_controller", exc_info=True
+                )
         behavior_controller = getattr(host, "behavior_controller", None)
         if behavior_controller is not None:
             try:
@@ -735,16 +740,22 @@ class AIChatBehaviorMixin:
                         mark_type=mark_type,
                         color=color,
                     )
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, ValueError, AttributeError):
+                    logger.debug(
+                        "Failed adding skipped behavior mark to behavior controller",
+                        exc_info=True,
+                    )
         self._update_behavior_label_skipped_overlay_records(context)
         host = context.get("host")
         refresh_overlay = getattr(host, "_refresh_behavior_overlay", None)
         if callable(refresh_overlay):
             try:
                 refresh_overlay(getattr(host, "frame_number", pred_range[0]))
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed refreshing behavior overlay after skipped prediction",
+                    exc_info=True,
+                )
         return normalized_prediction
 
     def _save_behavior_segment_progress(
@@ -1581,8 +1592,12 @@ class AIChatBehaviorMixin:
                 if pct is not None:
                     try:
                         pred_worker.report_progress(int(pct))
-                    except Exception:
-                        pass
+                    except (RuntimeError, TypeError, ValueError, AttributeError):
+                        logger.debug(
+                            "Failed reporting behavior description progress %r",
+                            pct,
+                            exc_info=True,
+                        )
                 pred_worker.report_preview(dict(info))
 
             return describe_video_behavior_headless(
@@ -1989,8 +2004,10 @@ class AIChatBehaviorMixin:
                 try:
                     clear_generic_marks(mark_type="behavior_no_behavior")
                     clear_generic_marks(mark_type="behavior_unclassified")
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, AttributeError):
+                    logger.debug(
+                        "Failed clearing skipped behavior generic marks", exc_info=True
+                    )
 
             if not intervals and (resumed_predictions or resumed_skipped_predictions):
                 self._behavior_label_run_context = {

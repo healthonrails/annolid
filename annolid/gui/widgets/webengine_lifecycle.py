@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import logging
 import sys
 from typing import Any, Callable, Optional
 
 from qtpy import QtCore
+
+logger = logging.getLogger(__name__)
 
 
 def try_load_qtwebengine_widgets() -> Optional[Any]:
@@ -21,8 +24,11 @@ def try_load_qtwebengine_widgets() -> Optional[Any]:
 
         configure_qtwebengine_resource_paths()
         configure_qtwebengine_chromium_flags()
-    except Exception:
-        pass
+    except (ImportError, OSError, RuntimeError, AttributeError, TypeError, ValueError):
+        logger.debug(
+            "Failed to preconfigure QtWebEngine runtime environment",
+            exc_info=True,
+        )
     try:
         from qtpy import QtWebEngineWidgets as _qwe  # type: ignore
 

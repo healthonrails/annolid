@@ -532,8 +532,12 @@ class RealtimeManager(QtCore.QObject):
                 self.realtime_control_widget.set_running(False)
                 self._set_widget_state("error", message)
                 return False
-            except Exception:
-                pass
+            except (OSError, ValueError, TypeError):
+                logger.debug(
+                    "Skipping TCP port availability preflight for %s",
+                    publisher,
+                    exc_info=True,
+                )
 
         try:
             self.start_realtime_inference(realtime_config, extras)
@@ -1226,8 +1230,11 @@ class RealtimeManager(QtCore.QObject):
             try:
                 if fd >= 0:
                     os.close(fd)
-            except Exception:
-                pass
+            except OSError:
+                logger.debug(
+                    "Failed closing temporary bot report frame fd",
+                    exc_info=True,
+                )
             if qimage.save(temp_path, "JPG", 85):
                 return temp_path
             Path(temp_path).unlink(missing_ok=True)
@@ -1372,8 +1379,11 @@ class RealtimeManager(QtCore.QObject):
             json.dump(entry, fp, default=_json_default)
             fp.write("\n")
             fp.flush()
-        except Exception:
-            pass
+        except (OSError, TypeError, ValueError):
+            logger.debug(
+                "Failed writing realtime bot event log entry",
+                exc_info=True,
+            )
 
     # ------------------------------------------------------------------ Shape conversion
     @staticmethod
@@ -2043,5 +2053,8 @@ class RealtimeManager(QtCore.QObject):
                 getattr(self.window, "frame_number", 0),
                 getattr(self.window, "filename", None),
             )
-        except Exception:
-            pass
+        except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
+            logger.debug(
+                "Failed reloading predicted shapes after stopping realtime inference",
+                exc_info=True,
+            )

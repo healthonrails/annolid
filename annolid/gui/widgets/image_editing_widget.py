@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import logging
 import os
 from pathlib import Path
 import shlex
@@ -31,8 +32,10 @@ from annolid.image_editing.types import (
 
 try:
     from annolid.utils.annotation_compat import shape_to_mask  # type: ignore
-except Exception:
+except (ImportError, OSError):
     shape_to_mask = None  # type: ignore
+
+logger = logging.getLogger(__name__)
 
 _MAX_CACHED_DIFFUSERS_MODELS = 2
 _MAX_PREVIEW_TEMP_FILES = 24
@@ -700,13 +703,17 @@ class ImageEditingDockWidget(QtWidgets.QDockWidget):
         if backend is not None and hasattr(backend, "cancel"):
             try:
                 backend.cancel()
-            except Exception:
-                pass
+            except (RuntimeError, OSError, AttributeError, ImageEditingError):
+                logger.debug(
+                    "Failed cancelling active image-editing backend", exc_info=True
+                )
         if self._worker is not None:
             try:
                 self._worker.request_stop()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError):
+                logger.debug(
+                    "Failed requesting stop on image-editing worker", exc_info=True
+                )
         self._set_status_text("Cancelling…")
 
     def unload_cached_backends(self) -> None:
@@ -717,8 +724,10 @@ class ImageEditingDockWidget(QtWidgets.QDockWidget):
             if hasattr(backend, "unload"):
                 try:
                     backend.unload()
-                except Exception:
-                    pass
+                except (RuntimeError, OSError, AttributeError, ImageEditingError):
+                    logger.debug(
+                        "Failed unloading cached image-editing backend", exc_info=True
+                    )
         self._set_status_text("Cached models unloaded.")
 
     def _cleanup_unpinned_temp_files(self, *, keep_recent: int = 0) -> None:
@@ -747,8 +756,10 @@ class ImageEditingDockWidget(QtWidgets.QDockWidget):
             try:
                 self._thread.quit()
                 self._thread.wait(int(wait_ms))
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed waiting for image-editing thread shutdown", exc_info=True
+                )
         self._worker = None
         self._thread = None
         with self._cache_lock:
@@ -788,8 +799,10 @@ class ImageEditingDockWidget(QtWidgets.QDockWidget):
                 val = settings.value(key, "")
                 if isinstance(val, str) and val.strip():
                     widget.setText(val.strip())
-        except Exception:
-            pass
+        except (RuntimeError, OSError, TypeError, ValueError, AttributeError):
+            logger.debug(
+                "Failed loading persisted image-editing preferences", exc_info=True
+            )
 
     def _save_persisted_preferences(self) -> None:
         settings = self._settings_object()
@@ -827,8 +840,10 @@ class ImageEditingDockWidget(QtWidgets.QDockWidget):
                 "image_editing/sd_cli_path",
                 self.editor_widget.sd_cli_edit.text().strip(),
             )
-        except Exception:
-            pass
+        except (RuntimeError, OSError, TypeError, ValueError, AttributeError):
+            logger.debug(
+                "Failed saving persisted image-editing preferences", exc_info=True
+            )
 
     def _match_active_frame_size(self) -> None:
         getter = getattr(self.window, "_get_pil_image_from_state", None)
@@ -1002,8 +1017,11 @@ class ImageEditingDockWidget(QtWidgets.QDockWidget):
                 if hasattr(old_backend, "unload"):
                     try:
                         old_backend.unload()
-                    except Exception:
-                        pass
+                    except (RuntimeError, OSError, AttributeError, ImageEditingError):
+                        logger.debug(
+                            "Failed unloading evicted image-editing backend",
+                            exc_info=True,
+                        )
             return backend
 
         if cfg.backend == "openai_compat":
@@ -1157,8 +1175,11 @@ def _point_to_xy(point) -> Tuple[float, float]:
     if hasattr(point, "x") and hasattr(point, "y"):
         try:
             return (float(point.x()), float(point.y()))
-        except Exception:
-            pass
+        except (TypeError, ValueError, AttributeError):
+            logger.debug(
+                "Point x()/y() extraction failed for %s; trying sequence fallback",
+                type(point).__name__,
+            )
     if isinstance(point, (list, tuple)) and len(point) >= 2:
         return (float(point[0]), float(point[1]))
     raise ValueError(f"Unsupported point type: {point!r}")

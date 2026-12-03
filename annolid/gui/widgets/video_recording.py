@@ -408,8 +408,12 @@ def open_video_writer_with_fallback(
         if writer is not None:
             try:
                 writer.release()
-            except Exception:
-                pass
+            except (cv2.error, OSError, RuntimeError, AttributeError):
+                logger.debug(
+                    "Failed releasing video writer during codec probe %s",
+                    codec,
+                    exc_info=True,
+                )
         # Clean any 0-byte stub created by a failed codec probe.
         try:
             if output_path.exists() and output_path.stat().st_size == 0:
@@ -1352,8 +1356,11 @@ class RecordingWidget(QtWidgets.QWidget):
                 candidate = self._default_dir_getter()
                 if candidate and Path(candidate).is_dir():
                     return str(candidate)
-            except Exception:
-                pass
+            except (OSError, RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed resolving default recording directory from getter",
+                    exc_info=True,
+                )
         return str(Path.home())
 
     def _resolve_source_stem(self) -> str:
@@ -1366,8 +1373,10 @@ class RecordingWidget(QtWidgets.QWidget):
                     ).strip("_")
                     if safe:
                         return safe[:64]
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed resolving recording source stem from getter", exc_info=True
+                )
         return "canvas"
 
     def _resolve_output_path(self, output_path: Optional[str | Path]) -> Optional[Path]:
@@ -1413,8 +1422,10 @@ class RecordingWidget(QtWidgets.QWidget):
                     val = float(src_fps)
                     if np.isfinite(val) and _MIN_FPS <= val <= _MAX_FPS:
                         return val
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed resolving source FPS for video recording", exc_info=True
+                )
         return float(self._config.fps)
 
     def _resolve_target_widget(self) -> Any:
@@ -1424,15 +1435,19 @@ class RecordingWidget(QtWidgets.QWidget):
                 win = self._window_getter()
                 if win is not None:
                     return win
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed resolving target window for video recording", exc_info=True
+                )
         if source == "active_view" and callable(self._active_view_getter):
             try:
                 active = self._active_view_getter()
                 if active is not None:
                     return active
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed resolving active view for video recording", exc_info=True
+                )
         return self._canvas_or_none()
 
     def _pixmap_to_bgr(self, pixmap: QtGui.QPixmap) -> Optional[np.ndarray]:

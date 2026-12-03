@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from typing import Iterable, Sequence, Tuple
 
 from qtpy import QtWidgets
@@ -10,6 +11,8 @@ from annolid.features.dino_models import (
     resolve_dino_model_id,
 )
 from annolid.segmentation.dino_kpseg import defaults as dino_defaults
+
+logger = logging.getLogger(__name__)
 
 
 DINO_HEAD_TYPE_OPTIONS: Tuple[Tuple[str, str], ...] = (
@@ -101,13 +104,19 @@ def apply_dino_head_control_state(
     for widget in relational_controls:
         try:
             widget.setEnabled(relational_enabled)
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError, TypeError):
+            logger.debug(
+                "Failed to update enabled state on DINO relational control",
+                exc_info=True,
+            )
     for widget in multitask_controls:
         try:
             widget.setEnabled(multitask_enabled)
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError, TypeError):
+            logger.debug(
+                "Failed to update enabled state on DINO multitask control",
+                exc_info=True,
+            )
 
 
 def apply_dino_bce_control_state(
@@ -119,8 +128,11 @@ def apply_dino_bce_control_state(
     for widget in focal_controls:
         try:
             widget.setEnabled(enabled)
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError, TypeError):
+            logger.debug(
+                "Failed to update enabled state on DINO focal-loss control",
+                exc_info=True,
+            )
 
 
 @dataclass(frozen=True)

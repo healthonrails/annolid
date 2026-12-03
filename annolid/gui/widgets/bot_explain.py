@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import logging
 from typing import Tuple
 
 from qtpy import QtWidgets
+
+logger = logging.getLogger(__name__)
 
 
 _MAX_EXPLAIN_CHARS = 4000
@@ -17,8 +20,18 @@ def _resolve_chat_widget(owner: QtWidgets.QWidget):
     if callable(open_bot):
         try:
             open_bot()
-        except Exception:
-            pass
+        except (
+            RuntimeError,
+            AttributeError,
+            TypeError,
+            ValueError,
+            ImportError,
+            OSError,
+        ):
+            logger.debug(
+                "Failed to open Annolid Bot dock via host helper",
+                exc_info=True,
+            )
 
     manager = getattr(host, "ai_chat_manager", None)
     if manager is None:
@@ -27,8 +40,11 @@ def _resolve_chat_widget(owner: QtWidgets.QWidget):
     if widget is None and hasattr(manager, "show_chat_dock"):
         try:
             manager.show_chat_dock()
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError, TypeError, ValueError):
+            logger.debug(
+                "Failed to show Annolid Bot chat dock",
+                exc_info=True,
+            )
         widget = getattr(manager, "ai_chat_widget", None)
     if widget is None:
         return None, "Unable to open Annolid Bot."
@@ -122,8 +138,11 @@ def explain_image_with_annolid_bot(
         if callable(set_chat_mode):
             try:
                 set_chat_mode("default")
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError, TypeError, ValueError):
+                logger.debug(
+                    "Failed to reset Annolid Bot chat mode to default after error",
+                    exc_info=True,
+                )
         return False, f"Failed to send image to Annolid Bot: {exc}"
     return True, "Sent selected image to Annolid Bot for description."
 

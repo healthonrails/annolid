@@ -33,7 +33,6 @@ from annolid.domain.ocr import (
     lines_to_labelme_shapes,
     parse_roi,
 )
-from annolid.gui.qt_threads import configure_worker_thread_stack
 from annolid.services.ocr_service import (
     build_ocr_cli_command,
     download_ocria_nano_models,
@@ -822,27 +821,36 @@ class OcrStudioWidget(QtWidgets.QWidget):
             )
             return
 
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         worker = _OcrJobWorker(fn)
-        thread = configure_worker_thread_stack(QtCore.QThread())
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.progress.connect(self._on_job_progress)
 
         def _guarded_success(result: Any) -> None:
             if self._closing:
                 return
             on_success(result)
 
-        worker.succeeded.connect(_guarded_success)
-        worker.failed.connect(self._on_job_failed)
-        worker.cancelled.connect(self._on_job_cancelled)
-        worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(lambda t=thread: self._on_thread_finished(t))
-        thread.finished.connect(thread.deleteLater)
+        thread: QtCore.QThread | None = None
+
+        def _finish_cleanup() -> None:
+            if thread is not None:
+                self._on_thread_finished(thread)
+
+        thread, bridge = attach_worker_to_thread(
+            worker,
+            owner=self,
+            on_thread_finished=_finish_cleanup,
+        )
+        thread.started.connect(worker.run)
+        bridge.connect(worker.progress, self._on_job_progress, arity=3)
+        bridge.connect(worker.succeeded, _guarded_success, arity=1)
+        bridge.connect(worker.failed, self._on_job_failed, arity=1)
+        bridge.connect(worker.cancelled, self._on_job_cancelled, arity=0)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
 
         self._job_worker = worker
         self._job_thread = thread
+        self._job_bridge = bridge
         self._active_job_kind = kind
         self._set_busy(True, start_message)
         thread.start()
@@ -875,6 +883,7 @@ class OcrStudioWidget(QtWidgets.QWidget):
         if self._job_thread is thread:
             self._job_thread = None
             self._job_worker = None
+            self._job_bridge = None
             self._active_job_kind = ""
         with contextlib.suppress(ValueError):
             _RETIRING_OCR_THREADS.remove(thread)
@@ -886,19 +895,19 @@ class OcrStudioWidget(QtWidgets.QWidget):
                 self.progress_bar.setFormat("Cancelling…")
 
     def shutdown_workers(self) -> None:
+        from annolid.gui.qt_threads import retire_thread
+
         self._closing = True
-        if self._job_worker is not None:
-            self._job_worker.cancel()
-            for sig in (
-                self._job_worker.progress,
-                self._job_worker.succeeded,
-                self._job_worker.failed,
-                self._job_worker.cancelled,
-            ):
-                with contextlib.suppress(RuntimeError, TypeError):
-                    sig.disconnect()
-        if self._job_thread is not None and self._job_thread.isRunning():
-            _RETIRING_OCR_THREADS.append(self._job_thread)
+        worker = self._job_worker
+        thread = self._job_thread
+        bridge = getattr(self, "_job_bridge", None)
+        self._job_worker = None
+        self._job_thread = None
+        self._job_bridge = None
+        self._active_job_kind = ""
+        if worker is not None:
+            worker.cancel()
+        retire_thread(thread, worker, bridge=bridge, wait_ms=0)
 
     # ------------------------------------------------------------------ #
     # Task handlers

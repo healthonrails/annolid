@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -35,6 +36,8 @@ from annolid.yolo import (
     YOLO_MODEL_SIZES as YOLO11_MODEL_SIZES,  # noqa: F401
     YOLO_TASK_SUFFIXES as YOLO11_TASK_SUFFIXES,  # noqa: F401
 )
+
+logger = logging.getLogger(__name__)
 
 
 class TrainModelDialog(QtWidgets.QDialog):
@@ -1725,8 +1728,10 @@ class TrainModelDialog(QtWidgets.QDialog):
         enabled = (best_val == "pck_weighted") or (stop_val == "pck_weighted")
         try:
             weights_edit.setEnabled(enabled)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed updating DINO weighted-PCK edit enabled state", exc_info=True
+            )
 
     def _update_dino_head_controls(self) -> None:
         head_type = str(getattr(self, "dino_head_type", dino_defaults.HEAD_TYPE) or "")
@@ -1758,8 +1763,11 @@ class TrainModelDialog(QtWidgets.QDialog):
         for widget in controls:
             try:
                 widget.setEnabled(enabled)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed updating DINO projector control enabled state",
+                    exc_info=True,
+                )
 
     def _update_dino_focal_controls(self) -> None:
         bce_type = str(
@@ -1783,8 +1791,11 @@ class TrainModelDialog(QtWidgets.QDialog):
         for widget in controls:
             try:
                 widget.setEnabled(enabled)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed updating DINO radius schedule control enabled state",
+                    exc_info=True,
+                )
 
     def _update_dino_resource_controls(self) -> None:
         auto_safe = bool(getattr(self, "dino_auto_safe_mode", True))
@@ -1795,8 +1806,11 @@ class TrainModelDialog(QtWidgets.QDialog):
         for widget in controls:
             try:
                 widget.setEnabled(enabled)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed updating DINO resource control enabled state",
+                    exc_info=True,
+                )
 
     def _update_dino_auto_report_controls(self) -> None:
         enabled = bool(getattr(self, "dino_auto_report_enabled", True))
@@ -1805,8 +1819,11 @@ class TrainModelDialog(QtWidgets.QDialog):
             for widget in controls:
                 try:
                     widget.setEnabled(enabled)
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, AttributeError):
+                    logger.debug(
+                        "Failed updating DINO auto-report control enabled state",
+                        exc_info=True,
+                    )
 
         split_control = getattr(self, "_dino_auto_report_split_control", None)
         fallback_control = getattr(self, "_dino_auto_report_fallback_control", None)
@@ -1930,8 +1947,11 @@ class TrainModelDialog(QtWidgets.QDialog):
         for widget in controls:
             try:
                 widget.setEnabled(enabled)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed updating DINO augmentation control enabled state",
+                    exc_info=True,
+                )
 
     # -------------------- Accept
     def accept(self) -> None:

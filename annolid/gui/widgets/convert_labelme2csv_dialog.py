@@ -349,7 +349,13 @@ class LabelmeJsonToCsvDialog(QDialog):
 
         zone_specs, resolved_zone_path = self._load_zone_specs(zone_file_raw)
 
-        import pandas as pd
+        try:
+            import pandas as pd
+        except ImportError as exc:
+            raise RuntimeError(
+                "Zone occupancy policy post-processing requires 'pandas' for "
+                "DataFrame operations. Install it with: pip install pandas"
+            ) from exc
 
         from annolid.postprocessing.zone_occupancy_policy import (
             apply_zone_occupancy_policy_file,

@@ -7,7 +7,6 @@ from typing import Any, Callable, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
 
-from annolid.gui.qt_threads import configure_worker_thread_stack
 from annolid.gui.workers import FlexibleWorker
 from annolid.utils.runs import shared_runs_root
 
@@ -641,9 +640,20 @@ class PolygonClassifierWorkbench(QtWidgets.QDialog):
         self._set_busy(True)
         self.status_label.setText(f"{label} running...")
         self._append_log(f"{label} started.")
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         worker = FlexibleWorker(task)
-        thread = configure_worker_thread_stack(QtCore.QThread(self))
-        worker.moveToThread(thread)
+        thread: QtCore.QThread | None = None
+
+        def _cleanup_thread() -> None:
+            if thread is not None and (thread, worker) in self._threads:
+                self._threads.remove((thread, worker))
+
+        thread, bridge = attach_worker_to_thread(
+            worker,
+            owner=self,
+            on_thread_finished=_cleanup_thread,
+        )
         self._threads.append((thread, worker))
 
         def finished(result: Any) -> None:
@@ -659,14 +669,10 @@ class PolygonClassifierWorkbench(QtWidgets.QDialog):
             finally:
                 self.progress.hide()
                 self._set_busy(False)
-                if (thread, worker) in self._threads:
-                    self._threads.remove((thread, worker))
-                thread.quit()
-                worker.deleteLater()
 
-        worker.finished_signal.connect(finished, QtCore.Qt.QueuedConnection)
+        bridge.connect(worker.finished_signal, finished, arity=1)
+        worker.finished_signal.connect(thread.quit, QtCore.Qt.DirectConnection)
         thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
-        thread.finished.connect(thread.deleteLater, QtCore.Qt.QueuedConnection)
         thread.start()
 
     def _create_dataset(self) -> None:
@@ -959,7 +965,13 @@ class PolygonClassifierWorkbench(QtWidgets.QDialog):
         self.log.append(text)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
-        running = [(t, w) for t, w in self._threads if t.isRunning()]
+        running = []
+        for thread, worker in list(self._threads):
+            try:
+                if thread.isRunning():
+                    running.append((thread, worker))
+            except RuntimeError:
+                pass
         if running:
             QtWidgets.QMessageBox.information(
                 self,

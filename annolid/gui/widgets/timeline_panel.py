@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import logging
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from qtpy import QtCore, QtGui, QtWidgets
+
+logger = logging.getLogger(__name__)
 
 
 class RefreshingComboBox(QtWidgets.QComboBox):
@@ -352,8 +355,10 @@ class TimelineGraphicsView(QtWidgets.QGraphicsView):
         if self._model is not None:
             try:
                 self._model.changed.disconnect(self.rebuild_scene)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Timeline model changed signal already disconnected", exc_info=True
+                )
         self._model = model
         if self._model is not None:
             self._model.changed.connect(self.rebuild_scene)
@@ -548,8 +553,11 @@ class TimelineGraphicsView(QtWidgets.QGraphicsView):
                 # No valid track or callback; remove the pending item.
                 try:
                     self._scene.removeItem(pending_item)
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, AttributeError):
+                    logger.debug(
+                        "Failed removing pending timeline item from scene",
+                        exc_info=True,
+                    )
             if self._deferred_rebuild:
                 # Apply any skipped rebuild after the interaction finishes.
                 self._deferred_rebuild = False
@@ -906,8 +914,11 @@ class TimelinePanel(QtWidgets.QWidget):
             self._edit_rows_button.setIcon(
                 self.style().standardIcon(QtWidgets.QStyle.SP_FileDialogDetailedView)
             )
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed setting standard icon on timeline edit-rows button",
+                exc_info=True,
+            )
         self._edit_rows_button.setToolTip("Configure rows")
         self._edit_rows_button.clicked.connect(self._open_row_config_dialog)
         header_row.addWidget(self._edit_rows_button)
@@ -1049,8 +1060,11 @@ class TimelinePanel(QtWidgets.QWidget):
                 self._behavior_controller.remove_change_listener(
                     self.refresh_from_behavior_controller
                 )
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed removing previous behavior controller change listener",
+                    exc_info=True,
+                )
         self._behavior_controller = controller
         self._color_getter = color_getter
         if controller is not None:
@@ -1633,8 +1647,10 @@ class TimelinePanel(QtWidgets.QWidget):
         if self._catalog_provider is not None:
             try:
                 behaviors.extend(self._catalog_provider() or [])
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed querying timeline behavior catalog provider", exc_info=True
+                )
         if self._behavior_controller is not None:
             behaviors.extend(list(self._behavior_controller.behavior_names))
         behaviors.extend(self._defined_behaviors)
@@ -1671,8 +1687,12 @@ class TimelinePanel(QtWidgets.QWidget):
         if self._catalog_adder is not None:
             try:
                 self._catalog_adder(name)
-            except Exception:
-                pass
+            except (RuntimeError, OSError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed adding behavior %r via timeline catalog adder",
+                    name,
+                    exc_info=True,
+                )
         if name not in self._defined_behaviors:
             self._defined_behaviors.append(name)
             self._defined_behaviors.sort()

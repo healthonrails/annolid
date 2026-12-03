@@ -1212,7 +1212,25 @@ def test_themes_and_dialogs_render_cleanly_in_light_and_dark_palettes(
 
         # 3. Verify real AIChatWidget behavior progress bar renders cleanly when toggled.
         from annolid.gui.widgets.ai_chat_widget import AIChatWidget
+        from annolid.gui.widgets.provider_registry import ProviderRegistry
+        from annolid.services import chat_session as chat_session_mod
+        from annolid.utils import llm_settings as llm_settings_mod
 
+        fake_home = tmp_path / "home"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        fake_settings_dir = fake_home / ".annolid"
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
+        monkeypatch.setenv("ANNOLID_WORKSPACE", str(tmp_path / "workspace"))
+        monkeypatch.setattr(llm_settings_mod, "_SETTINGS_DIR", fake_settings_dir)
+        monkeypatch.setattr(
+            llm_settings_mod, "_SETTINGS_FILE", fake_settings_dir / "llm_settings.json"
+        )
+        monkeypatch.setattr(
+            llm_settings_mod, "_GLOBAL_DOTENV_FILE", fake_settings_dir / ".env"
+        )
+        monkeypatch.setattr(chat_session_mod, "_SESSION_STORE", None)
+        monkeypatch.setattr(ProviderRegistry, "_fetch_ollama_models", lambda _self: [])
         monkeypatch.setattr(AIChatWidget, "_refresh_header_chips", lambda _s: None)
         monkeypatch.setattr(
             AIChatWidget, "_load_quick_actions_from_settings", lambda _s: None

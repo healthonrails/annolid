@@ -992,8 +992,11 @@ class AIChatSlashMixin:
             self._agent_capabilities_dialog = dialog
         try:
             dialog.refresh()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, TypeError, ValueError, AttributeError):
+            logger.debug(
+                "Could not refresh AgentCapabilitiesDialog before showing",
+                exc_info=True,
+            )
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import html
+import logging
 from pathlib import Path
 from typing import List, Optional
 
@@ -35,6 +36,8 @@ from annolid.services.project_workspace import (
     PROJECT_CONFIG_FILENAME,
     validate_project_name,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class ProjectInfoPage(QtWidgets.QWizardPage):
@@ -604,11 +607,14 @@ class PoseSchemaPage(QtWidgets.QWizardPage):
         # Initially hide pose config
         self.pose_container.setVisible(False)
 
-    def _toggle_pose_ui(self, state: bool | int) -> None:
-        if isinstance(state, bool):
+    def _toggle_pose_ui(self, state: bool | int | None = None) -> None:
+        if state is None:
+            visible = self.enable_pose_check.isChecked()
+        elif isinstance(state, bool):
             visible = state
         else:
-            visible = state == Qt.Checked or int(state) != 0
+            raw_state = getattr(state, "value", state)
+            visible = int(raw_state) != 0
         self.pose_container.setVisible(visible)
 
     def _apply_preset(self, preset: str) -> None:
@@ -1002,8 +1008,8 @@ class ProjectWizard(QtWidgets.QWizard):
             icon_path = Path(__file__).parent.parent / "icons" / "icon.png"
             if icon_path.exists():
                 self.setWindowIcon(QtGui.QIcon(str(icon_path)))
-        except Exception:
-            pass
+        except (OSError, RuntimeError, TypeError, ValueError):
+            logger.debug("Could not load ProjectWizard window icon", exc_info=True)
 
     def accept(self) -> None:
         """Create the project workspace, schema, and video manifest when Finish is clicked."""

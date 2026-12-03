@@ -8,7 +8,6 @@ from PIL import Image
 from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.gui.cursor_utils import set_widget_busy_cursor
-from annolid.gui.qt_threads import configure_worker_thread_stack
 from annolid.gui.workers import FlexibleWorker
 from annolid.utils.cancellation import (
     InferenceCancelledError,
@@ -288,8 +287,11 @@ class Florence2DockWidget(QtWidgets.QDockWidget):
             if ev is not None:
                 try:
                     ev.set()
-                except Exception:
-                    pass
+                except (RuntimeError, AttributeError):
+                    logger.debug(
+                        "Failed setting Florence-2 stop event during widget teardown",
+                        exc_info=True,
+                    )
             items = list(predictors_ref.values())
             predictors_ref.clear()
             for pred in items:
@@ -297,8 +299,11 @@ class Florence2DockWidget(QtWidgets.QDockWidget):
                 if callable(close_fn):
                     try:
                         close_fn()
-                    except Exception:
-                        pass
+                    except (RuntimeError, OSError, AttributeError):
+                        logger.debug(
+                            "Failed closing Florence-2 predictor during widget teardown",
+                            exc_info=True,
+                        )
 
         self.destroyed.connect(_on_qt_destroyed)
 
@@ -395,6 +400,8 @@ class Florence2DockWidget(QtWidgets.QDockWidget):
         self._active_run_id += 1
         run_id = self._active_run_id
 
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         worker = FlexibleWorker(
             task_function=self._execute_florence_job,
             predictor=predictor,
@@ -403,33 +410,33 @@ class Florence2DockWidget(QtWidgets.QDockWidget):
             video_path=video_path,
             stop_event=stop_event,
         )
-        thread = configure_worker_thread_stack(QtCore.QThread())
-        anchor_pair = (thread, worker)
-        _ANCHORED_FLORENCE_WORKERS.add(anchor_pair)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.result_signal.connect(
+        thread, bridge = attach_worker_to_thread(
+            worker,
+            owner=self,
+            on_thread_finished=lambda rid=run_id: self._clear_florence_worker(
+                run_id=rid
+            ),
+        )
+        bridge.connect(
+            worker.result_signal,
             lambda payload, rid=run_id: self._handle_florence_result(
                 payload, run_id=rid
-            )
+            ),
+            arity=1,
         )
-        worker.finished_signal.connect(
+        bridge.connect(
+            worker.finished_signal,
             lambda outcome, rid=run_id: self._handle_florence_finished(
                 outcome, run_id=rid
-            )
+            ),
+            arity=1,
         )
-        worker.finished_signal.connect(thread.quit)
-        worker.finished_signal.connect(worker.deleteLater)
-        thread.finished.connect(
-            lambda rid=run_id: self._clear_florence_worker(run_id=rid)
-        )
-        thread.finished.connect(
-            lambda pair=anchor_pair: _ANCHORED_FLORENCE_WORKERS.discard(pair)
-        )
-        thread.finished.connect(thread.deleteLater)
+        worker.finished_signal.connect(thread.quit, QtCore.Qt.DirectConnection)
+        thread.started.connect(worker.run)
 
         self._florence_worker = worker
         self._florence_thread = thread
+        self._florence_bridge = bridge
         self._florence_stop_event = stop_event
         self._stop_holder[0] = stop_event
         self._running_florence_request = request
@@ -442,7 +449,9 @@ class Florence2DockWidget(QtWidgets.QDockWidget):
             self.window.statusBar().showMessage(self.window.tr("Running Florence-2…"))
             thread.start()
         except Exception:
-            _ANCHORED_FLORENCE_WORKERS.discard(anchor_pair)
+            from annolid.gui.qt_threads import retire_thread
+
+            retire_thread(thread, worker, bridge=bridge, wait_ms=0)
             self.florence_widget.set_running(False)
             self._running_florence_request = None
             self._running_frame_token = None
@@ -451,8 +460,11 @@ class Florence2DockWidget(QtWidgets.QDockWidget):
             self._clear_florence_worker(run_id=run_id)
             try:
                 set_widget_busy_cursor(self.florence_widget, False)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed resetting Florence-2 busy cursor after startup failure",
+                    exc_info=True,
+                )
             raise
 
     @staticmethod
@@ -586,8 +598,10 @@ class Florence2DockWidget(QtWidgets.QDockWidget):
             return
         try:
             set_widget_busy_cursor(self.florence_widget, False)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed resetting Florence-2 busy cursor on completion", exc_info=True
+            )
         self.florence_widget.set_running(False)
 
         request = self._running_florence_request
@@ -638,9 +652,12 @@ class Florence2DockWidget(QtWidgets.QDockWidget):
         reason: str = "cancelled",
     ) -> bool:
         """Cooperatively cancel an in-flight Florence-2 frame or video job."""
+        from annolid.gui.qt_threads import retire_thread
+
         stop_event = self._florence_stop_event
         worker = self._florence_worker
         thread = self._florence_thread
+        bridge = getattr(self, "_florence_bridge", None)
         was_active = bool(
             stop_event is not None or worker is not None or self.is_job_running()
         )
@@ -649,32 +666,31 @@ class Florence2DockWidget(QtWidgets.QDockWidget):
         self._running_florence_request = None
         self._running_frame_token = None
         self._florence_stop_event = None
+        self._florence_bridge = None
         self._stop_holder[0] = None
 
         if stop_event is not None:
             try:
                 stop_event.set()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError):
+                logger.debug(
+                    "Failed setting Florence-2 stop event on cancel", exc_info=True
+                )
         if worker is not None:
             try:
                 worker.request_stop()
-            except Exception:
-                pass
-        if thread is not None:
-            try:
-                if thread.isRunning():
-                    thread.requestInterruption()
-                    thread.quit()
-                    if wait_ms > 0 and QtCore.QThread.currentThread() is not thread:
-                        thread.wait(int(wait_ms))
-            except RuntimeError:
-                pass
+            except (RuntimeError, AttributeError):
+                logger.debug(
+                    "Failed requesting stop on Florence-2 worker", exc_info=True
+                )
+        retire_thread(thread, worker, bridge=bridge, wait_ms=wait_ms)
 
         try:
             set_widget_busy_cursor(self.florence_widget, False)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed resetting Florence-2 busy cursor on cancel", exc_info=True
+            )
         try:
             self.florence_widget.set_running(False)
         except RuntimeError:
@@ -685,8 +701,11 @@ class Florence2DockWidget(QtWidgets.QDockWidget):
                 self.window.statusBar().showMessage(
                     self.window.tr("Florence-2 cancelled."), 4000
                 )
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed posting Florence-2 cancellation message to status bar",
+                    exc_info=True,
+                )
         return was_active
 
     def close_predictors(self) -> None:
@@ -710,7 +729,9 @@ class Florence2DockWidget(QtWidgets.QDockWidget):
         thread = self._florence_thread
         try:
             if thread is not None and thread.isRunning():
-                thread.finished.connect(_release_all)
+                from annolid.gui.qt_threads import anchor_thread
+
+                anchor_thread(thread, on_finished=_release_all)
                 return
         except RuntimeError:
             pass
@@ -726,6 +747,7 @@ class Florence2DockWidget(QtWidgets.QDockWidget):
             return
         self._florence_thread = None
         self._florence_worker = None
+        self._florence_bridge = None
 
     def _apply_florence_caption(self, caption: str) -> None:
         if not caption:

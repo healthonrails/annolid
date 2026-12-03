@@ -85,26 +85,32 @@ class _SpeakTextTask(QtCore.QRunnable):
                     if speech_segments
                     else "[]"
                 )
-                QtCore.QMetaObject.invokeMethod(
-                    self.widget,
-                    "_on_speak_chunk_aligned",
-                    QtCore.Qt.QueuedConnection,
-                    QtCore.Q_ARG(int, session_id),
-                    QtCore.Q_ARG(int, int(orig_index)),
-                    QtCore.Q_ARG(int, int(duration_ms)),
-                    QtCore.Q_ARG(str, segments_json),
-                )
+                try:
+                    QtCore.QMetaObject.invokeMethod(
+                        self.widget,
+                        "_on_speak_chunk_aligned",
+                        QtCore.Qt.QueuedConnection,
+                        QtCore.Q_ARG(int, session_id),
+                        QtCore.Q_ARG(int, int(orig_index)),
+                        QtCore.Q_ARG(int, int(duration_ms)),
+                        QtCore.Q_ARG(str, segments_json),
+                    )
+                except RuntimeError:
+                    pass
 
             def notify_error(message: str) -> None:
                 if cancelled():
                     return
-                QtCore.QMetaObject.invokeMethod(
-                    self.widget,
-                    "_on_speak_error",
-                    QtCore.Qt.QueuedConnection,
-                    QtCore.Q_ARG(int, session_id),
-                    QtCore.Q_ARG(str, str(message)),
-                )
+                try:
+                    QtCore.QMetaObject.invokeMethod(
+                        self.widget,
+                        "_on_speak_error",
+                        QtCore.Qt.QueuedConnection,
+                        QtCore.Q_ARG(int, session_id),
+                        QtCore.Q_ARG(str, str(message)),
+                    )
+                except RuntimeError:
+                    pass
 
             try:
                 from annolid.agents.tts_router import synthesize_tts
@@ -138,7 +144,8 @@ class _SpeakTextTask(QtCore.QRunnable):
                         speech_segments,
                     )
 
-                with ThreadPoolExecutor(max_workers=1) as executor:
+                executor = ThreadPoolExecutor(max_workers=1)
+                try:
                     current_future = executor.submit(synthesize, indexed_chunks[0][1])
                     for pos, (orig_idx, _chunk_text) in enumerate(indexed_chunks):
                         if cancelled():
@@ -158,18 +165,23 @@ class _SpeakTextTask(QtCore.QRunnable):
                         if next_future is None:
                             break
                         current_future = next_future
+                finally:
+                    executor.shutdown(wait=False, cancel_futures=True)
             except Exception as exc:
                 if not cancelled():
                     logger.warning("PDF speech playback failed: %s", exc)
                     notify_error(str(exc))
                 return
         finally:
-            QtCore.QMetaObject.invokeMethod(
-                self.widget,
-                "_on_speak_finished_for_session",
-                QtCore.Qt.QueuedConnection,
-                QtCore.Q_ARG(int, session_id),
-            )
+            try:
+                QtCore.QMetaObject.invokeMethod(
+                    self.widget,
+                    "_on_speak_finished_for_session",
+                    QtCore.Qt.QueuedConnection,
+                    QtCore.Q_ARG(int, session_id),
+                )
+            except RuntimeError:
+                pass
 
     @staticmethod
     def _chunk_text(text: str, max_chars: int = 420) -> list[str]:

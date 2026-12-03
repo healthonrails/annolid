@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
-from qtpy import QtCore, QtWidgets
+from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import Qt, Signal
 
 from annolid.gui.qt_threads import configure_worker_thread_stack
@@ -145,8 +145,8 @@ class SelectModelPage(QtWidgets.QWizardPage):
                         continue
                     seen.add(p)
                     self.yolo_quick_combo.addItem(f"Trained: {ckpt.display_name}", p)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed discovering trained YOLO checkpoints: %s", exc)
             try:
                 from annolid.services.model_zoo import discover_installed_zoo_weights
 
@@ -158,8 +158,10 @@ class SelectModelPage(QtWidgets.QWizardPage):
                         continue
                     seen.add(p)
                     self.yolo_quick_combo.addItem(f"Model Zoo: {st.entry.name}", p)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed discovering installed YOLO Model Zoo weights: %s", exc
+                )
             if seen:
                 self.yolo_quick_combo.insertSeparator(self.yolo_quick_combo.count())
             for cfg in yolo_registry_weight_configs(include_yoloe=True):
@@ -731,8 +733,8 @@ class ConfigureInferencePage(QtWidgets.QWizardPage):
     def _persist_pose_bbox_setting(self, checked: bool) -> None:
         try:
             self._settings.setValue("pose/save_bbox", bool(checked))
-        except Exception:
-            pass
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug("Failed saving pose/save_bbox setting: %s", exc)
 
         wizard = self.wizard()
         parent = wizard.parent() if wizard is not None else None
@@ -746,22 +748,22 @@ class ConfigureInferencePage(QtWidgets.QWizardPage):
                         action.blockSignals(True)
                         action.setChecked(bool(checked))
                         action.blockSignals(False)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            logger.debug("Failed syncing toggle_pose_bbox_save menu action: %s", exc)
 
     def _toggle_pose_edges_setting(self, checked: bool) -> None:
         try:
             self._settings.setValue("pose/show_edges", bool(checked))
-        except Exception:
-            pass
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug("Failed saving pose/show_edges setting: %s", exc)
 
         wizard = self.wizard()
         parent = wizard.parent() if wizard is not None else None
         if parent is not None and hasattr(parent, "toggle_pose_edges_display"):
             try:
                 parent.toggle_pose_edges_display(bool(checked))
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug("Failed toggling parent pose edges display: %s", exc)
 
         try:
             menu_controller = getattr(parent, "menu_controller", None)
@@ -773,8 +775,8 @@ class ConfigureInferencePage(QtWidgets.QWizardPage):
                         action.blockSignals(True)
                         action.setChecked(bool(checked))
                         action.blockSignals(False)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            logger.debug("Failed syncing toggle_pose_edges menu action: %s", exc)
 
     def _sync_tracking_batch_state(self, tracking_enabled: bool) -> None:
         self.tracker_combo.setEnabled(bool(tracking_enabled))
@@ -806,8 +808,8 @@ class ConfigureInferencePage(QtWidgets.QWizardPage):
                 "dino_kpseg/min_keypoint_score",
                 float(self.dino_min_score_spin.value()),
             )
-        except Exception:
-            pass
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug("Failed persisting DINO kpseg inference settings: %s", exc)
 
     def get_config(self) -> Dict[str, Any]:
         return {
@@ -1068,8 +1070,10 @@ class InferenceWorker(QtCore.QObject):
         elif model_type == "dino_kpseg":
             try:
                 self._processor.set_dino_kpseg_inference_config(dino_cfg)
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                logger.debug(
+                    "Failed applying DINO kpseg inference config to processor: %s", exc
+                )
 
         total_frames = self._get_total_frames(video_path)
         start_frame, end_frame = self._resolve_segment(total_frames)
@@ -1197,8 +1201,10 @@ class InferenceWorker(QtCore.QObject):
 
         try:
             trs.clean_up()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Failed cleaning up TrackResults after prediction run: %s", exc
+            )
         return not self._stop_event.is_set()
 
     @staticmethod
@@ -1429,18 +1435,10 @@ class InferenceProgressPage(QtWidgets.QWizardPage):
         return self._running
 
     def _open_output_folder(self) -> None:
-        import subprocess
-        import sys
-
         if self._output_path and self._output_path.exists():
-            if sys.platform == "darwin":
-                subprocess.run(["open", str(self._output_path)])
-            elif sys.platform == "win32":
-                import os
-
-                os.startfile(str(self._output_path))
-            else:
-                subprocess.run(["xdg-open", str(self._output_path)])
+            QtGui.QDesktopServices.openUrl(
+                QtCore.QUrl.fromLocalFile(str(self._output_path))
+            )
 
     def isComplete(self) -> bool:
         return self._complete

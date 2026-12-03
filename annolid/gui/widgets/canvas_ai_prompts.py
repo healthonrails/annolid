@@ -323,8 +323,11 @@ class CanvasAiPromptMixin:
         candidates = []
         try:
             candidates.append(self.window())
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError, TypeError):
+            logger.debug(
+                "Unable to resolve parent window for AI model source hint",
+                exc_info=True,
+            )
         candidates.append(self)
         for owner in candidates:
             if owner is None:
@@ -370,8 +373,11 @@ class CanvasAiPromptMixin:
                 val = float(raw)
                 if np.isfinite(val) and 0.0 <= val <= 25.0:
                     return val
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError, TypeError, ValueError):
+            logger.debug(
+                "Failed to read prompt polygon epsilon from host window; using default",
+                exc_info=True,
+            )
         return 2.0
 
     def _remove_existing_prompt_shapes(self, description: str = "grounding_sam") -> int:
@@ -1355,8 +1361,11 @@ class CanvasAiPromptMixin:
             cancel_event.set()
             try:
                 worker.request_stop()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError, TypeError):
+                logger.debug(
+                    "Failed to request stop on in-flight prompt worker during cancellation",
+                    exc_info=True,
+                )
 
         pending_cb = (
             self._prompt_callbacks.pop(active_id, None)

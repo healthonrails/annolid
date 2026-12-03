@@ -559,8 +559,8 @@ class DepthManager(QtCore.QObject):
                     depth_stats.get("display_min", 0.0),
                     depth_stats.get("display_max", 0.0),
                 )
-        except Exception:
-            pass
+        except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+            logger.debug("Failed to render live depth preview frame", exc_info=True)
 
     def _set_depth_preview_frame(self, frame_index: int) -> None:
         self.window.frame_number = frame_index

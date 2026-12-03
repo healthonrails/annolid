@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 from qtpy import QtWidgets
 
 from annolid.gui.widgets.zone_panel import ZonePanelWidget
+
+logger = logging.getLogger(__name__)
 
 
 class ZoneDockWidget(QtWidgets.QDockWidget):
@@ -32,8 +35,11 @@ class ZoneDockWidget(QtWidgets.QDockWidget):
         self._zone_panel.close_button.setText("Hide Dock")
         try:
             self._zone_panel.close_button.clicked.disconnect(self._zone_panel.close)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Could not disconnect ZonePanelWidget close button signal",
+                exc_info=True,
+            )
         self._zone_panel.close_button.clicked.connect(self.close)
         self.setWidget(self._zone_panel)
         clear_defaults = getattr(self._zone_panel, "_clear_zone_defaults", None)
@@ -97,6 +103,9 @@ class ZoneDockWidget(QtWidgets.QDockWidget):
                 return
         try:
             self._zone_panel._clear_zone_defaults()
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError):
+            logger.debug(
+                "Could not clear zone defaults while closing ZoneDockWidget",
+                exc_info=True,
+            )
         super().closeEvent(event)

@@ -7,14 +7,18 @@ split configuration, and preview capabilities.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
+import threading
 from typing import List, Optional, Dict, Any
 from dataclasses import dataclass
 
-from qtpy import QtCore, QtWidgets
+from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import Qt, Signal
 from annolid.gui.widgets.file_audit_widget import FileAuditWidget
 from annolid.services.project_workspace import is_non_annotation_json
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -760,13 +764,54 @@ class ExportProgressPage(QtWidgets.QWizardPage):
         self._log("")
 
         # Start worker thread
-        self._worker = ExportWorker(source, recursive, fmt, config)
-        self._worker.progress.connect(self.progress_bar.setValue)
-        self._worker.log_message.connect(self._log)
-        self._worker.finished.connect(self._on_export_finished)
-        self._worker.start()
+        from annolid.gui.qt_threads import anchor_thread, configure_worker_thread_stack
+
+        self.cancel_export(wait_ms=200)
+        worker = configure_worker_thread_stack(
+            ExportWorker(source, recursive, fmt, config)
+        )
+        anchor_thread(worker)
+        worker.progress.connect(self.progress_bar.setValue, QtCore.Qt.QueuedConnection)
+        worker.log_message.connect(self._log, QtCore.Qt.QueuedConnection)
+        worker.export_finished.connect(
+            self._on_export_finished, QtCore.Qt.QueuedConnection
+        )
+        self._worker = worker
+        worker.start()
+
+    def cancel_export(self, wait_ms: int = 500) -> None:
+        from annolid.gui.qt_threads import retire_thread
+
+        worker = self._worker
+        self._worker = None
+        if worker is None:
+            return
+        try:
+            worker.progress.disconnect(self.progress_bar.setValue)
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Dataset export progress signal already disconnected",
+                exc_info=True,
+            )
+        try:
+            worker.log_message.disconnect(self._log)
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Dataset export log_message signal already disconnected",
+                exc_info=True,
+            )
+        try:
+            worker.export_finished.disconnect(self._on_export_finished)
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Dataset export finished signal already disconnected",
+                exc_info=True,
+            )
+        worker.request_stop()
+        retire_thread(worker, wait_ms=wait_ms)
 
     def _on_export_finished(self, success: bool, message: str) -> None:
+        self._worker = None
         if success:
             self._on_export_complete()
         else:
@@ -814,16 +859,9 @@ class ExportProgressPage(QtWidgets.QWizardPage):
 
     def _open_output_folder(self) -> None:
         if self._output_path and self._output_path.exists():
-            import os
-            import subprocess
-            import sys
-
-            if sys.platform == "darwin":
-                subprocess.run(["open", str(self._output_path)])
-            elif sys.platform == "win32":
-                os.startfile(str(self._output_path))
-            else:
-                subprocess.run(["xdg-open", str(self._output_path)])
+            QtGui.QDesktopServices.openUrl(
+                QtCore.QUrl.fromLocalFile(str(self._output_path))
+            )
 
     def isComplete(self) -> bool:
         return self._export_complete
@@ -834,7 +872,7 @@ class ExportWorker(QtCore.QThread):
 
     progress = QtCore.Signal(int)
     log_message = QtCore.Signal(str)
-    finished = QtCore.Signal(bool, str)  # success, message
+    export_finished = QtCore.Signal(bool, str)  # success, message
 
     def __init__(self, source: Path, recursive: bool, fmt: str, config: Dict[str, Any]):
         super().__init__()
@@ -842,9 +880,19 @@ class ExportWorker(QtCore.QThread):
         self.recursive = recursive
         self.fmt = fmt
         self.config = config
+        self._stop_event = threading.Event()
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+        self.requestInterruption()
+
+    def is_stop_requested(self) -> bool:
+        return self._stop_event.is_set() or self.isInterruptionRequested()
 
     def run(self) -> None:
         try:
+            if self.is_stop_requested():
+                return
             output_dir = Path(self.config["output_dir"]).expanduser().resolve()
             output_dir.mkdir(parents=True, exist_ok=True)
             self.log_message.emit(f"Created output directory: {output_dir}")
@@ -856,13 +904,16 @@ class ExportWorker(QtCore.QThread):
             elif self.fmt == "jsonl":
                 self._export_jsonl(self.source, output_dir, self.config, self.recursive)
 
-            self.finished.emit(True, "Export completed successfully")
+            if not self.is_stop_requested():
+                self.export_finished.emit(True, "Export completed successfully")
 
         except Exception as e:
+            if self.is_stop_requested():
+                return
             import traceback
 
             error_msg = f"Export failed: {e}\n{traceback.format_exc()}"
-            self.finished.emit(False, error_msg)
+            self.export_finished.emit(False, error_msg)
 
     def _export_yolo(self, source: Path, output: Path, config: Dict[str, Any]) -> None:
         self.log_message.emit("Converting to YOLO format...")
@@ -871,23 +922,44 @@ class ExportWorker(QtCore.QThread):
         try:
             from annolid.annotation.labelme2yolo import Labelme2YOLO
 
-            # Check for JSON files before conversion.
+            # Check for JSON files and/or AnnotationStore NDJSON files before conversion.
             json_files = (
                 list(source.rglob("*.json"))
                 if self.recursive
                 else list(source.glob("*.json"))
             )
-            if not json_files:
-                self.log_message.emit(f"No JSON files found in {source}")
+            ndjson_files = (
+                list(source.rglob("*_annotations.ndjson"))
+                if self.recursive
+                else list(source.glob("*_annotations.ndjson"))
+            )
+            if not json_files and not ndjson_files:
+                self.log_message.emit(
+                    f"No JSON or *_annotations.ndjson files found in {source}"
+                )
                 self.progress.emit(100)
                 return
 
-            self.log_message.emit(f"Found {len(json_files)} JSON files to convert")
+            if ndjson_files and not json_files:
+                self.log_message.emit(
+                    f"Found {len(ndjson_files)} AnnotationStore NDJSON file(s) to convert"
+                )
+            elif ndjson_files:
+                self.log_message.emit(
+                    f"Found {len(json_files)} JSON file(s) and "
+                    f"{len(ndjson_files)} AnnotationStore NDJSON file(s) to convert"
+                )
+            else:
+                self.log_message.emit(f"Found {len(json_files)} JSON files to convert")
+
+            if self.is_stop_requested():
+                return
 
             converter = Labelme2YOLO(
                 str(source),
                 pose_schema_path=config.get("pose_schema"),
                 include_visibility=config.get("include_visibility", True),
+                recursive=self.recursive,
             )
 
             self.progress.emit(50)
@@ -1009,6 +1081,8 @@ class ExportWorker(QtCore.QThread):
                 output_mode=output_mode,
                 pose_schema_path=pose_schema,
             ):
+                if self.is_stop_requested():
+                    return
                 self.progress.emit(max(50, min(99, int(round(50 + pct * 0.5)))))
                 if pct % 20 == 0:
                     self.log_message.emit(
@@ -1056,6 +1130,8 @@ class ExportWorker(QtCore.QThread):
             indexed = 0
 
             for i, jf in enumerate(json_files):
+                if self.is_stop_requested():
+                    return
                 try:
                     image_path = resolve_image_path(jf)
                     if image_path:
@@ -1067,8 +1143,12 @@ class ExportWorker(QtCore.QThread):
                             source="dataset_wizard",
                         )
                         indexed += 1
-                except Exception:
-                    pass
+                except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                    logger.debug(
+                        "Skipping annotation file %s during dataset indexing",
+                        jf,
+                        exc_info=True,
+                    )
 
                 if total > 0:
                     pct = int((i + 1) / total * 80) + 20
@@ -1140,3 +1220,11 @@ class DatasetExportWizard(QtWidgets.QWizard):
             fmt = self.select_format_page.get_format()
             self.export_complete.emit(self.export_progress_page._output_path, fmt)
         super().accept()
+
+    def reject(self) -> None:
+        self.export_progress_page.cancel_export(wait_ms=500)
+        super().reject()
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self.export_progress_page.cancel_export(wait_ms=500)
+        super().closeEvent(event)

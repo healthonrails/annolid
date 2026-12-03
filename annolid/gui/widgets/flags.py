@@ -14,7 +14,6 @@ try:
     from qtpy.QtWidgets import QUndoStack
 except ImportError:
     from qtpy.QtGui import QUndoStack
-from qtpy.QtCore import QPropertyAnimation
 from typing import Dict
 import re
 
@@ -27,12 +26,16 @@ class FlagTable(QTableWidget):
     COLUMN_START = 2
     COLUMN_END = 3
 
-    def __init__(self, rows=0, columns=4, parent=None):
+    def __init__(
+        self, rows=0, columns=4, parent=None, *, enable_shortcuts: bool = True
+    ):
         super().__init__(rows, columns, parent)
         self.undo_stack = QUndoStack(self)
         self._row_order = list(range(rows))  # Track row order
+        self._enable_shortcuts = bool(enable_shortcuts)
         self._setup_ui()
-        self._setup_shortcuts()
+        if self._enable_shortcuts:
+            self._setup_shortcuts()
         self._setup_sorting()
 
     def _setup_ui(self):
@@ -103,10 +106,35 @@ class FlagTable(QTableWidget):
         self._row_order = [x[1] for x in rows_data]
         self._update_row_order()
 
+    def _sync_row_properties(self) -> None:
+        """Keep Start/End button row properties synchronized with current row indices."""
+        for row_idx in range(self.rowCount()):
+            for col in (self.COLUMN_START, self.COLUMN_END):
+                btn = self.cellWidget(row_idx, col)
+                if btn is not None:
+                    btn.setProperty("row", row_idx)
+
+    def _row_for_widget(self, target_widget) -> int:
+        if target_widget is None:
+            return -1
+        for row_idx in range(self.rowCount()):
+            for col in range(self.columnCount()):
+                if self.cellWidget(row_idx, col) is target_widget:
+                    return row_idx
+        return -1
+
+    def removeRow(self, row: int) -> None:  # noqa: N802
+        super().removeRow(row)
+        self._row_order = list(range(self.rowCount()))
+        self._sync_row_properties()
+
     def _update_row_order(self):
         if len(self._row_order) != self.rowCount():
+            self._row_order = list(range(self.rowCount()))
+            self._sync_row_properties()
             return
         if self._row_order == list(range(self.rowCount())):
+            self._sync_row_properties()
             return
         snapshot = []
         for old_idx in self._row_order:
@@ -136,11 +164,8 @@ class FlagTable(QTableWidget):
                     checkbox.setChecked(is_checked)
                     checkbox.blockSignals(False)
                     self._update_checkbox_icon(checkbox, is_checked)
-                for col in (self.COLUMN_START, self.COLUMN_END):
-                    btn = self.cellWidget(new_idx, col)
-                    if btn is not None:
-                        btn.setProperty("row", new_idx)
             self._row_order = list(range(self.rowCount()))
+            self._sync_row_properties()
         finally:
             self.blockSignals(False)
 
@@ -149,7 +174,12 @@ class FlagTable(QTableWidget):
         rows_data = []
         for row in range(self.rowCount()):
             checkbox = self.cellWidget(row, self.COLUMN_ACTIVE)
-            name = self.cellWidget(row, self.COLUMN_NAME).text()
+            name_widget = self.cellWidget(row, self.COLUMN_NAME)
+            name = (
+                name_widget.text()
+                if isinstance(name_widget, QtWidgets.QLineEdit)
+                else ""
+            )
             is_active = checkbox.isChecked() if checkbox else False
             rows_data.append((is_active, name, row))
 
@@ -159,11 +189,16 @@ class FlagTable(QTableWidget):
         self._update_row_order()
 
     def delete_selected(self):
-        rows = set(item.row() for item in self.selectedItems())
+        selection_model = self.selectionModel()
+        rows = (
+            {index.row() for index in selection_model.selectedRows()}
+            if selection_model is not None
+            else set()
+        )
+        if not rows:
+            rows = {item.row() for item in self.selectedItems()}
         for row in sorted(rows, reverse=True):
             self.removeRow(row)
-        self._row_order = list(range(self.rowCount()))
-        self._update_row_order()
 
     def add_flag(self, name="", value=False):
         row = self.rowCount()
@@ -200,8 +235,6 @@ class FlagTable(QTableWidget):
         current_row = self.currentRow()
         if current_row >= 0:
             self.removeRow(current_row)
-        self._row_order = list(range(self.rowCount()))
-        self._update_row_order()
 
     def add_new_row(self):
         """Add a new empty row"""
@@ -212,34 +245,6 @@ class FlagTable(QTableWidget):
         self._row_order = list(range(self.rowCount()))
         self._update_row_order()
 
-    def save_changes(self):
-        """Save current table state"""
-        flags = {}
-        for row in range(self.rowCount()):
-            name_item = self.item(row, self.COLUMN_NAME)
-            value_item = self.item(row, self.COLUMN_ACTIVE)
-            if name_item and value_item:
-                flags[name_item.text()] = bool(value_item.checkState())
-        return flags
-
-    def _animate_checkbox(self, checkbox, state):
-        animation = QPropertyAnimation(checkbox, b"geometry")
-        animation.setDuration(200)
-
-        # Store current geometry
-        current_geo = checkbox.geometry()
-
-        # Calculate end geometry based on state
-        if state:
-            end_geo = current_geo.adjusted(-2, -2, 2, 2)
-        else:
-            end_geo = current_geo.adjusted(2, 2, -2, -2)
-
-        # Set animation properties
-        animation.setStartValue(current_geo)
-        animation.setEndValue(end_geo)
-        animation.start()
-
     def _update_checkbox_icon(self, checkbox, state):
         if state:
             checkbox.setIcon(self.style().standardIcon(QStyle.SP_DialogApplyButton))
@@ -249,28 +254,40 @@ class FlagTable(QTableWidget):
             checkbox.setIcon(self.style().standardIcon(QStyle.SP_DialogCancelButton))
             checkbox.setStyleSheet("QCheckBox { background-color: #ffebee; }")
             checkbox.setToolTip("Flag is inactive (Click to activate)")
-        self._animate_checkbox(checkbox, state)
 
     def _handle_start_button_click(self):
         """Handler for the start button click."""
         button = self.sender()
-        row = button.property("row")
-        checkbox = self.cellWidget(row, self.COLUMN_ACTIVE)
-        if checkbox:
-            checkbox.setChecked(True)
+        row = self._row_for_widget(button)
+        if row < 0 and button is not None:
+            prop_row = button.property("row")
+            row = int(prop_row) if prop_row is not None else -1
+        if row >= 0:
+            checkbox = self.cellWidget(row, self.COLUMN_ACTIVE)
+            if checkbox:
+                checkbox.setChecked(True)
 
     def _handle_end_button_click(self):
         """Handler for the end button click."""
         button = self.sender()
-        row = button.property("row")
-        checkbox = self.cellWidget(row, self.COLUMN_ACTIVE)
-        if checkbox:
-            checkbox.setChecked(False)
+        row = self._row_for_widget(button)
+        if row < 0 and button is not None:
+            prop_row = button.property("row")
+            row = int(prop_row) if prop_row is not None else -1
+        if row >= 0:
+            checkbox = self.cellWidget(row, self.COLUMN_ACTIVE)
+            if checkbox:
+                checkbox.setChecked(False)
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
-        menu.addAction("Add", self.add_flag)
-        menu.addAction("Delete Selected", self.delete_selected)
+        parent_widget = self.parent()
+        if isinstance(parent_widget, FlagTableWidget):
+            menu.addAction("Add", parent_widget.add_row)
+            menu.addAction("Delete Selected", parent_widget.remove_selected_row)
+        else:
+            menu.addAction("Add", self.add_flag)
+            menu.addAction("Delete Selected", self.delete_selected)
         menu.exec_(event.globalPos())
 
 
@@ -289,7 +306,7 @@ class FlagTableWidget(QtWidgets.QWidget):
         super().__init__(parent)
         self._flags: Dict[str, bool] = {}
         self.last_selected_row: int | None = None
-        self._table = FlagTable()
+        self._table = FlagTable(parent=self, enable_shortcuts=False)
         self._table.setHorizontalHeaderLabels(["Behavior", "Active", "Start", "End"])
         self._table.horizontalHeader().setStretchLastSection(True)
         self._table.verticalHeader().setVisible(False)
@@ -430,6 +447,7 @@ class FlagTableWidget(QtWidgets.QWidget):
         flag_checkbox.setAccessibleDescription(f"Toggle state for {name}")
         # Start Button
         start_button = QtWidgets.QPushButton("Start")
+        start_button.setProperty("row", row)
         start_button.clicked.connect(
             lambda _checked=False, btn=start_button: (
                 (r := _row_for_widget(btn)) >= 0 and self.handle_start_button(r)
@@ -439,6 +457,7 @@ class FlagTableWidget(QtWidgets.QWidget):
         start_button.setAccessibleDescription(f"Start behavior {name}")
         # End Button
         end_button = QtWidgets.QPushButton("End")
+        end_button.setProperty("row", row)
         end_button.clicked.connect(
             lambda _checked=False, btn=end_button: (
                 (r := _row_for_widget(btn)) >= 0 and self.handle_end_button(r)
@@ -456,24 +475,10 @@ class FlagTableWidget(QtWidgets.QWidget):
             checkbox.setIcon(self.style().standardIcon(QStyle.SP_DialogApplyButton))
             checkbox.setStyleSheet("QCheckBox { background-color: #e8f5e9; }")
             checkbox.setToolTip("Behavior is active (Click to deactivate)")
-            self._animate_checkbox(checkbox, True)
         else:
             checkbox.setIcon(self.style().standardIcon(QStyle.SP_DialogCancelButton))
             checkbox.setStyleSheet("QCheckBox { background-color: #ffebee; }")
             checkbox.setToolTip("Behavior is inactive (Click to activate)")
-            self._animate_checkbox(checkbox, False)
-
-    def _animate_checkbox(self, checkbox, state):
-        animation = QPropertyAnimation(checkbox, b"geometry")
-        animation.setDuration(200)
-        current_geo = checkbox.geometry()
-        if state:
-            end_geo = current_geo.adjusted(-2, -2, 2, 2)
-        else:
-            end_geo = current_geo.adjusted(2, 2, -2, -2)
-        animation.setStartValue(current_geo)
-        animation.setEndValue(end_geo)
-        animation.start()
 
     def _get_existing_flag_names(self) -> Dict[str, int]:
         existing_flags = {}
@@ -530,12 +535,6 @@ class FlagTableWidget(QtWidgets.QWidget):
             flag_name = item_name.text().strip()
             if flag_name:
                 self.startButtonClicked.emit(flag_name)
-                checkbox = self._table.cellWidget(row, self.COLUMN_ACTIVE)
-                if checkbox:
-                    blocker = QtCore.QSignalBlocker(checkbox)
-                    checkbox.setChecked(True)
-                    del blocker
-                    self._update_checkbox_icon(checkbox, True)
 
     def handle_end_button(self, row):
         """Handle the End button click."""

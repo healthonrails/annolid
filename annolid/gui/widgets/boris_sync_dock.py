@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import logging
 import math
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -27,6 +28,8 @@ from annolid.core.media.audio import (
     mix_synchronized_audio_buffers,
 )
 from annolid.data import videos
+
+logger = logging.getLogger(__name__)
 
 _STREAM_PALETTE: Tuple[str, ...] = (
     "#2563eb",
@@ -237,13 +240,19 @@ class SecondaryVideoTile(QtWidgets.QFrame):
         if hasattr(qimg, "sizeInBytes"):
             try:
                 return max(0, int(qimg.sizeInBytes()))
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError, TypeError, ValueError):
+                logger.debug(
+                    "QImage.sizeInBytes unavailable; trying byteCount fallback",
+                    exc_info=True,
+                )
         if hasattr(qimg, "byteCount"):
             try:
                 return max(0, int(qimg.byteCount()))
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError, TypeError, ValueError):
+                logger.debug(
+                    "QImage.byteCount unavailable; estimating byte size from dimensions",
+                    exc_info=True,
+                )
         return max(0, int(qimg.width()) * int(qimg.height()) * 4)
 
     def _put_cached_frame(self, frame_idx: int, qimg: QtGui.QImage) -> None:
@@ -347,8 +356,11 @@ class SecondaryVideoTile(QtWidgets.QFrame):
         if reader is not None and hasattr(reader, "release"):
             try:
                 reader.release()
-            except Exception:
-                pass
+            except (OSError, RuntimeError, AttributeError, ValueError, TypeError):
+                logger.debug(
+                    "Failed to release secondary camera video reader",
+                    exc_info=True,
+                )
 
 
 class ExternalStreamConfigDialog(QtWidgets.QDialog):

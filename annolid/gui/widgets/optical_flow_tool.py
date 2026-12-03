@@ -133,8 +133,10 @@ class OpticalFlowTool(QtCore.QObject):
             try:
                 if getattr(w, "canvas", None):
                     w.canvas.setFlowPreviewOverlay(None)
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed clearing flow preview overlay when hiding: %s", exc
+                )
             return
         self.refresh_current_frame_overlay()
 
@@ -175,8 +177,8 @@ class OpticalFlowTool(QtCore.QObject):
             self._window.statusBar().showMessage(
                 self._window.tr("Optical flow settings updated."), 2500
             )
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Failed showing optical flow settings status message: %s", exc)
 
     def refresh_current_frame_overlay(self) -> None:
         """Re-render the active frame's flow overlay after settings change."""
@@ -213,8 +215,8 @@ class OpticalFlowTool(QtCore.QObject):
         try:
             if getattr(w, "canvas", None):
                 w.canvas.setFlowPreviewOverlay(None)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Failed clearing flow preview overlay on reset: %s", exc)
 
     def resolve_flow_ndjson_path(
         self, video_file: Optional[str] = None
@@ -686,8 +688,8 @@ class OpticalFlowTool(QtCore.QObject):
         self._worker_thread = worker_thread
         try:
             w.statusBar().showMessage(w.tr("Optical flow running..."), 3000)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Failed showing optical flow running status message: %s", exc)
 
     def _opacity_alpha(self) -> int:
         w = self._window
@@ -748,7 +750,7 @@ class OpticalFlowTool(QtCore.QObject):
         w = self._window
         try:
             w.statusBar().showMessage(w.tr("Optical flow %d%%") % int(percent), 1500)
-        except Exception:
+        except (AttributeError, RuntimeError, TypeError, ValueError):
             pass
 
     @QtCore.Slot(object)
@@ -786,17 +788,17 @@ class OpticalFlowTool(QtCore.QObject):
             if frame_index is not None:
                 try:
                     w.set_frame_number(int(frame_index))
-                except Exception:
+                except (AttributeError, RuntimeError, TypeError, ValueError):
                     pass
             if getattr(w, "canvas", None):
                 w.canvas.setFlowPreviewOverlay(overlay)
             if frame_index is not None:
                 try:
                     w._set_depth_preview_frame(int(frame_index))
-                except Exception:
+                except (AttributeError, RuntimeError, TypeError, ValueError):
                     pass
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed rendering optical flow preview frame: %s", exc)
 
     @QtCore.Slot(object)
     def _on_worker_finished(self, result: object) -> None:
@@ -845,12 +847,16 @@ class OpticalFlowTool(QtCore.QObject):
                 try:
                     if getattr(w, "canvas", None):
                         w.canvas.setFlowPreviewOverlay(None)
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug(
+                        "Failed clearing flow preview overlay after stop: %s", exc
+                    )
             try:
                 w.statusBar().showMessage(w.tr("Optical flow stopped."), 2500)
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed showing optical flow stopped status message: %s", exc
+                )
             return
 
         if ndjson_path is None:
@@ -859,8 +865,10 @@ class OpticalFlowTool(QtCore.QObject):
         self.refresh_current_frame_overlay()
         try:
             w.statusBar().showMessage(w.tr("Optical flow complete."), 3000)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug(
+                "Failed showing optical flow completion status message: %s", exc
+            )
         QtWidgets.QMessageBox.information(
             w,
             w.tr("Optical flow"),

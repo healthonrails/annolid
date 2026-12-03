@@ -148,8 +148,11 @@ class VideoPlayerThread(QThread):
         try:
             if cap.isOpened():
                 cap.release()
-        except Exception:
-            pass
+        except (cv2.error, RuntimeError, OSError, AttributeError):
+            logger.debug(
+                "Failed to release VideoCapture during VideoPlayerThread teardown",
+                exc_info=True,
+            )
 
 
 class VideoPlayerWindow(QWidget):

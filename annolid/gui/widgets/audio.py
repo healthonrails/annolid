@@ -15,6 +15,7 @@ import contextlib
 import math
 from pathlib import Path
 import sys
+import threading
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -23,7 +24,11 @@ from qtpy.QtCore import Qt
 
 from annolid.core.media.audio import write_audio_file_atomic
 from annolid.data.audios import AudioLoader
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.qt_threads import (
+    anchor_thread,
+    configure_worker_thread_stack,
+    retire_thread,
+)
 from annolid.gui.widgets.audio_canvas import COLORMAP_NAMES, AudioAnalysisCanvas
 from annolid.services.audio_analysis import (
     AcousticMetrics,
@@ -93,16 +98,27 @@ class _EventDetectionWorker(QtCore.QObject):
         self._sample_rate = int(sample_rate)
         self._config = config
         self._token = int(token)
+        self._stop_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._stop_event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._stop_event.is_set()
 
     @QtCore.Slot()
     def run(self) -> None:
+        if self.is_cancelled():
+            return
         try:
             events = detect_acoustic_events(
                 self._samples, self._sample_rate, config=self._config
             )
-            self.finished.emit(events, "", self._token)
+            if not self.is_cancelled():
+                self.finished.emit(events, "", self._token)
         except Exception as exc:
-            self.finished.emit([], str(exc), self._token)
+            if not self.is_cancelled():
+                self.finished.emit([], str(exc), self._token)
 
 
 class EventDetectionDialog(QtWidgets.QDialog):
@@ -1279,14 +1295,10 @@ class AudioWidget(QtWidgets.QWidget):
         worker = self._detect_worker
         self._detect_thread = None
         self._detect_worker = None
-        with contextlib.suppress(Exception):
-            if thread is not None:
-                thread.quit()
-                if QtCore.QThread.currentThread() is not thread:
-                    thread.wait(500)
-        with contextlib.suppress(Exception):
-            if worker is not None:
-                worker.deleteLater()
+        if worker is not None:
+            with contextlib.suppress(Exception):
+                worker.cancel()
+        retire_thread(thread, worker, wait_ms=500)
 
     def run_event_detection(
         self,
@@ -1312,16 +1324,15 @@ class AudioWidget(QtWidgets.QWidget):
         self.detect_events_button.setEnabled(False)
         self.status_label.setText("Detecting acoustic events…")
 
-        thread = configure_worker_thread_stack(QtCore.QThread(self))
+        thread = configure_worker_thread_stack(QtCore.QThread())
         worker = _EventDetectionWorker(
             self._mono_samples, self._sample_rate, config, token
         )
         worker.moveToThread(thread)
+        anchor_thread(thread, worker)
         thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
         worker.finished.connect(self._on_detection_finished, QtCore.Qt.QueuedConnection)
-        worker.finished.connect(thread.quit, QtCore.Qt.QueuedConnection)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
         self._detect_thread = thread
         self._detect_worker = worker
         thread.start()

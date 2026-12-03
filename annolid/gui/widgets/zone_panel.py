@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from pathlib import Path
 from typing import Optional
@@ -23,6 +24,8 @@ from annolid.gui.widgets.zone_manager_utils import (
 )
 from annolid.postprocessing.zone_schema import load_zone_shapes
 from annolid.postprocessing.zone_schema import normalize_zone_shape
+
+logger = logging.getLogger(__name__)
 
 
 class ZonePanelWidget(QtWidgets.QWidget):
@@ -760,8 +763,11 @@ class ZonePanelWidget(QtWidgets.QWidget):
             if settings is not None and hasattr(settings, "setValue"):
                 try:
                     settings.setValue("zones/display_on_all_frames", bool(enabled))
-                except Exception:
-                    pass
+                except (RuntimeError, AttributeError, TypeError, OSError):
+                    logger.debug(
+                        "Failed to persist zones/display_on_all_frames setting",
+                        exc_info=True,
+                    )
             current_frame = int(getattr(parent, "frame_number", 0) or 0)
             frame_setter = getattr(parent, "set_frame_number", None)
             if (
@@ -999,8 +1005,11 @@ class ZonePanelWidget(QtWidgets.QWidget):
             if callable(invalidate_zones):
                 try:
                     invalidate_zones(self._zone_file_path.parent)
-                except Exception:
-                    pass
+                except (RuntimeError, AttributeError, TypeError, ValueError, OSError):
+                    logger.debug(
+                        "Failed to invalidate zone overlay cache after loading zones",
+                        exc_info=True,
+                    )
         if self._zone_policy_file_path is None:
             self._zone_policy_file_path = self._default_policy_path()
         self._update_save_target_label()
@@ -2114,8 +2123,11 @@ class ZonePanelWidget(QtWidgets.QWidget):
             if callable(invalidate_zones):
                 try:
                     invalidate_zones(self._zone_file_path.parent)
-                except Exception:
-                    pass
+                except (RuntimeError, AttributeError, TypeError, ValueError, OSError):
+                    logger.debug(
+                        "Failed to invalidate zone overlay cache after saving zones",
+                        exc_info=True,
+                    )
         return True
 
     # ------------------------------------------------------------------ #

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, is_dataclass
 import json
+import logging
 from typing import Callable, Optional
 
 from qtpy import QtCore, QtWidgets
@@ -16,6 +17,8 @@ from annolid.gui.widgets.settings_ui_shared import (
 from annolid.interfaces.memory.adapters.settings_model import SettingsProfile
 from annolid.interfaces.memory.adapters.workspace import WorkspaceMemoryAdapter
 from annolid.motion.optical_flow import OpticalFlowPreferences
+
+logger = logging.getLogger(__name__)
 
 WORKFLOW_LABELS: dict[str, str] = {
     "advanced_parameters": "Advanced Parameters",
@@ -32,8 +35,8 @@ def _show_status(window, text: str, timeout_ms: int = 3500) -> None:
         status_bar = window.statusBar()
         if status_bar is not None:
             status_bar.showMessage(text, timeout_ms)
-    except Exception:
-        pass
+    except (AttributeError, RuntimeError, TypeError):
+        logger.debug("Could not display status message %r", text, exc_info=True)
 
 
 def _workspace_adapter(window) -> WorkspaceMemoryAdapter:

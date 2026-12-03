@@ -728,14 +728,20 @@ class Sam3Manager:
                         assigned_by_group[gid] = gid
                         next_id_ref["value"] = max(next_id_ref["value"], gid + 1)
                     return assigned_by_group[gid]
-            except Exception:
-                pass
+            except (TypeError, ValueError):
+                logger.debug(
+                    "Ignoring non-integer SAM3 shape group_id %r",
+                    group_id,
+                )
         label = str(getattr(shape, "label", "") or "").strip()
         if label and label in reverse_label_map:
             try:
                 return max(1, int(reverse_label_map[label]))
-            except Exception:
-                pass
+            except (TypeError, ValueError, KeyError):
+                logger.debug(
+                    "Ignoring invalid reverse_label_map ID for SAM3 label %r",
+                    label,
+                )
         obj_id = int(next_id_ref["value"])
         next_id_ref["value"] = obj_id + 1
         if label:
@@ -1068,8 +1074,11 @@ class Sam3Manager:
                 if self._secondary is not None and hasattr(self._secondary, "set"):
                     try:
                         self._secondary.set()
-                    except Exception:
-                        pass
+                    except (RuntimeError, AttributeError, TypeError):
+                        logger.debug(
+                            "Failed to set secondary SAM3 stop event",
+                            exc_info=True,
+                        )
 
         def _request_runner_stop() -> None:
             runner_stop_event.set()

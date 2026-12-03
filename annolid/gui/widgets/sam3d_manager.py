@@ -50,14 +50,20 @@ class Sam3DManager(QtCore.QObject):
                 getattr(self.window, "settings", None), "sam3d"
             )
             cfg_block.update(persisted)
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError, TypeError, ValueError, OSError):
+            logger.debug(
+                "Failed to read persisted SAM 3D settings from QSettings",
+                exc_info=True,
+            )
         try:
             in_mem = (getattr(self.window, "_config", None) or {}).get("sam3d", {})
             if isinstance(in_mem, dict):
                 cfg_block.update(in_mem)
-        except Exception:
-            pass
+        except (AttributeError, TypeError, ValueError):
+            logger.debug(
+                "Failed to read in-memory SAM 3D config from window",
+                exc_info=True,
+            )
         return cfg_block
 
     def _sam3d_client_config(self) -> sam3d_client.Sam3DClientConfig:
@@ -141,11 +147,14 @@ class Sam3DManager(QtCore.QObject):
         for pt in shape.points:
             try:
                 pts.append((pt.x(), pt.y()))
-            except Exception:
+            except (AttributeError, TypeError, RuntimeError):
                 try:
                     pts.append((pt[0], pt[1]))
-                except Exception:
-                    pass
+                except (IndexError, TypeError, KeyError, AttributeError, ValueError):
+                    logger.debug(
+                        "Skipping malformed shape point %r for SAM 3D mask",
+                        pt,
+                    )
         if not pts:
             QtWidgets.QMessageBox.warning(
                 w, w.tr("Invalid shape"), w.tr("No points found on shape.")

@@ -16,6 +16,7 @@ GUI goals (this patch):
 from __future__ import annotations
 
 import html as _html
+import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -50,6 +51,8 @@ from annolid.yolo import (
     YOLO_TASK_SUFFIXES as YOLO11_TASK_SUFFIXES,  # noqa: F401
     recommend_preset_for_dataset,
 )
+
+logger = logging.getLogger(__name__)
 
 YOLO_TASKS = {
     "Detection": "",
@@ -1336,8 +1339,12 @@ class ConfigureParametersPage(QtWidgets.QWizardPage):
         idx = index_by_type.get(head_type, 0)
         try:
             tabs.setCurrentIndex(int(idx))
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            logger.debug(
+                "Could not switch DINO head detail tab to index %s",
+                idx,
+                exc_info=True,
+            )
 
     def _update_dino_head_controls(self) -> None:
         head_type = str(self.dino_head_type_combo.currentData() or "").strip().lower()

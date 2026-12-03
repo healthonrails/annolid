@@ -255,8 +255,8 @@ class AIChatManager(QtCore.QObject):
         try:
             target_chat_w = min(350, max(280, int(self.window.width() * 0.24)))
             self.window.resizeDocks([dock], [target_chat_w], QtCore.Qt.Horizontal)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            logger.debug("Could not resize AI chat dock on show", exc_info=True)
         widget.prompt_text_edit.setFocus()
 
     def initialize_annolid_bot(self, *, start_visible: bool = True) -> None:
@@ -684,8 +684,11 @@ class AIChatManager(QtCore.QObject):
             else:
                 try:
                     start_task.cancel()
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError):
+                    logger.debug(
+                        "Could not cancel AI chat startup task during shutdown",
+                        exc_info=True,
+                    )
         if server is not None:
             try:
                 server.stop()

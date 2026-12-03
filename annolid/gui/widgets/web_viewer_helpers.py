@@ -8,6 +8,7 @@ import base64
 import binascii
 import contextlib
 import html
+import logging
 import mimetypes
 import os
 import re
@@ -26,6 +27,8 @@ from annolid.utils.safe_http import (
     normalize_ip,
     parse_ip_literal,
 )
+
+logger = logging.getLogger(__name__)
 
 try:
     import markdown as _markdown  # type: ignore
@@ -741,8 +744,19 @@ def _render_markdown_document(text: str) -> tuple[str, str]:
                     _sanitize_rendered_markdown_html(rendered),
                     _sanitize_rendered_markdown_html(toc_html),
                 )
-        except Exception:
-            pass
+        except (
+            ImportError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            RuntimeError,
+            KeyError,
+            LookupError,
+        ):
+            logger.debug(
+                "Markdown rendering failed; falling back to plain preformatted HTML",
+                exc_info=True,
+            )
     return f'<pre class="annolid-markdown-plain">{html.escape(raw_text)}</pre>', ""
 
 

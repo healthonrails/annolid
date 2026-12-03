@@ -253,10 +253,10 @@ class TrackingStatsDashboardWidget(QtWidgets.QWidget):
 
     @staticmethod
     def _populate_table(table: QtWidgets.QTableWidget, dataframe: Any) -> None:
-        import pandas as pd
+        from annolid.gui.csv_table import SimpleCsvTable, is_missing_value
 
         if dataframe is None:
-            dataframe = pd.DataFrame()
+            dataframe = SimpleCsvTable()
         was_sorting = table.isSortingEnabled()
         table.setSortingEnabled(False)
         table.clear()
@@ -269,7 +269,7 @@ class TrackingStatsDashboardWidget(QtWidgets.QWidget):
             row = dataframe.iloc[row_idx]
             for col_idx, col_name in enumerate(columns):
                 value = row.get(col_name, "")
-                if pd.isna(value):
+                if is_missing_value(value):
                     text = ""
                     skey = None
                 else:
@@ -318,11 +318,11 @@ class TrackingStatsDashboardWidget(QtWidgets.QWidget):
         self.plot_layout.addWidget(container)
 
     def _refresh_from_artifacts(self, artifacts: TrackingStatsArtifacts) -> None:
-        import pandas as pd
+        from annolid.gui.csv_table import read_csv_table
 
-        overview_df = pd.read_csv(artifacts.overview_csv)
-        abnormal_df = pd.read_csv(artifacts.abnormal_segments_csv)
-        bad_shape_df = pd.read_csv(artifacts.bad_shape_events_csv)
+        overview_df = read_csv_table(artifacts.overview_csv)
+        abnormal_df = read_csv_table(artifacts.abnormal_segments_csv)
+        bad_shape_df = read_csv_table(artifacts.bad_shape_events_csv)
         self._populate_table(self.overview_table, overview_df)
         self._populate_table(self.abnormal_table, abnormal_df)
         self._populate_table(self.bad_shape_table, bad_shape_df)

@@ -803,8 +803,11 @@ class RichTextRenderer:
                 rendered = self._md.render(text)
                 if rendered:
                     return self._sanitize_rendered_html(rendered)
-            except Exception:
-                pass
+            except (ValueError, TypeError, RuntimeError, AttributeError):
+                logger.debug(
+                    "markdown-it render failed; trying Qt markdown fallback",
+                    exc_info=True,
+                )
 
         doc_cls = getattr(QtGui, "QTextDocument", None)
         if doc_cls is not None:
@@ -816,8 +819,11 @@ class RichTextRenderer:
                     html_content = document.toHtml()
                     if html_content:
                         return html_content
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, ValueError, AttributeError):
+                    logger.debug(
+                        "QTextDocument.setMarkdown failed; trying fragment fallback",
+                        exc_info=True,
+                    )
 
             fragment_ctor = getattr(QtGui.QTextDocumentFragment, "fromMarkdown", None)
             if fragment_ctor is not None:
@@ -826,8 +832,11 @@ class RichTextRenderer:
                     html_content = fragment.toHtml()
                     if html_content:
                         return html_content
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, ValueError, AttributeError):
+                    logger.debug(
+                        "QTextDocumentFragment.fromMarkdown failed; trying python-markdown fallback",
+                        exc_info=True,
+                    )
 
         if markdown is not None:
             try:
@@ -838,8 +847,11 @@ class RichTextRenderer:
                 )
                 if rendered:
                     return self._sanitize_rendered_html(rendered)
-            except Exception:
-                pass
+            except (ImportError, ValueError, TypeError, RuntimeError, AttributeError):
+                logger.debug(
+                    "python-markdown render failed; falling back to basic HTML converter",
+                    exc_info=True,
+                )
 
         return self._basic_markdown_to_html(raw_text)
 

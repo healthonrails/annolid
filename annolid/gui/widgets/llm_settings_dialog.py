@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import threading
@@ -54,6 +55,8 @@ from annolid.utils.tts_settings import (
     load_tts_settings,
     save_tts_settings,
 )
+
+logger = logging.getLogger(__name__)
 
 # Backward-compatible module symbol imported by existing tests.
 _extract_ollama_model_names = extract_ollama_model_names
@@ -805,8 +808,11 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         if ok:
             try:
                 self._agent_config = load_config()
-            except Exception:
-                pass
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                logger.debug(
+                    "Could not reload agent config after Box OAuth completion",
+                    exc_info=True,
+                )
             QtWidgets.QMessageBox.information(
                 self,
                 "Box OAuth",

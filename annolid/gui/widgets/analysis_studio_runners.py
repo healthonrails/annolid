@@ -1,0 +1,841 @@
+"""Background worker, job preparers, sync runners, and export helpers for AnalysisStudioWidget."""
+
+from __future__ import annotations
+
+import csv
+import io
+from pathlib import Path
+import sys
+import tempfile
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+
+from qtpy import QtCore, QtGui, QtWidgets
+
+from annolid.behavior.cohort import (
+    compute_observation_transitions,
+    write_cohort_comparisons_csv,
+    write_transitions_graphviz_dot,
+    write_transitions_svg,
+)
+from annolid.behavior.ethogram import write_ethogram_svg
+from annolid.behavior.irr import write_irr_disagreements_csv
+from annolid.behavior.qc import write_qc_issues_csv, write_qc_report_json
+from annolid.behavior.time_budget import (
+    _read_event_rows,
+    compute_binned_time_budget,
+    extract_behavior_intervals,
+    summarize_intervals,
+)
+from annolid.services.behavior_analytics import (
+    run_behavior_cohort,
+    run_behavior_irr,
+    run_behavior_qc,
+)
+from annolid.utils.logger import logger
+
+if TYPE_CHECKING:
+    from annolid.services.unified_reporting import UnifiedReportArtifacts
+
+__all__ = [
+    "AnalysisStudioRunnersMixin",
+    "_CallableWorker",
+    "_require_pandas_analytics",
+]
+
+
+def _require_pandas_analytics(feature_label: str) -> None:
+    try:
+        import pandas  # noqa: F401
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            f"{feature_label} requires the 'pandas' analysis runtime. "
+            "Install it in your Python environment with: pip install pandas"
+        ) from exc
+
+
+class _CallableWorker(QtCore.QObject):
+    """Generic background QObject worker executing a callable off the UI thread."""
+
+    finished = QtCore.Signal(str, object, str)
+
+    def __init__(self, task_name: str, fn: Callable[[], Any]) -> None:
+        super().__init__()
+        self._task_name = str(task_name)
+        self._fn = fn
+
+    @QtCore.Slot()
+    def run(self) -> None:
+        try:
+            result = self._fn()
+            self.finished.emit(self._task_name, result, "")
+        except Exception as exc:
+            self.finished.emit(self._task_name, None, str(exc))
+
+
+_ORIG_STUDIO_SYMBOLS: Dict[str, Any] = {
+    "_CallableWorker": _CallableWorker,
+    "_require_pandas_analytics": _require_pandas_analytics,
+}
+
+
+def _resolve_studio_symbol(name: str, local_value: Any) -> Any:
+    """Honor monkeypatches applied to either analysis_studio_dialog or this module."""
+    orig = _ORIG_STUDIO_SYMBOLS.get(name)
+    if local_value is not orig:
+        return local_value
+    mod = sys.modules.get("annolid.gui.widgets.analysis_studio_dialog")
+    if mod is not None:
+        mod_val = getattr(mod, name, orig)
+        if mod_val is not orig:
+            return mod_val
+    return local_value
+
+
+class AnalysisStudioRunnersMixin:
+    """Job preparation, sync/async dispatch, shutdown, and export mixin for AnalysisStudioWidget."""
+
+    # ------------------------------------------------------------------
+    # Parameter Extraction Helpers
+    # ------------------------------------------------------------------
+    def _effective_fps(self) -> Optional[float]:
+        val = float(self.fps_spin.value())
+        return val if val > 0 else None
+
+    def _effective_px_per_cm(self) -> Optional[float]:
+        val = float(self.px_per_cm_spin.value())
+        return val if val > 0 else None
+
+    def _effective_calibration_path(self) -> Optional[Path]:
+        txt = self.calibration_edit.text().strip()
+        return Path(txt).expanduser().resolve() if txt else None
+
+    def _resolve_tracking_input(self) -> Path:
+        raw = self.source_edit.text().strip()
+        if not raw:
+            raise ValueError(
+                "Select a video, tracking CSV, or frame JSON directory first."
+            )
+        p = Path(raw).expanduser().resolve()
+        if p.is_file() and p.suffix.lower() != ".csv":
+            for suf in ("_tracking.csv", "_tracked.csv"):
+                cand = p.parent / f"{p.stem}{suf}"
+                if cand.is_file():
+                    return cand
+            cand_dir = p.with_suffix("")
+            if cand_dir.is_dir():
+                return cand_dir
+        return p
+
+    def _resolve_events_csv_source(self) -> tuple[Path, bool]:
+        explicit = self.events_csv_edit.text().strip()
+        if explicit:
+            p = Path(explicit).expanduser().resolve()
+            if not p.is_file():
+                raise FileNotFoundError(f"Events CSV not found: {p}")
+            return p, False
+
+        # Fallback: export active BehaviorController events from main window on GUI thread
+        w = self._owner_window
+        beh_ctrl = getattr(w, "behavior_controller", None) if w is not None else None
+        if beh_ctrl is not None and getattr(beh_ctrl, "events_count", 0) > 0:
+            est = getattr(w, "_estimate_recording_time", None)
+            fallback_fn = (lambda evt: est(evt.frame)) if callable(est) else None
+            if hasattr(beh_ctrl, "export_detailed_rows"):
+                detailed = beh_ctrl.export_detailed_rows(timestamp_fallback=fallback_fn)
+                if detailed:
+                    buf = io.StringIO()
+                    writer = csv.writer(buf)
+                    cols = [
+                        "Trial time",
+                        "Recording time",
+                        "Subject",
+                        "Behavior",
+                        "Event",
+                        "Modifiers",
+                        "Comment",
+                    ]
+                    writer.writerow(cols)
+                    for d_row in detailed:
+                        writer.writerow([d_row.get(c, "") for c in cols])
+                    with tempfile.NamedTemporaryFile(
+                        mode="w",
+                        prefix="annolid_session_events_",
+                        suffix=".csv",
+                        encoding="utf-8",
+                        newline="",
+                        delete=False,
+                    ) as tmp_fh:
+                        tmp_fh.write(buf.getvalue())
+                        tmp_path = Path(tmp_fh.name)
+                    return tmp_path, True
+            rows = beh_ctrl.export_rows(timestamp_fallback=fallback_fn)
+            if rows:
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                writer.writerow(
+                    ["Trial time", "Recording time", "Subject", "Behavior", "Event"]
+                )
+                for r in rows:
+                    writer.writerow(list(r))
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    prefix="annolid_session_events_",
+                    suffix=".csv",
+                    encoding="utf-8",
+                    newline="",
+                    delete=False,
+                ) as tmp_fh:
+                    tmp_fh.write(buf.getvalue())
+                    tmp_path = Path(tmp_fh.name)
+                return tmp_path, True
+
+        src_text = self.source_edit.text().strip()
+        if src_text:
+            sp = Path(src_text).expanduser().resolve()
+            stem = sp.name if sp.is_dir() else sp.stem
+            for suf in ("_tracking", "_tracked"):
+                if stem.endswith(suf):
+                    stem = stem[: -len(suf)]
+                    break
+            parent = sp if sp.is_dir() else sp.parent
+            for cand_name in (f"{stem}_events.csv", f"{stem}_behavior_events.csv"):
+                cand = parent / cand_name
+                if cand.is_file():
+                    return cand, False
+
+        raise ValueError(
+            "Provide a Behavior Event CSV or record behavior events in the main window."
+        )
+
+    def _resolve_events_csv_or_temp(self) -> Path:
+        path, _ = self._resolve_events_csv_source()
+        return path
+
+    # ------------------------------------------------------------------
+    # GUI-Thread Parameter Snapshots & Background-Safe Job Builders
+    # ------------------------------------------------------------------
+    def _prepare_report_job(self) -> Callable[[], UnifiedReportArtifacts]:
+        raw = self.source_edit.text().strip()
+        if not raw:
+            raise ValueError("Please specify a Source path first.")
+        src_path = Path(raw).expanduser().resolve()
+        ev_text = self.events_csv_edit.text().strip()
+        ev_path = Path(ev_text).expanduser().resolve() if ev_text else None
+        z_text = self.zone_file_edit.text().strip()
+        zone_path = Path(z_text).expanduser().resolve() if z_text else None
+        cal_path = self._effective_calibration_path()
+        fps_val = self._effective_fps()
+        ppc_val = self._effective_px_per_cm()
+        title = self.report_title_edit.text().strip() or None
+
+        def _job() -> UnifiedReportArtifacts:
+            require_pandas = _resolve_studio_symbol(
+                "_require_pandas_analytics", _require_pandas_analytics
+            )
+            require_pandas("Unified Report generation")
+            from annolid.services.unified_reporting import (
+                build_unified_analysis_report,
+            )
+
+            return build_unified_analysis_report(
+                src_path,
+                events_csv=ev_path,
+                zone_file=zone_path,
+                calibration_path=cal_path,
+                fps=fps_val,
+                px_per_cm=ppc_val,
+                title=title,
+                include_plots=True,
+            )
+
+        return _job
+
+    def _resolve_owner_pose_schema_path(self, track_in: Path) -> Optional[Path]:
+        """Resolve PoseSchema path on the GUI thread before launching background jobs."""
+        from annolid.annotation.pose_schema import find_pose_schema_in_dir
+
+        owner = getattr(self, "_owner_window", None)
+        if owner is not None:
+            raw_ps = getattr(owner, "pose_schema_path", None)
+            if raw_ps:
+                p = Path(str(raw_ps)).expanduser()
+                if p.is_file():
+                    return p
+            seq = getattr(owner, "keypoint_sequencer", None)
+            if seq is not None and callable(getattr(seq, "schema_path", None)):
+                sp = seq.schema_path()
+                if sp and Path(sp).is_file():
+                    return Path(sp)
+        return find_pose_schema_in_dir(track_in, search_parent=True)
+
+    @staticmethod
+    def _fallback_gaps_from_track_qc(
+        tqc: Any, raw_src: Path, fps_val: Optional[float]
+    ) -> Dict[str, Any]:
+        """Build a gap-summary dictionary from TrackQCReport when pandas is unavailable."""
+        gaps_by_inst: Dict[str, List[Dict[str, Any]]] = {}
+        for issue in getattr(tqc, "issues", ()):
+            if getattr(issue, "code", "") != "missing_instance_gap":
+                continue
+            inst_name = issue.instances[0] if issue.instances else ""
+            if not inst_name:
+                continue
+            dur = max(1, int(issue.frame_end) - int(issue.frame_start) + 1)
+            gaps_by_inst.setdefault(inst_name, []).append(
+                {
+                    "start_frame": int(issue.frame_start),
+                    "end_frame": int(issue.frame_end),
+                    "duration_frames": dur,
+                    "duration_seconds": (
+                        round(dur / float(fps_val), 4)
+                        if fps_val and fps_val > 0
+                        else None
+                    ),
+                }
+            )
+        inst_rows: List[Dict[str, Any]] = []
+        total_events = 0
+        for inst in getattr(tqc, "instances", ()):
+            igaps = sorted(
+                gaps_by_inst.get(inst.instance, []),
+                key=lambda g: int(g["start_frame"]),
+            )
+            total_events += len(igaps)
+            longest = max((int(g["duration_frames"]) for g in igaps), default=0)
+            inst_rows.append(
+                {
+                    "instance": inst.instance,
+                    "observed_frames": int(inst.observed_frames),
+                    "missing_frames": int(inst.missing_frames),
+                    "coverage_ratio": round(float(inst.coverage_ratio), 6),
+                    "gap_count": len(igaps),
+                    "longest_gap_frames": longest,
+                    "longest_gap_seconds": (
+                        round(longest / float(fps_val), 4)
+                        if fps_val and fps_val > 0
+                        else None
+                    ),
+                    "gaps": igaps,
+                }
+            )
+        return {
+            "schema": "tracking_gap_report/v1",
+            "video_path": str(raw_src),
+            "total_frames": int(getattr(tqc, "total_frame_span", 0) or 0),
+            "fps": round(float(fps_val), 4) if fps_val and fps_val > 0 else None,
+            "total_gap_events": total_events,
+            "instances": inst_rows,
+        }
+
+    def _prepare_track_qc_job(self) -> Callable[[], Dict[str, Any]]:
+        track_in = self._resolve_tracking_input()
+        exp = int(self.expected_instances_spin.value())
+        fps_val = self._effective_fps()
+        raw_src = Path(self.source_edit.text().strip()).expanduser().resolve()
+        pose_schema_candidate = self._resolve_owner_pose_schema_path(track_in)
+        min_score = float(self.tqc_min_score_spin.value())
+        overlap_iou = float(self.tqc_overlap_iou_spin.value())
+        max_area_ratio = float(self.tqc_area_ratio_spin.value())
+        min_jump_px = float(self.tqc_min_jump_spin.value())
+        merge_gap = int(self.tqc_merge_gap_spin.value())
+
+        def _job() -> Dict[str, Any]:
+            from annolid.services.track_analytics import run_track_qc
+
+            tqc = run_track_qc(
+                track_in,
+                pose_schema_path=pose_schema_candidate,
+                expected_instances=exp if exp > 0 else None,
+                fps=fps_val,
+                min_score=min_score,
+                overlap_iou_threshold=overlap_iou,
+                max_area_ratio=max_area_ratio,
+                min_jump_px=min_jump_px,
+                bout_merge_gap_frames=merge_gap,
+                top_k_review=50,
+            )
+            try:
+                from annolid.postprocessing.tracking_reports import (
+                    summarize_tracking_gaps,
+                )
+
+                gaps = summarize_tracking_gaps(raw_src, fps=fps_val)
+            except ModuleNotFoundError:
+                gaps = self._fallback_gaps_from_track_qc(tqc, raw_src, fps_val)
+            return {"track_qc": tqc, "gaps": gaps, "track_input": str(track_in)}
+
+        return _job
+
+    def _prepare_kinematics_job(self) -> Callable[[], Any]:
+        track_in = self._resolve_tracking_input()
+        fps_val = self._effective_fps()
+        ppc_val = self._effective_px_per_cm()
+        cal_path = self._effective_calibration_path()
+        freeze_thr = float(self.freeze_thresh_spin.value())
+        min_freeze_s = float(self.min_freeze_dur_spin.value())
+
+        def _job() -> Any:
+            require_pandas = _resolve_studio_symbol(
+                "_require_pandas_analytics", _require_pandas_analytics
+            )
+            require_pandas("Kinematics & Freezing analysis")
+            from annolid.services.kinematics_analytics import run_kinematics_analysis
+
+            return run_kinematics_analysis(
+                track_in,
+                fps=fps_val,
+                px_per_cm=ppc_val,
+                calibration=cal_path,
+                freeze_speed_threshold=freeze_thr if freeze_thr > 0 else None,
+                min_freeze_duration_s=min_freeze_s,
+            )
+
+        return _job
+
+    def _prepare_behavior_job(self) -> Callable[[], Dict[str, Any]]:
+        ev_path, is_temp = self._resolve_events_csv_source()
+        sess_dur = float(self.beh_session_dur_spin.value())
+        bin_w = float(self.beh_bin_spin.value())
+        excl_raw = self.beh_exclude_edit.text().strip()
+        exclude_behaviors = [
+            x.strip() for x in excl_raw.split(",") if x.strip()
+        ] or None
+        use_schema = bool(self.beh_use_project_schema_cb.isChecked())
+        strict_schema = bool(self.beh_strict_schema_cb.isChecked())
+        owner_schema = (
+            getattr(self._owner_window, "project_schema", None)
+            if (use_schema and self._owner_window is not None)
+            else None
+        )
+
+        def _job() -> Dict[str, Any]:
+            try:
+                rows = _read_event_rows(ev_path)
+                intervals, warnings = extract_behavior_intervals(rows)
+                summary = summarize_intervals(
+                    intervals,
+                    session_duration=sess_dur if sess_dur > 0 else None,
+                    exclude_behaviors=exclude_behaviors,
+                )
+                binned = (
+                    compute_binned_time_budget(intervals, bin_w) if bin_w > 0 else []
+                )
+                transitions = compute_observation_transitions(intervals)
+                qc_report = run_behavior_qc(
+                    ev_path,
+                    schema=owner_schema,
+                    strict_schema=strict_schema,
+                )
+                return {
+                    "intervals": intervals,
+                    "transitions": transitions,
+                    "exclude_behaviors": exclude_behaviors,
+                    "summary": summary,
+                    "binned": binned,
+                    "warnings": warnings,
+                    "qc": qc_report,
+                    "used_schema": owner_schema is not None,
+                }
+            finally:
+                if is_temp:
+                    ev_path.unlink(missing_ok=True)
+
+        return _job
+
+    def _prepare_irr_job(self) -> Callable[[], Any]:
+        csv_paths = [
+            Path(self.irr_files_list.item(i).text()).expanduser().resolve()
+            for i in range(self.irr_files_list.count())
+        ]
+        if len(csv_paths) < 2:
+            raise ValueError("Add at least 2 rater Behavior Event CSVs.")
+        bin_s = float(self.irr_bin_spin.value())
+        tol_s = float(self.irr_tol_spin.value())
+        pool_subjs = bool(self.irr_pool_chk.isChecked())
+
+        def _job() -> Any:
+            return run_behavior_irr(
+                csv_paths,
+                bin_seconds=bin_s,
+                onset_tolerance_seconds=tol_s,
+                pool_subjects=pool_subjs,
+            )
+
+        return _job
+
+    def _prepare_cohort_job(self) -> Callable[[], Any]:
+        target_str = self.cohort_manifest_edit.text().strip()
+        if not target_str:
+            raise ValueError(
+                "Select a Cohort Manifest file or Cohort Events directory."
+            )
+        target = Path(target_str).expanduser().resolve()
+        meta_str = self.cohort_meta_edit.text().strip()
+        meta_p = Path(meta_str).expanduser().resolve() if meta_str else None
+        unit = str(self.cohort_unit_combo.currentData() or "recording")
+
+        def _job() -> Any:
+            if target.is_dir():
+                return run_behavior_cohort(
+                    events_csvs=[target],
+                    metadata_csv=meta_p,
+                    analysis_unit=unit,
+                )
+            return run_behavior_cohort(
+                manifest_path=target,
+                metadata_csv=meta_p,
+                analysis_unit=unit,
+            )
+
+        return _job
+
+    def _compute_report_job(self) -> UnifiedReportArtifacts:
+        return self._prepare_report_job()()
+
+    def _compute_track_qc_job(self) -> Dict[str, Any]:
+        return self._prepare_track_qc_job()()
+
+    def _compute_kinematics_job(self) -> Any:
+        return self._prepare_kinematics_job()()
+
+    def _compute_behavior_job(self) -> Dict[str, Any]:
+        return self._prepare_behavior_job()()
+
+    def _compute_irr_job(self) -> Any:
+        return self._prepare_irr_job()()
+
+    def _compute_cohort_job(self) -> Any:
+        return self._prepare_cohort_job()()
+
+    # Direct synchronous entrypoints for deterministic tests & callers
+    def run_unified_report_sync(self) -> UnifiedReportArtifacts:
+        res = self._compute_report_job()
+        self._apply_task_result("report", res)
+        return res
+
+    def run_track_qc_sync(self) -> Dict[str, Any]:
+        res = self._compute_track_qc_job()
+        self._apply_task_result("track_qc", res)
+        return res
+
+    def run_kinematics_sync(self) -> Any:
+        res = self._compute_kinematics_job()
+        self._apply_task_result("kinematics", res)
+        return res
+
+    def run_behavior_sync(self) -> Dict[str, Any]:
+        res = self._compute_behavior_job()
+        self._apply_task_result("behavior", res)
+        return res
+
+    def run_irr_sync(self) -> Any:
+        res = self._compute_irr_job()
+        self._apply_task_result("irr", res)
+        return res
+
+    def run_cohort_sync(self) -> Any:
+        res = self._compute_cohort_job()
+        self._apply_task_result("cohort", res)
+        return res
+
+    # ------------------------------------------------------------------
+    # Async Worker Dispatch & Shutdown
+    # ------------------------------------------------------------------
+    def _dispatch_task(
+        self,
+        task_name: str,
+        fn: Callable[[], Any],
+        *,
+        is_preparer: bool = False,
+    ) -> None:
+        if self._active_thread is not None:
+            self.status_label.setText("Another analysis task is currently running…")
+            return
+
+        if is_preparer:
+            try:
+                job_fn = fn()
+            except Exception as exc:
+                self.status_label.setText(f"{task_name} failed: {exc}")
+                if self.isVisible():
+                    QtWidgets.QMessageBox.warning(
+                        self, "Analysis Error", f"{task_name} failed:\n\n{exc}"
+                    )
+                return
+        else:
+            job_fn = fn
+
+        if not self.isVisible():
+            try:
+                result = job_fn()
+                self._apply_task_result(task_name, result)
+            except Exception as exc:
+                self.status_label.setText(f"{task_name} failed: {exc}")
+            return
+
+        self._shutting_down = False
+        self.busy_bar.setVisible(True)
+        self.status_label.setText(f"Running {task_name} in background…")
+        worker_cls = _resolve_studio_symbol("_CallableWorker", _CallableWorker)
+        thread = QtCore.QThread(self)
+        worker = worker_cls(task_name, job_fn)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._on_worker_finished)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.finished.connect(self._clear_worker)
+        self._active_thread = thread
+        self._active_worker = worker
+        thread.start()
+
+    def _clear_worker(self) -> None:
+        self._active_thread = None
+        self._active_worker = None
+
+    def shutdown(self, wait_ms: int = 5000) -> None:
+        """Disconnect and wait for any active background worker thread before close."""
+        self._shutting_down = True
+        worker = self._active_worker
+        thread = self._active_thread
+        if worker is not None:
+            try:
+                worker.finished.disconnect(self._on_worker_finished)
+            except (RuntimeError, TypeError) as exc:
+                logger.debug(
+                    "Failed disconnecting AnalysisStudio worker finished signal: %s",
+                    exc,
+                )
+        if thread is not None:
+            try:
+                thread.finished.disconnect(self._clear_worker)
+            except (RuntimeError, TypeError) as exc:
+                logger.debug(
+                    "Failed disconnecting AnalysisStudio thread finished signal: %s",
+                    exc,
+                )
+            try:
+                if thread.isRunning():
+                    thread.quit()
+                    thread.wait(max(0, int(wait_ms)))
+            except RuntimeError as exc:
+                logger.debug("Failed waiting for AnalysisStudio worker thread: %s", exc)
+        self._active_thread = None
+        self._active_worker = None
+
+    # ------------------------------------------------------------------
+    # Export & Open Helpers
+    # ------------------------------------------------------------------
+    def _export_track_qc_bundle(
+        self, output_dir: Optional[Path | str] = None
+    ) -> Optional[Dict[str, Path]]:
+        res = self._last_track_qc_result
+        if not res:
+            return None
+        tqc = res["track_qc"]
+        if output_dir is None:
+            chosen = QtWidgets.QFileDialog.getExistingDirectory(
+                self,
+                "Select Output Folder for Track QC Report",
+                str(Path(self.source_edit.text().strip() or Path.cwd()).parent),
+            )
+            if not chosen:
+                return None
+            out_dir = Path(chosen)
+        else:
+            out_dir = Path(output_dir)
+
+        from annolid.postprocessing.track_qc import (
+            write_review_queue_csv,
+            write_track_qc_issues_csv,
+            write_track_qc_report_json,
+        )
+
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            json_path = write_track_qc_report_json(
+                tqc, out_dir / "track_qc_report.json"
+            )
+            issues_path = write_track_qc_issues_csv(
+                tqc.issues, out_dir / "track_qc_issues.csv"
+            )
+            queue_path = write_review_queue_csv(
+                tqc.review_queue, out_dir / "track_qc_review_queue.csv"
+            )
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(
+                self, "Export Failed", f"Could not export Track QC report:\n{exc}"
+            )
+            return None
+        self.status_label.setText(f"Track QC bundle exported to {out_dir}")
+        return {
+            "json": json_path,
+            "issues_csv": issues_path,
+            "review_queue_csv": queue_path,
+        }
+
+    def _export_behavior_qc_report(
+        self, output_dir: Optional[Path | str] = None
+    ) -> Optional[Dict[str, Path]]:
+        if not self._last_behavior_result:
+            return None
+        qc = self._last_behavior_result.get("qc")
+        if qc is None:
+            return None
+        if output_dir is None:
+            chosen = QtWidgets.QFileDialog.getExistingDirectory(
+                self,
+                "Select Output Folder for Ethogram QC Report",
+                str(Path(self.events_csv_edit.text().strip() or Path.cwd()).parent),
+            )
+            if not chosen:
+                return None
+            out_dir = Path(chosen)
+        else:
+            out_dir = Path(output_dir)
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            json_path = out_dir / "behavior_qc_report.json"
+            csv_path = out_dir / "behavior_qc_issues.csv"
+            write_qc_report_json(qc, json_path)
+            write_qc_issues_csv(qc, csv_path)
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(
+                self, "Export Failed", f"Could not export Ethogram QC report:\n{exc}"
+            )
+            return None
+        self.status_label.setText(f"Ethogram QC report exported to {out_dir}")
+        return {"json": json_path, "csv": csv_path}
+
+    def _open_report_html(self) -> None:
+        if (
+            self._last_report_artifacts
+            and self._last_report_artifacts.html_path.is_file()
+        ):
+            QtGui.QDesktopServices.openUrl(
+                QtCore.QUrl.fromLocalFile(str(self._last_report_artifacts.html_path))
+            )
+
+    def _open_report_md(self) -> None:
+        if (
+            self._last_report_artifacts
+            and self._last_report_artifacts.markdown_path.is_file()
+        ):
+            QtGui.QDesktopServices.openUrl(
+                QtCore.QUrl.fromLocalFile(
+                    str(self._last_report_artifacts.markdown_path)
+                )
+            )
+
+    def _open_report_folder(self) -> None:
+        if (
+            self._last_report_artifacts
+            and self._last_report_artifacts.output_dir.is_dir()
+        ):
+            QtGui.QDesktopServices.openUrl(
+                QtCore.QUrl.fromLocalFile(str(self._last_report_artifacts.output_dir))
+            )
+
+    def _export_kinematics_events_csv(self) -> None:
+        if self._last_kinematics_report is None:
+            return
+        chosen, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export Kinematics Bouts as Behavior Events CSV",
+            "kinematics_events.csv",
+            "CSV Files (*.csv)",
+        )
+        if chosen:
+            require_pandas = _resolve_studio_symbol(
+                "_require_pandas_analytics", _require_pandas_analytics
+            )
+            require_pandas("Kinematics events export")
+            from annolid.postprocessing.kinematics_stats import (
+                write_kinematics_events_csv,
+            )
+
+            write_kinematics_events_csv(self._last_kinematics_report, Path(chosen))
+            self.status_label.setText(f"Exported kinematics bouts to {chosen}")
+
+    def _export_irr_disagreements_csv(self) -> None:
+        if self._last_irr_report is None:
+            return
+        chosen, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export IRR Disagreement Bouts CSV",
+            "irr_disagreements.csv",
+            "CSV Files (*.csv)",
+        )
+        if chosen:
+            write_irr_disagreements_csv(
+                self._last_irr_report.disagreements, Path(chosen)
+            )
+            self.status_label.setText(f"Exported IRR disagreements to {chosen}")
+
+    def _export_cohort_comparisons_csv(self) -> None:
+        if self._last_cohort_report is None:
+            return
+        chosen, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export Cohort Inferential Comparisons CSV",
+            "cohort_comparisons.csv",
+            "CSV Files (*.csv)",
+        )
+        if chosen:
+            write_cohort_comparisons_csv(
+                self._last_cohort_report.comparisons, Path(chosen)
+            )
+            self.status_label.setText(f"Exported cohort comparisons to {chosen}")
+
+    def _export_behavior_ethogram_svg(self) -> None:
+        if not self._last_behavior_result:
+            return
+        intervals = self._last_behavior_result.get("intervals") or []
+        if not intervals:
+            return
+        chosen, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export Ethogram Plot SVG",
+            "ethogram.svg",
+            "SVG Vector Graphics (*.svg)",
+        )
+        if not chosen:
+            return
+        schema = (
+            getattr(self._owner_window, "project_schema", None)
+            if self._owner_window is not None
+            else None
+        )
+        write_ethogram_svg(
+            intervals,
+            Path(chosen),
+            schema=schema,
+            exclude_behaviors=self._last_behavior_result.get("exclude_behaviors"),
+        )
+        self.status_label.setText(f"Exported ethogram SVG to {chosen}")
+
+    def _export_behavior_transitions(self) -> None:
+        if not self._last_behavior_result:
+            return
+        edges = self._last_behavior_result.get("transitions") or []
+        if not edges:
+            return
+        chosen, sel_filter = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export Behavioral Transition Diagram",
+            "transitions.svg",
+            "SVG Flow Diagram (*.svg);;Graphviz DOT Script (*.dot)",
+        )
+        if not chosen:
+            return
+        out = Path(chosen)
+        if out.suffix.lower() == ".dot" or "DOT" in sel_filter:
+            if out.suffix.lower() != ".dot":
+                out = out.with_suffix(".dot")
+            write_transitions_graphviz_dot(edges, out)
+        else:
+            if out.suffix.lower() != ".svg":
+                out = out.with_suffix(".svg")
+            write_transitions_svg(edges, out)
+        self.status_label.setText(f"Exported behavioral transitions to {out}")

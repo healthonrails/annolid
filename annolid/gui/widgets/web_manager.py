@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 from qtpy import QtCore, QtWidgets
@@ -9,6 +10,8 @@ from annolid.gui.widgets.web_viewer import WebViewerWidget, _ensure_webengine_lo
 
 if TYPE_CHECKING:
     from annolid.gui.app import AnnolidWindow
+
+logger = logging.getLogger(__name__)
 
 
 class WebManager(QtCore.QObject):
@@ -32,12 +35,18 @@ class WebManager(QtCore.QObject):
             self.web_viewer = None
             try:
                 self.viewer_stack.removeWidget(stale)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed removing stale web viewer from stack",
+                    exc_info=True,
+                )
             try:
                 stale.deleteLater()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError):
+                logger.debug(
+                    "Failed scheduling stale web viewer deletion",
+                    exc_info=True,
+                )
         if self.web_viewer is None:
             viewer = WebViewerWidget(self.window)
             viewer.status_changed.connect(
@@ -67,8 +76,11 @@ class WebManager(QtCore.QObject):
             close_action = getattr(getattr(self.window, "actions", None), "close", None)
             if close_action is not None:
                 close_action.setEnabled(True)
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError, TypeError):
+            logger.debug(
+                "Failed enabling close action for embedded web viewer",
+                exc_info=True,
+            )
         return True
 
     def viewer_widget(self) -> Optional[WebViewerWidget]:
@@ -159,9 +171,15 @@ class WebManager(QtCore.QObject):
         if viewer is not None:
             try:
                 viewer.clear()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError):
+                logger.debug(
+                    "Failed clearing embedded web viewer on close",
+                    exc_info=True,
+                )
         try:
             self.window._set_active_view("canvas")
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError, TypeError):
+            logger.debug(
+                "Failed restoring canvas view after closing web viewer",
+                exc_info=True,
+            )

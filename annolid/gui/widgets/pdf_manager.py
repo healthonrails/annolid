@@ -103,8 +103,8 @@ class PdfManager(QtCore.QObject):
             return
         try:
             settings.setValue(self._RECENT_PDFS_KEY, list(self._pdf_files))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed saving recent PDFs setting: %s", exc)
 
     def _prune_missing_recent_pdfs(self) -> None:
         before = list(self._pdf_files)
@@ -371,8 +371,8 @@ class PdfManager(QtCore.QObject):
             try:
                 if self.pdf_viewer is not None:
                     self.pdf_viewer.fit_to_width()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed fitting PDF viewer to width: %s", exc)
 
         # Use a singleShot timer to ensure this happens after any pending state resets
         # (e.g. from closeFile or resetState triggered by side effects).
@@ -387,8 +387,8 @@ class PdfManager(QtCore.QObject):
             close_action = getattr(getattr(self.window, "actions", None), "close", None)
             if close_action is not None:
                 close_action.setEnabled(True)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Failed enabling close action for PDF view: %s", exc)
 
     def close_pdf(self) -> None:
         """Close PDF view, restore docks, and return to canvas."""
@@ -396,8 +396,8 @@ class PdfManager(QtCore.QObject):
             if self.pdf_viewer is not None:
                 self.pdf_viewer.stop_reader()
                 self.pdf_viewer.record_stop_event()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed stopping PDF reader during close_pdf: %s", exc)
         # Restore docks hidden for PDF.
         self._restore_hidden_docks()
         self._restore_labelme_file_selection()
@@ -411,13 +411,15 @@ class PdfManager(QtCore.QObject):
             try:
                 if dock is not None:
                     dock.hide()
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug("Failed hiding PDF dock during close_pdf: %s", exc)
         # Switch back to canvas.
         try:
             self.window._set_active_view("canvas")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Failed switching back to canvas view after close_pdf: %s", exc
+            )
 
     # ------------------------------------------------------------------ slots/helpers
     def _on_page_changed(self, current: int, total: int) -> None:
@@ -428,8 +430,8 @@ class PdfManager(QtCore.QObject):
                 .replace("%2", str(total)),
                 3000,
             )
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Failed showing PDF page status message: %s", exc)
 
     def _close_unrelated_docks_for_pdf(self) -> None:
         """Hide docks not useful when viewing PDFs to reduce clutter."""
@@ -477,8 +479,8 @@ class PdfManager(QtCore.QObject):
                     w.setSizePolicy(
                         QtWidgets.QSizePolicy.Minimum, QtWidgets.QSizePolicy.Preferred
                     )
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Failed updating PDF right-dock size policy: %s", exc)
         widths: list[int] = []
         for dock in docks:
             try:
@@ -488,8 +490,8 @@ class PdfManager(QtCore.QObject):
             try:
                 if dock.widget() is not None:
                     hint = max(hint, dock.widget().sizeHint().width())
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                logger.debug("Failed computing PDF dock inner widget sizeHint: %s", exc)
             widths.append(int(hint) if hint else 0)
         target = max(widths) if widths else 0
         # Clamp to a sane narrow default; users can still resize manually.
@@ -506,8 +508,10 @@ class PdfManager(QtCore.QObject):
                 try:
                     if dock is not None:
                         dock.setMinimumWidth(target)
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug(
+                        "Failed setting fallback minimum width on PDF dock: %s", exc
+                    )
 
     def _restore_hidden_docks(self) -> None:
         """Show docks that were hidden for PDF viewing."""
@@ -543,8 +547,10 @@ class PdfManager(QtCore.QObject):
             return
         try:
             widget.itemSelectionChanged.connect(handler)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            logger.debug(
+                "Failed reconnecting fileListWidget selection handler: %s", exc
+            )
         self._labelme_file_selection_disabled = False
 
     def _record_pdf_entry(self, pdf_path: str) -> None:
@@ -555,8 +561,8 @@ class PdfManager(QtCore.QObject):
         try:
             if not Path(resolved).exists():
                 return
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.debug("Failed checking PDF file existence for %s: %s", resolved, exc)
         if resolved in self._pdf_files:
             try:
                 self._pdf_files.remove(resolved)
@@ -581,8 +587,8 @@ class PdfManager(QtCore.QObject):
             cur_lang = str(current.get("lang") or "").strip().lower()
             if cur_lang and cur_lang.split("-")[0] == lang.split("-")[0]:
                 return
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed inspecting current TTS language settings: %s", exc)
         voice = self._suggest_default_voice(lang)
         try:
             controls.set_language_and_voice(lang=lang, voice=voice, persist=True)
@@ -655,8 +661,8 @@ class PdfManager(QtCore.QObject):
         try:
             if hasattr(self.window, "_apply_file_dock_sort"):
                 self.window._apply_file_dock_sort()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed applying file dock sort for PDF list: %s", exc)
         if widget.count() > 0:
             widget.setCurrentRow(widget.count() - 1)
 
@@ -745,8 +751,8 @@ class PdfManager(QtCore.QObject):
         if ai_mgr is not None and callable(getattr(ai_mgr, "refresh", None)):
             try:
                 ai_mgr.refresh("OCRia-nano-1 (ONNX OCR)", force_discovery=False)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed refreshing AI model manager for OCRia: %s", exc)
 
         if target_page_idx > 0:
             show_frame = getattr(self.window, "_show_frame_on_canvas", None)
@@ -819,8 +825,8 @@ class PdfManager(QtCore.QObject):
         if self.pdf_viewer is not None:
             try:
                 self.pdf_viewer.clear_reading_log()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed clearing PDF viewer reading log: %s", exc)
         if self.pdf_log_widget is not None:
             self.pdf_log_widget.clear()
 
@@ -829,16 +835,16 @@ class PdfManager(QtCore.QObject):
             return
         try:
             self.pdf_viewer.activate_log_entry(entry)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed activating PDF reading log entry: %s", exc)
 
     def _on_reading_log_event(self, entry: dict) -> None:
         if self.pdf_log_widget is None:
             return
         try:
             self.pdf_log_widget.add_entry(entry)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed appending entry to PDF reading log widget: %s", exc)
 
     def _on_reader_state_changed(self, state: str, current: int, total: int) -> None:
         if self.pdf_reader_controls is not None:

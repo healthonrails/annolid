@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 from qtpy import QtCore
+
+logger = logging.getLogger(__name__)
 
 
 class DictionaryLookupTask(QtCore.QRunnable):
@@ -167,13 +170,33 @@ class DictionaryLookupTask(QtCore.QRunnable):
             try:
                 if cf_definition:
                     core_foundation.CFRelease(cf_definition)
-            except Exception:
-                pass
+            except (
+                ctypes.ArgumentError,
+                OSError,
+                RuntimeError,
+                AttributeError,
+                TypeError,
+                ValueError,
+            ):
+                logger.debug(
+                    "Failed to release CoreFoundation dictionary definition object",
+                    exc_info=True,
+                )
             try:
                 if cf_word:
                     core_foundation.CFRelease(cf_word)
-            except Exception:
-                pass
+            except (
+                ctypes.ArgumentError,
+                OSError,
+                RuntimeError,
+                AttributeError,
+                TypeError,
+                ValueError,
+            ):
+                logger.debug(
+                    "Failed to release CoreFoundation word string object",
+                    exc_info=True,
+                )
 
     def run(self) -> None:  # pragma: no cover - network + UI
         import sys
@@ -236,5 +259,8 @@ class DictionaryLookupTask(QtCore.QRunnable):
                 QtCore.Q_ARG(str, str(html)),
                 QtCore.Q_ARG(str, str(error)),
             )
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed to deliver dictionary lookup result to widget",
+                exc_info=True,
+            )

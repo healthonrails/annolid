@@ -1,5 +1,6 @@
 import csv
 import io
+import logging
 from pathlib import Path
 import threading
 from typing import Any, Dict, List, Optional
@@ -16,6 +17,8 @@ from annolid.services.project_workspace import (
     scan_annotation_audit,
 )
 from annolid.utils.atomic_io import atomic_write_text
+
+logger = logging.getLogger(__name__)
 
 
 class FileAuditWidget(QtWidgets.QWidget):
@@ -370,8 +373,11 @@ class _AnnotationAuditScanWorker(QtCore.QObject):
             if app is not None and self.thread() != app.thread():
                 try:
                     self.moveToThread(app.thread())
-                except Exception:
-                    pass
+                except (RuntimeError, AttributeError, TypeError):
+                    logger.debug(
+                        "Could not move annotation audit scan worker back to main thread",
+                        exc_info=True,
+                    )
 
 
 class FileAuditDialog(QtWidgets.QDialog):

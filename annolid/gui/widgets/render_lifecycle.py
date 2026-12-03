@@ -31,8 +31,10 @@ class RenderLifecycleController:
         )
         try:
             self._h()._log_cursor_state("lifecycle.on_show")
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed logging cursor state in lifecycle.on_show", exc_info=True
+            )
         self.schedule_initialization(0)
 
     def schedule_initialization(self, delay_ms: int) -> None:
@@ -72,8 +74,11 @@ class RenderLifecycleController:
             h._refresh_status_summary()
             try:
                 h._log_cursor_state("lifecycle.start_initialization.failed")
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed logging cursor state after render init failure",
+                    exc_info=True,
+                )
             return
         logger.info("3D viewer lifecycle: render initialization succeeded.")
         h._scene_init_failures = 0
@@ -86,8 +91,10 @@ class RenderLifecycleController:
             self._single_shot(0, h._load_initial_scene_source)
         try:
             h._log_cursor_state("lifecycle.start_initialization.succeeded")
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed logging cursor state after render init success", exc_info=True
+            )
 
     def request_render(self, *, reset_camera: bool = False) -> None:
         h = self._h()
@@ -136,8 +143,11 @@ class RenderLifecycleController:
                 h._scene_hidden_retry_count = 0
                 try:
                     h._log_cursor_state("lifecycle.request_render.hidden_abandon")
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, AttributeError):
+                    logger.debug(
+                        "Failed logging cursor state on hidden render abandon",
+                        exc_info=True,
+                    )
                 return
             refresh_requested = bool(getattr(h, "_scene_refresh_requested", False))
             h._scene_refresh_requested = False
@@ -151,8 +161,10 @@ class RenderLifecycleController:
                         reset_fn()
                     else:
                         h.renderer.ResetCamera()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed resetting 3D scene camera during render", exc_info=True
+                )
             finally:
                 h._scene_reset_camera_pending = False
             try:
@@ -163,16 +175,18 @@ class RenderLifecycleController:
                     render_window = h._get_render_window()
                     if render_window is not None:
                         render_window.Render()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug("Failed presenting 3D scene during render", exc_info=True)
             try:
                 h._set_load_busy(False)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug("Failed clearing 3D viewer load busy state", exc_info=True)
             try:
                 h._log_cursor_state("lifecycle.request_render.rendered")
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed logging cursor state after 3D render", exc_info=True
+                )
             if refresh_requested:
                 logger.info(
                     "3D viewer lifecycle: scheduling follow-up render for refreshed scene."
