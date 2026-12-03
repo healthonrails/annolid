@@ -41,12 +41,19 @@ ANNOLID_REPO="https://github.com/healthonrails/annolid.git"
 USE_UV_PYTHON=false
 USE_UV=false
 UV_CMD="uv"
+CONDA_CMD="conda"
+PIP_CMD=(pip)
 HAS_NVIDIA_GPU=false
 HAS_CUDA12=false
+ONNX_GPU_FALLBACK=false
 CUDA_VERSION=""
 INSTALL_REPORT_PATH=""
 SAM_HQ_STATUS="not_requested"
 FAILED_OPTIONAL_STEPS=""
+TORCH_SPEC="torch>=2.5.0"
+TORCHVISION_SPEC="torchvision>=0.20.0"
+ONNXRUNTIME_SPEC="onnxruntime>=1.23.2"
+ONNXRUNTIME_GPU_SPEC="onnxruntime-gpu>=1.23.2"
 PYTORCH_CUDA_INDEX_URL="https://download.pytorch.org/whl/cu124"
 PYTORCH_CPU_INDEX_URL="https://download.pytorch.org/whl/cpu"
 ONNXRUNTIME_CUDA12_EXTRA_INDEX_URL="https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-12/pypi/simple/"
@@ -580,25 +587,34 @@ check_gpu() {
 install_onnx_runtime() {
     print_step "Installing ONNX Runtime..."
     build_pip_index_args
+    ONNX_GPU_FALLBACK=false
 
     if [[ "$HAS_NVIDIA_GPU" == true && "$HAS_CUDA12" == true && "$NO_GPU" == false ]]; then
         echo "  Installing onnxruntime-gpu for CUDA 12.x..."
         uninstall_packages onnxruntime onnxruntime-gpu
         if [[ "$OFFLINE" == true ]]; then
-            if $PIP_CMD install "${PIP_INDEX_ARGS[@]}" --upgrade --force-reinstall onnxruntime-gpu; then
+            if "${PIP_CMD[@]}" install "${PIP_INDEX_ARGS[@]}" --upgrade --force-reinstall --no-deps "$ONNXRUNTIME_GPU_SPEC"; then
                 print_success "onnxruntime-gpu installed (offline wheelhouse)"
                 return
             fi
-        elif $PIP_CMD install "${PIP_INDEX_ARGS[@]}" --upgrade --force-reinstall onnxruntime-gpu --extra-index-url "$ONNXRUNTIME_CUDA12_EXTRA_INDEX_URL"; then
-            print_success "onnxruntime-gpu installed"
-            return
+        else
+            local extra_index_args=(--extra-index-url "$ONNXRUNTIME_CUDA12_EXTRA_INDEX_URL")
+            if [[ "$USE_UV" == true && "$USE_CONDA" == false ]]; then
+                extra_index_args+=(--index-strategy unsafe-best-match)
+            fi
+            if "${PIP_CMD[@]}" install "${PIP_INDEX_ARGS[@]}" --upgrade --force-reinstall --no-deps "$ONNXRUNTIME_GPU_SPEC" "${extra_index_args[@]}"; then
+                print_success "onnxruntime-gpu installed"
+                return
+            fi
         fi
 
+        ONNX_GPU_FALLBACK=true
+        record_optional_failure "onnxruntime_gpu"
         print_warning "onnxruntime-gpu install failed. Falling back to CPU onnxruntime."
     fi
 
     uninstall_packages onnxruntime-gpu
-    $PIP_CMD install "${PIP_INDEX_ARGS[@]}" --upgrade --force-reinstall onnxruntime
+    "${PIP_CMD[@]}" install "${PIP_INDEX_ARGS[@]}" --upgrade --force-reinstall --no-deps "$ONNXRUNTIME_SPEC"
     print_success "onnxruntime installed"
 }
 
@@ -843,6 +859,26 @@ clone_repo() {
     print_success "Repository ready at $INSTALL_DIR"
 }
 
+activate_conda_env() {
+    local env_name="${1:-annolid-env}"
+    local hook=""
+    if [[ "$CONDA_CMD" == "mamba" ]]; then
+        hook="$("$CONDA_CMD" shell hook --shell bash 2>/dev/null || "$CONDA_CMD" shell.bash hook 2>/dev/null || true)"
+        if [[ -n "$hook" ]]; then
+            eval "$hook"
+            "$CONDA_CMD" activate "$env_name"
+            return
+        fi
+        if command -v conda &> /dev/null; then
+            eval "$(conda shell.bash hook)"
+            conda activate "$env_name"
+            return
+        fi
+    fi
+    eval "$("$CONDA_CMD" shell.bash hook)"
+    "$CONDA_CMD" activate "$env_name"
+}
+
 # =============================================================================
 # Create Virtual Environment
 # =============================================================================
@@ -875,18 +911,26 @@ create_venv() {
         fi
 
         echo "  Using $CONDA_CMD..."
-        ACTIVATE_CMD="conda activate annolid-env"
+        ACTIVATE_CMD="$CONDA_CMD activate annolid-env"
         if $CONDA_CMD env list 2>/dev/null | awk '$1 == "annolid-env" { found = 1 } END { exit !found }'; then
             print_success "Reusing existing Conda environment (annolid-env)"
             return
         fi
-        $CONDA_CMD create -y -n annolid-env -c conda-forge --override-channels python=3.11 pip ffmpeg git
+        if [[ "$OFFLINE" == true ]]; then
+            "$CONDA_CMD" create -y --offline -n annolid-env -c conda-forge --override-channels python=3.11 pip ffmpeg git
+        else
+            $CONDA_CMD create -y -n annolid-env -c conda-forge --override-channels python=3.11 pip ffmpeg git
+        fi
 
     elif [[ "$USE_UV" == true ]]; then
+        local uv_venv_args=()
+        if [[ "$OFFLINE" == true ]]; then
+            uv_venv_args+=(--offline --no-python-downloads)
+        fi
         if [[ "$USE_UV_PYTHON" == true ]]; then
-            "$UV_CMD" venv "$VENV_PATH" --python 3.11
+            "$UV_CMD" venv "$VENV_PATH" "${uv_venv_args[@]}" --python 3.11
         else
-            "$UV_CMD" venv "$VENV_PATH" --python "$PYTHON_VERSION"
+            "$UV_CMD" venv "$VENV_PATH" "${uv_venv_args[@]}" --python "$PYTHON_VERSION"
         fi
         ACTIVATE_CMD="source $(printf '%q' "$VENV_PATH/bin/activate")"
 
@@ -905,27 +949,26 @@ install_annolid() {
     print_step "Installing Annolid..."
 
     if [[ "$USE_CONDA" == true ]]; then
-        eval "$(conda shell.bash hook)"
-        conda activate annolid-env
+        activate_conda_env "annolid-env"
     else
         source "$VENV_PATH/bin/activate"
     fi
 
     if [[ "$USE_UV" == true && "$USE_CONDA" == false ]]; then
-        PIP_CMD="$UV_CMD pip"
+        PIP_CMD=("$UV_CMD" pip)
     else
-        PIP_CMD="pip"
+        PIP_CMD=(pip)
     fi
     build_pip_index_args
 
     if [[ "$OFFLINE" == true ]]; then
         if [[ -n "$WHEELHOUSE" ]] && compgen -G "$WHEELHOUSE/pip-*.whl" > /dev/null; then
             echo "  Upgrading pip from offline wheelhouse..."
-            $PIP_CMD install "${PIP_INDEX_ARGS[@]}" --upgrade pip || true
+            "${PIP_CMD[@]}" install "${PIP_INDEX_ARGS[@]}" --upgrade pip || true
         fi
     else
         echo "  Upgrading pip..."
-        $PIP_CMD install "${PIP_INDEX_ARGS[@]}" --upgrade pip
+        "${PIP_CMD[@]}" install "${PIP_INDEX_ARGS[@]}" --upgrade pip
     fi
 
     # GUI dependencies are always installed so `annolid` can launch immediately.
@@ -942,19 +985,19 @@ install_annolid() {
     if needs_pytorch_runtime; then
         if [[ "$OFFLINE" == true ]]; then
             echo "  Installing PyTorch from offline wheelhouse..."
-            $PIP_CMD install "${PIP_INDEX_ARGS[@]}" torch torchvision
-        elif [[ "$HAS_NVIDIA_GPU" == true && "$NO_GPU" == false ]]; then
+            "${PIP_CMD[@]}" install "${PIP_INDEX_ARGS[@]}" "$TORCH_SPEC" "$TORCHVISION_SPEC"
+        elif [[ "$HAS_NVIDIA_GPU" == true && "$HAS_CUDA12" == true && "$NO_GPU" == false ]]; then
             echo "  Installing CUDA-enabled PyTorch..."
-            if $PIP_CMD install "${PIP_INDEX_ARGS[@]}" --index-url "$PYTORCH_CUDA_INDEX_URL" torch torchvision; then
+            if "${PIP_CMD[@]}" install "${PIP_INDEX_ARGS[@]}" --index-url "$PYTORCH_CUDA_INDEX_URL" "$TORCH_SPEC" "$TORCHVISION_SPEC"; then
                 print_success "CUDA-enabled PyTorch installed"
             else
                 print_warning "CUDA-enabled PyTorch install failed. Falling back to default PyTorch build."
-                $PIP_CMD install "${PIP_INDEX_ARGS[@]}" torch torchvision
+                "${PIP_CMD[@]}" install "${PIP_INDEX_ARGS[@]}" "$TORCH_SPEC" "$TORCHVISION_SPEC"
             fi
-        elif [[ "$OS_TYPE" == "linux" ]]; then
+        elif [[ "$OS_TYPE" == "linux" && ( "$HAS_NVIDIA_GPU" == false || "$NO_GPU" == true ) ]]; then
             echo "  Installing lightweight CPU PyTorch wheel for non-GPU Linux..."
-            if ! $PIP_CMD install "${PIP_INDEX_ARGS[@]}" --index-url "$PYTORCH_CPU_INDEX_URL" torch torchvision; then
-                $PIP_CMD install "${PIP_INDEX_ARGS[@]}" torch torchvision
+            if ! "${PIP_CMD[@]}" install "${PIP_INDEX_ARGS[@]}" --index-url "$PYTORCH_CPU_INDEX_URL" "$TORCH_SPEC" "$TORCHVISION_SPEC"; then
+                "${PIP_CMD[@]}" install "${PIP_INDEX_ARGS[@]}" "$TORCH_SPEC" "$TORCHVISION_SPEC"
             fi
         fi
     else
@@ -963,18 +1006,18 @@ install_annolid() {
 
     echo "  Installing annolid (this may take a few minutes)..."
     if [[ "$OFFLINE" == true ]]; then
-        if ! $PIP_CMD install "${PIP_INDEX_ARGS[@]}" "${INSTALL_ARGS[@]}"; then
-            $PIP_CMD install "${PIP_INDEX_ARGS[@]}" --no-build-isolation "${INSTALL_ARGS[@]}"
+        if ! "${PIP_CMD[@]}" install "${PIP_INDEX_ARGS[@]}" "${INSTALL_ARGS[@]}"; then
+            "${PIP_CMD[@]}" install "${PIP_INDEX_ARGS[@]}" --no-build-isolation "${INSTALL_ARGS[@]}"
         fi
     else
-        $PIP_CMD install "${PIP_INDEX_ARGS[@]}" "${INSTALL_ARGS[@]}"
+        "${PIP_CMD[@]}" install "${PIP_INDEX_ARGS[@]}" "${INSTALL_ARGS[@]}"
     fi
 
-    if extra_selected "sam3" || extra_selected "sam" || extra_selected "segment_anything" || extra_selected "all"; then
+    if extra_selected "sam3" || extra_selected "all"; then
         if [[ "$OFFLINE" == true ]]; then
             if [[ -n "$WHEELHOUSE" ]] && compgen -G "$WHEELHOUSE/segment_anything-*.whl" > /dev/null; then
                 echo "  Installing SAM-HQ from offline wheelhouse..."
-                if $PIP_CMD install "${PIP_INDEX_ARGS[@]}" segment-anything; then
+                if "${PIP_CMD[@]}" install "${PIP_INDEX_ARGS[@]}" segment-anything; then
                     SAM_HQ_STATUS="installed"
                 else
                     SAM_HQ_STATUS="failed"
@@ -987,7 +1030,7 @@ install_annolid() {
         else
             echo "  Installing SAM-HQ..."
             SAM_HQ_STATUS="requested"
-            if $PIP_CMD install "${PIP_INDEX_ARGS[@]}" "segment-anything @ git+https://github.com/SysCV/sam-hq.git"; then
+            if "${PIP_CMD[@]}" install "${PIP_INDEX_ARGS[@]}" "segment-anything @ git+https://github.com/SysCV/sam-hq.git"; then
                 SAM_HQ_STATUS="installed"
             else
                 SAM_HQ_STATUS="failed"
@@ -1033,8 +1076,7 @@ validate_installation() {
     print_step "Validating installation..."
 
     if [[ "$USE_CONDA" == true ]]; then
-        eval "$(conda shell.bash hook)"
-        conda activate annolid-env
+        activate_conda_env "annolid-env"
     else
         source "$VENV_PATH/bin/activate"
     fi
@@ -1047,7 +1089,7 @@ validate_installation() {
     fi
 
     echo "  Checking imports..."
-    python -c "import annolid; print(f'  Annolid version: {annolid.__version__}')" 2>/dev/null || \
+    python -c "from annolid.version import __version__; print(f'  Annolid version: {__version__}')" 2>/dev/null || \
         python -c "import annolid; print('  Annolid imported successfully')"
 
     echo "  Checking Qt bindings..."
@@ -1074,14 +1116,22 @@ validate_installation() {
         python -c "import onnxruntime as ort; providers = ort.get_available_providers(); print(f'  ONNX providers: {providers}')"
 
         if [[ "$HAS_NVIDIA_GPU" == true && "$HAS_CUDA12" == true && "$NO_GPU" == false ]]; then
-            echo "  Verifying CUDAExecutionProvider..."
-            if python -c "import onnxruntime as ort; providers = set(ort.get_available_providers()); assert 'CUDAExecutionProvider' in providers, f'Missing CUDAExecutionProvider. Providers={providers}'"; then
-                print_success "CUDAExecutionProvider available"
+            if [[ "$ONNX_GPU_FALLBACK" == true ]]; then
+                print_warning "onnxruntime-gpu fell back to CPU onnxruntime; skipping CUDAExecutionProvider requirement."
             else
-                print_error "CUDAExecutionProvider is missing despite CUDA 12.x detection."
-                echo "  Repair command:"
-                echo "    $PIP_CMD install --upgrade --force-reinstall onnxruntime-gpu --extra-index-url $ONNXRUNTIME_CUDA12_EXTRA_INDEX_URL"
-                exit 1
+                echo "  Verifying CUDAExecutionProvider..."
+                if python -c "import onnxruntime as ort; providers = set(ort.get_available_providers()); assert 'CUDAExecutionProvider' in providers, f'Missing CUDAExecutionProvider. Providers={providers}'"; then
+                    print_success "CUDAExecutionProvider available"
+                else
+                    print_error "CUDAExecutionProvider is missing despite CUDA 12.x detection."
+                    echo "  Repair command:"
+                    if [[ "$USE_UV" == true && "$USE_CONDA" == false ]]; then
+                        echo "    ${PIP_CMD[*]} install --upgrade --force-reinstall --no-deps \"$ONNXRUNTIME_GPU_SPEC\" --extra-index-url $ONNXRUNTIME_CUDA12_EXTRA_INDEX_URL --index-strategy unsafe-best-match"
+                    else
+                        echo "    ${PIP_CMD[*]} install --upgrade --force-reinstall --no-deps \"$ONNXRUNTIME_GPU_SPEC\" --extra-index-url $ONNXRUNTIME_CUDA12_EXTRA_INDEX_URL"
+                    fi
+                    exit 1
+                fi
             fi
         elif [[ "$IS_APPLE_SILICON" == true && "$NO_GPU" == false ]]; then
             if python -c "import onnxruntime as ort; raise SystemExit(0 if 'CoreMLExecutionProvider' in set(ort.get_available_providers()) else 1)"; then
@@ -1106,8 +1156,7 @@ write_install_report() {
     print_step "Writing machine-readable install report..."
 
     if [[ "$USE_CONDA" == true ]]; then
-        eval "$(conda shell.bash hook)"
-        conda activate annolid-env
+        activate_conda_env "annolid-env"
     else
         source "$VENV_PATH/bin/activate"
     fi
@@ -1232,8 +1281,7 @@ print_summary() {
 
         # We need to activate environment and run annolid
         if [[ "$USE_CONDA" == true ]]; then
-             eval "$(conda shell.bash hook)"
-             conda activate annolid-env
+             activate_conda_env "annolid-env"
         else
              source "$VENV_PATH/bin/activate"
         fi

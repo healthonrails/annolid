@@ -1,6 +1,7 @@
 import os
 import os.path as osp
 from pathlib import Path
+import re
 
 import yaml
 
@@ -10,13 +11,64 @@ from annolid.utils.logger import logger
 
 here = osp.dirname(osp.abspath(__file__))
 
+_CONFIG_PATH_SUFFIXES = (".yaml", ".yml", ".json", ".labelmerc")
+_WIN_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[/\\]")
+
+
+def _default_user_config_path() -> Path:
+    return Path(osp.expanduser("~")) / ".labelmerc"
+
+
+def _is_default_user_config_path(value) -> bool:
+    if isinstance(value, os.PathLike):
+        raw = os.fspath(value)
+    elif isinstance(value, str):
+        if not value.strip() or "\n" in value or "\r" in value:
+            return False
+        raw = value
+    else:
+        return False
+    try:
+        candidate = Path(raw).expanduser()
+        default_path = _default_user_config_path()
+        return (
+            candidate == default_path or candidate.resolve() == default_path.resolve()
+        )
+    except OSError:
+        return False
+
+
+def _looks_like_filesystem_path(text: str) -> bool:
+    """Return True when a single-line config string looks like a filesystem path."""
+    if not text or "\n" in text or "\r" in text:
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if (
+        stripped.startswith(("/", "~/", "~\\", "./", "../", ".\\", "..\\", "\\\\"))
+        or stripped == "~"
+        or bool(_WIN_DRIVE_PATH_RE.match(stripped))
+    ):
+        return True
+    lower = stripped.lower()
+    has_sep = "/" in stripped or "\\" in stripped
+    ends_with_cfg_suffix = (
+        lower.endswith(_CONFIG_PATH_SUFFIXES) or Path(stripped).name == ".labelmerc"
+    )
+    if has_sep and ends_with_cfg_suffix:
+        return True
+    if not has_sep and ": " not in stripped and ends_with_cfg_suffix:
+        return True
+    return False
+
 
 def update_dict(target_dict, new_dict, validate_item=None):
     for key, value in new_dict.items():
         if validate_item:
             validate_item(key, value)
         if key not in target_dict:
-            logger.warn("Skipping unexpected key in config: {}".format(key))
+            logger.warning("Skipping unexpected key in config: {}".format(key))
             continue
         if isinstance(target_dict[key], dict) and isinstance(value, dict):
             update_dict(target_dict[key], value, validate_item=validate_item)
@@ -77,9 +129,12 @@ def _coerce_ai_default_if_unknown(config):
     registry_names = []
     try:
         from annolid.utils.annotation_compat import AI_MODELS as labelme_models
-    except Exception:
+    except (ImportError, AttributeError, RuntimeError, OSError):
         # If model registry is unavailable, we cannot validate; keep config as-is.
-        pass
+        logger.debug(
+            "Unable to load annotation_compat AI_MODELS for config validation",
+            exc_info=True,
+        )
 
     try:
         from annolid.gui.models_registry import MODEL_REGISTRY
@@ -270,23 +325,37 @@ def _load_yaml_config_source(config_file_or_yaml):
         candidate_text = config_file_or_yaml.strip()
         if not candidate_text:
             return {}
-        if "\n" not in config_file_or_yaml:
+        if "\n" not in config_file_or_yaml and "\r" not in config_file_or_yaml:
             candidate_path = Path(config_file_or_yaml).expanduser()
             try:
-                if candidate_path.is_file():
-                    logger.info("Loading config file from: {}".format(candidate_path))
-                    loaded = yaml.safe_load(candidate_path.read_text(encoding="utf-8"))
-                    if loaded is None:
-                        return {}
-                    if not isinstance(loaded, dict):
-                        raise ValueError(
-                            "Expected mapping in config file '{}', got {}".format(
-                                candidate_path, type(loaded).__name__
+                is_file = candidate_path.is_file()
+            except OSError:
+                is_file = False
+            if is_file:
+                logger.info("Loading config file from: {}".format(candidate_path))
+                loaded = yaml.safe_load(candidate_path.read_text(encoding="utf-8"))
+                if loaded is None:
+                    return {}
+                if not isinstance(loaded, dict):
+                    raise ValueError(
+                        "Expected mapping in config file '{}', got {}".format(
+                            candidate_path, type(loaded).__name__
+                        )
+                    )
+                return loaded
+            if _looks_like_filesystem_path(config_file_or_yaml):
+                try:
+                    if candidate_path.is_dir():
+                        raise IsADirectoryError(
+                            "Expected config file, got directory: {}".format(
+                                candidate_path
                             )
                         )
-                    return loaded
-            except OSError:
-                pass
+                except OSError:
+                    pass
+                raise FileNotFoundError(
+                    "Config file not found: {}".format(candidate_path)
+                )
 
         parsed = yaml.safe_load(config_file_or_yaml)
         if parsed is None:
@@ -323,9 +392,15 @@ def _load_yaml_config_source(config_file_or_yaml):
     return parsed
 
 
-def get_config(config_file_or_yaml=None, config_from_args=None):
+def get_config(
+    config_file_or_yaml=None, config_from_args=None, *, save_user_config=None
+):
     # 1. default config
-    config = get_default_config()
+    if save_user_config is None:
+        save_user_config = config_file_or_yaml is None or _is_default_user_config_path(
+            config_file_or_yaml
+        )
+    config = get_default_config(save_user_config=bool(save_user_config))
     config_from_yaml = None
 
     # 2. specified as file or yaml

@@ -130,7 +130,12 @@ OPTIONAL_MODEL_STACK_EXCLUDES = [
     # Transformer/model tooling
     "accelerate",
     "diffusers",
+    "einops",
+    "ftfy",
     "huggingface_hub",
+    "hydra",
+    "omegaconf",
+    "qwen_vl_utils",
     "safetensors",
     "sentencepiece",
     "timm",
@@ -146,21 +151,30 @@ OPTIONAL_MODEL_STACK_EXCLUDES = [
     "sam3",
     "segment_anything",
     "ultralytics",
-    # Optional large-image and document backends
-    "openslide",
-    "pyvips",
+    # Optional large-image, document, audio/TTS, and remote-video backends
+    "ffpyplayer",
+    "fitz",
     "large_image",
     "large_image_source_gdal",
     "large_image_source_openslide",
     "large_image_source_rasterio",
     "large_image_source_tiff",
+    "librosa",
+    "openslide",
+    "pocket_tts",
+    "pymupdf",
+    "pyvips",
+    "sounddevice",
+    "tifffile",
 ]
 
 OPTIONAL_SERVICE_EXCLUDES = [
-    # Agent/cloud/channel and dev/download dependencies are installed on demand.
+    # Agent/cloud/channel, hardware, and dev/download dependencies are installed on demand.
     "IPython",
     "anthropic",
     "bs4",
+    "croniter",
+    "ddgs",
     "gdown",
     "google",
     "googleapiclient",
@@ -173,8 +187,11 @@ OPTIONAL_SERVICE_EXCLUDES = [
     "pytest",
     "qrcode",
     "scrapling",
+    "serial",
     "tantivy",
     "tkinter",
+    "websockets",
+    "zmq",
 ]
 
 EXCLUDED_MODULES = sorted(
@@ -190,9 +207,17 @@ EXCLUDED_MODULES = sorted(
 # Path fragments that must never be collected as bundle data/binaries. These are
 # large local artifacts or generated outputs; runtime code should download/cache
 # models or ask users to install the relevant extra when a feature is launched.
-EXCLUDED_PATH_PARTS = {
+EXCLUDED_BASENAMES = {
+    ".DS_Store",
+    "project.annolid.json",
+}
+
+EXCLUDED_DIR_NAMES = {
     ".cache",
     "__pycache__",
+}
+
+EXCLUDED_RELATIVE_PATHS = {
     "annolid/configs/runs",
     "annolid/depth/checkpoints",
     "annolid/detector/countgd/checkpoints",
@@ -212,8 +237,11 @@ EXCLUDED_PATH_PARTS = {
     "annolid/segmentation/cutie_vos/weights",
     "annolid/segmentation/sam2.1_b.pt",
     "annolid/tracker/features/checkpoint",
-    "project.annolid.json",
 }
+
+EXCLUDED_PATH_PARTS = (
+    EXCLUDED_BASENAMES | EXCLUDED_DIR_NAMES | EXCLUDED_RELATIVE_PATHS
+)
 
 EXCLUDED_SUFFIXES = {
     ".bin",
@@ -239,22 +267,71 @@ def _normalized_path(value):
         return str(value)
 
 
+def _to_repo_relative(path_obj: Path) -> Path | None:
+    if not path_obj.is_absolute():
+        return path_obj
+    for base in (ROOT, ROOT.resolve()):
+        try:
+            return path_obj.relative_to(base)
+        except ValueError:
+            pass
+    try:
+        return path_obj.resolve().relative_to(ROOT.resolve())
+    except (OSError, ValueError):
+        return None
+
+
 def _is_excluded_artifact(value):
     path = _normalized_path(value)
     p = Path(path)
     suffix = p.suffix.lower()
     if suffix in EXCLUDED_SUFFIXES:
         return True
+    if p.name in EXCLUDED_BASENAMES:
+        return True
+
+    rel = _to_repo_relative(p)
+    if rel is not None:
+        rel_posix = rel.as_posix()
+        parts = rel.parts
+        if any(
+            part in EXCLUDED_BASENAMES or part in EXCLUDED_DIR_NAMES for part in parts
+        ):
+            return True
+        if any(
+            part.lower().endswith(".mlpackage") or "openvino_model" in part.lower()
+            for part in parts
+        ):
+            return True
+        return any(
+            rel_posix == excluded
+            or rel_posix.startswith(excluded + "/")
+            or f"/{excluded}/" in f"/{rel_posix}/"
+            for excluded in EXCLUDED_RELATIVE_PATHS
+        )
+
+    # Absolute host paths outside the repository (for example site-packages in
+    # a host .cache virtualenv) must not be pruned due to host ancestor segments
+    # like `.cache`. Still reject model packages and repo-artifact subpaths.
     if any(
         part.lower().endswith(".mlpackage") or "openvino_model" in part.lower()
         for part in p.parts
     ):
         return True
-    return any(part in path for part in EXCLUDED_PATH_PARTS)
+    return any(
+        path == excluded
+        or path.endswith("/" + excluded)
+        or f"/{excluded}/" in f"/{path}/"
+        for excluded in EXCLUDED_RELATIVE_PATHS
+    )
 
 
 def _prune_toc(toc):
-    return type(toc)(entry for entry in toc if not _is_excluded_artifact(entry[1]))
+    return type(toc)(
+        entry
+        for entry in toc
+        if not (_is_excluded_artifact(entry[0]) or _is_excluded_artifact(entry[1]))
+    )
 
 
 HIDDEN_IMPORT_SKIP_PREFIXES = (

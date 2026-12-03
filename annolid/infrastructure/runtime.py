@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from importlib import util as importlib_util
@@ -9,6 +10,8 @@ from pathlib import Path
 from typing import IO
 
 from annolid.infrastructure.qt_env import configure_qt_api, sanitize_qt_plugin_env
+
+logger = logging.getLogger(__name__)
 
 
 _QT_PACKAGE_LAYOUTS = {
@@ -113,8 +116,11 @@ def _candidate_qt_package_configs() -> list[tuple[str, Path]]:
                 user_qt_root = user_runtime_site_dir() / "PySide6" / qt_folder
                 if user_qt_root.is_dir():
                     configs.append((api_name, user_qt_root))
-            except Exception:
-                pass
+            except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+                logger.debug(
+                    "Could not inspect user runtime site for PySide6 Qt paths",
+                    exc_info=True,
+                )
     return configs
 
 
@@ -218,8 +224,11 @@ def configure_qt_runtime() -> None:
             from annolid.infrastructure.capabilities import activate_user_runtime_site
 
             activate_user_runtime_site()
-        except Exception:
-            pass
+        except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+            logger.debug(
+                "Could not activate user runtime site directory",
+                exc_info=True,
+            )
     configure_qt_api(os.environ)
     sanitize_qt_plugin_env(os.environ)
     configure_qtwebengine_chromium_flags()

@@ -11,12 +11,13 @@ Examples:
   scripts/release.sh 1.5.3 --push
 
 What it does:
-  1) Verifies clean git worktree
-  2) Bumps version in pyproject.toml and annolid/version.py
-  3) Runs checks (pytest, build, twine check) unless --skip-checks
-  4) Commits: "chore(release): vX.Y.Z"
-  5) Creates annotated tag: vX.Y.Z
-  6) Optionally pushes branch + tag with --push
+  1) Verifies clean git worktree from repository root
+  2) Runs pre-bump code/test checks (ruff + pytest) unless --skip-checks
+  3) Bumps version in pyproject.toml and annolid/version.py (and updates uv.lock)
+  4) Runs post-bump packaging checks (environment, build, artifacts, twine) unless --skip-checks
+  5) Commits: "chore(release): vX.Y.Z"
+  6) Creates annotated tag: vX.Y.Z
+  7) Optionally pushes branch + tag with --push
 EOF
 }
 
@@ -57,6 +58,9 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
 if ! git diff --quiet || ! git diff --cached --quiet; then
   echo "Git worktree is not clean. Commit/stash changes first." >&2
   exit 1
@@ -84,9 +88,26 @@ else
   exit 1
 fi
 
+if [[ "$NEXT" == "$CURRENT" ]]; then
+  echo "Target version ${NEXT} matches current version ${CURRENT}; nothing to release." >&2
+  exit 1
+fi
+
 if git rev-parse -q --verify "refs/tags/v${NEXT}" >/dev/null; then
   echo "Tag v${NEXT} already exists." >&2
   exit 1
+fi
+
+if [[ -d ".venv/bin" ]]; then
+  export PATH="$(pwd)/.venv/bin:${PATH}"
+fi
+
+if [[ "$SKIP_CHECKS" -eq 0 ]]; then
+  echo "Running pre-release lint and test checks before bumping version..."
+  ruff check --config pyproject.toml annolid tests scripts
+  ruff format --check --config pyproject.toml annolid tests scripts
+  QT_QPA_PLATFORM=offscreen ANNOLID_DISABLE_BOT_AUTOSTART=1 python -m pytest --ignore=tests/test_sam3_prompt_transaction_contract.py
+  QT_QPA_PLATFORM=offscreen ANNOLID_DISABLE_BOT_AUTOSTART=1 python -m pytest tests/test_sam3_prompt_transaction_contract.py
 fi
 
 echo "Bumping version: ${CURRENT} -> ${NEXT}"
@@ -94,10 +115,6 @@ echo "Bumping version: ${CURRENT} -> ${NEXT}"
 sed -i.bak -E "s/^version = \"[0-9]+\.[0-9]+\.[0-9]+\"/version = \"${NEXT}\"/" pyproject.toml
 sed -i.bak -E "s/^__version__ = \"[0-9]+\.[0-9]+\.[0-9]+\"/__version__ = \"${NEXT}\"/" annolid/version.py
 rm -f pyproject.toml.bak annolid/version.py.bak
-
-if [[ -d ".venv/bin" ]]; then
-  export PATH="$(pwd)/.venv/bin:${PATH}"
-fi
 
 STAGE_FILES=(pyproject.toml annolid/version.py)
 if [[ -f "uv.lock" ]]; then
@@ -111,11 +128,9 @@ if [[ -f "uv.lock" ]]; then
 fi
 
 if [[ "$SKIP_CHECKS" -eq 0 ]]; then
-  echo "Running release checks..."
+  echo "Running post-bump packaging checks..."
   rm -rf dist
   python scripts/check_environment.py --mode repo
-  QT_QPA_PLATFORM=offscreen ANNOLID_DISABLE_BOT_AUTOSTART=1 python -m pytest --ignore=tests/test_sam3_prompt_transaction_contract.py
-  QT_QPA_PLATFORM=offscreen ANNOLID_DISABLE_BOT_AUTOSTART=1 python -m pytest tests/test_sam3_prompt_transaction_contract.py
   python -m build
   python scripts/check_distribution_artifacts.py dist/*.whl dist/*.tar.gz
   python -m twine check dist/*.whl dist/*.tar.gz

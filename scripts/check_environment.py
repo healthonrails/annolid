@@ -363,8 +363,10 @@ def check_capabilities_sync(repo_root: Path) -> EnvironmentCheckItem:
                 )
                 continue
             extra_pkgs = extras_map[extra_name]
+            cap_dep_names: set[str] = set()
             for dep in capability.dependencies:
                 dep_name, dep_ver = _parse_req_name_and_constraint(dep.package_spec)
+                cap_dep_names.add(dep_name)
                 if dep_name in extra_pkgs:
                     if extra_pkgs[dep_name] != dep_ver:
                         issues.append(
@@ -381,6 +383,15 @@ def check_capabilities_sync(repo_root: Path) -> EnvironmentCheckItem:
                     issues.append(
                         f"Capability {cap_name!r} lists {dep.package_spec!r} which is "
                         f"absent from pyproject extra [{extra_name}] and base deps"
+                    )
+            for extra_pkg_name in sorted(extra_pkgs):
+                if (
+                    extra_pkg_name not in cap_dep_names
+                    and extra_pkg_name not in base_map
+                ):
+                    issues.append(
+                        f"pyproject extra [{extra_name}] lists {extra_pkg_name!r} which is "
+                        f"absent from capability {cap_name!r}"
                     )
 
     for profile_name, meta in sorted(INSTALL_PROFILES.items()):
@@ -676,20 +687,76 @@ def check_conda_environment_manifests(repo_root: Path) -> EnvironmentCheckItem:
     )
 
 
+def _extract_version_tuple(node: ast.AST) -> tuple[int, ...] | None:
+    if isinstance(node, ast.Tuple):
+        vals: list[int] = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, int):
+                vals.append(elt.value)
+            else:
+                return None
+        return tuple(vals) if vals else None
+    return None
+
+
+def _is_version_info_expr(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Name) and node.id == "version_info") or (
+        isinstance(node, ast.Attribute) and node.attr == "version_info"
+    )
+
+
+def _is_type_checking_expr(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Name) and node.id == "TYPE_CHECKING") or (
+        isinstance(node, ast.Attribute) and node.attr == "TYPE_CHECKING"
+    )
+
+
+def _py311_if_branch_guards(test: ast.AST) -> tuple[bool, bool]:
+    """Return ``(body_guarded, orelse_guarded)`` for an ``if`` condition."""
+    if _is_type_checking_expr(test):
+        return (True, False)
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        body_g, orelse_g = _py311_if_branch_guards(test.operand)
+        return (orelse_g, body_g)
+    if (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1
+        and len(test.comparators) == 1
+    ):
+        op = test.ops[0]
+        left = test.left
+        right = test.comparators[0]
+        if _is_version_info_expr(left):
+            ver = _extract_version_tuple(right)
+            if ver is not None:
+                if (isinstance(op, ast.GtE) and ver >= (3, 11)) or (
+                    isinstance(op, ast.Gt) and ver >= (3, 10)
+                ):
+                    return (True, False)
+                if (isinstance(op, ast.Lt) and ver >= (3, 11)) or (
+                    isinstance(op, ast.LtE) and ver >= (3, 10)
+                ):
+                    return (False, True)
+        elif _is_version_info_expr(right):
+            ver = _extract_version_tuple(left)
+            if ver is not None:
+                if (isinstance(op, ast.LtE) and ver >= (3, 11)) or (
+                    isinstance(op, ast.Lt) and ver >= (3, 10)
+                ):
+                    return (True, False)
+                if (isinstance(op, ast.Gt) and ver >= (3, 11)) or (
+                    isinstance(op, ast.GtE) and ver >= (3, 10)
+                ):
+                    return (False, True)
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        if any(_py311_if_branch_guards(v)[0] for v in test.values):
+            return (True, False)
+    return (False, False)
+
+
 def _is_py311_version_or_typecheck_guard(test: ast.AST) -> bool:
-    """Return True only for `sys.version_info` or `TYPE_CHECKING` conditional guards."""
-    for child in ast.walk(test):
-        if isinstance(child, ast.Name) and child.id in {
-            "TYPE_CHECKING",
-            "version_info",
-        }:
-            return True
-        if isinstance(child, ast.Attribute) and child.attr in {
-            "TYPE_CHECKING",
-            "version_info",
-        }:
-            return True
-    return False
+    """Return True only when an ``if`` test guards its body for Python 3.11+ or TYPE_CHECKING."""
+    return _py311_if_branch_guards(test)[0]
 
 
 def _is_import_error_try_guard(node: ast.Try) -> bool:
@@ -731,12 +798,14 @@ def _find_unguarded_py311_imports(tree: ast.AST) -> list[str]:
                 _visit(stmt, guarded)
             return
         if isinstance(node, ast.If):
-            branch_guarded = guarded or _is_py311_version_or_typecheck_guard(node.test)
+            test_body_guarded, test_orelse_guarded = _py311_if_branch_guards(node.test)
+            body_guarded = guarded or test_body_guarded
+            orelse_guarded = guarded or test_orelse_guarded
             _visit(node.test, guarded)
             for stmt in node.body:
-                _visit(stmt, branch_guarded)
+                _visit(stmt, body_guarded)
             for stmt in node.orelse:
-                _visit(stmt, branch_guarded)
+                _visit(stmt, orelse_guarded)
             return
         if not guarded:
             if isinstance(node, ast.Import):

@@ -72,21 +72,38 @@ FORBIDDEN_FRAGMENTS = {
 }
 
 BUNDLE_FORBIDDEN_RUNTIME_NAMES = {
+    "croniter",
+    "ddgs",
     "diffusers",
+    "einops",
+    "ffpyplayer",
+    "fitz",
+    "ftfy",
     "h5py",
+    "hydra",
+    "librosa",
     "matplotlib",
     "numba",
+    "omegaconf",
     "onnxruntime",
     "pandas",
+    "pocket_tts",
+    "pymupdf",
+    "qwen_vl_utils",
     "runs",
     "scipy",
+    "serial",
     "skimage",
     "sklearn",
+    "sounddevice",
     "tensorboard",
+    "tifffile",
     "torch",
     "torchvision",
     "transformers",
     "ultralytics",
+    "websockets",
+    "zmq",
 }
 
 BUNDLE_RUNTIME_ROOT_NAMES = {

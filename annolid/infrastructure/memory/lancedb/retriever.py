@@ -3,6 +3,7 @@ import logging
 import time
 import math
 import os
+import sys
 from typing import Any, Dict, List, Optional
 from annolid.domain.memory.models import MemoryHit
 from annolid.infrastructure.memory.lancedb.config import LanceDBConfig
@@ -56,6 +57,19 @@ class LanceDBRetriever:
 
             # 2. Text Search (BM25 fallback)
             text_hits = []
+            fts_errors: tuple[type[BaseException], ...] = (
+                ImportError,
+                OSError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                KeyError,
+                AttributeError,
+            )
+            pyarrow_mod = sys.modules.get("pyarrow")
+            arrow_err = getattr(pyarrow_mod, "ArrowException", None)
+            if isinstance(arrow_err, type) and issubclass(arrow_err, Exception):
+                fts_errors = (*fts_errors, arrow_err)
             try:
                 # LanceDB v0.6+ FTS
                 text_query = self._table.search(query, query_type="fts")
@@ -67,8 +81,11 @@ class LanceDBRetriever:
                     if not text_results_df.empty
                     else []
                 )
-            except Exception:
-                pass  # FTS index might not exist yet or no tantivy
+            except fts_errors:
+                logger.debug(
+                    "LanceDB FTS query unavailable; falling back to vector hits only",
+                    exc_info=True,
+                )
 
             # Combine and Score
             merged = self._fuse_results(vector_hits, text_hits)

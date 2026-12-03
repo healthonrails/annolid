@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 from typing import Any
 
 
@@ -39,6 +40,9 @@ _FORBIDDEN_ATTRS = frozenset(
     }
 )
 _MAX_SANDBOX_STDOUT_BYTES = 4 * 1024 * 1024
+_MAX_SANDBOX_STDERR_BYTES = 256 * 1024
+_MAX_SANDBOX_MEM_BYTES = 512 * 1024 * 1024
+_STREAM_READ_CHUNK_BYTES = 8192
 
 _CHILD_RUNNER = r"""
 import ast, json, sys
@@ -46,10 +50,26 @@ sys.setrecursionlimit(200)
 if hasattr(sys, "set_int_max_str_digits"):
     sys.set_int_max_str_digits(4300)
 max_stdout_bytes = int(sys.argv[2]) if len(sys.argv) > 2 else 4 * 1024 * 1024
+max_mem_bytes = int(sys.argv[3]) if len(sys.argv) > 3 else 512 * 1024 * 1024
 try:
     import resource
     cpu_limit = max(1, int(float(sys.argv[1]))) if len(sys.argv) > 1 else 5
     resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit))
+    if sys.platform.startswith("linux") and hasattr(resource, "RLIMIT_AS"):
+        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+        if hard == resource.RLIM_INFINITY or hard > max_mem_bytes:
+            resource.setrlimit(resource.RLIMIT_AS, (max_mem_bytes, max_mem_bytes))
+        else:
+            resource.setrlimit(resource.RLIMIT_AS, (min(soft, max_mem_bytes), hard))
+    elif hasattr(resource, "RLIMIT_DATA"):
+        try:
+            soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
+            if hard == resource.RLIM_INFINITY or hard > max_mem_bytes:
+                resource.setrlimit(resource.RLIMIT_DATA, (max_mem_bytes, max_mem_bytes))
+            elif soft == resource.RLIM_INFINITY or soft > max_mem_bytes:
+                resource.setrlimit(resource.RLIMIT_DATA, (min(hard, max_mem_bytes), hard))
+        except (OSError, ValueError):
+            pass
 except Exception:
     pass
 
@@ -185,32 +205,136 @@ def execute_generated_analysis(
         ) from exc
 
     effective_timeout = max(0.5, float(timeout_s))
-    with tempfile.TemporaryDirectory(prefix="annolid_sandbox_") as tmp_dir:
-        try:
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    "-c",
-                    _CHILD_RUNNER,
-                    str(int(effective_timeout + 1)),
-                    str(int(_MAX_SANDBOX_STDOUT_BYTES)),
-                ],
-                input=encoded_payload,
-                capture_output=True,
-                text=True,
-                cwd=tmp_dir,
-                env={"PYTHONHASHSEED": "0"},
-                timeout=effective_timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise SandboxExecutionError(
-                f"Sandboxed analysis timed out after {float(timeout_s):.1f}s."
-            ) from exc
+    payload_bytes = encoded_payload.encode("utf-8")
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    stdout_overflow = False
+    stderr_overflow = False
 
-    if proc.returncode != 0:
-        err_msg = (proc.stderr or proc.stdout or "").strip()
+    def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def _drain_stream(
+        stream: Any,
+        buf: bytearray,
+        cap: int,
+        proc: subprocess.Popen[bytes],
+        *,
+        is_stdout: bool,
+    ) -> None:
+        nonlocal stdout_overflow, stderr_overflow
+        total = 0
+        try:
+            while True:
+                chunk = stream.read(_STREAM_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                remaining = cap - len(buf)
+                if remaining > 0:
+                    buf.extend(chunk[:remaining])
+                if total > cap:
+                    if is_stdout:
+                        stdout_overflow = True
+                        _terminate_proc(proc)
+                        break
+                    stderr_overflow = True
+                    if total > cap * 2:
+                        _terminate_proc(proc)
+                        break
+        except (OSError, ValueError):
+            pass
+
+    def _write_stdin(stream: Any) -> None:
+        try:
+            stream.write(payload_bytes)
+            stream.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    with tempfile.TemporaryDirectory(prefix="annolid_sandbox_") as tmp_dir:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                _CHILD_RUNNER,
+                str(int(effective_timeout + 1)),
+                str(int(_MAX_SANDBOX_STDOUT_BYTES)),
+                str(int(_MAX_SANDBOX_MEM_BYTES)),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=tmp_dir,
+            env={"PYTHONHASHSEED": "0"},
+        )
+        assert proc.stdin is not None
+        assert proc.stdout is not None
+        assert proc.stderr is not None
+
+        writer_thread = threading.Thread(
+            target=_write_stdin, args=(proc.stdin,), daemon=True
+        )
+        stdout_thread = threading.Thread(
+            target=_drain_stream,
+            args=(proc.stdout, stdout_buf, _MAX_SANDBOX_STDOUT_BYTES, proc),
+            kwargs={"is_stdout": True},
+            daemon=True,
+        )
+        stderr_thread = threading.Thread(
+            target=_drain_stream,
+            args=(proc.stderr, stderr_buf, _MAX_SANDBOX_STDERR_BYTES, proc),
+            kwargs={"is_stdout": False},
+            daemon=True,
+        )
+        writer_thread.start()
+        stdout_thread.start()
+        stderr_thread.start()
+
+        try:
+            try:
+                returncode = proc.wait(timeout=effective_timeout)
+            except subprocess.TimeoutExpired as exc:
+                _terminate_proc(proc)
+                raise SandboxExecutionError(
+                    f"Sandboxed analysis timed out after {float(timeout_s):.1f}s."
+                ) from exc
+        finally:
+            _terminate_proc(proc)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+            writer_thread.join(timeout=1.0)
+            stdout_thread.join(timeout=1.0)
+            stderr_thread.join(timeout=1.0)
+
+    if stdout_overflow or len(stdout_buf) > _MAX_SANDBOX_STDOUT_BYTES:
+        raise SandboxExecutionError("Sandboxed analysis output exceeded size limit.")
+
+    stdout_text = stdout_buf.decode("utf-8", errors="replace")
+    stderr_text = stderr_buf.decode("utf-8", errors="replace")
+    if stderr_overflow:
+        stderr_text += "\n... (stderr truncated)"
+
+    if returncode != 0:
+        err_msg = (stderr_text or stdout_text or "").strip()
         if "Generated analysis must define run(inputs)." in err_msg:
             raise SandboxExecutionError("Generated analysis must define run(inputs).")
         if "Sandboxed analysis output exceeded size limit." in err_msg:
@@ -218,12 +342,10 @@ def execute_generated_analysis(
                 "Sandboxed analysis output exceeded size limit."
             )
         raise SandboxExecutionError(
-            f"Sandboxed analysis failed (exit {proc.returncode}): {err_msg[-500:]}"
+            f"Sandboxed analysis failed (exit {returncode}): {err_msg[-500:]}"
         )
 
-    stdout_text = proc.stdout or "{}"
-    if len(stdout_text.encode("utf-8", errors="replace")) > _MAX_SANDBOX_STDOUT_BYTES:
-        raise SandboxExecutionError("Sandboxed analysis output exceeded size limit.")
+    stdout_text = stdout_text or "{}"
     try:
         parsed = json.loads(stdout_text)
     except json.JSONDecodeError as exc:
