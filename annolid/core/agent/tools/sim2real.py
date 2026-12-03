@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass, field
 import importlib.util
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -21,6 +22,8 @@ from .common import (
     _resolve_write_path,
 )
 from .function_base import FunctionTool
+
+logger = logging.getLogger(__name__)
 
 _VIDEO_EXTENSIONS = frozenset({".mp4", ".avi", ".mov", ".mkv", ".m4v", ".webm"})
 _GOAL_PRESETS: dict[str, dict[str, Any]] = {
@@ -142,9 +145,13 @@ class Sim2RealJobManager:
             return
         try:
             atomic_write_json(_job_record_path(proj, jid), snapshot)
-        except Exception:
+        except (OSError, TypeError, ValueError):
             # Persistence is best-effort; never fail an active training run on telemetry write.
-            pass
+            logger.debug(
+                "Failed to persist Sim2Real job snapshot for %s",
+                jid,
+                exc_info=True,
+            )
 
     @staticmethod
     def _normalize_persisted_record(
@@ -961,8 +968,12 @@ class Sim2RealTool(FunctionTool):
                     if text:
                         try:
                             active_videos.append(self._check_read(text))
-                        except Exception:
-                            pass
+                        except (OSError, RuntimeError, ValueError):
+                            logger.debug(
+                                "Skipping unreadable default video %r during preflight",
+                                text,
+                                exc_info=True,
+                            )
             except Exception:
                 active_videos = []
 

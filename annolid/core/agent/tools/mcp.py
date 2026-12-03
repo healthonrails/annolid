@@ -185,8 +185,11 @@ class MCPToolWrapper(FunctionTool):
                     if hasattr(block, "model_dump"):
                         structured = block.model_dump()
                         break
-            except Exception:
-                pass
+            except (AttributeError, TypeError, ValueError, RuntimeError):
+                logger.debug(
+                    "Failed extracting structured content from MCP block via model_dump",
+                    exc_info=True,
+                )
 
         if structured is not None:
             try:

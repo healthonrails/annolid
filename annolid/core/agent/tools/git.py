@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import shlex
 from pathlib import Path
 from typing import Any, Sequence
@@ -10,6 +11,8 @@ from annolid.utils.safe_http import validate_http_url
 
 from .function_base import FunctionTool
 from .common import _resolve_read_path
+
+logger = logging.getLogger(__name__)
 
 
 class _RepoCliTool(FunctionTool):
@@ -54,8 +57,12 @@ class _RepoCliTool(FunctionTool):
                 proc.kill()
                 try:
                     await proc.wait()
-                except Exception:
-                    pass
+                except (OSError, RuntimeError):
+                    logger.debug(
+                        "Failed waiting for timed-out subprocess %s",
+                        args[0],
+                        exc_info=True,
+                    )
                 payload["error"] = (
                     f"Command timed out after {self._timeout} seconds: {' '.join(args)}"
                 )
@@ -64,8 +71,12 @@ class _RepoCliTool(FunctionTool):
                 proc.kill()
                 try:
                     await proc.wait()
-                except Exception:
-                    pass
+                except (OSError, RuntimeError):
+                    logger.debug(
+                        "Failed waiting for cancelled subprocess %s",
+                        args[0],
+                        exc_info=True,
+                    )
                 raise
         except FileNotFoundError:
             payload["error"] = f"Command not found: {args[0]}"
@@ -192,7 +203,6 @@ class GitCliTool(_RepoCliTool):
         "merge-base",
         "name-rev",
         "for-each-ref",
-        "symbolic-ref",
         "version",
         "--version",
     }
@@ -219,6 +229,8 @@ class GitCliTool(_RepoCliTool):
         "--mailmap",
         "--pathspec-from-file",
         "--batch-command",
+        "--contents",
+        "--ignore-revs-file",
     )
 
     @classmethod
@@ -257,6 +269,26 @@ class GitCliTool(_RepoCliTool):
                 return True
         return False
 
+    @staticmethod
+    def _is_read_only_symbolic_ref(norm: Sequence[str]) -> bool:
+        """Allow strictly read-only `git symbolic-ref [--short] [-q|--quiet] [--no-recurse] <name>`."""
+        allowed_opts = frozenset({"-q", "--quiet", "--short", "--no-recurse"})
+        positional: list[str] = []
+        after_double_dash = False
+        for raw in norm[1:]:
+            tok = str(raw or "").strip()
+            if not tok:
+                continue
+            if not after_double_dash and tok == "--":
+                after_double_dash = True
+                continue
+            if not after_double_dash and tok.startswith("-"):
+                if tok.lower() not in allowed_opts:
+                    return False
+                continue
+            positional.append(tok)
+        return len(positional) == 1
+
     @classmethod
     def _is_read_only(cls, args: Sequence[str]) -> bool:
         norm = tuple(str(a or "").strip() for a in args if str(a or "").strip())
@@ -270,6 +302,8 @@ class GitCliTool(_RepoCliTool):
         sub = norm[0].lower()
         if sub in cls._MUTATING_SUBCOMMANDS:
             return False
+        if sub == "symbolic-ref":
+            return cls._is_read_only_symbolic_ref(norm)
         # Fail closed: only explicitly vetted read-only subcommands are allowed
         # without allow_mutation=True.
         return sub in cls._READ_ONLY_SUBCOMMANDS
@@ -420,12 +454,30 @@ class GitHubCliTool(_RepoCliTool):
         allow_mutation: bool,
     ) -> str | None:
         tokens = [str(a or "").strip() for a in args if str(a or "").strip()]
+        non_flag_lower = [tok.lower() for tok in tokens if not tok.startswith("-")]
+        is_auth_status = len(non_flag_lower) >= 2 and non_flag_lower[:2] == [
+            "auth",
+            "status",
+        ]
         idx = 0
         while idx < len(tokens):
             token = tokens[idx]
             if token == "--":
                 break
             lowered = token.lower()
+            if is_auth_status and (
+                lowered == "--show-token"
+                or lowered.startswith("--show-token=")
+                or (
+                    token.startswith("-")
+                    and not token.startswith("--")
+                    and "t" in token[1:]
+                )
+            ):
+                return (
+                    "Blocked unsafe gh option (--show-token/-t exposes "
+                    "authentication tokens)."
+                )
             if not allow_mutation and lowered in {"--web", "-w"}:
                 return (
                     "Blocked unsafe gh option (--web/-w launches a browser and is "

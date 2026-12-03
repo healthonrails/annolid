@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
@@ -10,6 +11,8 @@ from urllib.parse import parse_qs, urlparse
 from annolid.utils.logger import logger
 
 from .whatsapp import WhatsAppChannel
+
+DEFAULT_REQUEST_TIMEOUT_S = 15.0
 
 
 class WhatsAppWebhookServer:
@@ -23,6 +26,7 @@ class WhatsAppWebhookServer:
         port: int = 0,
         webhook_path: str = "/whatsapp/webhook",
         ingest_loop: Optional[asyncio.AbstractEventLoop] = None,
+        request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
     ) -> None:
         self.channel = channel
         self.host = str(host or "127.0.0.1")
@@ -32,6 +36,7 @@ class WhatsAppWebhookServer:
             path = f"/{path}"
         self.webhook_path = path
         self.ingest_loop = ingest_loop
+        self.request_timeout_s = max(0.1, float(request_timeout_s))
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
@@ -57,6 +62,13 @@ class WhatsAppWebhookServer:
 
             class _Handler(BaseHTTPRequestHandler):
                 server_version = "AnnolidWhatsAppWebhook/1.0"
+                timeout = owner.request_timeout_s
+
+                def setup(self) -> None:
+                    super().setup()
+                    conn = getattr(self, "connection", None)
+                    if conn is not None and hasattr(conn, "settimeout"):
+                        conn.settimeout(owner.request_timeout_s)
 
                 def log_message(self, fmt: str, *args: object) -> None:
                     return
@@ -135,7 +147,27 @@ class WhatsAppWebhookServer:
                         )
                         self.send_error(400)
                         return
-                    raw = self.rfile.read(length)
+                    try:
+                        raw = self.rfile.read(length)
+                    except (TimeoutError, socket.timeout):
+                        logger.warning(
+                            "WhatsApp webhook POST timed out reading request body from=%s",
+                            self.client_address,
+                        )
+                        self.close_connection = True
+                        try:
+                            self.send_error(408)
+                        except OSError:
+                            pass
+                        return
+                    if len(raw) < length:
+                        logger.warning(
+                            "WhatsApp webhook POST truncated body expected=%s got=%s",
+                            length,
+                            len(raw),
+                        )
+                        self.send_error(400)
+                        return
                     signature = self.headers.get("X-Hub-Signature-256", "")
                     if not owner._is_valid_post_signature(raw, signature):
                         logger.warning(

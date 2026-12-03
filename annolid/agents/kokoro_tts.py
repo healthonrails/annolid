@@ -462,8 +462,12 @@ def _create_audio(
             supports = False
         try:
             setattr(kokoro, "_annolid_supports_is_phonemes", supports)
-        except Exception:
-            pass
+        except (AttributeError, TypeError):
+            logger.debug(
+                "Unable to cache _annolid_supports_is_phonemes on %s",
+                type(kokoro).__name__,
+                exc_info=True,
+            )
     if supports:
         return kokoro.create(
             text, voice=voice, speed=speed, lang=lang, is_phonemes=is_phonemes

@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from PIL import Image
 
@@ -78,8 +78,60 @@ try:
 except ImportError:  # pragma: no cover - optional dependency
     load_dotenv = None
 
-if load_dotenv:
-    load_dotenv()
+DEFAULT_GEMINI_VIDEO_POLL_INTERVAL_S = 2.0
+DEFAULT_GEMINI_VIDEO_PROCESSING_TIMEOUT_S = 600.0
+
+
+def _load_runtime_dotenv() -> None:
+    """Load local `.env` values lazily at runtime instead of module import time."""
+    if load_dotenv is not None:
+        load_dotenv()
+
+
+def _gemini_file_state_name(video_file: Any) -> str:
+    state = getattr(video_file, "state", None)
+    if state is None:
+        return ""
+    name = getattr(state, "name", None)
+    if name is not None:
+        return str(name).strip().upper()
+    text = str(state).strip().upper()
+    if "." in text:
+        text = text.rsplit(".", 1)[-1]
+    return text
+
+
+def _wait_for_gemini_video_file(
+    video_file: Any,
+    *,
+    fetch_file: Callable[[str], Any],
+    timeout_s: float = DEFAULT_GEMINI_VIDEO_PROCESSING_TIMEOUT_S,
+    poll_interval_s: float = DEFAULT_GEMINI_VIDEO_POLL_INTERVAL_S,
+) -> Any:
+    """Poll Gemini uploaded video state until ready, failing fast on FAILED or timeout."""
+    max_wait = max(0.0, float(timeout_s))
+    interval = max(0.0, float(poll_interval_s))
+    deadline = time.monotonic() + max_wait
+    while True:
+        state_name = _gemini_file_state_name(video_file)
+        if state_name == "FAILED":
+            error_detail = getattr(video_file, "error", None)
+            suffix = f": {error_detail}" if error_detail else ""
+            file_label = getattr(video_file, "name", None) or "uploaded video"
+            raise RuntimeError(
+                f"Gemini video processing failed for {file_label}{suffix}"
+            )
+        if state_name != "PROCESSING":
+            return video_file
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"Timed out waiting for Gemini video processing after {max_wait:.1f}s."
+            )
+        sleep_s = min(interval, remaining)
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+        video_file = fetch_file(video_file.name)
 
 
 @dataclass(frozen=True)
@@ -115,6 +167,8 @@ class BehaviorVideoAgent:
         self._chat_adapter = None
 
         if self._provider == "gemini":
+            if not api_key:
+                _load_runtime_dotenv()
             try:
                 from google import genai as modern_genai  # type: ignore
 
@@ -177,6 +231,8 @@ class BehaviorVideoAgent:
         *,
         max_frames: int = 8,
         subject_term: str = "",
+        processing_timeout_s: float = DEFAULT_GEMINI_VIDEO_PROCESSING_TIMEOUT_S,
+        poll_interval_s: float = DEFAULT_GEMINI_VIDEO_POLL_INTERVAL_S,
     ) -> AgentRunResult:
         if self._provider == "gemini":
             prompt = (
@@ -189,12 +245,12 @@ class BehaviorVideoAgent:
                     "Uploading video to Gemini via google-genai: %s", video_path
                 )
                 video_file = self._genai_client.files.upload(file=video_path)
-                while (
-                    str(getattr(getattr(video_file, "state", None), "name", ""))
-                    == "PROCESSING"
-                ):
-                    time.sleep(2)
-                    video_file = self._genai_client.files.get(name=video_file.name)
+                video_file = _wait_for_gemini_video_file(
+                    video_file,
+                    fetch_file=lambda name: self._genai_client.files.get(name=name),
+                    timeout_s=processing_timeout_s,
+                    poll_interval_s=poll_interval_s,
+                )
                 return self.run(prompt, videos=[video_file])
 
             try:
@@ -206,9 +262,12 @@ class BehaviorVideoAgent:
 
             logger.info("Uploading video to Gemini: %s", video_path)
             video_file = upload_file(video_path)
-            while video_file.state.name == "PROCESSING":
-                time.sleep(2)
-                video_file = get_file(video_file.name)
+            video_file = _wait_for_gemini_video_file(
+                video_file,
+                fetch_file=get_file,
+                timeout_s=processing_timeout_s,
+                poll_interval_s=poll_interval_s,
+            )
             return self.run(prompt, videos=[video_file])
 
         if self._chat_adapter is None:
@@ -316,6 +375,7 @@ def initialize_agent(
     model: str | None = None,
 ) -> BehaviorVideoAgent:
     """Initialize and return the configured video behavior analysis agent."""
+    _load_runtime_dotenv()
     config = _resolve_behavior_video_llm_config(
         use_annolid_bot=use_annolid_bot,
         profile=profile,

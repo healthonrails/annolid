@@ -10,6 +10,19 @@ from typing import Any, Awaitable, Callable
 from annolid.core.agent.security_network import contains_private_url_target
 
 from .function_base import FunctionTool
+from .shell_guard import (
+    BENIGN_DEVICE_PATHS,
+    DEFAULT_DENY_PATTERNS,
+    ENV_PATH_VARS,
+    SENSITIVE_ENV_EXACT,
+    SENSITIVE_ENV_SUBSTRINGS,
+    build_sanitized_env,
+    extract_absolute_paths,
+    is_within_root,
+    matches_deny_pattern,
+    normalize_for_deny_scan,
+    normalize_for_path_scan,
+)
 
 
 class ExecTool(FunctionTool):
@@ -17,51 +30,10 @@ class ExecTool(FunctionTool):
     _MAX_OUTPUT_CHARS = 10000
     _READ_CHUNK_BYTES = 8192
 
-    _BENIGN_DEVICE_PATHS = frozenset(
-        {
-            "/dev/null",
-            "/dev/zero",
-            "/dev/full",
-            "/dev/random",
-            "/dev/urandom",
-            "/dev/stdin",
-            "/dev/stdout",
-            "/dev/stderr",
-            "/dev/tty",
-        }
-    )
-
-    _SENSITIVE_ENV_EXACT = frozenset(
-        {
-            "ANNOLID_SKILL_SIGNING_KEY",
-            "ANTIGRAVITY_CSRF_TOKEN",
-            "ANTIGRAVITY_LS_ADDRESS",
-            "AWS_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-            "GH_TOKEN",
-            "GITHUB_TOKEN",
-        }
-    )
-    _SENSITIVE_ENV_SUBSTRINGS = (
-        "_API_KEY",
-        "_SECRET",
-        "_TOKEN",
-        "_PASSWORD",
-        "_PASSWD",
-        "_PRIVATE_KEY",
-        "_CREDENTIAL",
-        "_AUTH",
-    )
-    _ENV_PATH_VARS = (
-        "HOME",
-        "OLDPWD",
-        "TMPDIR",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-        "USERPROFILE",
-    )
+    _BENIGN_DEVICE_PATHS = BENIGN_DEVICE_PATHS
+    _SENSITIVE_ENV_EXACT = SENSITIVE_ENV_EXACT
+    _SENSITIVE_ENV_SUBSTRINGS = SENSITIVE_ENV_SUBSTRINGS
+    _ENV_PATH_VARS = ENV_PATH_VARS
 
     def __init__(
         self,
@@ -73,16 +45,7 @@ class ExecTool(FunctionTool):
     ):
         self.timeout = timeout
         self.working_dir = working_dir
-        self.deny_patterns = deny_patterns or [
-            r"(?:^|[\s;&|(`])rm\s+(?:[^\n;&|]*\s)?(?:-[a-z]*[rf][a-z]*|--recursive|--force)\b",
-            r"\bdel\s+/[fq]\b",
-            r"\brmdir\s+/s\b",
-            r"\b(format|mkfs|diskpart)\b",
-            r"\bdd\s+if=",
-            r">\s*/dev/sd",
-            r"\b(shutdown|reboot|poweroff)\b",
-            r":\(\)\s*\{.*\};\s*:",
-        ]
+        self.deny_patterns = deny_patterns or list(DEFAULT_DENY_PATTERNS)
         self.allow_patterns = allow_patterns or []
         self.restrict_to_workspace = restrict_to_workspace
         self._workspace_root = (
@@ -298,15 +261,19 @@ class ExecTool(FunctionTool):
     def _guard_command(self, command: str, cwd: str) -> str | None:
         cmd = command.strip()
         lower = cmd.lower()
+        normalized_deny_lower = self._normalize_for_deny_scan(cmd).lower()
         blocked_url, url_error = contains_private_url_target(cmd)
         if blocked_url:
             return (
                 "Error: Command blocked by safety guard "
                 f"(private or internal URL target: {url_error})"
             )
-        for pattern in self.deny_patterns:
-            if re.search(pattern, lower):
-                return "Error: Command blocked by safety guard (dangerous pattern detected)"
+        if matches_deny_pattern(
+            cmd,
+            self.deny_patterns,
+            normalized_command=normalized_deny_lower,
+        ):
+            return "Error: Command blocked by safety guard (dangerous pattern detected)"
         if self.allow_patterns and not any(
             re.search(p, lower) for p in self.allow_patterns
         ):
@@ -323,9 +290,12 @@ class ExecTool(FunctionTool):
                 return (
                     "Error: Command blocked by safety guard (path traversal detected)"
                 )
-            if re.search(
-                r"(?:^|[;&|]\s*)eval(?:\s|$)|\bbase64\b[^\n;&|]*(?:-d|--decode)[^\n]*\|\s*(?:ba|z|da|a)?sh\b",
-                lower,
+            if any(
+                re.search(
+                    r"(?:^|[;&|]\s*)eval(?:\s|$)|\bbase64\b[^\n;&|]*(?:-d|--decode)[^\n]*\|\s*(?:ba|z|da|a)?sh\b",
+                    candidate,
+                )
+                for candidate in (lower, normalized_deny_lower)
             ):
                 return (
                     "Error: Command blocked by safety guard "
@@ -387,29 +357,23 @@ class ExecTool(FunctionTool):
         return None
 
     @staticmethod
+    def _normalize_for_deny_scan(command: str) -> str:
+        """Strip shell quotes and non-whitespace backslash escapes for deny matching."""
+        return normalize_for_deny_scan(command)
+
+    @staticmethod
     def _normalize_for_path_scan(command: str) -> str:
         """De-obfuscate quote-split and backslash-escaped shell path tokens."""
-        # Remove empty/adjacent quote pairs (e.g. /e''tc/passwd, /e"t"c/passwd, ..""/a)
-        text = re.sub(r"''|\"\"", "", command)
-        # Collapse quote boundaries embedded inside a single path token (e.g. /e"t"c -> /etc)
-        text = re.sub(r"(?<=[^\s])['\"](?=[^\s])", "", text)
-        # Collapse non-whitespace backslash escapes (e.g. /etc/\passwd -> /etc/passwd)
-        text = re.sub(r"\\([^\s])", r"\1", text)
-        return text
+        return normalize_for_path_scan(command)
 
     @classmethod
     def _build_sanitized_env(cls, workspace_root: Path) -> dict[str, str]:
         """Strip sensitive tokens/keys and anchor HOME to workspace for host exec."""
-        sanitized: dict[str, str] = {}
-        for key, value in os.environ.items():
-            upper = str(key).upper()
-            if upper in cls._SENSITIVE_ENV_EXACT:
-                continue
-            if any(marker in upper for marker in cls._SENSITIVE_ENV_SUBSTRINGS):
-                continue
-            sanitized[key] = value
-        sanitized["HOME"] = str(workspace_root)
-        return sanitized
+        return build_sanitized_env(
+            workspace_root,
+            exact=cls._SENSITIVE_ENV_EXACT,
+            substrings=cls._SENSITIVE_ENV_SUBSTRINGS,
+        )
 
     @classmethod
     def _check_env_path_escapes(cls, command: str, workspace_root: Path) -> str | None:
@@ -457,28 +421,12 @@ class ExecTool(FunctionTool):
 
     @staticmethod
     def _extract_absolute_paths(command: str) -> list[str]:
-        """Extract absolute and home-relative paths from shell arguments.
-
-        The delimiter set includes ``=`` so paths in options such as
-        ``--output=/tmp/result`` cannot bypass the workspace guard.
-        """
-        posix_paths = re.findall(
-            r"(?:^|[\s|>&;=('\"])(/[^\s\"'>;|<&]+)",
-            command,
-        )
-        home_paths = re.findall(
-            r"(?:^|[\s|>&;=('\"])(~[^\s\"'>;|<&]*)",
-            command,
-        )
-        return posix_paths + home_paths
+        """Extract absolute and home-relative paths from shell arguments."""
+        return extract_absolute_paths(command)
 
     @staticmethod
     def _is_within_root(path: Path, root: Path) -> bool:
-        try:
-            path.relative_to(root)
-            return True
-        except ValueError:
-            return False
+        return is_within_root(path, root)
 
 
 __all__ = ["ExecTool"]

@@ -142,6 +142,8 @@ def plan_context_compaction(
     elif system_indices and max_total == 1:
         kept_system = [system_indices[0]]
         kept_non_system = []
+    elif len(kept_non_system) > max_total:
+        kept_non_system = kept_non_system[-max_total:]
 
     kept_non_system = _drop_orphaned_tool_indices(materialized, kept_non_system)
     if not kept_non_system and non_system_indices and max_total > len(kept_system):
@@ -156,6 +158,20 @@ def plan_context_compaction(
     compacted = [materialized[idx] for idx in kept_indices]
     if len(compacted) > max_total:
         compacted = compacted[-max_total:]
+        final_system_indices = [
+            idx
+            for idx, msg in enumerate(compacted)
+            if str(msg.get("role") or "").strip().lower() == "system"
+        ]
+        final_system_set = set(final_system_indices)
+        final_non_system = _drop_orphaned_tool_indices(
+            compacted,
+            [idx for idx in range(len(compacted)) if idx not in final_system_set],
+        )
+        compacted = [
+            compacted[idx]
+            for idx in sorted(set(final_system_indices + final_non_system))
+        ]
     trimmed = max(0, total_count - len(compacted))
     return ContextCompactionDecision(
         messages=compacted,

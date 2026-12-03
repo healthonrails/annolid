@@ -12,6 +12,13 @@ from typing import Any, Optional, Sequence
 import yaml
 
 from .models import ColabPredictRequest, ColabTrainRequest
+from .runner_snippets import (
+    SNIPPET_ENSURE_YOLO_LABELME_QT,
+    SNIPPET_FILTER_SUPPORTED_CLI_FLAGS,
+    SNIPPET_NORMALIZE_YOLO_YAML,
+    SNIPPET_PACKAGE_OUTPUT_DIR,
+    SNIPPET_SAFE_EXTRACT_ZIP,
+)
 
 IMAGE_EXTENSIONS = {
     ".jpg",
@@ -214,6 +221,7 @@ def _package_yolo_yaml_dataset(
                         img_arc = f"images/{split_key}{suffix}"
                         lbl_arc = f"labels/{split_key}{suffix}"
                         listed_arcs: list[str] = []
+                        used_stems: set[str] = set()
                         for line in resolved.read_text(encoding="utf-8").splitlines():
                             item = line.strip()
                             if not item:
@@ -228,7 +236,14 @@ def _package_yolo_yaml_dataset(
                             )
                             if not img_path.is_file():
                                 continue
-                            arc_img = f"{img_arc}/{img_path.name}"
+                            base_stem = img_path.stem
+                            unique_stem = base_stem
+                            dup_idx = 1
+                            while unique_stem.lower() in used_stems:
+                                unique_stem = f"{base_stem}_{dup_idx}"
+                                dup_idx += 1
+                            used_stems.add(unique_stem.lower())
+                            arc_img = f"{img_arc}/{unique_stem}{img_path.suffix}"
                             zf.write(img_path, arc_img)
                             file_count += 1
                             listed_arcs.append(f"./{arc_img}")
@@ -250,7 +265,7 @@ def _package_yolo_yaml_dataset(
                                 lbl_cand = _validate_allowed_read(
                                     lbl_cand, allowed_read_roots
                                 )
-                                zf.write(lbl_cand, f"{lbl_arc}/{lbl_cand.name}")
+                                zf.write(lbl_cand, f"{lbl_arc}/{unique_stem}.txt")
                                 file_count += 1
                         manifest_name = f"{split_key}{suffix}.txt"
                         zf.writestr(manifest_name, "\n".join(listed_arcs) + "\n")
@@ -314,6 +329,16 @@ def _package_generic_yaml_spec(
         raise ValueError(f"Expected a YAML mapping in {yaml_resolved}")
 
     yaml_dir = yaml_resolved.parent
+    base_root = yaml_dir
+    raw_path = raw_cfg.get("path")
+    if raw_path:
+        cand_root = Path(str(raw_path)).expanduser()
+        base_root = (
+            cand_root.resolve()
+            if cand_root.is_absolute()
+            else (yaml_dir / cand_root).resolve()
+        )
+        base_root = _validate_allowed_read(base_root, allowed_read_roots)
     portable_cfg: dict[str, Any] = dict(raw_cfg)
     if "path" in portable_cfg:
         portable_cfg["path"] = "."
@@ -340,9 +365,12 @@ def _package_generic_yaml_spec(
             if not val or not isinstance(val, (str, Path)):
                 continue
             cand = Path(str(val)).expanduser()
-            resolved = (
-                cand.resolve() if cand.is_absolute() else (yaml_dir / cand).resolve()
-            )
+            if cand.is_absolute():
+                resolved = cand.resolve()
+            else:
+                candidate_base = (base_root / cand).resolve()
+                candidate_yaml = (yaml_dir / cand).resolve()
+                resolved = candidate_base if candidate_base.exists() else candidate_yaml
             resolved = _validate_allowed_read(resolved, allowed_read_roots)
             if not resolved.exists():
                 notes.append(f"Skipped missing spec path {key}={val}")
@@ -942,57 +970,15 @@ def run_cmd(cmd: list[str], *, check: bool = True) -> int:
     return rc
 
 
-def filter_supported_cli_flags(cmd: list[str]) -> list[str]:
-    if len(cmd) < 3:
-        return cmd
-    sub_idx = -1
-    for idx, tok in enumerate(cmd[:-1]):
-        if tok in {{"train", "predict"}}:
-            sub_idx = idx
-            break
-    if sub_idx == -1 or sub_idx + 1 >= len(cmd):
-        return cmd
-    help_cmd = [*cmd[: sub_idx + 2], "--help-model"]
-    try:
-        proc = subprocess.run(help_cmd, capture_output=True, text=True, timeout=30)
-        help_text = (proc.stdout or "") + "\\n" + (proc.stderr or "")
-    except Exception:
-        return cmd
-    if proc.returncode != 0 or "--help" not in help_text:
-        return cmd
-    supported = set(re.findall(r"--[a-z0-9][a-z0-9-]*", help_text))
-    optional_value_flags = {{
-        "--name",
-        "--preset",
-        "--conf",
-        "--iou",
-        "--imgsz",
-        "--batch",
-        "--save-video",
-    }}
-    optional_bool_flags = {{"--resume", "--save-csv", "--plots"}}
-    filtered = list(cmd[: sub_idx + 2])
-    i = sub_idx + 2
-    while i < len(cmd):
-        tok = cmd[i]
-        if tok in optional_value_flags and tok not in supported:
-            log(
-                f"[WARN] Installed remote annolid does not support {{tok}}; skipping "
-                "(pass --annolid-spec git+https://github.com/healthonrails/annolid.git for latest CLI flags)."
-            )
-            i += 2 if i + 1 < len(cmd) and not cmd[i + 1].startswith("-") else 1
-            continue
-        if tok in optional_bool_flags and tok not in supported:
-            log(
-                f"[WARN] Installed remote annolid does not support {{tok}}; skipping "
-                "(pass --annolid-spec git+https://github.com/healthonrails/annolid.git for latest CLI flags)."
-            )
-            i += 1
-            continue
-        filtered.append(tok)
-        i += 1
-    return filtered
+{SNIPPET_SAFE_EXTRACT_ZIP}
 
+{SNIPPET_NORMALIZE_YOLO_YAML}
+
+{SNIPPET_FILTER_SUPPORTED_CLI_FLAGS}
+
+{SNIPPET_ENSURE_YOLO_LABELME_QT}
+
+{SNIPPET_PACKAGE_OUTPUT_DIR}
 
 def _pip_install(spec: str) -> None:
     uv_bin = shutil.which("uv")
@@ -1044,20 +1030,7 @@ def ensure_annolid_installed() -> None:
 
     # Legacy PyPI Annolid (<=1.7.1) imported qtpy eagerly inside yolo_labelme.
     # Probe headlessly and install lean PySide6-Essentials only when needed.
-    if MODEL_NAME == "yolo_labelme":
-        qt_probe = subprocess.run(
-            [sys.executable, "-c", "import annolid.segmentation.yolos"],
-            capture_output=True,
-            text=True,
-        )
-        if qt_probe.returncode != 0 and "QtBindingsNotFoundError" in (
-            (qt_probe.stderr or "") + (qt_probe.stdout or "")
-        ):
-            log(
-                "Installed Annolid build requires Qt bindings for yolo_labelme; "
-                "installing PySide6-Essentials..."
-            )
-            _pip_install("PySide6-Essentials>=6.7.0")
+    ensure_yolo_labelme_qt_bindings(MODEL_NAME, _pip_install, log_fn=log)
 
 
 def main() -> None:
@@ -1078,17 +1051,7 @@ def main() -> None:
     if not INPUT_ARCHIVE.is_file():
         raise FileNotFoundError(f"Staged input archive missing: {{INPUT_ARCHIVE}}")
     log(f"Extracting {{INPUT_ARCHIVE}} -> {{INPUT_DIR}}")
-    with zipfile.ZipFile(INPUT_ARCHIVE, "r") as zf:
-        for info in zf.infolist():
-            dest = (INPUT_DIR / info.filename).resolve()
-            if INPUT_DIR.resolve() != dest and INPUT_DIR.resolve() not in dest.parents:
-                raise ValueError(f"Unsafe archive entry: {{info.filename}}")
-            if info.is_dir():
-                dest.mkdir(parents=True, exist_ok=True)
-                continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, "r") as src_f, open(dest, "wb") as dst_f:
-                shutil.copyfileobj(src_f, dst_f)
+    safe_extract_zip(INPUT_ARCHIVE, INPUT_DIR)
     try:
         INPUT_ARCHIVE.unlink()
     except OSError:
@@ -1096,34 +1059,17 @@ def main() -> None:
 
     # Resolve relative `path: .` in extracted YOLO data.yaml to the absolute
     # remote directory because Ultralytics resolves `path: .` against cwd (`/content`).
-    try:
-        import yaml as _yaml
-
-        for _yml in list(INPUT_DIR.glob("data.yaml")) + list(INPUT_DIR.glob("*/data.yaml")):
-            _cfg = _yaml.safe_load(_yml.read_text(encoding="utf-8"))
-            if isinstance(_cfg, dict) and str(_cfg.get("path", "")).strip() in {{"", "."}}:
-                _cfg["path"] = str(_yml.parent.resolve())
-                _yml.write_text(_yaml.safe_dump(_cfg, sort_keys=False), encoding="utf-8")
-                log(f"Resolved dataset YAML path -> {{_cfg['path']}}")
-    except Exception as _yaml_exc:
-        log(f"[WARN] Could not normalize extracted data.yaml path: {{_yaml_exc}}")
+    normalize_extracted_yolo_yaml_paths(INPUT_DIR, log_fn=log)
 
     # 4. Run Annolid training or inference
     cmd = list(REMOTE_CMD)
     if cmd and cmd[0] == "annolid-run" and not shutil.which("annolid-run"):
         cmd = [sys.executable, "-m", "annolid.engine.cli", *cmd[1:]]
-    cmd = filter_supported_cli_flags(cmd)
+    cmd = filter_supported_cli_flags(cmd, log_fn=log)
     run_cmd(cmd, check=True)
 
     # 5. Bundle outputs for download
-    artifacts: list[str] = []
-    with zipfile.ZipFile(OUTPUT_ARCHIVE, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for path in sorted(OUTPUT_DIR.rglob("*")):
-            if not path.is_file():
-                continue
-            rel = path.relative_to(OUTPUT_DIR).as_posix()
-            zf.write(path, rel)
-            artifacts.append(rel)
+    artifacts = package_output_dir(OUTPUT_DIR, OUTPUT_ARCHIVE)
 
     elapsed_s = round(time.time() - started, 2)
     result = {{

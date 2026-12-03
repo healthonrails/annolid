@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import tempfile
 from dataclasses import dataclass
@@ -17,6 +18,8 @@ from annolid.utils.body_part_shapes import (
     is_body_part_shape_payload,
 )
 from annolid.utils.zone_shapes import is_zone_shape_payload
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -797,8 +800,12 @@ def _write_ndjson_lines(path: Path, lines: Iterable[str]) -> None:
 
             AnnotationStore._CACHE.pop(path, None)
             AnnotationStore._CACHE.pop(path.resolve(), None)
-        except Exception:
-            pass
+        except (ImportError, AttributeError, OSError, RuntimeError):
+            logger.debug(
+                "Failed invalidating AnnotationStore cache for %s",
+                path,
+                exc_info=True,
+            )
     finally:
         if temp_path is not None and temp_path.exists():
             temp_path.unlink(missing_ok=True)

@@ -949,7 +949,10 @@ def test_coding_harness_manager_abort_cancels_active_turn_without_closing(
 
 def test_build_subagent_tools_registry_excludes_recursive_tools(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     registry = asyncio.run(build_subagent_tools_registry(tmp_path))
     assert registry.has("read_file")
     assert registry.has("write_file")
@@ -1199,6 +1202,8 @@ def test_agent_loop_connects_mcp_without_overwriting_existing_tools(
 
     monkeypatch.setattr(mcp_tools, "connect_mcp_servers", _fake_connect)
 
+    seen_during_run: list[bool] = []
+
     async def _fake_llm(
         messages: Sequence[Mapping[str, Any]],
         tools: Sequence[Mapping[str, Any]],
@@ -1206,6 +1211,7 @@ def test_agent_loop_connects_mcp_without_overwriting_existing_tools(
         on_token: Optional[Callable[[str], None]] = None,
     ) -> Mapping[str, Any]:
         del messages, tools, model, on_token
+        seen_during_run.append(registry.has("mcp_demo_ping"))
         return {"content": "done"}
 
     registry = FunctionToolRegistry()
@@ -1223,7 +1229,8 @@ def test_agent_loop_connects_mcp_without_overwriting_existing_tools(
 
     assert result.content == "done"
     assert len(calls) == 1
+    assert seen_during_run == [True]
     assert registry.get("existing_tool") is existing
-    assert registry.has("mcp_demo_ping")
+    assert not registry.has("mcp_demo_ping")
     assert loop._mcp_connected is False  # cleanup happens at end of run
     assert loop._mcp_stack is None

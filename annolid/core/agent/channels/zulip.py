@@ -782,6 +782,7 @@ class ZulipChannel(BaseChannel):
             if last_message_id > self._last_message_id:
                 self._last_message_id = last_message_id
                 self._cursor_state_has_checkpoint = True
+                self._anchor_initialized = True
             ids = data.get("processed_ids")
             if isinstance(ids, list):
                 for value in ids[-self._max_processed_ids :]:

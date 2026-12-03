@@ -1593,7 +1593,7 @@ def test_agent_loop_consolidates_large_history_into_history_file(
         del tools, model, on_token
         state["calls"] += 1
         if (
-            len(messages) == 1
+            len(messages) >= 1
             and messages[0].get("role") == "system"
             and "Consolidate the archived chat transcript"
             in str(messages[0].get("content") or "")
@@ -1646,7 +1646,7 @@ def test_agent_loop_consolidation_accepts_save_memory_tool_call(
         del model, on_token
         state["calls"] += 1
         if (
-            len(messages) == 1
+            len(messages) >= 1
             and messages[0].get("role") == "system"
             and "Consolidate the archived chat transcript"
             in str(messages[0].get("content") or "")
@@ -1709,7 +1709,7 @@ def test_agent_loop_consolidation_parses_json_after_think_block(
         del tools, model, on_token
         state["calls"] += 1
         if (
-            len(messages) == 1
+            len(messages) >= 1
             and messages[0].get("role") == "system"
             and "Consolidate the archived chat transcript"
             in str(messages[0].get("content") or "")
@@ -1805,7 +1805,7 @@ def test_agent_loop_consolidation_flushes_archive_to_daily_memory_before_compact
     ) -> Mapping[str, Any]:
         del tools, model, on_token
         if (
-            len(messages) == 1
+            len(messages) >= 1
             and messages[0].get("role") == "system"
             and "Consolidate the archived chat transcript"
             in str(messages[0].get("content") or "")

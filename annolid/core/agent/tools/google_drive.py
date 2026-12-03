@@ -6,10 +6,11 @@ import io
 import json
 import mimetypes
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from .function_base import FunctionTool
 from .google_auth import GoogleOAuthHelper
@@ -55,18 +56,64 @@ class GoogleDriveTool(FunctionTool):
         credentials_file: str = "~/.annolid/agent/google_oauth_credentials.json",
         token_file: str = "~/.annolid/agent/google_oauth_token.json",
         allow_interactive_auth: bool = False,
-        allowed_local_roots: list[str | Path] | None = None,
+        allowed_dir: str | Path | None = None,
+        allowed_read_roots: Sequence[str | Path] | None = None,
+        allowed_local_roots: Sequence[str | Path] | None = None,
     ) -> None:
         self._credentials_file = str(credentials_file or "").strip()
         self._token_file = str(token_file or "").strip()
         self._allow_interactive_auth = bool(allow_interactive_auth)
-        self._allowed_local_roots = [
-            Path(root).expanduser().resolve()
-            for root in (allowed_local_roots or [])
-            if str(root or "").strip()
-        ]
-        self._service_cache: Any = None
-        self._service_cache_key: tuple[Any, ...] | None = None
+
+        def _dedupe_roots(items: Sequence[str | Path]) -> list[Path]:
+            resolved: list[Path] = []
+            for item in items:
+                raw = str(item or "").strip()
+                if not raw:
+                    continue
+                path = Path(raw).expanduser().resolve()
+                if path not in resolved:
+                    resolved.append(path)
+            return resolved
+
+        self._has_split_roots = (
+            allowed_dir is not None or allowed_read_roots is not None
+        )
+        if self._has_split_roots:
+            write_items: list[str | Path] = []
+            if allowed_dir is not None and str(allowed_dir).strip():
+                write_items.append(allowed_dir)
+            self._allowed_write_roots = _dedupe_roots(write_items)
+            read_items: list[str | Path] = list(write_items)
+            if allowed_read_roots:
+                read_items.extend(allowed_read_roots)
+            if allowed_local_roots:
+                read_items.extend(allowed_local_roots)
+            self._allowed_read_roots = _dedupe_roots(read_items)
+            self._allowed_local_roots = list(self._allowed_read_roots)
+        else:
+            legacy_roots = _dedupe_roots(list(allowed_local_roots or []))
+            self._allowed_local_roots = legacy_roots
+            self._allowed_read_roots = list(legacy_roots)
+            self._allowed_write_roots = list(legacy_roots)
+        self._service: Any = None
+        self._service_local = threading.local()
+        self._auth_lock = threading.Lock()
+
+    @property
+    def _service_cache(self) -> Any:
+        return getattr(self._service_local, "service", None)
+
+    @_service_cache.setter
+    def _service_cache(self, value: Any) -> None:
+        self._service_local.service = value
+
+    @property
+    def _service_cache_key(self) -> tuple[Any, ...] | None:
+        return getattr(self._service_local, "cache_key", None)
+
+    @_service_cache_key.setter
+    def _service_cache_key(self, value: tuple[Any, ...] | None) -> None:
+        self._service_local.cache_key = value
 
     @property
     def name(self) -> str:
@@ -161,114 +208,118 @@ class GoogleDriveTool(FunctionTool):
         ):
             return f"Error: {action_name} requires `local_path`."
 
-        try:
-            service = await asyncio.to_thread(self._get_service)
-        except ImportError as exc:
-            return (
-                "Error: Google Drive dependencies are not installed. "
-                'Install optional extras with `pip install "annolid[bot]"` '
-                "(or `pip install google-api-python-client google-auth-oauthlib`). "
-                f"Details: {exc}"
-            )
-        except FileNotFoundError as exc:
-            return f"Error: {exc}"
-        except PermissionError as exc:
-            return f"Error: Google Drive file permissions prevent access: {exc}"
-        except RuntimeError as exc:
-            return f"Error: {exc}"
-        except Exception as exc:
-            return f"Error: Failed to initialize Google Drive service: {exc}"
-
-        try:
-            if action_name == "list_files":
-                return await asyncio.to_thread(
-                    self._list_files,
-                    service,
-                    str(kwargs.get("query", "") or "").strip(),
-                    int(kwargs.get("max_results", 20) or 20),
-                )
-            if action_name == "get_file":
-                return await asyncio.to_thread(
-                    self._get_file,
-                    service,
-                    str(kwargs.get("file_id", "") or "").strip(),
-                    bool(kwargs.get("supports_all_drives", True)),
-                )
-            if action_name == "create_folder":
-                return await asyncio.to_thread(
-                    self._create_folder,
-                    service,
-                    str(kwargs.get("folder_name", "") or "").strip(),
-                    str(kwargs.get("parent_id", "") or "").strip(),
-                    bool(kwargs.get("supports_all_drives", True)),
-                )
-            if action_name == "delete_file":
-                return await asyncio.to_thread(
-                    self._delete_file,
-                    service,
-                    str(kwargs.get("file_id", "") or "").strip(),
-                    bool(kwargs.get("supports_all_drives", True)),
-                )
-            if action_name == "upload_file":
-                return await asyncio.to_thread(
-                    self._upload_file_action,
-                    service,
-                    local_path=str(kwargs.get("local_path", "") or "").strip(),
-                    remote_folder_id=str(
-                        kwargs.get("remote_folder_id", "") or ""
-                    ).strip(),
-                    remote_folder_path=str(
-                        kwargs.get("remote_folder_path", "") or ""
-                    ).strip(),
-                    supports_all_drives=bool(kwargs.get("supports_all_drives", True)),
-                    chunk_size_mb=int(kwargs.get("chunk_size_mb", 8) or 8),
-                    skip_if_exists=bool(kwargs.get("skip_if_exists", True)),
-                )
-            if action_name == "download_file":
-                return await asyncio.to_thread(
-                    self._download_file_action,
-                    service,
-                    file_id=str(kwargs.get("file_id", "") or "").strip(),
-                    local_path=str(kwargs.get("local_path", "") or "").strip(),
-                    supports_all_drives=bool(kwargs.get("supports_all_drives", True)),
-                    chunk_size_mb=int(kwargs.get("chunk_size_mb", 8) or 8),
-                )
-            if action_name in {"upload_saved_videos", "upload_realtime_videos"}:
-                default_dir = (
-                    "~/.annolid/realtime"
-                    if action_name == "upload_realtime_videos"
-                    else ""
-                )
-                return await asyncio.to_thread(
-                    self._upload_video_batch_action,
-                    service,
-                    action_name=action_name,
-                    source_dir=str(kwargs.get("source_dir", "") or default_dir).strip(),
-                    remote_folder_id=str(
-                        kwargs.get("remote_folder_id", "") or ""
-                    ).strip(),
-                    remote_folder_path=str(
-                        kwargs.get("remote_folder_path", "") or ""
-                    ).strip(),
-                    supports_all_drives=bool(kwargs.get("supports_all_drives", True)),
-                    chunk_size_mb=int(kwargs.get("chunk_size_mb", 8) or 8),
-                    max_files=int(kwargs.get("max_files", 100) or 100),
-                    modified_within_hours=int(
-                        kwargs.get("modified_within_hours", 72) or 72
-                    ),
-                    skip_if_exists=bool(kwargs.get("skip_if_exists", True)),
-                )
-        except Exception as exc:
-            message = str(exc or "")
-            if "insufficientpermissions" in message.lower() or "403" in message:
+        def _run_in_thread() -> str:
+            try:
+                service = self._get_service()
+            except ImportError as exc:
                 return (
-                    "Error: Google Drive returned 403 insufficient permissions. "
-                    "Re-authorize Google OAuth with drive scope by setting "
-                    "`tools.googleAuth.allowInteractiveAuth=true` and running a "
-                    "drive action from an interactive Annolid session."
+                    "Error: Google Drive dependencies are not installed. "
+                    'Install optional extras with `pip install "annolid[bot]"` '
+                    "(or `pip install google-api-python-client google-auth-oauthlib`). "
+                    f"Details: {exc}"
                 )
-            return f"Error: Google Drive request failed: {exc}"
-        return "Error: Unsupported action."
+            except FileNotFoundError as exc:
+                return f"Error: {exc}"
+            except PermissionError as exc:
+                return f"Error: Google Drive file permissions prevent access: {exc}"
+            except RuntimeError as exc:
+                return f"Error: {exc}"
+            except Exception as exc:
+                return f"Error: Failed to initialize Google Drive service: {exc}"
+
+            try:
+                if action_name == "list_files":
+                    return self._list_files(
+                        service,
+                        str(kwargs.get("query", "") or "").strip(),
+                        int(kwargs.get("max_results", 20) or 20),
+                    )
+                if action_name == "get_file":
+                    return self._get_file(
+                        service,
+                        str(kwargs.get("file_id", "") or "").strip(),
+                        bool(kwargs.get("supports_all_drives", True)),
+                    )
+                if action_name == "create_folder":
+                    return self._create_folder(
+                        service,
+                        str(kwargs.get("folder_name", "") or "").strip(),
+                        str(kwargs.get("parent_id", "") or "").strip(),
+                        bool(kwargs.get("supports_all_drives", True)),
+                    )
+                if action_name == "delete_file":
+                    return self._delete_file(
+                        service,
+                        str(kwargs.get("file_id", "") or "").strip(),
+                        bool(kwargs.get("supports_all_drives", True)),
+                    )
+                if action_name == "upload_file":
+                    return self._upload_file_action(
+                        service,
+                        local_path=str(kwargs.get("local_path", "") or "").strip(),
+                        remote_folder_id=str(
+                            kwargs.get("remote_folder_id", "") or ""
+                        ).strip(),
+                        remote_folder_path=str(
+                            kwargs.get("remote_folder_path", "") or ""
+                        ).strip(),
+                        supports_all_drives=bool(
+                            kwargs.get("supports_all_drives", True)
+                        ),
+                        chunk_size_mb=int(kwargs.get("chunk_size_mb", 8) or 8),
+                        skip_if_exists=bool(kwargs.get("skip_if_exists", True)),
+                    )
+                if action_name == "download_file":
+                    return self._download_file_action(
+                        service,
+                        file_id=str(kwargs.get("file_id", "") or "").strip(),
+                        local_path=str(kwargs.get("local_path", "") or "").strip(),
+                        supports_all_drives=bool(
+                            kwargs.get("supports_all_drives", True)
+                        ),
+                        chunk_size_mb=int(kwargs.get("chunk_size_mb", 8) or 8),
+                    )
+                if action_name in {"upload_saved_videos", "upload_realtime_videos"}:
+                    default_dir = (
+                        "~/.annolid/realtime"
+                        if action_name == "upload_realtime_videos"
+                        else ""
+                    )
+                    return self._upload_video_batch_action(
+                        service,
+                        action_name=action_name,
+                        source_dir=str(
+                            kwargs.get("source_dir", "") or default_dir
+                        ).strip(),
+                        remote_folder_id=str(
+                            kwargs.get("remote_folder_id", "") or ""
+                        ).strip(),
+                        remote_folder_path=str(
+                            kwargs.get("remote_folder_path", "") or ""
+                        ).strip(),
+                        supports_all_drives=bool(
+                            kwargs.get("supports_all_drives", True)
+                        ),
+                        chunk_size_mb=int(kwargs.get("chunk_size_mb", 8) or 8),
+                        max_files=int(kwargs.get("max_files", 100) or 100),
+                        modified_within_hours=int(
+                            kwargs.get("modified_within_hours", 72) or 72
+                        ),
+                        skip_if_exists=bool(kwargs.get("skip_if_exists", True)),
+                    )
+            except Exception as exc:
+                message = str(exc or "")
+                if "insufficientpermissions" in message.lower() or "403" in message:
+                    return (
+                        "Error: Google Drive returned 403 insufficient permissions. "
+                        "Re-authorize Google OAuth with drive scope by setting "
+                        "`tools.googleAuth.allowInteractiveAuth=true` and running a "
+                        "drive action from an interactive Annolid session."
+                    )
+                return f"Error: Google Drive request failed: {exc}"
+            return "Error: Unsupported action."
+
+        return await asyncio.to_thread(_run_in_thread)
 
     @classmethod
     def is_available(cls) -> bool:
@@ -310,51 +361,78 @@ class GoogleDriveTool(FunctionTool):
         token_path = self._resolve_token_path()
         credentials_path = self._resolve_credentials_path()
         return (
+            str(token_path),
             self._path_version(token_path),
+            str(credentials_path),
             self._path_version(credentials_path),
             self._allow_interactive_auth,
         )
 
     @staticmethod
-    def _path_version(path: Path) -> tuple[bool, int | None]:
+    def _path_version(path: Path) -> tuple[bool, int | None, int | None]:
         if not path.exists():
-            return (False, None)
+            return (False, None, None)
         try:
-            return (True, path.stat().st_mtime_ns)
+            st = path.stat()
+            return (True, st.st_mtime_ns, st.st_size)
         except OSError:
-            return (True, None)
+            return (True, None, None)
 
     def _get_service(self) -> Any:
+        if self._service is not None:
+            return self._service
         cache_key = self._service_files_key()
-        if self._service_cache is not None and self._service_cache_key == cache_key:
-            return self._service_cache
+        cached_service = getattr(self._service_local, "service", None)
+        cached_key = getattr(self._service_local, "cache_key", None)
+        if cached_service is not None and cached_key == cache_key:
+            return cached_service
 
         from googleapiclient.discovery import build
 
-        creds = GoogleOAuthHelper.get_credentials(
-            credentials_file=self._credentials_file,
-            token_file=self._token_file,
-            scopes=self._SCOPES,
-            allow_interactive_auth=self._allow_interactive_auth,
-            service_label="Google Drive",
-        )
-        self._service_cache = build(
-            "drive", "v3", credentials=creds, cache_discovery=False
-        )
-        self._service_cache_key = cache_key
-        return self._service_cache
+        with self._auth_lock:
+            creds = GoogleOAuthHelper.get_credentials(
+                credentials_file=self._credentials_file,
+                token_file=self._token_file,
+                scopes=self._SCOPES,
+                allow_interactive_auth=self._allow_interactive_auth,
+                service_label="Google Drive",
+            )
+            post_auth_key = self._service_files_key()
+        service = build("drive", "v3", credentials=creds, cache_discovery=False)
+        self._service_local.service = service
+        self._service_local.cache_key = post_auth_key
+        return service
 
-    def _resolve_local_path(self, raw_path: str) -> Path:
-        path = Path(str(raw_path or "").strip()).expanduser()
+    def _resolve_local_path(self, raw_path: str, *, for_write: bool = False) -> Path:
+        text = str(raw_path or "").strip()
+        if not text:
+            raise PermissionError("Local path must not be empty.")
+        path = Path(text).expanduser()
         resolved = path.resolve()
-        if self._allowed_local_roots:
+        if for_write:
+            roots = (
+                self._allowed_write_roots
+                if self._has_split_roots
+                else self._allowed_local_roots
+            )
+            if self._has_split_roots and not roots:
+                raise PermissionError(
+                    f"Local write path is outside allowed roots: {resolved}"
+                )
+        else:
+            roots = (
+                self._allowed_read_roots
+                if self._has_split_roots
+                else self._allowed_local_roots
+            )
+        if roots:
             allowed = any(
-                resolved == root or root in resolved.parents
-                for root in self._allowed_local_roots
+                resolved == root or root in resolved.parents for root in roots
             )
             if not allowed:
+                kind = "write path" if for_write else "path"
                 raise PermissionError(
-                    f"Local path is outside allowed roots: {resolved}"
+                    f"Local {kind} is outside allowed roots: {resolved}"
                 )
         return resolved
 
@@ -574,7 +652,7 @@ class GoogleDriveTool(FunctionTool):
         supports_all_drives: bool,
         chunk_size_mb: int,
     ) -> str:
-        dest_path = self._resolve_local_path(local_path)
+        dest_path = self._resolve_local_path(local_path, for_write=True)
         payload = self._download_file_resumable(
             service,
             file_id=file_id,
@@ -651,7 +729,7 @@ class GoogleDriveTool(FunctionTool):
         chunk_size_mb: int = 8,
     ) -> dict[str, Any]:
         service = self._get_service()
-        dest = self._resolve_local_path(str(local_path))
+        dest = self._resolve_local_path(str(local_path), for_write=True)
         return self._download_file_resumable(
             service,
             file_id=file_id,
@@ -713,7 +791,11 @@ class GoogleDriveTool(FunctionTool):
                 if path.suffix.lower() not in self._VIDEO_EXTENSIONS:
                     continue
                 try:
-                    stat = path.stat()
+                    resolved_path = self._resolve_local_path(str(path), for_write=False)
+                except PermissionError:
+                    continue
+                try:
+                    stat = resolved_path.stat()
                 except OSError:
                     continue
                 if stat.st_mtime < cutoff:
@@ -723,7 +805,7 @@ class GoogleDriveTool(FunctionTool):
                     continue
                 if (not realtime_only) and is_realtime:
                     continue
-                found.append(path)
+                found.append(resolved_path)
         found.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return found[: max(1, int(max_files))]
 

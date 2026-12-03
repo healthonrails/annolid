@@ -252,10 +252,14 @@ def _parse_loopback_antigravity_server() -> tuple[str, str]:
     host = (parsed.hostname or "").strip().lower()
     if parsed.scheme not in {"http", "https"} or host not in _LOOPBACK_HOSTS:
         return "", ""
-    if parsed.port is None:
+    try:
+        port = parsed.port
+    except ValueError:
+        return "", ""
+    if port is None:
         return "", ""
     formatted_host = f"[{host}]" if ":" in host else host
-    return f"{parsed.scheme}://{formatted_host}:{parsed.port}", csrf_token
+    return f"{parsed.scheme}://{formatted_host}:{port}", csrf_token
 
 
 def _override_for_agent(
@@ -442,8 +446,12 @@ def _delete_external_session_id(*, agent: str, session_id: str, workdir: str) ->
         if data.pop(_session_key(agent, session_id, workdir), None) is not None:
             try:
                 atomic_write_json(session_file, data, mode=0o600)
-            except Exception:
-                pass
+            except (OSError, TypeError, ValueError):
+                logger.debug(
+                    "Failed to persist external agent session deletion to %s",
+                    session_file,
+                    exc_info=True,
+                )
 
 
 def _compose_delegated_prompt(
@@ -806,12 +814,10 @@ def _build_cli_command(
             "{sandbox}": sandbox,
             "{session_id}": remote_session_id,
         }
+        template_re = re.compile("|".join(re.escape(k) for k in subs))
         cmd = [executable]
         for tok in args_template:
-            replaced = tok
-            for k, v in subs.items():
-                replaced = replaced.replace(k, v)
-            cmd.append(replaced)
+            cmd.append(template_re.sub(lambda match: subs[match.group(0)], tok))
         cmd.extend(extra_args)
         return cmd, ""
 
@@ -1075,7 +1081,7 @@ def run_external_agent_turn(
             history=history,
             has_remote_session=False,
         )
-        cmd_fresh, stdin_fresh = _build_cli_command(
+        cmd, stdin_text = _build_cli_command(
             agent=agent,
             executable=executable,
             prompt=composed_fresh,
@@ -1087,11 +1093,11 @@ def run_external_agent_turn(
             override=override,
         )
         completed = _run_subprocess_argv(
-            cmd_fresh,
+            cmd,
             workdir=resolved_workdir,
             timeout_seconds=timeout_seconds,
             cancel_event=cancel_event,
-            stdin_text=stdin_fresh,
+            stdin_text=stdin_text,
             env_extra=env_extra,
         )
 

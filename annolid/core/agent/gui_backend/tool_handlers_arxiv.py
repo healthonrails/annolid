@@ -77,8 +77,12 @@ def _parse_retry_after_seconds(raw_value: object) -> float:
         return 0.0
     try:
         return max(0.0, float(int(text)))
-    except Exception:
-        pass
+    except (ValueError, TypeError):
+        _LOGGER.debug(
+            "Retry-After header %r is not an integer; trying HTTP-date parsing",
+            text,
+            exc_info=True,
+        )
     try:
         from email.utils import parsedate_to_datetime
     except Exception:

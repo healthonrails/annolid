@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import platform
 import re
@@ -20,6 +21,8 @@ try:  # pragma: no cover - optional dependency
     import yaml  # type: ignore
 except Exception:  # pragma: no cover
     yaml = None
+
+logger = logging.getLogger(__name__)
 
 BUILTIN_SKILLS_DIR = Path(__file__).parent / "skills"
 _DEFAULT_MANAGED_SKILLS_DIR = Path.home() / ".annolid" / "skills"
@@ -922,12 +925,20 @@ class AgentSkillsLoader:
             return {}
         raw = match.group(1)
         if yaml is not None:
+            yaml_errors = (
+                (yaml.YAMLError, ValueError, TypeError, AttributeError)
+                if hasattr(yaml, "YAMLError")
+                else (ValueError, TypeError, AttributeError)
+            )
             try:
                 parsed = yaml.safe_load(raw) or {}
                 if isinstance(parsed, dict):
                     return dict(parsed)
-            except Exception:
-                pass
+            except yaml_errors:
+                logger.debug(
+                    "Failed parsing skill frontmatter with YAML; falling back to line parser",
+                    exc_info=True,
+                )
         meta: Dict[str, str] = {}
         for line in raw.split("\n"):
             if ":" not in line:

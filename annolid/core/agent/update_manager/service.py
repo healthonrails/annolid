@@ -5,16 +5,17 @@ import hmac
 import os
 import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import unquote, urlparse
-from urllib.request import urlopen
+from urllib.request import url2pathname, urlopen
 
 from annolid.core.agent.observability import emit_governance_event
+from annolid.utils.safe_http import safe_urlopen
 
 from .auto_update import AutoUpdatePolicy
-from .manager import SignedUpdateManager, SignedUpdatePlan
+from .manager import SignedUpdateManager, SignedUpdatePlan, _build_apply_commands
 
 
 @dataclass(frozen=True)
@@ -40,11 +41,13 @@ class UpdateManagerService:
         project: str = "annolid",
         manager: Optional[SignedUpdateManager] = None,
         stage_dir: Optional[Path] = None,
+        allow_file_urls: Optional[bool] = None,
     ) -> None:
         self.project = str(project or "annolid").strip() or "annolid"
         self.manager = manager or SignedUpdateManager(project=self.project)
         default_stage = Path.home() / ".annolid" / "updates" / "stage"
         self.stage_dir = Path(stage_dir or default_stage).expanduser().resolve()
+        self.allow_file_urls = allow_file_urls
 
     def check(
         self,
@@ -91,12 +94,28 @@ class UpdateManagerService:
             return "update.artifact"
         return safe
 
+    @staticmethod
+    def _is_remote_manifest_source(source: str) -> bool:
+        raw = str(source or "").strip()
+        if not raw:
+            return False
+        parsed = urlparse(raw)
+        scheme = parsed.scheme.lower()
+        if scheme not in {"http", "https"}:
+            return False
+        host = str(parsed.hostname or "").strip().lower().rstrip(".")
+        # RFC 2606 reserved `.invalid` hosts are non-routable local test fixtures.
+        if host == "invalid" or host.endswith(".invalid"):
+            return False
+        return True
+
     def download_and_verify_artifact(
         self,
         plan: SignedUpdatePlan,
         *,
         timeout_s: float = 20.0,
         execute: bool = False,
+        allow_file_urls: Optional[bool] = None,
     ) -> Dict[str, Any]:
         fallback_name = f"{plan.project}-{plan.manifest.version}.artifact"
         artifact_name = self._safe_artifact_filename(
@@ -122,10 +141,32 @@ class UpdateManagerService:
             self.stage_dir.mkdir(parents=True, exist_ok=True)
             url = str(plan.manifest.artifact_url or "").strip()
             parsed_url = urlparse(url)
-            if parsed_url.scheme.lower() not in {"https", "file"}:
+            scheme = parsed_url.scheme.lower()
+            if scheme not in {"https", "file"}:
                 raise ValueError(
                     f"Refusing update artifact URL with unsupported scheme: {url!r}"
                 )
+            effective_allow_file = (
+                allow_file_urls if allow_file_urls is not None else self.allow_file_urls
+            )
+            if scheme == "file":
+                if effective_allow_file is False or (
+                    effective_allow_file is None
+                    and self._is_remote_manifest_source(plan.manifest.source)
+                ):
+                    raise ValueError(
+                        "Refusing file:// artifact URL from remote update manifest."
+                    )
+                netloc = str(parsed_url.netloc or "").strip().lower()
+                if netloc not in {"", "localhost"}:
+                    raise ValueError(
+                        f"Refusing non-local file:// update artifact URL: {url!r}"
+                    )
+                local_src = Path(url2pathname(unquote(parsed_url.path or "")))
+                if not local_src.is_file():
+                    raise FileNotFoundError(
+                        f"Local update artifact not found: {local_src}"
+                    )
             max_artifact_bytes = 512 * 1024 * 1024
             fd, tmp_name = tempfile.mkstemp(
                 prefix=f".{artifact_name}.",
@@ -137,7 +178,18 @@ class UpdateManagerService:
             total = 0
             try:
                 with os.fdopen(fd, "wb") as out_fh:
-                    with urlopen(url, timeout=max(1.0, float(timeout_s))) as resp:  # noqa: S310
+                    if scheme == "file":
+                        stream_cm: Any = local_src.open("rb")
+                    else:
+                        stream_cm = safe_urlopen(
+                            url,
+                            timeout=max(1.0, float(timeout_s)),
+                            allowed_schemes=("https",),
+                            allow_private=False,
+                            allow_loopback=False,
+                            urlopen_func=urlopen,
+                        )
+                    with stream_cm as resp:
                         while True:
                             chunk = resp.read(1024 * 1024)
                             if not chunk:
@@ -225,6 +277,7 @@ class UpdateManagerService:
         should_stage_artifact = (not execute) or (
             plan.update_available and plan.install_mode == "package"
         )
+        effective_plan = plan
         if should_stage_artifact:
             artifact_step = self.download_and_verify_artifact(plan, execute=execute)
             transaction["steps"].append(artifact_step)
@@ -234,6 +287,18 @@ class UpdateManagerService:
                     artifact_step.get("reason") or "artifact_download_failed"
                 )
                 return transaction
+            if execute and plan.install_mode == "package":
+                staged_raw = str(artifact_step.get("path") or "").strip()
+                staged_path = Path(staged_raw) if staged_raw else None
+                if staged_path is not None and staged_path.is_file():
+                    effective_plan = dataclass_replace(
+                        plan,
+                        commands=_build_apply_commands(
+                            install_mode="package",
+                            channel=plan.channel,
+                            project=str(staged_path),
+                        ),
+                    )
 
         run_kwargs: Dict[str, Any] = {
             "execute": execute,
@@ -245,7 +310,7 @@ class UpdateManagerService:
             run_kwargs["cancel_event"] = cancel_event
         if force_source_sync:
             run_kwargs["force_source_sync"] = True
-        run_payload = self.manager.run(plan, **run_kwargs)
+        run_payload = self.manager.run(effective_plan, **run_kwargs)
         pipeline = run_payload.get("pipeline")
         if isinstance(pipeline, list):
             transaction["steps"].extend(list(pipeline))

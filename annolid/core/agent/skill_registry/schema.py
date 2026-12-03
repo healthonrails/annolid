@@ -3,11 +3,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -101,8 +104,11 @@ class SkillLoadConfig:
                                 poll_seconds = max(0.0, float(cfg_poll))
                             except (TypeError, ValueError):
                                 pass
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, RuntimeError, AttributeError):
+            logger.debug(
+                "Failed loading skill load configuration from config file",
+                exc_info=True,
+            )
 
         if env_watch is not None:
             watch = bool(env_watch)

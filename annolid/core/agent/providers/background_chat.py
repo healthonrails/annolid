@@ -5,6 +5,7 @@ import base64
 import contextlib
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import importlib
+import inspect
 import mimetypes
 import os
 import shutil
@@ -65,22 +66,31 @@ async def _await_provider_close(provider: Any) -> None:
         )
 
 
-def dependency_error_for_kind(kind: str) -> Optional[str]:
+def _has_module(module_name: str) -> bool:
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return False
+
+
+def dependency_error_for_kind(
+    kind: str, *, reasoning_effort: Optional[str] = None
+) -> Optional[str]:
     if kind == "openai_compat":
-        if importlib.util.find_spec("openai") is None:
+        if not _has_module("openai"):
             return (
                 "OpenAI-compatible provider requires the `openai` package. "
                 "Install it in your Annolid environment, for example: "
                 "`.venv/bin/pip install openai`."
             )
     if kind == "openai_codex":
-        if importlib.util.find_spec("oauth_cli_kit") is None:
+        if not _has_module("oauth_cli_kit"):
             return (
                 "OpenAI Codex provider requires `oauth_cli_kit`. "
                 "Install it in your Annolid environment, for example: "
                 "`.venv/bin/pip install oauth-cli-kit`."
             )
-        if importlib.util.find_spec("httpx") is None:
+        if not _has_module("httpx"):
             return (
                 "OpenAI Codex provider requires `httpx`. "
                 "Install it in your Annolid environment, for example: "
@@ -100,18 +110,31 @@ def dependency_error_for_kind(kind: str) -> Optional[str]:
                 "and sign in once with `agy`."
             )
     if kind == "anthropic":
-        if importlib.util.find_spec("anthropic") is None:
+        if not _has_module("anthropic"):
             return (
                 "Anthropic provider requires the `anthropic` package. "
                 "Install it in your Annolid environment, for example: "
                 "`.venv/bin/pip install anthropic`."
             )
     if kind == "gemini":
-        if importlib.util.find_spec("google.generativeai") is None:
+        if normalize_reasoning_effort(reasoning_effort):
+            if not _has_module("openai"):
+                return (
+                    "Gemini provider with reasoning_effort requires the `openai` package "
+                    "(OpenAI-compatible endpoint). Install it in your Annolid environment, "
+                    "for example: `.venv/bin/pip install openai`."
+                )
+            return None
+        if (
+            not _has_module("openai")
+            and not _has_module("google.genai")
+            and not _has_module("google.generativeai")
+        ):
             return (
-                "Gemini provider requires `google-generativeai`. "
+                "Gemini provider requires `openai` (OpenAI-compatible endpoint) "
+                "or `google-genai` / `google-generativeai`. "
                 "Install it in your Annolid environment, for example: "
-                "`.venv/bin/pip install google-generativeai`."
+                "`.venv/bin/pip install openai`."
             )
     return None
 
@@ -692,10 +715,59 @@ def run_gemini_chat(
         return user_prompt, text
 
     genai.configure(api_key=api_key)
-    gm = genai.GenerativeModel(model_name)
+
+    def _extract_message_text(content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts_text: List[str] = []
+            for item in content:
+                if isinstance(item, str):
+                    parts_text.append(item)
+                elif isinstance(item, dict):
+                    txt = item.get("text")
+                    if txt:
+                        parts_text.append(str(txt))
+            return "\n".join(parts_text)
+        return str(content or "")
+
+    history_rows = (
+        [dict(msg) for msg in load_history_messages()]
+        if callable(load_history_messages)
+        else []
+    )
+    system_instructions: List[str] = []
+    history_contents: List[Dict[str, Any]] = []
+    for row in history_rows:
+        role = str(row.get("role") or "").strip().lower()
+        msg_text = _extract_message_text(row.get("content")).strip()
+        if not msg_text:
+            continue
+        if role == "system":
+            system_instructions.append(msg_text)
+        elif role in {"assistant", "model"}:
+            history_contents.append({"role": "model", "parts": [msg_text]})
+        else:
+            history_contents.append({"role": "user", "parts": [msg_text]})
+
+    system_text = "\n\n".join(system_instructions).strip()
+    system_applied = False
+    if system_text:
+        try:
+            gm = genai.GenerativeModel(model_name, system_instruction=system_text)
+            system_applied = True
+        except TypeError:
+            gm = genai.GenerativeModel(model_name)
+    else:
+        gm = genai.GenerativeModel(model_name)
 
     user_prompt = str(prompt or "")
-    content_input: Any = user_prompt
+    effective_prompt = (
+        f"System instructions:\n{system_text}\n\n{user_prompt}"
+        if (system_text and not system_applied)
+        else user_prompt
+    )
+    user_parts: List[Any] = [effective_prompt]
     path = str(image_path or "").strip()
     if path and os.path.exists(path):
         mime, _ = mimetypes.guess_type(path)
@@ -708,15 +780,65 @@ def run_gemini_chat(
                 raise ValueError(
                     f"Image attachment exceeds the {limit_mib} MiB model-call limit."
                 )
-            content_input = [user_prompt, {"mime_type": mime, "data": raw}]
+            user_parts.append({"mime_type": mime, "data": raw})
         else:
             user_prompt += (
                 f"\n\n[Note: Image context available at {path}. "
                 "Use this visual context in your response.]"
             )
-            content_input = user_prompt
+            effective_prompt = (
+                f"System instructions:\n{system_text}\n\n{user_prompt}"
+                if (system_text and not system_applied)
+                else user_prompt
+            )
+            user_parts = [effective_prompt]
 
-    result = gm.generate_content(content_input)
+    if history_contents:
+        content_input: Any = [
+            *history_contents,
+            {"role": "user", "parts": user_parts},
+        ]
+    elif len(user_parts) == 1:
+        content_input = user_parts[0]
+    else:
+        content_input = user_parts
+
+    generate_kwargs: Dict[str, Any] = {}
+    if max_tokens and int(max_tokens) > 0:
+        generate_kwargs["generation_config"] = {"max_output_tokens": int(max_tokens)}
+    effective_timeout = (
+        float(timeout_s) if (timeout_s is not None and float(timeout_s) > 0) else None
+    )
+    if effective_timeout is not None:
+        generate_kwargs["request_options"] = {"timeout": effective_timeout}
+
+    call_kwargs = dict(generate_kwargs)
+    try:
+        sig = inspect.signature(gm.generate_content)
+        accepts_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if not accepts_var_kw:
+            call_kwargs = {
+                k: v for k, v in generate_kwargs.items() if k in sig.parameters
+            }
+    except (TypeError, ValueError):
+        pass
+
+    if effective_timeout is not None:
+        executor = ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(gm.generate_content, content_input, **call_kwargs)
+        try:
+            result = future.result(timeout=effective_timeout)
+        except FutureTimeoutError as exc:
+            raise TimeoutError(
+                f"Provider request timed out after {effective_timeout:.0f}s for {provider_key}:{model_name}."
+            ) from exc
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+    else:
+        result = gm.generate_content(content_input, **call_kwargs)
+
     text = str(getattr(result, "text", "") or "")
     return user_prompt, text
 
@@ -803,13 +925,18 @@ def recover_with_plain_ollama_reply(
             else:
                 os.environ.pop("OLLAMA_HOST", None)
 
+    def _run_with_timeout(nudge: bool, timeout_s: float) -> str:
+        executor = ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(_run_stream_once, nudge)
+        try:
+            return future.result(timeout=timeout_s)
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
     try:
         first_timeout = max(2.0, float(first_timeout_s))
         nudge_timeout = max(2.0, float(nudge_timeout_s))
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            text_stream = executor.submit(_run_stream_once, False).result(
-                timeout=first_timeout
-            )
+        text_stream = _run_with_timeout(False, first_timeout)
         logger.info(
             "annolid-bot plain ollama stream recovery model=%s content_chars=%d",
             model,
@@ -817,10 +944,7 @@ def recover_with_plain_ollama_reply(
         )
         if text_stream:
             return text_stream
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            text_stream_nudge = executor.submit(_run_stream_once, True).result(
-                timeout=nudge_timeout
-            )
+        text_stream_nudge = _run_with_timeout(True, nudge_timeout)
         logger.info(
             "annolid-bot plain ollama stream-nudge recovery model=%s content_chars=%d",
             model,

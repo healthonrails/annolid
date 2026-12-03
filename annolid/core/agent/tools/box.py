@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from typing import Any, Sequence
 
+from annolid.utils.atomic_io import atomic_write_bytes
 from annolid.utils.box import BoxApiClient, BoxApiError, BoxOAuthTokens
 
 from .common import _resolve_read_path, _resolve_write_path
@@ -141,7 +142,7 @@ class BoxTool(FunctionTool):
             )
 
         try:
-            self._client.ensure_access_token()
+            await asyncio.to_thread(self._client.ensure_access_token)
         except (BoxApiError, ValueError) as exc:
             return self._error(
                 str(exc),
@@ -349,7 +350,7 @@ class BoxTool(FunctionTool):
 
         binary_payload = self._client.download_file_content(file_id=file_id)
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_bytes(binary_payload)
+        atomic_write_bytes(target_path, binary_payload)
 
         return self._ok(
             action="download_file",
@@ -391,11 +392,20 @@ class BoxTool(FunctionTool):
                         "A file with the same name already exists in the target folder.",
                         conflict=conflict_payload,
                     )
-                existing_id = (
-                    conflict_payload.get("context_info", {})
-                    .get("conflicts", {})
-                    .get("id")
+                context_info = conflict_payload.get("context_info")
+                conflicts = (
+                    context_info.get("conflicts")
+                    if isinstance(context_info, dict)
+                    else None
                 )
+                existing_id = None
+                if isinstance(conflicts, dict):
+                    existing_id = conflicts.get("id")
+                elif isinstance(conflicts, list):
+                    for item in conflicts:
+                        if isinstance(item, dict) and item.get("id"):
+                            existing_id = item.get("id")
+                            break
                 if not existing_id:
                     return self._error(
                         "Box reported a conflict but no existing file id was provided.",

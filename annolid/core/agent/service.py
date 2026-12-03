@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -12,6 +13,8 @@ from annolid.core.output.validate import validate_agent_record
 from annolid.core.agent.tools.artifacts import FileArtifactStore, content_hash
 from annolid.utils.annotation_store import AnnotationStore
 from annolid.utils.annotation_store import AnnotationStoreError, load_labelme_json
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -206,8 +209,8 @@ def run_agent_to_results(
     if stopped:
         try:
             iterator.close()
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, OSError, ValueError):
+            logger.debug("Failed closing stopped agent frame iterator", exc_info=True)
 
     if not stopped:
         cache_store.write_meta(

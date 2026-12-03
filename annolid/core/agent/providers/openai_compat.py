@@ -20,6 +20,12 @@ from .call_runtime import (
     sanitize_tool_schemas,
 )
 from .model_capabilities import is_known_text_only_model
+from .openai_stream_utils import (
+    apply_reasoning_effort,
+    consume_openai_chat_stream,
+    extract_openai_usage,
+    get_attr_or_key,
+)
 from .registry import find_by_model, find_by_name, find_gateway
 
 
@@ -274,9 +280,7 @@ class OpenAICompatProvider(LLMProvider):
 
     @staticmethod
     def _get_value(obj: Any, key: str, default: Any = None) -> Any:
-        if isinstance(obj, dict):
-            return obj.get(key, default)
-        return getattr(obj, key, default)
+        return get_attr_or_key(obj, key, default)
 
     async def _close_client(self, client: Any) -> None:
         close_fn = getattr(client, "aclose", None)
@@ -329,12 +333,11 @@ class OpenAICompatProvider(LLMProvider):
             }
             if temperature is not None:
                 payload["temperature"] = float(temperature)
-            if self._resolved.reasoning_effort and self._resolved.provider not in {
-                "ollama",
-                "vllm",
-                "lmstudio",
-            }:
-                payload["reasoning_effort"] = self._resolved.reasoning_effort
+            apply_reasoning_effort(
+                payload,
+                reasoning_effort=self._resolved.reasoning_effort,
+                provider_name=self._resolved.provider,
+            )
             if timeout_seconds is not None:
                 payload["timeout"] = float(timeout_seconds)
 
@@ -424,115 +427,8 @@ class OpenAICompatProvider(LLMProvider):
 
         stream_payload = dict(payload)
         stream_payload["stream"] = True
-        response_content: List[str] = []
-        reasoning_chunks: List[str] = []
-        streamed_tool_calls: Dict[int, Dict[str, Any]] = {}
-        finish_reason = "stop"
-        usage: Dict[str, int] = {}
-
         stream = await client.chat.completions.create(**stream_payload)
-        async for chunk in stream:
-            choices = self._get_value(chunk, "choices", None)
-            if not choices:
-                chunk_usage = self._get_value(chunk, "usage", None)
-                if chunk_usage:
-                    usage = {
-                        "prompt_tokens": int(
-                            self._get_value(chunk_usage, "prompt_tokens", 0) or 0
-                        ),
-                        "completion_tokens": int(
-                            self._get_value(chunk_usage, "completion_tokens", 0) or 0
-                        ),
-                        "total_tokens": int(
-                            self._get_value(chunk_usage, "total_tokens", 0) or 0
-                        ),
-                    }
-                continue
-
-            delta = self._get_value(choices[0], "delta", None)
-            content = str(self._get_value(delta, "content", "") or "")
-            # reasoning_content is sometimes in the delta for O1/O3 or deepseek
-            reasoning = self._get_value(delta, "reasoning_content", None)
-
-            if reasoning and on_token is not None:
-                on_token(f"<think>{reasoning}</think>")
-                reasoning_chunks.append(str(reasoning))
-
-            if content:
-                if on_token is not None:
-                    on_token(content)
-                response_content.append(content)
-
-            delta_tool_calls = self._get_value(delta, "tool_calls", None)
-            if isinstance(delta_tool_calls, (list, tuple)):
-                for fallback_idx, tc_delta in enumerate(delta_tool_calls):
-                    raw_idx = self._get_value(tc_delta, "index", None)
-                    slot = (
-                        int(raw_idx)
-                        if isinstance(raw_idx, int) and not isinstance(raw_idx, bool)
-                        else fallback_idx
-                    )
-                    entry = streamed_tool_calls.setdefault(
-                        slot,
-                        {"id": "", "name": "", "arguments": []},
-                    )
-                    tc_id = str(self._get_value(tc_delta, "id", "") or "").strip()
-                    if tc_id:
-                        entry["id"] = tc_id
-                    fn_delta = self._get_value(tc_delta, "function", None)
-                    if fn_delta is not None:
-                        fn_name = str(
-                            self._get_value(fn_delta, "name", "") or ""
-                        ).strip()
-                        if fn_name:
-                            entry["name"] = fn_name
-                        fn_args = self._get_value(fn_delta, "arguments", None)
-                        if isinstance(fn_args, str) and fn_args:
-                            entry["arguments"].append(fn_args)
-
-            chunk_finish = self._get_value(choices[0], "finish_reason", None)
-            if chunk_finish:
-                finish_reason = str(chunk_finish)
-
-        from ..tool_call_utils import normalize_tool_arguments
-
-        parsed_tool_calls: List[ToolCallRequest] = []
-        for idx, slot in enumerate(sorted(streamed_tool_calls)):
-            entry = streamed_tool_calls[slot]
-            name = str(entry.get("name") or "").strip()
-            if not name:
-                continue
-            raw_args_str = "".join(entry.get("arguments") or [])
-            parsed_tool_calls.append(
-                ToolCallRequest(
-                    id=str(entry.get("id") or f"call_{idx}"),
-                    name=name,
-                    arguments=normalize_tool_arguments(raw_args_str),
-                )
-            )
-
-        content = "".join(response_content)
-        reasoning_content = "".join(reasoning_chunks) if reasoning_chunks else None
-        if (
-            not content
-            and not parsed_tool_calls
-            and not reasoning_content
-            and finish_reason == "stop"
-        ):
-            return LLMResponse(
-                content="Model provider returned an empty streamed response.",
-                finish_reason="error",
-                usage=usage,
-                error_kind="empty",
-                error_should_retry=True,
-            )
-        return LLMResponse(
-            content=content,
-            tool_calls=parsed_tool_calls,
-            finish_reason=finish_reason,
-            usage=usage,
-            reasoning_content=reasoning_content,
-        )
+        return await consume_openai_chat_stream(stream, on_token=on_token)
 
     async def close(self) -> None:
         client = self._client
@@ -594,18 +490,7 @@ class OpenAICompatProvider(LLMProvider):
                         )
                     )
 
-        usage: Dict[str, int] = {}
-        usage_obj = self._get_value(completion, "usage", None)
-        if usage_obj is not None:
-            usage = {
-                "prompt_tokens": int(
-                    self._get_value(usage_obj, "prompt_tokens", 0) or 0
-                ),
-                "completion_tokens": int(
-                    self._get_value(usage_obj, "completion_tokens", 0) or 0
-                ),
-                "total_tokens": int(self._get_value(usage_obj, "total_tokens", 0) or 0),
-            }
+        usage = extract_openai_usage(self._get_value(completion, "usage", None))
 
         content = self._get_value(message, "content", "")
         if content is None:

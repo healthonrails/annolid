@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import platform
 import re
@@ -13,6 +14,8 @@ from typing import Any, Callable, Optional
 
 from annolid.core.agent.tools.google_auth import GoogleOAuthHelper
 from annolid.core.agent.tools.google_drive import GoogleDriveTool
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_GOOGLE_CREDENTIALS_FILE = "~/.annolid/agent/google_oauth_credentials.json"
 DEFAULT_GOOGLE_TOKEN_FILE = "~/.annolid/agent/google_oauth_token.json"
@@ -50,8 +53,11 @@ def _load_configured_google_auth_paths() -> tuple[str, str, bool]:
             ).strip()
             allow = bool(getattr(gauth, "allow_interactive_auth", False))
             return creds, token, allow
-    except Exception:
-        pass
+    except (ImportError, OSError, ValueError, TypeError, AttributeError, RuntimeError):
+        logger.debug(
+            "Failed reading configured Google auth paths from agent config",
+            exc_info=True,
+        )
     return DEFAULT_GOOGLE_CREDENTIALS_FILE, DEFAULT_GOOGLE_TOKEN_FILE, False
 
 
@@ -100,20 +106,28 @@ class ColabAuthManager:
                 data = json.loads(self._prefs_file.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
                     return data
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError):
+            logger.debug(
+                "Failed reading Colab auth prefs from %s",
+                self._prefs_file,
+                exc_info=True,
+            )
         return {}
 
     def _save_auth_prefs(self, updates: dict[str, Any]) -> None:
         try:
+            from annolid.utils.atomic_io import atomic_write_json
+
             data = self._read_auth_prefs()
             data.update(updates)
             self._prefs_file.parent.mkdir(parents=True, exist_ok=True)
-            self._prefs_file.write_text(
-                json.dumps(data, indent=2) + "\n", encoding="utf-8"
+            atomic_write_json(self._prefs_file, data, indent=2, mode=0o600)
+        except (ImportError, OSError, ValueError, TypeError):
+            logger.debug(
+                "Failed saving Colab auth prefs to %s",
+                self._prefs_file,
+                exc_info=True,
             )
-        except Exception:
-            pass
 
     def resolve_colab_cli_auth_mode(self) -> str:
         """Resolve which `--auth` mode (`oauth2` or `adc`) to pass to `colab`."""
@@ -347,11 +361,7 @@ class ColabAuthManager:
                     backend="cli",
                     auth_status=self.get_auth_status(),
                 )
-            cli_mode = (
-                self.colab_cli_auth_mode
-                if self.colab_cli_auth_mode in {"oauth2", "adc"}
-                else "oauth2"
-            )
+            cli_mode = self.resolve_colab_cli_auth_mode()
             cmd = [cli_path, f"--auth={cli_mode}", "sessions"]
             if log_callback is not None:
                 log_callback(
@@ -389,8 +399,17 @@ class ColabAuthManager:
                                         "Opened the current Google sign-in URL in your browser. "
                                         "Approve access in THAT tab and paste the displayed code."
                                     )
-                            except Exception:
-                                pass
+                            except (
+                                webbrowser.Error,
+                                OSError,
+                                RuntimeError,
+                                ValueError,
+                                TypeError,
+                            ):
+                                logger.debug(
+                                    "Failed opening Google sign-in URL in browser",
+                                    exc_info=True,
+                                )
                     if not code_submitted and "authorization code" in stripped.lower():
                         if auth_code_callback is not None and proc.stdin is not None:
                             code_submitted = True
@@ -618,8 +637,16 @@ class ColabAuthManager:
                                             info["active_assignments"] = int(raw_n)
                                         except ValueError:
                                             pass
-                        except Exception:
-                            pass
+                        except (
+                            subprocess.SubprocessError,
+                            OSError,
+                            ValueError,
+                            TypeError,
+                        ):
+                            logger.debug(
+                                "Failed querying Colab CLI compute usage",
+                                exc_info=True,
+                            )
                         return info
             except Exception as exc:
                 info["detail"] = f"Could not query Colab CLI account ({exc})"
@@ -673,8 +700,11 @@ class ColabAuthManager:
                     )
                     if "DELETED" in (proc.stdout or ""):
                         cleared_cli_keyring = True
-                except Exception:
-                    pass
+                except (subprocess.SubprocessError, OSError, ValueError):
+                    logger.debug(
+                        "Failed clearing Colab CLI keyring token",
+                        exc_info=True,
+                    )
             legacy_tok = Path.home() / ".config" / "colab-cli" / "token.json"
             try:
                 if legacy_tok.is_file():

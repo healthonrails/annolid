@@ -128,6 +128,7 @@ class CronService:
         self._store: Optional[CronStore] = None
         self._running = False
         self._timer_task: Optional[asyncio.Task[Any]] = None
+        self._exec_task: Optional[asyncio.Task[Any]] = None
         self._logger = logger or logging.getLogger("annolid.agent.cron")
         self._persistence_error: Optional[str] = None
         self._last_store_mtime: float = 0.0
@@ -258,6 +259,18 @@ class CronService:
             if not job.enabled:
                 job.state.next_run_at_ms = None
                 continue
+            if job.schedule.kind == "at":
+                if job.state.last_run_at_ms is None:
+                    target_ms = job.state.next_run_at_ms or job.schedule.at_ms
+                    if target_ms is not None:
+                        job.state.next_run_at_ms = int(target_ms)
+                        continue
+                elif (
+                    job.state.last_status == "error"
+                    and job.state.next_run_at_ms is not None
+                ):
+                    job.state.next_run_at_ms = int(job.state.next_run_at_ms)
+                    continue
             job.state.next_run_at_ms = compute_next_run(job.schedule, now)
 
     def _next_wake_ms(self) -> Optional[int]:
@@ -294,7 +307,7 @@ class CronService:
         )
 
     def _arm_timer(self) -> None:
-        current_task: Optional[asyncio.Task[None]] = None
+        current_task: Optional[asyncio.Task[Any]] = None
         try:
             current_task = asyncio.current_task()
         except RuntimeError:
@@ -309,10 +322,24 @@ class CronService:
 
         async def _tick() -> None:
             await asyncio.sleep(delay)
-            if self._running:
-                await self.on_timer()
+            if not self._running:
+                return
+            if self._exec_task is not None and not self._exec_task.done():
+                return
+            self._exec_task = asyncio.create_task(self._run_timer_cycle())
 
         self._timer_task = asyncio.create_task(_tick())
+
+    async def _run_timer_cycle(self) -> None:
+        try:
+            await self.on_timer()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._logger.error("Cron timer cycle failed: %s", exc)
+        finally:
+            if self._exec_task is asyncio.current_task():
+                self._exec_task = None
 
     async def start(self) -> None:
         if self._running:
@@ -327,6 +354,9 @@ class CronService:
         if self._timer_task is not None:
             self._timer_task.cancel()
             self._timer_task = None
+        if self._exec_task is not None:
+            self._exec_task.cancel()
+            self._exec_task = None
 
     async def on_timer(self) -> None:
         self._refresh_from_disk_if_modified()

@@ -157,8 +157,12 @@ def _inline_external_initializers(onnx_path: str) -> str:
             and inline_path.stat().st_mtime_ns >= p.stat().st_mtime_ns
         ):
             return str(inline_path)
-    except Exception:
-        pass
+    except OSError:
+        logger.debug(
+            "Unable to stat cached inline ONNX model %s; regenerating if needed",
+            inline_path,
+            exc_info=True,
+        )
 
     # Detect common external-data sidecar names
     sidecars = [
@@ -197,11 +201,27 @@ def _download_model(name: str, dtype: str) -> str:
     filename = _resolve_filename(name, dtype)
     graph = hf_hub_download(MODEL_ID, subfolder="onnx", filename=filename)
 
+    sidecar_errors: tuple[type[BaseException], ...] = (
+        OSError,
+        ValueError,
+        RuntimeError,
+    )
+    try:
+        from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
+
+        sidecar_errors = (*sidecar_errors, EntryNotFoundError, HfHubHTTPError)
+    except ImportError:
+        pass
+
     # Try to fetch external data sidecar (if present)
     try:
         hf_hub_download(MODEL_ID, subfolder="onnx", filename=f"{filename}_data")
-    except Exception:
-        pass
+    except sidecar_errors:
+        logger.debug(
+            "Optional external ONNX data sidecar %s_data not downloaded",
+            filename,
+            exc_info=True,
+        )
 
     # rewrite to single-file ONNX if external data exists
     graph = _inline_external_initializers(graph)

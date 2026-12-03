@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from annolid.utils.atomic_io import atomic_write_json
+
+logger = logging.getLogger(__name__)
 
 _MAX_HISTORY_ENTRIES = 25
 
@@ -74,8 +77,8 @@ def record_update_history(
         existing.append(entry)
         existing = existing[-_MAX_HISTORY_ENTRIES:]
         atomic_write_json(path, {"schema_version": 1, "entries": existing})
-    except Exception:
-        pass
+    except (OSError, RuntimeError, TypeError, ValueError):
+        logger.debug("Failed to record update history entry", exc_info=True)
     return entry
 
 
@@ -112,5 +115,5 @@ def save_auto_update_state(
     try:
         path = get_auto_update_state_path(base_dir)
         atomic_write_json(path, dict(state))
-    except Exception:
-        pass
+    except (OSError, RuntimeError, TypeError, ValueError):
+        logger.debug("Failed to save auto-update state", exc_info=True)

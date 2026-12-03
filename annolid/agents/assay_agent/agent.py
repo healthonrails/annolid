@@ -4,6 +4,44 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import re
+
+_ASSAY_PATTERNS: tuple[tuple[str, float, re.Pattern[str]], ...] = (
+    (
+        "novel_object_recognition",
+        0.9,
+        re.compile(
+            r"(?<![a-z0-9])(?:novel[\s_-]+object|nor|object[\s_-]+recognition)(?![a-z0-9])"
+        ),
+    ),
+    (
+        "open_field",
+        0.88,
+        re.compile(
+            r"(?<![a-z0-9])(?:open[\s_-]+field|center[\s_-]+periphery)(?![a-z0-9])"
+        ),
+    ),
+    (
+        "social_interaction",
+        0.86,
+        re.compile(
+            r"(?<![a-z0-9])(?:social[\s_-]+interaction|nose[\s_-]+to[\s_-]+nose|"
+            r"resident[\s_-]+intruder|social)(?![a-z0-9])"
+        ),
+    ),
+    (
+        "courtship",
+        0.84,
+        re.compile(r"(?<![a-z0-9])(?:courtship|mounting|mating)(?![a-z0-9])"),
+    ),
+    (
+        "aggression",
+        0.86,
+        re.compile(
+            r"(?<![a-z0-9])(?:aggression|fight|fighting|attack|attacking)(?![a-z0-9])"
+        ),
+    ),
+)
 
 
 @dataclass(frozen=True)
@@ -35,33 +73,11 @@ class AssayInferenceAgent:
 
         assay = "unknown"
         confidence = 0.45
-        if any(
-            token in text for token in ("novel object", "nor", "object recognition")
-        ):
-            assay = "novel_object_recognition"
-            confidence = 0.9
-        elif any(
-            token in text for token in ("open field", "open_field", "center periphery")
-        ):
-            assay = "open_field"
-            confidence = 0.88
-        elif any(
-            token in text
-            for token in (
-                "social interaction",
-                "nose-to-nose",
-                "resident intruder",
-                "social",
-            )
-        ):
-            assay = "social_interaction"
-            confidence = 0.86
-        elif any(token in text for token in ("courtship", "mounting", "mating")):
-            assay = "courtship"
-            confidence = 0.84
-        elif any(token in text for token in ("aggression", "fight", "attack")):
-            assay = "aggression"
-            confidence = 0.86
+        for assay_name, assay_confidence, pattern in _ASSAY_PATTERNS:
+            if pattern.search(text):
+                assay = assay_name
+                confidence = assay_confidence
+                break
 
         evidence = [
             {

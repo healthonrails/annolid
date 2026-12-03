@@ -4,6 +4,7 @@ from typing import Any
 
 from annolid.core.agent.scheduler import TaskScheduler
 
+from .common import get_turn_tool_context
 from .function_base import FunctionTool
 
 
@@ -18,6 +19,12 @@ class AutomationSchedulerTool(FunctionTool):
     def set_context(self, channel: str, chat_id: str) -> None:
         self._channel = str(channel or "").strip()
         self._chat_id = str(chat_id or "").strip()
+
+    def _resolve_context(self) -> tuple[str, str]:
+        turn_ctx = get_turn_tool_context()
+        if turn_ctx is not None:
+            return str(turn_ctx[0] or "").strip(), str(turn_ctx[1] or "").strip()
+        return self._channel, self._chat_id
 
     @property
     def name(self) -> str:
@@ -105,7 +112,8 @@ class AutomationSchedulerTool(FunctionTool):
         if action_norm != "add":
             return f"Unknown action: {action}"
 
-        if not self._channel or not self._chat_id:
+        ctx_channel, ctx_chat_id = self._resolve_context()
+        if not ctx_channel or not ctx_chat_id:
             return "Error: no session context (channel/chat_id)."
         task_type_norm = str(task_type or "").strip().lower()
         if task_type_norm not in {"camera_check", "periodic_report", "email_summary"}:
@@ -123,9 +131,9 @@ class AutomationSchedulerTool(FunctionTool):
         task_name = str(name or "").strip() or task_type_norm
         task = await self._scheduler.add_task(
             name=task_name,
-            session_id=f"{self._channel}:{self._chat_id}",
-            channel=self._channel,
-            chat_id=self._chat_id,
+            session_id=f"{ctx_channel}:{ctx_chat_id}",
+            channel=ctx_channel,
+            chat_id=ctx_chat_id,
             prompt=prompt,
             interval_seconds=interval,
             run_immediately=bool(run_immediately),

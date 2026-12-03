@@ -16,6 +16,7 @@ from annolid.core.agent.cron import (
     default_cron_store_path,
 )
 
+from .common import get_turn_tool_context
 from .function_base import FunctionTool
 
 
@@ -80,6 +81,12 @@ class CronTool(FunctionTool):
     def set_context(self, channel: str, chat_id: str) -> None:
         self._channel = channel
         self._chat_id = chat_id
+
+    def _resolve_context(self) -> tuple[str, str]:
+        turn_ctx = get_turn_tool_context()
+        if turn_ctx is not None:
+            return turn_ctx
+        return self._channel, self._chat_id
 
     @property
     def name(self) -> str:
@@ -221,9 +228,10 @@ class CronTool(FunctionTool):
         direct_email_requested = bool(
             normalized_email_to or normalized_email_content or normalized_attachments
         )
+        ctx_channel, ctx_chat_id = self._resolve_context()
         if not message and not direct_email_requested:
             return "Error: message is required for add"
-        if not self._channel or not self._chat_id:
+        if not ctx_channel or not ctx_chat_id:
             return "Error: no session context (channel/chat_id)"
         parsed_at_ms: int | None = None
         at_text = str(at or "").strip()
@@ -287,8 +295,8 @@ class CronTool(FunctionTool):
                 kind="send_email",
                 message=payload_message,
                 deliver=bool(deliver),
-                channel=self._channel,
-                to=self._chat_id,
+                channel=ctx_channel,
+                to=ctx_chat_id,
                 email_to=normalized_email_to,
                 email_subject=normalized_subject,
                 email_content=normalized_email_content,
@@ -299,8 +307,8 @@ class CronTool(FunctionTool):
                 kind="agent_turn",
                 message=payload_message,
                 deliver=bool(deliver),
-                channel=self._channel,
-                to=self._chat_id,
+                channel=ctx_channel,
+                to=ctx_chat_id,
             )
         try:
             job = self._service.add_job(
@@ -397,8 +405,9 @@ class CronTool(FunctionTool):
     async def _on_job(self, job) -> str | None:
         message = str(job.payload.message or "")
         if job.payload.deliver and self._send_callback is not None:
-            channel = str(job.payload.channel or self._channel or "")
-            chat_id = str(job.payload.to or self._chat_id or "")
+            ctx_channel, ctx_chat_id = self._resolve_context()
+            channel = str(job.payload.channel or ctx_channel or "")
+            chat_id = str(job.payload.to or ctx_chat_id or "")
             if channel and chat_id and message:
                 result = self._send_callback(channel, chat_id, message)
                 if asyncio.iscoroutine(result):
@@ -406,7 +415,8 @@ class CronTool(FunctionTool):
         return message
 
     def _default_email_recipient(self) -> str:
-        _, addr = parseaddr(str(self._chat_id or "").strip())
+        _, ctx_chat_id = self._resolve_context()
+        _, addr = parseaddr(str(ctx_chat_id or "").strip())
         return addr if "@" in addr else ""
 
     @staticmethod

@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import email
 import imaplib
 import os
@@ -84,8 +85,28 @@ class EmailChannel(BaseChannel):
             except asyncio.TimeoutError:
                 continue
 
+    def _cfg(self, key: str, default: Any = None) -> Any:
+        cfg = self.config
+        if isinstance(cfg, dict):
+            if key in cfg and cfg[key] is not None:
+                return cfg[key]
+            parts = key.split("_")
+            camel = parts[0] + "".join(p.capitalize() for p in parts[1:])
+            if camel in cfg and cfg[camel] is not None:
+                return cfg[camel]
+            return default
+        val = getattr(cfg, key, None)
+        if val is not None:
+            return val
+        parts = key.split("_")
+        camel = parts[0] + "".join(p.capitalize() for p in parts[1:])
+        val = getattr(cfg, camel, None)
+        if val is not None:
+            return val
+        return default
+
     def _resolve_poll_interval_seconds(self) -> int:
-        raw_cfg = self.config.get("polling_interval", 300)
+        raw_cfg = self._cfg("polling_interval", 300)
         env_raw = (
             os.getenv("ANNOLID_EMAIL_POLL_INTERVAL_SECONDS")
             or os.getenv("NANOBOT_EMAIL_POLL_INTERVAL_SECONDS")
@@ -100,10 +121,10 @@ class EmailChannel(BaseChannel):
         return max(10, seconds)
 
     async def _poll_imap(self) -> None:
-        imap_host = str(self.config.get("imap_host") or "").strip()
-        imap_port = int(self.config.get("imap_port", 993))
-        user = str(self.config.get("user") or "").strip()
-        password = str(self.config.get("password") or "").replace(" ", "").strip()
+        imap_host = str(self._cfg("imap_host", "") or "").strip()
+        imap_port = int(self._cfg("imap_port", 993) or 993)
+        user = str(self._cfg("user", "") or "").strip()
+        password = str(self._cfg("password", "") or "").replace(" ", "").strip()
 
         if not all([imap_host, user, password]):
             logger.warning("IMAP not configured for background polling.")
@@ -113,6 +134,7 @@ class EmailChannel(BaseChannel):
 
         def _sync_poll():
             messages = []
+            mail = None
             try:
                 mail = imaplib.IMAP4_SSL(
                     imap_host,
@@ -143,6 +165,13 @@ class EmailChannel(BaseChannel):
                     msg = email.message_from_bytes(raw_email)
 
                     sender = _sanitize_email_header(msg.get("From"))
+                    normalized_sender = self._normalize_sender_email(sender)
+                    if not self.is_allowed(normalized_sender):
+                        logger.info(
+                            "Skipping unseen email from disallowed sender %s without marking Seen.",
+                            normalized_sender,
+                        )
+                        continue
                     subject = _sanitize_email_header(msg.get("Subject"))
                     body = ""
                     if msg.is_multipart():
@@ -168,13 +197,16 @@ class EmailChannel(BaseChannel):
                     messages.append(
                         {"sender": sender, "subject": subject, "body": body, "num": num}
                     )
-                    # Mark as seen
+                    # Mark as seen only for allowed senders.
                     mail.store(num, "+FLAGS", "\\Seen")
-
-                mail.close()
-                mail.logout()
             except Exception as e:
                 logger.error("IMAP sync poll exception: %s", e)
+            finally:
+                if mail is not None:
+                    with contextlib.suppress(Exception):
+                        mail.close()
+                    with contextlib.suppress(Exception):
+                        mail.logout()
             return messages
 
         new_emails = await asyncio.to_thread(_sync_poll)
@@ -198,10 +230,10 @@ class EmailChannel(BaseChannel):
                 await ret
             return
 
-        smtp_host = str(self.config.get("smtp_host") or "").strip()
-        smtp_port = int(self.config.get("smtp_port", 587))
-        user = str(self.config.get("user") or "").strip()
-        password = str(self.config.get("password") or "").replace(" ", "").strip()
+        smtp_host = str(self._cfg("smtp_host", "") or "").strip()
+        smtp_port = int(self._cfg("smtp_port", 587) or 587)
+        user = str(self._cfg("user", "") or "").strip()
+        password = str(self._cfg("password", "") or "").replace(" ", "").strip()
 
         if not all([smtp_host, user, password]):
             logger.warning("SMTP not configured, cannot send email")

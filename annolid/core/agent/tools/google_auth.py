@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
+
+logger = logging.getLogger(__name__)
+_ADC_CREDENTIALS_LOCK = threading.Lock()
 
 
 class GoogleOAuthHelper:
@@ -39,6 +44,20 @@ class GoogleOAuthHelper:
     )
 
     @staticmethod
+    def _optional_path(raw: str | None) -> Path | None:
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        return Path(text).expanduser()
+
+    @staticmethod
+    def _require_path(raw: str | None, *, label: str) -> Path:
+        text = str(raw or "").strip()
+        if not text:
+            raise ValueError(f"Google {label} path must not be blank.")
+        return Path(text).expanduser()
+
+    @staticmethod
     def ensure_private_parent(path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -48,6 +67,8 @@ class GoogleOAuthHelper:
 
     @staticmethod
     def ensure_private_file(path: Path) -> None:
+        if not path.is_file():
+            return
         try:
             path.chmod(0o600)
         except OSError:
@@ -117,11 +138,11 @@ class GoogleOAuthHelper:
         token_file: str,
         allow_interactive_auth: bool = False,
     ) -> tuple[bool, str]:
-        token_path = Path(str(token_file or "").strip()).expanduser()
-        credentials_path = Path(str(credentials_file or "").strip()).expanduser()
-        if token_path.exists():
+        token_path = GoogleOAuthHelper._optional_path(token_file)
+        credentials_path = GoogleOAuthHelper._optional_path(credentials_file)
+        if token_path is not None and token_path.is_file():
             return True, ""
-        if credentials_path.exists():
+        if credentials_path is not None and credentials_path.is_file():
             if bool(allow_interactive_auth):
                 return True, ""
             return (
@@ -232,7 +253,7 @@ class GoogleOAuthHelper:
                 '(install `pip install "annolid[annolid_bot]"`).'
             ) from exc
 
-        if not credentials_path.exists():
+        if not credentials_path.is_file():
             raise FileNotFoundError(
                 f"Google credentials file not found at {credentials_path}"
             )
@@ -250,12 +271,10 @@ class GoogleOAuthHelper:
         token_file: str,
         required_scopes: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        credentials_path = Path(str(credentials_file or "").strip()).expanduser()
-        token_path = Path(str(token_file or "").strip()).expanduser()
-        has_credentials = (
-            bool(str(credentials_file or "").strip()) and credentials_path.is_file()
-        )
-        has_token = bool(str(token_file or "").strip()) and token_path.is_file()
+        credentials_path = cls._optional_path(credentials_file)
+        token_path = cls._optional_path(token_file)
+        has_credentials = credentials_path is not None and credentials_path.is_file()
+        has_token = token_path is not None and token_path.is_file()
         oauth_deps = cls.is_oauth_available()
 
         granted_scopes: list[str] = []
@@ -327,9 +346,9 @@ class GoogleOAuthHelper:
             "ready": ready,
             "oauth_dependencies_installed": oauth_deps,
             "credentials_file": str(credentials_path)
-            if str(credentials_file or "").strip()
+            if credentials_path is not None
             else "",
-            "token_file": str(token_path) if str(token_file or "").strip() else "",
+            "token_file": str(token_path) if token_path is not None else "",
             "has_credentials_file": has_credentials,
             "has_token_file": has_token,
             "has_refresh_token": has_refresh_token,
@@ -393,30 +412,34 @@ class GoogleOAuthHelper:
 
         req_scopes = list(scopes) if scopes else list(cls.ADC_COLAB_SCOPES)
         try:
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(warnings.catch_warnings())
-                warnings.filterwarnings(
-                    "ignore",
-                    message=r"Your application has authenticated using end user credentials.*",
-                    category=UserWarning,
-                )
-                if quota_project_id is None:
-                    try:
-                        from google.auth import _cloud_sdk
+            with _ADC_CREDENTIALS_LOCK:
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(warnings.catch_warnings())
+                    warnings.filterwarnings(
+                        "ignore",
+                        message=r"Your application has authenticated using end user credentials.*",
+                        category=UserWarning,
+                    )
+                    if quota_project_id is None:
+                        try:
+                            from google.auth import _cloud_sdk
 
-                        # Avoid spawning `gcloud config get-value project` (2-13s latency)
-                        # when caller only needs the ADC access token.
-                        stack.enter_context(
-                            _patch.object(
-                                _cloud_sdk, "get_project_id", return_value=None
+                            # Avoid spawning `gcloud config get-value project` (2-13s latency)
+                            # when caller only needs the ADC access token.
+                            stack.enter_context(
+                                _patch.object(
+                                    _cloud_sdk, "get_project_id", return_value=None
+                                )
                             )
-                        )
-                    except Exception:
-                        pass
-                creds, project = google.auth.default(
-                    scopes=req_scopes,
-                    quota_project_id=quota_project_id,
-                )
+                        except (ImportError, AttributeError, TypeError, RuntimeError):
+                            logger.debug(
+                                "Unable to patch google.auth._cloud_sdk.get_project_id during ADC lookup",
+                                exc_info=True,
+                            )
+                    creds, project = google.auth.default(
+                        scopes=req_scopes,
+                        quota_project_id=quota_project_id,
+                    )
             if not getattr(creds, "valid", False):
                 creds.refresh(Request())
             return creds, project
@@ -439,11 +462,11 @@ class GoogleOAuthHelper:
         merge_existing_scopes: bool = True,
         open_browser: bool = True,
     ) -> Any:
-        token_path = Path(str(token_file).strip()).expanduser()
-        credentials_path = Path(str(credentials_file).strip()).expanduser()
+        token_path = cls._require_path(token_file, label="token file")
+        credentials_path = cls._require_path(credentials_file, label="credentials file")
         existing_scopes = (
             cls._read_token_scopes(token_path)
-            if merge_existing_scopes and token_path.exists()
+            if merge_existing_scopes and token_path.is_file()
             else set()
         )
         effective_scopes = cls.merge_scopes(scopes, existing_scopes)
@@ -457,11 +480,8 @@ class GoogleOAuthHelper:
 
     @classmethod
     def clear_token(cls, token_file: str) -> bool:
-        raw = str(token_file or "").strip()
-        if not raw:
-            return False
-        token_path = Path(raw).expanduser()
-        if not token_path.exists():
+        token_path = cls._optional_path(token_file)
+        if token_path is None or not token_path.is_file():
             return False
         token_path.unlink()
         return True
@@ -478,17 +498,20 @@ class GoogleOAuthHelper:
         allow_browser_auth: bool = False,
         merge_existing_scopes: bool = True,
     ) -> Any:
-        token_path = Path(str(token_file).strip()).expanduser()
-        credentials_path = Path(str(credentials_file).strip()).expanduser()
+        token_path = cls._require_path(token_file, label="token file")
+        credentials_path = cls._optional_path(credentials_file)
+        has_credentials_file = (
+            credentials_path is not None and credentials_path.is_file()
+        )
         can_prompt = bool(allow_browser_auth or cls.interactive_auth_possible())
 
         cls.ensure_private_parent(token_path)
-        if credentials_path.exists():
+        if has_credentials_file and credentials_path is not None:
             cls.ensure_private_file(credentials_path)
 
         creds = None
         existing_scopes: set[str] = set()
-        if token_path.exists():
+        if token_path.is_file():
             try:
                 from google.oauth2.credentials import Credentials
             except ImportError as exc:
@@ -503,7 +526,12 @@ class GoogleOAuthHelper:
                 creds = None
             missing_scopes = cls._missing_scopes(scopes, existing_scopes)
             if missing_scopes:
-                if allow_interactive_auth and credentials_path.exists() and can_prompt:
+                if (
+                    allow_interactive_auth
+                    and has_credentials_file
+                    and credentials_path is not None
+                    and can_prompt
+                ):
                     effective_scopes = (
                         cls.merge_scopes(scopes, existing_scopes)
                         if merge_existing_scopes
@@ -542,7 +570,8 @@ class GoogleOAuthHelper:
                     if cls._looks_like_deleted_client_error(exc):
                         if (
                             allow_interactive_auth
-                            and credentials_path.exists()
+                            and has_credentials_file
+                            and credentials_path is not None
                             and can_prompt
                         ):
                             creds = cls._run_installed_app_flow(
@@ -561,7 +590,8 @@ class GoogleOAuthHelper:
                     elif cls._looks_like_reauth_error(exc):
                         if (
                             allow_interactive_auth
-                            and credentials_path.exists()
+                            and has_credentials_file
+                            and credentials_path is not None
                             and can_prompt
                         ):
                             creds = cls._run_installed_app_flow(
@@ -593,7 +623,9 @@ class GoogleOAuthHelper:
                         "Google OAuth requires interactive auth, but no TTY is "
                         "available for local authorization."
                     )
-                if not credentials_path.exists():
+                if credentials_path is None:
+                    raise ValueError("Google credentials file path must not be blank.")
+                if not credentials_path.is_file():
                     raise FileNotFoundError(
                         f"Google credentials file not found at {credentials_path}"
                     )

@@ -3,13 +3,17 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import logging
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .function_base import FunctionTool
 from .google_auth import GoogleOAuthHelper
+
+logger = logging.getLogger(__name__)
 
 
 class GoogleCalendarTool(FunctionTool):
@@ -41,8 +45,25 @@ class GoogleCalendarTool(FunctionTool):
         self._default_event_duration_minutes = max(
             1, int(default_event_duration_minutes or 30)
         )
-        self._service_cache: Any = None
-        self._service_cache_key: tuple[Any, ...] | None = None
+        self._service: Any = None
+        self._service_local = threading.local()
+        self._auth_lock = threading.Lock()
+
+    @property
+    def _service_cache(self) -> Any:
+        return getattr(self._service_local, "service", None)
+
+    @_service_cache.setter
+    def _service_cache(self, value: Any) -> None:
+        self._service_local.service = value
+
+    @property
+    def _service_cache_key(self) -> tuple[Any, ...] | None:
+        return getattr(self._service_local, "cache_key", None)
+
+    @_service_cache_key.setter
+    def _service_cache_key(self, value: tuple[Any, ...] | None) -> None:
+        self._service_local.cache_key = value
 
     @property
     def name(self) -> str:
@@ -118,64 +139,64 @@ class GoogleCalendarTool(FunctionTool):
             if not event_id:
                 return f"Error: {action_name} requires `event_id`."
 
-        try:
-            service = await asyncio.to_thread(self._get_service)
-        except ImportError as exc:
-            return (
-                "Error: Google Calendar dependencies are not installed. "
-                'Install optional extras with `pip install "annolid[bot]"` '
-                "(or `pip install google-api-python-client google-auth-oauthlib`). "
-                f"Details: {exc}"
-            )
-        except FileNotFoundError as exc:
-            return f"Error: {exc}"
-        except PermissionError as exc:
-            return f"Error: Google Calendar file permissions prevent access: {exc}"
-        except RuntimeError as exc:
-            return f"Error: {exc}"
-        except Exception as exc:
-            return f"Error: Failed to initialize Google Calendar service: {exc}"
-
-        try:
-            if action_name == "list_events":
-                max_results = int(kwargs.get("max_results", 10) or 10)
-                return await asyncio.to_thread(self._list_events, service, max_results)
-            if action_name == "create_event":
-                return await asyncio.to_thread(
-                    self._create_event,
-                    service,
-                    str(kwargs.get("summary", "") or "").strip(),
-                    str(kwargs.get("start_time", "") or "").strip(),
-                    str(kwargs.get("end_time", "") or "").strip(),
-                    str(kwargs.get("description", "") or "").strip(),
-                    str(kwargs.get("location", "") or "").strip(),
-                    str(kwargs.get("recurrence_rule", "") or "").strip(),
-                    kwargs.get("recurrence"),
-                )
-            if action_name == "update_event":
-                return await asyncio.to_thread(
-                    self._update_event,
-                    service,
-                    str(kwargs.get("event_id", "") or "").strip(),
-                    kwargs,
-                )
-            if action_name == "delete_event":
-                return await asyncio.to_thread(
-                    self._delete_event,
-                    service,
-                    str(kwargs.get("event_id", "") or "").strip(),
-                )
-        except Exception as exc:
-            message = str(exc or "")
-            if "insufficientpermissions" in message.lower() or "403" in message:
+        def _run_in_thread() -> str:
+            try:
+                service = self._get_service()
+            except ImportError as exc:
                 return (
-                    "Error: Google Calendar returned 403 insufficient permissions. "
-                    "Re-authorize Google OAuth with calendar scope by setting "
-                    "`tools.googleAuth.allowInteractiveAuth=true` and running a "
-                    "calendar action from an interactive Annolid session."
+                    "Error: Google Calendar dependencies are not installed. "
+                    'Install optional extras with `pip install "annolid[bot]"` '
+                    "(or `pip install google-api-python-client google-auth-oauthlib`). "
+                    f"Details: {exc}"
                 )
-            return f"Error: Google Calendar request failed: {exc}"
-        return "Error: Unsupported action."
+            except FileNotFoundError as exc:
+                return f"Error: {exc}"
+            except PermissionError as exc:
+                return f"Error: Google Calendar file permissions prevent access: {exc}"
+            except RuntimeError as exc:
+                return f"Error: {exc}"
+            except Exception as exc:
+                return f"Error: Failed to initialize Google Calendar service: {exc}"
+
+            try:
+                if action_name == "list_events":
+                    max_results = int(kwargs.get("max_results", 10) or 10)
+                    return self._list_events(service, max_results)
+                if action_name == "create_event":
+                    return self._create_event(
+                        service,
+                        str(kwargs.get("summary", "") or "").strip(),
+                        str(kwargs.get("start_time", "") or "").strip(),
+                        str(kwargs.get("end_time", "") or "").strip(),
+                        str(kwargs.get("description", "") or "").strip(),
+                        str(kwargs.get("location", "") or "").strip(),
+                        str(kwargs.get("recurrence_rule", "") or "").strip(),
+                        kwargs.get("recurrence"),
+                    )
+                if action_name == "update_event":
+                    return self._update_event(
+                        service,
+                        str(kwargs.get("event_id", "") or "").strip(),
+                        kwargs,
+                    )
+                if action_name == "delete_event":
+                    return self._delete_event(
+                        service,
+                        str(kwargs.get("event_id", "") or "").strip(),
+                    )
+            except Exception as exc:
+                message = str(exc or "")
+                if "insufficientpermissions" in message.lower() or "403" in message:
+                    return (
+                        "Error: Google Calendar returned 403 insufficient permissions. "
+                        "Re-authorize Google OAuth with calendar scope by setting "
+                        "`tools.googleAuth.allowInteractiveAuth=true` and running a "
+                        "calendar action from an interactive Annolid session."
+                    )
+                return f"Error: Google Calendar request failed: {exc}"
+            return "Error: Unsupported action."
+
+        return await asyncio.to_thread(_run_in_thread)
 
     @classmethod
     def is_available(cls) -> bool:
@@ -228,7 +249,9 @@ class GoogleCalendarTool(FunctionTool):
         token_path = self._resolve_token_path()
         credentials_path = self._resolve_credentials_path()
         return (
+            str(token_path),
             self._path_version(token_path),
+            str(credentials_path),
             self._path_version(credentials_path),
             self._calendar_id,
             self._timezone_name,
@@ -236,31 +259,37 @@ class GoogleCalendarTool(FunctionTool):
         )
 
     @staticmethod
-    def _path_version(path: Path) -> tuple[bool, int | None]:
+    def _path_version(path: Path) -> tuple[bool, int | None, int | None]:
         if not path.exists():
-            return (False, None)
+            return (False, None, None)
         try:
-            return (True, path.stat().st_mtime_ns)
+            st = path.stat()
+            return (True, st.st_mtime_ns, st.st_size)
         except OSError:
-            return (True, None)
+            return (True, None, None)
 
     def _get_service(self) -> Any:
+        if self._service is not None:
+            return self._service
         cache_key = self._service_files_key()
-        if self._service_cache is not None and self._service_cache_key == cache_key:
-            return self._service_cache
+        cached_service = getattr(self._service_local, "service", None)
+        cached_key = getattr(self._service_local, "cache_key", None)
+        if cached_service is not None and cached_key == cache_key:
+            return cached_service
         _, _, _, build = self._import_google_modules()
-        creds = GoogleOAuthHelper.get_credentials(
-            credentials_file=self._credentials_file,
-            token_file=self._token_file,
-            scopes=self._SCOPES,
-            allow_interactive_auth=self._allow_interactive_auth,
-            service_label="Google Calendar",
-        )
-        self._service_cache = build(
-            "calendar", "v3", credentials=creds, cache_discovery=False
-        )
-        self._service_cache_key = cache_key
-        return self._service_cache
+        with self._auth_lock:
+            creds = GoogleOAuthHelper.get_credentials(
+                credentials_file=self._credentials_file,
+                token_file=self._token_file,
+                scopes=self._SCOPES,
+                allow_interactive_auth=self._allow_interactive_auth,
+                service_label="Google Calendar",
+            )
+            post_auth_key = self._service_files_key()
+        service = build("calendar", "v3", credentials=creds, cache_discovery=False)
+        self._service_local.service = service
+        self._service_local.cache_key = post_auth_key
+        return service
 
     def _list_events(self, service: Any, max_results: int) -> str:
         now = datetime.now(timezone.utc).isoformat()
@@ -390,8 +419,12 @@ class GoogleCalendarTool(FunctionTool):
         if self._timezone_name:
             try:
                 return ZoneInfo(self._timezone_name)
-            except Exception:
-                pass
+            except (ZoneInfoNotFoundError, ValueError, TypeError, OSError):
+                logger.debug(
+                    "Invalid default calendar timezone %r; falling back to UTC",
+                    self._timezone_name,
+                    exc_info=True,
+                )
         return timezone.utc
 
     def _format_event_time(self, dt: datetime) -> dict[str, str]:
@@ -400,8 +433,12 @@ class GoogleCalendarTool(FunctionTool):
             try:
                 ZoneInfo(self._timezone_name)
                 payload["timeZone"] = self._timezone_name
-            except Exception:
-                pass
+            except (ZoneInfoNotFoundError, ValueError, TypeError, OSError):
+                logger.debug(
+                    "Invalid calendar event timezone %r; omitting timeZone field",
+                    self._timezone_name,
+                    exc_info=True,
+                )
         return payload
 
     def _normalize_recurrence(

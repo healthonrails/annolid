@@ -123,7 +123,12 @@ def _extract_location_phrase(text: str) -> str:
 
 def _clean_location(value: str) -> str:
     text = " ".join(str(value or "").split()).strip(" .,'\"")
-    text = re.split(r"\b(?:today|tomorrow|now|please|forecast|weather)\b", text, 1)[0]
+    text = re.split(
+        r"\b(?:today|tomorrow|now|please|forecast|weather)\b",
+        text,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
     return text.strip(" .,'\"")
 
 

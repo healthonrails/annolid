@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import re
 import time
 from dataclasses import dataclass
@@ -10,6 +11,8 @@ from typing import Any, Awaitable, Callable, Collection, Dict, List, Protocol
 
 from annolid.core.agent.loop import AgentLoop
 
+logger = logging.getLogger(__name__)
+
 _NEGATED_TASK_COMPLETE_RE = re.compile(
     r"\b(?:do\s+not|don't|never|not\s+yet|not|cannot|can't|avoid|without|before)\s+"
     r"(?:say|saying|write|writing|output|outputting|include|including|declare|declaring|mark|marking)?\s*"
@@ -17,6 +20,7 @@ _NEGATED_TASK_COMPLETE_RE = re.compile(
     re.IGNORECASE,
 )
 _TASK_COMPLETE_RE = re.compile(r"\bTASK\s+COMPLETE\b")
+_THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 
 
 class _SupportsRun(Protocol):
@@ -79,7 +83,7 @@ class SwarmManager:
     @staticmethod
     def _is_task_complete_signal(content: str) -> bool:
         """Return True when ``content`` affirmatively declares ``TASK COMPLETE``."""
-        text = str(content or "")
+        text = _THINK_BLOCK_RE.sub("", str(content or ""))
         if not _TASK_COMPLETE_RE.search(text):
             return False
         stripped = _NEGATED_TASK_COMPLETE_RE.sub("", text)
@@ -149,9 +153,11 @@ class SwarmManager:
                 latest_error_by_agent[agent] = snippet
             else:
                 latest_by_agent[agent] = snippet
-            if len(recent_lines) < 6:
-                prefix = f"{agent} ({role})" if role else agent
-                recent_lines.append(f"- {prefix}: {snippet}")
+                latest_error_by_agent.pop(agent, None)
+            prefix = f"{agent} ({role})" if role else agent
+            recent_lines.append(f"- {prefix}: {snippet}")
+
+        recent_lines = recent_lines[-6:]
 
         latest_full_turn = ""
         if latest_turn_limit > 0:
@@ -280,14 +286,18 @@ class SwarmManager:
         # Clear old state and register all new agents in the visualizer immediately
         try:
             clear_swarm_state()
-        except Exception:
-            pass
+        except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
+            logger.debug("Failed clearing swarm visualizer state", exc_info=True)
 
         for name, agent in self.agents.items():
             try:
                 update_swarm_node(agent.name.lower(), "idle", "Awaiting Tasks")
-            except Exception:
-                pass
+            except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed initializing swarm visualizer node for %s",
+                    agent.name,
+                    exc_info=True,
+                )
         try:
             for agent in self.agents.values():
                 try:
@@ -353,8 +363,18 @@ class SwarmManager:
                                 thinking=short_thought,
                                 parent=p_agent.lower() if p_agent else "",
                             )
-                        except Exception:
-                            pass
+                        except (
+                            RuntimeError,
+                            OSError,
+                            ValueError,
+                            TypeError,
+                            AttributeError,
+                        ):
+                            logger.debug(
+                                "Failed updating swarm visualizer progress for %s",
+                                agent.name,
+                                exc_info=True,
+                            )
 
                     try:
                         turn_started = time.perf_counter()
@@ -396,8 +416,18 @@ class SwarmManager:
                                 output=f"[ERROR] {exc}",
                                 turn_latency_ms=turn_latency_ms,
                             )
-                        except Exception:
-                            pass
+                        except (
+                            RuntimeError,
+                            OSError,
+                            ValueError,
+                            TypeError,
+                            AttributeError,
+                        ):
+                            logger.debug(
+                                "Failed updating swarm visualizer error state for %s",
+                                agent.name,
+                                exc_info=True,
+                            )
                         continue
 
                     turn_latency_ms = (time.perf_counter() - turn_started) * 1000.0
@@ -424,8 +454,18 @@ class SwarmManager:
                             else clean_output,
                             turn_latency_ms=turn_latency_ms,
                         )
-                    except Exception:
-                        pass
+                    except (
+                        RuntimeError,
+                        OSError,
+                        ValueError,
+                        TypeError,
+                        AttributeError,
+                    ):
+                        logger.debug(
+                            "Failed updating swarm visualizer turn result for %s",
+                            agent.name,
+                            exc_info=True,
+                        )
 
                     max_turn_chars = max(
                         2000, int(getattr(self, "max_turn_output_chars", 24000))
@@ -474,8 +514,11 @@ class SwarmManager:
                         timed_out=timed_out,
                         agent_count=len(self.agents),
                     )
-                except Exception:
-                    pass
+                except (ImportError, OSError, ValueError, TypeError, RuntimeError):
+                    logger.debug(
+                        "Failed recording swarm budget observation",
+                        exc_info=True,
+                    )
             for loop in resolved_loops.values():
                 with suppress(Exception):
                     await self._close_loop(loop)

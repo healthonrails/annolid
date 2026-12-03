@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import http.client
 import inspect
 import json
+import logging
 import re
 import subprocess
 import threading
@@ -24,7 +26,14 @@ from .models import (
     normalize_accelerator,
 )
 from .notebooks import build_colab_drive_url
-from annolid.utils.safe_http import build_http_request, read_bounded, safe_urlopen
+from annolid.utils.safe_http import (
+    build_http_request,
+    read_bounded,
+    safe_urlopen,
+    validate_http_url,
+)
+
+logger = logging.getLogger(__name__)
 
 LogCallback = Optional[Callable[[str], None]]
 
@@ -35,8 +44,8 @@ def _emit_log(callback: LogCallback, message: str) -> None:
     if callback is not None:
         try:
             callback(message)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError, OSError, AttributeError):
+            logger.debug("Colab log callback failed", exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -152,8 +161,11 @@ class ColabCliBackend:
                     for item in parsed
                     if isinstance(item, dict)
                 ]
-        except Exception:
-            pass
+        except (json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError):
+            logger.debug(
+                "Colab CLI sessions output is not JSON; falling back to text parser",
+                exc_info=True,
+            )
 
         runtimes: list[ColabRuntimeInfo] = []
         session_line_re = re.compile(
@@ -282,8 +294,18 @@ class ColabCliBackend:
                             log_callback,
                             f"Cleaned up orphaned Colab runtime '{ep}' after provisioning timeout.",
                         )
-            except Exception:
-                pass
+            except (
+                subprocess.SubprocessError,
+                OSError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                ColabAuthRequiredError,
+            ):
+                logger.debug(
+                    "Best-effort cleanup of orphaned Colab runtimes failed",
+                    exc_info=True,
+                )
             raise RuntimeError(
                 f"Provisioning Colab session '{session_name}' ({acc}) timed out after 300s. "
                 "Retry or check `annolid-run colab sessions`."
@@ -384,7 +406,29 @@ class ColabCliBackend:
             rc = int(proc.wait())
         finally:
             if proc.poll() is None:
-                proc.terminate()
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=3.0)
+                except TypeError:
+                    proc.wait()
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=2.0)
+                    except (TypeError, subprocess.TimeoutExpired):
+                        pass
+            stdout_close = getattr(proc.stdout, "close", None)
+            if callable(stdout_close):
+                try:
+                    stdout_close()
+                except OSError:
+                    pass
         output = "".join(lines)
         if rc != 0:
             raise RuntimeError(f"Colab remote script failed with exit code {rc}.")
@@ -400,8 +444,11 @@ class ColabCliBackend:
                     parsed_err = json.loads(raw_json)
                     if isinstance(parsed_err, dict) and parsed_err.get("error"):
                         err_msg = str(parsed_err["error"])
-                except Exception:
-                    pass
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    logger.debug(
+                        "Failed parsing structured Colab remote error JSON",
+                        exc_info=True,
+                    )
                 raise RuntimeError(f"Colab remote script failed: {err_msg}")
         return output
 
@@ -481,8 +528,8 @@ class ColabApiBackend:
                         return msg
                 elif isinstance(err, str) and err.strip():
                     return err.strip()
-        except Exception:
-            pass
+        except (json.JSONDecodeError, ValueError, TypeError):
+            logger.debug("Colab API error body is not JSON; using first line summary")
         first_line = raw.splitlines()[0].strip()
         return first_line[:300]
 
@@ -531,8 +578,14 @@ class ColabApiBackend:
                     err_body = read_bounded(
                         exc, 256 * 1024, label="Colab API error body"
                     ).decode("utf-8", errors="replace")
-                except Exception:
-                    pass
+                except (
+                    OSError,
+                    http.client.HTTPException,
+                    ValueError,
+                    TypeError,
+                    AttributeError,
+                ):
+                    logger.debug("Failed reading Colab API error body", exc_info=True)
                 if (
                     exc.code in self._TRANSIENT_HTTP_CODES
                     and attempt < self._MAX_RETRIES
@@ -764,6 +817,8 @@ class ColabApiBackend:
                     body={"type": "directory"},
                     timeout=30.0,
                 )
+            except ColabAuthRequiredError:
+                raise
             except RuntimeError:
                 # Directory may already exist on the remote runtime.
                 pass
@@ -1019,8 +1074,19 @@ class ColabApiBackend:
                 f"/api/kernels/{urllib.parse.quote(kernel_id)}/interrupt",
                 timeout=15.0,
             )
-        except Exception:
-            pass
+        except (
+            ColabAuthRequiredError,
+            RuntimeError,
+            OSError,
+            urllib.error.URLError,
+            ValueError,
+            TypeError,
+        ):
+            logger.debug(
+                "Best-effort Colab kernel interrupt failed for %s",
+                kernel_id,
+                exc_info=True,
+            )
 
     def execute_python(
         self,
@@ -1060,8 +1126,21 @@ class ColabApiBackend:
                     f"/api/kernels/{urllib.parse.quote(kernel_id)}",
                     timeout=30.0,
                 )
-            except Exception:
-                pass
+            except (
+                ColabAuthRequiredError,
+                RuntimeError,
+                OSError,
+                urllib.error.URLError,
+                ValueError,
+                TypeError,
+            ):
+                logger.debug(
+                    "Best-effort Colab kernel shutdown failed for %s",
+                    kernel_id,
+                    exc_info=True,
+                )
+
+    _WS_IDLE_TIMEOUT_SECONDS: float = 600.0
 
     async def _execute_on_kernel_ws(
         self,
@@ -1071,6 +1150,7 @@ class ColabApiBackend:
         code: str,
         log_callback: LogCallback = None,
         cancel_event: Optional[threading.Event] = None,
+        idle_timeout_seconds: Optional[float] = None,
     ) -> str:
         try:
             import websockets
@@ -1080,9 +1160,18 @@ class ColabApiBackend:
                 'Install with `pip install "annolid[annolid_bot]"` (or `pip install websockets`).'
             ) from exc
 
-        ws_base = runtime.proxy_url.replace("https://", "wss://").replace(
-            "http://", "ws://"
-        )
+        safe_proxy_url = validate_http_url(
+            runtime.proxy_url,
+            allowed_schemes=("https", "http"),
+            allow_private=False,
+            allow_loopback=True,
+            allow_http_only_for_loopback=True,
+            resolve_dns=False,
+        ).rstrip("/")
+        if safe_proxy_url.startswith("https://"):
+            ws_base = "wss://" + safe_proxy_url[len("https://") :]
+        else:
+            ws_base = "ws://" + safe_proxy_url[len("http://") :]
         ws_url = f"{ws_base}/api/kernels/{urllib.parse.quote(kernel_id)}/channels"
         headers = {"X-Colab-Runtime-Proxy-Token": runtime.proxy_token}
 
@@ -1125,17 +1214,32 @@ class ColabApiBackend:
         error_msg: Optional[str] = None
         reply_received = False
         idle_received = False
+        max_idle = max(
+            1.0,
+            float(
+                self._WS_IDLE_TIMEOUT_SECONDS
+                if idle_timeout_seconds is None
+                else idle_timeout_seconds
+            ),
+        )
+        recv_poll_s = min(1.0, max_idle)
+        last_activity = time.monotonic()
 
         async with websockets.connect(ws_url, **connect_kwargs) as ws:
             await ws.send(json.dumps(execute_msg))
             while not (reply_received and idle_received):
                 if cancel_event is not None and cancel_event.is_set():
-                    self.interrupt_kernel(runtime, kernel_id)
+                    await asyncio.to_thread(self.interrupt_kernel, runtime, kernel_id)
                     raise InterruptedError("Colab API execution cancelled by user.")
                 try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                    raw = await asyncio.wait_for(ws.recv(), timeout=recv_poll_s)
                 except asyncio.TimeoutError:
+                    if time.monotonic() - last_activity >= max_idle:
+                        raise TimeoutError(
+                            f"Colab kernel websocket went silent for {max_idle:.0f}s."
+                        ) from None
                     continue
+                last_activity = time.monotonic()
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8", errors="replace")
                 msg = json.loads(raw)

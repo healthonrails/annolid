@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
 import stat
+import subprocess
 import threading
 import webbrowser
 from pathlib import Path
@@ -43,6 +45,8 @@ from .packaging import (
     safe_extract_archive,
 )
 
+logger = logging.getLogger(__name__)
+
 ProgressCallback = Optional[Callable[[int, str], None]]
 
 
@@ -50,16 +54,16 @@ def _emit_log(cb: LogCallback, msg: str) -> None:
     if cb is not None:
         try:
             cb(msg)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError, OSError, AttributeError):
+            logger.debug("Colab service log callback failed", exc_info=True)
 
 
 def _emit_progress(cb: ProgressCallback, pct: int, label: str) -> None:
     if cb is not None:
         try:
             cb(max(0, min(100, int(pct))), label)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError, OSError, AttributeError):
+            logger.debug("Colab service progress callback failed", exc_info=True)
 
 
 def _parse_result_json_from_logs(log_text: str) -> dict[str, Any]:
@@ -407,8 +411,17 @@ class ColabWorkflowService:
         if self.cli_backend.is_available():
             try:
                 out.extend(self.cli_backend.list_sessions())
-            except Exception:
-                pass
+            except (
+                RuntimeError,
+                OSError,
+                subprocess.SubprocessError,
+                ValueError,
+                TypeError,
+            ):
+                logger.debug(
+                    "Best-effort Colab CLI session listing failed",
+                    exc_info=True,
+                )
         return out
 
     def create_session(
@@ -756,8 +769,11 @@ class ColabWorkflowService:
         if request.open_browser and record.colab_url:
             try:
                 webbrowser.open(record.colab_url)
-            except Exception:
-                pass
+            except (webbrowser.Error, OSError, RuntimeError, ValueError):
+                logger.debug(
+                    "Failed opening Colab notebook URL in browser",
+                    exc_info=True,
+                )
         _emit_progress(progress_callback, 100, "Colab notebook ready")
         return record
 
@@ -813,8 +829,19 @@ class ColabWorkflowService:
                             record.colab_url = tok
                             _emit_log(log_callback, f"Colab URL: {tok}")
                             break
-                except Exception:
-                    pass
+                except (
+                    RuntimeError,
+                    OSError,
+                    subprocess.SubprocessError,
+                    ValueError,
+                    TypeError,
+                    AttributeError,
+                ):
+                    logger.debug(
+                        "Failed fetching existing Colab session URL for %s",
+                        session_name,
+                        exc_info=True,
+                    )
             self.job_store.save(record)
 
             _emit_progress(progress_callback, 30, "Uploading packaged inputs...")

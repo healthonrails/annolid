@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set
+
+logger = logging.getLogger(__name__)
 
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
 _TOOL_CALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -42,6 +45,18 @@ def sanitize_tool_call_id(raw_id: Any, *, default_index: int = 0) -> str:
         left_clean = sanitize_tool_call_id_segment(left)
         right_clean = sanitize_tool_call_id_segment(right)
         if left_clean and right_clean:
+            if len(left_clean) + 1 + len(right_clean) > 64:
+                left_budget = min(len(left_clean), 31)
+                right_budget = 63 - left_budget
+                if len(right_clean) < right_budget:
+                    left_budget = min(len(left_clean), 63 - len(right_clean))
+                    right_budget = len(right_clean)
+                left_clean = (
+                    left_clean[:left_budget].rstrip("_") or left_clean[:left_budget]
+                )
+                right_clean = (
+                    right_clean[:right_budget].rstrip("_") or right_clean[:right_budget]
+                )
             return f"{left_clean}|{right_clean}"
         if left_clean:
             return left_clean
@@ -57,8 +72,7 @@ def sanitize_tool_call_id_segment(value: Any) -> str:
     text = re.sub(r"_+", "_", text).strip("_")
     if not text:
         return ""
-    trimmed = text[:64]
-    return trimmed if _TOOL_CALL_ID_RE.match(trimmed) else trimmed
+    return text[:64]
 
 
 def _try_parse_json_object(candidate: str) -> Optional[Dict[str, Any]]:
@@ -119,8 +133,11 @@ def normalize_tool_arguments(raw_args: Any) -> Dict[str, Any]:
                 repaired = json_repair.loads(candidate)
                 if isinstance(repaired, dict) and repaired:
                     return dict(repaired)
-            except Exception:
-                pass
+            except (ImportError, ValueError, TypeError, RuntimeError, AttributeError):
+                logger.debug(
+                    "Optional json_repair recovery failed for tool arguments",
+                    exc_info=True,
+                )
         return {"_raw": raw_args}
     return {"_raw": raw_args}
 

@@ -7,6 +7,7 @@ from contextvars import ContextVar
 import ipaddress
 import re
 import socket
+import threading
 import weakref
 from contextlib import contextmanager
 from typing import Any, Iterator
@@ -120,6 +121,9 @@ def validate_public_url_target(url: str) -> tuple[bool, str]:
     return ok, error
 
 
+_PIN_DNS_LOCK = threading.RLock()
+
+
 @contextmanager
 def pin_public_url_dns(
     url: str,
@@ -127,59 +131,71 @@ def pin_public_url_dns(
 ) -> Iterator[None]:
     """Pin the URL hostname to the public IPs validated immediately beforehand.
 
-    The process-global resolver override is only safe while serialized. HTTP
-    clients should use :class:`PinnedPublicAsyncTransport`, which owns that
-    serialization.
+    The process-global resolver override is serialized via ``_PIN_DNS_LOCK``.
+    HTTP clients should use :class:`PinnedPublicAsyncTransport`, which also
+    provides per-task ``ContextVar`` isolation.
     """
     hostname = str(urlparse(str(url or "")).hostname or "").rstrip(".").lower()
     if not hostname or not resolved_ips:
         yield
         return
 
-    original_getaddrinfo = socket.getaddrinfo
+    with _PIN_DNS_LOCK:
+        original_getaddrinfo = socket.getaddrinfo
 
-    def _pinned_getaddrinfo(
-        host: object,
-        port: object,
-        family: int = 0,
-        type: int = 0,  # noqa: A002
-        proto: int = 0,
-        flags: int = 0,
-    ) -> list[tuple[object, ...]]:
-        if str(host).rstrip(".").lower() != hostname:
-            return original_getaddrinfo(host, port, family, type, proto, flags)
-        pinned: list[tuple[object, ...]] = []
-        for raw_ip in resolved_ips:
-            address = ipaddress.ip_address(raw_ip)
-            address_family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
-            if family not in (0, socket.AF_UNSPEC, address_family):
-                continue
-            socket_address: tuple[object, ...]
-            if address_family == socket.AF_INET6:
-                socket_address = (raw_ip, port or 0, 0, 0)
+        def _pinned_getaddrinfo(
+            host: object,
+            port: object,
+            family: int = 0,
+            type: int = 0,  # noqa: A002
+            proto: int = 0,
+            flags: int = 0,
+        ) -> list[tuple[object, ...]]:
+            if isinstance(host, (bytes, bytearray)):
+                host_str = host.decode("utf-8", errors="ignore")
             else:
-                socket_address = (raw_ip, port or 0)
-            pinned.append(
-                (
-                    address_family,
-                    type or socket.SOCK_STREAM,
-                    proto,
-                    "",
-                    socket_address,
+                host_str = str(host or "")
+            if host_str.rstrip(".").lower() != hostname:
+                return original_getaddrinfo(host, port, family, type, proto, flags)
+            pinned: list[tuple[object, ...]] = []
+            for raw_ip in resolved_ips:
+                address = ipaddress.ip_address(raw_ip)
+                address_family = (
+                    socket.AF_INET6 if address.version == 6 else socket.AF_INET
                 )
-            )
-        return pinned
+                if family not in (0, socket.AF_UNSPEC, address_family):
+                    continue
+                socket_address: tuple[object, ...]
+                if address_family == socket.AF_INET6:
+                    socket_address = (raw_ip, port or 0, 0, 0)
+                else:
+                    socket_address = (raw_ip, port or 0)
+                pinned.append(
+                    (
+                        address_family,
+                        type or socket.SOCK_STREAM,
+                        proto,
+                        "",
+                        socket_address,
+                    )
+                )
+            if not pinned:
+                raise socket.gaierror(
+                    socket.EAI_NONAME,
+                    f"No pinned addresses matching family {family} for {hostname}",
+                )
+            return pinned
 
-    socket.getaddrinfo = _pinned_getaddrinfo
-    try:
-        yield
-    finally:
-        socket.getaddrinfo = original_getaddrinfo
+        socket.getaddrinfo = _pinned_getaddrinfo
+        try:
+            yield
+        finally:
+            socket.getaddrinfo = original_getaddrinfo
 
 
-_PINNED_HOST_IPS: ContextVar[dict[str, tuple[str, ...]]] = ContextVar(
+_PINNED_HOST_IPS: ContextVar[dict[str, tuple[str, ...]] | None] = ContextVar(
     "annolid_pinned_public_host_ips",
-    default={},
+    default=None,
 )
 _LEGACY_PINNED_DNS_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
 
@@ -261,7 +277,7 @@ if _httpcore is not None:
             socket_options: Any | None = None,
         ) -> Any:
             host_key = _strip_host(host)
-            pinned_map = _PINNED_HOST_IPS.get()
+            pinned_map = _PINNED_HOST_IPS.get() or {}
             candidate_ips = pinned_map.get(host_key)
             if not candidate_ips:
                 ok, error, candidate_ips = await asyncio.to_thread(
@@ -393,7 +409,7 @@ if _httpx is not None:
                 if not ok:
                     raise _httpx.RequestError(error, request=request)
             hostname = _strip_host(urlparse(url).hostname)
-            updated_map = dict(_PINNED_HOST_IPS.get())
+            updated_map = dict(_PINNED_HOST_IPS.get() or {})
             if hostname:
                 updated_map[hostname] = resolved_ips
             token = _PINNED_HOST_IPS.set(updated_map)

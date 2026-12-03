@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _NVIDIA_GPU_RE = re.compile(r"\|\s*\d+\s+(?P<gpu>[A-Za-z0-9 _.-]+?)\s+(?:On|Off)\s*\|")
@@ -264,11 +267,13 @@ class ColabLogMonitorParser:
                 for tok in ym.group("nums").split()
                 if _safe_float(tok) is not None
             ]
-            # YOLO detect has (box, cls, dfl, instances, size); seg has (box, seg, cls, dfl, ...)
+            # YOLO detect has 5 columns (box, cls, dfl, instances, size);
+            # seg has 6+ columns (box, seg, cls, dfl, instances, size).
+            is_seg_row = len(nums) >= 6
             box_l = nums[0] if len(nums) >= 1 else None
-            seg_l = nums[1] if len(nums) >= 4 else None
-            cls_l = nums[2] if len(nums) >= 4 else (nums[1] if len(nums) >= 2 else None)
-            dfl_l = nums[3] if len(nums) >= 4 else (nums[2] if len(nums) >= 3 else None)
+            seg_l = nums[1] if is_seg_row else None
+            cls_l = nums[2] if is_seg_row else (nums[1] if len(nums) >= 2 else None)
+            dfl_l = nums[3] if is_seg_row else (nums[2] if len(nums) >= 3 else None)
             loss_parts = [v for v in (box_l, seg_l, cls_l, dfl_l) if v is not None]
             total_loss = round(sum(loss_parts), 4) if loss_parts else None
 
@@ -393,8 +398,11 @@ class ColabLogMonitorParser:
                     if payload.get("job_id"):
                         self.state.job_id = str(payload["job_id"])
                     return True
-            except Exception:
-                pass
+            except (ValueError, TypeError):
+                logger.debug(
+                    "Failed parsing ANNOLID_COLAB_RESULT_JSON payload from log line",
+                    exc_info=True,
+                )
 
         return changed
 

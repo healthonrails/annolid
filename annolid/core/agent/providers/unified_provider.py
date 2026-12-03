@@ -17,6 +17,12 @@ from .call_runtime import (
     sanitize_provider_error,
     sanitize_tool_schemas,
 )
+from .openai_stream_utils import (
+    apply_reasoning_effort,
+    consume_openai_chat_stream,
+    extract_openai_usage,
+    get_attr_or_key,
+)
 from .registry import find_by_model, find_by_name, find_gateway
 
 
@@ -62,9 +68,7 @@ class UnifiedLLMProvider(LLMProvider):
 
     @staticmethod
     def _get_value(obj: Any, key: str, default: Any = None) -> Any:
-        if isinstance(obj, dict):
-            return obj.get(key, default)
-        return getattr(obj, key, default)
+        return get_attr_or_key(obj, key, default)
 
     def _resolve_model(self, model: str) -> str:
         model_name = str(model or self.default_model)
@@ -386,7 +390,7 @@ class UnifiedLLMProvider(LLMProvider):
             else:
                 merged.append(msg)
 
-        if merged and merged[0]["role"] != "user":
+        if not merged or merged[0]["role"] != "user":
             merged.insert(0, {"role": "user", "content": "Continue."})
 
         return "\n\n".join([text for text in system_parts if text]).strip(), merged
@@ -455,14 +459,11 @@ class UnifiedLLMProvider(LLMProvider):
         }
         if temperature is not None:
             payload["temperature"] = float(temperature)
-        if self.reasoning_effort and self._resolved_provider_name(
-            resolved_model
-        ) not in {
-            "ollama",
-            "vllm",
-            "lmstudio",
-        }:
-            payload["reasoning_effort"] = self.reasoning_effort
+        apply_reasoning_effort(
+            payload,
+            reasoning_effort=self.reasoning_effort,
+            provider_name=self._resolved_provider_name(resolved_model),
+        )
         if timeout_seconds is not None:
             payload["timeout"] = float(timeout_seconds)
         self._apply_model_overrides(resolved_model, payload)
@@ -474,108 +475,11 @@ class UnifiedLLMProvider(LLMProvider):
 
         if should_stream:
             payload["stream"] = True
-            response_content: List[str] = []
-            reasoning_chunks: List[str] = []
-            streamed_tool_calls: Dict[int, Dict[str, Any]] = {}
-            finish_reason = "stop"
-            usage: Dict[str, int] = {}
-
             stream = await client.chat.completions.create(**payload)
-            async for chunk in stream:
-                choices = self._get_value(chunk, "choices", None)
-                if not choices:
-                    chunk_usage = self._get_value(chunk, "usage", None)
-                    if chunk_usage:
-                        usage = {
-                            "prompt_tokens": int(
-                                self._get_value(chunk_usage, "prompt_tokens", 0) or 0
-                            ),
-                            "completion_tokens": int(
-                                self._get_value(chunk_usage, "completion_tokens", 0)
-                                or 0
-                            ),
-                            "total_tokens": int(
-                                self._get_value(chunk_usage, "total_tokens", 0) or 0
-                            ),
-                        }
-                    continue
-                delta = self._get_value(choices[0], "delta", None)
-                content = str(self._get_value(delta, "content", "") or "")
-                reasoning = self._get_value(delta, "reasoning_content", None)
-                if reasoning and on_token:
-                    on_token(f"<think>{reasoning}</think>")
-                    reasoning_chunks.append(str(reasoning))
-                if content:
-                    if on_token:
-                        on_token(content)
-                    response_content.append(content)
-                delta_tool_calls = self._get_value(delta, "tool_calls", None)
-                if isinstance(delta_tool_calls, (list, tuple)):
-                    for fallback_idx, tc_delta in enumerate(delta_tool_calls):
-                        raw_idx = self._get_value(tc_delta, "index", None)
-                        slot = (
-                            int(raw_idx)
-                            if isinstance(raw_idx, int)
-                            and not isinstance(raw_idx, bool)
-                            else fallback_idx
-                        )
-                        entry = streamed_tool_calls.setdefault(
-                            slot,
-                            {"id": "", "name": "", "arguments": []},
-                        )
-                        tc_id = str(self._get_value(tc_delta, "id", "") or "").strip()
-                        if tc_id:
-                            entry["id"] = tc_id
-                        fn_delta = self._get_value(tc_delta, "function", None)
-                        if fn_delta is not None:
-                            fn_name = str(
-                                self._get_value(fn_delta, "name", "") or ""
-                            ).strip()
-                            if fn_name:
-                                entry["name"] = fn_name
-                            fn_args = self._get_value(fn_delta, "arguments", None)
-                            if isinstance(fn_args, str) and fn_args:
-                                entry["arguments"].append(fn_args)
-                chunk_finish = self._get_value(choices[0], "finish_reason", None)
-                if chunk_finish:
-                    finish_reason = str(chunk_finish)
-
-            parsed_tool_calls: List[ToolCallRequest] = []
-            for idx, slot in enumerate(sorted(streamed_tool_calls)):
-                entry = streamed_tool_calls[slot]
-                name = str(entry.get("name") or "").strip()
-                if not name:
-                    continue
-                parsed_tool_calls.append(
-                    ToolCallRequest(
-                        id=str(entry.get("id") or f"call_{idx}"),
-                        name=name,
-                        arguments=self._parse_tool_call_arguments(
-                            "".join(entry.get("arguments") or [])
-                        ),
-                    )
-                )
-            content_text = "".join(response_content)
-            reasoning_text = "".join(reasoning_chunks) if reasoning_chunks else None
-            if (
-                not content_text
-                and not parsed_tool_calls
-                and not reasoning_text
-                and finish_reason == "stop"
-            ):
-                return LLMResponse(
-                    content="Model provider returned an empty streamed response.",
-                    finish_reason="error",
-                    usage=usage,
-                    error_kind="empty",
-                    error_should_retry=True,
-                )
-            return LLMResponse(
-                content=content_text,
-                tool_calls=parsed_tool_calls,
-                finish_reason=finish_reason,
-                usage=usage,
-                reasoning_content=reasoning_text,
+            return await consume_openai_chat_stream(
+                stream,
+                on_token=on_token,
+                parse_arguments=self._parse_tool_call_arguments,
             )
 
         completion = await client.chat.completions.create(**payload)
@@ -715,18 +619,7 @@ class UnifiedLLMProvider(LLMProvider):
                 )
             )
 
-        usage_obj = self._get_value(completion, "usage", None)
-        usage = {}
-        if usage_obj is not None:
-            usage = {
-                "prompt_tokens": int(
-                    self._get_value(usage_obj, "prompt_tokens", 0) or 0
-                ),
-                "completion_tokens": int(
-                    self._get_value(usage_obj, "completion_tokens", 0) or 0
-                ),
-                "total_tokens": int(self._get_value(usage_obj, "total_tokens", 0) or 0),
-            }
+        usage = extract_openai_usage(self._get_value(completion, "usage", None))
 
         content = str(self._get_value(message, "content", "") or "")
         finish_reason = str(self._get_value(choice, "finish_reason", "stop") or "stop")

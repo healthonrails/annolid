@@ -8,6 +8,13 @@ from typing import Any, Optional, Sequence
 
 from .models import ColabPredictRequest, ColabTrainRequest, normalize_accelerator
 from .packaging import build_pip_install_spec, format_command_shell
+from .runner_snippets import (
+    SNIPPET_ENSURE_YOLO_LABELME_QT,
+    SNIPPET_FILTER_SUPPORTED_CLI_FLAGS,
+    SNIPPET_NORMALIZE_YOLO_YAML,
+    SNIPPET_PACKAGE_OUTPUT_DIR,
+    SNIPPET_SAFE_EXTRACT_ZIP,
+)
 
 ANNOLID_GITHUB_REPO = "healthonrails/annolid"
 ANNOLID_DEFAULT_BRANCH = "main"
@@ -231,6 +238,13 @@ def generate_job_notebook(
         ),
     ]
 
+    extract_and_normalize_block = (
+        f"{SNIPPET_SAFE_EXTRACT_ZIP}\n"
+        f"{SNIPPET_NORMALIZE_YOLO_YAML}\n"
+        "safe_extract_zip(src_archive, INPUT_DIR)\n"
+        "normalize_extracted_yolo_yaml_paths(INPUT_DIR, log_fn=print)\n"
+        "print('Extracted input files to:', INPUT_DIR)\n"
+    )
     if use_drive:
         cells.append(_md_cell("## 3. Mount Google Drive & Stage Inputs"))
         cells.append(
@@ -254,24 +268,7 @@ def generate_job_notebook(
                 "    uploaded = files.upload()\n"
                 "    first_name = next(iter(uploaded.keys()))\n"
                 "    src_archive = Path('/content') / first_name\n\n"
-                "with zipfile.ZipFile(src_archive, 'r') as zf:\n"
-                "    for info in zf.infolist():\n"
-                "        dest = (INPUT_DIR / info.filename).resolve()\n"
-                "        if INPUT_DIR.resolve() != dest and INPUT_DIR.resolve() not in dest.parents:\n"
-                "            raise ValueError(f'Unsafe archive path: {info.filename}')\n"
-                "        if info.is_dir():\n"
-                "            dest.mkdir(parents=True, exist_ok=True)\n"
-                "            continue\n"
-                "        dest.parent.mkdir(parents=True, exist_ok=True)\n"
-                "        with zf.open(info, 'r') as s, open(dest, 'wb') as d:\n"
-                "            shutil.copyfileobj(s, d)\n"
-                "import yaml as _yaml\n"
-                "for _yml in list(INPUT_DIR.glob('data.yaml')) + list(INPUT_DIR.glob('*/data.yaml')):\n"
-                "    _cfg = _yaml.safe_load(_yml.read_text(encoding='utf-8'))\n"
-                "    if isinstance(_cfg, dict) and str(_cfg.get('path', '')).strip() in {'', '.'}:\n"
-                "        _cfg['path'] = str(_yml.parent.resolve())\n"
-                "        _yml.write_text(_yaml.safe_dump(_cfg, sort_keys=False), encoding='utf-8')\n"
-                "print('Extracted input files to:', INPUT_DIR)\n"
+                + extract_and_normalize_block
             )
         )
     else:
@@ -290,25 +287,8 @@ def generate_job_notebook(
                 f"print('Please upload {input_archive_name} created by Annolid:')\n"
                 "uploaded = files.upload()\n"
                 "first_name = next(iter(uploaded.keys()))\n"
-                "src_archive = Path('/content') / first_name\n"
-                "with zipfile.ZipFile(src_archive, 'r') as zf:\n"
-                "    for info in zf.infolist():\n"
-                "        dest = (INPUT_DIR / info.filename).resolve()\n"
-                "        if INPUT_DIR.resolve() != dest and INPUT_DIR.resolve() not in dest.parents:\n"
-                "            raise ValueError(f'Unsafe archive path: {info.filename}')\n"
-                "        if info.is_dir():\n"
-                "            dest.mkdir(parents=True, exist_ok=True)\n"
-                "            continue\n"
-                "        dest.parent.mkdir(parents=True, exist_ok=True)\n"
-                "        with zf.open(info, 'r') as s, open(dest, 'wb') as d:\n"
-                "            shutil.copyfileobj(s, d)\n"
-                "import yaml as _yaml\n"
-                "for _yml in list(INPUT_DIR.glob('data.yaml')) + list(INPUT_DIR.glob('*/data.yaml')):\n"
-                "    _cfg = _yaml.safe_load(_yml.read_text(encoding='utf-8'))\n"
-                "    if isinstance(_cfg, dict) and str(_cfg.get('path', '')).strip() in {'', '.'}:\n"
-                "        _cfg['path'] = str(_yml.parent.resolve())\n"
-                "        _yml.write_text(_yaml.safe_dump(_cfg, sort_keys=False), encoding='utf-8')\n"
-                "print('Extracted input files to:', INPUT_DIR)\n"
+                "src_archive = Path('/content') / first_name\n\n"
+                + extract_and_normalize_block
             )
         )
 
@@ -322,37 +302,16 @@ def generate_job_notebook(
             "import os, re, shutil, subprocess, sys, time\n\n"
             "os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')\n"
             f"MODEL_NAME = {model!r}\n"
-            f"REMOTE_CMD = {cmd_json}\n"
-            "if MODEL_NAME == 'yolo_labelme':\n"
-            "    _qt_probe = subprocess.run([sys.executable, '-c', 'import annolid.segmentation.yolos'], capture_output=True, text=True)\n"
-            "    if _qt_probe.returncode != 0 and 'QtBindingsNotFoundError' in ((_qt_probe.stderr or '') + (_qt_probe.stdout or '')):\n"
-            "        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'PySide6-Essentials>=6.7.0'], check=True)\n\n"
+            f"REMOTE_CMD = {cmd_json}\n\n"
+            f"{SNIPPET_ENSURE_YOLO_LABELME_QT}\n"
+            f"{SNIPPET_FILTER_SUPPORTED_CLI_FLAGS}\n"
+            "def _install_pkg(spec: str) -> None:\n"
+            "    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', spec], check=True)\n\n"
+            "ensure_yolo_labelme_qt_bindings(MODEL_NAME, _install_pkg, log_fn=print)\n\n"
             "cmd = list(REMOTE_CMD)\n"
             "if cmd and cmd[0] == 'annolid-run' and not shutil.which('annolid-run'):\n"
             "    cmd = [sys.executable, '-m', 'annolid.engine.cli', *cmd[1:]]\n\n"
-            "sub_idx = next((i for i, t in enumerate(cmd[:-1]) if t in {'train', 'predict'}), -1)\n"
-            "if sub_idx != -1 and sub_idx + 1 < len(cmd):\n"
-            "    _hp = subprocess.run([*cmd[:sub_idx + 2], '--help-model'], capture_output=True, text=True)\n"
-            "    _ht = (_hp.stdout or '') + '\\n' + (_hp.stderr or '')\n"
-            "    if _hp.returncode == 0 and '--help' in _ht:\n"
-            "        _supported = set(re.findall(r'--[a-z0-9][a-z0-9-]*', _ht))\n"
-            "        _opt_val = {'--name', '--preset', '--conf', '--iou', '--imgsz', '--batch', '--save-video'}\n"
-            "        _opt_bool = {'--resume', '--save-csv', '--plots'}\n"
-            "        _filtered = list(cmd[:sub_idx + 2])\n"
-            "        _i = sub_idx + 2\n"
-            "        while _i < len(cmd):\n"
-            "            _tok = cmd[_i]\n"
-            "            if _tok in _opt_val and _tok not in _supported:\n"
-            "                print(f'[WARN] Remote annolid does not support {_tok}; skipping.')\n"
-            "                _i += 2 if _i + 1 < len(cmd) and not cmd[_i + 1].startswith('-') else 1\n"
-            "                continue\n"
-            "            if _tok in _opt_bool and _tok not in _supported:\n"
-            "                print(f'[WARN] Remote annolid does not support {_tok}; skipping.')\n"
-            "                _i += 1\n"
-            "                continue\n"
-            "            _filtered.append(_tok)\n"
-            "            _i += 1\n"
-            "        cmd = _filtered\n\n"
+            "cmd = filter_supported_cli_flags(cmd, log_fn=print)\n\n"
             "started = time.time()\n"
             "print('Executing:', ' '.join(cmd))\n"
             "proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)\n"
@@ -372,15 +331,10 @@ def generate_job_notebook(
         _code_cell(
             "import json, shutil, zipfile\n"
             "from pathlib import Path\n\n"
+            f"{SNIPPET_PACKAGE_OUTPUT_DIR}\n"
             "OUTPUT_ARCHIVE = JOB_ROOT / 'output_bundle.zip'\n"
             "RESULT_MANIFEST = JOB_ROOT / 'job_result.json'\n"
-            "artifacts = []\n"
-            "with zipfile.ZipFile(OUTPUT_ARCHIVE, 'w', compression=zipfile.ZIP_DEFLATED) as zf:\n"
-            "    for p in sorted(OUTPUT_DIR.rglob('*')):\n"
-            "        if p.is_file():\n"
-            "            rel = p.relative_to(OUTPUT_DIR).as_posix()\n"
-            "            zf.write(p, rel)\n"
-            "            artifacts.append(rel)\n\n"
+            "artifacts = package_output_dir(OUTPUT_DIR, OUTPUT_ARCHIVE)\n\n"
             "result = {\n"
             f"    'job_id': {job_id!r},\n"
             f"    'kind': {kind!r},\n"

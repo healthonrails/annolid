@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any, Sequence
 
 from .function_base import FunctionTool
 from .common import _is_probably_text_file, _iter_text_files, _resolve_read_path
+
+logger = logging.getLogger(__name__)
 
 
 class CodeSearchTool(FunctionTool):
@@ -106,8 +109,13 @@ class CodeSearchTool(FunctionTool):
                 if search_root.is_dir():
                     rel_name = str(file_path.relative_to(search_root))
                     rel_path = rel_name
-            except Exception:
-                pass
+            except (ValueError, OSError):
+                logger.debug(
+                    "Unable to compute path %s relative to %s",
+                    file_path,
+                    search_root,
+                    exc_info=True,
+                )
             if not Path(rel_name).match(file_glob):
                 continue
             if not file_path.is_file():

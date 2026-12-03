@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
+
+logger = logging.getLogger(__name__)
 
 ColabBackendKind = Literal["auto", "cli", "api", "notebook"]
 ColabAuthMethod = Literal["auto", "personal", "oauth2", "adc", "colab-cli", "drive"]
@@ -71,13 +74,14 @@ def colab_home_dir() -> Path:
 
 
 def normalize_accelerator(value: Optional[str]) -> str:
-    raw = str(value or "T4").strip().upper().replace("-", "_")
+    raw = "_".join(str(value or "T4").strip().upper().replace("-", "_").split())
     aliases = {
         "": "T4",
         "NONE": "CPU",
         "GPU": "T4",
         "GPU_T4": "T4",
         "NVIDIA_T4": "T4",
+        "TESLA_T4": "T4",
         "GPU_L4": "L4",
         "NVIDIA_L4": "L4",
         "GPU_A100": "A100",
@@ -91,7 +95,12 @@ def normalize_accelerator(value: Optional[str]) -> str:
     }
     normalized = aliases.get(raw, raw)
     if normalized not in SUPPORTED_ACCELERATORS:
-        return normalized
+        logger.warning(
+            "Unrecognized Colab accelerator %r (normalized=%r); supported accelerators: %s",
+            value,
+            normalized,
+            ", ".join(SUPPORTED_ACCELERATORS),
+        )
     return normalized
 
 

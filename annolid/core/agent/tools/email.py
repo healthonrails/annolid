@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import email
 import imaplib
 import mimetypes
@@ -258,6 +259,7 @@ class ListEmailsTool(FunctionTool):
             return "Error: IMAP credentials not configured."
 
         def _sync_list():
+            mail = None
             try:
                 mail = imaplib.IMAP4_SSL(
                     self._imap_host,
@@ -282,7 +284,11 @@ class ListEmailsTool(FunctionTool):
                     status, msg_data = mail.fetch(
                         mail_id, "(RFC822.SIZE BODY[HEADER.FIELDS (SUBJECT FROM DATE)])"
                     )
-                    if status != "OK":
+                    if (
+                        status != "OK"
+                        or not msg_data
+                        or not isinstance(msg_data[0], tuple)
+                    ):
                         continue
                     msg = email.message_from_bytes(msg_data[0][1])
                     results.append(
@@ -292,14 +298,17 @@ class ListEmailsTool(FunctionTool):
                         f"Date: {_sanitize_header_display(msg['Date'])}"
                     )
 
-                mail.close()
-                mail.logout()
-
                 if not results:
                     return "No emails found matching criteria."
                 return UNTRUSTED_EMAIL_CONTENT_BANNER + "\n" + "\n".join(results)
             except Exception as e:
                 return f"Error listing emails: {e}"
+            finally:
+                if mail is not None:
+                    with contextlib.suppress(Exception):
+                        mail.close()
+                    with contextlib.suppress(Exception):
+                        mail.logout()
 
         return await asyncio.to_thread(_sync_list)
 
@@ -349,6 +358,7 @@ class ReadEmailTool(FunctionTool):
             return "Error: Invalid email_id; expected a numeric IMAP message ID."
 
         def _sync_read():
+            mail = None
             try:
                 mail = imaplib.IMAP4_SSL(
                     self._imap_host,
@@ -398,12 +408,15 @@ class ReadEmailTool(FunctionTool):
 
                 # Mark as seen
                 mail.store(email_id_bytes, "+FLAGS", "\\Seen")
-
-                mail.close()
-                mail.logout()
                 return "\n".join(res)
             except Exception as e:
                 return f"Error reading email: {e}"
+            finally:
+                if mail is not None:
+                    with contextlib.suppress(Exception):
+                        mail.close()
+                    with contextlib.suppress(Exception):
+                        mail.logout()
 
         return await asyncio.to_thread(_sync_read)
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -28,6 +29,8 @@ from .tools import (
 )
 
 AnnounceCallback = Callable[[str, str, str, str, str], Awaitable[None] | None]
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -172,6 +175,7 @@ class SubagentManager:
         *,
         announce: bool = True,
     ) -> str:
+        loop: Any = None
         try:
             loop_or_coro = self._loop_factory()
             if asyncio.iscoroutine(loop_or_coro):
@@ -204,6 +208,25 @@ class SubagentManager:
             meta.result = f"Error: {exc}"
             return meta.result
         finally:
+            if loop is not None:
+                close_fn = getattr(loop, "close", None)
+                if callable(close_fn):
+                    try:
+                        closed = close_fn()
+                        if asyncio.iscoroutine(closed):
+                            await closed
+                    except (
+                        RuntimeError,
+                        OSError,
+                        ValueError,
+                        TypeError,
+                        AttributeError,
+                    ):
+                        logger.debug(
+                            "Failed closing subagent loop for task %s",
+                            meta.task_id,
+                            exc_info=True,
+                        )
             meta.finished_at = datetime.now(timezone.utc).isoformat()
             if announce:
                 await self._announce(meta)

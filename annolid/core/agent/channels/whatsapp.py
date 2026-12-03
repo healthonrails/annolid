@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import hashlib
 import hmac
 import json
@@ -8,7 +9,7 @@ from pathlib import Path
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from annolid.core.agent.bus import OutboundMessage
 from annolid.core.agent.security_network import validate_public_url_target
@@ -18,6 +19,11 @@ from annolid.utils.safe_http import read_bounded, safe_urlopen
 from .base import BaseChannel
 
 SendCallback = Callable[[OutboundMessage], Awaitable[None] | None]
+
+_VERIFIED_SELF_CHAT_ALLOW: ContextVar[bool] = ContextVar(
+    "annolid_whatsapp_verified_self_chat_allow",
+    default=False,
+)
 
 
 class WhatsAppChannel(BaseChannel):
@@ -146,17 +152,40 @@ class WhatsAppChannel(BaseChannel):
         )
 
     def is_allowed(self, sender_id: str) -> bool:
-        """Permit explicit self-label senders only in local bridge DM mode.
+        """Enforce ``allow_from`` without letting raw display names bypass it.
 
-        In Cloud API webhook mode (no ``bridge_url``), never allow display-name
-        labels to bypass a configured ``allow_from`` allowlist. Avoid matching
-        arbitrary substrings like ``"(you)"`` which an external contact can
-        spoof in their profile or group name.
+        Self-chat bypasses are granted only inside :meth:`ingest` when the event
+        is verified as a local bridge self-chat DM (never for raw display-name
+        fallback strings like ``"me"``, ``"self"``, ``"you"``, or spoofed
+        contacts).
         """
-        sender = str(sender_id or "").strip().lower()
-        if self._bridge_url and sender in self.SELF_LABELS:
+        if _VERIFIED_SELF_CHAT_ALLOW.get():
             return True
         return super().is_allowed(sender_id)
+
+    def _is_verified_self_chat(
+        self,
+        *,
+        sender_id: str,
+        chat_id: str,
+        metadata: Mapping[str, Any],
+    ) -> bool:
+        if not self._bridge_url or bool(metadata.get("is_group")):
+            return False
+        if bool(metadata.get("is_self_chat")):
+            return True
+        # Preserve direct local self-note thread ("Message yourself") when
+        # both sender and chat match and the message did not arrive as an
+        # unverified inbound bridge display-name fallback.
+        sender_low = str(sender_id or "").strip().lower()
+        chat_low = str(chat_id or "").strip().lower()
+        if (
+            not bool(metadata.get("from_bridge"))
+            and sender_low == "message yourself"
+            and chat_low == "message yourself"
+        ):
+            return True
+        return False
 
     def _remember_sent_content(self, content: str) -> None:
         text = str(content or "").strip()
@@ -214,20 +243,30 @@ class WhatsAppChannel(BaseChannel):
         metadata: Optional[dict[str, Any]] = None,
     ) -> bool:
         meta = dict(metadata or {})
-        # Group chats must never leverage the local DM self-chat label exemption.
+        # Group chats must never leverage the local DM self-chat exemption.
         if bool(meta.get("is_group")) and not super().is_allowed(sender_id):
             logger.warning(
                 "Access denied for WhatsApp group sender %s (not in allow_from).",
                 sender_id,
             )
             return False
-        return await self._handle_message(
+        verified_self_chat = self._is_verified_self_chat(
             sender_id=sender_id,
             chat_id=chat_id,
-            content=content,
-            media=media,
             metadata=meta,
         )
+        token = _VERIFIED_SELF_CHAT_ALLOW.set(True) if verified_self_chat else None
+        try:
+            return await self._handle_message(
+                sender_id=sender_id,
+                chat_id=chat_id,
+                content=content,
+                media=media,
+                metadata=meta,
+            )
+        finally:
+            if token is not None:
+                _VERIFIED_SELF_CHAT_ALLOW.reset(token)
 
     async def ingest_webhook_payload(self, payload: dict[str, Any]) -> int:
         """Parse WhatsApp Cloud API webhook payload and ingest message events."""
@@ -685,6 +724,14 @@ class WhatsAppChannel(BaseChannel):
         if not content:
             return None
 
+        is_self_chat = bool(data.get("is_self_chat") or data.get("isSelfChat"))
+        if not is_self_chat and not is_group and is_outgoing:
+            if (
+                sender_id.strip().lower() == "message yourself"
+                and chat_id.strip().lower() == "message yourself"
+            ):
+                is_self_chat = True
+
         metadata = {
             "message_id": message_id,
             "timestamp": data.get("timestamp"),
@@ -692,6 +739,8 @@ class WhatsAppChannel(BaseChannel):
             "conversation_type": "group" if is_group else "dm",
             "is_dm": not is_group,
             "bridge_direction": direction,
+            "from_bridge": True,
+            "is_self_chat": is_self_chat,
         }
         media_type = str(data.get("media_type", "") or "").strip().lower()
         if media:

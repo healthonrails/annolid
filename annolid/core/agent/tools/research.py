@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
@@ -17,6 +18,8 @@ from .common import (
     _resolve_write_path,
 )
 from .function_base import FunctionTool
+
+logger = logging.getLogger(__name__)
 
 assess_paper_draft_quality = None
 build_research_preflight_packet = None
@@ -549,8 +552,11 @@ class DraftPaperSwarmTool(FunctionTool):
                     for p in sig.parameters.values()
                 ):
                     run_kwargs["resolve_budget"] = False
-            except Exception:
-                pass
+            except (ValueError, TypeError, AttributeError):
+                logger.debug(
+                    "Unable to inspect signature of run_paper_drafting_swarm",
+                    exc_info=True,
+                )
 
             result = await run_paper_drafting_swarm(**run_kwargs)
 

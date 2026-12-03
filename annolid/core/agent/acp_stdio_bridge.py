@@ -68,9 +68,15 @@ class ACPStdioBridge:
         self._output = output_stream or sys.stdout
         self._write_lock = asyncio.Lock()
         self._shutdown_requested = False
+        self._request_tasks: set[asyncio.Task[Any]] = set()
         self._sessions: Dict[str, ACPClientSession] = {}
         self._max_client_sessions = max(1, int(max_client_sessions))
         self._idle_ttl_seconds = max(1.0, float(idle_ttl_seconds))
+
+    async def _handle_and_emit(self, payload: Any) -> None:
+        response = await self.handle_request(payload)
+        if response is not None:
+            await self._emit_json(response)
 
     async def serve(self) -> int:
         previous_callback = self._manager.set_announce_callback(
@@ -95,10 +101,29 @@ class ACPStdioBridge:
                         )
                     )
                     continue
-                response = await self.handle_request(payload)
-                if response is not None:
-                    await self._emit_json(response)
+                task = asyncio.create_task(self._handle_and_emit(payload))
+                self._request_tasks.add(task)
+                task.add_done_callback(self._request_tasks.discard)
+                is_shutdown = (
+                    isinstance(payload, Mapping)
+                    and self._normalize_method_name(str(payload.get("method") or ""))
+                    == "shutdown"
+                )
+                if is_shutdown:
+                    await task
+                else:
+                    # Yield once so fast non-blocking requests finish in arrival order
+                    # while long-running requests (like `prompt`) stay backgrounded.
+                    await asyncio.sleep(0)
         finally:
+            if self._shutdown_requested:
+                for session in list(self._sessions.values()):
+                    pending = session.pending_prompt
+                    if pending is not None and not pending.done():
+                        pending.set_result({"stopReason": "cancelled"})
+            pending_tasks = list(self._request_tasks)
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
             self._manager.set_announce_callback(previous_callback)
         return 0
 
@@ -233,22 +258,23 @@ class ACPStdioBridge:
             session.pending_prompt = future
             session.active_request_id = request_id
             session.last_touched_at = _now_monotonic()
-            ok = await self._manager.send_message(
-                session.harness_session_id, prompt_text
-            )
-            if not ok:
-                session.pending_prompt = None
-                session.active_request_id = None
-                raise ACPBridgeError(
-                    -32004,
-                    "Session not found or closed",
-                    data={"session_id": session_id},
+            try:
+                ok = await self._manager.send_message(
+                    session.harness_session_id, prompt_text
                 )
-            result = await future
-            session.pending_prompt = None
-            session.active_request_id = None
-            session.last_touched_at = _now_monotonic()
-            return result
+                if not ok:
+                    raise ACPBridgeError(
+                        -32004,
+                        "Session not found or closed",
+                        data={"session_id": session_id},
+                    )
+                result = await future
+                return result
+            finally:
+                if session.active_request_id == request_id:
+                    session.pending_prompt = None
+                    session.active_request_id = None
+                session.last_touched_at = _now_monotonic()
         if method_name == "cancel":
             session_id = self._required_text(normalized_params, "session_id")
             session = self._get_client_session(session_id)
@@ -392,10 +418,8 @@ class ACPStdioBridge:
         client_session = self._find_client_session_by_harness_id(session_id)
         if client_session is not None:
             client_session.last_touched_at = _now_monotonic()
-            if (
-                client_session.pending_prompt is not None
-                and not client_session.pending_prompt.done()
-            ):
+            pending = client_session.pending_prompt
+            if pending is not None and not pending.done():
                 stop_reason = "end_turn" if status == "idle" else "refusal"
                 if status == "closed":
                     stop_reason = "cancelled"
@@ -412,7 +436,8 @@ class ACPStdioBridge:
                         },
                     }
                 )
-                client_session.pending_prompt.set_result({"stopReason": stop_reason})
+                if not pending.done():
+                    pending.set_result({"stopReason": stop_reason})
         await self._emit_json(
             {
                 "jsonrpc": "2.0",

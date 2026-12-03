@@ -275,7 +275,7 @@ async def _request_codex_websocket(
             "`.venv/bin/pip install websockets`."
         ) from exc
 
-    async with asyncio.timeout(timeout_seconds):
+    async def _run_ws() -> Tuple[str, List[ToolCallRequest], str, str]:
         async with websockets.connect(
             url,
             additional_headers=headers,
@@ -300,6 +300,8 @@ async def _request_codex_websocket(
                             return
 
             return await _consume_event_stream(_iter_events(), on_token=on_token)
+
+    return await asyncio.wait_for(_run_ws(), timeout=timeout_seconds)
 
 
 def _convert_tools(tools: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:

@@ -57,6 +57,36 @@ _DATA_URL_IMAGE_RE = re.compile(
     re.DOTALL,
 )
 
+_ALLOWED_IMAGE_EXTENSIONS = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
+)
+
+
+def _is_allowed_local_image_path(
+    path: Path,
+    *,
+    allowed_read_roots: Optional[Sequence[str | Path]] = None,
+) -> bool:
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        return False
+    if not resolved.is_file():
+        return False
+    if resolved.suffix.lower() not in _ALLOWED_IMAGE_EXTENSIONS:
+        return False
+    if allowed_read_roots:
+        roots = [
+            Path(root).expanduser().resolve()
+            for root in allowed_read_roots
+            if str(root or "").strip()
+        ]
+        if roots and not any(
+            resolved == root or root in resolved.parents for root in roots
+        ):
+            return False
+    return True
+
 
 def _normalize_agy_effort(value: Any) -> str:
     raw = str(value or "").strip().lower()
@@ -83,7 +113,7 @@ def normalize_antigravity_model_and_effort(
 
     effort = _normalize_agy_effort(reasoning_effort)
     if not text:
-        if effort in {"low", "medium", "high", "xhigh"}:
+        if effort in {"low", "medium", "high", "xhigh", "max"}:
             return f"gemini-4-neon-{effort}", ""
         return DEFAULT_ANTIGRAVITY_CLI_MODEL, ""
 
@@ -114,12 +144,14 @@ class AntigravityCLIResolved:
     reasoning_effort: str = ""
     session_id: str = ""
     sandbox: str = "read-only"
+    configured_reasoning_effort: str = ""
 
 
 def resolve_antigravity_cli(config: Any) -> AntigravityCLIResolved:
     params = dict(getattr(config, "params", {}) or {})
     raw_model = str(getattr(config, "model", "") or "").strip()
     raw_effort = str(params.get("reasoning_effort") or "").strip()
+    configured_effort = _normalize_agy_effort(raw_effort)
     model, effort = normalize_antigravity_model_and_effort(raw_model, raw_effort)
     cli_path = str(params.get("cli_path") or "").strip() or DEFAULT_ANTIGRAVITY_CLI
     workdir = str(params.get("workdir") or "").strip() or os.getcwd()
@@ -134,6 +166,7 @@ def resolve_antigravity_cli(config: Any) -> AntigravityCLIResolved:
         reasoning_effort=effort,
         session_id=session_id,
         sandbox=sandbox,
+        configured_reasoning_effort=configured_effort,
     )
 
 
@@ -141,6 +174,7 @@ def _extract_images_from_messages(
     messages: Sequence[Mapping[str, Any]],
     *,
     temp_dir: Path,
+    allowed_read_roots: Optional[Sequence[str | Path]] = None,
 ) -> List[str]:
     """Collect local image paths from messages, materializing inline data URIs if needed."""
     paths: List[str] = []
@@ -151,12 +185,28 @@ def _extract_images_from_messages(
         text = str(raw_path or "").strip()
         if not text:
             return
+        if text.startswith("file://"):
+            text = text[7:]
         resolved = Path(text).expanduser()
-        if resolved.is_file():
+        if _is_allowed_local_image_path(
+            resolved, allowed_read_roots=allowed_read_roots
+        ):
             norm = str(resolved.resolve())
             if norm not in seen:
                 seen.add(norm)
                 paths.append(norm)
+
+    def _add_image_ref(raw_ref: Any) -> None:
+        ref = raw_ref.get("url") if isinstance(raw_ref, Mapping) else raw_ref
+        if not isinstance(ref, str):
+            return
+        text = ref.strip()
+        if not text:
+            return
+        if text.startswith("data:image/"):
+            _materialize_data_uri(text)
+        else:
+            _add_path(text)
 
     def _materialize_data_uri(uri: str) -> None:
         nonlocal data_idx
@@ -188,10 +238,7 @@ def _extract_images_from_messages(
             continue
         for img in msg.get("images") or []:
             if isinstance(img, str):
-                if img.startswith("data:image/"):
-                    _materialize_data_uri(img)
-                else:
-                    _add_path(img)
+                _add_image_ref(img)
         if isinstance(msg.get("image_path"), str):
             _add_path(msg.get("image_path"))
         content = msg.get("content")
@@ -203,17 +250,14 @@ def _extract_images_from_messages(
                 if btype == "image_path":
                     _add_path(block.get("image_path") or block.get("path"))
                 elif btype == "image_url":
-                    url_obj = block.get("image_url")
-                    url_str = (
-                        url_obj.get("url") if isinstance(url_obj, Mapping) else url_obj
+                    _add_image_ref(block.get("image_url"))
+                elif btype == "input_image":
+                    _add_image_ref(
+                        block.get("image_url")
+                        or block.get("image_path")
+                        or block.get("path")
+                        or block.get("url")
                     )
-                    if isinstance(url_str, str):
-                        if url_str.startswith("data:image/"):
-                            _materialize_data_uri(url_str)
-                        elif url_str.startswith("file://"):
-                            _add_path(url_str[7:])
-                        else:
-                            _add_path(url_str)
         break
 
     return paths
@@ -322,11 +366,13 @@ def run_antigravity_cli_prompt(
     reasoning_effort: str = "",
     cli_path: str = DEFAULT_ANTIGRAVITY_CLI,
     workdir: str = "",
+    sandbox: str = "",
     image_paths: Sequence[str] = (),
     json_schema: Optional[Mapping[str, Any] | str] = None,
     timeout_seconds: float = 240.0,
     cancel_event: Optional[ThreadEvent] = None,
     extra_dirs: Sequence[str] = (),
+    allowed_read_roots: Optional[Sequence[str | Path]] = None,
 ) -> Dict[str, Any]:
     """Run a single headless `agy -p` turn using the user's signed-in Antigravity account."""
     resolved_cli = resolve_antigravity_cli_executable(cli_path)
@@ -352,11 +398,26 @@ def run_antigravity_cli_prompt(
         "json",
         "--disable-slash-commands",
     ]
+    if str(sandbox or "").strip().lower() == "read-only":
+        cmd.append("--sandbox")
     if agy_effort:
         cmd.extend(["--effort", agy_effort])
 
     added_dirs: set[str] = {resolved_workdir}
-    for path_item in list(image_paths) + list(extra_dirs):
+    for path_item in list(image_paths):
+        raw_p = str(path_item or "").strip()
+        if not raw_p:
+            continue
+        p_obj = Path(raw_p).expanduser()
+        if not _is_allowed_local_image_path(
+            p_obj, allowed_read_roots=allowed_read_roots
+        ):
+            continue
+        dir_str = str(p_obj.resolve().parent)
+        if dir_str and dir_str not in added_dirs:
+            added_dirs.add(dir_str)
+            cmd.extend(["--add-dir", dir_str])
+    for path_item in list(extra_dirs):
         raw_p = str(path_item or "").strip()
         if not raw_p:
             continue
@@ -518,6 +579,12 @@ class AntigravityCLIProvider(LLMProvider):
         selected_model = str(
             model or self._resolved.model or DEFAULT_ANTIGRAVITY_CLI_MODEL
         )
+        effective_effort = (
+            self._resolved.configured_reasoning_effort
+            or self._resolved.reasoning_effort
+            if model
+            else self._resolved.reasoning_effort
+        )
         timeout_s = float(timeout_seconds) if timeout_seconds else 240.0
 
         with tempfile.TemporaryDirectory(prefix="annolid-agy-cli-") as tmpdir:
@@ -531,9 +598,10 @@ class AntigravityCLIProvider(LLMProvider):
                 runner_kwargs: Dict[str, Any] = {
                     "prompt": prompt,
                     "model": selected_model,
-                    "reasoning_effort": self._resolved.reasoning_effort,
+                    "reasoning_effort": effective_effort,
                     "cli_path": resolved_cli,
                     "workdir": self._resolved.workdir,
+                    "sandbox": self._resolved.sandbox,
                     "image_paths": image_paths,
                     "json_schema": json_schema,
                     "timeout_seconds": timeout_s,

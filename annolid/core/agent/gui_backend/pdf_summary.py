@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from pathlib import Path
 import re
 import time
@@ -12,6 +13,8 @@ from annolid.services.pdf_parsing import (
     normalize_pages_for_display,
 )
 from annolid.utils.atomic_io import atomic_write_text
+
+logger = logging.getLogger(__name__)
 
 _ABSTRACT_HEADING_RE = re.compile(
     r"(?im)^\s*(?:(?:\d+(?:\.\d+)*|[IVXLCDM]+)\.?\s+)?abstract\b(?:\s*[:.\-—]|\s*$)"
@@ -201,8 +204,18 @@ def summarize_active_pdf_with_cache(
         if callable(on_telemetry):
             try:
                 on_telemetry(dict(telemetry))
-            except Exception:
-                pass
+            except (
+                RuntimeError,
+                TypeError,
+                ValueError,
+                OSError,
+                AttributeError,
+                KeyError,
+            ):
+                logger.debug(
+                    "PDF summary telemetry callback failed",
+                    exc_info=True,
+                )
 
     state = get_pdf_state()
     if not isinstance(state, dict) or not bool(state.get("ok")):
@@ -286,8 +299,12 @@ def summarize_active_pdf_with_cache(
         extracted_text = f"# Extracted PDF Text\n\nSource: {pdf_path}\n\n{body}\n"
         try:
             atomic_write_text(cache_path, extracted_text, encoding="utf-8")
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError):
+            logger.debug(
+                "Failed writing extracted PDF cache to %s",
+                cache_path,
+                exc_info=True,
+            )
     telemetry["extract_ms"] = round((time.perf_counter() - extract_started) * 1000.0, 1)
     telemetry["text_chars"] = len(extracted_text)
 

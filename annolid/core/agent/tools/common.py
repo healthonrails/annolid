@@ -1,12 +1,31 @@
 from __future__ import annotations
 
 import contextlib
+from contextvars import ContextVar, Token
 import html
 import os
 import re
 from pathlib import Path
 from typing import Sequence
 from urllib.parse import urlparse
+
+_TURN_TOOL_CONTEXT: ContextVar[tuple[str, str] | None] = ContextVar(
+    "annolid_turn_tool_context",
+    default=None,
+)
+
+
+def get_turn_tool_context() -> tuple[str, str] | None:
+    return _TURN_TOOL_CONTEXT.get()
+
+
+def set_turn_tool_context(channel: str, chat_id: str) -> Token[tuple[str, str] | None]:
+    return _TURN_TOOL_CONTEXT.set((str(channel or ""), str(chat_id or "")))
+
+
+def reset_turn_tool_context(token: Token[tuple[str, str] | None]) -> None:
+    _TURN_TOOL_CONTEXT.reset(token)
+
 
 WORKSPACE_BOUNDARY_NOTE = (
     " This is a hard policy boundary, not a transient failure; do not retry "

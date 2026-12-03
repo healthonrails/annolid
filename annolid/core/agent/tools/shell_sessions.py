@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import re
+import logging
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -14,6 +14,14 @@ from annolid.core.agent.observability import emit_governance_event
 from annolid.core.agent.security_network import contains_private_url_target
 
 from .function_base import FunctionTool
+from .shell_guard import (
+    DEFAULT_DENY_PATTERNS,
+    build_sanitized_env,
+    matches_deny_pattern,
+    normalize_for_deny_scan,
+)
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -42,16 +50,15 @@ class ShellSessionManager:
         self.max_output_lines = max(200, int(max_output_lines))
         self._sessions: Dict[str, _ShellSession] = {}
         self._lock = asyncio.Lock()
-        self._deny_patterns: List[str] = [
-            r"(?:^|[\s;&|(`])rm\s+(?:[^\n;&|]*\s)?(?:-[a-z]*[rf][a-z]*|--recursive|--force)\b",
-            r"\bdel\s+/[fq]\b",
-            r"\brmdir\s+/s\b",
-            r"\b(format|mkfs|diskpart)\b",
-            r"\bdd\s+if=",
-            r">\s*/dev/sd",
-            r"\b(shutdown|reboot|poweroff)\b",
-            r":\(\)\s*\{.*\};\s*:",
-        ]
+        self._deny_patterns: List[str] = list(DEFAULT_DENY_PATTERNS)
+
+    @staticmethod
+    def _normalize_for_deny_scan(command: str) -> str:
+        return normalize_for_deny_scan(command)
+
+    @staticmethod
+    def _build_sanitized_env(workspace_root: Path | None = None) -> Dict[str, str]:
+        return build_sanitized_env(workspace_root)
 
     def _guard_private_url_target(self, text: str) -> str | None:
         blocked, error = contains_private_url_target(text)
@@ -63,14 +70,18 @@ class ShellSessionManager:
     def _guard_command(self, command: str) -> str | None:
         raw_cmd = str(command or "").strip()
         cmd = raw_cmd.lower()
+        normalized_cmd = self._normalize_for_deny_scan(raw_cmd).lower()
         if not cmd:
             return "empty_command"
         private_url_error = self._guard_private_url_target(raw_cmd)
         if private_url_error:
             return private_url_error
-        for pattern in self._deny_patterns:
-            if re.search(pattern, cmd):
-                return "dangerous_command"
+        if matches_deny_pattern(
+            raw_cmd,
+            self._deny_patterns,
+            normalized_command=normalized_cmd,
+        ):
+            return "dangerous_command"
         return None
 
     async def _append_output(self, session_id: str, line: str) -> None:
@@ -125,8 +136,12 @@ class ShellSessionManager:
         except asyncio.TimeoutError:
             try:
                 process.kill()
-            except Exception:
-                pass
+            except (OSError, RuntimeError):
+                logger.debug(
+                    "Failed to kill timed-out shell session %s",
+                    session_id,
+                    exc_info=True,
+                )
             async with self._lock:
                 sess = self._sessions.get(session_id)
                 if sess is None:
@@ -152,6 +167,7 @@ class ShellSessionManager:
         command: str,
         cwd: str,
         timeout_s: float = 0.0,
+        env: Optional[Dict[str, str]] = None,
     ) -> _ShellSession:
         blocked = self._guard_command(command)
         if blocked:
@@ -159,6 +175,7 @@ class ShellSessionManager:
         proc = await asyncio.create_subprocess_shell(
             command,
             cwd=cwd,
+            env=env,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -308,14 +325,17 @@ class ShellSessionManager:
                 "error": private_url_error,
                 "session_id": session_id,
             }
-        lower_payload = payload.lower()
-        for pattern in self._deny_patterns:
-            if re.search(pattern, lower_payload):
-                return {
-                    "ok": False,
-                    "error": "Command input blocked by safety guard (dangerous pattern detected)",
-                    "session_id": session_id,
-                }
+        normalized_payload = self._normalize_for_deny_scan(payload).lower()
+        if matches_deny_pattern(
+            payload,
+            self._deny_patterns,
+            normalized_command=normalized_payload,
+        ):
+            return {
+                "ok": False,
+                "error": "Command input blocked by safety guard (dangerous pattern detected)",
+                "session_id": session_id,
+            }
         if submit:
             payload += "\n"
         try:
@@ -487,11 +507,15 @@ class ExecStartTool(FunctionTool):
                 },
                 ensure_ascii=False,
             )
+        env: Optional[Dict[str, str]] = None
+        if self._restrict_to_workspace and self._allowed_dir is not None:
+            env = build_sanitized_env(self._allowed_dir)
         try:
             session = await manager.start(
                 command=cmd,
                 cwd=str(cwd_path),
                 timeout_s=max(0.0, float(timeout_s)),
+                env=env,
             )
         except ValueError as exc:
             return json.dumps(

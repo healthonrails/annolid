@@ -5,6 +5,7 @@ using the MCP protocol to connect to a Playwright MCP server.
 """
 
 import asyncio
+import builtins
 import ipaddress
 import json
 import re
@@ -383,11 +384,36 @@ async def _session_supports_evaluate(session: Any) -> bool:
     return supported
 
 
+def _mcp_browser_cleanup_errors() -> tuple[type[BaseException], ...]:
+    errors: list[type[BaseException]] = [
+        OSError,
+        RuntimeError,
+        TimeoutError,
+        asyncio.TimeoutError,
+        ValueError,
+        TypeError,
+        AttributeError,
+    ]
+    exc_group = getattr(builtins, "ExceptionGroup", None)
+    if isinstance(exc_group, type):
+        errors.append(exc_group)
+    try:
+        from mcp.shared.exceptions import McpError
+
+        errors.append(McpError)
+    except ImportError:
+        pass
+    return tuple(errors)
+
+
 async def _evict_unsafe_browser_tab(session: Any) -> None:
     try:
         await _call_mcp_tool_raw(session, "browser_navigate", {"url": "about:blank"})
-    except Exception:
-        pass
+    except _mcp_browser_cleanup_errors():
+        logger.debug(
+            "Failed evicting unsafe MCP browser tab to about:blank",
+            exc_info=True,
+        )
 
 
 async def _check_live_page_url(session: Any) -> Optional[str]:
@@ -602,16 +628,22 @@ async def _ensure_mcp_browser_session(mcp_servers: Dict[str, Any]) -> Optional[A
             if stack is not None:
                 try:
                     await stack.aclose()
-                except Exception:
-                    pass
+                except _mcp_browser_cleanup_errors():
+                    logger.debug(
+                        "Failed closing MCP browser AsyncExitStack after ImportError",
+                        exc_info=True,
+                    )
             return None
         except Exception as e:
             logger.error("Failed to connect to MCP browser: %s", e)
             if stack is not None:
                 try:
                     await stack.aclose()
-                except Exception:
-                    pass
+                except _mcp_browser_cleanup_errors():
+                    logger.debug(
+                        "Failed closing MCP browser AsyncExitStack after connect failure",
+                        exc_info=True,
+                    )
             return None
 
 
@@ -629,8 +661,11 @@ async def _close_mcp_browser_session() -> None:
         if stack is not None and (session_loop is None or session_loop is current_loop):
             try:
                 await stack.aclose()
-            except Exception:
-                pass
+            except _mcp_browser_cleanup_errors():
+                logger.debug(
+                    "Failed closing MCP browser session stack",
+                    exc_info=True,
+                )
 
 
 class _McpBrowserBaseTool(FunctionTool):

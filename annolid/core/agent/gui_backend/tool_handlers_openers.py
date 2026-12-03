@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from pathlib import Path
 from typing import Awaitable, Callable, Dict, List, Optional
@@ -12,6 +13,8 @@ from annolid.core.agent.gui_backend.heuristics import (
     strip_unbalanced_url_trailing_chars,
 )
 from annolid.core.agent.security_network import validate_public_url_target
+
+logger = logging.getLogger(__name__)
 
 _ARXIV_HOSTS = frozenset({"arxiv.org", "www.arxiv.org", "export.arxiv.org"})
 
@@ -227,9 +230,12 @@ async def open_pdf_tool(
                     "already_open": True,
                     "path": str(target_resolved),
                 }
-        except Exception:
+        except (OSError, RuntimeError, ValueError, TypeError):
             # If normalization fails, continue with open request.
-            pass
+            logger.debug(
+                "Failed normalizing active/target PDF paths for deduplication",
+                exc_info=True,
+            )
 
     if not invoke_open_pdf(resolved_path):
         return {"ok": False, "error": "Failed to queue GUI PDF open action"}

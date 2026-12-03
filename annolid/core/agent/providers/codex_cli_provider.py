@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import Event as ThreadEvent, Lock
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from annolid.utils.atomic_io import atomic_write_json
 from annolid.utils.logger import logger
 
 from .base import LLMProvider, LLMResponse, error_response_from_exception
@@ -21,7 +22,17 @@ DEFAULT_CODEX_CLI_SANDBOX = "read-only"
 _ALLOWED_CODEX_CLI_SANDBOXES = {"read-only", "workspace-write"}
 _ANNOLID_DIR = Path.home() / ".annolid"
 _CODEX_CLI_SESSION_FILE = _ANNOLID_DIR / "codex_cli_sessions.json"
+_INITIAL_ANNOLID_DIR = _ANNOLID_DIR
+_INITIAL_CODEX_CLI_SESSION_FILE = _CODEX_CLI_SESSION_FILE
 _CODEX_CLI_SESSION_LOCK = Lock()
+
+
+def _session_file_path() -> Path:
+    if _CODEX_CLI_SESSION_FILE != _INITIAL_CODEX_CLI_SESSION_FILE:
+        return Path(_CODEX_CLI_SESSION_FILE)
+    if _ANNOLID_DIR != _INITIAL_ANNOLID_DIR:
+        return Path(_ANNOLID_DIR) / "codex_cli_sessions.json"
+    return Path.home() / ".annolid" / "codex_cli_sessions.json"
 
 
 @dataclass(frozen=True)
@@ -414,20 +425,21 @@ def _message_text(content: Any) -> str:
 
 
 def _extract_latest_user_images(messages: Sequence[Dict[str, Any]]) -> List[str]:
-    images: List[str] = []
-    for message in messages:
+    for message in reversed(messages):
         if str(message.get("role") or "").strip().lower() != "user":
             continue
         content = message.get("content")
         if not isinstance(content, list):
-            continue
+            return []
+        images: List[str] = []
         for item in content:
             if not isinstance(item, dict):
                 continue
             image_path = str(item.get("image_path") or "").strip()
             if image_path and os.path.exists(image_path):
                 images.append(image_path)
-    return images
+        return images
+    return []
 
 
 def _session_map_key(*, session_id: str, model: str, workdir: str) -> str:
@@ -474,8 +486,9 @@ def _read_session_map() -> Dict[str, str]:
 
 
 def _read_session_map_unlocked() -> Dict[str, str]:
+    session_file = _session_file_path()
     try:
-        raw = _CODEX_CLI_SESSION_FILE.read_text(encoding="utf-8")
+        raw = session_file.read_text(encoding="utf-8")
     except OSError:
         return {}
     try:
@@ -494,10 +507,14 @@ def _read_session_map_unlocked() -> Dict[str, str]:
 
 
 def _write_session_map_unlocked(data: Dict[str, str]) -> None:
-    _ANNOLID_DIR.mkdir(parents=True, exist_ok=True)
-    _CODEX_CLI_SESSION_FILE.write_text(
-        json.dumps(data, indent=2, sort_keys=True),
-        encoding="utf-8",
+    session_file = _session_file_path()
+    atomic_write_json(
+        session_file,
+        data,
+        indent=2,
+        sort_keys=True,
+        ensure_ascii=True,
+        mode=0o600,
     )
 
 

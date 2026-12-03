@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import logging
 import re
 import uuid
@@ -248,6 +249,9 @@ class AnalysisCodingAgent:
                 model=model_name,
                 provider_name=provider_name,
                 settings=settings,
+                load_history_messages=history_loader,
+                timeout_s=_ACP_TIMEOUT_SECONDS,
+                max_tokens=2048,
             )
             return text
         if provider_kind_name == "ollama":
@@ -355,12 +359,31 @@ class AnalysisCodingAgent:
     @staticmethod
     def _validate_generated_code(code: str) -> None:
         normalized = str(code or "").strip()
-        if "def run(" not in normalized:
+        try:
+            tree = ast.parse(normalized)
+        except SyntaxError as exc:
+            raise ValueError(f"ACP response is not valid Python: {exc}") from exc
+
+        has_run_fn = any(
+            isinstance(node, ast.FunctionDef) and node.name == "run"
+            for node in tree.body
+        )
+        if not has_run_fn:
             raise ValueError("ACP response did not define run(inputs).")
-        if "import " in normalized or "from " in normalized:
-            raise ValueError(
-                "ACP response used imports, which sandbox execution forbids."
-            )
+
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                raise ValueError(
+                    "ACP response used imports, which sandbox execution forbids."
+                )
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "__import__"
+            ):
+                raise ValueError(
+                    "ACP response used imports, which sandbox execution forbids."
+                )
 
     @staticmethod
     def _validate_sandbox_compatibility(code: str, plan: TaskPlan) -> None:

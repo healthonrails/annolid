@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -25,6 +26,8 @@ try:  # pragma: no cover - optional dependency
 except Exception:  # pragma: no cover
     _yaml = None
 
+logger = logging.getLogger(__name__)
+
 
 def _read_skill_frontmatter(skill_md: Path) -> dict[str, Any]:
     try:
@@ -38,12 +41,21 @@ def _read_skill_frontmatter(skill_md: Path) -> dict[str, Any]:
         return {}
     raw = match.group(1)
     if _yaml is not None:
+        yaml_errors = (
+            (_yaml.YAMLError, ValueError, TypeError, AttributeError)
+            if hasattr(_yaml, "YAMLError")
+            else (ValueError, TypeError, AttributeError)
+        )
         try:
             parsed = _yaml.safe_load(raw) or {}
             if isinstance(parsed, dict):
                 return dict(parsed)
-        except Exception:
-            pass
+        except yaml_errors:
+            logger.debug(
+                "Failed parsing ClawHub skill frontmatter %s with YAML; falling back to line parser",
+                skill_md,
+                exc_info=True,
+            )
     meta: dict[str, Any] = {}
     for line in raw.split("\n"):
         if ":" not in line:

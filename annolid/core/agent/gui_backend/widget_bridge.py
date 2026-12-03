@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict
 
 from qtpy import QtCore
 from qtpy.QtCore import QMetaObject
+
+logger = logging.getLogger(__name__)
 
 
 def build_gui_context_payload(
@@ -72,8 +75,12 @@ def invoke_widget_slot(
             try:
                 if QtCore.QThread.currentThread() == widget_thread():
                     connection_type = QtCore.Qt.DirectConnection
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logging.getLogger(__name__).debug(
+                    "Unable to inspect widget thread for slot %s; defaulting to queued connection",
+                    slot_name,
+                    exc_info=True,
+                )
         invoked = QMetaObject.invokeMethod(
             widget,
             slot_name,
@@ -105,8 +112,12 @@ def invoke_widget_json_slot(
     if widget is not None:
         try:
             setattr(widget, "_bot_action_result", {})
-        except Exception:
-            pass
+        except (AttributeError, TypeError, RuntimeError):
+            logger.debug(
+                "Unable to reset _bot_action_result before slot %s",
+                slot_name,
+                exc_info=True,
+            )
     ok = invoke_slot(slot_name, *qargs)
     if not ok:
         return {
@@ -128,6 +139,10 @@ def get_widget_action_result(*, widget: Any, action_name: str) -> Dict[str, Any]
             payload = getter(action_name)
             if isinstance(payload, dict):
                 return payload
-    except Exception:
-        pass
+    except (RuntimeError, TypeError, AttributeError, ValueError, KeyError):
+        logger.debug(
+            "Failed to read bot action result for %s",
+            action_name,
+            exc_info=True,
+        )
     return {}

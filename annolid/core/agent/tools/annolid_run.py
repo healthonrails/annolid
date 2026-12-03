@@ -208,6 +208,34 @@ class AnnolidRunTool(FunctionTool):
             "--zone-file",
         }
     )
+    _EXACT_SAFE_MUTATING_PREFIXES = frozenset(
+        {
+            "--comparison",
+            "--json",
+            "--report",
+            "--subject",
+            "--summary",
+        }
+    )
+    _EXACT_SAFE_WRITE_PREFIXES = frozenset(
+        {
+            "--comparison",
+            "--json",
+            "--mode",
+            "--model",
+            "--report",
+            "--subject",
+            "--summary",
+        }
+    )
+    _EXACT_SAFE_READ_PREFIXES = frozenset(
+        {
+            "--conf",
+            "--env",
+            "--pretrained",
+            "--to",
+        }
+    )
     _PREFIXES = (
         ("annolid-run",),
         ("python", "-m", "annolid.engine.cli"),
@@ -355,6 +383,51 @@ class AnnolidRunTool(FunctionTool):
                 return False
         return found_help
 
+    @classmethod
+    def _match_flag(
+        cls,
+        flag_low: str,
+        candidates: frozenset[str],
+        *,
+        exact_exclusions: frozenset[str] = frozenset(),
+        has_eq: bool = False,
+    ) -> str | None:
+        if flag_low in candidates:
+            return flag_low
+        if not flag_low.startswith("--") or len(flag_low) < 3:
+            return None
+        if not has_eq and flag_low in exact_exclusions:
+            return None
+        for candidate in candidates:
+            if candidate.startswith(flag_low):
+                return candidate
+        return None
+
+    @staticmethod
+    def _matches_specific_long_flag(
+        flag_low: str,
+        target: str,
+        *,
+        exact_exclusions: frozenset[str] = frozenset(),
+        has_eq: bool = False,
+    ) -> bool:
+        if flag_low == target:
+            return True
+        if not flag_low.startswith("--") or len(flag_low) < 3:
+            return False
+        if not has_eq and flag_low in exact_exclusions:
+            return False
+        return target.startswith(flag_low)
+
+    @staticmethod
+    def _is_path_like_value(val: str) -> bool:
+        return (
+            val.startswith(("/", "~", "./", "../"))
+            or "/" in val
+            or "\\" in val
+            or val in {".", ".."}
+        )
+
     def _validate_argv_paths(
         self,
         argv: Sequence[str],
@@ -390,22 +463,69 @@ class AnnolidRunTool(FunctionTool):
             "",
         )
         _sim2real_pose_presets = frozenset({"mouse13", "calms7", "topdown6"})
+        read_flags_for_subcommand = (
+            self._READ_PATH_FLAGS | {"-v", "--zone-info"}
+            if subcommand == "glitter2-export"
+            else self._READ_PATH_FLAGS
+        )
+        after_double_dash = False
         while idx < len(tokens):
             tok = tokens[idx]
-            if tok.startswith("-"):
+            if not after_double_dash and tok == "--":
+                after_double_dash = True
+                idx += 1
+                continue
+            if not after_double_dash and tok.startswith("-"):
                 flag_name, has_eq, inline_val = tok.partition("=")
                 flag_low = flag_name.lower()
-                if flag_low in self._WRITE_PATH_FLAGS:
+
+                # Handle glued short flags such as `-o/tmp/outside.json` or `-v/etc/passwd`.
+                if (
+                    not has_eq
+                    and tok.startswith("-")
+                    and not tok.startswith("--")
+                    and len(tok) > 2
+                ):
+                    short_flag = tok[:2].lower()
+                    glued_val = tok[2:]
+                    if short_flag in self._WRITE_PATH_FLAGS:
+                        _check_candidate(glued_val, write_target=True)
+                    elif short_flag in read_flags_for_subcommand:
+                        _check_candidate(glued_val, write_target=False)
+                    elif self._is_path_like_value(glued_val):
+                        _check_candidate(glued_val, write_target=False)
+                    idx += 1
+                    continue
+
+                matched_write = self._match_flag(
+                    flag_low,
+                    self._WRITE_PATH_FLAGS,
+                    exact_exclusions=self._EXACT_SAFE_WRITE_PREFIXES,
+                    has_eq=has_eq,
+                )
+                matched_read = (
+                    None
+                    if matched_write is not None
+                    else self._match_flag(
+                        flag_low,
+                        read_flags_for_subcommand,
+                        exact_exclusions=self._EXACT_SAFE_READ_PREFIXES,
+                        has_eq=has_eq,
+                    )
+                )
+                if matched_write is not None:
                     if has_eq:
                         _check_candidate(inline_val, write_target=True)
                     elif idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
                         _check_candidate(tokens[idx + 1], write_target=True)
                         idx += 1
-                elif flag_low in self._READ_PATH_FLAGS or (
-                    subcommand == "glitter2-export"
-                    and flag_low in {"-v", "--zone-info"}
-                ):
-                    write_ws = flag_low == "--workspace" and allow_mutation
+                elif matched_read is not None:
+                    write_ws = (
+                        self._matches_specific_long_flag(
+                            flag_low, "--workspace", has_eq=has_eq
+                        )
+                        and allow_mutation
+                    )
                     if has_eq:
                         val_to_check = inline_val
                     elif idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
@@ -414,59 +534,69 @@ class AnnolidRunTool(FunctionTool):
                     else:
                         val_to_check = ""
                     if (
-                        flag_low == "--pose-schema"
+                        self._matches_specific_long_flag(
+                            flag_low, "--pose-schema", has_eq=has_eq
+                        )
                         and subcommand == "sim2real"
                         and val_to_check.strip().lower() in _sim2real_pose_presets
                     ):
                         idx += 1
                         continue
-                    if flag_low == "--zone-info" and val_to_check:
+                    if (
+                        self._matches_specific_long_flag(
+                            flag_low, "--zone-info", has_eq=has_eq
+                        )
+                        and val_to_check
+                    ):
                         # Allow raw comma-separated polygon coordinate strings while
                         # still enforcing read-root boundaries for JSON/path inputs.
-                        is_path_like = (
-                            val_to_check.lower().endswith(".json")
-                            or val_to_check.startswith(("/", "~", "./", "../"))
-                            or "/" in val_to_check
-                            or "\\" in val_to_check
-                        )
+                        is_path_like = val_to_check.lower().endswith(
+                            ".json"
+                        ) or self._is_path_like_value(val_to_check)
                         if not is_path_like:
                             idx += 1
                             continue
                     if val_to_check:
                         _check_candidate(val_to_check, write_target=write_ws)
-                elif has_eq and (
-                    inline_val.startswith(("/", "~", "./", "../"))
-                    or "/" in inline_val
-                    or "\\" in inline_val
-                ):
+                elif has_eq and self._is_path_like_value(inline_val):
                     _check_candidate(inline_val, write_target=False)
                 idx += 1
                 continue
 
-            if (
-                tok.startswith(("/", "~", "./", "../"))
-                or "/" in tok
-                or "\\" in tok
-                or tok in {".", ".."}
-            ):
+            if self._is_path_like_value(tok):
                 _check_candidate(tok, write_target=False)
             idx += 1
 
         # Enforce indirect & host-global boundaries for new subcommands when sandboxed.
         non_flag = [tok for tok in tokens if not tok.startswith("-")]
-        flag_lows = {
-            tok.split("=", 1)[0].lower() for tok in tokens if tok.startswith("-")
-        }
+        flag_pairs = [
+            (tok.partition("=")[0].lower(), "=" in tok)
+            for tok in tokens
+            if tok.startswith("-") and tok != "--"
+        ]
 
         if subcommand == "model-zoo":
             zoo_action = non_flag[1].lower() if len(non_flag) >= 2 else ""
+            has_create = any(
+                self._matches_specific_long_flag(flag, "--create", has_eq=has_eq)
+                for flag, has_eq in flag_pairs
+            )
+            has_models_dir = any(
+                self._matches_specific_long_flag(
+                    flag,
+                    "--models-dir",
+                    exact_exclusions=frozenset({"--mode", "--model"}),
+                    has_eq=has_eq,
+                )
+                for flag, has_eq in flag_pairs
+            )
             zoo_mutates = zoo_action in {
                 "download",
                 "install",
                 "remove",
                 "export",
-            } or (zoo_action == "folder" and "--create" in flag_lows)
-            if zoo_mutates and "--models-dir" not in flag_lows:
+            } or (zoo_action == "folder" and has_create)
+            if zoo_mutates and not has_models_dir:
                 from annolid.utils.model_assets import pretrained_models_dir
 
                 default_models = pretrained_models_dir().resolve()
@@ -491,17 +621,31 @@ class AnnolidRunTool(FunctionTool):
         if subcommand == "tutorial-video":
             spec_raw = ""
             out_dir_raw = ""
-            reuse_vo = "--reuse-voiceover" in flag_lows
+            reuse_vo = any(
+                self._matches_specific_long_flag(
+                    flag, "--reuse-voiceover", has_eq=has_eq
+                )
+                for flag, has_eq in flag_pairs
+            )
             for i, tok in enumerate(tokens):
-                low = tok.lower()
-                if low == "--spec" and i + 1 < len(tokens):
-                    spec_raw = tokens[i + 1]
-                elif low.startswith("--spec="):
-                    spec_raw = tok.split("=", 1)[1]
-                elif low == "--out-dir" and i + 1 < len(tokens):
-                    out_dir_raw = tokens[i + 1]
-                elif low.startswith("--out-dir="):
-                    out_dir_raw = tok.split("=", 1)[1]
+                if tok == "--":
+                    break
+                if not tok.startswith("-"):
+                    continue
+                flag_part, has_eq, inline_val = tok.partition("=")
+                flag_low = flag_part.lower()
+                if self._matches_specific_long_flag(flag_low, "--spec", has_eq=has_eq):
+                    if has_eq:
+                        spec_raw = inline_val
+                    elif i + 1 < len(tokens):
+                        spec_raw = tokens[i + 1]
+                elif self._matches_specific_long_flag(
+                    flag_low, "--out-dir", has_eq=has_eq
+                ):
+                    if has_eq:
+                        out_dir_raw = inline_val
+                    elif i + 1 < len(tokens):
+                        out_dir_raw = tokens[i + 1]
             if spec_raw:
                 from annolid.domain.tutorial_video import load_tutorial_spec
                 from .tutorial_video import AnnolidTutorialVideoTool
@@ -555,6 +699,8 @@ class AnnolidRunTool(FunctionTool):
         # among leading non-flag command tokens that are not file paths.
         seen_cmd_tokens = 0
         for token in lowered:
+            if token == "--":
+                break
             if token.startswith("-"):
                 if seen_cmd_tokens > 0:
                     break
@@ -568,10 +714,28 @@ class AnnolidRunTool(FunctionTool):
                 return True
 
         for token in lowered:
+            if token == "--":
+                break
             if not token.startswith("-"):
                 continue
-            flag_name = token.split("=", 1)[0]
-            if flag_name in cls._MUTATING_FLAGS:
+            flag_name, has_eq, _inline = token.partition("=")
+            if (
+                not has_eq
+                and token.startswith("-")
+                and not token.startswith("--")
+                and len(token) > 2
+            ):
+                if token[:2] in cls._MUTATING_FLAGS:
+                    return True
+            if (
+                cls._match_flag(
+                    flag_name,
+                    cls._MUTATING_FLAGS,
+                    exact_exclusions=cls._EXACT_SAFE_MUTATING_PREFIXES,
+                    has_eq=has_eq,
+                )
+                is not None
+            ):
                 return True
         return False
 

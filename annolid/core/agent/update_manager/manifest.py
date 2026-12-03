@@ -8,6 +8,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from annolid.utils.safe_http import safe_urlopen, validate_http_url
 from annolid.version import get_version
 
 _PYPI_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -160,7 +161,14 @@ def fetch_channel_manifest(
         },
     )
     try:
-        with urlopen(req, timeout=max(0.5, float(timeout_s))) as resp:  # noqa: S310
+        with safe_urlopen(
+            req,
+            timeout=max(0.5, float(timeout_s)),
+            allowed_schemes=("https",),
+            allow_private=False,
+            allow_loopback=False,
+            urlopen_func=urlopen,
+        ) as resp:
             try:
                 raw = resp.read(_MAX_MANIFEST_BYTES + 1)
             except TypeError:
@@ -170,6 +178,8 @@ def fetch_channel_manifest(
                     "Release manifest response exceeded maximum allowed size."
                 )
             payload = json.loads(raw.decode("utf-8"))
+    except ValueError as exc:
+        raise RuntimeError(f"Blocked unsafe release server URL ({url}): {exc}") from exc
     except HTTPError as exc:
         raise RuntimeError(
             f"Release server returned HTTP {exc.code} for {project_name!r} ({url})."
@@ -218,6 +228,21 @@ def fetch_channel_manifest(
     if not isinstance(digests, dict):
         digests = {}
 
+    artifact_url = str(chosen.get("url") or "").strip()
+    if artifact_url:
+        try:
+            artifact_url = validate_http_url(
+                artifact_url,
+                allowed_schemes=("https",),
+                allow_private=False,
+                allow_loopback=False,
+                resolve_dns=False,
+            )
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Remote release manifest returned unsafe artifact URL: {exc}"
+            ) from exc
+
     # PyPI does not provide a detached signature in JSON metadata.
     # `signature` can be supplied by private channels/overrides later.
     return UpdateManifest(
@@ -225,7 +250,7 @@ def fetch_channel_manifest(
         channel=resolved_channel,
         version=latest,
         release_date=str(chosen.get("upload_time_iso_8601") or ""),
-        artifact_url=str(chosen.get("url") or ""),
+        artifact_url=artifact_url,
         artifact_sha256=str(digests.get("sha256") or ""),
         signature="",
         signature_alg="none",

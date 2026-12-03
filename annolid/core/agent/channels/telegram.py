@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 from typing import Any, Awaitable, Callable, Optional
+from urllib.parse import urlsplit
 
 from annolid.core.agent.bus import OutboundMessage
 
@@ -33,7 +34,20 @@ def markdown_to_telegram_html(text: str) -> str:
     text = re.sub(r"^#{1,6}\s+(.+)$", r"\1", text, flags=re.MULTILINE)
     text = re.sub(r"^>\s*(.*)$", r"\1", text, flags=re.MULTILINE)
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2">\1</a>', text)
+
+    def _replace_link(match: re.Match[str]) -> str:
+        label = match.group(1)
+        raw_url = match.group(2).strip()
+        unescaped_url = raw_url.replace("&amp;", "&")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in unescaped_url):
+            return label
+        parsed = urlsplit(unescaped_url)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            return label
+        safe_url = raw_url.replace('"', "&quot;").replace("'", "&#x27;")
+        return f'<a href="{safe_url}">{label}</a>'
+
+    text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", _replace_link, text)
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
     text = re.sub(r"__(.+?)__", r"<b>\1</b>", text)
     text = re.sub(r"(?<![a-zA-Z0-9])_([^_]+)_(?![a-zA-Z0-9])", r"<i>\1</i>", text)

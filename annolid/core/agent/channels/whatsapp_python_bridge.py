@@ -3,12 +3,52 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
 
 from annolid.utils.logger import logger
 from annolid.utils.safe_http import is_loopback_host
+
+_INDIVIDUAL_JID_DOMAINS = frozenset(
+    {"c.us", "s.us", "c.whatsapp.net", "s.whatsapp.net"}
+)
+_PHONE_TARGET_RE = re.compile(r"^[\d\s+\-().]+$")
+
+
+def _playwright_close_errors() -> tuple[type[BaseException], ...]:
+    errors: list[type[BaseException]] = [
+        OSError,
+        RuntimeError,
+        TimeoutError,
+        asyncio.TimeoutError,
+        AttributeError,
+    ]
+    try:
+        from playwright.async_api import Error as PlaywrightError
+
+        errors.append(PlaywrightError)
+    except ImportError:
+        pass
+    return tuple(errors)
+
+
+def _websocket_close_errors() -> tuple[type[BaseException], ...]:
+    errors: list[type[BaseException]] = [
+        OSError,
+        RuntimeError,
+        TimeoutError,
+        asyncio.TimeoutError,
+        AttributeError,
+    ]
+    try:
+        from websockets.exceptions import WebSocketException
+
+        errors.append(WebSocketException)
+    except ImportError:
+        pass
+    return tuple(errors)
 
 
 class _PlaywrightWhatsAppProvider:
@@ -96,14 +136,20 @@ class _PlaywrightWhatsAppProvider:
         if self._context is not None:
             try:
                 await self._context.close()
-            except Exception:
-                pass
+            except _playwright_close_errors():
+                logger.debug(
+                    "Failed closing Playwright WhatsApp browser context",
+                    exc_info=True,
+                )
             self._context = None
         if self._playwright is not None:
             try:
                 await self._playwright.stop()
-            except Exception:
-                pass
+            except _playwright_close_errors():
+                logger.debug(
+                    "Failed stopping Playwright WhatsApp runtime",
+                    exc_info=True,
+                )
             self._playwright = None
 
     # Centralized selectors for WhatsApp Web UI
@@ -242,18 +288,69 @@ class _PlaywrightWhatsAppProvider:
     async def _ensure_chat_open(self, to: str) -> Optional[Any]:
         """Ensures the chat with 'to' is open. Returns the composer if successful."""
         raw_target = str(to or "").strip()
-        # Extract numeric target if possible
-        target_num = "".join(ch for ch in raw_target.split("@", 1)[0] if ch.isdigit())
+        if not raw_target:
+            raise ValueError("WhatsApp recipient must not be empty")
 
-        if target_num:
+        if "@" in raw_target:
+            user_part, _, domain_part = raw_target.partition("@")
+            domain = domain_part.strip().lower()
+            if domain == "g.us":
+                # WhatsApp Web does not support opening group JIDs via send?phone=...;
+                # only send if the matching group chat is already open.
+                active_group_match = False
+                try:
+                    eval_res = await self._page.evaluate(
+                        """(groupJid) => {
+                          const nodes = document.querySelectorAll('#main [data-id]');
+                          for (const el of nodes) {
+                            const id = String(el.getAttribute('data-id') || '');
+                            if (id.includes(groupJid)) return true;
+                          }
+                          return false;
+                        }""",
+                        raw_target,
+                    )
+                    active_group_match = eval_res is True
+                except Exception:
+                    active_group_match = False
+                if not active_group_match:
+                    raise ValueError(
+                        f"WhatsApp Web bridge cannot navigate directly to group JID {raw_target!r}; "
+                        "open the target group chat in WhatsApp Web first."
+                    )
+                logger.info(
+                    "WhatsApp bridge: confirmed active group chat %r",
+                    raw_target,
+                )
+            elif domain in _INDIVIDUAL_JID_DOMAINS:
+                if not _PHONE_TARGET_RE.fullmatch(user_part):
+                    raise ValueError(f"Invalid WhatsApp JID recipient: {raw_target!r}")
+                target_num = "".join(ch for ch in user_part if ch.isdigit())
+                if not target_num:
+                    raise ValueError(f"Invalid WhatsApp JID recipient: {raw_target!r}")
+                send_url = f"https://web.whatsapp.com/send?phone={quote(target_num)}"
+                logger.debug(
+                    "WhatsApp bridge navigating to individual JID target: %s",
+                    target_num,
+                )
+                await self._page.goto(send_url, wait_until="domcontentloaded")
+            else:
+                raise ValueError(f"Unsupported WhatsApp JID recipient: {raw_target!r}")
+        else:
+            if not _PHONE_TARGET_RE.fullmatch(raw_target):
+                raise ValueError(
+                    f"Unsupported non-numeric WhatsApp recipient: {raw_target!r}. "
+                    "Provide a numeric phone number or WhatsApp JID."
+                )
+            target_num = "".join(ch for ch in raw_target if ch.isdigit())
+            if not target_num:
+                raise ValueError(
+                    f"Unsupported non-numeric WhatsApp recipient: {raw_target!r}. "
+                    "Provide a numeric phone number or WhatsApp JID."
+                )
             send_url = f"https://web.whatsapp.com/send?phone={quote(target_num)}"
             logger.debug("WhatsApp bridge navigating to numeric target: %s", target_num)
             await self._page.goto(send_url, wait_until="domcontentloaded")
-        else:
-            logger.info(
-                "WhatsApp bridge: using active chat for non-numeric recipient %r",
-                raw_target,
-            )
 
         try:
             # Wait for chat UI elements
@@ -575,6 +672,8 @@ class _PlaywrightWhatsAppProvider:
 class WhatsAppPythonBridge:
     """Embedded Python WebSocket bridge for WhatsAppChannel bridge mode."""
 
+    _AUTH_TIMEOUT_SECONDS: float = 10.0
+
     def __init__(
         self,
         *,
@@ -584,12 +683,18 @@ class WhatsAppPythonBridge:
         session_dir: str = "~/.annolid/whatsapp-web-session",
         headless: bool = False,
         allowed_media_roots: Optional[list[str | Path]] = None,
+        auth_timeout_s: Optional[float] = None,
     ) -> None:
         self.host = str(host or "127.0.0.1")
         self.port = int(port or 3001)
         self.token = str(token or "")
         self.session_dir = str(session_dir or "~/.annolid/whatsapp-web-session")
         self.headless = bool(headless)
+        self._auth_timeout_s = (
+            max(0.05, float(auth_timeout_s))
+            if auth_timeout_s is not None
+            else float(self._AUTH_TIMEOUT_SECONDS)
+        )
         self._allowed_media_roots: tuple[Path, ...] = tuple(
             Path(r).expanduser().resolve() for r in (allowed_media_roots or [])
         )
@@ -704,8 +809,11 @@ class WhatsAppPythonBridge:
         for client in list(self._clients):
             try:
                 await client.close()
-            except Exception:
-                pass
+            except _websocket_close_errors():
+                logger.debug(
+                    "Failed closing WhatsApp bridge websocket client during stop",
+                    exc_info=True,
+                )
         self._clients.clear()
 
     async def _replay_recent_events_to(self, websocket) -> None:
@@ -726,15 +834,43 @@ class WhatsAppPythonBridge:
         if authed:
             self._clients.add(websocket)
         try:
+            ws_iter = websocket.__aiter__()
             if authed:
                 await self._ensure_provider_started()
                 await self._replay_recent_events_to(websocket)
-            async for raw in websocket:
-                data = self._parse_json(raw)
-                if data is None:
-                    continue
-                msg_type = str(data.get("type", "") or "").strip().lower()
-                if not authed:
+            else:
+                deadline = asyncio.get_running_loop().time() + self._auth_timeout_s
+                while not authed:
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        try:
+                            await websocket.close(code=4008, reason="Auth timeout")
+                        except _websocket_close_errors():
+                            logger.debug(
+                                "Failed closing unauthenticated WhatsApp bridge client on deadline",
+                                exc_info=True,
+                            )
+                        return
+                    try:
+                        raw = await asyncio.wait_for(
+                            ws_iter.__anext__(),
+                            timeout=remaining,
+                        )
+                    except StopAsyncIteration:
+                        return
+                    except asyncio.TimeoutError:
+                        try:
+                            await websocket.close(code=4008, reason="Auth timeout")
+                        except _websocket_close_errors():
+                            logger.debug(
+                                "Failed closing unauthenticated WhatsApp bridge client on auth timeout",
+                                exc_info=True,
+                            )
+                        return
+                    data = self._parse_json(raw)
+                    if data is None:
+                        continue
+                    msg_type = str(data.get("type", "") or "").strip().lower()
                     token_value = str(data.get("token", ""))
                     if msg_type == "auth" and hmac.compare_digest(
                         token_value, str(self.token)
@@ -744,9 +880,26 @@ class WhatsAppPythonBridge:
                         await self._ensure_provider_started()
                         await self._replay_recent_events_to(websocket)
                     else:
-                        await websocket.close(code=4003, reason="Invalid bridge token")
+                        try:
+                            await websocket.close(
+                                code=4003, reason="Invalid bridge token"
+                            )
+                        except _websocket_close_errors():
+                            logger.debug(
+                                "Failed closing WhatsApp bridge client after invalid token",
+                                exc_info=True,
+                            )
                         return
+
+            while True:
+                try:
+                    raw = await ws_iter.__anext__()
+                except StopAsyncIteration:
+                    break
+                data = self._parse_json(raw)
+                if data is None:
                     continue
+                msg_type = str(data.get("type", "") or "").strip().lower()
                 if msg_type == "send":
                     to = str(data.get("to", "") or "")
                     text = str(data.get("text", "") or "")

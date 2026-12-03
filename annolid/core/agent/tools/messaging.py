@@ -8,6 +8,7 @@ from annolid.services.behavior_agent import (
     resolve_behavior_subagent_profile,
 )
 
+from .common import get_turn_tool_context
 from .function_base import FunctionTool
 
 
@@ -25,6 +26,12 @@ class MessageTool(FunctionTool):
     def set_context(self, channel: str, chat_id: str) -> None:
         self._default_channel = channel
         self._default_chat_id = chat_id
+
+    def _resolve_context(self) -> tuple[str, str]:
+        turn_ctx = get_turn_tool_context()
+        if turn_ctx is not None:
+            return turn_ctx
+        return self._default_channel, self._default_chat_id
 
     @property
     def name(self) -> str:
@@ -56,8 +63,9 @@ class MessageTool(FunctionTool):
         del kwargs
         if self._send_callback is None:
             return "Error: Message sending not configured"
-        resolved_channel = channel or self._default_channel
-        resolved_chat_id = chat_id or self._default_chat_id
+        ctx_channel, ctx_chat_id = self._resolve_context()
+        resolved_channel = channel or ctx_channel
+        resolved_chat_id = chat_id or ctx_chat_id
         if not resolved_channel or not resolved_chat_id:
             return "Error: No target channel/chat specified"
         ret = self._send_callback(resolved_channel, resolved_chat_id, content)
@@ -78,6 +86,12 @@ class SpawnTool(FunctionTool):
     def set_context(self, channel: str, chat_id: str) -> None:
         self._origin_channel = channel
         self._origin_chat_id = chat_id
+
+    def _resolve_context(self) -> tuple[str, str]:
+        turn_ctx = get_turn_tool_context()
+        if turn_ctx is not None:
+            return turn_ctx
+        return self._origin_channel, self._origin_chat_id
 
     def set_spawn_callback(
         self, callback: Callable[..., Awaitable[str] | str] | None
@@ -149,6 +163,7 @@ class SpawnTool(FunctionTool):
         del kwargs
         if self._spawn_callback is None:
             return "Error: spawn callback not configured"
+        origin_channel, origin_chat_id = self._resolve_context()
         try:
             ret = self._spawn_callback(
                 task=task,
@@ -159,8 +174,8 @@ class SpawnTool(FunctionTool):
                 workspace=workspace,
                 profile=profile,
                 skill_names=skill_names,
-                origin_channel=self._origin_channel,
-                origin_chat_id=self._origin_chat_id,
+                origin_channel=origin_channel,
+                origin_chat_id=origin_chat_id,
                 wait=bool(wait),
             )
         except TypeError:
@@ -182,6 +197,12 @@ class SpawnBehaviorSubagentTool(FunctionTool):
     def set_context(self, channel: str, chat_id: str) -> None:
         self._origin_channel = channel
         self._origin_chat_id = chat_id
+
+    def _resolve_context(self) -> tuple[str, str]:
+        turn_ctx = get_turn_tool_context()
+        if turn_ctx is not None:
+            return turn_ctx
+        return self._origin_channel, self._origin_chat_id
 
     def set_spawn_callback(
         self, callback: Callable[..., Awaitable[str] | str] | None
@@ -253,6 +274,7 @@ class SpawnBehaviorSubagentTool(FunctionTool):
                 f"Follow profile guidance and return concise results."
             )
         profile_label = str(label or "").strip() or resolved_profile.name
+        origin_channel, origin_chat_id = self._resolve_context()
         try:
             ret = self._spawn_callback(
                 task=task_text,
@@ -260,8 +282,8 @@ class SpawnBehaviorSubagentTool(FunctionTool):
                 runtime="subagent",
                 profile=resolved_profile.name,
                 skill_names=skill_names,
-                origin_channel=self._origin_channel,
-                origin_chat_id=self._origin_chat_id,
+                origin_channel=origin_channel,
+                origin_chat_id=origin_chat_id,
                 wait=bool(wait),
             )
         except TypeError:

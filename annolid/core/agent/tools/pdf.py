@@ -105,7 +105,8 @@ class ExtractPdfTextTool(FunctionTool):
                 "pages_limit": pages_limit,
             }
             if ocr_fallback:
-                text, pages_read, total_pages, backend = service_extract_pdf_text(
+                text, pages_read, total_pages, backend = await asyncio.to_thread(
+                    service_extract_pdf_text,
                     pdf_path,
                     start_index=start_index,
                     pages_limit=pages_limit,
@@ -113,8 +114,9 @@ class ExtractPdfTextTool(FunctionTool):
                     ocr_fallback=True,
                 )
             else:
-                text, pages_read, total_pages, backend = self._read_pdf_text(
-                    **read_kwargs
+                text, pages_read, total_pages, backend = await asyncio.to_thread(
+                    self._read_pdf_text,
+                    **read_kwargs,
                 )
             normalized = _normalize(text)
             truncated = len(normalized) > chars_limit
@@ -236,7 +238,8 @@ class ExtractPdfImagesTool(FunctionTool):
             start_index = max(0, int(start_page) - 1)
             pages_limit = max(1, int(max_pages))
             render_dpi = max(72, int(dpi or self._default_dpi))
-            image_paths, total_pages = self._render_pdf_images(
+            image_paths, total_pages = await asyncio.to_thread(
+                self._render_pdf_images,
                 pdf_path=pdf_path,
                 output_dir=out_dir,
                 start_index=start_index,

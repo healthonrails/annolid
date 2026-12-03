@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
+logger = logging.getLogger(__name__)
 
 SchedulerCallback = Callable[["ScheduledTask"], Awaitable[Optional[str]]]
 
@@ -151,9 +153,20 @@ class TaskScheduler:
         now = time.monotonic()
         try:
             await self._on_run(task)
-        except Exception:
+        except (
+            RuntimeError,
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+        ):
             # Keep scheduler resilient; failed runs still count and reschedule.
-            pass
+            logger.debug(
+                "Scheduled task %s failed during execution",
+                task.id,
+                exc_info=True,
+            )
         async with self._lock:
             existing = self._tasks.get(task.id)
             if existing is None:

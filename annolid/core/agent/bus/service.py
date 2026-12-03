@@ -326,6 +326,7 @@ class AgentBusService:
                 )
                 await self.bus.publish_outbound(replay)
                 return
+        is_transient_failure = False
         try:
             last_progress: str = ""
 
@@ -366,6 +367,7 @@ class AgentBusService:
                 metadata=outbound_meta,
             )
         except Exception as exc:
+            is_transient_failure = self._is_transient_failure(exc)
             outbound = OutboundMessage(
                 channel=inbound.channel,
                 chat_id=inbound.chat_id,
@@ -374,7 +376,7 @@ class AgentBusService:
                     "error": True,
                     "error_type": (
                         ERROR_TYPE_TRANSPORT
-                        if self._is_transient_failure(exc)
+                        if is_transient_failure
                         else ERROR_TYPE_INTERNAL
                     ),
                     "turn_status": TURN_STATUS_FAILED,
@@ -431,7 +433,8 @@ class AgentBusService:
                 outbound.chat_id,
             )
             return
-        self._store_idempotency(cache_key, outbound)
+        if not is_transient_failure:
+            self._store_idempotency(cache_key, outbound)
         self._logger.info(
             "Publishing reply to %s via %s", outbound.chat_id, outbound.channel
         )
@@ -558,6 +561,12 @@ class AgentBusService:
     def _store_idempotency(self, cache_key: str, outbound: OutboundMessage) -> None:
         if not cache_key:
             return
+        meta = dict(outbound.metadata or {})
+        if (
+            bool(meta.get("error"))
+            and str(meta.get("error_type") or "") == ERROR_TYPE_TRANSPORT
+        ):
+            return
         self._idempotency_cache[cache_key] = outbound
         self._idempotency_cache.move_to_end(cache_key)
         while len(self._idempotency_cache) > self._max_idempotency_cache:
@@ -681,7 +690,7 @@ class AgentBusService:
             return raw
         if "@" not in raw:
             return raw
-        return raw.split("@", 1)[1]
+        return raw.rsplit("@", 1)[1]
 
     @classmethod
     def _redact_sensitive_metadata(cls, value: Any) -> Any:

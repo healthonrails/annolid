@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import shutil
 import subprocess
@@ -20,6 +21,8 @@ from .history import record_update_history
 from .manifest import UpdateManifest, fetch_channel_manifest, release_page_url
 from .rollback import build_rollback_plan, execute_rollback
 from .verify import VerificationResult, verify_manifest
+
+logger = logging.getLogger(__name__)
 
 
 def _find_source_root() -> Path:
@@ -263,8 +266,8 @@ def _run_step(
                 collected.append(line)
                 if on_output is not None:
                     on_output(line)
-        except Exception:
-            pass
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            logger.debug("Stopped draining update subprocess output", exc_info=True)
 
     reader = threading.Thread(target=_drain_output, daemon=True)
     reader.start()
@@ -285,12 +288,15 @@ def _run_step(
         try:
             proc.terminate()
             proc.wait(timeout=3.0)
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
             try:
                 proc.kill()
                 proc.wait(timeout=2.0)
-            except Exception:
-                pass
+            except (OSError, subprocess.SubprocessError):
+                logger.debug(
+                    "Failed to force-kill update subprocess",
+                    exc_info=True,
+                )
     reader.join(timeout=3.0)
 
     joined = "\n".join(collected)
