@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from annolid.engine.registry import ModelPluginBase, register_model
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_class_indices(value: Optional[str]) -> Optional[List[int]]:
@@ -400,12 +403,21 @@ class YOLOUltralyticsPlugin(ModelPluginBase):
                 overrides=overrides,
             )
 
+            stdout_failed = False
+
             def sink(line: str) -> None:
+                nonlocal stdout_failed
+                if stdout_failed:
+                    return
                 try:
                     sys.stdout.write(line)
                     sys.stdout.flush()
-                except Exception:
-                    pass
+                except (AttributeError, OSError, ValueError):
+                    stdout_failed = True
+                    logger.debug(
+                        "Unable to write YOLO training output to stdout",
+                        exc_info=True,
+                    )
 
             completed = run_yolo_cli(cmd, output_sink=sink)
             if completed.returncode != 0:
@@ -547,8 +559,11 @@ class YOLOUltralyticsPlugin(ModelPluginBase):
             if boxes is not None:
                 try:
                     total_detections += int(len(boxes))
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    logger.debug(
+                        "Unable to count detections from YOLO result boxes",
+                        exc_info=True,
+                    )
             if save_dir is None:
                 res_dir = getattr(result, "save_dir", None)
                 if res_dir:

@@ -12,7 +12,13 @@ _EXPORTS = {
     "parse_cli": "annolid.interfaces.gui.app",
 }
 
-__all__ = sorted(_EXPORTS)
+__all__ = [
+    "AnnolidWindow",
+    "build_parser",
+    "create_qapp",
+    "main",
+    "parse_cli",
+]
 
 
 def __getattr__(name: str):

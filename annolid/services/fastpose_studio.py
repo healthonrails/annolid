@@ -19,6 +19,7 @@ import html as _html
 import importlib.util
 import io
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -30,6 +31,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
 from annolid.utils.runs import allocate_run_dir, shared_runs_root
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "FASTPOSE_PRESETS",
@@ -491,8 +494,11 @@ def detect_fastpose_hardware_summary() -> FastPoseHardwareSummary:
             mps_ok = bool(
                 hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
             )
-        except Exception:
-            pass
+        except (ImportError, OSError, RuntimeError, AttributeError):
+            logger.debug(
+                "Failed to probe PyTorch accelerator availability for FastPose",
+                exc_info=True,
+            )
     rec_dev = "cuda" if cuda_ok else ("mps" if mps_ok else "cpu")
 
     onnx_ok = importlib.util.find_spec("onnx") is not None
@@ -1845,8 +1851,12 @@ def generate_fastpose_results_report(
         if ve.is_file():
             try:
                 val_eval_saved = json.loads(ve.read_text(encoding="utf-8"))
-            except Exception:
-                pass
+            except (OSError, ValueError, json.JSONDecodeError):
+                logger.debug(
+                    "Failed to read FastPose validation evaluation summary %s",
+                    ve,
+                    exc_info=True,
+                )
 
     if request.predictions_source:
         pdir = Path(request.predictions_source).expanduser().resolve()
@@ -1858,8 +1868,12 @@ def generate_fastpose_results_report(
         if inf_p.is_file():
             try:
                 infer_summary = json.loads(inf_p.read_text(encoding="utf-8"))
-            except Exception:
-                pass
+            except (OSError, ValueError, json.JSONDecodeError):
+                logger.debug(
+                    "Failed to read FastPose inference summary %s",
+                    inf_p,
+                    exc_info=True,
+                )
 
     # Live evaluation if both GT and Predictions are provided
     if request.ground_truth_source and request.predictions_source:

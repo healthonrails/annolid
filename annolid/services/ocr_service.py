@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import importlib.util
+import inspect
 import io
 import json
 from pathlib import Path
@@ -524,15 +525,30 @@ def _extract_fitz_digital_lines(page: Any, *, scale: float) -> list[OCRLine]:
 
 
 def _render_fitz_page_rgb(page: Any, *, dpi: int) -> np.ndarray:
-    pix = page.get_pixmap(dpi=int(dpi), alpha=False)
-    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
-        pix.height, pix.width, pix.n
-    )
-    if pix.n == 1:
-        return np.repeat(arr, 3, axis=2)
-    if pix.n == 4:
-        return np.ascontiguousarray(arr[:, :, :3])
-    return np.ascontiguousarray(arr)
+    from annolid.core.media.pdf_render import render_pdf_page_rgb
+
+    return render_pdf_page_rgb(page, dpi=dpi)
+
+
+def _recognize_page_with_optional_layout(
+    engine: Any,
+    rgb: np.ndarray,
+    *,
+    enable_layout: bool | None = None,
+    **kwargs: Any,
+) -> OCRPageResult:
+    call_kwargs = dict(kwargs)
+    if enable_layout is not None:
+        try:
+            sig = inspect.signature(engine.recognize_page)
+            has_param = "enable_layout" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            has_param = False
+        if has_param:
+            call_kwargs["enable_layout"] = bool(enable_layout)
+    return engine.recognize_page(rgb, **call_kwargs)
 
 
 def ocr_pdf(
@@ -598,8 +614,12 @@ def ocr_pdf(
     with fitz.open(str(path)) as doc:
         if bool(getattr(doc, "needs_pass", False)):
             auth = getattr(doc, "authenticate", None)
-            if callable(auth):
-                auth("")
+            unlocked = bool(auth("")) if callable(auth) else False
+            if not unlocked:
+                raise RuntimeError(
+                    "PDF file is password-protected and cannot be OCR'd "
+                    f"without a password: {path}"
+                )
         total_pages = int(getattr(doc, "page_count", len(doc)))
         start_idx = max(0, int(start_page or 1) - 1)
         if end_page is not None:
@@ -630,7 +650,10 @@ def ocr_pdf(
             digital_lines: list[OCRLine] = []
             digital_chars = 0
             if mode_norm in {"auto", "hybrid"}:
-                digital_lines = _extract_fitz_digital_lines(page, scale=scale)
+                digital_lines = _filter_lines_by_roi(
+                    _extract_fitz_digital_lines(page, scale=scale),
+                    opts.roi,
+                )
                 digital_chars = sum(
                     len("".join(line.text.split())) for line in digital_lines
                 )
@@ -687,13 +710,18 @@ def ocr_pdf(
                     opts, progress_callback=progress_callback
                 )
             rgb = _render_fitz_page_rgb(page, dpi=render_dpi)
-            ocr_page = active_engine.recognize_page(
+            will_merge_hybrid = mode_norm == "hybrid" and digital_chars >= int(
+                min_digital_chars
+            )
+            ocr_page = _recognize_page_with_optional_layout(
+                active_engine,
                 rgb,
                 source_type="pdf_page",
                 source_path=str(path),
                 page_index=page_num,
                 tiling=opts.enable_tiling,
                 roi=opts.roi,
+                enable_layout=(False if will_merge_hybrid else None),
                 metadata={"dpi": render_dpi, "mode": mode_norm},
             )
 
@@ -834,6 +862,13 @@ def ocr_video(
                     if int(end_frame) < 0
                     else min(total_frames - 1, int(end_frame))
                 )
+                targets = (
+                    list(range(start_i, end_i + 1, step_val))
+                    if end_i >= start_i
+                    else []
+                )
+            elif int(end_frame) >= 0:
+                end_i = int(end_frame)
                 targets = (
                     list(range(start_i, end_i + 1, step_val))
                     if end_i >= start_i
@@ -1638,7 +1673,11 @@ class OcriaPdfProcessor(BasePdfPageProcessor):
             active_engine = self._get_engine(progress_callback)
             rgb = _render_fitz_page_rgb(fitz_page, dpi=dpi)
             pw, ph = int(rgb.shape[1]), int(rgb.shape[0])
-            ocr_page = active_engine.recognize_page(
+            will_merge_hybrid = (
+                self.mode == "hybrid" and digital_chars >= self.min_digital_chars
+            )
+            ocr_page = _recognize_page_with_optional_layout(
+                active_engine,
                 rgb,
                 source_type="pdf_page",
                 source_path=str(self.pdf_path),
@@ -1646,6 +1685,7 @@ class OcriaPdfProcessor(BasePdfPageProcessor):
                 frame_index=page_index,
                 tiling=self.options.enable_tiling,
                 roi=self.roi,
+                enable_layout=(False if will_merge_hybrid else None),
                 metadata={"dpi": dpi, "mode": self.mode},
             )
             if self.mode == "hybrid" and digital_chars >= self.min_digital_chars:

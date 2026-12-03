@@ -256,13 +256,27 @@ class AggressionSubEventSegmenter(BehaviorSegmenter):
     @staticmethod
     def _collect_event_candidates(artifact: TrackArtifact) -> list[tuple[str, int]]:
         out: list[tuple[str, int]] = []
+        raw_count = int(artifact.meta.get("count", 1))
 
-        if artifact.label:
-            out.append((str(artifact.label), int(artifact.meta.get("count", 1))))
-
+        label_str = str(artifact.label).strip() if artifact.label else ""
         event_type = artifact.meta.get("event_type")
-        if isinstance(event_type, str):
-            out.append((event_type, int(artifact.meta.get("count", 1))))
+        event_type_str = event_type.strip() if isinstance(event_type, str) else ""
+
+        if label_str:
+            out.append((label_str, raw_count))
+
+        if event_type_str:
+            same_as_label = False
+            if label_str:
+                if label_str.lower() == event_type_str.lower():
+                    same_as_label = True
+                else:
+                    norm_label = normalize_aggression_sub_event_type(label_str)
+                    norm_event = normalize_aggression_sub_event_type(event_type_str)
+                    if norm_label is not None and norm_label == norm_event:
+                        same_as_label = True
+            if not same_as_label:
+                out.append((event_type_str, raw_count))
 
         sub_events = artifact.meta.get("sub_events")
         if isinstance(sub_events, list):

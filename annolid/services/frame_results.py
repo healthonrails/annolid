@@ -56,12 +56,29 @@ class FramePredictionOutput:
     skip_write: bool = False
 
 
+def _sanitize_json_value(value: Any) -> Any:
+    """Recursively convert NumPy scalars/arrays and nested containers into JSON-safe types."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    mod_name = getattr(type(value), "__module__", "")
+    if mod_name.startswith("numpy"):
+        if callable(getattr(value, "item", None)) and getattr(value, "ndim", 0) == 0:
+            return value.item()
+        if callable(getattr(value, "tolist", None)):
+            return _sanitize_json_value(value.tolist())
+    if isinstance(value, Mapping):
+        return {str(k): _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(v) for v in value]
+    return value
+
+
 def _normalize_shape_for_storage(shape: Any) -> dict[str, Any]:
     """Ensure a shape entry (``Shape`` instance or dict) is JSON-serializable."""
     if not isinstance(shape, Mapping):
         from annolid.annotation.shape_io import serialize_shape
 
-        return serialize_shape(shape)
+        return _sanitize_json_value(serialize_shape(shape))
 
     item = dict(shape)
     raw_mask = item.get("mask")
@@ -73,7 +90,7 @@ def _normalize_shape_for_storage(shape: Any) -> dict[str, Any]:
             item["mask"] = encoded
         else:
             item.pop("mask", None)
-    return item
+    return _sanitize_json_value(item)
 
 
 class FrameResultStore:
@@ -328,8 +345,11 @@ class BaseVideoFrameProcessor(ABC):
                 try:
                     if bool(is_stopped()):
                         return True
-                except Exception:
-                    pass
+                except (RuntimeError, AttributeError, TypeError):
+                    logger.debug(
+                        "Failed to query pred_worker.is_stopped() in BaseVideoFrameProcessor",
+                        exc_info=True,
+                    )
             worker_ev = getattr(worker, "stop_event", None)
             if is_stop_requested(worker_ev):
                 return True
@@ -346,8 +366,11 @@ class BaseVideoFrameProcessor(ABC):
         if callable(reporter):
             try:
                 reporter(max(0, min(100, int(pct))))
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError, TypeError, ValueError):
+                logger.debug(
+                    "Failed to report progress via pred_worker",
+                    exc_info=True,
+                )
 
     def on_start(
         self,
@@ -412,7 +435,6 @@ class BaseVideoFrameProcessor(ABC):
         """Process video frames in ``[start_frame, end_frame]`` (inclusive)."""
         import cv2
 
-        self._stop_event.clear()
         self.last_stopped = False
         worker = pred_worker if pred_worker is not None else self._pred_worker
         if not self.video_path.is_file():
@@ -461,14 +483,15 @@ class BaseVideoFrameProcessor(ABC):
                 None if unbounded_stream else list(range(start_i, end_i + 1, step_val))
             )
             n_targets = len(targets) if targets is not None else 0
-            self.last_start_frame = start_i
-            self.last_end_frame = (
+            planned_end = (
                 targets[-1] if targets else (start_i if unbounded_stream else end_i)
             )
+            self.last_start_frame = start_i
+            self.last_end_frame = -1
 
             self.on_start(
                 start_frame=start_i,
-                end_frame=self.last_end_frame,
+                end_frame=planned_end,
                 step=step_val,
                 fps=fps,
                 total_frames=total_frames,
@@ -566,7 +589,7 @@ class BaseVideoFrameProcessor(ABC):
                     if sequential and start_i > 0:
                         cap.set(cv2.CAP_PROP_POS_FRAMES, float(start_i))
                     consecutive_unreadable = 0
-                    max_sequential_eof = 8
+                    max_consecutive_unreadable = 8
                     for pos, fidx in enumerate(targets, start=1):
                         if self.should_stop(worker, stop_event):
                             stopped = True
@@ -576,10 +599,7 @@ class BaseVideoFrameProcessor(ABC):
                         ok, frame_bgr = cap.read()
                         if not ok or frame_bgr is None:
                             consecutive_unreadable += 1
-                            if (
-                                sequential
-                                and consecutive_unreadable >= max_sequential_eof
-                            ):
+                            if consecutive_unreadable >= max_consecutive_unreadable:
                                 logger.warning(
                                     "Stopping early at frame %d in %s after %d consecutive unreadable frames (EOF).",
                                     fidx,
@@ -699,8 +719,11 @@ class BasePdfPageProcessor(ABC):
                 try:
                     if bool(is_stopped()):
                         return True
-                except Exception:
-                    pass
+                except (RuntimeError, AttributeError, TypeError):
+                    logger.debug(
+                        "Failed to query pred_worker.is_stopped() in BasePdfPageProcessor",
+                        exc_info=True,
+                    )
             worker_ev = getattr(worker, "stop_event", None)
             if is_stop_requested(worker_ev):
                 return True
@@ -715,17 +738,9 @@ class BasePdfPageProcessor(ABC):
     @staticmethod
     def render_page_rgb(fitz_page: Any, *, dpi: int) -> Any:
         """Render a PyMuPDF page to a contiguous RGB uint8 NumPy array at ``dpi``."""
-        import numpy as np
+        from annolid.core.media.pdf_render import render_pdf_page_rgb
 
-        pix = fitz_page.get_pixmap(dpi=int(dpi), alpha=False)
-        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
-            pix.height, pix.width, pix.n
-        )
-        if pix.n == 1:
-            return np.ascontiguousarray(np.repeat(arr, 3, axis=2))
-        if pix.n == 4:
-            return np.ascontiguousarray(arr[:, :, :3])
-        return np.ascontiguousarray(arr.copy())
+        return render_pdf_page_rgb(fitz_page, dpi=dpi)
 
     def on_start(
         self,
@@ -790,7 +805,6 @@ class BasePdfPageProcessor(ABC):
         **_extra: Any,
     ) -> str:
         """Process 0-based PDF pages in ``[start_frame, end_frame]`` (inclusive)."""
-        self._stop_event.clear()
         self.last_stopped = False
         worker = pred_worker if pred_worker is not None else self._pred_worker
         if not self.pdf_path.is_file():
@@ -816,8 +830,12 @@ class BasePdfPageProcessor(ABC):
         with fitz.open(str(self.pdf_path)) as doc:
             if bool(getattr(doc, "needs_pass", False)):
                 auth = getattr(doc, "authenticate", None)
-                if callable(auth):
-                    auth("")
+                unlocked = bool(auth("")) if callable(auth) else False
+                if not unlocked:
+                    raise RuntimeError(
+                        "PDF file is password-protected and cannot be processed "
+                        f"without a password: {self.pdf_path}"
+                    )
             total_pages = int(getattr(doc, "page_count", len(doc)))
             if total_pages <= 0:
                 self.last_frames_processed = 0
@@ -840,12 +858,13 @@ class BasePdfPageProcessor(ABC):
 
             targets = list(range(start_i, end_i + 1, step_val))
             n_targets = len(targets)
+            planned_end = targets[-1] if targets else end_i
             self.last_start_frame = start_i
-            self.last_end_frame = targets[-1] if targets else end_i
+            self.last_end_frame = -1
 
             self.on_start(
                 start_frame=start_i,
-                end_frame=self.last_end_frame,
+                end_frame=planned_end,
                 step=step_val,
                 total_pages=total_pages,
                 dpi=self.dpi,
@@ -890,6 +909,7 @@ class BasePdfPageProcessor(ABC):
 
                     processed_pages += 1
                     total_shapes += len(output.shapes)
+                    self.last_end_frame = max(self.last_end_frame, page_idx)
                     self.on_page_saved(page_idx, output, saved_payload)
 
                     pct = int(round((pos / max(1, n_targets)) * 100.0))

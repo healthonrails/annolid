@@ -42,9 +42,9 @@ from annolid.behavior.boris_io import (
     BorisObservation,
     load_boris_observation_from_csv,
     materialize_boris_project,
-    write_boris_aggregated_csv,
+    write_boris_observations_aggregated_csv,
+    write_boris_observations_tabular_csv,
     write_boris_project,
-    write_boris_tabular_csv,
 )
 from annolid.behavior.irr import (
     BehaviorIRRRow,
@@ -86,6 +86,7 @@ from annolid.behavior.time_budget import (
     write_cooccurrence_csv,
     write_time_budget_csv,
 )
+from annolid.services.time_budget import clip_behavior_intervals
 from annolid.core.behavior.spec import (
     ProjectSchema,
     default_behavior_spec,
@@ -340,6 +341,11 @@ def run_behavior_time_budget_cli(
     )
 
     try:
+        windowed_intervals = clip_behavior_intervals(
+            intervals,
+            start_time=start_time,
+            end_time=end_time,
+        )
         summary = summarize_intervals(
             intervals,
             session_duration=session_duration,
@@ -361,8 +367,8 @@ def run_behavior_time_budget_cli(
         print(f"[annolid-run] {exc}", file=sys.stderr)
         return 2
 
-    coocc_rows = compute_behavior_cooccurrence(intervals)
-    obs_transitions = compute_observation_transitions(intervals)
+    coocc_rows = compute_behavior_cooccurrence(windowed_intervals)
+    obs_transitions = compute_observation_transitions(windowed_intervals)
 
     loaded_ext_streams = []
     ext_bout_rows = []
@@ -380,7 +386,7 @@ def run_behavior_time_budget_cli(
                     )
                     loaded_ext_streams.append(st)
                     ext_bout_rows.extend(
-                        summarize_external_stream_by_behavior(st, intervals)
+                        summarize_external_stream_by_behavior(st, windowed_intervals)
                     )
         except (OSError, ValueError, ExternalDataError) as exc:
             print(f"[annolid-run] {exc}", file=sys.stderr)
@@ -424,7 +430,7 @@ def run_behavior_time_budget_cli(
 
     bout_rows: Optional[List[BoutSummaryRow]] = None
     if bout_definition is not None:
-        bout_rows = compute_bout_summary(intervals, definition=bout_definition)
+        bout_rows = compute_bout_summary(windowed_intervals, definition=bout_definition)
 
     category_summary = (
         summarize_by_category(summary, schema)
@@ -954,17 +960,13 @@ def run_boris_export_cli(
             )
             written["boris_project"] = str(p_boris)
         if tabular_csv is not None:
-            all_rows = [ev for obs in observations for ev in obs.events]
-            obs_id = observations[0].observation_id if observations else "Observation_1"
-            p_tab = write_boris_tabular_csv(
-                all_rows, tabular_csv, observation_id=obs_id, schema=schema
+            p_tab = write_boris_observations_tabular_csv(
+                observations, tabular_csv, schema=schema
             )
             written["tabular_csv"] = str(p_tab)
         if aggregated_csv is not None:
-            all_rows = [ev for obs in observations for ev in obs.events]
-            obs_id = observations[0].observation_id if observations else "Observation_1"
-            p_agg = write_boris_aggregated_csv(
-                all_rows, aggregated_csv, observation_id=obs_id, schema=schema
+            p_agg = write_boris_observations_aggregated_csv(
+                observations, aggregated_csv, schema=schema
             )
             written["aggregated_csv"] = str(p_agg)
     except (FileNotFoundError, ValueError, OSError, BorisIOError) as exc:

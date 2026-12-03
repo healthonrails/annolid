@@ -16,6 +16,7 @@ module stays lean and never requires a display server or optional ML extras.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import math
 import os
 from pathlib import Path
@@ -38,6 +39,8 @@ from annolid.domain.tutorial_video import (
 )
 
 CANVAS_W = 1920
+
+logger = logging.getLogger(__name__)
 CANVAS_H = 1080
 _VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"})
 _IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
@@ -1619,8 +1622,11 @@ def capture_qt_widget_png(
                 widget.close()
                 widget.deleteLater()
                 QtWidgets.QApplication.processEvents()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError, TypeError):
+                logger.debug(
+                    "Failed to clean up captured Qt widget",
+                    exc_info=True,
+                )
         if tmp_ctx is not None:
             if old_home is None:
                 os.environ.pop("HOME", None)

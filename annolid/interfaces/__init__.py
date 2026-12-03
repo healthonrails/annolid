@@ -9,6 +9,7 @@ __all__ = [
     "bot",
     "cli",
     "gui",
+    "memory",
 ]
 
 

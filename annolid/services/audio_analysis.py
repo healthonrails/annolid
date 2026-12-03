@@ -499,34 +499,47 @@ def bandpass_filter_fft(
     if not has_low and not has_high:
         return y.copy()
 
-    # Overlap-add for very long signals to keep memory bounded; single FFT otherwise.
+    # Overlap-add for very long signals to keep memory bounded; reflect-padded
+    # zero-padded FFT for linear convolution in both paths so signal boundaries
+    # are neither wrapped circularly nor attenuated to zero.
     chunk_limit = 524_288
     if n <= chunk_limit:
-        freqs = np.fft.rfftfreq(n, d=1.0 / sr)
+        pad = min(n - 1, max(64, min(4096, n // 4)))
+        y_pad = np.pad(y, (pad, pad), mode="reflect")
+        nfft = 1 << (int(y_pad.shape[0]) + pad - 1).bit_length()
+        freqs = np.fft.rfftfreq(nfft, d=1.0 / sr)
         mask = _build_bandpass_mask(freqs, nyquist, low_hz, high_hz, transition_hz)
-        spec = np.fft.rfft(y)
-        out = np.fft.irfft(spec * mask, n=n).astype(np.float32)
-        return out
+        spec = np.fft.rfft(y_pad, n=nfft)
+        out = np.fft.irfft(spec * mask, n=nfft).astype(np.float32)
+        return out[pad : pad + n].copy()
 
     block = 65_536
     hop = block // 2
+    nfft = block * 2
     win = np.hanning(block).astype(np.float32)
-    freqs = np.fft.rfftfreq(block, d=1.0 / sr)
+    freqs = np.fft.rfftfreq(nfft, d=1.0 / sr)
     mask = _build_bandpass_mask(freqs, nyquist, low_hz, high_hz, transition_hz)
-    padded_len = n + block
+    pad = min(hop, n - 1)
+    y_pad = np.pad(y, (pad, pad), mode="reflect")
+    n_pad = int(y_pad.shape[0])
+    padded_len = n_pad + block
     out = np.zeros(padded_len, dtype=np.float32)
     norm = np.zeros(padded_len, dtype=np.float32)
-    for start in range(0, n, hop):
-        end = min(n, start + block)
+    for start in range(0, n_pad, hop):
+        end = min(n_pad, start + block)
         seg = np.zeros(block, dtype=np.float32)
-        seg[: end - start] = y[start:end]
+        seg[: end - start] = y_pad[start:end]
         seg *= win
-        filtered = np.fft.irfft(np.fft.rfft(seg) * mask, n=block).astype(np.float32)
+        filtered = np.fft.irfft(np.fft.rfft(seg, n=nfft) * mask, n=nfft)[:block].astype(
+            np.float32
+        )
         out[start : start + block] += filtered * win
         norm[start : start + block] += win * win
-    valid = norm[:n] > 1e-6
+    seg_out = out[pad : pad + n]
+    seg_norm = norm[pad : pad + n]
+    valid = seg_norm > 1e-6
     result = np.zeros(n, dtype=np.float32)
-    result[valid] = out[:n][valid] / norm[:n][valid]
+    result[valid] = seg_out[valid] / seg_norm[valid]
     return result
 
 
@@ -566,6 +579,7 @@ def prepare_playback_samples(
     else:
         target_sr = int(min(max_output_sr, max(min_output_sr, min(sr, max_output_sr))))
         # Anti-alias before downsampling if effective rate exceeds target hardware rate.
+        already_antialiased = False
         if eff_sr > float(target_sr):
             # Cutoff in native frequency domain corresponding to 0.45 * target_sr at playback.
             native_cutoff = (0.45 * float(target_sr)) / spd
@@ -573,8 +587,9 @@ def prepare_playback_samples(
                 y = bandpass_filter_fft(
                     y, float(sr), low_hz=None, high_hz=native_cutoff
                 )
+                already_antialiased = True
         n_out = max(1, int(round((float(y.shape[0]) / float(sr) / spd) * target_sr)))
-        out = _resample_linear_float32(y, n_out)
+        out = _resample_linear_float32(y, n_out, anti_alias=not already_antialiased)
         out_sr = target_sr
 
     if normalize and out.size > 0:
@@ -734,8 +749,8 @@ def compute_acoustic_metrics(
     abs_seg = np.abs(seg64)
     peak = float(np.max(abs_seg))
     rms = float(np.sqrt(np.mean(np.square(seg64))))
-    peak_dbfs = 20.0 * math.log10(min(1.0, peak)) if peak > 1e-6 else _DB_FLOOR_SAFE
-    rms_dbfs = 20.0 * math.log10(min(1.0, rms)) if rms > 1e-6 else _DB_FLOOR_SAFE
+    peak_dbfs = 20.0 * math.log10(peak) if peak > 1e-6 else _DB_FLOOR_SAFE
+    rms_dbfs = 20.0 * math.log10(rms) if rms > 1e-6 else _DB_FLOOR_SAFE
     crest_factor_db = max(0.0, peak_dbfs - rms_dbfs) if rms > 1e-6 else 0.0
     clipping_ratio = float(np.mean(abs_seg >= 0.999))
 
@@ -1068,22 +1083,35 @@ def estimate_audio_offset_sec(
 
     env_hz = max(20.0, min(1000.0, float(envelope_hz)))
 
-    def _rms_envelope(sig: np.ndarray, sr: int) -> np.ndarray:
-        hop = max(1, int(round(float(sr) / env_hz)))
-        n_bins = sig.shape[0] // hop
+    def _rms_envelope(sig: np.ndarray, sr: int) -> Optional[np.ndarray]:
+        n_bins = int(math.floor(float(sig.shape[0]) * env_hz / float(sr)))
         if n_bins < 4:
-            return np.empty(0, dtype=np.float64)
-        trimmed = sig[: n_bins * hop].reshape(n_bins, hop).astype(np.float64)
-        env = np.sqrt(np.mean(np.square(trimmed), axis=1))
+            return None
+        # Compute exact RMS energy per uniform 1/env_hz second bin so different
+        # sample rates (e.g. 44.1 kHz vs 48 kHz) share an exact common time base.
+        sq = np.square(sig.astype(np.float64))
+        cs = np.empty(sq.size + 1, dtype=np.float64)
+        cs[0] = 0.0
+        np.cumsum(sq, out=cs[1:])
+        samples_per_bin = float(sr) / env_hz
+        edges = np.floor(
+            np.arange(n_bins + 1, dtype=np.float64) * samples_per_bin
+        ).astype(np.intp)
+        edges = np.clip(edges, 0, sq.size)
+        starts = edges[:-1]
+        ends = np.minimum(np.maximum(edges[1:], starts + 1), sq.size)
+        counts = np.maximum(1, ends - starts)
+        env = np.sqrt(np.maximum(0.0, (cs[ends] - cs[starts]) / counts))
         env -= float(np.mean(env))
         std = float(np.std(env))
-        if std > 1e-9:
-            env /= std
+        if not math.isfinite(std) or std <= 1e-9:
+            return None
+        env /= std
         return env
 
     e_ref = _rms_envelope(ref, int(ref_sr))
     e_tgt = _rms_envelope(tgt, int(target_sr))
-    if e_ref.size < 4 or e_tgt.size < 4:
+    if e_ref is None or e_tgt is None or e_ref.size < 4 or e_tgt.size < 4:
         return 0.0, 0.0
 
     n_corr = e_ref.size + e_tgt.size - 1
@@ -1093,20 +1121,23 @@ def estimate_audio_offset_sec(
     f_ref = np.fft.rfft(e_ref, n=nfft)
     xcorr = np.fft.irfft(f_tgt * np.conj(f_ref), n=nfft)
 
-    max_lag_bins = min(
-        int(round(abs(float(max_lag_s)) * env_hz)),
-        max(e_ref.size, e_tgt.size) - 1,
-    )
-    if max_lag_bins <= 0:
+    req_lag_bins = int(round(abs(float(max_lag_s)) * env_hz))
+    if req_lag_bins <= 0:
         return 0.0, 0.0
 
-    # Assemble lags from -max_lag_bins .. +max_lag_bins
-    lags = np.arange(-max_lag_bins, max_lag_bins + 1, dtype=np.intp)
+    # Clamp negative and positive lags independently to their valid linear
+    # cross-correlation support so lags % nfft never aliases across regions.
+    neg_lag_bins = min(req_lag_bins, e_ref.size - 1)
+    pos_lag_bins = min(req_lag_bins, e_tgt.size - 1)
+    lags = np.arange(-neg_lag_bins, pos_lag_bins + 1, dtype=np.intp)
     indices = lags % nfft
     vals = xcorr[indices] / float(min(e_ref.size, e_tgt.size))
     best_i = int(np.argmax(vals))
+    best_raw = float(vals[best_i])
+    if not math.isfinite(best_raw) or best_raw <= 0.0:
+        return 0.0, 0.0
     best_lag = float(lags[best_i])
-    best_score = float(max(-1.0, min(1.0, vals[best_i])))
+    best_score = float(max(-1.0, min(1.0, best_raw)))
     return best_lag / env_hz, best_score
 
 
@@ -1328,6 +1359,9 @@ def export_segment_clips(
     extension: str = ".wav",
 ) -> List[Path]:
     """Batch-export each segment as an individual audio file atomically."""
+    sr = int(sample_rate)
+    if sr <= 0:
+        raise ValueError(f"Invalid sample rate: {sample_rate}")
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     ext = str(extension or ".wav").strip().lower()
@@ -1335,7 +1369,6 @@ def export_segment_clips(
         ext = f".{ext}"
     safe_prefix = _sanitize_clip_token(prefix, fallback="audio")
     mono = _to_mono_float32(samples)
-    sr = int(sample_rate)
     written: List[Path] = []
     for idx, seg in enumerate(segments, start=1):
         i0 = max(0, min(int(round(seg.start_s * sr)), mono.shape[0]))

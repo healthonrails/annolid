@@ -43,7 +43,44 @@ _EXPORTS = {
     "resolve_behavior_subagent_profile": "annolid.services.behavior_agent.subagents",
 }
 
-__all__ = sorted(_EXPORTS)
+__all__ = [
+    "AGGRESSION_SUBEVENT_TYPES",
+    "AggressionBoutCount",
+    "AggressionSubEventSegmenter",
+    "AnalysisRunner",
+    "BehaviorAgentArtifactStore",
+    "BehaviorAgentBenchmarkRow",
+    "BehaviorAgentBenchmarkSummary",
+    "BehaviorAgentOrchestrator",
+    "BehaviorAgentPipeline",
+    "BehaviorAgentPipelineResult",
+    "BehaviorModelPolicy",
+    "BehaviorSegmenter",
+    "BehaviorSubagentProfile",
+    "DEFAULT_POLICY",
+    "DeterministicAnalysisRunner",
+    "InMemoryMemoryStore",
+    "KeywordTaskInferencer",
+    "MemoryStore",
+    "NDJSONPerceptionAdapter",
+    "OrchestrationResult",
+    "PRIVACY_POLICY",
+    "PassThroughPerceptionAdapter",
+    "PerceptionAdapter",
+    "SpecializedBehaviorAgentPipeline",
+    "SpecializedBehaviorPipelineResult",
+    "TaskInferencer",
+    "aggregate_aggression_bout_counts",
+    "build_default_behavior_agent_pipeline",
+    "list_behavior_subagent_profiles",
+    "normalize_aggression_sub_event_type",
+    "resolve_behavior_model_policy",
+    "resolve_behavior_results_root",
+    "resolve_behavior_subagent_profile",
+    "run_default_behavior_agent_pipeline",
+    "summarize_behavior_agent_benchmarks",
+    "validate_aggression_bout_counts",
+]
 
 
 def __getattr__(name: str):

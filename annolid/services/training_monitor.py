@@ -504,12 +504,19 @@ def read_run_config(config_path: Optional[Path]) -> Dict[str, Any]:
     if _has_yaml():
         try:
             import yaml  # type: ignore
-
-            payload = yaml.safe_load(text) or {}
-            if isinstance(payload, dict):
-                return payload
-        except Exception:
-            pass
+        except ImportError:
+            yaml = None  # type: ignore[assignment]
+        if yaml is not None:
+            try:
+                payload = yaml.safe_load(text) or {}
+                if isinstance(payload, dict):
+                    return payload
+            except (yaml.YAMLError, ValueError, TypeError):
+                logger.debug(
+                    "Failed to parse %s as YAML; falling back to key-value parser",
+                    config_path,
+                    exc_info=True,
+                )
     parsed: Dict[str, Any] = {}
     for line in text.splitlines():
         if ":" not in line or line.lstrip().startswith("#"):

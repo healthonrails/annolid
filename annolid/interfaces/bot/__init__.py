@@ -18,7 +18,19 @@ _EXPORTS = {
     "markdown_to_telegram_html": "annolid.interfaces.bot.channels",
 }
 
-__all__ = sorted(_EXPORTS)
+__all__ = [
+    "BaseChannel",
+    "ChannelManager",
+    "DiscordChannel",
+    "EmailChannel",
+    "SlackChannel",
+    "TelegramChannel",
+    "WhatsAppChannel",
+    "WhatsAppPythonBridge",
+    "WhatsAppWebhookServer",
+    "ZulipChannel",
+    "markdown_to_telegram_html",
+]
 
 
 def __getattr__(name: str):

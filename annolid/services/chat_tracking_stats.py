@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 from pathlib import Path
 from typing import Any, Dict, Optional
-
-import pandas as pd
 
 from annolid.core.agent.gui_backend.tool_handlers_tracking_stats import (
     analyze_tracking_stats_tool as gui_analyze_tracking_stats_tool,
@@ -58,8 +57,12 @@ def _is_behavior_events_csv(path: Path) -> bool:
     if not path.is_file() or path.suffix.lower() != ".csv":
         return False
     try:
-        cols = {str(c).strip().lower() for c in pd.read_csv(path, nrows=0).columns}
-    except Exception:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            header = next(csv.reader(handle), None)
+        if not header:
+            return False
+        cols = {str(c).strip().lower() for c in header}
+    except (OSError, UnicodeDecodeError, csv.Error):
         return False
     return "behavior" in cols and "frame_number" not in cols
 

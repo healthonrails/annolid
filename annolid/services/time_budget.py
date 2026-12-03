@@ -7,22 +7,38 @@ from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from annolid.behavior.time_budget import (
     BehaviorCooccurrenceRow,
+    BehaviorInterval,
     BoutDefinition,
     BoutSummaryRow,
     TimeBudgetComputationError,
     TimeBudgetRow,
+    clip_intervals_to_window,
     compute_behavior_cooccurrence,
     compute_bout_summary,
-    compute_time_budget,
     extract_behavior_intervals,
     format_bout_summary_table,
     format_cooccurrence_table,
     format_time_budget_table,
     summarize_by_category,
+    summarize_intervals,
     write_bout_summary_csv,
     write_time_budget_csv,
 )
 from annolid.core.behavior.spec import ProjectSchema
+
+
+def clip_behavior_intervals(
+    intervals: Sequence[BehaviorInterval],
+    *,
+    start_time: Optional[float] = None,
+    end_time: Optional[float] = None,
+) -> List[BehaviorInterval]:
+    """Shared service helper to clip behavior intervals to an optional time window."""
+    return clip_intervals_to_window(
+        intervals,
+        start_time=start_time,
+        end_time=end_time,
+    )
 
 
 @dataclass(frozen=True)
@@ -100,8 +116,14 @@ def compute_behavior_time_budget_report(
             cooccurrence_table_text="",
         )
 
-    summary, compute_warnings = compute_time_budget(
-        data_rows,
+    interval_rows, compute_warnings = extract_behavior_intervals(data_rows)
+    windowed_intervals = clip_behavior_intervals(
+        interval_rows,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    summary = summarize_intervals(
+        interval_rows,
         session_duration=session_duration,
         start_time=start_time,
         end_time=end_time,
@@ -113,15 +135,14 @@ def compute_behavior_time_budget_report(
     if schema is not None and summary:
         category_summary = summarize_by_category(summary, schema)
 
-    interval_rows, _ = extract_behavior_intervals(data_rows)
-    cooccurrences = compute_behavior_cooccurrence(interval_rows)
+    cooccurrences = compute_behavior_cooccurrence(windowed_intervals)
     coocc_text = format_cooccurrence_table(cooccurrences) if cooccurrences else ""
 
     bout_summary: Sequence[BoutSummaryRow] = ()
     bout_table_text = ""
     if bout_definition is not None:
         computed_bouts = compute_bout_summary(
-            interval_rows,
+            windowed_intervals,
             definition=bout_definition,
         )
         bout_summary = tuple(computed_bouts)

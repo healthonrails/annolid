@@ -3,11 +3,14 @@ from __future__ import annotations
 import argparse
 import importlib
 import importlib.metadata
+import logging
 import pkgutil
 import sys
 from abc import ABC
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Type
+
+logger = logging.getLogger(__name__)
 
 
 class ModelPluginBase(ABC):
@@ -219,9 +222,20 @@ def get_model(name: str, *, load_builtins: bool = True) -> ModelPluginBase:
                 importlib.import_module(module_name)
                 if key not in _REGISTRY and module_name in sys.modules:
                     importlib.reload(sys.modules[module_name])
-            except Exception:
+            except (
+                AttributeError,
+                ImportError,
+                OSError,
+                RuntimeError,
+                TypeError,
+                ValueError,
+            ):
                 # Fall back to global builtin import below.
-                pass
+                logger.debug(
+                    "Fast-path import of %s failed; falling back to full model discovery",
+                    module_name,
+                    exc_info=True,
+                )
     if load_builtins and key not in _REGISTRY:
         load_builtin_models()
         load_entry_point_models()

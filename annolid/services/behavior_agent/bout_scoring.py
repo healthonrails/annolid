@@ -9,8 +9,10 @@ This module provides deterministic aggregation for sub-events such as:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Iterable
 
+from annolid.behavior.event_utils import normalize_aggression_sub_event_code
 from annolid.domain.behavior_agent import BehaviorSegment, BehaviorSubEvent
 
 AGGRESSION_SUBEVENT_TYPES = (
@@ -21,9 +23,12 @@ AGGRESSION_SUBEVENT_TYPES = (
 
 _SUBEVENT_ALIASES = {
     "slap_face": "slap_face",
+    "slap-face": "slap_face",
+    "slap face": "slap_face",
     "slap_in_face": "slap_face",
     "slap in face": "slap_face",
     "slap-in-face": "slap_face",
+    "slap_in_the_face": "slap_face",
     "slap in the face": "slap_face",
     "slap-in-the-face": "slap_face",
     "run_away": "run_away",
@@ -34,6 +39,12 @@ _SUBEVENT_ALIASES = {
     "fight-initiation": "fight_initiation",
     "initiation_of_bigger_fights": "fight_initiation",
     "initiation of bigger fights": "fight_initiation",
+}
+
+_CANONICAL_CODE_TO_AGENT_TYPE = {
+    "slap_in_face": "slap_face",
+    "run_away": "run_away",
+    "fight_initiation": "fight_initiation",
 }
 
 
@@ -67,7 +78,17 @@ def normalize_aggression_sub_event_type(event_type: str) -> str | None:
     key = str(event_type or "").strip().lower()
     if not key:
         return None
-    return _SUBEVENT_ALIASES.get(key)
+    direct = _SUBEVENT_ALIASES.get(key)
+    if direct is not None:
+        return direct
+    collapsed = re.sub(r"[\s-]+", "_", key)
+    direct = _SUBEVENT_ALIASES.get(collapsed)
+    if direct is not None:
+        return direct
+    canonical = normalize_aggression_sub_event_code(key)
+    if canonical is not None:
+        return _CANONICAL_CODE_TO_AGENT_TYPE.get(canonical)
+    return None
 
 
 def aggregate_aggression_bout_counts(

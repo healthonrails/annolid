@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -46,6 +47,8 @@ from annolid.utils.model_assets import (
 )
 
 DEFAULT_SHARED_DRIVE_FOLDER_URL = "https://drive.google.com/drive/folders/1t1eXxoSN2irKRBJ8I7i3LHkjdGev7whF?usp=sharing"
+
+logger = logging.getLogger(__name__)
 DEFAULT_EXAMPLE_COCO_DATASET_URL = (
     "https://drive.google.com/file/d/1fUXCLnoJ5SwXg54mj0NBKGzidsV8ALVR/view?usp=sharing"
 )
@@ -1033,8 +1036,12 @@ def _extract_classes_from_run_dir(run_dir: Path | None) -> tuple[str, ...]:
                         candidate_yamls.insert(0, data_path)
                     elif data_path.is_dir() and (data_path / "data.yaml").is_file():
                         candidate_yamls.insert(0, data_path / "data.yaml")
-        except Exception:
-            pass
+        except (OSError, yaml.YAMLError, ValueError, TypeError, RuntimeError):
+            logger.debug(
+                "Failed to read dataset reference from %s",
+                args_yaml,
+                exc_info=True,
+            )
 
     for yml in candidate_yamls:
         if not yml.is_file():

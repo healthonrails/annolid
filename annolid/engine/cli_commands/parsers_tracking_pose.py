@@ -1,0 +1,1279 @@
+"""Tracking QC, kinematics, zone, body-part, and pose analytics CLI subparsers."""
+
+from __future__ import annotations
+
+from typing import Any, Callable, Optional
+
+__all__ = [
+    "register_tracking_pose_subparsers",
+]
+
+
+def _default_resolve_handler() -> Callable[[str], Callable[..., Any]]:
+    from annolid.engine.cli_commands.parser_builders import _make_handler_resolver
+
+    return _make_handler_resolver()
+
+
+def register_tracking_pose_subparsers(
+    sub: Any,
+    resolve_handler: Optional[Callable[[str], Callable[..., Any]]] = None,
+) -> None:
+    """Register tracking QC, kinematics, zone, body-part, and pose analytics subparsers."""
+    resolve = resolve_handler or _default_resolve_handler()
+
+    kinematics_p = sub.add_parser(
+        "kinematics",
+        help="Compute calibrated trajectory kinematics, freezing bouts, and pairwise inter-animal metrics.",
+    )
+    kinematics_p.add_argument(
+        "source_path",
+        help="Path to a tracking CSV (*_tracking.csv / *_tracked.csv) or LabelMe frame JSON directory.",
+    )
+    kinematics_p.add_argument(
+        "--fps",
+        type=float,
+        default=None,
+        help="Recording frame rate in Hz (inferred from timestamps when omitted).",
+    )
+    kinematics_p.add_argument(
+        "--px-per-cm",
+        type=float,
+        default=None,
+        help="Spatial calibration factor (pixels per centimeter) for physical distance and cm/s velocity.",
+    )
+    kinematics_p.add_argument(
+        "--smooth-window",
+        type=int,
+        default=5,
+        help="Rolling median/mean smoothing window in frames (default: 5).",
+    )
+    kinematics_p.add_argument(
+        "--freeze-speed-threshold",
+        type=float,
+        default=None,
+        help="Speed threshold (px/s) below which an instance is scored as freezing.",
+    )
+    kinematics_p.add_argument(
+        "--min-freeze-duration",
+        type=float,
+        default=0.5,
+        help="Minimum contiguous immobility duration in seconds for a freezing bout (default: 0.5).",
+    )
+    kinematics_p.add_argument(
+        "--close-contact-px",
+        type=float,
+        default=80.0,
+        help="Inter-animal centroid distance threshold (px) for close-contact percentage (default: 80.0).",
+    )
+    kinematics_p.add_argument(
+        "--output-dir",
+        default=None,
+        help="Optional directory to write kinematics CSVs, JSON, and plot PNGs/SVGs.",
+    )
+    kinematics_p.add_argument(
+        "--calibration",
+        default=None,
+        help="Optional planar perspective homography / arena corner calibration JSON file.",
+    )
+    kinematics_p.add_argument(
+        "--out-json",
+        default=None,
+        help="Optional path to write the structured kinematics JSON report.",
+    )
+    kinematics_p.add_argument(
+        "--events-csv",
+        default=None,
+        help="Optional path to export freezing and high-activity bouts as a Behavior Event CSV.",
+    )
+    kinematics_p.add_argument(
+        "--no-plots",
+        action="store_true",
+        help="Skip matplotlib PNG plot generation when --output-dir is set.",
+    )
+    kinematics_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON kinematics report to stdout.",
+    )
+    kinematics_p.set_defaults(_handler=resolve("_cmd_kinematics"))
+
+    zone_p = sub.add_parser(
+        "zone-analysis",
+        help="Compute ROI zone occupancy, entries, latencies, place preference, and social proximity summaries.",
+    )
+    zone_p.add_argument(
+        "video_path",
+        help="Path to the video file, tracking CSV, or frame annotation directory.",
+    )
+    zone_p.add_argument(
+        "--zone-file",
+        default=None,
+        help="Optional *_zones.json file defining polygon, rectangle, or circle arena zones.",
+    )
+    zone_p.add_argument(
+        "--zone-policy",
+        default=None,
+        help="Optional zone correction policy JSON/YAML file.",
+    )
+    zone_p.add_argument(
+        "--fps",
+        type=float,
+        default=None,
+        help="Optional frame rate override (Hz).",
+    )
+    zone_p.add_argument(
+        "--profile",
+        default="generic",
+        help="Assay profile name (e.g. generic, open_field, elevated_plus_maze, three_chamber_social).",
+    )
+    zone_p.add_argument(
+        "--mode",
+        choices=(
+            "legacy_csv",
+            "zone_metrics",
+            "assay_summary",
+            "social_summary",
+            "zone_corrected_tracked_csv",
+        ),
+        default="zone_metrics",
+        help="Zone export mode (default: zone_metrics).",
+    )
+    zone_p.add_argument(
+        "--anchor-part",
+        default=None,
+        help="Optional anatomical keypoint anchor (e.g. 'nose') for zone occupancy.",
+    )
+    zone_p.add_argument(
+        "--latency-reference-frame",
+        type=int,
+        default=None,
+        help="Optional reference frame index for first-entry latency calculations.",
+    )
+    zone_p.add_argument(
+        "--output-dir",
+        default=None,
+        help="Optional directory for exported zone CSV and Markdown artifacts.",
+    )
+    zone_p.add_argument(
+        "--out-json",
+        default=None,
+        help="Optional path to write the structured zone analysis JSON summary.",
+    )
+    zone_p.add_argument(
+        "--events-csv",
+        default=None,
+        help="Optional path to export contiguous zone visits as a Behavior Event CSV.",
+    )
+    zone_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON summary to stdout.",
+    )
+    zone_p.set_defaults(_handler=resolve("_cmd_zone_analysis"))
+
+    bp_ethogram_p = sub.add_parser(
+        "body-part-ethogram",
+        help="Compute standalone anatomical body-part posture and social-contact ethograms.",
+    )
+    bp_ethogram_p.add_argument(
+        "annotation_dir",
+        help="Directory containing LabelMe JSONs or AnnotationStore with body-part polygons.",
+    )
+    bp_ethogram_p.add_argument(
+        "--fps",
+        type=float,
+        default=30.0,
+        help="Frame rate in Hz (default: 30.0).",
+    )
+    bp_ethogram_p.add_argument(
+        "--contact-margin-px",
+        type=float,
+        default=6.0,
+        help="Boundary proximity threshold (px) for directed part-to-part contact bouts (default: 6.0).",
+    )
+    bp_ethogram_p.add_argument(
+        "--min-bout-frames",
+        type=int,
+        default=1,
+        help="Minimum contiguous frames for a contact bout (default: 1).",
+    )
+    bp_ethogram_p.add_argument(
+        "--max-uncertain-frames",
+        type=int,
+        default=10,
+        help="Maximum active-learning uncertain frames to report (default: 10).",
+    )
+    bp_ethogram_p.add_argument(
+        "--camera-view",
+        choices=("auto", "top", "oblique", "side", "bottom"),
+        default="auto",
+        help="Camera viewpoint hint for posture disentanglement (default: auto).",
+    )
+    bp_ethogram_p.add_argument(
+        "--output-prefix",
+        default=None,
+        help="Optional path prefix for exporting kinematics, bouts, and uncertainty CSVs.",
+    )
+    bp_ethogram_p.add_argument(
+        "--events-csv",
+        default=None,
+        help="Optional path to export social-contact and posture bouts as a Behavior Event CSV.",
+    )
+    bp_ethogram_p.add_argument(
+        "--out-json",
+        default=None,
+        help="Optional path to write the structured body-part ethogram JSON summary.",
+    )
+    bp_ethogram_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON summary to stdout.",
+    )
+    bp_ethogram_p.set_defaults(_handler=resolve("_cmd_body_part_ethogram"))
+
+    gap_report_p = sub.add_parser(
+        "gap-report",
+        help="Scan a video, tracking CSV, or frame JSON directory for per-instance tracking gaps.",
+    )
+    gap_report_p.add_argument(
+        "source_path",
+        help="Path to the video file, tracking CSV, or LabelMe frame JSON directory.",
+    )
+    gap_report_p.add_argument(
+        "--fps",
+        type=float,
+        default=None,
+        help="Optional frame rate override (Hz) for gap durations in seconds.",
+    )
+    gap_report_p.add_argument(
+        "--no-write-reports",
+        action="store_true",
+        help="Do not write sibling Markdown and CSV gap report files.",
+    )
+    gap_report_p.add_argument(
+        "--out-json",
+        default=None,
+        help="Optional path to write the structured tracking gap JSON report.",
+    )
+    gap_report_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON gap report to stdout.",
+    )
+    gap_report_p.set_defaults(_handler=resolve("_cmd_gap_report"))
+
+    tracking_stats_p = sub.add_parser(
+        "tracking-stats",
+        help="Aggregate *_tracking_stats.json telemetry across videos into CSVs and summary plots.",
+    )
+    tracking_stats_p.add_argument(
+        "root_dir",
+        help="Root directory to recursively scan for *_tracking_stats.json files.",
+    )
+    tracking_stats_p.add_argument(
+        "--output-dir",
+        default=None,
+        help="Output directory for CSVs and plots (defaults to <root_dir>/tracking_stats_dashboard).",
+    )
+    tracking_stats_p.add_argument(
+        "--no-plots",
+        action="store_true",
+        help="Skip matplotlib PNG plot generation.",
+    )
+    tracking_stats_p.add_argument(
+        "--out-json",
+        default=None,
+        help="Optional path to write the tracking stats summary JSON.",
+    )
+    tracking_stats_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON summary to stdout.",
+    )
+    tracking_stats_p.set_defaults(_handler=resolve("_cmd_tracking_stats"))
+
+    track_qc_p = sub.add_parser(
+        "track-qc",
+        help="Audit multi-animal tracks and generate a prioritized active-learning review queue.",
+    )
+    track_qc_p.add_argument(
+        "input_path",
+        help="Path to a LabelMe frame JSON directory or Annolid tracking CSV (*_tracking.csv / *_tracked.csv).",
+    )
+    track_qc_p.add_argument(
+        "--schema",
+        default=None,
+        help="Optional project schema file (project.annolid.json or YAML).",
+    )
+    track_qc_p.add_argument(
+        "--pose-schema",
+        default=None,
+        help="Optional PoseSchema JSON/YAML file for anatomical keypoint bone-length checks.",
+    )
+    track_qc_p.add_argument(
+        "--expected-instances",
+        type=int,
+        default=None,
+        help="Expected number of tracked animal instances per frame.",
+    )
+    track_qc_p.add_argument(
+        "--fps",
+        type=float,
+        default=None,
+        help="Optional recording frame rate (Hz) recorded in report metadata.",
+    )
+    track_qc_p.add_argument(
+        "--max-speed-px",
+        type=float,
+        default=None,
+        help="Explicit centroid velocity threshold (px/frame); defaults to adaptive MAD threshold.",
+    )
+    track_qc_p.add_argument(
+        "--speed-mad-z",
+        type=float,
+        default=6.0,
+        help="Robust MAD z-score multiplier for adaptive velocity spike detection (default: 6.0).",
+    )
+    track_qc_p.add_argument(
+        "--min-jump-px",
+        type=float,
+        default=25.0,
+        help="Minimum displacement floor in pixels for jump and swap checks (default: 25.0).",
+    )
+    track_qc_p.add_argument(
+        "--max-area-ratio",
+        type=float,
+        default=2.5,
+        help="Frame-to-frame mask/bbox area fold-change threshold (default: 2.5).",
+    )
+    track_qc_p.add_argument(
+        "--overlap-iou",
+        type=float,
+        default=0.25,
+        help="Pairwise mask/bbox IoU threshold for close-contact overlap warnings (default: 0.25).",
+    )
+    track_qc_p.add_argument(
+        "--close-contact-px",
+        type=float,
+        default=80.0,
+        help="Centroid proximity threshold (px) for close-contact swap checks (default: 80.0).",
+    )
+    track_qc_p.add_argument(
+        "--max-edge-stretch",
+        type=float,
+        default=2.5,
+        help="Skeleton edge stretch multiplier relative to median bone length (default: 2.5).",
+    )
+    track_qc_p.add_argument(
+        "--min-score",
+        type=float,
+        default=0.35,
+        help="Minimum prediction confidence before flagging low_confidence (default: 0.35).",
+    )
+    track_qc_p.add_argument(
+        "--bout-gap-frames",
+        type=int,
+        default=5,
+        help="Maximum frame gap for merging nearby anomalies into a ReviewBout (default: 5).",
+    )
+    track_qc_p.add_argument(
+        "--top-k",
+        type=int,
+        default=25,
+        help="Maximum number of prioritized ReviewBout windows to emit (default: 25).",
+    )
+    track_qc_p.add_argument(
+        "--strict",
+        action="store_true",
+        help="Treat warnings as failures (exit code 2).",
+    )
+    track_qc_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON report to stdout.",
+    )
+    track_qc_p.add_argument(
+        "--out",
+        default=None,
+        help="Optional JSON path to write the full track QC report and provenance.",
+    )
+    track_qc_p.add_argument(
+        "--issues-csv",
+        default=None,
+        help="Optional CSV path to write individual detected tracking anomalies.",
+    )
+    track_qc_p.add_argument(
+        "--review-csv",
+        default=None,
+        help="Optional CSV path to write the ranked active-learning review queue.",
+    )
+    track_qc_p.set_defaults(_handler=resolve("_cmd_track_qc"))
+
+    repair_tracks_p = sub.add_parser(
+        "repair-tracks",
+        help="Audit or repair multi-animal identity switches in LabelMe JSON directories (dry-run by default).",
+    )
+    repair_tracks_p.add_argument(
+        "annotation_dir",
+        help="Directory containing per-frame LabelMe JSON annotations.",
+    )
+    repair_tracks_p.add_argument(
+        "--mode",
+        choices=("temporal", "governor"),
+        default="temporal",
+        help="Repair engine: 'temporal' multi-cue continuity or 'governor' zone/evidence policy (default: temporal).",
+    )
+    repair_tracks_p.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write repaired identities back to frame JSON files (defaults to safe dry-run).",
+    )
+    repair_tracks_p.add_argument(
+        "--start-frame",
+        type=int,
+        default=None,
+        help="Inclusive start frame for repair (also the reference anchor start in temporal mode; default: 0).",
+    )
+    repair_tracks_p.add_argument(
+        "--end-frame",
+        type=int,
+        default=None,
+        help="Optional inclusive end frame bound for repair (default: all frames).",
+    )
+    repair_tracks_p.add_argument(
+        "--expected-instances",
+        type=int,
+        default=None,
+        help="Expected number of tracked animal instances in temporal mode.",
+    )
+    repair_tracks_p.add_argument(
+        "--max-gap-frames",
+        type=int,
+        default=5,
+        help="Maximum occlusion gap frames to fill/carry forward in temporal mode (default: 5).",
+    )
+    repair_tracks_p.add_argument(
+        "--max-match-distance",
+        type=float,
+        default=80.0,
+        help="Maximum centroid matching distance in pixels for temporal repair (default: 80.0).",
+    )
+    repair_tracks_p.add_argument(
+        "--policy",
+        default=None,
+        help="Path to a GovernorPolicy JSON/YAML file (required when --mode governor).",
+    )
+    repair_tracks_p.add_argument(
+        "--zones",
+        default=None,
+        help="Optional zone shapes JSON file for --mode governor.",
+    )
+    repair_tracks_p.add_argument(
+        "--report-out",
+        default=None,
+        help="Optional path for the detailed engine audit JSON report.",
+    )
+    repair_tracks_p.add_argument(
+        "--json-out",
+        default=None,
+        help="Optional path to write the CLI repair summary JSON.",
+    )
+    repair_tracks_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON summary to stdout.",
+    )
+    repair_tracks_p.set_defaults(_handler=resolve("_cmd_repair_tracks"))
+
+    seg_parts_p = sub.add_parser(
+        "segment-body-parts",
+        help="Segment anatomical body parts strictly inside tracked whole-animal instances.",
+    )
+    seg_parts_p.add_argument(
+        "video_path",
+        help="Path to the source video file.",
+    )
+    seg_parts_p.add_argument(
+        "--annotations",
+        "--result-dir",
+        dest="annotation_dir",
+        default=None,
+        help="Tracked LabelMe JSON / AnnotationStore folder (defaults to <video_stem>/).",
+    )
+    seg_parts_p.add_argument(
+        "--mode",
+        choices=("auto", "seeded", "keypoint_guided", "unsupervised"),
+        default="auto",
+        help="Segmentation strategy: manual part seeds, tracked keypoints, unsupervised K-parts, or auto.",
+    )
+    seg_parts_p.add_argument(
+        "--backbone",
+        choices=("fast", "dino", "hybrid"),
+        default="fast",
+        help="Crop feature backend: lightweight Lab+gradient ('fast'), DINO patch features ('dino'), or fused ('hybrid').",
+    )
+    seg_parts_p.add_argument(
+        "--dino-model",
+        default="facebook/dinov3-vits16-pretrain-lvd1689m",
+        help="DINO feature model ID or alias when --backbone is 'dino' or 'hybrid'.",
+    )
+    seg_parts_p.add_argument(
+        "--crop-size",
+        type=int,
+        default=224,
+        help="Maximum working side (px) for tight per-instance ROI crops (default: 224).",
+    )
+    seg_parts_p.add_argument(
+        "--crop-padding",
+        type=float,
+        default=0.12,
+        help="Fractional bounding-box context padding around each tracked instance mask.",
+    )
+    seg_parts_p.add_argument(
+        "--num-parts",
+        type=int,
+        default=3,
+        help="Number of intra-instance body parts in unsupervised mode (default: 3 -> head, torso, tail).",
+    )
+    seg_parts_p.add_argument(
+        "--parts",
+        default=None,
+        help="Optional comma-separated body-part names for unsupervised mode (e.g. 'head,torso,tail').",
+    )
+    seg_parts_p.add_argument(
+        "--keypoint-granularity",
+        choices=("coarse", "fine", "per_keypoint"),
+        default="coarse",
+        help="Landmark-to-part grouping granularity in keypoint_guided mode.",
+    )
+    seg_parts_p.add_argument(
+        "--keypoint-part-map",
+        default=None,
+        help="Optional JSON object or 'kp=part,kp2=part2' overrides for keypoint_guided mode.",
+    )
+    seg_parts_p.add_argument(
+        "--pose-schema",
+        default=None,
+        help="Optional PoseSchema YAML/JSON path providing intra-part skeleton edges.",
+    )
+    part_group = seg_parts_p.add_mutually_exclusive_group()
+    part_group.add_argument(
+        "--partition-full-instance",
+        action="store_true",
+        help="Force every pixel of each parent instance mask to be assigned to a body part.",
+    )
+    part_group.add_argument(
+        "--partial-parts",
+        action="store_true",
+        help="Allow unseeded remainder pixels inside the parent instance mask to stay unassigned.",
+    )
+    seg_parts_p.add_argument(
+        "--no-share-seeds",
+        action="store_true",
+        help="Do not share seeded body-part prototypes onto unseeded animal instances.",
+    )
+    seg_parts_p.add_argument(
+        "--max-area-growth",
+        type=float,
+        default=2.5,
+        help="Maximum part area-ratio growth factor relative to seed area ratio.",
+    )
+    seg_parts_p.add_argument(
+        "--min-part-area",
+        type=int,
+        default=6,
+        help="Minimum connected-component area in pixels for emitted body parts.",
+    )
+    seg_parts_p.add_argument(
+        "--no-boundary-refine",
+        action="store_true",
+        help="Disable crop-local edge-preserving guided probability filtering.",
+    )
+    seg_parts_p.add_argument(
+        "--crf-refine",
+        action="store_true",
+        help="Enable additional crop-local CRF / bilateral mask boundary refinement.",
+    )
+    seg_parts_p.add_argument(
+        "--polygon-epsilon",
+        type=float,
+        default=1.0,
+        help="Douglas-Peucker contour approximation epsilon in pixels.",
+    )
+    seg_parts_p.add_argument(
+        "--no-split-merged-parents",
+        action="store_true",
+        help="Disable automatic geodesic splitting of bloated merged parent masks during close-contact occlusion.",
+    )
+    seg_parts_p.add_argument(
+        "--no-recover-merged-instances",
+        action="store_true",
+        help="When splitting a merged parent mask, do not emit the missing partner's parent polygon and parts.",
+    )
+    seg_parts_p.add_argument(
+        "--qualify-labels",
+        action="store_true",
+        help="Write polygon shape labels as '<instance>:<part>' in addition to part metadata.",
+    )
+    seg_parts_p.add_argument(
+        "--persist-json",
+        action="store_true",
+        help="Write full per-frame LabelMe JSON files alongside AnnotationStore records.",
+    )
+    seg_parts_p.add_argument(
+        "--device",
+        default=None,
+        help="Optional Torch compute device override (e.g. 'cpu', 'cuda', 'mps').",
+    )
+    seg_parts_p.add_argument(
+        "--start-frame",
+        type=int,
+        default=0,
+        help="First frame index to segment (default: 0).",
+    )
+    seg_parts_p.add_argument(
+        "--end-frame",
+        type=int,
+        default=None,
+        help="Inclusive last frame index to segment (defaults to end of tracked video).",
+    )
+    seg_parts_p.add_argument(
+        "--step",
+        type=int,
+        default=1,
+        help="Frame stride (default: 1).",
+    )
+    seg_parts_p.add_argument(
+        "--export-csv",
+        action="store_true",
+        help="Regenerate <result_dir>_tracking.csv including hierarchical '<instance>:<part>' rows.",
+    )
+    seg_parts_p.add_argument(
+        "--export-ethogram",
+        action="store_true",
+        help="Export part-level kinematics, directed social-contact bouts, and active-learning uncertainty reports.",
+    )
+    seg_parts_p.add_argument(
+        "--camera-view",
+        choices=("auto", "top", "oblique", "side", "bottom"),
+        default="auto",
+        help="Camera viewpoint hint for ethogram posture disentanglement (default: auto).",
+    )
+    seg_parts_p.add_argument(
+        "--out",
+        default=None,
+        help="Optional JSON path to write the segmentation summary report.",
+    )
+    seg_parts_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON summary report to stdout.",
+    )
+    seg_parts_p.set_defaults(_handler=resolve("_cmd_segment_body_parts"))
+
+    eval_pose_p = sub.add_parser(
+        "eval-pose",
+        help="Evaluate pose predictions vs ground truth (DLC RMSE/p-cutoff, SLEAP percentiles, PCK, OKS mAP, L/R swaps).",
+    )
+    eval_pose_p.add_argument(
+        "gt_source",
+        help="Ground-truth pose source (LabelMe dir, SLEAP, DLC, COCO JSON).",
+    )
+    eval_pose_p.add_argument(
+        "pred_source",
+        help="Predicted pose source (LabelMe dir, SLEAP, DLC, COCO JSON, Tracking CSV).",
+    )
+    eval_pose_p.add_argument(
+        "--gt-format",
+        default="auto",
+        help="Ground-truth format hint (default: auto).",
+    )
+    eval_pose_p.add_argument(
+        "--pred-format",
+        default="auto",
+        help="Prediction format hint (default: auto).",
+    )
+    eval_pose_p.add_argument(
+        "--pose-schema",
+        default=None,
+        help="Optional PoseSchema JSON/YAML for canonical keypoints and L/R symmetry pairs.",
+    )
+    eval_pose_p.add_argument(
+        "--pcutoff",
+        type=float,
+        default=0.6,
+        help="Confidence cutoff for DLC-style RMSE@pcutoff (default: 0.6).",
+    )
+    eval_pose_p.add_argument(
+        "--pck-px",
+        default="2,4,8,16",
+        help="Comma-separated pixel thresholds for PCK (default: 2,4,8,16).",
+    )
+    eval_pose_p.add_argument(
+        "--pck-norm",
+        default="0.05,0.1,0.2",
+        help="Comma-separated scale-normalized thresholds for PCK (default: 0.05,0.1,0.2).",
+    )
+    eval_pose_p.add_argument(
+        "--oks-sigma",
+        type=float,
+        default=0.05,
+        help="Uniform OKS sigma for arbitrary animal skeletons (default: 0.05).",
+    )
+    eval_pose_p.add_argument(
+        "--top-k-worst",
+        type=int,
+        default=50,
+        help="Number of worst frames to retain in the report (default: 50).",
+    )
+    eval_pose_p.add_argument(
+        "--output-dir",
+        "-o",
+        default=None,
+        help="Optional output directory for JSON, CSV, and HTML+SVG report bundle.",
+    )
+    eval_pose_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON summary.",
+    )
+    eval_pose_p.set_defaults(_handler=resolve("_cmd_eval_pose"))
+
+    filter_pose_p = sub.add_parser(
+        "filter-pose",
+        help="Filter, clean outliers, and interpolate gaps in pose trajectories (median, Savitzky-Golay, One-Euro).",
+    )
+    filter_pose_p.add_argument(
+        "source",
+        help="Input pose source (LabelMe dir, SLEAP .slp/.h5, DLC CSV/H5, COCO JSON).",
+    )
+    filter_pose_p.add_argument(
+        "--output",
+        "-o",
+        default=None,
+        help="Output path or directory (defaults to <source>_filtered).",
+    )
+    filter_pose_p.add_argument(
+        "--source-format",
+        default="auto",
+        help="Input format hint (default: auto).",
+    )
+    filter_pose_p.add_argument(
+        "--format",
+        default="auto",
+        help="Output format (auto, labelme, deeplabcut-csv, deeplabcut-h5, sleap-h5, sleap-slp, coco).",
+    )
+    filter_pose_p.add_argument(
+        "--pose-schema",
+        default=None,
+        help="Optional PoseSchema JSON/YAML for anatomical bone-length checks.",
+    )
+    filter_pose_p.add_argument(
+        "--video",
+        default=None,
+        help="Optional source video path for SLEAP metadata.",
+    )
+    filter_pose_p.add_argument(
+        "--scorer",
+        default="annolid",
+        help="Scorer name when exporting DLC CSV (default: annolid).",
+    )
+    filter_pose_p.add_argument(
+        "--method",
+        choices=("savgol", "median", "one_euro", "moving_average", "none"),
+        default="savgol",
+        help="Temporal smoothing filter (default: savgol).",
+    )
+    filter_pose_p.add_argument(
+        "--window",
+        type=int,
+        default=5,
+        help="Odd filter window length in frames (default: 5).",
+    )
+    filter_pose_p.add_argument(
+        "--polyorder",
+        type=int,
+        default=2,
+        help="Savitzky-Golay polynomial order (default: 2).",
+    )
+    filter_pose_p.add_argument(
+        "--interpolate",
+        choices=("linear", "cubic", "nearest", "none"),
+        default="linear",
+        help="Gap interpolation strategy (default: linear).",
+    )
+    filter_pose_p.add_argument(
+        "--max-gap",
+        type=int,
+        default=5,
+        help="Maximum gap length in frames to interpolate (default: 5).",
+    )
+    filter_pose_p.add_argument(
+        "--min-confidence",
+        type=float,
+        default=None,
+        help="Mask keypoints below this confidence threshold before interpolation.",
+    )
+    filter_pose_p.add_argument(
+        "--max-jump-px",
+        type=float,
+        default=None,
+        help="Mask single-frame keypoint spikes exceeding this pixel jump.",
+    )
+    filter_pose_p.add_argument(
+        "--jump-mad",
+        type=float,
+        default=None,
+        help="Mask keypoint spikes exceeding median + jump_mad * MAD.",
+    )
+    filter_pose_p.add_argument(
+        "--enforce-bone-bounds",
+        action="store_true",
+        help="Mask keypoints involved in stretched or collapsed skeleton bones.",
+    )
+    filter_pose_p.add_argument(
+        "--max-edge-stretch",
+        type=float,
+        default=1.8,
+        help="Max bone length ratio vs median (default: 1.8).",
+    )
+    filter_pose_p.add_argument(
+        "--min-edge-shrink",
+        type=float,
+        default=0.35,
+        help="Min bone length ratio vs median (default: 0.35).",
+    )
+    filter_pose_p.add_argument(
+        "--fps",
+        type=float,
+        default=30.0,
+        help="Video FPS for One-Euro filter (default: 30).",
+    )
+    filter_pose_p.add_argument(
+        "--in-place",
+        action="store_true",
+        help="Overwrite a LabelMe source directory in place.",
+    )
+    filter_pose_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON summary.",
+    )
+    filter_pose_p.set_defaults(_handler=resolve("_cmd_filter_pose"))
+
+    swap_pose_p = sub.add_parser(
+        "swap-pose",
+        help="Swap two animal identities (all pose keypoints and polygons) from start_frame forward.",
+    )
+    swap_pose_p.add_argument(
+        "source_dir", help="LabelMe / AnnotationStore frame directory."
+    )
+    swap_pose_p.add_argument(
+        "--start-frame",
+        type=int,
+        required=True,
+        help="First frame index (inclusive) to swap identities.",
+    )
+    swap_pose_p.add_argument(
+        "--end-frame",
+        type=int,
+        default=None,
+        help="Optional last frame index (inclusive) to swap.",
+    )
+    swap_pose_p.add_argument(
+        "--instance-a",
+        required=True,
+        help="First instance label or group_id to swap.",
+    )
+    swap_pose_p.add_argument(
+        "--instance-b",
+        required=True,
+        help="Second instance label or group_id to swap.",
+    )
+    swap_pose_p.add_argument(
+        "--pose-schema",
+        default=None,
+        help="Optional PoseSchema JSON/YAML for instance separator.",
+    )
+    swap_pose_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview affected frames and shapes without writing changes.",
+    )
+    swap_pose_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON summary.",
+    )
+    swap_pose_p.set_defaults(_handler=resolve("_cmd_swap_pose"))
+
+    pose_kin_p = sub.add_parser(
+        "pose-kinematics",
+        help="Compute calibrated per-keypoint speeds, bone lengths, joint angles, egocentric pose, and dyadic keypoint metrics.",
+    )
+    pose_kin_p.add_argument(
+        "source",
+        help="Input pose source (LabelMe dir, SLEAP .slp/.h5, DLC CSV/H5, COCO JSON).",
+    )
+    pose_kin_p.add_argument(
+        "--source-format",
+        default="auto",
+        help="Input format hint (default: auto).",
+    )
+    pose_kin_p.add_argument(
+        "--pose-schema",
+        default=None,
+        help="Optional PoseSchema JSON/YAML for skeleton edges and keypoint order.",
+    )
+    pose_kin_p.add_argument(
+        "--fps",
+        type=float,
+        default=30.0,
+        help="Video frames per second (default: 30).",
+    )
+    pose_kin_p.add_argument(
+        "--px-per-cm",
+        type=float,
+        default=None,
+        help="Optional orthographic spatial scale in pixels per centimeter.",
+    )
+    pose_kin_p.add_argument(
+        "--calibration",
+        default=None,
+        help="Optional planar perspective calibration JSON file.",
+    )
+    pose_kin_p.add_argument(
+        "--min-confidence",
+        type=float,
+        default=None,
+        help="Ignore keypoints below this confidence score.",
+    )
+    pose_kin_p.add_argument(
+        "--close-contact-px",
+        type=float,
+        default=35.0,
+        help="Close-contact distance threshold in pixels for dyadic keypoint pairs (default: 35).",
+    )
+    pose_kin_p.add_argument(
+        "--output-dir",
+        "-o",
+        default=None,
+        help="Optional output directory for JSON and CSV tables (including egocentric_pose.csv).",
+    )
+    pose_kin_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON summary.",
+    )
+    pose_kin_p.set_defaults(_handler=resolve("_cmd_pose_kinematics"))
+
+    render_pose_p = sub.add_parser(
+        "render-pose-video",
+        help="Render an offline labeled skeleton video (with color modes, p-cutoff, motion trails, and comparison overlay).",
+    )
+    render_pose_p.add_argument("video", help="Input video file.")
+    render_pose_p.add_argument(
+        "pose_source",
+        help="Pose annotations or predictions (LabelMe dir, SLEAP, DLC, COCO, Tracking CSV).",
+    )
+    render_pose_p.add_argument(
+        "--output",
+        "-o",
+        required=True,
+        help="Output labeled video path (e.g., labeled_pose.mp4).",
+    )
+    render_pose_p.add_argument(
+        "--source-format",
+        default="auto",
+        help="Pose format hint (default: auto).",
+    )
+    render_pose_p.add_argument(
+        "--pose-schema",
+        default=None,
+        help="Optional PoseSchema JSON/YAML for skeleton bones.",
+    )
+    render_pose_p.add_argument(
+        "--comparison",
+        default=None,
+        help="Optional secondary pose source (e.g., unfiltered raw predictions) drawn as hollow rings.",
+    )
+    render_pose_p.add_argument(
+        "--color-mode",
+        choices=("instance", "bodypart", "confidence"),
+        default="instance",
+        help="Color scheme for skeletons and keypoints (default: instance).",
+    )
+    render_pose_p.add_argument(
+        "--min-confidence",
+        type=float,
+        default=None,
+        help="Hide keypoints/bones below this confidence score (p-cutoff).",
+    )
+    render_pose_p.add_argument(
+        "--trail-length",
+        type=int,
+        default=0,
+        help="Number of recent frames for fading motion trails (default: 0 = disabled).",
+    )
+    render_pose_p.add_argument(
+        "--trail-node",
+        default="all",
+        help="Which node to trace for motion trails: 'all', 'centroid', or a keypoint name (default: all).",
+    )
+    render_pose_p.add_argument(
+        "--trail-alpha",
+        type=float,
+        default=0.75,
+        help="Base opacity for motion trails in (0, 1] (default: 0.75).",
+    )
+    render_pose_p.add_argument(
+        "--trail-width",
+        type=int,
+        default=None,
+        help="Optional motion trail stroke width in pixels (defaults to --thickness).",
+    )
+    render_pose_p.add_argument(
+        "--no-trail-fade",
+        action="store_true",
+        help="Keep constant trail opacity/width instead of fading older segments.",
+    )
+    render_pose_p.add_argument(
+        "--labeled-only",
+        action="store_true",
+        help="Only export frames that contain at least one pose instance.",
+    )
+    render_pose_p.add_argument(
+        "--draw-labels",
+        action="store_true",
+        help="Draw keypoint names next to markers.",
+    )
+    render_pose_p.add_argument(
+        "--no-instance-names",
+        action="store_true",
+        help="Hide animal/instance badges above skeletons.",
+    )
+    render_pose_p.add_argument(
+        "--no-frame-index",
+        action="store_true",
+        help="Hide frame number and timestamp HUD.",
+    )
+    render_pose_p.add_argument(
+        "--thickness",
+        type=int,
+        default=2,
+        help="Skeleton bone line thickness in pixels (default: 2).",
+    )
+    render_pose_p.add_argument(
+        "--point-radius",
+        type=int,
+        default=4,
+        help="Keypoint marker radius in pixels (default: 4).",
+    )
+    render_pose_p.add_argument(
+        "--max-bone-dist",
+        type=float,
+        default=None,
+        help="Optional max pixel length beyond which bones are skipped.",
+    )
+    render_pose_p.add_argument(
+        "--start-frame",
+        type=int,
+        default=0,
+        help="First frame index to render (default: 0).",
+    )
+    render_pose_p.add_argument(
+        "--end-frame",
+        type=int,
+        default=None,
+        help="Optional last frame index (inclusive) to render.",
+    )
+    render_pose_p.add_argument(
+        "--fps",
+        type=float,
+        default=None,
+        help="Optional output video FPS override.",
+    )
+    render_pose_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON summary.",
+    )
+    render_pose_p.set_defaults(_handler=resolve("_cmd_render_pose_video"))
+
+    pose_qc_p = sub.add_parser(
+        "pose-qc",
+        help="Run Pose Label Quality Control checks (L/R flips, chimeras, duplicate/split instances, bone/extent outliers, chain order, negative conflicts).",
+    )
+    pose_qc_p.add_argument(
+        "source",
+        help="Input pose source (LabelMe dir, SLEAP .slp/.h5, DLC CSV/H5, COCO JSON, Tracking CSV).",
+    )
+    pose_qc_p.add_argument(
+        "--source-format",
+        default="auto",
+        help="Input format hint (default: auto).",
+    )
+    pose_qc_p.add_argument(
+        "--pose-schema",
+        default=None,
+        help="Optional PoseSchema JSON/YAML for skeleton edges and symmetry pairs.",
+    )
+    pose_qc_p.add_argument(
+        "--include-predicted",
+        action="store_true",
+        help="Include predicted instances in QC checks (default inspects user-labeled instances only).",
+    )
+    pose_qc_p.add_argument(
+        "--include-occluded",
+        action="store_true",
+        help="Include occluded keypoint coordinates in geometric QC checks (excluded by default).",
+    )
+    pose_qc_p.add_argument(
+        "--no-lr-flip",
+        action="store_true",
+        help="Disable left/right bilateral flip detection.",
+    )
+    pose_qc_p.add_argument(
+        "--no-chimera",
+        action="store_true",
+        help="Disable chimera (mixed animal parts) detection.",
+    )
+    pose_qc_p.add_argument(
+        "--no-duplicate-split",
+        action="store_true",
+        help="Disable duplicate / complementary split instance detection.",
+    )
+    pose_qc_p.add_argument(
+        "--no-bone-outliers",
+        action="store_true",
+        help="Disable stretched/collapsed bone length outlier detection.",
+    )
+    pose_qc_p.add_argument(
+        "--no-pose-extent",
+        action="store_true",
+        help="Disable unusually large/small animal extent outlier detection.",
+    )
+    pose_qc_p.add_argument(
+        "--chain-order",
+        action="store_true",
+        help="Enable ordered keypoint chain reversal / self-intersection checks.",
+    )
+    pose_qc_p.add_argument(
+        "--chains",
+        action="append",
+        default=None,
+        help="Comma-separated ordered keypoint chain (e.g. 'nose,neck,spine,tail_base,tail_tip'); may be repeated.",
+    )
+    pose_qc_p.add_argument(
+        "--no-negative-conflicts",
+        action="store_true",
+        help="Disable negative-frame shape conflict check for LabelMe directories.",
+    )
+    pose_qc_p.add_argument(
+        "--output-dir",
+        "-o",
+        default=None,
+        help="Optional output directory for pose_label_qc.json and pose_label_qc.csv.",
+    )
+    pose_qc_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON summary.",
+    )
+    pose_qc_p.add_argument(
+        "--strict",
+        action="store_true",
+        help="Return exit code 2 when any pose label QC flags are detected.",
+    )
+    pose_qc_p.set_defaults(_handler=resolve("_cmd_pose_qc"))
+
+    bench_pose_p = sub.add_parser(
+        "benchmark-pose",
+        help="Benchmark Annolid FastPose (PyTorch & ONNX Runtime) vs SLEAP-UNet baselines on synthetic or real annotated videos.",
+    )
+    bench_pose_p.add_argument(
+        "--output-dir",
+        "-o",
+        required=True,
+        help="Output directory for trained models and benchmark_report.{md,json,csv}.",
+    )
+    bench_pose_p.add_argument(
+        "--video",
+        default=None,
+        help="Optional real video path (.mp4/.avi) to benchmark with strict temporal train/val split.",
+    )
+    bench_pose_p.add_argument(
+        "--annotations",
+        default=None,
+        help="Optional LabelMe JSON directory or *_annotations.ndjson path (auto-discovered beside --video if omitted).",
+    )
+    bench_pose_p.add_argument(
+        "--tracking-csv",
+        default=None,
+        help="Optional Annolid tracking CSV used for velocity-anchored silhouette heading disambiguation.",
+    )
+    bench_pose_p.add_argument(
+        "--max-samples",
+        type=int,
+        default=480,
+        help="Maximum uniformly sampled frames to load from --video (default: 480).",
+    )
+    bench_pose_p.add_argument(
+        "--preset",
+        choices=("single_mouse", "multi_mouse", "all"),
+        default="all",
+        help="Synthetic benchmark scenario preset when --video is omitted (default: all).",
+    )
+    bench_pose_p.add_argument(
+        "--num-frames",
+        type=int,
+        default=160,
+        help="Synthetic frames generated per scenario (default: 160).",
+    )
+    bench_pose_p.add_argument(
+        "--input-size",
+        type=str,
+        default="auto",
+        help="Model input resolution: 'auto', integer (e.g. '256'), or 'HxW' (e.g. '224x384').",
+    )
+    bench_pose_p.add_argument(
+        "--epochs",
+        type=int,
+        default=25,
+        help="Training epochs per model (default: 25).",
+    )
+    bench_pose_p.add_argument(
+        "--batch-size",
+        type=int,
+        default=16,
+        help="Training batch size (default: 16).",
+    )
+    bench_pose_p.add_argument(
+        "--variants",
+        default="nano,small",
+        help="Comma-separated FastPose variants to benchmark (default: nano,small).",
+    )
+    bench_pose_p.add_argument(
+        "--sleap-filters",
+        type=int,
+        default=24,
+        help="Base filter count for SLEAP UNet baseline (default: 24).",
+    )
+    bench_pose_p.add_argument(
+        "--device",
+        default="cpu",
+        help="Execution device: cpu, cuda, mps, or auto (default: cpu).",
+    )
+    bench_pose_p.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for reproducibility (default: 42).",
+    )
+    bench_pose_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON summary.",
+    )
+    bench_pose_p.set_defaults(_handler=resolve("_cmd_benchmark_pose"))

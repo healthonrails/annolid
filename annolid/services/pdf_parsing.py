@@ -127,13 +127,39 @@ def _silence_mupdf_diagnostics(fitz_mod: Any) -> None:
         return
 
 
+def _pypdf_error_types() -> tuple[type[BaseException], ...]:
+    """Return concrete exception types that pypdf sampling can raise."""
+    base: tuple[type[BaseException], ...] = (
+        ImportError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        KeyError,
+        IndexError,
+    )
+    try:
+        from pypdf import errors as pypdf_errors  # type: ignore[import-not-found]
+    except ImportError:
+        return base
+    pypdf_err = getattr(pypdf_errors, "PyPdfError", None)
+    if isinstance(pypdf_err, type) and issubclass(pypdf_err, Exception):
+        return (*base, pypdf_err)
+    return base
+
+
 def _fitz_page_count(doc: Any) -> int:
     raw = getattr(doc, "page_count", None)
     if raw is not None:
         try:
             return max(0, int(raw))
-        except Exception:
-            pass
+        except (ValueError, TypeError, OverflowError):
+            logger.debug(
+                "Invalid fitz page_count value %r; falling back to len(doc)",
+                raw,
+                exc_info=True,
+            )
     try:
         return max(0, int(len(doc)))
     except Exception:
@@ -402,8 +428,8 @@ def _extract_fitz_page_text(
                 block_texts.append(t)
         if block_texts:
             chunk = (chunk + "\n" + "\n".join(block_texts)).strip()
-    except Exception:
-        pass
+    except (RuntimeError, ValueError, TypeError, AttributeError, KeyError, IndexError):
+        logger.debug("PyMuPDF blocks fallback failed on page", exc_info=True)
 
     if len(chunk) < min_fallback_chars:
         try:
@@ -417,8 +443,15 @@ def _extract_fitz_page_text(
                     word_texts.append(t)
             if word_texts:
                 chunk = (chunk + "\n" + " ".join(word_texts)).strip()
-        except Exception:
-            pass
+        except (
+            RuntimeError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            KeyError,
+            IndexError,
+        ):
+            logger.debug("PyMuPDF words fallback failed on page", exc_info=True)
     return chunk
 
 
@@ -430,21 +463,15 @@ def _try_ocria_fallback_on_fitz_page(
 ) -> str:
     """Attempt lazy OCRia-nano-1 text extraction on a sparse/scanned PyMuPDF page."""
     try:
-        import numpy as np
-
+        from annolid.core.media.pdf_render import render_pdf_page_rgb
         from annolid.core.models.adapters.ocria_nano_onnx import (
             get_cached_ocria_engine,
         )
         from annolid.domain.ocr import OCROptions
 
-        pix = page.get_pixmap(dpi=max(72, int(dpi or 200)), alpha=False)
-        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
-            pix.height, pix.width, pix.n
-        )
-        if pix.n == 1:
-            arr = np.repeat(arr, 3, axis=2)
-        elif pix.n == 4:
-            arr = np.ascontiguousarray(arr[:, :, :3])
+        _import_fitz()
+        render_dpi = max(72, int(dpi or 200))
+        arr = render_pdf_page_rgb(page, dpi=render_dpi)
         engine = get_cached_ocria_engine(OCROptions(auto_download=auto_download))
         result = engine.recognize_page(arr, source_type="pdf_page")
         return result.text.strip()
@@ -641,8 +668,8 @@ def extract_pdf_text_sample(
     try:
         if path.stem:
             parts.append(path.stem)
-    except Exception:
-        pass
+    except (OSError, ValueError, TypeError, AttributeError):
+        logger.debug("Failed extracting PDF stem from %r", pdf_path, exc_info=True)
 
     fitz = _import_fitz()
     if fitz is not None:
@@ -667,8 +694,18 @@ def extract_pdf_text_sample(
                     if sum(len(item) for item in parts) >= max_chars:
                         break
             return "\n".join(p for p in parts if p).strip()[:max_chars]
-        except Exception:
-            pass
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            KeyError,
+            IndexError,
+        ):
+            logger.debug(
+                "PyMuPDF text sample extraction failed for %s", path, exc_info=True
+            )
 
     try:
         reader = _open_pypdf_reader(path, strict=False)
@@ -685,8 +722,8 @@ def extract_pdf_text_sample(
                 parts.append(chunk)
             if sum(len(item) for item in parts) >= max_chars:
                 break
-    except Exception:
-        pass
+    except _pypdf_error_types():
+        logger.debug("pypdf text sample extraction failed for %s", path, exc_info=True)
     return "\n".join(p for p in parts if p).strip()[:max_chars]
 
 

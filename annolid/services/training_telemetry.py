@@ -8,6 +8,7 @@ only stdlib + optional ``psutil``. Never blocks the Qt UI thread.
 from __future__ import annotations
 
 import collections
+import logging
 import platform
 import shutil
 import subprocess
@@ -16,6 +17,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Deque, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -156,8 +159,11 @@ def collect_telemetry_sample(
         ram_used_gb = float(vm.used) / (1024.0**3)
         ram_total_gb = float(vm.total) / (1024.0**3)
         ram_pct = float(vm.percent)
-    except Exception:
-        pass
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError, TypeError):
+        logger.debug(
+            "Failed to sample CPU/RAM telemetry via psutil",
+            exc_info=True,
+        )
 
     disk_free_gb: Optional[float] = None
     disk_total_gb: Optional[float] = None
@@ -168,8 +174,12 @@ def collect_telemetry_sample(
         usage = shutil.disk_usage(str(target))
         disk_free_gb = float(usage.free) / (1024.0**3)
         disk_total_gb = float(usage.total) / (1024.0**3)
-    except Exception:
-        pass
+    except (OSError, RuntimeError, ValueError, TypeError):
+        logger.debug(
+            "Failed to sample disk usage telemetry for %r",
+            disk_path,
+            exc_info=True,
+        )
 
     gpu_name = ""
     gpu_util: Optional[float] = None
@@ -229,8 +239,18 @@ class SystemTelemetrySampler:
             import psutil  # type: ignore
 
             psutil.cpu_percent(interval=None)
-        except Exception:
-            pass
+        except (
+            ImportError,
+            OSError,
+            RuntimeError,
+            AttributeError,
+            ValueError,
+            TypeError,
+        ):
+            logger.debug(
+                "Failed to prime psutil cpu_percent counter",
+                exc_info=True,
+            )
 
     def set_disk_path(self, path: Optional[Path]) -> None:
         with self._lock:

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
+
+logger = logging.getLogger(__name__)
 
 _REASON_MESSAGES: dict[str, str] = {
     "ok": "A verified update is ready to install.",
@@ -90,8 +93,11 @@ def resolve_update_runtime_options(
             require_signature = bool(
                 getattr(auto_cfg, "require_signature", require_signature)
             )
-    except Exception:
-        pass
+    except (AttributeError, TypeError, ValueError):
+        logger.debug(
+            "Ignoring invalid auto-update settings in agent config",
+            exc_info=True,
+        )
 
     env_channel = str(os.environ.get("ANNOLID_AUTO_UPDATE_CHANNEL") or "").strip()
     if env_channel:
@@ -100,8 +106,12 @@ def resolve_update_runtime_options(
     if env_timeout:
         try:
             timeout_s = float(env_timeout)
-        except Exception:
-            pass
+        except ValueError:
+            logger.debug(
+                "Ignoring invalid ANNOLID_AUTO_UPDATE_TIMEOUT_S=%r",
+                env_timeout,
+                exc_info=True,
+            )
     env_sig = str(os.environ.get("ANNOLID_AUTO_UPDATE_REQUIRE_SIGNATURE") or "").strip()
     if env_sig:
         require_signature = env_sig.lower() in {"1", "true", "yes", "on"}

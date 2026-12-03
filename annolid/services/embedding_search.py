@@ -1052,8 +1052,12 @@ def overlay_shapes_on_frame_rgb(
             if closed:
                 try:
                     cv2.fillPoly(overlay, [pts_i], color)
-                except Exception:
-                    pass
+                except (cv2.error, ValueError, TypeError):
+                    logger.debug(
+                        "Failed to fill polygon overlay for label %r",
+                        label,
+                        exc_info=True,
+                    )
             outlines.append(("poly", color, (pts_i, closed)))
             continue
 
@@ -1353,8 +1357,20 @@ def _load_frame_with_optional_overlay(
             )
             if shapes:
                 frame_rgb = overlay_shapes_on_frame_rgb(frame_rgb, shapes)
-        except Exception:
-            pass
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+            RuntimeError,
+            cv2.error,
+        ):
+            logger.debug(
+                "Failed to render shape overlay for frame %s",
+                frame_index,
+                exc_info=True,
+            )
     return frame_rgb
 
 

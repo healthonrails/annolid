@@ -1286,6 +1286,14 @@ def _escape_bibtex_value(value: str) -> str:
     return text
 
 
+def _escape_bibtex_uri_value(value: str) -> str:
+    """Escape braces and strip embedded newlines from BibTeX DOI/eprint/URL fields."""
+    text = re.sub(r"[\r\n]+", "", str(value or "")).strip()
+    text = re.sub(r"(?<!\\)\{", r"\\{", text)
+    text = re.sub(r"(?<!\\)\}", r"\\}", text)
+    return text
+
+
 def build_bibtex(papers: Sequence[LiteratureResult]) -> str:
     """Generate a BibTeX file string from a list of ``LiteratureResult`` objects.
 
@@ -1314,13 +1322,15 @@ def build_bibtex(papers: Sequence[LiteratureResult]) -> str:
         if paper.year:
             fields.append(f"  year      = {{{paper.year}}}")
         if paper.doi:
-            fields.append(f"  doi       = {{{paper.doi.strip()}}}")
+            fields.append(f"  doi       = {{{_escape_bibtex_uri_value(paper.doi)}}}")
         if paper.arxiv_id:
-            fields.append(f"  eprint    = {{{paper.arxiv_id.strip()}}}")
+            fields.append(
+                f"  eprint    = {{{_escape_bibtex_uri_value(paper.arxiv_id)}}}"
+            )
             fields.append("  archivePrefix = {arXiv}")
         url = _paper_url(paper)
         if url:
-            fields.append(f"  url       = {{{url}}}")
+            fields.append(f"  url       = {{{_escape_bibtex_uri_value(url)}}}")
         if paper.source:
             fields.append(
                 f"  note      = {{Source: {_escape_bibtex_value(paper.source)}}}"
@@ -1373,23 +1383,25 @@ def format_draft_markdown(draft: PaperDraft) -> str:
     return "\n".join(lines)
 
 
+_LATEX_SPECIAL_MAP = {
+    "\\": r"\textbackslash{}",
+    "&": r"\&",
+    "%": r"\%",
+    "$": r"\$",
+    "#": r"\#",
+    "_": r"\_",
+    "{": r"\{",
+    "}": r"\}",
+    "~": r"\textasciitilde{}",
+    "^": r"\textasciicircum{}",
+}
+_LATEX_SPECIAL_RE = re.compile("|".join(re.escape(ch) for ch in _LATEX_SPECIAL_MAP))
+
+
 def _escape_latex_text(text: str) -> str:
-    replacements = (
-        ("\\", r"\textbackslash{}"),
-        ("&", r"\&"),
-        ("%", r"\%"),
-        ("$", r"\$"),
-        ("#", r"\#"),
-        ("_", r"\_"),
-        ("{", r"\{"),
-        ("}", r"\}"),
-        ("~", r"\textasciitilde{}"),
-        ("^", r"\textasciicircum{}"),
+    return _LATEX_SPECIAL_RE.sub(
+        lambda match: _LATEX_SPECIAL_MAP[match.group(0)], str(text or "")
     )
-    out = str(text or "")
-    for old, new in replacements:
-        out = out.replace(old, new)
-    return out
 
 
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
@@ -1409,7 +1421,14 @@ def _markdown_inline_to_latex(line: str) -> str:
 
     def _stash_link(match: re.Match[str]) -> str:
         label = _escape_latex_text(match.group(1).strip())
-        url = match.group(2).strip().replace("%", r"\%").replace("#", r"\#")
+        url = (
+            re.sub(r"[\r\n]+", "", match.group(2))
+            .strip()
+            .replace("%", r"\%")
+            .replace("#", r"\#")
+            .replace("{", r"\{")
+            .replace("}", r"\}")
+        )
         token = f"@@LINK{len(placeholders)}@@"
         placeholders[token] = f"\\href{{{url}}}{{{label}}}"
         return token

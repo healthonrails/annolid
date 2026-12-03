@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any, Mapping, Optional
+
+logger = logging.getLogger(__name__)
 
 
 def build_tracking_video_processor(
@@ -151,10 +154,13 @@ def has_tracking_completion_artifacts(
 ) -> bool:
     """Check whether tracking outputs already exist for a video."""
     import glob
+    import os
 
     video_name = Path(video_path).stem
     output_path = Path(output_folder)
-    csv_pattern = str(output_path / f"{video_name}*_tracking.csv")
+    csv_pattern = os.path.join(
+        glob.escape(str(output_path)), f"{glob.escape(video_name)}*_tracking.csv"
+    )
     if glob.glob(csv_pattern):
         return True
     last_frame = int(total_frames) - 1
@@ -164,13 +170,24 @@ def has_tracking_completion_artifacts(
     if json_filename.exists():
         return True
     try:
-        from annolid.infrastructure import AnnotationStore
-
+        from annolid.infrastructure import AnnotationStore, AnnotationStoreError
+    except ImportError:
+        logger.debug(
+            "AnnotationStore unavailable when probing tracking completion for %s",
+            json_filename,
+            exc_info=True,
+        )
+        return False
+    try:
         store = AnnotationStore.for_frame_path(json_filename)
         if store.store_path.exists() and store.has_frame_fast(last_frame):
             return True
-    except Exception:
-        pass
+    except (AnnotationStoreError, OSError, ValueError, TypeError):
+        logger.debug(
+            "Failed to probe AnnotationStore completion state for %s",
+            json_filename,
+            exc_info=True,
+        )
     return False
 
 

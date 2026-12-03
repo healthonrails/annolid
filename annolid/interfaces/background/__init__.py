@@ -10,7 +10,11 @@ _EXPORTS = {
     "TrackingWorker": "annolid.interfaces.background.services",
 }
 
-__all__ = sorted(_EXPORTS)
+__all__ = [
+    "FlexibleWorker",
+    "TrackAllWorker",
+    "TrackingWorker",
+]
 
 
 def __getattr__(name: str):

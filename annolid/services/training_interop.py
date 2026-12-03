@@ -15,6 +15,7 @@ import html
 import importlib.metadata
 import importlib.util
 import io
+import logging
 import math
 import re
 import time
@@ -29,6 +30,8 @@ from annolid.services.training_monitor import (
     extract_effective_hparams,
 )
 from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
+
+logger = logging.getLogger(__name__)
 
 
 _SVG_COLORS: Tuple[str, ...] = (
@@ -761,8 +764,12 @@ def export_runs_to_mlflow(
         if tracking_uri and prev_uri is not None:
             try:
                 mlflow.set_tracking_uri(prev_uri)
-            except Exception:
-                pass
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed to restore previous MLflow tracking URI %r",
+                    prev_uri,
+                    exc_info=True,
+                )
 
 
 def export_run_to_wandb(
@@ -870,15 +877,28 @@ def export_run_to_rerun(run: DiscoveredRun, output_rrd: Path) -> Path:
                 with Image.open(img_path) as im:
                     arr = np.asarray(im.convert("RGB"))
                 rr.log(f"plots/{img_path.stem}", rr.Image(arr))
-        except Exception:
-            pass
+        except (
+            ImportError,
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            RuntimeError,
+        ):
+            logger.debug(
+                "Failed to export plot images to Rerun recording",
+                exc_info=True,
+            )
 
     disconnect_fn = getattr(rr, "disconnect", None)
     if callable(disconnect_fn):
         try:
             disconnect_fn()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, AttributeError, TypeError):
+            logger.debug(
+                "Failed to disconnect Rerun session after export",
+                exc_info=True,
+            )
 
     return target
 

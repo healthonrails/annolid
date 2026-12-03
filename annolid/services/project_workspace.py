@@ -269,6 +269,34 @@ def write_project_ignore_file(project_dir: Path, *, overwrite: bool = False) -> 
     return ignore_path
 
 
+def _safe_project_subdir(
+    root: Path,
+    dirs_cfg: Mapping[str, Any],
+    key: str,
+    default: str,
+    *,
+    strict: bool = False,
+) -> Optional[Path]:
+    rel = str(dirs_cfg.get(key, default) or default).strip()
+    if not rel:
+        return None
+    candidate = (root / rel).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError as exc:
+        if strict:
+            raise ValueError(
+                f"Project directory '{key}' escapes project root: {rel}"
+            ) from exc
+        logger.warning(
+            "Ignoring project directory '%s' escaping project root: %s",
+            key,
+            rel,
+        )
+        return None
+    return candidate
+
+
 def resolve_project_video_paths(
     project_dir: Path,
     config: Mapping[str, Any],
@@ -304,11 +332,10 @@ def resolve_project_video_paths(
             candidate = candidate.resolve()
         _add(candidate)
 
-    videos_rel = str(
-        (config.get("directories") or {}).get("videos", "videos") or "videos"
+    videos_dir = _safe_project_subdir(
+        root, config.get("directories") or {}, "videos", "videos"
     )
-    videos_dir = root / videos_rel
-    if videos_dir.is_dir():
+    if videos_dir is not None and videos_dir.is_dir():
         for file_path in sorted(videos_dir.rglob("*")):
             if file_path.is_file() and file_path.suffix.lower() in video_exts:
                 _add(file_path.resolve())
@@ -328,10 +355,10 @@ def register_project_videos(
     Returns the list of absolute resolved paths for all newly/currently registered videos.
     """
     root = Path(project_dir).resolve()
-    videos_rel = str(
-        (config.get("directories") or {}).get("videos", "videos") or "videos"
+    videos_dir = _safe_project_subdir(
+        root, config.get("directories") or {}, "videos", "videos", strict=True
     )
-    videos_dir = root / videos_rel
+    assert videos_dir is not None
     if copy_into_project:
         videos_dir.mkdir(parents=True, exist_ok=True)
 
@@ -456,22 +483,26 @@ def scan_project_statistics(
     }
 
     try:
-        images_dir = root / str(dirs_cfg.get("images", "images") or "images")
-        if images_dir.is_dir():
+        images_dir = _safe_project_subdir(root, dirs_cfg, "images", "images")
+        if images_dir is not None and images_dir.is_dir():
             stats["total_images"] = sum(
                 1
                 for p in images_dir.rglob("*")
                 if p.is_file() and p.suffix.lower() in image_exts
             )
 
-        annotations_dir = root / str(
-            dirs_cfg.get("annotations", "annotations") or "annotations"
+        annotations_dir = _safe_project_subdir(
+            root, dirs_cfg, "annotations", "annotations"
         )
-        ann_total, ann_store_only = _count_dual_annotations_in_dir(annotations_dir)
+        ann_total, ann_store_only = (
+            _count_dual_annotations_in_dir(annotations_dir)
+            if annotations_dir is not None
+            else (0, 0)
+        )
 
         # Also check video sibling results directories inside the project's videos folder.
-        videos_dir = root / str(dirs_cfg.get("videos", "videos") or "videos")
-        if videos_dir.is_dir():
+        videos_dir = _safe_project_subdir(root, dirs_cfg, "videos", "videos")
+        if videos_dir is not None and videos_dir.is_dir():
             vid_ann_total, vid_store_only = _count_dual_annotations_in_dir(videos_dir)
             ann_total += vid_ann_total
             ann_store_only += vid_store_only
@@ -484,8 +515,8 @@ def scan_project_statistics(
         stats["total_videos"] = len(existing_videos)
         stats["missing_videos"] = len(video_paths) - len(existing_videos)
 
-        models_dir = root / str(dirs_cfg.get("models", "models") or "models")
-        if models_dir.is_dir():
+        models_dir = _safe_project_subdir(root, dirs_cfg, "models", "models")
+        if models_dir is not None and models_dir.is_dir():
             stats["total_models"] = sum(
                 1
                 for p in models_dir.rglob("*")
@@ -496,8 +527,8 @@ def scan_project_statistics(
                 )
             )
 
-        exports_dir = root / str(dirs_cfg.get("exports", "exports") or "exports")
-        if exports_dir.is_dir():
+        exports_dir = _safe_project_subdir(root, dirs_cfg, "exports", "exports")
+        if exports_dir is not None and exports_dir.is_dir():
             stats["total_exports"] = sum(
                 1 for p in exports_dir.iterdir() if not p.name.startswith(".")
             )
@@ -506,9 +537,17 @@ def scan_project_statistics(
             config.get("behaviors") or config.get("subjects")
         )
         pose_path_rel = str(config.get("pose_schema_path") or "").strip()
+        pose_candidate: Optional[Path] = None
+        if pose_path_rel:
+            resolved_pose = (root / pose_path_rel).resolve()
+            try:
+                resolved_pose.relative_to(root)
+                pose_candidate = resolved_pose
+            except ValueError:
+                pose_candidate = None
         stats["has_pose_schema"] = bool(
             config.get("pose_schema")
-            or (pose_path_rel and (root / pose_path_rel).is_file())
+            or (pose_candidate is not None and pose_candidate.is_file())
             or (root / "pose_schema.json").is_file()
         )
     except Exception as exc:
@@ -553,20 +592,21 @@ def compute_project_workflow_status(
     has_annotations = int(stats.get("total_annotations", 0)) > 0
     has_models = int(stats.get("total_models", 0)) > 0 or bool(cfg.get("models"))
 
-    exports_dir = root / str(
-        (cfg.get("directories") or {}).get("exports", "exports") or "exports"
+    exports_dir = _safe_project_subdir(
+        root, cfg.get("directories") or {}, "exports", "exports"
     )
     has_exports = int(stats.get("total_exports", 0)) > 0
     has_inference = bool(
-        (root / "predictions").is_dir()
-        and any((root / "predictions").iterdir())
-        or any(
-            p.is_dir() and "_tracking_results" in p.name
-            for p in root.iterdir()
-            if root.is_dir()
+        ((root / "predictions").is_dir() and any((root / "predictions").iterdir()))
+        or (
+            root.is_dir()
+            and any(
+                p.is_dir() and "_tracking_results" in p.name for p in root.iterdir()
+            )
         )
         or (
-            exports_dir.is_dir()
+            exports_dir is not None
+            and exports_dir.is_dir()
             and any(
                 p.suffix.lower() in {".csv", ".parquet"}
                 for p in exports_dir.rglob("*")
@@ -575,7 +615,8 @@ def compute_project_workflow_status(
         )
     )
     has_reports = bool(
-        exports_dir.is_dir()
+        exports_dir is not None
+        and exports_dir.is_dir()
         and any(
             p.suffix.lower() in {".html", ".svg", ".pdf", ".md", ".boris"}
             for p in exports_dir.rglob("*")

@@ -20,6 +20,7 @@ import json
 import logging
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+import zipfile
 
 import cv2
 import numpy as np
@@ -962,8 +963,20 @@ def _compute_embedding_features_for_video(
                             active_index = loaded
                             cache_path_used = str(effective_cache_path)
                             cache_hit = True
-                    except Exception:
-                        pass
+                    except (
+                        OSError,
+                        ValueError,
+                        KeyError,
+                        TypeError,
+                        IndexError,
+                        EOFError,
+                        zipfile.BadZipFile,
+                    ):
+                        logger.debug(
+                            "Failed to load cached embedding index from %s",
+                            effective_cache_path,
+                            exc_info=True,
+                        )
 
     # 3. Only instantiate a live backend if cache missed OR we need text encoding.
     clean_query = str(query_text or "").strip() or None
@@ -1106,8 +1119,12 @@ def _compute_embedding_features_for_video(
         if owns_backend and active_backend is not None:
             try:
                 active_backend.close()
-            except Exception:
-                pass
+            except (OSError, RuntimeError, AttributeError, ValueError):
+                logger.debug(
+                    "Failed to close frame-selection embedding backend %r",
+                    resolved_backend_name,
+                    exc_info=True,
+                )
 
 
 def _compute_quality_keep_mask(
