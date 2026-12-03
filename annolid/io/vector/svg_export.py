@@ -2,15 +2,42 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from xml.etree import ElementTree as ET
 
-from annolid.gui.overlay import (
-    OverlayDocument,
-    VectorShape,
-    overlay_transform_to_dict,
-    vector_shape_to_dict,
-)
 from annolid.utils.atomic_io import atomic_write_text
+
+if TYPE_CHECKING:
+    from annolid.gui.overlay import OverlayDocument, VectorShape
+
+
+def _overlay_transform_to_dict(transform: Any) -> dict[str, Any]:
+    return {
+        "tx": float(transform.tx),
+        "ty": float(transform.ty),
+        "sx": float(transform.sx),
+        "sy": float(transform.sy),
+        "rotation_deg": float(transform.rotation_deg),
+        "opacity": float(transform.opacity),
+        "visible": bool(transform.visible),
+        "z_order": int(transform.z_order),
+    }
+
+
+def _vector_shape_to_dict(shape: Any) -> dict[str, Any]:
+    return {
+        "id": str(shape.id or ""),
+        "kind": str(shape.kind or ""),
+        "points": [(float(x), float(y)) for x, y in list(shape.points or [])],
+        "label": str(shape.label or "") or None,
+        "stroke": str(shape.stroke or "") or None,
+        "fill": str(shape.fill or "") or None,
+        "text": str(shape.text or "") or None,
+        "locked": bool(shape.locked),
+        "source_tag": str(shape.source_tag or "") or None,
+        "layer_name": str(shape.layer_name or "") or None,
+        "source_path": str(shape.source_path or "") or None,
+    }
 
 
 def _shape_points_attribute(shape: VectorShape) -> str:
@@ -23,9 +50,9 @@ def export_overlay_document_json(document: OverlayDocument, path: str | Path) ->
         "source_path": document.source_path,
         "source_kind": document.source_kind,
         "layer_name": document.layer_name,
-        "transform": overlay_transform_to_dict(document.transform),
+        "transform": _overlay_transform_to_dict(document.transform),
         "source_shapes": [
-            vector_shape_to_dict(shape) for shape in document.source_shapes
+            _vector_shape_to_dict(shape) for shape in document.source_shapes
         ],
         "landmark_pairs": list(document.landmark_pairs or []),
         "shapes": [
@@ -102,7 +129,7 @@ def export_overlay_document_labelme(
                 "source_path": document.source_path,
                 "source_kind": document.source_kind,
                 "layer_name": document.layer_name,
-                "transform": overlay_transform_to_dict(document.transform),
+                "transform": _overlay_transform_to_dict(document.transform),
                 "landmark_pairs": list(document.landmark_pairs or []),
             }
         },
@@ -129,7 +156,7 @@ def export_overlay_document_svg(document: OverlayDocument, path: str | Path) -> 
             "data-source-kind": str(document.source_kind or "svg"),
         },
     )
-    transform = overlay_transform_to_dict(document.transform)
+    transform = _overlay_transform_to_dict(document.transform)
     group.set("data-transform", json.dumps(transform, separators=(",", ":")))
     for shape in document.shapes:
         attrs = {

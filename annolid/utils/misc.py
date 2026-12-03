@@ -7,11 +7,11 @@ from collections import deque
 
 def _load_frame_as_tensor(frame, image_size):
     """
-    Resize the frame and convert it to a normalized tensor.
+    Convert BGR OpenCV frame to RGB, resize, and convert it to a normalized float32 tensor.
     """
-    img_np = cv2.resize(frame, (image_size, image_size))
-    img_np = img_np / 255.0
-    img = torch.from_numpy(img_np).permute(2, 0, 1)
+    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    img_np = cv2.resize(frame_rgb, (image_size, image_size))
+    img = torch.from_numpy(img_np).permute(2, 0, 1).to(dtype=torch.float32) / 255.0
     video_height, video_width = frame.shape[:2]  # the original video size
     return img, video_height, video_width
 
@@ -50,6 +50,9 @@ class AsyncVideoFrameLoaderFromVideo:
             raise RuntimeError(f"Unable to open video file {video_path}")
 
         self.num_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if self.num_frames <= 0:
+            self.cap.release()
+            raise RuntimeError(f"Video file contains no frames: {video_path}")
         self.video_height, self.video_width = None, None
 
         # Load the first frame synchronously to get dimensions
@@ -106,8 +109,9 @@ class AsyncVideoFrameLoaderFromVideo:
         return self.num_frames
 
     def __del__(self):
-        if self.cap.isOpened():
-            self.cap.release()
+        cap = getattr(self, "cap", None)
+        if cap is not None and cap.isOpened():
+            cap.release()
 
 
 def load_video_frames_from_video(
@@ -117,7 +121,7 @@ def load_video_frames_from_video(
     img_mean=(0.485, 0.456, 0.406),
     img_std=(0.229, 0.224, 0.225),
     async_loading_frames=False,
-    compute_device=torch.device("cuda"),
+    compute_device=None,
     cache_size=10,  # New parameter for cache size
 ):
     """
@@ -127,6 +131,8 @@ def load_video_frames_from_video(
 
     If `async_loading_frames` is set to True, the frames are loaded asynchronously.
     """
+    if compute_device is None:
+        compute_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     img_mean = torch.tensor(img_mean, dtype=torch.float32)[:, None, None]
     img_std = torch.tensor(img_std, dtype=torch.float32)[:, None, None]
 
@@ -144,14 +150,24 @@ def load_video_frames_from_video(
 
     # Synchronous loading
     cap = cv2.VideoCapture(video_path)
-    num_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    images = torch.zeros(num_frames, 3, image_size, image_size, dtype=torch.float32)
+    if not cap.isOpened():
+        raise RuntimeError(f"Unable to open video file {video_path}")
+    try:
+        num_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if num_frames <= 0:
+            raise RuntimeError(f"Video file contains no frames: {video_path}")
+        images = torch.zeros(num_frames, 3, image_size, image_size, dtype=torch.float32)
+        video_height, video_width = None, None
 
-    for n in tqdm(range(num_frames), desc="frame loading (video)"):
-        ret, frame = cap.read()
-        if not ret:
-            raise RuntimeError(f"Failed to read frame {n}")
-        images[n], video_height, video_width = _load_frame_as_tensor(frame, image_size)
+        for n in tqdm(range(num_frames), desc="frame loading (video)"):
+            ret, frame = cap.read()
+            if not ret:
+                raise RuntimeError(f"Failed to read frame {n}")
+            images[n], video_height, video_width = _load_frame_as_tensor(
+                frame, image_size
+            )
+    finally:
+        cap.release()
 
     if not offload_video_to_cpu:
         images = images.to(compute_device)
@@ -190,11 +206,6 @@ def test_video_loader(video_path):
     first_frame = video_frames[0]
     print(f"First frame shape: {first_frame.shape}")
     print(f"Video dimensions: {video_height}x{video_width}")
-
-    # Optionally, wait for all frames to load
-    if async_loading:
-        print("Waiting for all frames to load...")
-        video_frames.thread.join()
 
     # Iterate over frames (print a few details)
     for i, frame in enumerate(video_frames):

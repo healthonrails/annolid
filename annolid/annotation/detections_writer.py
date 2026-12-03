@@ -52,23 +52,11 @@ class DetectionsWriter:
             else None
         )
         self._session: Optional[AnnotationStoreWriteSession] = None
-        self.ndjson_path: Optional[Path] = None
+        self.ndjson_path: Optional[Path] = (
+            self.output_dir / ndjson_filename if ndjson_filename else None
+        )
         self._ndjson_fh = None
-
-        if ndjson_filename:
-            self.ndjson_path = self.output_dir / ndjson_filename
-            try:
-                if self.ndjson_path.exists():
-                    self.ndjson_path.unlink()
-                self._ndjson_fh = self.ndjson_path.open("a", encoding="utf-8")
-            except OSError as exc:
-                logger.error(
-                    "Unable to initialise NDJSON output at %s: %s",
-                    self.ndjson_path,
-                    exc,
-                )
-                self.ndjson_path = None
-                self._ndjson_fh = None
+        self._ndjson_initialized = False
 
     def __enter__(self) -> "DetectionsWriter":
         if self.enable_annotation_store and self._store is not None:
@@ -110,8 +98,12 @@ class DetectionsWriter:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError, AttributeError):
+            if logger is not None:
+                logger.debug(
+                    "Ignoring DetectionsWriter cleanup error in __del__",
+                    exc_info=True,
+                )
 
     def write(
         self,
@@ -128,12 +120,18 @@ class DetectionsWriter:
         json_path = self.output_dir / json_filename
 
         if self.enable_annotation_store:
+            safe_other_data = (
+                _json_safe(dict(frame_other_data))
+                if isinstance(frame_other_data, dict) and frame_other_data
+                else None
+            )
             save_labels(
                 filename=str(json_path),
                 imagePath="",
                 label_list=shapes,
                 height=height,
                 width=width,
+                otherData=safe_other_data,
                 save_image_to_json=False,
                 persist_json=False,
                 store=self._store,
@@ -153,7 +151,10 @@ class DetectionsWriter:
                 line = (
                     json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
                 )
-                if self._ndjson_fh is None or self._ndjson_fh.closed:
+                if not self._ndjson_initialized:
+                    self._ndjson_fh = self.ndjson_path.open("w", encoding="utf-8")
+                    self._ndjson_initialized = True
+                elif self._ndjson_fh is None or self._ndjson_fh.closed:
                     self._ndjson_fh = self.ndjson_path.open("a", encoding="utf-8")
                 self._ndjson_fh.write(line)
                 if self._session is None:

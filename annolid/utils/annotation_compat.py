@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import math
 from importlib import metadata
 from pathlib import Path
@@ -9,6 +10,8 @@ from typing import Any, Iterable, Optional, Sequence
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
+
+logger = logging.getLogger(__name__)
 
 
 PY2 = False
@@ -36,8 +39,11 @@ def get_ai_models() -> list[Any]:
         from labelme.ai import MODELS as labelme_models  # type: ignore
 
         return list(labelme_models)
-    except Exception:
-        pass
+    except (ImportError, OSError, AttributeError, TypeError, RuntimeError):
+        logger.debug(
+            "Optional labelme.ai.MODELS unavailable; using in-tree fallback",
+            exc_info=True,
+        )
 
     # -------------------------------
     # In-tree fallback (no labelme).
@@ -122,8 +128,11 @@ def get_ai_models() -> list[Any]:
             if callable(close_fn):
                 try:
                     close_fn()
-                except Exception:
-                    pass
+                except (RuntimeError, OSError, ValueError, AttributeError):
+                    logger.debug(
+                        "Failed closing fallback AI segmentation model",
+                        exc_info=True,
+                    )
             self._model = None
 
     class _PointPromptFallbackModel:
@@ -304,8 +313,18 @@ def img_qt_to_arr(qimage: Any) -> np.ndarray:
             arr = np.array(view, dtype=np.uint8, copy=True, order="C")
             _ = (image, qimage)
             return arr
-    except Exception:
-        pass
+    except (
+        ImportError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        BufferError,
+    ):
+        logger.debug(
+            "Fast QImage-to-ndarray conversion failed; falling back to qimage2ndarray",
+            exc_info=True,
+        )
 
     from qimage2ndarray import rgb_view
 
@@ -529,8 +548,8 @@ def lblsave(filename: str, lbl: np.ndarray) -> None:
 
         colormap = imgviz.label_colormap()
         image.putpalette(colormap.flatten())
-    except Exception:
-        pass
+    except (ImportError, OSError, ValueError, TypeError, AttributeError):
+        logger.debug("Optional imgviz label palette unavailable", exc_info=True)
     image.save(filename)
 
 

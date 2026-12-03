@@ -10,10 +10,13 @@ LabelMe JSON files and NDJSON ``AnnotationStore`` records.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Set, Tuple
 
 from annolid.utils.zone_shapes import is_zone_shape_payload
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "NEGATIVE_FRAME_FLAG",
@@ -130,10 +133,15 @@ def discover_negative_frame_indices(
     if not folder.is_dir():
         return set(), set()
 
-    from annolid.infrastructure import AnnotationStore, load_labelme_json
+    from annolid.infrastructure import (
+        AnnotationStore,
+        AnnotationStoreError,
+        load_labelme_json,
+    )
 
     negatives: Set[int] = set()
     conflicts: Set[int] = set()
+    disk_frames: Set[int] = set()
 
     ignored_names = {
         "pose_schema.json",
@@ -143,7 +151,7 @@ def discover_negative_frame_indices(
         "outlier_frames_manifest.json",
     }
 
-    # 1. Per-frame disk LabelMe JSONs.
+    # 1. Per-frame disk LabelMe JSONs (take precedence over AnnotationStore).
     for json_path in folder.glob("*.json"):
         name_lower = json_path.name.lower()
         if name_lower in ignored_names or name_lower.endswith(
@@ -157,33 +165,50 @@ def discover_negative_frame_indices(
             payload = load_labelme_json(json_path)
         except Exception:
             continue
+        if not isinstance(payload, Mapping):
+            continue
+        frame_int = int(fidx)
+        disk_frames.add(frame_int)
         if is_negative_frame_payload(payload):
-            negatives.add(int(fidx))
+            negatives.add(frame_int)
             if has_non_zone_shapes(payload):
-                conflicts.add(int(fidx))
+                conflicts.add(frame_int)
 
     # 2. NDJSON AnnotationStore (streaming binary filter avoids parsing non-negative frames).
     try:
         stub = folder / f"{folder.name}_000000000.json"
         store = AnnotationStore.for_frame_path(stub)
-        if store.store_path.is_file():
+        has_buffered = (
+            hasattr(store, "buffered_mtime_ns") and store.buffered_mtime_ns() >= 0
+        )
+        if store.store_path.is_file() or has_buffered:
             if hasattr(store, "scan_records_containing_bytes"):
                 matched_records = store.scan_records_containing_bytes(
                     (NEGATIVE_FRAME_FLAG.encode("utf-8"),),
                     record_predicate=is_negative_frame_payload,
                 )
                 for fidx, record in matched_records.items():
-                    negatives.add(int(fidx))
+                    frame_int = int(fidx)
+                    if frame_int in disk_frames:
+                        continue
+                    negatives.add(frame_int)
                     if has_non_zone_shapes(record):
-                        conflicts.add(int(fidx))
+                        conflicts.add(frame_int)
             else:
                 for fidx in store.iter_frames():
-                    record = store.get_frame(int(fidx))
+                    frame_int = int(fidx)
+                    if frame_int in disk_frames:
+                        continue
+                    record = store.get_frame(frame_int)
                     if is_negative_frame_payload(record):
-                        negatives.add(int(fidx))
+                        negatives.add(frame_int)
                         if has_non_zone_shapes(record):
-                            conflicts.add(int(fidx))
-    except Exception:
-        pass
+                            conflicts.add(frame_int)
+    except (AnnotationStoreError, OSError, ValueError, TypeError, RuntimeError):
+        logger.debug(
+            "Failed scanning AnnotationStore for negative frames in %s",
+            folder,
+            exc_info=True,
+        )
 
     return negatives, conflicts

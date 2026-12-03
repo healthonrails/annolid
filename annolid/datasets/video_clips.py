@@ -1,47 +1,51 @@
-import os
-import random
-import json
+from __future__ import annotations
+
 import itertools
-from collections import defaultdict
-from typing import List, Dict, Tuple
-from dataclasses import dataclass
+import json
 import logging
-from hydra import initialize, compose
-from hydra.core.config_store import ConfigStore
-from moviepy.video.io.ffmpeg_tools import ffmpeg_extract_subclip
-from moviepy.editor import VideoFileClip
-import pandas as pd
+import os
+from pathlib import Path
+import random
+import re
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
-# --- Configuration ---
+from annolid.domain.datasets import Config, FilePaths, ProcessingConfig
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "AnnotationEntry",
+    "BehaviorEvent",
+    "Config",
+    "FilePaths",
+    "ProcessingConfig",
+    "create_annotation_entry",
+    "extract_video_segment",
+    "find_gaps",
+    "parse_behavior_events",
+    "process_dataset",
+    "process_video_file",
+    "register_hydra_config",
+    "sample_limited_segments_from_gaps",
+    "sample_segments_from_gaps",
+    "stratified_interleaved_split_and_save_annotations",
+]
+
+_CLIP_TIMESTAMP_SUFFIX_RE = re.compile(r"_\d+(?:\.\d+)?-\d+(?:\.\d+)?$")
 
 
-@dataclass
-class FilePaths:
-    base_folder: str = "behavior_videos"
-    output_video_folder: str = "behavior_video_clips"
-    train_jsonl_path: str = "train_video_annotations.jsonl"
-    test_jsonl_path: str = "test_video_annotations.jsonl"
+def register_hydra_config() -> None:
+    """Register :class:`Config` in Hydra's ConfigStore on demand."""
+    from hydra.core.config_store import ConfigStore
 
+    cs = ConfigStore.instance()
+    cs.store(name="config", node=Config)
 
-@dataclass
-class ProcessingConfig:
-    train_split_ratio: float = 0.97
-    gap_duration: float = 5.0  # seconds
-
-
-@dataclass
-class Config:
-    file_paths: FilePaths = FilePaths()
-    processing: ProcessingConfig = ProcessingConfig()
-
-
-cs = ConfigStore.instance()
-cs.store(name="config", node=Config)
-
-# --- Logging Setup ---
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
-)
 
 # --- Data Models ---
 
@@ -58,6 +62,7 @@ class AnnotationEntry:
     query: str
     response: str
     videos: List[str]
+    source_video: Optional[str] = None
 
 
 # --- Utility Functions ---
@@ -68,23 +73,54 @@ def extract_video_segment(
 ) -> None:
     """Extracts a video segment from a file between start and end times."""
     try:
+        from moviepy.video.io.ffmpeg_tools import ffmpeg_extract_subclip
+    except ImportError as exc:
+        raise ImportError(
+            "extract_video_segment requires optional dependency 'moviepy'."
+        ) from exc
+
+    try:
         ffmpeg_extract_subclip(
             video_file_path, start_time, end_time, targetname=output_path
         )
     except Exception as e:
-        logging.error(
-            f"Error extracting segment from {video_file_path} ({start_time}-{end_time}): {e}"
+        logger.error(
+            "Error extracting segment from %s (%s-%s): %s",
+            video_file_path,
+            start_time,
+            end_time,
+            e,
         )
-        raise  # Re-raise the exception after logging
+        raise
 
 
 def create_annotation_entry(
     behavior: str,
     video_segment_path: str,
     prompt: str = "<video> What is the behavior in the video?",
+    *,
+    source_video: Optional[str] = None,
 ) -> AnnotationEntry:
     """Creates an AnnotationEntry object for a video segment."""
-    return AnnotationEntry(query=prompt, response=behavior, videos=[video_segment_path])
+    return AnnotationEntry(
+        query=prompt,
+        response=behavior,
+        videos=[video_segment_path],
+        source_video=source_video,
+    )
+
+
+def _open_video_file_clip(video_file_path: str):
+    try:
+        from moviepy import VideoFileClip
+    except ImportError:
+        try:
+            from moviepy.editor import VideoFileClip
+        except ImportError as exc:
+            raise ImportError(
+                "process_video_file requires optional dependency 'moviepy'."
+            ) from exc
+    return VideoFileClip(video_file_path)
 
 
 # --- Data Parsing ---
@@ -92,6 +128,8 @@ def create_annotation_entry(
 
 def parse_behavior_events(csv_path: str) -> pd.DataFrame:
     """Parses behavior events from a CSV file using pandas."""
+    import pandas as pd
+
     try:
         df = pd.read_csv(csv_path)
         if not all(
@@ -100,10 +138,10 @@ def parse_behavior_events(csv_path: str) -> pd.DataFrame:
             raise ValueError(f"CSV file {csv_path} is missing required columns.")
         return df
     except FileNotFoundError:
-        logging.error(f"CSV file not found: {csv_path}")
+        logger.error("CSV file not found: %s", csv_path)
         raise
     except ValueError as e:
-        logging.error(f"Error parsing CSV file {csv_path}: {e}")
+        logger.error("Error parsing CSV file %s: %s", csv_path, e)
         raise
 
 
@@ -119,10 +157,10 @@ def find_gaps(
 
     stop_events = df[df["Event"] == "state stop"].sort_values(by="Recording time")
 
-    for index, start_row in (
+    for _, start_row in (
         df[df["Event"] == "state start"].sort_values(by="Recording time").iterrows()
     ):
-        start_time = start_row["Recording time"]
+        start_time = float(start_row["Recording time"])
 
         if start_time - last_end_time >= gap_duration:
             gaps.append((last_end_time, start_time))
@@ -138,7 +176,10 @@ def find_gaps(
         )
 
         if not corresponding_stop.empty:
-            last_end_time = corresponding_stop["Recording time"].iloc[0]
+            stop_time = float(corresponding_stop["Recording time"].iloc[0])
+            last_end_time = max(last_end_time, stop_time)
+        else:
+            last_end_time = max(last_end_time, start_time)
 
     # Check for a gap after the last behavior
     if video_duration - last_end_time >= gap_duration:
@@ -156,8 +197,11 @@ def sample_segments_from_gaps(
     video_name: str,
     gap_duration: float,
     behavior_label: str = "Others",
+    *,
+    config: Optional[Config] = None,
 ) -> List[AnnotationEntry]:
     """Samples segments from the gaps and returns annotation entries for 'Others' behavior."""
+    cfg = config or Config()
     entries: List[AnnotationEntry] = []
     for start, end in gaps:
         num_segments = int((end - start) // gap_duration)
@@ -165,13 +209,19 @@ def sample_segments_from_gaps(
             segment_start = start + i * gap_duration
             segment_end = segment_start + gap_duration
             segment_path = os.path.join(
-                Config.file_paths.output_video_folder,
+                cfg.file_paths.output_video_folder,
                 f"{video_name}_other_{segment_start:.2f}-{segment_end:.2f}.mp4",
             )
             extract_video_segment(
                 video_file_path, segment_start, segment_end, segment_path
             )
-            entries.append(create_annotation_entry(behavior_label, segment_path))
+            entries.append(
+                create_annotation_entry(
+                    behavior_label,
+                    segment_path,
+                    source_video=video_name,
+                )
+            )
     return entries
 
 
@@ -182,8 +232,11 @@ def sample_limited_segments_from_gaps(
     gap_duration: float,
     max_count: int,
     behavior_label: str = "Others",
+    *,
+    config: Optional[Config] = None,
 ) -> List[AnnotationEntry]:
     """Samples a limited number of segments from the gaps."""
+    cfg = config or Config()
     entries: List[AnnotationEntry] = []
     for start, end in gaps:
         num_possible_segments = int((end - start) // gap_duration)
@@ -196,13 +249,19 @@ def sample_limited_segments_from_gaps(
             for segment_start in sorted(sampled_starts):
                 segment_end = segment_start + gap_duration
                 segment_path = os.path.join(
-                    Config.file_paths.output_video_folder,
+                    cfg.file_paths.output_video_folder,
                     f"{video_name}_other_{segment_start:.2f}-{segment_end:.2f}.mp4",
                 )
                 extract_video_segment(
                     video_file_path, segment_start, segment_end, segment_path
                 )
-                entries.append(create_annotation_entry(behavior_label, segment_path))
+                entries.append(
+                    create_annotation_entry(
+                        behavior_label,
+                        segment_path,
+                        source_video=video_name,
+                    )
+                )
                 if len(entries) >= max_count:
                     return entries
     return entries
@@ -211,17 +270,23 @@ def sample_limited_segments_from_gaps(
 # --- Video Processing ---
 
 
-def process_video_file(csv_path: str, video_file_path: str) -> List[AnnotationEntry]:
+def process_video_file(
+    csv_path: str,
+    video_file_path: str,
+    *,
+    config: Optional[Config] = None,
+) -> List[AnnotationEntry]:
     """Processes a single video file, extracting behavior segments and 'Others'."""
+    cfg = config or Config()
     try:
         df_events = parse_behavior_events(csv_path)
         video_name = os.path.splitext(os.path.basename(video_file_path))[0].replace(
             " ", "_"
         )
-        output_video_folder = Config.file_paths.output_video_folder
+        output_video_folder = cfg.file_paths.output_video_folder
         os.makedirs(output_video_folder, exist_ok=True)
 
-        with VideoFileClip(video_file_path) as video:
+        with _open_video_file_clip(video_file_path) as video:
             video_duration = video.duration
 
         labeled_entries: List[AnnotationEntry] = []
@@ -252,73 +317,133 @@ def process_video_file(csv_path: str, video_file_path: str) -> List[AnnotationEn
                         video_file_path, start_time, end_time, segment_path
                     )
                     labeled_entries.append(
-                        create_annotation_entry(behavior, segment_path)
+                        create_annotation_entry(
+                            behavior,
+                            segment_path,
+                            source_video=video_name,
+                        )
                     )
                     behavior_counts[behavior] += 1
                 else:
-                    logging.warning(
-                        f"No matching stop event found for behavior '{behavior}' at {start_time} in {csv_path}"
+                    logger.warning(
+                        "No matching stop event found for behavior '%s' at %s in %s",
+                        behavior,
+                        start_time,
+                        csv_path,
                     )
             except KeyError:
-                logging.warning(
-                    f"No stop events found for behavior '{behavior}' in {csv_path}"
+                logger.warning(
+                    "No stop events found for behavior '%s' in %s",
+                    behavior,
+                    csv_path,
                 )
 
         max_behavior_count = max(behavior_counts.values(), default=0)
-        gaps = find_gaps(df_events, video_duration, Config.processing.gap_duration)
+        gaps = find_gaps(df_events, video_duration, cfg.processing.gap_duration)
         other_entries = sample_limited_segments_from_gaps(
             gaps,
             video_file_path,
             video_name,
-            Config.processing.gap_duration,
+            cfg.processing.gap_duration,
             max_behavior_count,
+            config=cfg,
         )
         return labeled_entries + other_entries
 
     except FileNotFoundError:
-        logging.error(
-            f"Video or CSV file not found for {video_file_path} or {csv_path}"
+        logger.error(
+            "Video or CSV file not found for %s or %s", video_file_path, csv_path
         )
         return []
     except Exception as e:
-        logging.error(f"Error processing {video_file_path}: {e}")
+        logger.error("Error processing %s: %s", video_file_path, e)
         return []
 
 
 # --- Data Splitting ---
 
 
-def stratified_interleaved_split_and_save_annotations(
-    entries: List[AnnotationEntry], train_path: str, test_path: str, train_ratio: float
-) -> None:
-    """Splits annotations into stratified, interleaved train and test sets."""
-    behavior_groups = defaultdict(list)
+def _infer_source_video_group(entry: AnnotationEntry) -> str:
+    if entry.source_video:
+        return str(entry.source_video)
+    if not entry.videos:
+        return ""
+    stem = Path(entry.videos[0]).stem
+    prefix = _CLIP_TIMESTAMP_SUFFIX_RE.sub("", stem)
+    behavior_suffix = f"_{entry.response.replace(' ', '_')}"
+    if behavior_suffix != "_" and prefix.endswith(behavior_suffix):
+        prefix = prefix[: -len(behavior_suffix)]
+    elif prefix.lower().endswith("_other"):
+        prefix = prefix[:-6]
+    return prefix or stem
+
+
+def _interleave_by_behavior(
+    entries: List[AnnotationEntry], rng: random.Random
+) -> List[AnnotationEntry]:
+    behavior_groups: Dict[str, List[AnnotationEntry]] = defaultdict(list)
     for entry in entries:
         behavior_groups[entry.response].append(entry)
 
-    train_entries_grouped: List[List[AnnotationEntry]] = []
-    test_entries_grouped: List[List[AnnotationEntry]] = []
+    grouped_lists: List[List[AnnotationEntry]] = []
+    for key in sorted(behavior_groups):
+        group = list(behavior_groups[key])
+        rng.shuffle(group)
+        grouped_lists.append(group)
 
-    for group in behavior_groups.values():
-        random.shuffle(group)
-        split_index = int(len(group) * train_ratio)
-        train_entries_grouped.append(group[:split_index])
-        test_entries_grouped.append(group[split_index:])
-
-    interleaved_train = list(
-        itertools.chain.from_iterable(itertools.zip_longest(*train_entries_grouped))
+    interleaved = list(
+        itertools.chain.from_iterable(itertools.zip_longest(*grouped_lists))
     )
-    interleaved_test = list(
-        itertools.chain.from_iterable(itertools.zip_longest(*test_entries_grouped))
-    )
+    return [entry for entry in interleaved if entry is not None]
 
-    train_entries = [entry for entry in interleaved_train if entry is not None]
-    test_entries = [entry for entry in interleaved_test if entry is not None]
 
-    def write_jsonl(entries: List[AnnotationEntry], path: str) -> None:
-        with open(path, "w") as f:
-            for entry in entries:
-                json.dump(entry.__dict__, f)  # Serialize dataclass to dict
+def stratified_interleaved_split_and_save_annotations(
+    entries: List[AnnotationEntry],
+    train_path: str,
+    test_path: str,
+    train_ratio: float,
+    *,
+    seed: Optional[int] = None,
+) -> None:
+    """Splits annotations by source video group into interleaved train and test sets."""
+    rng = random.Random(seed) if seed is not None else random
+    video_groups: Dict[str, List[AnnotationEntry]] = defaultdict(list)
+    for entry in entries:
+        video_groups[_infer_source_video_group(entry)].append(entry)
+
+    group_keys = list(video_groups.keys())
+    rng.shuffle(group_keys)
+
+    if not group_keys:
+        train_keys: List[str] = []
+        test_keys: List[str] = []
+    elif train_ratio <= 0.0:
+        train_keys = []
+        test_keys = group_keys
+    elif train_ratio >= 1.0 or len(group_keys) == 1:
+        train_keys = group_keys
+        test_keys = []
+    else:
+        split_index = int(round(len(group_keys) * train_ratio))
+        split_index = max(1, min(len(group_keys) - 1, split_index))
+        train_keys = group_keys[:split_index]
+        test_keys = group_keys[split_index:]
+
+    train_raw = [entry for key in train_keys for entry in video_groups[key]]
+    test_raw = [entry for key in test_keys for entry in video_groups[key]]
+
+    train_entries = _interleave_by_behavior(train_raw, rng)
+    test_entries = _interleave_by_behavior(test_raw, rng)
+
+    def write_jsonl(records: List[AnnotationEntry], path: str) -> None:
+        with open(path, "w", encoding="utf-8") as f:
+            for entry in records:
+                payload = {
+                    "query": entry.query,
+                    "response": entry.response,
+                    "videos": entry.videos,
+                }
+                json.dump(payload, f)
                 f.write("\n")
 
     write_jsonl(train_entries, train_path)
@@ -328,11 +453,12 @@ def stratified_interleaved_split_and_save_annotations(
 # --- Main Execution ---
 
 
-def process_dataset() -> None:
+def process_dataset(*, config: Optional[Config] = None) -> None:
     """Processes the entire dataset and creates train/test JSONL files."""
+    cfg = config or Config()
     all_entries: List[AnnotationEntry] = []
-    base_folder = Config.file_paths.base_folder
-    train_split_ratio = Config.processing.train_split_ratio
+    base_folder = cfg.file_paths.base_folder
+    train_split_ratio = cfg.processing.train_split_ratio
 
     for subdir in os.listdir(base_folder):
         subdir_path = os.path.join(base_folder, subdir)
@@ -340,24 +466,35 @@ def process_dataset() -> None:
             for file in os.listdir(subdir_path):
                 if file.endswith(".csv"):
                     csv_path = os.path.join(subdir_path, file)
-                    video_file_path = csv_path.replace(".csv", ".mpg")
+                    video_file_path = str(Path(csv_path).with_suffix(".mpg"))
                     if os.path.exists(video_file_path):
-                        entries = process_video_file(csv_path, video_file_path)
+                        entries = process_video_file(
+                            csv_path, video_file_path, config=cfg
+                        )
                         all_entries.extend(entries)
 
     stratified_interleaved_split_and_save_annotations(
         all_entries,
-        Config.file_paths.train_jsonl_path,
-        Config.file_paths.test_jsonl_path,
+        cfg.file_paths.train_jsonl_path,
+        cfg.file_paths.test_jsonl_path,
         train_split_ratio,
     )
-    logging.info(
-        "Conversion complete. Stratified interleaved training and testing datasets created."
+    logger.info(
+        "Conversion complete. Grouped interleaved training and testing datasets created."
     )
 
 
 if __name__ == "__main__":
-    initialize(config_path=".")
-    Config.file_paths = compose(config_name="config").file_paths
-    Config.processing = compose(config_name="config").processing
-    process_dataset()
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
+    )
+    register_hydra_config()
+    from hydra import compose, initialize
+
+    with initialize(version_base=None, config_path="."):
+        composed = compose(config_name="config")
+        runtime_config = Config(
+            file_paths=composed.file_paths,
+            processing=composed.processing,
+        )
+    process_dataset(config=runtime_config)

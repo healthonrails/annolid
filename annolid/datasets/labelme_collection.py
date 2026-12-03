@@ -8,9 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
-import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +16,7 @@ from typing import Callable, Dict, Iterator, List, Optional, Sequence, Set, Tupl
 
 import yaml
 from annolid.utils.annotation_store import load_labelme_json
+from annolid.utils.atomic_io import atomic_write_text, install_file
 from annolid.utils.logger import logger
 from annolid.utils.log_paths import (
     APP_LABEL_INDEX_SUBDIR,
@@ -320,32 +319,7 @@ def _install_file(
     mode: str,
     overwrite: bool,
 ) -> None:
-    if dst.exists():
-        if not overwrite:
-            return
-        try:
-            dst.unlink()
-        except OSError:
-            pass
-
-    _ensure_dir(dst.parent)
-
-    if mode == "copy":
-        shutil.copy2(src, dst)
-        return
-
-    if mode == "symlink":
-        dst.symlink_to(src)
-        return
-
-    if mode == "hardlink":
-        try:
-            os.link(src, dst)
-        except OSError:
-            shutil.copy2(src, dst)
-        return
-
-    raise ValueError(f"Unsupported collection mode: {mode!r}")
+    install_file(src, dst, mode=mode, overwrite=overwrite)
 
 
 def collect_labelme_pair(
@@ -588,6 +562,11 @@ def split_labelme_pairs(
         rng.shuffle(indices)
         val_n = int(round(val_size * total))
         test_n = int(round(test_size * total))
+        while val_n + test_n >= total and (val_n > 0 or test_n > 0):
+            if test_n > 0:
+                test_n -= 1
+            elif val_n > 0:
+                val_n -= 1
         val_idx = set(indices[:val_n])
         test_idx = set(indices[val_n : val_n + test_n])
         train = []
@@ -617,7 +596,11 @@ def split_labelme_pairs(
     train: List[Tuple[Path, Path]] = []
     val: List[Tuple[Path, Path]] = []
     test: List[Tuple[Path, Path]] = []
-    for key in keys:
+    # Guarantee train receives at least one group first so 1-2 group datasets
+    # never produce an empty train split.
+    if keys:
+        train.extend(groups[keys[0]])
+    for key in keys[1:]:
         bucket = groups[key]
         if len(val) < target_val:
             val.extend(bucket)
@@ -673,13 +656,19 @@ def write_labelme_index(
 ) -> None:
     index_file = Path(index_file).expanduser().resolve()
     _ensure_dir(index_file.parent)
-    for json_path, image_path in pairs:
-        record = build_label_index_record(
-            image_path=Path(image_path),
-            json_path=Path(json_path),
-            source=source,
+    lines = [
+        json.dumps(
+            build_label_index_record(
+                image_path=Path(image_path),
+                json_path=Path(json_path),
+                source=source,
+            ),
+            separators=(",", ":"),
         )
-        append_label_index_record(index_file, record)
+        for json_path, image_path in pairs
+    ]
+    payload = ("\n".join(lines) + "\n") if lines else ""
+    atomic_write_text(index_file, payload, encoding="utf-8")
 
 
 def generate_labelme_spec_and_splits(

@@ -344,6 +344,7 @@ def flatten_svg_path(path_data: str) -> list[tuple[float, float]]:
             current = start
             if points and points[-1] != start:
                 points.append(start)
+            command = None
         else:
             raise ValueError(f"Unsupported SVG path command: {command}")
     return _simplify_polyline(points)

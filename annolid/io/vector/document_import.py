@@ -50,7 +50,7 @@ def _polygon_contains_point(
     for i, (xi, yi) in enumerate(points):
         xj, yj = points[j]
         intersects = ((yi > y) != (yj > y)) and (
-            x < ((xj - xi) * (y - yi) / max((yj - yi), 1e-12)) + xi
+            x < ((xj - xi) * (y - yi) / (yj - yi)) + xi
         )
         if intersects:
             inside = not inside

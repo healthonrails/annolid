@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import io
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -28,6 +29,8 @@ from annolid.annotation.pose_interop.model import (
     dedup_preserve_order,
     sanitize_filename_token,
 )
+
+logger = logging.getLogger(__name__)
 
 # Matches sleap-io InstanceType enum
 INSTANCE_TYPE_USER = 0
@@ -316,8 +319,12 @@ class SleapH5Reader:
     def close(self) -> None:
         try:
             self._h5.close()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError, AttributeError):
+            logger.debug(
+                "Failed closing SLEAP HDF5 handle %s",
+                self.h5_path,
+                exc_info=True,
+            )
 
     def root_keys(self) -> List[str]:
         return list(self._h5.keys())
@@ -347,8 +354,15 @@ class SleapH5Reader:
                 obj = safe_json_loads(meta_ds[()])
                 if obj is not None:
                     return obj
-            except Exception:
-                pass
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                KeyError,
+                RuntimeError,
+                AttributeError,
+            ):
+                logger.debug("Failed reading SLEAP metadata dataset", exc_info=True)
 
         meta_grp = self._maybe_grp("metadata")
         if meta_grp is not None:
@@ -357,8 +371,15 @@ class SleapH5Reader:
                     obj = safe_json_loads(v)
                     if obj is not None:
                         return obj
-            except Exception:
-                pass
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                KeyError,
+                RuntimeError,
+                AttributeError,
+            ):
+                logger.debug("Failed reading SLEAP metadata group attrs", exc_info=True)
 
         for k in self.root_keys():
             if k.endswith("_json") and k not in ("videos_json", "tracks_json"):
@@ -678,8 +699,11 @@ class SleapH5Reader:
                 try:
                     im = Image.open(io.BytesIO(payload))
                     return im.convert("RGB")
-                except Exception:
-                    pass
+                except (OSError, ValueError, TypeError, SyntaxError, RuntimeError):
+                    logger.debug(
+                        "Failed decoding embedded SLEAP frame image payload",
+                        exc_info=True,
+                    )
             return None
 
         if isinstance(obj, (bytes, bytearray, np.void)):

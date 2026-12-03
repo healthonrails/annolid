@@ -16,16 +16,28 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, Tuple
 
+from annolid.utils.atomic_io import atomic_write_json
 from annolid.utils.labelme_flags import (
     sanitize_labelme_flags_with_meta,
     sanitize_labelme_shape_dict,
 )
 
 
+def is_labelme_payload(payload: Any) -> bool:
+    """Return True if ``payload`` is a verified LabelMe annotation document."""
+    return (
+        isinstance(payload, dict)
+        and isinstance(payload.get("shapes"), list)
+        and "imagePath" in payload
+    )
+
+
 def sanitize_labelme_payload(payload: Any) -> Tuple[Dict[str, Any], bool]:
     """Return `(sanitized_payload, changed)` for a LabelMe JSON dict."""
     if not isinstance(payload, dict):
         return {}, False
+    if not isinstance(payload.get("shapes"), list):
+        return dict(payload), False
 
     changed = False
     sanitized: Dict[str, Any] = dict(payload)
@@ -84,12 +96,17 @@ def sanitize_path(path: Path, *, recursive: bool = True) -> int:
             payload = json.loads(json_path.read_text(encoding="utf-8"))
         except Exception:
             continue
+        if not is_labelme_payload(payload):
+            continue
         sanitized, changed = sanitize_labelme_payload(payload)
         if not changed:
             continue
-        json_path.write_text(
-            json.dumps(sanitized, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+        atomic_write_json(
+            json_path,
+            sanitized,
+            indent=2,
+            ensure_ascii=False,
+            trailing_newline=True,
         )
         modified += 1
     return modified

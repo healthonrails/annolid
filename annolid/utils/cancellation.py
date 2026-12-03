@@ -124,8 +124,8 @@ def onnx_cancellable_run(
     def _abort_run() -> None:
         try:
             run_opts.terminate = True
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError, TypeError, ValueError):
+            logger.debug("Failed setting ONNX RunOptions.terminate", exc_info=True)
 
     add_listener = getattr(stop_event, "add_listener", None)
     if callable(add_listener):
@@ -244,8 +244,11 @@ def torch_cancellable_forward(
         for handle in handles:
             try:
                 handle.remove()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError, KeyError, ValueError):
+                logger.debug(
+                    "Failed removing PyTorch cancellation hook handle",
+                    exc_info=True,
+                )
 
 
 def default_model_cache_dir(cache_subdir: str = "models") -> Path:
@@ -382,8 +385,11 @@ def cancellable_download_file(
                 if resp is not None:
                     try:
                         resp.close()
-                    except Exception:
-                        pass
+                    except (OSError, RuntimeError, ValueError, AttributeError):
+                        logger.debug(
+                            "Failed closing HTTP response stream during download abort",
+                            exc_info=True,
+                        )
 
             if stop_event is not None:
                 add_listener = getattr(stop_event, "add_listener", None)
@@ -464,12 +470,18 @@ def cancellable_download_file(
             if resp is not None:
                 try:
                     resp.close()
-                except Exception:
-                    pass
+                except (OSError, RuntimeError, ValueError, AttributeError):
+                    logger.debug(
+                        "Failed closing HTTP response stream during download cleanup",
+                        exc_info=True,
+                    )
             try:
                 part_fp.close()
-            except Exception:
-                pass
+            except (OSError, ValueError):
+                logger.debug(
+                    "Failed closing partial download file handle",
+                    exc_info=True,
+                )
             if tmp_path.exists():
                 try:
                     tmp_path.unlink()

@@ -32,12 +32,22 @@ def xywh2cxcywh(box, img_size):
     return (x, y, w, h)
 
 
+def _validate_coco_image_relpath(file_name: str) -> Path:
+    raw = str(file_name or "").strip().replace("\\", "/")
+    if not raw or raw.startswith("/") or (len(raw) >= 2 and raw[1] == ":"):
+        raise ValueError(f"Unsafe COCO image file_name: {file_name!r}")
+    rel = Path(raw)
+    if rel.is_absolute() or not rel.parts or any(part == ".." for part in rel.parts):
+        raise ValueError(f"Unsafe COCO image file_name: {file_name!r}")
+    return rel
+
+
 def create_dataset(
     json_file="annotation.json",
     results_dir="yolo_dataset",
     dataset_type="train",
     class_id=None,
-    is_segmentation=None,
+    is_segmentation: bool = False,
 ):
     r"""Convert COCO format dataset to YOLOV format
 
@@ -46,7 +56,7 @@ def create_dataset(
         results_dir (str, optional):  result directory. Defaults to 'yolo_dataset'.
         dataset_type (str, optional): train or val or test. Defaults to 'train'.
         class_id (int, optional): class id. Defaults to None.
-        is_segmentation (bool, optional): segmentation or detection. Defaults to None.
+        is_segmentation (bool | str, optional): segmentation or detection. Defaults to False.
 
     For example the YOLOV8 format
     train
@@ -72,6 +82,9 @@ def create_dataset(
     Returns:
         list: a list of labeled class names
     """
+    if is_segmentation is None:
+        is_segmentation = False
+
     categories = []
     images_path = Path(f"{results_dir}/{dataset_type}/images")
     images_path.mkdir(parents=True, exist_ok=True)
@@ -84,7 +97,7 @@ def create_dataset(
     if not os.path.exists(results_dir):
         os.makedirs(results_dir)
 
-    img_file_path = Path(json_file).parent
+    img_file_path = Path(json_file).parent.resolve()
 
     for img in data["images"]:
         file_name = img["file_name"]
@@ -101,9 +114,16 @@ def create_dataset(
             if cid not in cat_id_to_idx:
                 cat_id_to_idx[cid] = len(cat_id_to_idx)
 
-        file_name = file_name.replace("\\", "/")
-        shutil.copy(img_file_path / file_name, images_path)
-        anno_txt_name = os.path.splitext(os.path.basename(file_name))[0] + ".txt"
+        rel_path = _validate_coco_image_relpath(file_name)
+        src_img_path = (img_file_path / rel_path).resolve()
+        try:
+            src_img_path.relative_to(img_file_path)
+        except ValueError as exc:
+            raise ValueError(
+                f"COCO image file_name escapes dataset directory: {file_name!r}"
+            ) from exc
+        shutil.copy(src_img_path, images_path)
+        anno_txt_name = Path(rel_path.name).stem + ".txt"
         anno_txt_flie = labels_path / anno_txt_name
         with open(anno_txt_flie, "w") as atf:
             for ann in data["annotations"]:

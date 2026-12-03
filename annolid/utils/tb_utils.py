@@ -18,10 +18,13 @@ Public API
 from __future__ import annotations
 
 import csv
+import logging
 import math
 import re
 from pathlib import Path
 from typing import Any, Optional, Protocol
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -147,8 +150,12 @@ def _read_image_rgb(path: Path, *, max_edge_px: int = 1280) -> Optional[Any]:
 
                 im = Image.fromarray(arr).resize((new_w, new_h))
                 arr = np.asarray(im)
-            except Exception:
-                pass
+            except (ImportError, OSError, ValueError, TypeError, RuntimeError):
+                logger.debug(
+                    "Failed to resize TensorBoard preview image %s with PIL fallback",
+                    path,
+                    exc_info=True,
+                )
 
     try:
         import numpy as np_mod

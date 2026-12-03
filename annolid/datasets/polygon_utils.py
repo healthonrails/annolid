@@ -51,10 +51,17 @@ def load_annotation(json_path: Union[str, Path]) -> Optional[Dict[str, object]]:
     return None
 
 
+def _closed_contour_points(pts: np.ndarray) -> np.ndarray:
+    """Append the opening vertex when a polygon contour (>=3 points) is not yet closed."""
+    if len(pts) >= 3 and not np.allclose(pts[0], pts[-1]):
+        return np.vstack([pts, pts[:1]])
+    return pts
+
+
 def resample_polygon(
     points: Polygon, num_points: int, fill_value: float = 0.0
 ) -> List[List[float]]:
-    """Resample a polygon to exactly ``num_points`` vertices using linear interpolation."""
+    """Resample a closed polygon contour to ``num_points`` vertices via linear interpolation."""
     if num_points <= 0:
         return []
     if not points:
@@ -64,23 +71,28 @@ def resample_polygon(
     if len(pts) == 1:
         return np.repeat(pts, num_points, axis=0).tolist()
 
-    distances = np.sqrt(np.sum(np.diff(pts, axis=0) ** 2, axis=1))
+    is_closed_polygon = len(pts) >= 3
+    contour = _closed_contour_points(pts) if is_closed_polygon else pts
+    distances = np.sqrt(np.sum(np.diff(contour, axis=0) ** 2, axis=1))
     cumulative = np.insert(np.cumsum(distances), 0, 0.0)
     total_length = cumulative[-1]
     if total_length == 0:
         return np.repeat(pts[:1], num_points, axis=0).tolist()
 
-    target_distances = np.linspace(0, total_length, num_points)
+    target_distances = np.linspace(
+        0, total_length, num_points, endpoint=not is_closed_polygon
+    )
     resampled: List[List[float]] = []
+    max_idx = len(contour) - 1
     for distance in target_distances:
-        idx = np.searchsorted(cumulative, distance)
+        idx = min(int(np.searchsorted(cumulative, distance)), max_idx)
         if idx == 0 or cumulative[idx] == distance:
-            resampled.append(pts[idx].tolist())
+            resampled.append(contour[idx].tolist())
             continue
 
         denom = cumulative[idx] - cumulative[idx - 1]
         ratio = (distance - cumulative[idx - 1]) / denom if denom else 0.0
-        interpolated = (1 - ratio) * pts[idx - 1] + ratio * pts[idx]
+        interpolated = (1 - ratio) * contour[idx - 1] + ratio * contour[idx]
         resampled.append(interpolated.tolist())
     return resampled
 
@@ -109,10 +121,10 @@ def polygon_centroid(points: Polygon) -> List[float]:
 
 
 def polygon_perimeter(points: Polygon) -> float:
-    """Compute polygon perimeter (sum of consecutive segment lengths)."""
+    """Compute closed polygon perimeter including the closing edge ``pts[-1] -> pts[0]``."""
     if len(points) < 2:
         return 0.0
-    pts = np.asarray(points, dtype=float)
+    pts = _closed_contour_points(np.asarray(points, dtype=float))
     return float(np.sum(np.sqrt(np.sum(np.diff(pts, axis=0) ** 2, axis=1))))
 
 

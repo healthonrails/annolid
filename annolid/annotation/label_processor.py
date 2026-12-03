@@ -1,8 +1,12 @@
 import os
+import re
 from annolid.utils.annotation_compat import shapes_to_label
 from typing import Dict, List, Tuple, Any
 from annolid.utils.logger import logger
 from annolid.utils.annotation_store import AnnotationStoreError, load_labelme_json
+from annolid.utils.zone_shapes import is_zone_shape_payload
+
+_ZONE_WORD_RE = re.compile(r"(?<![a-z])zone(?:s)?(?![a-z])", re.IGNORECASE)
 
 
 class LabelProcessor:
@@ -31,16 +35,31 @@ class LabelProcessor:
             return {}
 
     @staticmethod
+    def _is_excluded_zone_shape(shape: Any) -> bool:
+        if not isinstance(shape, dict):
+            return False
+        if not is_zone_shape_payload(shape):
+            return False
+        # Preserve explicit zone metadata (semantic_type, flags, zone_kind, etc.)
+        # while avoiding substring false positives like "ozone" on plain labels.
+        stripped = {
+            key: value
+            for key, value in shape.items()
+            if key not in {"label", "description"}
+        }
+        if is_zone_shape_payload(stripped):
+            return True
+        label_text = str(shape.get("label") or "")
+        desc_text = str(shape.get("description") or "")
+        return bool(_ZONE_WORD_RE.search(label_text) or _ZONE_WORD_RE.search(desc_text))
+
+    @staticmethod
     def filter_shapes(shapes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Filter out shapes with excluded keywords in their labels or descriptions."""
+        """Filter out zone shapes using canonical zone detection."""
         return [
             shape
             for shape in shapes
-            if not any(
-                (shape.get("description") or "").lower().find(keyword) != -1
-                or (shape.get("label") or "").lower().find(keyword) != -1
-                for keyword in LabelProcessor.EXCLUDED_LABEL_KEYWORDS
-            )
+            if not LabelProcessor._is_excluded_zone_shape(shape)
         ]
 
     @staticmethod

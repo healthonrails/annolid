@@ -283,7 +283,6 @@ class MabeVideoDataset(torch.utils.data.Dataset):
         self.frame_skip = frame_skip
         self.num_frames_per_clip = num_frames_per_clip
         self.image_size = image_size
-        self.num_frames_per_clip = num_frames_per_clip
 
         assert num_frames_per_clip % (frame_skip + 1) == 0, (
             "frame_skip+1 should exactly divide frame number map"
@@ -316,15 +315,19 @@ class MabeVideoDataset(torch.utils.data.Dataset):
         frame_array = torch.zeros(
             (self.num_frames, 3, *self.image_size), dtype=torch.float32
         )
-
-        for array_idx, frame_idx in enumerate(
-            range(0, self.num_frames_per_clip, self.frame_skip + 1)
-        ):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-            success, frame = cap.read()
-            if success:
-                frame_tensor = self.transform(frame)
-                frame_array[array_idx] = frame_tensor
+        try:
+            if not cap.isOpened():
+                return frame_array
+            for array_idx, frame_idx in enumerate(
+                range(0, self.num_frames_per_clip, self.frame_skip + 1)
+            ):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+                success, frame = cap.read()
+                if success and frame is not None:
+                    frame_tensor = self.transform(frame)
+                    frame_array[array_idx] = frame_tensor
+        finally:
+            cap.release()
 
         return frame_array
 
@@ -354,56 +357,68 @@ def points_to_labelme(
         number_to_class (dict, optional): dict maps numbers to class e.g. {0:lighting, 1:chase}. Defaults to None.
         min_points (int,optional): min number of points to respenset polygon. Defaults to 9
     """
+    os.makedirs(dest_dir, exist_ok=True)
     vfs = CV2Video(video_file)
-    width = vfs.get_width()
-    height = vfs.get_height()
-    if number_to_class is None:
-        number_to_class = {i: s for i, s in enumerate(userTrain_data["vocabulary"])}
-    single_sequence = userTrain_data["sequences"][seq]
-    keypoint_sequence = single_sequence["keypoints"]
-    annos = single_sequence["annotations"]
-    for i in range(vfs.total_frames()):
-        if i % skip_num == 0 or annos[0, i] == 1:
-            frame = vfs.load_frame(i)
-            try:
-                pose = keypoint_sequence[i]
-            except IndexError:
-                print("out of index", i, video_file)
-                continue
-            label_list = keypoints_to_shapes(pose)
-            combined_pose = pose.reshape(-1, 2)
-            hull_mask = pose_to_mask(combined_pose)
-            if annos[0, i] == 1:
-                label = "chase"
-            elif annos[1, i] == 1:
-                label = "lights"
-            else:
-                label = "background"
-            points = hull_mask.squeeze()
-            if points.shape[0] >= min_points:
-                shapes = _polygon_shape_from_points(points, label)
-                label_list.append(shapes)
-                filename = os.path.join(dest_dir, seq + "_" + str(i) + ".png")
-                if not os.path.exists(filename):
-                    cv2.imwrite(filename, frame)
-                img_path = os.path.basename(filename)
-                save_labels(
-                    filename.replace(".png", ".json"),
-                    img_path,
-                    label_list,
-                    height,
-                    width,
-                )
+    try:
+        width = vfs.get_width()
+        height = vfs.get_height()
+        if number_to_class is None:
+            number_to_class = {i: s for i, s in enumerate(userTrain_data["vocabulary"])}
+        single_sequence = userTrain_data["sequences"][seq]
+        keypoint_sequence = single_sequence["keypoints"]
+        annos = single_sequence["annotations"]
+        for i in range(vfs.total_frames()):
+            if i % skip_num == 0 or annos[0, i] == 1:
+                frame = vfs.load_frame(i)
+                if frame is None:
+                    continue
+                try:
+                    pose = keypoint_sequence[i]
+                except IndexError:
+                    print("out of index", i, video_file)
+                    continue
+                label_list = keypoints_to_shapes(pose)
+                combined_pose = pose.reshape(-1, 2)
+                hull_mask = pose_to_mask(combined_pose)
+                if annos[0, i] == 1:
+                    label = "chase"
+                elif annos[1, i] == 1:
+                    label = "lights"
+                else:
+                    label = "background"
+                points = hull_mask.squeeze()
+                if points.shape[0] >= min_points:
+                    shapes = _polygon_shape_from_points(points, label)
+                    label_list.append(shapes)
+                    filename = os.path.join(dest_dir, seq + "_" + str(i) + ".png")
+                    if not os.path.exists(filename):
+                        frame_bgr = (
+                            cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                            if frame.ndim == 3 and frame.shape[2] == 3
+                            else frame
+                        )
+                        cv2.imwrite(filename, frame_bgr)
+                    img_path = os.path.basename(filename)
+                    save_labels(
+                        filename.replace(".png", ".json"),
+                        img_path,
+                        label_list,
+                        height,
+                        width,
+                    )
+    finally:
+        vfs.release()
 
 
 def main(user_train_path, video_folder, dest_dir="/data/label_jsons"):
     userTrain_data = load_user_train(user_train_path)
-    if not os.path.exists(dest_dir):
-        os.makedirs(dest_dir)
+    if not userTrain_data:
+        return
+    os.makedirs(dest_dir, exist_ok=True)
     seqs = list(userTrain_data["sequences"].keys())
     for seq in seqs:
         video_file = os.path.join(video_folder, seq + ".avi")
-    if os.path.exists(video_file):
-        points_to_labelme(video_file, seq, userTrain_data, dest_dir)
-    else:
-        print("not existing", video_file)
+        if os.path.exists(video_file):
+            points_to_labelme(video_file, seq, userTrain_data, dest_dir)
+        else:
+            print("not existing", video_file)

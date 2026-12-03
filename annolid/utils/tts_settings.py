@@ -17,6 +17,8 @@ from annolid.utils.atomic_io import atomic_write_bytes, atomic_write_json
 
 _SETTINGS_DIR = Path.home() / ".annolid"
 _SETTINGS_FILE = _SETTINGS_DIR / "tts_settings.json"
+_INITIAL_SETTINGS_DIR = _SETTINGS_DIR
+_INITIAL_SETTINGS_FILE = _SETTINGS_FILE
 
 VOICE_BUNDLE_SCHEMA_VERSION = 1
 _MAX_IMPORT_JSON_BYTES = 1 * 1024 * 1024
@@ -68,22 +70,41 @@ def _is_remote_voice_spec(value: str) -> bool:
     return str(value or "").strip().lower().startswith(_REMOTE_VOICE_PREFIXES)
 
 
+def settings_dir_path() -> Path:
+    """Return the Annolid settings directory, honoring runtime HOME and test overrides."""
+    if _SETTINGS_DIR != _INITIAL_SETTINGS_DIR:
+        return Path(_SETTINGS_DIR)
+    if _SETTINGS_FILE != _INITIAL_SETTINGS_FILE:
+        return Path(_SETTINGS_FILE).parent
+    return Path.home() / ".annolid"
+
+
+def settings_file_path() -> Path:
+    """Return the path to Annolid's persisted TTS settings JSON file."""
+    if _SETTINGS_FILE != _INITIAL_SETTINGS_FILE:
+        return Path(_SETTINGS_FILE)
+    if _SETTINGS_DIR != _INITIAL_SETTINGS_DIR:
+        return Path(_SETTINGS_DIR) / "tts_settings.json"
+    return Path.home() / ".annolid" / "tts_settings.json"
+
+
 def voice_profiles_path() -> Path:
     """Return the path to the persisted named voice profiles store."""
-    return _SETTINGS_DIR / "voice_profiles.json"
+    return settings_dir_path() / "voice_profiles.json"
 
 
 def voice_prompts_dir() -> Path:
     """Return the directory used to store recorded and imported voice prompts."""
-    return _SETTINGS_DIR / "voice_prompts"
+    return settings_dir_path() / "voice_prompts"
 
 
 def load_tts_settings() -> Dict[str, Any]:
     """Load TTS settings from disk, falling back to defaults."""
+    settings_path = settings_file_path()
     try:
-        if not _SETTINGS_FILE.exists():
+        if not settings_path.exists():
             return deepcopy(_DEFAULT_SETTINGS)
-        with _SETTINGS_FILE.open("r", encoding="utf-8") as fh:
+        with settings_path.open("r", encoding="utf-8") as fh:
             persisted = json.load(fh)
     except (json.JSONDecodeError, OSError):
         return deepcopy(_DEFAULT_SETTINGS)
@@ -100,8 +121,9 @@ def save_tts_settings(settings: Mapping[str, Any]) -> None:
     if isinstance(settings, Mapping):
         merged.update(dict(settings))
     merged = _normalise_settings(merged)
-    _SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(_SETTINGS_FILE, merged, indent=2)
+    settings_path = settings_file_path()
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(settings_path, merged, indent=2)
 
 
 def default_tts_settings() -> Dict[str, Any]:

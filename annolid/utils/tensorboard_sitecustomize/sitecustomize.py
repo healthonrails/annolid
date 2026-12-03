@@ -65,7 +65,8 @@ def _ensure_pkg_resources_stub() -> None:
         import pkg_resources  # type: ignore  # noqa: F401
 
         return
-    except Exception:
+    except (ImportError, OSError, AttributeError, RuntimeError):
+        # pkg_resources is unavailable or unusable; fall through to install the minimal shim.
         pass
 
     stub = types.ModuleType("pkg_resources")

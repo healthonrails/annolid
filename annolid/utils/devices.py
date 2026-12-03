@@ -1,4 +1,7 @@
+import logging
 import subprocess
+
+logger = logging.getLogger(__name__)
 
 
 def has_gpu():
@@ -40,8 +43,8 @@ def clear_device_cache(torch_module=None, device=None) -> None:
         try:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError, OSError):
+            logger.debug("Failed to empty PyTorch CUDA cache", exc_info=True)
 
     if not device_type or device_type.startswith("mps"):
         try:
@@ -50,5 +53,5 @@ def clear_device_cache(torch_module=None, device=None) -> None:
             if mps_backend is not None and mps_backend.is_available():
                 if mps is not None and hasattr(mps, "empty_cache"):
                     mps.empty_cache()
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError, OSError):
+            logger.debug("Failed to empty PyTorch MPS cache", exc_info=True)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as _dt
-import json
 import logging
 import math
 import os
@@ -13,6 +12,7 @@ from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image, ImageOps
+import yaml
 
 from annolid.annotation.keypoint_visibility import (
     KeypointVisibility,
@@ -20,8 +20,10 @@ from annolid.annotation.keypoint_visibility import (
 )
 from annolid.annotation.negative_frames import is_labeled_frame_payload
 from annolid.annotation.pose_schema import PoseSchema, find_pose_schema_in_dir
+from annolid.annotation.shape_identity import resolve_keypoint_identity
 from annolid.datasets.labelme_collection import resolve_image_path
 from annolid.utils.annotation_store import load_labelme_json
+from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
 from annolid.utils.body_part_shapes import (
     extract_body_part_label,
     extract_body_part_parent_instance,
@@ -380,45 +382,7 @@ def _resolve_labelme_keypoint_identity(
     pose_schema: Optional[PoseSchema],
 ) -> Tuple[Optional[str], str]:
     """Resolve optional instance prefix and canonical keypoint name for a point shape."""
-    raw_label = str(shape.get("label") or "").strip()
-    flags = shape.get("flags") if isinstance(shape.get("flags"), dict) else {}
-
-    explicit_inst = ""
-    for key in ("instance_label", "parent_instance", "instance_name"):
-        val = shape.get(key)
-        if isinstance(val, str) and val.strip():
-            explicit_inst = val.strip()
-            break
-        fval = flags.get(key)
-        if isinstance(fval, str) and fval.strip():
-            explicit_inst = fval.strip()
-            break
-
-    explicit_kp = ""
-    for key in ("display_label", "part_label", "body_part"):
-        val = shape.get(key)
-        if isinstance(val, str) and val.strip():
-            explicit_kp = val.strip()
-            break
-        fval = flags.get(key)
-        if isinstance(fval, str) and fval.strip():
-            explicit_kp = fval.strip()
-            break
-
-    if explicit_kp:
-        return (explicit_inst or None), explicit_kp
-
-    if pose_schema is not None and raw_label:
-        stripped_inst, stripped_kp = pose_schema.strip_instance_prefix(raw_label)
-        if stripped_inst and stripped_kp:
-            return (explicit_inst or stripped_inst), stripped_kp
-
-    if ":" in raw_label:
-        left, right = raw_label.split(":", 1)
-        if left.strip() and right.strip():
-            return (explicit_inst or left.strip()), right.strip()
-
-    return (explicit_inst or None), raw_label
+    return resolve_keypoint_identity(shape, pose_schema=pose_schema)
 
 
 def convert(
@@ -925,15 +889,11 @@ def convert(
     valid_ann = out_dir / "valid" / "annotations.json"
     train_ann.parent.mkdir(parents=True, exist_ok=True)
     valid_ann.parent.mkdir(parents=True, exist_ok=True)
-    train_ann.write_text(json.dumps(train_data, indent=2), encoding="utf-8")
-    valid_ann.write_text(json.dumps(valid_data, indent=2), encoding="utf-8")
+    atomic_write_json(train_ann, train_data, indent=2)
+    atomic_write_json(valid_ann, valid_data, indent=2)
 
-    (out_dir / "annotations_train.json").write_text(
-        json.dumps(train_data, indent=2), encoding="utf-8"
-    )
-    (out_dir / "annotations_valid.json").write_text(
-        json.dumps(valid_data, indent=2), encoding="utf-8"
-    )
+    atomic_write_json(out_dir / "annotations_train.json", train_data, indent=2)
+    atomic_write_json(out_dir / "annotations_valid.json", valid_data, indent=2)
 
     meta = {
         "DATASET": {
@@ -946,20 +906,9 @@ def convert(
             "output_mode": mode,
         }
     }
-    (out_dir / "data.yaml").write_text(
-        "\n".join(
-            [
-                "DATASET:",
-                f"  name: '{meta['DATASET']['name']}'",
-                f"  train_info: '{meta['DATASET']['train_info']}'",
-                f"  train_images: '{meta['DATASET']['train_images']}'",
-                f"  valid_info: '{meta['DATASET']['valid_info']}'",
-                f"  valid_images: '{meta['DATASET']['valid_images']}'",
-                f"  class_names: {meta['DATASET']['class_names']}",
-                f"  output_mode: '{meta['DATASET']['output_mode']}'",
-            ]
-        )
-        + "\n",
+    atomic_write_text(
+        out_dir / "data.yaml",
+        yaml.safe_dump(meta, sort_keys=False, allow_unicode=True),
         encoding="utf-8",
     )
 

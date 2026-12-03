@@ -10,6 +10,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import yaml
 from PIL import Image
 
+from annolid.utils.atomic_io import install_file
+
 
 _COCO_SPLIT_FILENAMES = {
     # Prefer keypoint annotations when multiple COCO variants are present.
@@ -880,6 +882,22 @@ def _split_image_ids_for_val(
     return train_ids, val_ids
 
 
+def _validate_coco_file_name(file_name: str) -> Path:
+    raw_text = str(file_name or "").strip().replace("\\", "/")
+    if not raw_text:
+        raise ValueError("COCO image file_name must be non-empty.")
+    if raw_text.startswith("/") or (len(raw_text) >= 2 and raw_text[1] == ":"):
+        raise ValueError(
+            f"Unsafe COCO image file_name (absolute path not allowed): {file_name!r}"
+        )
+    rel = Path(raw_text)
+    if rel.is_absolute() or not rel.parts or any(part == ".." for part in rel.parts):
+        raise ValueError(
+            f"Unsafe COCO image file_name (path traversal not allowed): {file_name!r}"
+        )
+    return rel
+
+
 def _resolve_coco_image_path(
     *,
     file_name: str,
@@ -887,19 +905,25 @@ def _resolve_coco_image_path(
     image_root: Path,
     ann_path: Optional[Path] = None,
 ) -> Optional[Path]:
-    raw = Path(file_name)
-    candidates = []
-    if raw.is_absolute():
-        candidates.append(raw)
-    else:
-        if ann_path is not None:
-            candidates.append(ann_path.parent / raw)
-            candidates.append(ann_path.parent / raw.name)
-        candidates.append(image_root / raw)
-        candidates.append(root_path / raw)
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate.resolve()
+    raw = _validate_coco_file_name(file_name)
+    candidates: List[Tuple[Path, Path]] = []
+    if ann_path is not None:
+        ann_parent = ann_path.parent
+        candidates.append((ann_parent, ann_parent / raw))
+        candidates.append((ann_parent, ann_parent / raw.name))
+    candidates.append((image_root, image_root / raw))
+    candidates.append((root_path, root_path / raw))
+    for base, candidate in candidates:
+        if not candidate.exists():
+            continue
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(base.resolve())
+        except ValueError as exc:
+            raise ValueError(
+                f"COCO image file_name escapes dataset root: {file_name!r}"
+            ) from exc
+        return resolved
     return None
 
 
@@ -931,16 +955,7 @@ def _load_json_dict(path: Path) -> Dict[str, Any]:
 
 
 def _install_file(src: Path, dst: Path, *, mode: str) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists():
-        dst.unlink()
-    if mode == "hardlink":
-        try:
-            dst.hardlink_to(src)
-            return
-        except Exception:
-            pass
-    shutil.copy2(src, dst)
+    install_file(src, dst, mode=mode, overwrite=True)
 
 
 def _safe_int(value: Any) -> Optional[int]:

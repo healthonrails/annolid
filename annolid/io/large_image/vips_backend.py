@@ -46,6 +46,14 @@ def import_pyvips():
 
 class VipsBackend(LargeImageBackend):
     name = "pyvips"
+    DEFAULT_CAPABILITIES = LargeImageBackendCapabilities(
+        supports_pages=False,
+        supports_pyramids=True,
+        supports_region_reads=True,
+        supports_label_stack=False,
+        supports_metadata_axes=False,
+        supports_cache_optimization=True,
+    )
 
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path) if path is not None else None
@@ -156,10 +164,13 @@ class VipsBackend(LargeImageBackend):
 
     def read_region(self, x: int, y: int, w: int, h: int, level: int = 0):
         image = self._level_image(level)
-        x0 = max(0, int(x))
-        y0 = max(0, int(y))
-        width = max(0, min(int(w), int(image.width) - x0))
-        height = max(0, min(int(h), int(image.height) - y0))
+        x_int, y_int, w_int, h_int = int(x), int(y), int(w), int(h)
+        x0 = max(0, x_int)
+        y0 = max(0, y_int)
+        x1 = min(int(image.width), x_int + w_int)
+        y1 = min(int(image.height), y_int + h_int)
+        width = max(0, x1 - x0)
+        height = max(0, y1 - y0)
         if width <= 0 or height <= 0:
             return np.zeros((0, 0, int(image.bands)), dtype=np.uint8)
         region = image.crop(x0, y0, width, height)
@@ -219,7 +230,9 @@ class VipsBackend(LargeImageBackend):
             self._level_count_cache = None
 
     def capabilities(self) -> LargeImageBackendCapabilities:
-        levels = self.get_level_count() if self.path is not None else 1
+        if self.path is None and self._image is None:
+            return self.default_capabilities()
+        levels = self.get_level_count()
         return LargeImageBackendCapabilities(
             supports_pages=False,
             supports_pyramids=levels > 1,

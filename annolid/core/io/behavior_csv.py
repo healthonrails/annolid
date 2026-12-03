@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import csv
+import io
+import math
 from contextlib import contextmanager
 from pathlib import Path
 from typing import IO, Iterator, List, Optional, Sequence, Union
 
 from annolid.core.types.behavior import BehaviorEvent
 from annolid.core.types.frame import FrameRef
+from annolid.utils.atomic_io import atomic_write_text
 
 BEHAVIOR_CSV_HEADER: Sequence[str] = (
     "Trial time",
@@ -89,27 +92,58 @@ def behavior_events_to_csv(
     """Write behavior events to Annolid's behavior timestamp CSV format."""
 
     fps_value = float(fps) if fps is not None and fps > 0 else 29.97
-    with _open_text(path_or_file, "w") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(BEHAVIOR_CSV_HEADER))
-        writer.writeheader()
+    if not math.isfinite(fps_value) or fps_value <= 0:
+        raise ValueError(f"Invalid FPS value for behavior CSV export: {fps!r}")
 
-        for event in sorted(
-            events, key=lambda evt: (evt.frame.frame_index, evt.behavior, evt.event)
-        ):
-            timestamp_sec = event.frame.timestamp_sec
-            if timestamp_sec is None:
-                timestamp_sec = event.frame.frame_index / fps_value
-
-            trial_time = event.meta.get("trial_time_sec") if event.meta else None
-            writer.writerow(
-                {
-                    "Trial time": "" if trial_time is None else float(trial_time),
-                    "Recording time": float(timestamp_sec),
-                    "Subject": event.subject or "",
-                    "Behavior": event.behavior,
-                    "Event": event.event,
-                }
+    # Validate and materialize all rows before touching the output file.
+    rows: List[dict[str, object]] = []
+    for event in sorted(
+        events, key=lambda evt: (evt.frame.frame_index, evt.behavior, evt.event)
+    ):
+        timestamp_sec = event.frame.timestamp_sec
+        if timestamp_sec is None:
+            timestamp_sec = int(event.frame.frame_index) / fps_value
+        rec_time = float(timestamp_sec)
+        if not math.isfinite(rec_time):
+            raise ValueError(
+                f"Behavior event recording time must be finite: {timestamp_sec!r}"
             )
+
+        trial_time = event.meta.get("trial_time_sec") if event.meta else None
+        trial_time_val: object = ""
+        if trial_time is not None:
+            parsed_trial = float(trial_time)
+            if not math.isfinite(parsed_trial):
+                raise ValueError(
+                    f"Behavior event trial time must be finite: {trial_time!r}"
+                )
+            trial_time_val = parsed_trial
+
+        rows.append(
+            {
+                "Trial time": trial_time_val,
+                "Recording time": rec_time,
+                "Subject": event.subject or "",
+                "Behavior": event.behavior,
+                "Event": event.event,
+            }
+        )
+
+    if isinstance(path_or_file, (str, Path)):
+        buf = io.StringIO()
+        writer = csv.DictWriter(
+            buf, fieldnames=list(BEHAVIOR_CSV_HEADER), lineterminator="\n"
+        )
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+        atomic_write_text(path_or_file, buf.getvalue(), encoding="utf-8")
+        return
+
+    writer = csv.DictWriter(path_or_file, fieldnames=list(BEHAVIOR_CSV_HEADER))
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(row)
 
 
 @contextmanager

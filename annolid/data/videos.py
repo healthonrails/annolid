@@ -578,8 +578,11 @@ class TiffStackVideo:
         if pil is not None:
             try:
                 pil.close()
-            except Exception:
-                pass
+            except (OSError, RuntimeError, AttributeError, ValueError):
+                logger.debug(
+                    "Failed to close PIL TIFF handle during release",
+                    exc_info=True,
+                )
 
     def __del__(self):
         self.release()
@@ -640,8 +643,12 @@ class PdfPageStackVideo:
         except Exception:
             try:
                 doc.close()
-            except Exception:
-                pass
+            except (OSError, RuntimeError, AttributeError, ValueError):
+                logger.debug(
+                    "Failed to close PDF document %s after init error",
+                    self.pdf_path,
+                    exc_info=True,
+                )
             raise
 
         self._doc = doc
@@ -758,8 +765,11 @@ class PdfPageStackVideo:
         if doc is not None:
             try:
                 doc.close()
-            except Exception:
-                pass
+            except (OSError, RuntimeError, AttributeError, ValueError):
+                logger.debug(
+                    "Failed to close PDF document during release",
+                    exc_info=True,
+                )
 
     def __del__(self):
         self.release()

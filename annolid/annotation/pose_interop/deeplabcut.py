@@ -6,11 +6,14 @@ import csv
 from dataclasses import dataclass
 import io
 import json
+import logging
 import math
 from pathlib import Path
 import pickletools
 import re
 import shutil
+import struct
+import tempfile
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
@@ -31,6 +34,8 @@ from annolid.annotation.pose_interop.model import (
     is_finite_number,
 )
 from annolid.utils.atomic_io import atomic_write_text
+
+logger = logging.getLogger(__name__)
 
 _COORD_NAMES = frozenset({"x", "y", "likelihood"})
 _INDIVIDUAL_LEVEL_NAMES = frozenset({"individuals", "individual", "animals", "animal"})
@@ -320,22 +325,40 @@ def _decode_pytables_attr(raw: Any) -> Any:
             except ValueError as exc:
                 if "Disallowed pickle opcode" in str(exc):
                     raise
-            except Exception:
-                pass
+            except (
+                EOFError,
+                IndexError,
+                KeyError,
+                TypeError,
+                AttributeError,
+                RuntimeError,
+                struct.error,
+            ):
+                logger.debug(
+                    "PyTables attribute bytes could not be unpickled as literal; "
+                    "falling back to UTF-8/JSON",
+                    exc_info=True,
+                )
         text = data.decode("utf-8", errors="replace").strip()
         if text.startswith(("[", "{")):
             try:
                 return json.loads(text)
-            except Exception:
-                pass
+            except (json.JSONDecodeError, ValueError, TypeError):
+                logger.debug(
+                    "PyTables attribute bytes text is not valid JSON",
+                    exc_info=True,
+                )
         return text
     if isinstance(raw, str):
         stripped = raw.strip()
         if stripped.startswith(("[", "{")):
             try:
                 return json.loads(stripped)
-            except Exception:
-                pass
+            except (json.JSONDecodeError, ValueError, TypeError):
+                logger.debug(
+                    "PyTables string attribute is not valid JSON",
+                    exc_info=True,
+                )
         return stripped
     if isinstance(raw, np.generic):
         return raw.item()
@@ -587,9 +610,21 @@ def read_dlc_raw_dataframe(
                 return df
         except ImportError:
             pass
-        except Exception:
+        except (
+            OSError,
+            ValueError,
+            LookupError,
+            TypeError,
+            RuntimeError,
+            AttributeError,
+            NotImplementedError,
+        ):
             # Fall back to pure-h5py fixed-format reader before propagating error.
-            pass
+            logger.debug(
+                "pandas.read_hdf failed for %s; falling back to h5py reader",
+                target,
+                exc_info=True,
+            )
         return _read_pandas_fixed_hdf5_via_h5py(target)
 
     header_levels = detect_dlc_csv_header_levels(target)
@@ -1251,7 +1286,13 @@ def _write_pandas_fixed_hdf5(
     """
     out = Path(output_path).expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out.with_name(f".{out.name}.tmp")
+    with tempfile.NamedTemporaryFile(
+        dir=str(out.parent),
+        prefix=f".{out.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as tmp_fh:
+        tmp_path = Path(tmp_fh.name)
 
     try:
         try:
@@ -1821,8 +1862,12 @@ def read_dlc_training_project(
 
                     with Image.open(candidate_img) as im:
                         img_w, img_h = int(im.width), int(im.height)
-                except Exception:
-                    pass
+                except (ImportError, OSError, ValueError, TypeError):
+                    logger.debug(
+                        "Failed reading DLC training image dimensions for %s",
+                        candidate_img,
+                        exc_info=True,
+                    )
 
             frame_instances: List[PoseInstance] = []
             for track_idx, ind in enumerate(instance_order):

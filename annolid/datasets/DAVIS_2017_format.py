@@ -38,8 +38,8 @@ def convert_to_davis_format(input_folder, output_folder):
         # Get all mask files in the current video folder
         mask_files = glob.glob(os.path.join(video_folder, "*_mask.png"))
         for mask_file in mask_files:
-            mask_file_name = os.path.basename(mask_file)
-            img_file_name = mask_file_name.replace("_mask", "")
+            mask_path = Path(mask_file)
+            img_file_name = f"{mask_path.stem.removesuffix('_mask')}{mask_path.suffix}"
 
             # Detect resolution from the image file
             img_path = os.path.join(video_folder, img_file_name)
@@ -54,13 +54,13 @@ def convert_to_davis_format(input_folder, output_folder):
             annotations_folder.mkdir(parents=True, exist_ok=True)
 
             # Extract the base name without extension
-            base_name = img_file_name.removesuffix(".png")
+            base_name = Path(img_file_name).stem
 
             # Extract the video_name (folder name)
             video_name = video_folder.name
 
             # Extract the frame number (everything after the last underscore)
-            frame_number = base_name.rsplit("_", 1)[1]
+            frame_number = base_name.rsplit("_", 1)[-1]
 
             # Create directories for the video sequence
             video_jpeg_folder = jpeg_images_folder / video_name
@@ -75,12 +75,14 @@ def convert_to_davis_format(input_folder, output_folder):
             src_mask_path = Path(mask_file)
             dst_mask_path = video_annotation_folder / f"{frame_number}.png"
 
-            # Copy image and mask to the destination
-            try:
-                shutil.copy(src_image_path, dst_image_path)
-                shutil.copy(src_mask_path, dst_mask_path)
-            except Exception as e:
-                print(f"Error copying files: {e}")
+            # Re-encode non-JPEG frames to real JPEG bytes and copy mask to destination.
+            with Image.open(src_image_path) as img:
+                if img.format == "JPEG":
+                    shutil.copy2(src_image_path, dst_image_path)
+                else:
+                    rgb_img = img.convert("RGB") if img.mode != "RGB" else img
+                    rgb_img.save(dst_image_path, format="JPEG", quality=95)
+            shutil.copy2(src_mask_path, dst_mask_path)
 
     print(f"Conversion to DAVIS format completed in {output_folder}")
 

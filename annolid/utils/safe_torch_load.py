@@ -414,8 +414,11 @@ def _allowed_reduce_global_names() -> set[str]:
     if callable(get_allowed):
         try:
             names.update(str(k) for k in get_allowed().keys())
-        except Exception:
-            pass
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            _logger.debug(
+                "Failed to query torch._weights_only_unpickler._get_allowed_globals",
+                exc_info=True,
+            )
     for dt_item in _numpy_safe_callables():
         mod = getattr(dt_item, "__module__", "")
         qn = getattr(dt_item, "__qualname__", getattr(dt_item, "__name__", ""))
@@ -455,16 +458,16 @@ def _assert_safe_pickle_reference(mod_name: str, name: str) -> None:
         )
 
 
-def _inspect_pickle_bytes_for_inert_classes(
-    data: bytes, allowed_reduce: set[str]
-) -> list[tuple[str, str]]:
-    """Disassemble pickle bytes without executing code; return (mod, name) used in NEWOBJ."""
+def _inspect_pickle_stream_for_inert_classes(
+    stream: Any, allowed_reduce: set[str]
+) -> tuple[list[tuple[str, str]], tuple[str, Any] | None]:
+    """Disassemble one pickle stream without executing code; return (newobj_targets, top_token)."""
     stack: list[tuple[str, Any]] = []
     metastack: list[list[tuple[str, Any]]] = []
     memo: dict[Any, tuple[str, Any]] = {}
     newobj_targets: list[tuple[str, str]] = []
 
-    for opcode, arg, _pos in pickletools.genops(io.BytesIO(data)):
+    for opcode, arg, _pos in pickletools.genops(stream):
         op = opcode.name
         if op == "MARK":
             metastack.append(stack)
@@ -478,20 +481,29 @@ def _inspect_pickle_bytes_for_inert_classes(
             "STRING",
         }:
             stack.append(("str", str(arg)))
+        elif op in {"INT", "BININT", "BININT1", "BININT2", "LONG", "LONG1", "LONG4"}:
+            stack.append(("int", arg))
         elif op == "NONE":
             stack.append(("none", None))
-        elif op in {"GLOBAL", "INST"} and isinstance(arg, str):
+        elif op == "GLOBAL" and isinstance(arg, str):
             parts = arg.split(" ", 1)
             if len(parts) != 2:
                 raise pickle.UnpicklingError(f"Malformed GLOBAL operand: {arg!r}")
             _assert_safe_pickle_reference(parts[0], parts[1])
-            if op == "INST":
-                if metastack:
-                    stack = metastack.pop()
-                raise pickle.UnpicklingError(
-                    f"Legacy INST opcode for '{parts[0]}.{parts[1]}' is disallowed."
-                )
             stack.append(("global", (parts[0], parts[1])))
+        elif op == "INST":
+            if isinstance(arg, str):
+                parts = arg.split(" ", 1)
+                if len(parts) == 2:
+                    _assert_safe_pickle_reference(parts[0], parts[1])
+                    raise pickle.UnpicklingError(
+                        f"Legacy INST opcode for '{parts[0]}.{parts[1]}' is disallowed."
+                    )
+            raise pickle.UnpicklingError(f"Legacy INST opcode is disallowed: {arg!r}")
+        elif op == "OBJ":
+            raise pickle.UnpicklingError(
+                "Legacy OBJ opcode is disallowed in safe checkpoint loading."
+            )
         elif op == "STACK_GLOBAL":
             if len(stack) < 2:
                 raise pickle.UnpicklingError("Malformed STACK_GLOBAL with empty stack.")
@@ -613,7 +625,18 @@ def _inspect_pickle_bytes_for_inert_classes(
             for _ in getattr(opcode, "stack_after", (("other",),)):
                 stack.append(("other", None))
 
-    return newobj_targets
+    top_token = stack[-1] if len(stack) == 1 else None
+    return newobj_targets, top_token
+
+
+def _inspect_pickle_bytes_for_inert_classes(
+    data: bytes, allowed_reduce: set[str]
+) -> list[tuple[str, str]]:
+    """Disassemble pickle bytes without executing code; return (mod, name) used in NEWOBJ."""
+    targets, _ = _inspect_pickle_stream_for_inert_classes(
+        io.BytesIO(data), allowed_reduce
+    )
+    return targets
 
 
 def _make_inert_metadata_stub(mod_name: str, qualname: str) -> type:
@@ -638,18 +661,39 @@ def _resolve_trusted_inert_globals(checkpoint_path: Path) -> list[tuple[Any, str
                     f"Archive checkpoint '{checkpoint_path}' contains no .pkl stream."
                 )
             for member in pkl_members:
-                for target in _inspect_pickle_bytes_for_inert_classes(
-                    zf.read(member), allowed_reduce
-                ):
+                with zf.open(member, "r") as pkl_stream:
+                    targets, _ = _inspect_pickle_stream_for_inert_classes(
+                        pkl_stream, allowed_reduce
+                    )
+                for target in targets:
                     if target not in discovered:
                         discovered.append(target)
     else:
-        raw_bytes = checkpoint_path.read_bytes()
-        for target in _inspect_pickle_bytes_for_inert_classes(
-            raw_bytes, allowed_reduce
-        ):
-            if target not in discovered:
-                discovered.append(target)
+        legacy_magic = getattr(
+            torch.serialization, "MAGIC_NUMBER", 119547037146038801333356
+        )
+        file_size = checkpoint_path.stat().st_size
+        with checkpoint_path.open("rb") as fh:
+            targets, top_tok = _inspect_pickle_stream_for_inert_classes(
+                fh, allowed_reduce
+            )
+            for target in targets:
+                if target not in discovered:
+                    discovered.append(target)
+            # Legacy PyTorch non-zip checkpoints begin with MAGIC_NUMBER followed by
+            # 4 pickle header streams (protocol_version, sys_info, payload object,
+            # storage_keys) before raw binary tensor bytes. Stream only the pickle
+            # headers without loading multi-GB tensor storage into RAM.
+            if top_tok == ("int", legacy_magic) and fh.tell() < file_size:
+                for _ in range(4):
+                    if fh.tell() >= file_size:
+                        break
+                    stream_targets, _ = _inspect_pickle_stream_for_inert_classes(
+                        fh, allowed_reduce
+                    )
+                    for target in stream_targets:
+                        if target not in discovered:
+                            discovered.append(target)
 
     resolved_pairs: list[tuple[Any, str]] = []
     _missing = object()

@@ -15,6 +15,10 @@ from typing import Callable, Optional
 import cv2
 import numpy as np
 
+from annolid.core.media.ffmpeg import (
+    resolve_ffmpeg_binary,
+    terminate_process_safely,
+)
 from annolid.core.media.video import inspect_mp4_keyframe_index
 from annolid.utils.logger import logger
 
@@ -32,6 +36,7 @@ _SW_ENCODER_STALL_TIMEOUT_SEC = 90.0
 _MAX_STDERR_BYTES = 64 * 1024
 _MAX_FRAME_ALIGNMENT_MAD = 12.0
 _STEM_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_TMP_PROXY_RE = re.compile(r"\.tmp\.\d+\.\d+\.mp4$")
 _HARDWARE_ENCODERS = frozenset({"h264_nvenc", "h264_videotoolbox"})
 _PASSTHROUGH_SYNC_ARGS_CACHE: dict[str, tuple[str, ...]] = {}
 _PASSTHROUGH_SYNC_ARGS_LOCK = threading.Lock()
@@ -236,12 +241,20 @@ def verify_seek_proxy(
     return True
 
 
+def _effective_max_allowed_gop(gop: int) -> int:
+    resolved_gop = max(1, int(gop))
+    if resolved_gop == _DEFAULT_PROXY_GOP:
+        return _MAX_VERIFIED_PROXY_GOP
+    return max(resolved_gop, resolved_gop * 2)
+
+
 def resolve_cached_seek_proxy(
     video_path: str | Path,
     *,
     expected_frames: int,
     expected_width: Optional[int] = None,
     expected_height: Optional[int] = None,
+    gop: int = _DEFAULT_PROXY_GOP,
     lossless: Optional[bool] = None,
     cache_dir: Optional[Path] = None,
 ) -> Optional[Path]:
@@ -250,6 +263,7 @@ def resolve_cached_seek_proxy(
         return None
     candidate = seek_proxy_cache_path(
         video_path,
+        gop=gop,
         lossless=lossless,
         cache_dir=cache_dir,
     )
@@ -260,6 +274,7 @@ def resolve_cached_seek_proxy(
         expected_frames=expected_frames,
         expected_width=expected_width,
         expected_height=expected_height,
+        max_allowed_gop=_effective_max_allowed_gop(gop),
     ):
         try:
             candidate.unlink(missing_ok=True)
@@ -298,7 +313,7 @@ def _prune_seek_proxy_cache(
                 except OSError:
                     continue
                 p = Path(entry.path)
-                if ".tmp." in entry.name:
+                if _TMP_PROXY_RE.search(entry.name):
                     if (now_ts - float(st.st_mtime)) >= float(stale_tmp_age_sec):
                         try:
                             p.unlink(missing_ok=True)
@@ -327,27 +342,7 @@ def _prune_seek_proxy_cache(
 
 def resolve_seek_proxy_ffmpeg_binary() -> Optional[str]:
     """Locate an FFmpeg executable (system first for NVENC/libx264, else imageio)."""
-    env_bin = os.environ.get("FFMPEG_BINARY", "").strip()
-    if env_bin and env_bin != "ffmpeg-imageio":
-        found = shutil.which(env_bin)
-        if found:
-            return found
-        if Path(env_bin).is_file():
-            return env_bin
-
-    system_ffmpeg = shutil.which("ffmpeg")
-    if system_ffmpeg:
-        return system_ffmpeg
-
-    try:
-        import imageio_ffmpeg
-
-        exe = imageio_ffmpeg.get_ffmpeg_exe()
-        if exe and Path(exe).is_file():
-            return str(exe)
-    except Exception:
-        pass
-    return None
+    return resolve_ffmpeg_binary()
 
 
 def _resolve_passthrough_sync_args(ffmpeg_bin: str) -> tuple[str, ...]:
@@ -374,16 +369,20 @@ def _resolve_passthrough_sync_args(ffmpeg_bin: str) -> tuple[str, ...]:
             timeout=5.0,
             **popen_extra,  # type: ignore[arg-type]
         )
-        help_text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-        if "-fps_mode" in help_text:
-            args = ("-fps_mode", "passthrough")
-        elif "-vsync" in help_text:
-            args = ("-vsync", "0")
+    except (subprocess.TimeoutExpired, OSError):
+        return ()
     except Exception:
-        args = ()
+        return ()
 
-    with _PASSTHROUGH_SYNC_ARGS_LOCK:
-        _PASSTHROUGH_SYNC_ARGS_CACHE[key] = args
+    help_text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    if "-fps_mode" in help_text:
+        args = ("-fps_mode", "passthrough")
+    elif "-vsync" in help_text:
+        args = ("-vsync", "0")
+
+    if proc.returncode == 0 or args:
+        with _PASSTHROUGH_SYNC_ARGS_LOCK:
+            _PASSTHROUGH_SYNC_ARGS_CACHE[key] = args
     return args
 
 
@@ -564,17 +563,7 @@ def _worker_thread_budget() -> int:
 
 
 def _terminate_process_safely(proc: subprocess.Popen[str]) -> None:
-    try:
-        proc.terminate()
-        proc.wait(timeout=1.5)
-    except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-            proc.wait(timeout=1.5)
-        except OSError:
-            pass
-    except OSError:
-        pass
+    terminate_process_safely(proc, timeout=1.5)
 
 
 def build_seek_proxy(
@@ -630,6 +619,7 @@ def build_seek_proxy(
         expected_frames=expected_frames,
         expected_width=expected_width,
         expected_height=expected_height,
+        gop=gop,
         lossless=use_lossless,
         cache_dir=target_dir,
     )
@@ -682,6 +672,67 @@ def build_seek_proxy(
     if os.name == "nt":
         popen_extra["creationflags"] = 0x08000000
 
+    max_allowed_gop = _effective_max_allowed_gop(gop)
+
+    def _drain_stderr(stream, chunks: list[str]) -> None:
+        remaining = _MAX_STDERR_BYTES
+        try:
+            if stream is None:
+                return
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                if remaining > 0:
+                    chunks.append(chunk[:remaining])
+                    remaining -= len(chunk)
+        except (OSError, ValueError, AttributeError):
+            logger.debug(
+                "Stopped draining seek-proxy ffmpeg stderr stream",
+                exc_info=True,
+            )
+
+    def _read_stdout_progress(stream, state: dict[str, float]) -> None:
+        if stream is None:
+            return
+        last_reported = -1
+        last_emit_ts = 0.0
+        try:
+            for raw_line in stream:
+                state["last_ts"] = time.perf_counter()
+                line = raw_line.strip()
+                if not line.startswith("frame="):
+                    continue
+                try:
+                    cur_frame = int(line.split("=", 1)[1].strip())
+                except ValueError:
+                    continue
+                if (
+                    progress_callback is not None
+                    and cur_frame > last_reported
+                    and (time.perf_counter() - last_emit_ts) >= 0.35
+                ):
+                    last_reported = cur_frame
+                    last_emit_ts = time.perf_counter()
+                    try:
+                        progress_callback(cur_frame, int(expected_frames))
+                    except (
+                        RuntimeError,
+                        TypeError,
+                        ValueError,
+                        OSError,
+                        AttributeError,
+                    ):
+                        logger.debug(
+                            "Seek-proxy progress callback failed",
+                            exc_info=True,
+                        )
+        except (OSError, ValueError, AttributeError):
+            logger.debug(
+                "Stopped reading seek-proxy ffmpeg progress stream",
+                exc_info=True,
+            )
+
     last_error = "No working encoder profile found."
     for encoder_name, encoder_args in _proxy_encoder_candidates(
         gop,
@@ -710,6 +761,8 @@ def build_seek_proxy(
             thread_count,
             "-i",
             str(resolved_source),
+            "-map",
+            "0:v:0",
             *encoder_args,
             "-an",
             "-sn",
@@ -723,6 +776,7 @@ def build_seek_proxy(
         proc: Optional[subprocess.Popen[str]] = None
         cancelled = False
         stalled = False
+        published = False
         stall_timeout = (
             _HW_ENCODER_STALL_TIMEOUT_SEC
             if encoder_name in _HARDWARE_ENCODERS
@@ -742,60 +796,16 @@ def build_seek_proxy(
             stderr_chunks: list[str] = []
             activity_state = {"last_ts": time.perf_counter()}
 
-            def _drain_stderr(stream) -> None:
-                remaining = _MAX_STDERR_BYTES
-                try:
-                    if stream is None:
-                        return
-                    while True:
-                        chunk = stream.read(4096)
-                        if not chunk:
-                            break
-                        if remaining > 0:
-                            stderr_chunks.append(chunk[:remaining])
-                            remaining -= len(chunk)
-                except Exception:
-                    pass
-
             stderr_thread = threading.Thread(
                 target=_drain_stderr,
-                args=(proc.stderr,),
+                args=(proc.stderr, stderr_chunks),
                 daemon=True,
             )
             stderr_thread.start()
 
-            def _read_stdout_progress(stream) -> None:
-                if stream is None:
-                    return
-                last_reported = -1
-                last_emit_ts = 0.0
-                try:
-                    for raw_line in stream:
-                        activity_state["last_ts"] = time.perf_counter()
-                        line = raw_line.strip()
-                        if not line.startswith("frame="):
-                            continue
-                        try:
-                            cur_frame = int(line.split("=", 1)[1].strip())
-                        except ValueError:
-                            continue
-                        if (
-                            progress_callback is not None
-                            and cur_frame > last_reported
-                            and (time.perf_counter() - last_emit_ts) >= 0.35
-                        ):
-                            last_reported = cur_frame
-                            last_emit_ts = time.perf_counter()
-                            try:
-                                progress_callback(cur_frame, int(expected_frames))
-                            except Exception:
-                                pass
-                except Exception:
-                    pass
-
             stdout_thread = threading.Thread(
                 target=_read_stdout_progress,
-                args=(proc.stdout,),
+                args=(proc.stdout, activity_state),
                 daemon=True,
             )
             stdout_thread.start()
@@ -852,6 +862,7 @@ def build_seek_proxy(
                 expected_frames=expected_frames,
                 expected_width=expected_width,
                 expected_height=expected_height,
+                max_allowed_gop=max_allowed_gop,
                 source_path=resolved_source,
             ):
                 last_error = (
@@ -861,6 +872,7 @@ def build_seek_proxy(
                 continue
 
             os.replace(tmp_path, target_path)
+            published = True
             _prune_seek_proxy_cache(target_dir, keep_paths={target_path})
             return SeekProxyBuildResult(
                 proxy_path=target_path,
@@ -870,19 +882,25 @@ def build_seek_proxy(
             )
         except OSError as exc:
             last_error = f"{encoder_name} launch failed: {exc}"
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
             continue
         finally:
             if proc is not None:
+                if proc.poll() is None:
+                    _terminate_process_safely(proc)
                 for stream in (proc.stdout, proc.stderr):
                     if stream is not None:
                         try:
                             stream.close()
-                        except Exception:
-                            pass
+                        except (OSError, ValueError):
+                            logger.debug(
+                                "Failed closing seek-proxy ffmpeg pipe stream",
+                                exc_info=True,
+                            )
+            if not published:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     logger.debug(
         "Seek-proxy generation skipped for %s: %s", resolved_source.name, last_error

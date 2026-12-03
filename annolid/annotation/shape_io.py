@@ -33,11 +33,11 @@ CANONICAL_SHAPE_KEYS = frozenset(
 
 def normalize_group_id(value: Any) -> Optional[int]:
     """Normalize a LabelMe ``group_id`` safely (rejecting booleans)."""
-    if value is None or isinstance(value, bool):
+    if value is None or isinstance(value, (bool, np.bool_)):
         return None
-    if isinstance(value, int):
+    if isinstance(value, (int, np.integer)):
         return int(value)
-    if isinstance(value, float):
+    if isinstance(value, (float, np.floating)):
         if np.isfinite(value) and float(value).is_integer():
             return int(value)
         return None
@@ -112,8 +112,35 @@ def serialize_shape(
 
     Never mutates the input ``shape`` instance.
     """
-    if isinstance(shape, dict):
+    if isinstance(shape, Mapping):
         data = dict(shape)
+        if "points" in data and data["points"] is not None:
+            data["points"] = [serialize_point(pt) for pt in data["points"]]
+        if "group_id" in data:
+            data["group_id"] = normalize_group_id(data.get("group_id"))
+        shape_type = str(data.get("shape_type") or "polygon")
+        is_mask_shape = shape_type.lower() == "mask"
+        raw_mask = data.get("mask")
+        if is_mask_shape and raw_mask is not None:
+            encoded_mask = _encode_shape_mask(raw_mask)
+            if encoded_mask is not None:
+                data["mask"] = encoded_mask
+            elif include_null_mask:
+                data["mask"] = None
+            else:
+                data.pop("mask", None)
+        elif raw_mask is not None and not isinstance(raw_mask, str):
+            encoded_mask = _encode_shape_mask(raw_mask)
+            if encoded_mask is not None:
+                data["mask"] = encoded_mask
+            elif include_null_mask:
+                data["mask"] = None
+            else:
+                data.pop("mask", None)
+        elif include_null_mask and "mask" not in data:
+            data["mask"] = None
+        if include_manual_tag:
+            data["description"] = with_manual_description_tag(data.get("description"))
         if sanitize_flags:
             return sanitize_labelme_shape_dict(data)
         return data

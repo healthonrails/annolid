@@ -1,4 +1,5 @@
 import argparse
+import codecs
 import csv
 import io
 import math
@@ -14,6 +15,10 @@ from typing import Mapping
 
 import cv2
 
+from annolid.core.media.ffmpeg import (
+    resolve_ffmpeg_binary,
+    terminate_process_safely,
+)
 from annolid.core.media.video import get_video_fps
 from annolid.utils.atomic_io import atomic_write_text
 from annolid.utils.logger import logger
@@ -39,11 +44,7 @@ class _EncoderProfile:
 
 
 def _resolve_ffmpeg_binary() -> str:
-    binary = str(os.environ.get("FFMPEG_BINARY", "ffmpeg") or "ffmpeg").strip()
-    if binary == "ffmpeg-imageio":
-        # imageio helper binaries can be feature-limited; prefer system ffmpeg.
-        return "ffmpeg"
-    return binary
+    return resolve_ffmpeg_binary() or "ffmpeg"
 
 
 def _resolve_encoder_gop_size(fps_value: float | None = None) -> int:
@@ -814,12 +815,7 @@ def compress_and_rescale_video(
                     try:
                         while True:
                             if _is_cancelled():
-                                proc.terminate()
-                                try:
-                                    proc.wait(timeout=2)
-                                except subprocess.TimeoutExpired:
-                                    proc.kill()
-                                    proc.wait(timeout=2)
+                                terminate_process_safely(proc, timeout=2.0)
                                 raise RuntimeError("Processing cancelled by user.")
                             try:
                                 stream_name, line = event_queue.get(
@@ -877,39 +873,133 @@ def compress_and_rescale_video(
                 streams = [
                     stream for stream in (stdout_stream, stderr_stream) if stream
                 ]
+                nonblocking_fds: dict[int, int] = {}
+                decoders: dict[int, codecs.IncrementalDecoder] = {}
+                partial_lines: dict[int, str] = {}
+                for stream in streams:
+                    sid = id(stream)
+                    if sid in nonblocking_fds:
+                        continue
+                    try:
+                        fd = stream.fileno()
+                        if (
+                            isinstance(fd, int)
+                            and fd >= 0
+                            and hasattr(os, "set_blocking")
+                        ):
+                            os.set_blocking(fd, False)
+                            nonblocking_fds[sid] = fd
+                            decoders[sid] = codecs.getincrementaldecoder("utf-8")(
+                                errors="replace"
+                            )
+                            partial_lines[sid] = ""
+                    except (
+                        AttributeError,
+                        OSError,
+                        TypeError,
+                        ValueError,
+                        io.UnsupportedOperation,
+                    ):
+                        pass
+
+                def _emit_stream_line(stream, line: str) -> None:
+                    nonlocal last_reported_ms
+                    if stream is stdout_stream:
+                        stdout_lines.append(line)
+                        last_reported_ms = _report_streaming_ms(
+                            tracker.feed_line(line), last_reported_ms
+                        )
+                    else:
+                        stderr_lines.append(line)
+
+                def _drain_nonblocking_stream(stream) -> bool:
+                    """Drain available bytes without blocking; return True on EOF."""
+                    sid = id(stream)
+                    fd = nonblocking_fds[sid]
+                    decoder = decoders[sid]
+                    eof = False
+                    while True:
+                        try:
+                            chunk = os.read(fd, 4096)
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            eof = True
+                            break
+                        if not chunk:
+                            eof = True
+                            break
+                        text = decoder.decode(chunk, final=False).replace("\r\n", "\n")
+                        buf = partial_lines[sid] + text
+                        while "\n" in buf:
+                            line, buf = buf.split("\n", 1)
+                            _emit_stream_line(stream, line + "\n")
+                        partial_lines[sid] = buf
+                    if eof:
+                        tail = decoder.decode(b"", final=True).replace("\r\n", "\n")
+                        rem = partial_lines[sid] + tail
+                        partial_lines[sid] = ""
+                        if rem:
+                            for line in rem.splitlines(keepends=True):
+                                _emit_stream_line(stream, line)
+                    return eof
+
                 while True:
                     if _is_cancelled():
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait(timeout=2)
+                        terminate_process_safely(proc, timeout=2.0)
                         raise RuntimeError("Processing cancelled by user.")
-                    ready, _, _ = select.select(
-                        streams, [], [], _ffmpeg_cancel_poll_interval()
-                    )
-                    for stream in ready:
-                        line = stream.readline()
-                        if not line:
-                            continue
-                        if stream is stdout_stream:
-                            stdout_lines.append(line)
-                            last_reported_ms = _report_streaming_ms(
-                                tracker.feed_line(line), last_reported_ms
-                            )
-                        else:
-                            stderr_lines.append(line)
+                    if streams:
+                        ready, _, _ = select.select(
+                            streams, [], [], _ffmpeg_cancel_poll_interval()
+                        )
+                        for stream in ready:
+                            sid = id(stream)
+                            if sid in nonblocking_fds:
+                                if _drain_nonblocking_stream(stream):
+                                    streams = [s for s in streams if s is not stream]
+                            else:
+                                line = stream.readline()
+                                if not line:
+                                    streams = [s for s in streams if s is not stream]
+                                    continue
+                                _emit_stream_line(stream, line)
+                    else:
+                        try:
+                            proc.wait(timeout=_ffmpeg_cancel_poll_interval())
+                        except subprocess.TimeoutExpired:
+                            pass
                     returncode = proc.poll()
                     if returncode is not None:
-                        stdout_rest, stderr_rest = proc.communicate()
-                        for tail_line in (stdout_rest or "").splitlines(keepends=True):
-                            last_reported_ms = _report_streaming_ms(
-                                tracker.feed_line(tail_line), last_reported_ms
-                            )
-                        _report_streaming_ms(tracker.flush(), last_reported_ms)
-                        stdout = "".join(stdout_lines) + (stdout_rest or "")
-                        stderr = "".join(stderr_lines) + (stderr_rest or "")
+                        if nonblocking_fds:
+                            for stream in list(streams):
+                                if id(stream) in nonblocking_fds:
+                                    _drain_nonblocking_stream(stream)
+                            for stream in (stdout_stream, stderr_stream):
+                                if stream is None:
+                                    continue
+                                sid = id(stream)
+                                if sid in partial_lines:
+                                    rem = partial_lines[sid] + decoders[sid].decode(
+                                        b"", final=True
+                                    ).replace("\r\n", "\n")
+                                    partial_lines[sid] = ""
+                                    if rem:
+                                        for tail_line in rem.splitlines(keepends=True):
+                                            _emit_stream_line(stream, tail_line)
+                            _report_streaming_ms(tracker.flush(), last_reported_ms)
+                            stdout = "".join(stdout_lines)
+                            stderr = "".join(stderr_lines)
+                        else:
+                            stdout_rest, stderr_rest = proc.communicate()
+                            for tail_line in (stdout_rest or "").splitlines(
+                                keepends=True
+                            ):
+                                last_reported_ms = _report_streaming_ms(
+                                    tracker.feed_line(tail_line), last_reported_ms
+                                )
+                            _report_streaming_ms(tracker.flush(), last_reported_ms)
+                            stdout = "".join(stdout_lines) + (stdout_rest or "")
+                            stderr = "".join(stderr_lines) + (stderr_rest or "")
                         if returncode != 0:
                             raise subprocess.CalledProcessError(
                                 returncode=returncode,
@@ -922,8 +1012,16 @@ def compress_and_rescale_video(
                         )
             finally:
                 if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=2)
+                    terminate_process_safely(proc, timeout=2.0)
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None and hasattr(stream, "close"):
+                        try:
+                            stream.close()
+                        except (OSError, ValueError):
+                            logger.debug(
+                                "Failed to close ffmpeg subprocess pipe during cleanup",
+                                exc_info=True,
+                            )
 
         def _execute_attempt(
             cmd_prefix: list[str],

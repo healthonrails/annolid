@@ -109,7 +109,7 @@ def read_pose_dataset(
     prefer_user_instances: bool = True,
     include_predicted: bool = True,
     include_occluded: bool = True,
-    recursive: bool = False,
+    recursive: Optional[bool] = None,
     shape_mode: str = "auto",
 ) -> PoseDataset:
     """Load any supported pose/tracking source into a canonical ``PoseDataset``."""
@@ -126,11 +126,12 @@ def read_pose_dataset(
         )
 
     if fmt == "deeplabcut_training":
+        dlc_recursive = True if recursive is None else bool(recursive)
         return read_dlc_training_project(
             src_path,
             config_path=config_path,
             default_instance=default_instance,
-            recursive=recursive or True,
+            recursive=dlc_recursive,
         )
     if fmt in ("deeplabcut_csv", "deeplabcut_h5"):
         return read_dlc_analysis(
@@ -155,7 +156,7 @@ def read_pose_dataset(
         return read_pose_from_labelme_dir(
             src_path,
             pose_schema=pose_schema,
-            recursive=recursive,
+            recursive=bool(recursive),
             shape_mode=resolved_shape_mode,
             default_instance=default_instance,
         )
@@ -501,7 +502,7 @@ def export_pose_dataset(
     copy_images: bool = True,
     embed_images: bool = False,
     write_config_yaml: bool = True,
-    recursive: bool = False,
+    recursive: Optional[bool] = None,
     shape_mode: str = "auto",
     fill_missing_frames: bool = False,
     total_frames: Optional[int] = None,

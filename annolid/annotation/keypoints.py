@@ -369,21 +369,35 @@ def save_labels(
         store (AnnotationStore, optional):
         Optional pre-resolved AnnotationStore instance to reuse across calls.
     """
+    frame_path = Path(filename)
+    if imagePath:
+        img_candidate = Path(str(imagePath)).expanduser()
+        resolved_out = frame_path.expanduser().resolve()
+        resolved_img = (
+            img_candidate.resolve()
+            if img_candidate.is_absolute()
+            else (frame_path.parent / img_candidate).expanduser().resolve()
+        )
+        if resolved_out == resolved_img or (
+            not img_candidate.is_absolute() and resolved_out == img_candidate.resolve()
+        ):
+            raise ValueError(
+                f"Refusing to overwrite image file with label JSON: {frame_path}"
+            )
     # Check if a PNG file exists with the same name
-    png_filename = os.path.splitext(filename)[0] + ".png"
-    json_filename = png_filename.replace(".png", ".json")
+    png_path = frame_path.with_suffix(".png")
+    json_path = frame_path.with_suffix(".json")
     # If the frame has been manually labeled (PNG + JSON exist), avoid modifying
     # the on-disk JSON payload. Still allow writing to the annotation store
     # when persist_json=False (e.g. model predictions) so we can export results
     # without overwriting manual labels.
-    if os.path.exists(png_filename) and os.path.exists(json_filename) and persist_json:
+    if png_path.exists() and json_path.exists() and persist_json:
         logger.info(
             """A corresponding PNG file was found.
             We assume the frame has been manually labeled.
             No changes are needed for the JSON file."""
         )
         return
-    frame_path = Path(filename)
     frame_number = AnnotationStore.frame_number_from_path(frame_path)
 
     shapes = [format_shape(shape) for shape in label_list]
@@ -391,10 +405,10 @@ def save_labels(
     # Fallback for files that do not follow frame-based naming.
     if frame_number is None:
         lf = LabelFile()
-        existing_json = load_existing_json(filename) or {}
-        existing_shapes = existing_json.get("shapes", [])
+        existing_json = (load_existing_json(filename) or {}) if merge_existing else {}
+        existing_shapes = existing_json.get("shapes", []) if merge_existing else []
         if flags is None:
-            flags = existing_json.get("flags", {})
+            flags = existing_json.get("flags", {}) if merge_existing else {}
         safe_flags, flags_meta = sanitize_labelme_flags_with_meta(flags)
         if flags_meta:
             if otherData is None:
@@ -402,7 +416,8 @@ def save_labels(
             otherData = dict(otherData)
             otherData.setdefault("annolid_flags_meta", flags_meta)
         flags = safe_flags
-        shapes = merge_shapes(shapes, existing_shapes)
+        if merge_existing and existing_shapes:
+            shapes = merge_shapes(shapes, existing_shapes)
         shapes = [sanitize_labelme_shape_dict(s) for s in shapes]
 
         if imageData is None and save_image_to_json:
@@ -602,8 +617,16 @@ def to_labelme(img_folder, anno_file, multiple_animals=True):
                     if np.isfinite(x) and np.isfinite(y):
                         s.addPoint((x, y))
                         label_list.append(s)
+            output_path = str(Path(img_path).with_suffix(".json"))
+            if (
+                Path(output_path).expanduser().resolve()
+                == Path(img_path).expanduser().resolve()
+            ):
+                raise ValueError(
+                    f"Refusing to overwrite image file with label JSON: {img_path}"
+                )
             save_labels(
-                str(Path(img_path).with_suffix(".json")),
+                output_path,
                 img_path,
                 label_list,
                 image_height,
@@ -637,8 +660,16 @@ def to_labelme(img_folder, anno_file, multiple_animals=True):
                 if np.isfinite(x) and np.isfinite(y):
                     s.addPoint((x, y))
                     label_list.append(s)
+            output_path = str(Path(img_path).with_suffix(".json"))
+            if (
+                Path(output_path).expanduser().resolve()
+                == Path(img_path).expanduser().resolve()
+            ):
+                raise ValueError(
+                    f"Refusing to overwrite image file with label JSON: {img_path}"
+                )
             save_labels(
-                img_path.replace(".png", ".json"),
+                output_path,
                 img_path,
                 label_list,
                 image_height,

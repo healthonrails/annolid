@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
+import sys
 
 import numpy as np
 
@@ -12,9 +14,19 @@ from .base import (
 )
 from .common import array_to_qimage, is_large_tiff_path
 
+logger = logging.getLogger(__name__)
+
 
 class OpenSlideBackend(LargeImageBackend):
     name = "openslide"
+    DEFAULT_CAPABILITIES = LargeImageBackendCapabilities(
+        supports_pages=False,
+        supports_pyramids=True,
+        supports_region_reads=True,
+        supports_label_stack=False,
+        supports_metadata_axes=False,
+        supports_cache_optimization=False,
+    )
 
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path) if path is not None else None
@@ -99,10 +111,13 @@ class OpenSlideBackend(LargeImageBackend):
         slide = self._opened_slide()
         lvl = int(level)
         lvl_w, lvl_h = self.get_level_shape(lvl)
-        x0 = max(0, int(x))
-        y0 = max(0, int(y))
-        width = max(0, min(int(w), lvl_w - x0))
-        height = max(0, min(int(h), lvl_h - y0))
+        x_int, y_int, w_int, h_int = int(x), int(y), int(w), int(h)
+        x0 = max(0, x_int)
+        y0 = max(0, y_int)
+        x1 = min(lvl_w, x_int + w_int)
+        y1 = min(lvl_h, y_int + h_int)
+        width = max(0, x1 - x0)
+        height = max(0, y1 - y0)
         if width <= 0 or height <= 0:
             return np.zeros((0, 0, 4), dtype=np.uint8)
         loc_x, loc_y = self._level_to_level0_origin(slide, x0, y0, lvl)
@@ -136,13 +151,31 @@ class OpenSlideBackend(LargeImageBackend):
         if slide is not None:
             close_fn = getattr(slide, "close", None)
             if callable(close_fn):
+                close_errors: tuple[type[BaseException], ...] = (
+                    OSError,
+                    RuntimeError,
+                    AttributeError,
+                    ValueError,
+                )
+                openslide_mod = sys.modules.get("openslide")
+                openslide_err = getattr(openslide_mod, "OpenSlideError", None)
+                if isinstance(openslide_err, type) and issubclass(
+                    openslide_err, Exception
+                ):
+                    close_errors = (*close_errors, openslide_err)
                 try:
                     close_fn()
-                except Exception:
-                    pass
+                except close_errors:
+                    logger.debug(
+                        "Failed to close OpenSlide handle cleanly for %s",
+                        self.path,
+                        exc_info=True,
+                    )
 
     def capabilities(self) -> LargeImageBackendCapabilities:
-        slide = self._opened_slide() if self.path is not None else None
+        if self.path is None and self._slide is None:
+            return self.default_capabilities()
+        slide = self._opened_slide()
         levels = int(getattr(slide, "level_count", 1) or 1) if slide is not None else 1
         return LargeImageBackendCapabilities(
             supports_pages=False,

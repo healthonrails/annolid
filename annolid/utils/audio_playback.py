@@ -149,6 +149,24 @@ def _prepare_audio_array(samples) -> Optional[np.ndarray]:
     return arr
 
 
+def _audio_stream_errors() -> tuple[type[BaseException], ...]:
+    base_errors: tuple[type[BaseException], ...] = (
+        OSError,
+        RuntimeError,
+        AttributeError,
+        ValueError,
+        TypeError,
+    )
+    portaudio_err = getattr(sd, "PortAudioError", None) if sd is not None else None
+    if (
+        isinstance(portaudio_err, type)
+        and issubclass(portaudio_err, BaseException)
+        and portaudio_err not in (Exception, BaseException)
+    ):
+        return (portaudio_err, *base_errors)
+    return base_errors
+
+
 def _close_active_stream_locked() -> None:
     global _ACTIVE_STREAM
     stream = _ACTIVE_STREAM
@@ -157,14 +175,21 @@ def _close_active_stream_locked() -> None:
         _STREAM_STATE["active"] = False
         _STREAM_STATE["has_callback"] = False
     if stream is not None:
+        stream_errors = _audio_stream_errors()
         try:
             stream.stop()
-        except Exception:
-            pass
+        except stream_errors:
+            logger.debug(
+                "Failed to stop active audio stream during cleanup",
+                exc_info=True,
+            )
         try:
             stream.close()
-        except Exception:
-            pass
+        except stream_errors:
+            logger.debug(
+                "Failed to close active audio stream during cleanup",
+                exc_info=True,
+            )
 
 
 def current_playback_generation() -> int:
@@ -403,5 +428,8 @@ def stop_audio_playback() -> None:
         return
     try:
         sd.stop()
-    except Exception:  # pragma: no cover
-        pass
+    except _audio_stream_errors():  # pragma: no cover
+        logger.debug(
+            "Failed to stop sounddevice playback",
+            exc_info=True,
+        )

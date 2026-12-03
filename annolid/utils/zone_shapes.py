@@ -1,6 +1,17 @@
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping
+
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_ZONE_TOKEN_RE = re.compile(r"(?:^|[^a-z])zones?(?:$|[^a-z])")
+
+
+def _has_zone_token(text: str) -> bool:
+    if not text:
+        return False
+    split_camel = _CAMEL_BOUNDARY_RE.sub(" ", text).lower()
+    return bool(_ZONE_TOKEN_RE.search(split_camel))
 
 
 def is_zone_shape_payload(shape: Mapping[str, Any] | None) -> bool:
@@ -39,6 +50,6 @@ def is_zone_shape_payload(shape: Mapping[str, Any] | None) -> bool:
     if isinstance(zone_label, str) and zone_label.strip():
         return True
 
-    label_text = str(shape.get("label") or "").strip().lower()
-    description_text = str(shape.get("description") or "").strip().lower()
-    return ("zone" in label_text) or ("zone" in description_text)
+    label_text = str(shape.get("label") or "").strip()
+    description_text = str(shape.get("description") or "").strip()
+    return _has_zone_token(label_text) or _has_zone_token(description_text)

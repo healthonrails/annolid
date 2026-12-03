@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import ast
 import csv
+import io
 import json
+import math
 from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,6 +24,7 @@ from typing import (
 from annolid.core.types.frame import FrameRef
 from annolid.core.types.geometry import BBoxGeometry, RLEGeometry
 from annolid.core.types.tracking import Track, TrackObservation
+from annolid.utils.atomic_io import atomic_write_text
 
 TRACKING_CSV_HEADER: Tuple[str, ...] = (
     "frame_number",
@@ -103,49 +106,65 @@ def tracks_to_labelme_csv(
 ) -> None:
     """Write Tracks to Annolid's legacy Labelme tracking CSV format."""
 
-    with _open_text(path_or_file, "w") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(TRACKING_CSV_HEADER))
-        writer.writeheader()
-
-        rows: List[Dict[str, object]] = []
-        for track in tracks:
-            tracking_id_int = _tracking_id_for_track(track)
-            for obs in track.observations:
-                if obs.geometry.type != "bbox":
-                    raise ValueError(
-                        "Legacy tracking CSV writer requires bbox geometry."
-                    )
-                x1, y1, x2, y2 = obs.geometry.xyxy
-                cx = (x1 + x2) / 2.0
-                cy = (y1 + y2) / 2.0
-                segmentation_value = _serialize_optional_rle(obs.mask)
-                rows.append(
-                    {
-                        "frame_number": int(obs.frame.frame_index),
-                        "x1": float(x1),
-                        "y1": float(y1),
-                        "x2": float(x2),
-                        "y2": float(y2),
-                        "cx": float(cx),
-                        "cy": float(cy),
-                        "instance_name": obs.label or track.label,
-                        "class_score": float(obs.score)
-                        if obs.score is not None
-                        else 1.0,
-                        "segmentation": segmentation_value,
-                        "tracking_id": int(tracking_id_int),
-                    }
+    # Build and validate all rows before opening/replacing the destination so
+    # validation errors never truncate an existing file.
+    rows: List[Dict[str, object]] = []
+    for track in tracks:
+        tracking_id_int = _tracking_id_for_track(track)
+        for obs in track.observations:
+            if obs.geometry.type != "bbox":
+                raise ValueError("Legacy tracking CSV writer requires bbox geometry.")
+            x1, y1, x2, y2 = (float(v) for v in obs.geometry.xyxy)
+            if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+                raise ValueError(
+                    "Tracking CSV bbox coordinates must be finite numbers."
                 )
+            cx = (x1 + x2) / 2.0
+            cy = (y1 + y2) / 2.0
+            score = float(obs.score) if obs.score is not None else 1.0
+            if not math.isfinite(score):
+                raise ValueError("Tracking CSV class_score must be a finite number.")
+            segmentation_value = _serialize_optional_rle(obs.mask)
+            rows.append(
+                {
+                    "frame_number": int(obs.frame.frame_index),
+                    "x1": x1,
+                    "y1": y1,
+                    "x2": x2,
+                    "y2": y2,
+                    "cx": float(cx),
+                    "cy": float(cy),
+                    "instance_name": obs.label or track.label,
+                    "class_score": score,
+                    "segmentation": segmentation_value,
+                    "tracking_id": int(tracking_id_int),
+                }
+            )
 
-        for row in sorted(
-            rows,
-            key=lambda r: (
-                int(r["frame_number"]),
-                str(r["tracking_id"]),
-                str(r["instance_name"]),
-            ),
-        ):
+    sorted_rows = sorted(
+        rows,
+        key=lambda r: (
+            int(r["frame_number"]),
+            str(r["tracking_id"]),
+            str(r["instance_name"]),
+        ),
+    )
+
+    if isinstance(path_or_file, (str, Path)):
+        buf = io.StringIO()
+        writer = csv.DictWriter(
+            buf, fieldnames=list(TRACKING_CSV_HEADER), lineterminator="\n"
+        )
+        writer.writeheader()
+        for row in sorted_rows:
             writer.writerow(row)
+        atomic_write_text(path_or_file, buf.getvalue(), encoding="utf-8")
+        return
+
+    writer = csv.DictWriter(path_or_file, fieldnames=list(TRACKING_CSV_HEADER))
+    writer.writeheader()
+    for row in sorted_rows:
+        writer.writerow(row)
 
 
 @contextmanager

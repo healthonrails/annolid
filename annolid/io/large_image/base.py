@@ -3,9 +3,10 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
-from qtpy import QtGui
+if TYPE_CHECKING:
+    from qtpy import QtGui
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,14 @@ class LargeImageBackendCapabilities:
 
 class LargeImageBackend(ABC):
     name: str
+    DEFAULT_CAPABILITIES: LargeImageBackendCapabilities = (
+        LargeImageBackendCapabilities()
+    )
+
+    @classmethod
+    def default_capabilities(cls) -> LargeImageBackendCapabilities:
+        """Return static/class-level capabilities supported by this backend."""
+        return cls.DEFAULT_CAPABILITIES
 
     @abstractmethod
     def can_handle(self, path: Path) -> bool:

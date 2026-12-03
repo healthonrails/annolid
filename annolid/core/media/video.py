@@ -109,17 +109,27 @@ def get_video_fps(
     except Exception as exc:  # noqa: BLE001
         logger.warning("[get_video_fps] ffprobe failed for %s: %s", video_path, exc)
 
+    cap = None
     try:
         cap = cv2.VideoCapture(video_path)
         if cap.isOpened():
             fps = cap.get(cv2.CAP_PROP_FPS)
-            cap.release()
             if fps and fps > 0:
                 return round(float(fps), 2)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "[get_video_fps] OpenCV fallback failed for %s: %s", video_path, exc
         )
+    finally:
+        if cap is not None:
+            try:
+                cap.release()
+            except (cv2.error, OSError, RuntimeError, AttributeError):
+                logger.debug(
+                    "Failed to release OpenCV capture in get_video_fps for %s",
+                    video_path,
+                    exc_info=True,
+                )
 
     return None
 
@@ -995,6 +1005,7 @@ def read_capture_frame_bgr(
     """
     target = int(frame_index)
     used_fast_path = False
+    cursor_mutated = False
     ok = False
     frame_bgr = None
 
@@ -1005,6 +1016,7 @@ def read_capture_frame_bgr(
         ``should_cancel()`` becomes True mid-loop, carrying the current stream
         frame index so the caller preserves decode progress.
         """
+        nonlocal cursor_mutated
         delta = dest - start_pos
         if delta <= 0:
             return True, False
@@ -1021,6 +1033,7 @@ def read_capture_frame_bgr(
                 and should_cancel()
             ):
                 raise FrameLoadCancelled(current_frame=start_pos + grabbed)
+            cursor_mutated = True
             if not cap.grab():
                 return False, False
             grabbed += 1
@@ -1045,8 +1058,17 @@ def read_capture_frame_bgr(
                     last_report_ts = now
                     try:
                         progress_callback(start_pos + grabbed, dest)
-                    except Exception:
-                        pass
+                    except (
+                        RuntimeError,
+                        TypeError,
+                        AttributeError,
+                        ValueError,
+                        OSError,
+                    ):
+                        logger.debug(
+                            "Video grab-skip progress callback failed",
+                            exc_info=True,
+                        )
 
         pos_before_read = _read_cap_pos_frames(cap)
         if pos_before_read is not None and pos_before_read != dest:
@@ -1069,6 +1091,7 @@ def read_capture_frame_bgr(
         cur_next = int(expected_next)
         delta = target - cur_next
         if delta == 0:
+            cursor_mutated = True
             ok, frame_bgr = cap.read()
             used_fast_path = True
         elif not grab_skip_disabled and delta >= 1:
@@ -1081,6 +1104,7 @@ def read_capture_frame_bgr(
                 if drifted:
                     grab_skip_disabled = True
                 elif reached:
+                    cursor_mutated = True
                     ok, frame_bgr = cap.read()
                     used_fast_path = True
 
@@ -1105,7 +1129,10 @@ def read_capture_frame_bgr(
         and (should_cancel is not None or progress_callback is not None)
     ):
         if should_cancel is not None and should_cancel():
-            raise FrameLoadCancelled(current_frame=expected_next)
+            raise FrameLoadCancelled(
+                current_frame=None if cursor_mutated else expected_next
+            )
+        cursor_mutated = True
         cap.set(cv2.CAP_PROP_POS_FRAMES, prev_kf)
         pos_at_kf = _read_cap_pos_frames(cap)
         if pos_at_kf is None or pos_at_kf == prev_kf:
@@ -1113,6 +1140,7 @@ def read_capture_frame_bgr(
             if drifted:
                 grab_skip_disabled = True
             elif reached:
+                cursor_mutated = True
                 ok, frame_bgr = cap.read()
                 if ok and frame_bgr is not None:
                     pos_after_kf_read = _read_cap_pos_frames(cap)
@@ -1134,7 +1162,9 @@ def read_capture_frame_bgr(
 
     if not ok or frame_bgr is None:
         if should_cancel is not None and should_cancel():
-            raise FrameLoadCancelled(current_frame=expected_next)
+            raise FrameLoadCancelled(
+                current_frame=None if cursor_mutated else expected_next
+            )
         cap.set(cv2.CAP_PROP_POS_FRAMES, target)
         ok, frame_bgr = cap.read()
         if not ok or frame_bgr is None:
@@ -1433,8 +1463,11 @@ class CV2Video:
             cap = getattr(self, "cap", None)
             if cap is not None and cap.isOpened():
                 cap.release()
-        except Exception:
-            pass
+        except (cv2.error, OSError, RuntimeError, AttributeError):
+            logger.debug(
+                "Failed to release OpenCV capture during CV2Video teardown",
+                exc_info=True,
+            )
 
     # ------------------------------------------------------------------
     # Backwards-compatible helpers
@@ -1445,7 +1478,7 @@ class CV2Video:
             if self._cache_first_frame:
                 if self._first_frame is None:
                     self._first_frame = self.load_frame(0)
-                return self._first_frame
+                return self._first_frame.copy()
             return self.load_frame(0)
 
     def get_width(self) -> int:

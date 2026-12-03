@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+import logging
 import math
 from pathlib import Path
 from statistics import median
@@ -29,6 +30,8 @@ import numpy as np
 from annolid.annotation.pose_schema import PoseSchema, find_pose_schema_in_dir
 from annolid.core.media.video import CV2Video, read_capture_frame_bgr
 from annolid.utils.atomic_io import atomic_write_json
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from annolid.annotation.pose_interop.model import PoseDataset, PoseFrame
@@ -921,8 +924,12 @@ def discover_labeled_frame_indices(
                 record = store.get_frame(int(fidx))
                 if is_labeled_frame_payload(record, include_negative=include_negative):
                     labeled.add(int(fidx))
-    except Exception:
-        pass
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        logger.debug(
+            "Failed to read NDJSON AnnotationStore in %s",
+            folder,
+            exc_info=True,
+        )
 
     return labeled
 

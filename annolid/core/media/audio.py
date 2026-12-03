@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import math
 import os
 from pathlib import Path
@@ -13,6 +14,8 @@ import warnings
 import wave
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_FFMPEG_AUDIO_TIMEOUT_SEC = 60.0
 DEFAULT_FFPROBE_TIMEOUT_SEC = 5.0
@@ -45,8 +48,8 @@ def _resolve_ffmpeg_binary() -> Optional[str]:
         exe = imageio_ffmpeg.get_ffmpeg_exe()
         if exe and Path(exe).is_file():
             return str(exe)
-    except Exception:
-        pass
+    except (ImportError, OSError, RuntimeError, ValueError, AttributeError):
+        logger.debug("imageio_ffmpeg binary lookup failed", exc_info=True)
 
     try:
         from imageio.plugins.ffmpeg import get_exe  # type: ignore
@@ -54,8 +57,8 @@ def _resolve_ffmpeg_binary() -> Optional[str]:
         exe = get_exe()
         if exe and Path(exe).is_file():
             return str(exe)
-    except Exception:
-        pass
+    except (ImportError, OSError, RuntimeError, ValueError, AttributeError):
+        logger.debug("imageio ffmpeg plugin binary lookup failed", exc_info=True)
 
     return None
 
@@ -95,7 +98,7 @@ def _probe_audio_stream_metadata(
         "-show_entries",
         "stream=sample_rate,channels",
         "-of",
-        "default=nw=1:nk=1",
+        "default=nw=1:nk=0",
         file_path,
     ]
     try:
@@ -113,16 +116,32 @@ def _probe_audio_stream_metadata(
     lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     sr: Optional[int] = None
     ch: Optional[int] = None
-    # ffprobe preserves entry order (sample_rate, channels) or prints integers.
-    for idx, val in enumerate(lines[:2]):
-        try:
-            parsed = int(float(val))
-        except ValueError:
-            continue
-        if idx == 0 and parsed > 0:
-            sr = parsed
-        elif idx == 1 and parsed > 0:
-            ch = parsed
+    positional_vals: List[int] = []
+    for line in lines:
+        if "=" in line:
+            key, raw_val = line.split("=", 1)
+            key_norm = key.strip().lower()
+            try:
+                parsed = int(float(raw_val.strip()))
+            except ValueError:
+                continue
+            if parsed <= 0:
+                continue
+            if key_norm == "sample_rate":
+                sr = parsed
+            elif key_norm == "channels":
+                ch = parsed
+        else:
+            try:
+                parsed = int(float(line))
+            except ValueError:
+                continue
+            if parsed > 0:
+                positional_vals.append(parsed)
+    if sr is None and len(positional_vals) >= 1:
+        sr = positional_vals[0]
+    if ch is None and len(positional_vals) >= 2:
+        ch = positional_vals[1]
     return sr, ch
 
 
@@ -170,6 +189,7 @@ def _load_audio_wav_native(
         return None
 
     try:
+        file_size = path.stat().st_size
         with path.open("rb") as fh:
             header = fh.read(12)
             if len(header) < 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
@@ -184,8 +204,12 @@ def _load_audio_wav_native(
                 if len(chunk_hdr) < 8:
                     break
                 chunk_id, chunk_size = struct.unpack("<4sI", chunk_hdr)
+                remaining = max(0, file_size - fh.tell())
+                if remaining <= 0:
+                    break
+                capped_size = min(int(chunk_size), remaining)
                 if chunk_id == b"fmt ":
-                    fmt_body = fh.read(chunk_size)
+                    fmt_body = fh.read(capped_size)
                     if len(fmt_body) < 16:
                         return None
                     (
@@ -203,10 +227,10 @@ def _load_audio_wav_native(
                         elif subformat == _IEEE_FLOAT_GUID:
                             audio_format = 3
                 elif chunk_id == b"data":
-                    data_bytes = fh.read(chunk_size)
+                    data_bytes = fh.read(capped_size)
                 else:
-                    fh.seek(chunk_size, os.SEEK_CUR)
-                if chunk_size % 2 == 1:
+                    fh.seek(capped_size, os.SEEK_CUR)
+                if chunk_size % 2 == 1 and fh.tell() < file_size:
                     fh.seek(1, os.SEEK_CUR)
     except OSError:
         return None
@@ -265,7 +289,10 @@ def _load_audio_wav_native(
 
     if channels > 1:
         samples = samples.reshape(-1, channels)
-    return _to_mono_float32(samples), int(sample_rate), int(channels)
+        mono = _to_mono_float32(samples, channels=channels, channel_axis=1)
+    else:
+        mono = _to_mono_float32(samples, channels=1)
+    return mono, int(sample_rate), int(channels)
 
 
 def write_audio_file_atomic(
@@ -283,6 +310,13 @@ def write_audio_file_atomic(
     target.parent.mkdir(parents=True, exist_ok=True)
     suffix = target.suffix.lower() or ".wav"
 
+    existing_mode: Optional[int] = None
+    try:
+        if target.exists():
+            existing_mode = target.stat().st_mode & 0o777
+    except OSError:
+        existing_mode = None
+
     fd, tmp_name = tempfile.mkstemp(
         dir=str(target.parent), prefix=f".{target.stem}_", suffix=suffix
     )
@@ -299,13 +333,31 @@ def write_audio_file_atomic(
 
         if sf is not None:
             sf.write(tmp_name, arr, sr)
+            try:
+                with open(tmp_name, "rb+") as sync_fh:
+                    os.fsync(sync_fh.fileno())
+            except OSError:
+                pass
         else:
             pcm16 = np.clip(np.round(arr * 32767.0), -32768, 32767).astype("<i2")
-            with wave.open(tmp_name, "wb") as wf:
-                wf.setnchannels(channels)
-                wf.setsampwidth(2)
-                wf.setframerate(sr)
-                wf.writeframes(pcm16.tobytes())
+            with open(tmp_name, "wb") as fh:
+                with wave.open(fh, "wb") as wf:
+                    wf.setnchannels(channels)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    wf.writeframes(pcm16.tobytes())
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+
+        if existing_mode is not None:
+            try:
+                os.chmod(tmp_name, existing_mode)
+            except OSError:
+                pass
+
         os.replace(tmp_name, str(target))
     except Exception:
         try:
@@ -315,14 +367,30 @@ def write_audio_file_atomic(
         raise
 
 
-def _to_mono_float32(samples: np.ndarray) -> np.ndarray:
+def _to_mono_float32(
+    samples: np.ndarray,
+    *,
+    channels: Optional[int] = None,
+    channel_axis: Optional[int] = None,
+) -> np.ndarray:
     """Convert 1D or 2D multi-channel audio arrays into 1D float32 mono."""
     arr = np.asarray(samples, dtype=np.float32)
     if arr.size == 0:
         return np.empty(0, dtype=np.float32)
     if arr.ndim == 2:
-        # Handle both (N, channels) and librosa-style (channels, N).
-        if arr.shape[0] <= 8 and arr.shape[1] > arr.shape[0]:
+        if channel_axis is not None:
+            axis = int(channel_axis)
+            arr = np.mean(arr, axis=axis, dtype=np.float32)
+        elif channels is not None and int(channels) > 0:
+            ch = int(channels)
+            if arr.shape[1] == ch and arr.shape[0] != ch:
+                arr = np.mean(arr, axis=1, dtype=np.float32)
+            elif arr.shape[0] == ch and arr.shape[1] != ch:
+                arr = np.mean(arr, axis=0, dtype=np.float32)
+            else:
+                arr = np.mean(arr, axis=1, dtype=np.float32)
+        elif arr.shape[0] <= 8 and arr.shape[1] > arr.shape[0]:
+            # Fallback heuristic for unknown 2D layout: (channels, N) vs (N, channels).
             arr = np.mean(arr, axis=0, dtype=np.float32)
         else:
             arr = np.mean(arr, axis=1, dtype=np.float32)
@@ -333,8 +401,83 @@ def _to_mono_float32(samples: np.ndarray) -> np.ndarray:
     return arr
 
 
-def _resample_linear_float32(raw_seg: np.ndarray, n_out: int) -> np.ndarray:
-    """Chunked float32 linear resampling avoiding huge float64 scratch arrays."""
+def _lowpass_antialias_float32(
+    samples: np.ndarray,
+    *,
+    cutoff_norm: float,
+    transition_norm: Optional[float] = None,
+) -> np.ndarray:
+    """Zero-phase raised-cosine FFT low-pass anti-aliasing filter (cutoff in cycles/sample)."""
+    y = np.asarray(samples, dtype=np.float32)
+    n = int(y.shape[0])
+    hi = float(cutoff_norm)
+    if n < 16 or hi <= 0.0 or hi >= 0.495:
+        return y
+
+    tw = (
+        float(transition_norm)
+        if transition_norm is not None and float(transition_norm) > 0.0
+        else max(1e-4, min(0.5 - hi, 0.1 * hi))
+    )
+    hi_stop = min(0.5, hi + tw)
+
+    def _build_lp_mask(freqs: np.ndarray) -> np.ndarray:
+        mask = np.ones(freqs.shape[0], dtype=np.float32)
+        mask[freqs >= hi_stop] = 0.0
+        trans = (freqs > hi) & (freqs < hi_stop)
+        if np.any(trans):
+            x = (freqs[trans] - hi) / max(hi_stop - hi, 1e-12)
+            mask[trans] = (0.5 + 0.5 * np.cos(math.pi * x)).astype(np.float32)
+        return mask
+
+    chunk_limit = 524_288
+    if n <= chunk_limit:
+        pad = min(n - 1, max(64, min(4096, n // 4)))
+        y_pad = np.pad(y, (pad, pad), mode="reflect")
+        nfft = 1 << (int(y_pad.shape[0]) + pad - 1).bit_length()
+        freqs = np.fft.rfftfreq(nfft, d=1.0)
+        mask = _build_lp_mask(freqs)
+        filtered = np.fft.irfft(np.fft.rfft(y_pad, n=nfft) * mask, n=nfft).astype(
+            np.float32
+        )
+        return filtered[pad : pad + n].copy()
+
+    block = 65_536
+    hop = block // 2
+    nfft = block * 2
+    win = np.hanning(block).astype(np.float32)
+    freqs = np.fft.rfftfreq(nfft, d=1.0)
+    mask = _build_lp_mask(freqs)
+    pad = min(hop, n - 1)
+    y_pad = np.pad(y, (pad, pad), mode="reflect")
+    n_pad = int(y_pad.shape[0])
+    out = np.zeros(n_pad + block, dtype=np.float32)
+    norm = np.zeros(n_pad + block, dtype=np.float32)
+    for start in range(0, n_pad, hop):
+        end = min(n_pad, start + block)
+        seg = np.zeros(block, dtype=np.float32)
+        seg[: end - start] = y_pad[start:end]
+        seg *= win
+        filt = np.fft.irfft(np.fft.rfft(seg, n=nfft) * mask, n=nfft)[:block].astype(
+            np.float32
+        )
+        out[start : start + block] += filt * win
+        norm[start : start + block] += win * win
+    seg_out = out[pad : pad + n]
+    seg_norm = norm[pad : pad + n]
+    valid = seg_norm > 1e-6
+    result = np.zeros(n, dtype=np.float32)
+    result[valid] = seg_out[valid] / seg_norm[valid]
+    return result
+
+
+def _resample_linear_float32(
+    raw_seg: np.ndarray,
+    n_out: int,
+    *,
+    anti_alias: bool = True,
+) -> np.ndarray:
+    """Chunked float32 linear resampling with automatic low-pass anti-aliasing on decimation."""
     n_src = int(raw_seg.shape[0])
     target = max(0, int(n_out))
     if n_src == 0 or target == 0:
@@ -343,6 +486,16 @@ def _resample_linear_float32(raw_seg: np.ndarray, n_out: int) -> np.ndarray:
         return np.full(target, float(raw_seg[0]), dtype=np.float32)
     if target == 1:
         return np.asarray([raw_seg[0]], dtype=np.float32)
+
+    src = np.asarray(raw_seg, dtype=np.float32)
+    if anti_alias and target < n_src and n_src >= 16:
+        ratio = float(target) / float(n_src)
+        if ratio < 0.99:
+            src = _lowpass_antialias_float32(
+                src,
+                cutoff_norm=0.45 * ratio,
+                transition_norm=0.05 * ratio,
+            )
 
     out = np.empty(target, dtype=np.float32)
     scale = float(n_src - 1) / float(target - 1)
@@ -353,7 +506,7 @@ def _resample_linear_float32(raw_seg: np.ndarray, n_out: int) -> np.ndarray:
         idx0 = np.floor(pos).astype(np.intp)
         idx1 = np.minimum(idx0 + 1, max_idx)
         frac = (pos - idx0).astype(np.float32)
-        out[start:end] = raw_seg[idx0] * (np.float32(1.0) - frac) + raw_seg[idx1] * frac
+        out[start:end] = src[idx0] * (np.float32(1.0) - frac) + src[idx1] * frac
     return out
 
 
@@ -405,7 +558,7 @@ def _load_audio_ffmpeg(
     if usable_bytes <= 0:
         raise AudioLoadError("No audio samples were decoded from the file.")
 
-    audio = np.frombuffer(memoryview(out)[:usable_bytes], dtype=np.float32)
+    audio = np.frombuffer(memoryview(out)[:usable_bytes], dtype=np.float32).copy()
     if not np.isfinite(audio).all():
         audio = np.nan_to_num(audio, nan=0.0, posinf=1.0, neginf=-1.0)
     return audio, int(sample_rate)
@@ -473,8 +626,12 @@ class AudioBuffer:
             raw_samples: np.ndarray,
             native_sr: int,
             channels: int,
+            *,
+            channel_axis: Optional[int] = None,
         ) -> "AudioBuffer":
-            mono = _to_mono_float32(raw_samples)
+            mono = _to_mono_float32(
+                raw_samples, channels=channels, channel_axis=channel_axis
+            )
             out_sr = int(native_sr)
             if (
                 sample_rate is not None
@@ -509,18 +666,35 @@ class AudioBuffer:
             except Exception:
                 sf = None  # type: ignore
             if sf is not None:
+                sf_errors: tuple[type[BaseException], ...] = (
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    TypeError,
+                    EOFError,
+                )
+                sf_err_cls = getattr(sf, "SoundFileError", None)
+                if isinstance(sf_err_cls, type) and issubclass(sf_err_cls, Exception):
+                    sf_errors = (*sf_errors, sf_err_cls)
                 try:
                     sf_data, sf_sr = sf.read(
                         file_path, dtype="float32", always_2d=False
                     )
-                    if sf_sr and int(sf_sr) > 0 and np.asarray(sf_data).size > 0:
+                    sf_arr = np.asarray(sf_data)
+                    if sf_sr and int(sf_sr) > 0 and sf_arr.size > 0:
+                        sf_ch = int(sf_arr.shape[1]) if sf_arr.ndim == 2 else 1
                         return _finalize(
-                            np.asarray(sf_data),
+                            sf_arr,
                             int(sf_sr),
-                            _infer_channel_count(sf_data),
+                            sf_ch,
+                            channel_axis=1 if sf_arr.ndim == 2 else None,
                         )
-                except Exception:
-                    pass
+                except sf_errors:
+                    logger.debug(
+                        "soundfile decode failed for %s; trying next backend",
+                        file_path,
+                        exc_info=True,
+                    )
 
             # 3. Librosa fallback (e.g. MP3/M4A if soundfile couldn't open)
             try:
@@ -528,6 +702,31 @@ class AudioBuffer:
             except Exception:
                 librosa = None  # type: ignore
             if librosa is not None:
+                librosa_errors: list[type[BaseException]] = [
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    TypeError,
+                    ImportError,
+                    EOFError,
+                ]
+                for candidate_err in (
+                    getattr(librosa, "LibrosaError", None),
+                    getattr(sf, "SoundFileError", None) if sf is not None else None,
+                ):
+                    if isinstance(candidate_err, type) and issubclass(
+                        candidate_err, Exception
+                    ):
+                        librosa_errors.append(candidate_err)
+                try:
+                    import audioread.exceptions as audioread_exc  # type: ignore
+
+                    for attr_name in ("DecodeError", "NoBackendError"):
+                        err_cls = getattr(audioread_exc, attr_name, None)
+                        if isinstance(err_cls, type) and issubclass(err_cls, Exception):
+                            librosa_errors.append(err_cls)
+                except ImportError:
+                    pass
                 try:
                     with warnings.catch_warnings():
                         warnings.filterwarnings(
@@ -535,22 +734,25 @@ class AudioBuffer:
                             message=r".*librosa\.core\.audio\.__audioread_load.*",
                             category=FutureWarning,
                         )
-                        data, sr = librosa.load(file_path, sr=sample_rate, mono=True)
-                    return cls(
-                        audio_data=_to_mono_float32(np.asarray(data)),
-                        sample_rate=int(sr),
-                        fps=eff_fps,
-                        source_path=str(file_path),
-                        num_channels=1,
-                        native_sample_rate=int(sr),
+                        data, sr = librosa.load(file_path, sr=None, mono=False)
+                    lib_arr = np.asarray(data)
+                    if sr and int(sr) > 0 and lib_arr.size > 0:
+                        lib_ch = int(lib_arr.shape[0]) if lib_arr.ndim == 2 else 1
+                        return _finalize(
+                            lib_arr,
+                            int(sr),
+                            lib_ch,
+                            channel_axis=0 if lib_arr.ndim == 2 else None,
+                        )
+                except tuple(librosa_errors):
+                    logger.debug(
+                        "librosa decode failed for %s; falling back to ffmpeg",
+                        file_path,
+                        exc_info=True,
                     )
-                except Exception:
-                    pass
 
-        probed_sr: Optional[int] = None
-        probed_ch: Optional[int] = None
+        probed_sr, probed_ch = _probe_audio_stream_metadata(file_path)
         if sample_rate is None:
-            probed_sr, probed_ch = _probe_audio_stream_metadata(file_path)
             target_sr = (
                 int(probed_sr)
                 if probed_sr and probed_sr > 0
@@ -637,7 +839,7 @@ class AudioBuffer:
         peak = float(np.max(np.abs(self.audio_data)))
         if peak <= 1e-6:
             return -120.0
-        return 20.0 * math.log10(min(1.0, peak))
+        return 20.0 * math.log10(peak)
 
     def rms_dbfs(self) -> Optional[float]:
         """Compute full-buffer RMS level in dBFS."""
@@ -646,7 +848,7 @@ class AudioBuffer:
         rms = float(np.sqrt(np.mean(np.square(self.audio_data, dtype=np.float64))))
         if rms <= 1e-6:
             return -120.0
-        return 20.0 * math.log10(min(1.0, rms))
+        return 20.0 * math.log10(rms)
 
     def rms_dbfs_at_time(
         self, time_s: float, *, window_s: float = 0.05
@@ -664,7 +866,7 @@ class AudioBuffer:
         rms = float(np.sqrt(np.mean(np.square(seg, dtype=np.float64))))
         if rms <= 1e-6:
             return -120.0
-        return 20.0 * math.log10(min(1.0, rms))
+        return 20.0 * math.log10(rms)
 
 
 @dataclass(frozen=True)

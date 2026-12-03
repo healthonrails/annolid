@@ -9,12 +9,17 @@ from __future__ import annotations
 
 import json
 import shutil
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from pathlib import Path
 from typing import Dict, Iterable, Optional, Tuple
 
 from annolid.annotation.labelme2yolo import Labelme2YOLO
-from annolid.core.behavior.spec import ProjectSchema, load_behavior_spec
+from annolid.annotation.pose_schema import PoseSchema
+from annolid.core.behavior.spec import (
+    DEFAULT_SCHEMA_FILENAME,
+    ProjectSchema,
+    load_behavior_spec,
+)
 from annolid.utils.logger import logger
 
 
@@ -38,18 +43,45 @@ def build_pose_behavior_dataset(
         raise FileNotFoundError(f"Annotation directory not found: {source_dir}")
 
     resolved_schema, schema_location = _resolve_schema(schema_path, source_dir)
+    class_map = _load_class_map(class_map_path) if class_map_path else None
+    pose_schema_file = None
+    if resolved_schema and getattr(resolved_schema, "pose_schema_path", None):
+        cand = Path(str(resolved_schema.pose_schema_path)).expanduser()
+        if not cand.is_absolute() and schema_location is not None:
+            cand = schema_location.parent / cand
+        if cand.exists():
+            pose_schema_file = str(cand)
+
     converter = Labelme2YOLO(
         str(source_dir),
         yolo_dataset_name=dataset_name,
         include_visibility=include_visibility,
-        class_map=_load_class_map(class_map_path) if class_map_path else None,
-        schema_path=str(schema_location) if schema_location else None,
+        pose_schema_path=pose_schema_file,
     )
-    if resolved_schema and converter.project_schema is None:
-        converter.project_schema = resolved_schema
-        if schema_location:
-            # type: ignore[attr-defined]
-            converter._schema_path = schema_location
+    if resolved_schema is not None and converter.pose_schema is None:
+        embedded = getattr(resolved_schema, "pose_schema", None)
+        if isinstance(embedded, dict) and embedded:
+            try:
+                converter.pose_schema = PoseSchema.from_dict(embedded)
+                converter.pose_schema.normalize_prefixed_keypoints()
+                if converter.pose_schema.keypoints:
+                    merged = list(converter.pose_schema.keypoints)
+                    for kp in converter.keypoint_labels_order:
+                        if kp not in merged:
+                            merged.append(kp)
+                    converter.keypoint_labels_order = merged
+                    dims = 3 if converter.include_visibility else 2
+                    converter.kpt_shape = [len(merged), dims]
+            except Exception as exc:
+                logger.warning("Failed to apply embedded pose_schema: %s", exc)
+    if class_map:
+        updated_map = OrderedDict(sorted(class_map.items(), key=lambda item: item[1]))
+        next_id = max(updated_map.values(), default=-1) + 1
+        for label in converter.label_to_id_dict:
+            if label not in updated_map:
+                updated_map[label] = next_id
+                next_id += 1
+        converter.label_to_id_dict = updated_map
 
     logger.info(
         "Starting dataset build for %s (val_size=%.2f, test_size=%.2f)",
@@ -75,6 +107,14 @@ def build_pose_behavior_dataset(
     return summary
 
 
+def _discover_schema_path(source_dir: Path) -> Optional[Path]:
+    for folder in (source_dir, source_dir.parent):
+        candidate = folder / DEFAULT_SCHEMA_FILENAME
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _resolve_schema(
     schema_path: Optional[Path],
     source_dir: Path,
@@ -86,7 +126,7 @@ def _resolve_schema(
         schema, _ = load_behavior_spec(path=schema_path)
         return schema, schema_path
 
-    candidate = Labelme2YOLO._discover_schema_path(source_dir)  # type: ignore[attr-defined]
+    candidate = _discover_schema_path(source_dir)
     if candidate:
         try:
             schema, _ = load_behavior_spec(path=candidate)
@@ -97,8 +137,46 @@ def _resolve_schema(
     return None, None
 
 
-def _load_class_map(class_map_path: Path):
-    return Labelme2YOLO.load_class_map_file(str(class_map_path))
+def _load_class_map(class_map_path: Path) -> Dict[str, int]:
+    path = Path(class_map_path).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"Class map file not found: {path}")
+    text = path.read_text(encoding="utf-8")
+    if path.suffix.lower() in {".yaml", ".yml"}:
+        import yaml  # type: ignore
+
+        payload = yaml.safe_load(text)
+    else:
+        payload = json.loads(text)
+    if isinstance(payload, list):
+        return {
+            str(name).strip(): idx
+            for idx, name in enumerate(payload)
+            if str(name).strip()
+        }
+    if isinstance(payload, dict):
+        names_obj = payload.get("names")
+        if isinstance(names_obj, (dict, list)) and len(payload) <= 3:
+            payload = names_obj
+            if isinstance(payload, list):
+                return {
+                    str(name).strip(): idx
+                    for idx, name in enumerate(payload)
+                    if str(name).strip()
+                }
+        parsed: Dict[str, int] = {}
+        for k, v in payload.items():
+            try:
+                parsed[str(k).strip()] = int(v)
+            except (TypeError, ValueError):
+                try:
+                    parsed[str(v).strip()] = int(k)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"Invalid class map entry ({k!r}: {v!r}) in {path}"
+                    ) from exc
+        return parsed
+    raise ValueError(f"Unsupported class map format in {path}")
 
 
 def _summarize_dataset(

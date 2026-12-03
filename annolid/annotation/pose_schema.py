@@ -1134,6 +1134,8 @@ class PoseSchema:
         return cls.from_dict(data)
 
     def save(self, path: str | Path) -> Path:
+        from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
+
         p = Path(path).expanduser()
         p.parent.mkdir(parents=True, exist_ok=True)
         suffix = p.suffix.lower()
@@ -1144,11 +1146,13 @@ class PoseSchema:
                 raise RuntimeError(
                     "PyYAML is required to save pose schema YAML files."
                 ) from exc
-            p.write_text(
-                yaml.safe_dump(self.to_dict(), sort_keys=False), encoding="utf-8"
+            atomic_write_text(
+                p,
+                yaml.safe_dump(self.to_dict(), sort_keys=False),
+                encoding="utf-8",
             )
             return p
-        p.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+        atomic_write_json(p, self.to_dict(), indent=2)
         return p
 
     def compute_flip_idx(

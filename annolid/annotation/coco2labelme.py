@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from annolid.annotation.pose_schema import PoseSchema, dedup_undirected_pairs
+from annolid.utils.atomic_io import atomic_write_json
 
 
 logger = logging.getLogger(__name__)
@@ -68,8 +69,15 @@ def _segmentation_polygons(segmentation: object) -> List[List[List[float]]]:
                     ]
                     if len(pts) >= 3:
                         out.append(pts)
-        except Exception:
-            pass
+        except (
+            ImportError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            RuntimeError,
+        ):
+            logger.debug("Failed to decode COCO RLE segmentation", exc_info=True)
         return out
     if not isinstance(segmentation, list):
         return out
@@ -369,6 +377,16 @@ def _convert_coco_json(
     shapes_total = 0
     copied_images = 0
 
+    stem_counts: Dict[str, int] = {}
+    if not save_json_with_image:
+        for image in image_list:
+            raw_name = str(image.get("file_name") or "").strip().replace("\\", "/")
+            if not raw_name:
+                continue
+            stem_key = Path(raw_name).stem
+            stem_counts[stem_key] = stem_counts.get(stem_key, 0) + 1
+    used_out_jsons: set[Path] = set()
+
     for image in image_list:
         try:
             image_id = int(image.get("id"))
@@ -402,8 +420,12 @@ def _convert_coco_json(
 
                 with PILImage.open(target_image) as pil:
                     image_width, image_height = pil.size
-            except Exception:
-                pass
+            except (ImportError, OSError, ValueError, RuntimeError):
+                logger.debug(
+                    "Failed to read image dimensions from %s",
+                    target_image,
+                    exc_info=True,
+                )
 
         shapes = _build_shapes_for_image(
             image_id=image_id,
@@ -417,7 +439,26 @@ def _convert_coco_json(
             out_json = target_image.with_suffix(".json")
             image_path = target_image.name
         else:
-            out_json = output_dir / f"{Path(file_name).stem}.json"
+            normalized_rel = Path(file_name.replace("\\", "/"))
+            stem = normalized_rel.stem or f"image_{image_id}"
+            candidate = output_dir / f"{stem}.json"
+            if stem_counts.get(stem, 0) > 1 or candidate in used_out_jsons:
+                parent_parts = [
+                    p
+                    for p in normalized_rel.parent.parts
+                    if p not in ("", ".", "..", "/", "\\")
+                ]
+                prefix = "_".join(parent_parts)
+                base_name = f"{prefix}_{stem}" if prefix else stem
+                candidate = output_dir / f"{base_name}__{image_id}.json"
+                suffix_idx = 2
+                while candidate in used_out_jsons:
+                    candidate = (
+                        output_dir / f"{base_name}__{image_id}_{suffix_idx}.json"
+                    )
+                    suffix_idx += 1
+            out_json = candidate
+            used_out_jsons.add(out_json)
             image_path = str(resolved_image)
 
         labelme_payload = {
@@ -429,7 +470,7 @@ def _convert_coco_json(
             "imageHeight": image_height,
             "imageWidth": image_width,
         }
-        out_json.write_text(json.dumps(labelme_payload, indent=2), encoding="utf-8")
+        atomic_write_json(out_json, labelme_payload, indent=2)
         converted += 1
         shapes_total += len(shapes)
 

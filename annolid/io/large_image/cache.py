@@ -3,11 +3,14 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_LARGE_IMAGE_CACHE_MAX_ENTRIES = 12
 DEFAULT_LARGE_IMAGE_CACHE_MAX_SIZE_BYTES = 20 * 1024 * 1024 * 1024
+DEFAULT_STALE_TMP_MAX_AGE_SECONDS = 3600.0
+MAX_CACHE_STEM_LENGTH = 100
 
 
 def large_image_cache_root() -> Path:
@@ -34,10 +37,49 @@ def optimized_large_image_cache_path(source_path: str | Path) -> Path:
         f"{source}|{stat.st_mtime_ns}|{stat.st_size}".encode("utf-8"),
         usedforsecurity=False,
     ).hexdigest()[:12]
-    safe_stem = "".join(
-        ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in source.stem
+    safe_stem = (
+        "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in source.stem)[
+            :MAX_CACHE_STEM_LENGTH
+        ]
+        or "image"
     )
     return large_image_cache_root() / f"{safe_stem}_{fingerprint}.pyramidal.tif"
+
+
+def sweep_stale_large_image_temp_files(
+    cache_root: str | Path | None = None,
+    *,
+    max_age_seconds: float = DEFAULT_STALE_TMP_MAX_AGE_SECONDS,
+    keep_paths: tuple[str | Path, ...] = (),
+) -> list[Path]:
+    """Remove orphaned ``*.tmp.tif`` files older than ``max_age_seconds``."""
+    root = (
+        Path(cache_root).expanduser()
+        if cache_root is not None
+        else large_image_cache_root()
+    )
+    if not root.exists():
+        return []
+    protected = {str(Path(path).expanduser().resolve()) for path in keep_paths}
+    now = time.time()
+    min_age = max(0.0, float(max_age_seconds))
+    removed: list[Path] = []
+    for path in sorted(root.glob("*.tmp.tif")):
+        try:
+            if not path.is_file():
+                continue
+            resolved = str(path.expanduser().resolve())
+            if resolved in protected:
+                continue
+            if min_age > 0.0:
+                stat = path.stat()
+                if (now - float(stat.st_mtime)) < min_age:
+                    continue
+            path.unlink()
+            removed.append(path)
+        except OSError:
+            continue
+    return removed
 
 
 def resolve_fresh_optimized_large_image_path(source_path: str | Path) -> Path | None:
@@ -89,6 +131,7 @@ def clear_all_large_image_caches() -> int:
             removed += 1
         except OSError:
             continue
+    sweep_stale_large_image_temp_files(max_age_seconds=0.0)
     return removed
 
 
@@ -97,6 +140,7 @@ def prune_large_image_caches(
     max_entries: int = DEFAULT_LARGE_IMAGE_CACHE_MAX_ENTRIES,
     max_size_bytes: int = DEFAULT_LARGE_IMAGE_CACHE_MAX_SIZE_BYTES,
     keep_paths: tuple[str | Path, ...] = (),
+    stale_tmp_age_seconds: float = DEFAULT_STALE_TMP_MAX_AGE_SECONDS,
 ) -> list[Path]:
     entries = list_large_image_cache_entries()
     protected = {str(Path(path).expanduser().resolve()) for path in keep_paths}
@@ -124,6 +168,12 @@ def prune_large_image_caches(
         ]
         total_size -= entry.size_bytes
         removed.append(entry.path)
+    removed.extend(
+        sweep_stale_large_image_temp_files(
+            max_age_seconds=stale_tmp_age_seconds,
+            keep_paths=keep_paths,
+        )
+    )
     return removed
 
 
@@ -169,7 +219,6 @@ def optimize_large_tiff_for_viewing(
     )
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    import os
     import tempfile
 
     image = pyvips.Image.new_from_file(str(source), access="sequential")

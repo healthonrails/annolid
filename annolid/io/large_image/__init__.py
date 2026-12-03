@@ -16,6 +16,7 @@ from .cache import (
     pyvips_optimization_available,
     remove_large_image_cache_file,
     resolve_fresh_optimized_large_image_path,
+    sweep_stale_large_image_temp_files,
 )
 from .common import TIFF_SUFFIXES
 from .openslide_backend import OpenSlideBackend
@@ -64,4 +65,5 @@ __all__ = [
     "probe_tiff_metadata",
     "resolve_fresh_optimized_large_image_path",
     "sniff_large_image",
+    "sweep_stale_large_image_temp_files",
 ]

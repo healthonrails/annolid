@@ -42,8 +42,8 @@ def _extract_physical_pixel_metadata(
                 size_y = float(match_y.group(1))
             if match_unit:
                 unit = match_unit.group(1)
-    except Exception:
-        pass
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        logger.debug("Could not parse OME physical pixel metadata", exc_info=True)
     return size_x, size_y, unit
 
 
@@ -71,6 +71,14 @@ def _normalize_tiff_array_axes(arr: np.ndarray, axes: str = "") -> np.ndarray:
 
 class TiffFileBackend(LargeImageBackend):
     name = "tifffile"
+    DEFAULT_CAPABILITIES = LargeImageBackendCapabilities(
+        supports_pages=True,
+        supports_pyramids=True,
+        supports_region_reads=True,
+        supports_label_stack=True,
+        supports_metadata_axes=True,
+        supports_cache_optimization=True,
+    )
 
     def __init__(
         self,
@@ -126,7 +134,9 @@ class TiffFileBackend(LargeImageBackend):
         return str(getattr(target, "axes", "") or "")
 
     @classmethod
-    def _normalized_shape(cls, series: Any, level: int = 0) -> tuple[int, ...]:
+    def _normalized_shape_and_axes(
+        cls, series: Any, level: int = 0
+    ) -> tuple[tuple[int, ...], str]:
         target = cls._series_level(series, level=level)
         shape = tuple(int(v) for v in getattr(target, "shape", ()) or ())
         axes = str(getattr(target, "axes", "") or "").upper()
@@ -134,6 +144,8 @@ class TiffFileBackend(LargeImageBackend):
             shape = shape[1:]
             if axes:
                 axes = axes[-len(shape) :]
+        if axes and len(axes) > len(shape):
+            axes = axes[-len(shape) :]
         if len(shape) == 3:
             if (
                 shape[0] in (3, 4)
@@ -141,19 +153,27 @@ class TiffFileBackend(LargeImageBackend):
                 and (not axes or axes[:1] in {"S", "C"})
             ):
                 shape = (shape[1], shape[2], shape[0])
+                if len(axes) == 3:
+                    axes = axes[1] + axes[2] + axes[0]
+        return shape, axes
+
+    @classmethod
+    def _normalized_shape(cls, series: Any, level: int = 0) -> tuple[int, ...]:
+        shape, _axes = cls._normalized_shape_and_axes(series, level=level)
         return shape
 
     @classmethod
     def _normalized_level_shape(cls, series: Any, level: int = 0) -> tuple[int, int]:
-        shape = cls._normalized_shape(series, level=level)
-        axes = cls._series_axes(series, level=level).upper()
-        if axes and len(axes) >= len(shape):
-            trimmed_axes = axes[-len(shape) :]
-            if "Y" in trimmed_axes and "X" in trimmed_axes:
-                height = int(shape[trimmed_axes.index("Y")])
-                width = int(shape[trimmed_axes.index("X")])
+        shape, axes = cls._normalized_shape_and_axes(series, level=level)
+        if axes and len(axes) == len(shape):
+            if "Y" in axes and "X" in axes:
+                height = int(shape[axes.index("Y")])
+                width = int(shape[axes.index("X")])
                 return width, height
-        if len(shape) >= 2:
+        if len(shape) == 3 and shape[-1] in (3, 4):
+            height = int(shape[0])
+            width = int(shape[1])
+        elif len(shape) >= 2:
             height = int(shape[-2])
             width = int(shape[-1])
         elif len(shape) == 1:
@@ -240,7 +260,8 @@ class TiffFileBackend(LargeImageBackend):
                 return cached
         path = self._require_path()
         try:
-            arr = np.asarray(__import__("tifffile").memmap(path, series=0, level=level))
+            raw_mm = __import__("tifffile").memmap(path, series=0, level=level)
+            arr = raw_mm if isinstance(raw_mm, np.ndarray) else np.asarray(raw_mm)
         except Exception as exc:
             with self._cache_lock:
                 first_failure = level not in self._memmap_failure_logged_levels
@@ -343,14 +364,13 @@ class TiffFileBackend(LargeImageBackend):
             series = tif.series[0] if tif.series else None
             axes = str(getattr(series, "axes", "") or "")
             width, height = self._normalized_level_shape(series, level=0)
-            shape = self._normalized_shape(series, level=0)
+            shape, norm_axes = self._normalized_shape_and_axes(series, level=0)
             channels = None
             if len(shape) >= 3:
                 if shape[-1] in (3, 4):
                     channels = int(shape[-1])
-                elif axes:
-                    upper_axes = axes.upper()
-                    for idx, axis in enumerate(upper_axes[-len(shape) :]):
+                elif norm_axes and len(norm_axes) == len(shape):
+                    for idx, axis in enumerate(norm_axes):
                         if axis in {"C", "S"}:
                             channels = int(shape[idx])
                             break
@@ -533,16 +553,52 @@ class TiffFileBackend(LargeImageBackend):
         with self._cache_lock:
             self._active_page_index = normalized
 
+    @staticmethod
+    def _collect_memmap_handles(arrays: list[Any]) -> list[Any]:
+        handles: list[Any] = []
+        seen_objs: set[int] = set()
+        seen_mmaps: set[int] = set()
+        for arr in arrays:
+            current = arr
+            while current is not None and id(current) not in seen_objs:
+                seen_objs.add(id(current))
+                mmap_obj = getattr(current, "_mmap", None)
+                if mmap_obj is not None and id(mmap_obj) not in seen_mmaps:
+                    seen_mmaps.add(id(mmap_obj))
+                    handles.append(mmap_obj)
+                current = getattr(current, "base", None)
+        return handles
+
     def close(self) -> None:
         with self._cache_lock:
+            cached_arrays: list[Any] = [
+                *self._page_array_cache.values(),
+                *self._level_array_cache.values(),
+                *self._level_memmap_cache.values(),
+                *self._raw_level_memmap_cache.values(),
+            ]
+            mmap_handles = self._collect_memmap_handles(cached_arrays)
             self._page_array_cache.clear()
             self._level_array_cache.clear()
             self._level_memmap_cache.clear()
             self._raw_level_memmap_cache.clear()
             self._level_shapes_cache.clear()
             self._page_shapes_cache.clear()
+            del cached_arrays
+        for mmap_obj in mmap_handles:
+            close_fn = getattr(mmap_obj, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except (BufferError, OSError, RuntimeError, ValueError):
+                    logger.debug(
+                        "Failed to close TIFF memmap handle cleanly",
+                        exc_info=True,
+                    )
 
     def capabilities(self) -> LargeImageBackendCapabilities:
+        if self.path is None:
+            return self.default_capabilities()
         metadata = self.probe()
         page_count = int(getattr(metadata, "page_count", 1) or 1) if metadata else 1
         levels = int(getattr(metadata, "levels", 1) or 1) if metadata else 1
@@ -558,7 +614,8 @@ class TiffFileBackend(LargeImageBackend):
 
 
 def probe_tiff_metadata(path: str | Path) -> LargeImageMetadata:
-    metadata = TiffFileBackend(path).probe()
+    with TiffFileBackend(path) as backend:
+        metadata = backend.probe()
     if metadata is None:
         raise ValueError(f"Could not probe TIFF metadata for {path}")
     return metadata
@@ -567,9 +624,9 @@ def probe_tiff_metadata(path: str | Path) -> LargeImageMetadata:
 def load_tiff_with_tifffile(
     path: str | Path, *, max_preview_size: int = 4096
 ) -> LargeImageLoadResult:
-    backend = TiffFileBackend(path)
-    thumbnail = backend.get_thumbnail(max_preview_size)
-    return LargeImageLoadResult(
-        qimage=array_to_qimage(thumbnail),
-        metadata=backend.probe(),
-    )
+    with TiffFileBackend(path) as backend:
+        thumbnail = backend.get_thumbnail(max_preview_size)
+        return LargeImageLoadResult(
+            qimage=array_to_qimage(thumbnail),
+            metadata=backend.probe(),
+        )

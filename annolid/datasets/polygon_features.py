@@ -134,23 +134,36 @@ def create_dataset(
         prev_frame_number: Optional[int] = None
 
         for json_path in sorted(video_folder.glob("*.json")):
-            frame_data = load_frame_polygons(json_path, normalize=normalize)
+            frame_data = load_frame_polygons(json_path, normalize=False)
             if frame_data is None:
                 continue
-            label, intruder_points, resident_points = frame_data
+            label, raw_intruder_points, raw_resident_points = frame_data
 
-            intruder_area = polygon_area(intruder_points)
-            resident_area = polygon_area(resident_points)
-            intruder_centroid = polygon_centroid(intruder_points)
-            resident_centroid = polygon_centroid(resident_points)
-            intruder_perimeter = polygon_perimeter(intruder_points)
-            resident_perimeter = polygon_perimeter(resident_points)
+            # Compute spatial & inter-animal features in world coordinates BEFORE
+            # per-polygon centering so distance, velocity, and facing angle remain valid.
+            intruder_area = polygon_area(raw_intruder_points)
+            resident_area = polygon_area(raw_resident_points)
+            intruder_centroid = polygon_centroid(raw_intruder_points)
+            resident_centroid = polygon_centroid(raw_resident_points)
+            intruder_perimeter = polygon_perimeter(raw_intruder_points)
+            resident_perimeter = polygon_perimeter(raw_resident_points)
+
+            feature_intruder_points = (
+                normalize_polygon(raw_intruder_points)
+                if normalize
+                else raw_intruder_points
+            )
+            feature_resident_points = (
+                normalize_polygon(raw_resident_points)
+                if normalize
+                else raw_resident_points
+            )
 
             intruder_resampled = resample_polygon(
-                intruder_points, num_points=num_points
+                feature_intruder_points, num_points=num_points
             )
             resident_resampled = resample_polygon(
-                resident_points, num_points=num_points
+                feature_resident_points, num_points=num_points
             )
 
             intruder_features = flatten_points(intruder_resampled)
@@ -184,8 +197,8 @@ def create_dataset(
             # polygon vertex. This is only a coarse proxy: the furthest point may correspond
             # to tail, limbs, or cable artifacts rather than the head, especially under
             # occlusion or segmentation noise.
-            if intruder_points and inter_animal_distance > 0:
-                pts = np.asarray(intruder_points, dtype=float)
+            if raw_intruder_points and inter_animal_distance > 0:
+                pts = np.asarray(raw_intruder_points, dtype=float)
                 centroid_arr = np.asarray(intruder_centroid, dtype=float)
                 offsets = pts - centroid_arr
                 dists = np.linalg.norm(offsets, axis=1)

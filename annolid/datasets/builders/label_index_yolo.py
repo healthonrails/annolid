@@ -17,6 +17,7 @@ from annolid.datasets.labelme_collection import (
     resolve_image_path,
 )
 from annolid.utils.annotation_store import load_labelme_json
+from annolid.utils.atomic_io import install_file
 from annolid.utils.logger import logger
 
 
@@ -66,23 +67,7 @@ def _short_hash(value: str, length: int = 10) -> str:
 
 
 def _install_file(src: Path, dst: Path, *, mode: str) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists():
-        dst.unlink()
-
-    if mode == "copy":
-        shutil.copy2(src, dst)
-        return
-    if mode == "symlink":
-        dst.symlink_to(src)
-        return
-    if mode == "hardlink":
-        try:
-            dst.hardlink_to(src)
-        except OSError:
-            shutil.copy2(src, dst)
-        return
-    raise ValueError(f"Unsupported mode: {mode!r}")
+    install_file(src, dst, mode=mode, overwrite=True)
 
 
 def iter_indexed_pairs(
@@ -216,6 +201,23 @@ def build_yolo_from_label_index(
         # Prefer pose when any keypoints exist to avoid producing mixed-format datasets.
         effective_task = "pose" if dataset_has_points else "segmentation"
 
+    dataset_dir = output_dir / dataset_name
+    if stop_event is not None and stop_event.is_set():
+        return {
+            "status": "cancelled",
+            "stopped": True,
+            "index_file": str(index_file),
+            "output_dir": str(output_dir),
+            "dataset_dir": None,
+            "staging_dir": None,
+            "task": effective_task,
+            **stats,
+        }
+    if dataset_dir.exists() and not overwrite:
+        raise FileExistsError(
+            f"YOLO dataset directory already exists (overwrite=False): {dataset_dir}"
+        )
+
     staging_root = output_dir / "logs"
     staging_root.mkdir(parents=True, exist_ok=True)
     staging_dir = Path(tempfile.mkdtemp(prefix="index_staging_", dir=str(staging_root)))
@@ -235,7 +237,16 @@ def build_yolo_from_label_index(
                 pass
         for i, pair in enumerate(pairs, start=1):
             if stop_event is not None and stop_event.is_set():
-                break
+                return {
+                    "status": "cancelled",
+                    "stopped": True,
+                    "index_file": str(index_file),
+                    "output_dir": str(output_dir),
+                    "dataset_dir": None,
+                    "staging_dir": str(staging_dir) if keep_staging else None,
+                    "task": effective_task,
+                    **stats,
+                }
 
             unique = _short_hash(str(pair.json_path))
             stem = f"{pair.json_path.stem}__{unique}"
@@ -295,9 +306,17 @@ def build_yolo_from_label_index(
                 pct = int(round((i / total) * 100))
                 pred_worker.progress_signal.emit(max(0, min(100, pct)))
 
-        dataset_dir = output_dir / dataset_name
-        if dataset_dir.exists() and overwrite:
-            shutil.rmtree(dataset_dir)
+        if stop_event is not None and stop_event.is_set():
+            return {
+                "status": "cancelled",
+                "stopped": True,
+                "index_file": str(index_file),
+                "output_dir": str(output_dir),
+                "dataset_dir": None,
+                "staging_dir": str(staging_dir) if keep_staging else None,
+                "task": effective_task,
+                **stats,
+            }
 
         converter = Labelme2YOLO(
             str(staging_dir),
@@ -308,6 +327,25 @@ def build_yolo_from_label_index(
         staged_dataset_dir = staging_dir / dataset_name
         if not staged_dataset_dir.exists():
             raise RuntimeError(f"YOLO dataset folder not created: {staged_dataset_dir}")
+
+        if stop_event is not None and stop_event.is_set():
+            return {
+                "status": "cancelled",
+                "stopped": True,
+                "index_file": str(index_file),
+                "output_dir": str(output_dir),
+                "dataset_dir": None,
+                "staging_dir": str(staging_dir) if keep_staging else None,
+                "task": effective_task,
+                **stats,
+            }
+
+        if dataset_dir.exists():
+            if not overwrite:
+                raise FileExistsError(
+                    f"YOLO dataset directory already exists (overwrite=False): {dataset_dir}"
+                )
+            shutil.rmtree(dataset_dir)
 
         shutil.move(str(staged_dataset_dir), str(dataset_dir))
 

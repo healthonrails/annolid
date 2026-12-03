@@ -1,613 +1,198 @@
-import atexit
-import contextlib
-import hashlib
-import json
+"""Append-only NDJSON annotation store with lazy binary indexing and write-behind sessions."""
+
+from __future__ import annotations
+
+import json as json
 import os
-import re
 import tempfile
 import threading
-import time
-import weakref
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Set, Tuple, Union
 
-try:
-    import fcntl as _fcntl
-except ImportError:  # pragma: no cover - non-POSIX platforms
-    _fcntl = None
-
-try:
-    import msvcrt as _msvcrt
-except ImportError:  # pragma: no cover - POSIX platforms
-    _msvcrt = None
-
+from annolid.utils.annotation_store_codec import (
+    STORE_SUFFIX as STORE_SUFFIX,
+    STUB_VERSION as STUB_VERSION,
+    AnnotationStoreError as AnnotationStoreError,
+    _FRAME_FIRST_BYTES_PATTERN as _FRAME_FIRST_BYTES_PATTERN,
+    _FRAME_FIRST_PATTERN as _FRAME_FIRST_PATTERN,
+    _FRAME_LAST_BYTES_PATTERN as _FRAME_LAST_BYTES_PATTERN,
+    _FRAME_LAST_PATTERN as _FRAME_LAST_PATTERN,
+    _FRAME_PATTERN as _FRAME_PATTERN,
+    _ORIGINAL_JSON_LOAD as _ORIGINAL_JSON_LOAD,
+    _load_from_store as _load_from_store,
+    _patched_json_load as _patched_json_load,
+    _record_to_labelme_payload as _record_to_labelme_payload,
+    _resolve_stub as _resolve_stub,
+    apply_buffered_needle_overlay as apply_buffered_needle_overlay,
+    binary_stream_needs_frame_migration as binary_stream_needs_frame_migration,
+    build_labelme_stub_payload as build_labelme_stub_payload,
+    decode_ndjson_frame_record as decode_ndjson_frame_record,
+    derive_store_path as derive_store_path,
+    discover_manual_seed_frames as discover_manual_seed_frames,
+    encode_frame_record as encode_frame_record,
+    encode_frame_records as encode_frame_records,
+    explicit_frame_for_record as explicit_frame_for_record,
+    filter_records_by_byte_needles as filter_records_by_byte_needles,
+    frame_key_for_record as frame_key_for_record,
+    frame_number_from_path as frame_number_from_path,
+    frame_number_from_raw_bytes as frame_number_from_raw_bytes,
+    frame_number_from_raw_line as frame_number_from_raw_line,
+    install_labelme_json_store_hook as install_labelme_json_store_hook,
+    is_legacy_frameless_raw_bytes as is_legacy_frameless_raw_bytes,
+    iter_updated_ndjson_lines as iter_updated_ndjson_lines,
+    legacy_frame_for_index as legacy_frame_for_index,
+    load_labelme_json as load_labelme_json,
+    merge_frame_numbers as merge_frame_numbers,
+    migrate_raw_lines_with_explicit_frames as migrate_raw_lines_with_explicit_frames,
+    normalize_byte_needles as normalize_byte_needles,
+    normalize_protected_frames as normalize_protected_frames,
+    normalize_put_record as normalize_put_record,
+    normalize_put_records as normalize_put_records,
+    normalize_update_records as normalize_update_records,
+    parse_ndjson_records_stream as parse_ndjson_records_stream,
+    raw_bytes_contain_any_needle as raw_bytes_contain_any_needle,
+    raw_lines_need_frame_migration as raw_lines_need_frame_migration,
+    read_matched_offsets_from_stream as read_matched_offsets_from_stream,
+    record_matches_byte_needles as record_matches_byte_needles,
+    scan_compaction_index as scan_compaction_index,
+    scan_latest_frame_offsets as scan_latest_frame_offsets,
+    scan_update_line_indices as scan_update_line_indices,
+    serialize_record_line as serialize_record_line,
+)
+from annolid.utils.annotation_store_locking import (
+    AnnotationStoreWriteSession as AnnotationStoreWriteSession,
+    _ACTIVE_BUFFERS as _ACTIVE_BUFFERS,
+    _ACTIVE_BUFFERS_LOCK as _ACTIVE_BUFFERS_LOCK,
+    _LIVE_SESSIONS as _LIVE_SESSIONS,
+    _PATH_LOCKS as _PATH_LOCKS,
+    _PATH_LOCKS_GUARD as _PATH_LOCKS_GUARD,
+    _THREAD_LOCK_STATE as _THREAD_LOCK_STATE,
+    _THREAD_SESSIONS as _THREAD_SESSIONS,
+    _StoreWriteBuffer as _StoreWriteBuffer,
+    _acquire_file_lock as _acquire_file_lock,
+    _active_buffer_signature_for_path as _active_buffer_signature_for_path,
+    _active_buffers_for_path as _active_buffers_for_path,
+    _buffered_mtime_ns_for_path as _buffered_mtime_ns_for_path,
+    _canonical_path_key as _canonical_path_key,
+    _fcntl as _fcntl,
+    _find_active_session_for_path as _find_active_session_for_path,
+    _flush_active_buffers_for_path as _flush_active_buffers_for_path,
+    _flush_all_active_buffers as _flush_all_active_buffers,
+    _flush_live_sessions_on_exit as _flush_live_sessions_on_exit,
+    _get_path_lock as _get_path_lock,
+    _get_thread_session_stack as _get_thread_session_stack,
+    _has_buffered_frame_for_path as _has_buffered_frame_for_path,
+    _lock_file_path as _lock_file_path,
+    _lookup_buffered_frame_for_path as _lookup_buffered_frame_for_path,
+    _msvcrt as _msvcrt,
+    _register_active_buffer as _register_active_buffer,
+    _release_file_lock as _release_file_lock,
+    _resolve_session_store_path as _resolve_session_store_path,
+    _snapshot_buffered_frame_numbers_for_path as _snapshot_buffered_frame_numbers_for_path,
+    _snapshot_buffered_records_for_path as _snapshot_buffered_records_for_path,
+    _unregister_active_buffer as _unregister_active_buffer,
+    store_write_lock as store_write_lock,
+)
 from annolid.utils.atomic_io import atomic_write_json
 from annolid.utils.logger import logger
-
-
-class AnnotationStoreError(Exception):
-    """Raised when annotation store operations fail."""
-
-
-_ORIGINAL_JSON_LOAD = json.load
-
-
-class _StoreWriteBuffer:
-    """Bounded per-store write-behind buffer with in-memory deduplication."""
-
-    def __init__(
-        self,
-        store: "AnnotationStore",
-        *,
-        flush_every: int = 32,
-        flush_interval_s: float = 0.5,
-        max_buffer_bytes: int = 4 * 1024 * 1024,
-    ) -> None:
-        self.store = store
-        self.flush_every = max(1, int(flush_every))
-        self.flush_interval_s = max(0.0, float(flush_interval_s))
-        self.max_buffer_bytes = max(1, int(max_buffer_bytes))
-        self._lock = threading.RLock()
-        self._flush_lock = threading.Lock()
-        self._pending: Dict[Any, Tuple[Any, Optional[int], Dict[str, Any], bytes]] = {}
-        self._flushing: Dict[Any, Dict[str, Any]] = {}
-        self._pending_bytes: int = 0
-        self._last_flush_monotonic: float = time.monotonic()
-        self._last_write_ns: int = -1
-        self.flushed_count: int = 0
-
-    @property
-    def buffered_count(self) -> int:
-        with self._lock:
-            return len(self._pending)
-
-    @property
-    def last_write_ns(self) -> int:
-        with self._lock:
-            return self._last_write_ns
-
-    def add_encoded(
-        self,
-        entries: list[Tuple[Any, Optional[int], Dict[str, Any], bytes]],
-    ) -> int:
-        if not entries:
-            return 0
-        now_mono = time.monotonic()
-        now_ns = time.time_ns()
-        should_flush = False
-        with self._lock:
-            for entry in entries:
-                frame_key, _offset_key, _record, raw_line = entry
-                prev = self._pending.pop(frame_key, None)
-                if prev is not None:
-                    self._pending_bytes -= len(prev[3])
-                self._pending[frame_key] = entry
-                self._pending_bytes += len(raw_line)
-            self._last_write_ns = now_ns
-            if (
-                len(self._pending) >= self.flush_every
-                or self._pending_bytes >= self.max_buffer_bytes
-                or (now_mono - self._last_flush_monotonic) >= self.flush_interval_s
-            ):
-                should_flush = True
-        if should_flush:
-            self.flush()
-        return len(entries)
-
-    def get_frame(self, frame_key: Any) -> Optional[Dict[str, Any]]:
-        with self._lock:
-            pending_entry = self._pending.get(frame_key)
-            if pending_entry is not None:
-                return pending_entry[2]
-            return self._flushing.get(frame_key)
-
-    def has_frame(self, frame_key: Any) -> bool:
-        with self._lock:
-            return frame_key in self._pending or frame_key in self._flushing
-
-    def snapshot_records(self) -> Dict[Any, Dict[str, Any]]:
-        with self._lock:
-            if not self._pending and not self._flushing:
-                return {}
-            snap = dict(self._flushing)
-            for frame_key, entry in self._pending.items():
-                snap[frame_key] = entry[2]
-            return snap
-
-    def snapshot_frame_numbers(self) -> Set[int]:
-        with self._lock:
-            if not self._pending and not self._flushing:
-                return set()
-            frames: Set[int] = set()
-            for frame_key in self._flushing:
-                if isinstance(frame_key, int):
-                    frames.add(frame_key)
-            for frame_key in self._pending:
-                if isinstance(frame_key, int):
-                    frames.add(frame_key)
-            return frames
-
-    def flush(self) -> int:
-        with self._flush_lock:
-            with self._lock:
-                if not self._pending:
-                    return 0
-                entries = list(self._pending.values())
-                self._flushing = {
-                    frame_key: record for frame_key, _ofk, record, _raw in entries
-                }
-                self._pending = {}
-                self._pending_bytes = 0
-            try:
-                written = self.store._write_encoded_frames_to_disk(entries)
-            except Exception:
-                # Restore un-flushed entries under any newer writes so nothing is lost.
-                with self._lock:
-                    restored: Dict[
-                        Any, Tuple[Any, Optional[int], Dict[str, Any], bytes]
-                    ] = {}
-                    restored_bytes = 0
-                    for entry in entries:
-                        fk = entry[0]
-                        restored[fk] = entry
-                        restored_bytes += len(entry[3])
-                    for fk, entry in self._pending.items():
-                        prev = restored.get(fk)
-                        if prev is not None:
-                            restored_bytes -= len(prev[3])
-                        restored[fk] = entry
-                        restored_bytes += len(entry[3])
-                    self._pending = restored
-                    self._pending_bytes = restored_bytes
-                    self._flushing = {}
-                raise
-            with self._lock:
-                self._flushing = {}
-                self._last_flush_monotonic = time.monotonic()
-                self.flushed_count += written
-            return written
-
-
-class AnnotationStoreWriteSession:
-    """Bounded in-memory write-behind session for tracking/inference runs.
-
-    Buffers ``append_frame`` / ``append_frames`` / ``put_frame`` / ``put_frames``
-    writes in memory (deduplicating repeated updates to the same frame before
-    hitting disk), flushes periodically by record count, byte budget, or wall
-    time so live progress watchers stay responsive, guarantees flushing on
-    exit/exception/cancellation, and optionally compacts bloated stores on clean
-    completion.
-    """
-
-    def __init__(
-        self,
-        target: Optional[Union[str, Path, "AnnotationStore"]] = None,
-        *,
-        flush_every: int = 32,
-        flush_interval_s: float = 0.5,
-        max_buffer_bytes: int = 4 * 1024 * 1024,
-        auto_compact: bool = True,
-        compact_min_redundant_lines: int = 64,
-        compact_min_redundant_ratio: float = 0.25,
-        compact_sort_by_frame: bool = False,
-    ) -> None:
-        self.target_store_path = AnnotationStore._resolve_session_store_path(target)
-        self.target_canonical: Optional[Path] = (
-            AnnotationStore._canonical_path_key(self.target_store_path)
-            if self.target_store_path is not None
-            else None
-        )
-        self.flush_every = max(1, int(flush_every))
-        self.flush_interval_s = max(0.0, float(flush_interval_s))
-        self.max_buffer_bytes = max(1, int(max_buffer_bytes))
-        self.auto_compact = bool(auto_compact)
-        self.compact_min_redundant_lines = max(1, int(compact_min_redundant_lines))
-        self.compact_min_redundant_ratio = max(0.0, float(compact_min_redundant_ratio))
-        self.compact_sort_by_frame = bool(compact_sort_by_frame)
-
-        self._lock = threading.RLock()
-        self._buffers: Dict[Path, _StoreWriteBuffer] = {}
-        self._touched_stores: Dict[Path, AnnotationStore] = {}
-        self._outer_session: Optional[AnnotationStoreWriteSession] = None
-        self._active = False
-        self.compacted_lines: int = 0
-
-    def matches(self, canonical_path: Path) -> bool:
-        return self.target_canonical is None or self.target_canonical == canonical_path
-
-    def _get_or_create_buffer(self, store: "AnnotationStore") -> _StoreWriteBuffer:
-        canonical = AnnotationStore._canonical_path_key(store.store_path)
-        with self._lock:
-            buf = self._buffers.get(canonical)
-            if buf is None:
-                buf = _StoreWriteBuffer(
-                    store,
-                    flush_every=self.flush_every,
-                    flush_interval_s=self.flush_interval_s,
-                    max_buffer_bytes=self.max_buffer_bytes,
-                )
-                self._buffers[canonical] = buf
-                self._touched_stores[canonical] = store
-                AnnotationStore._register_active_buffer(canonical, buf)
-            return buf
-
-    @property
-    def buffered_count(self) -> int:
-        if self._outer_session is not None:
-            return self._outer_session.buffered_count
-        with self._lock:
-            return sum(buf.buffered_count for buf in self._buffers.values())
-
-    @property
-    def flushed_count(self) -> int:
-        if self._outer_session is not None:
-            return self._outer_session.flushed_count
-        with self._lock:
-            return sum(buf.flushed_count for buf in self._buffers.values())
-
-    def _require_target_store(self) -> "AnnotationStore":
-        if self.target_store_path is None:
-            raise AnnotationStoreError(
-                "Direct writer methods require a target store or directory."
-            )
-        return AnnotationStore(self.target_store_path)
-
-    def append_frame(self, record: Dict[str, Any]) -> None:
-        self._require_target_store().append_frame(record)
-
-    def append_frames(self, records: Iterable[Dict[str, Any]]) -> int:
-        return self._require_target_store().append_frames(records)
-
-    def put_frame(self, frame: int, record: Dict[str, Any]) -> None:
-        self._require_target_store().put_frame(frame, record)
-
-    def put_frames(self, records: Mapping[int, Dict[str, Any]]) -> int:
-        return self._require_target_store().put_frames(records)
-
-    def flush(self) -> int:
-        if self._outer_session is not None:
-            return self._outer_session.flush()
-        with self._lock:
-            buffers = list(self._buffers.values())
-        total = 0
-        for buf in buffers:
-            total += buf.flush()
-        return total
-
-    def __enter__(self) -> "AnnotationStoreWriteSession":
-        stack = AnnotationStore._get_thread_session_stack()
-        # Share an active outer session on the same thread when it already covers
-        # this target so nested tracking entrypoints coalesce writes cleanly.
-        for existing in reversed(stack):
-            if existing.target_canonical is None or (
-                self.target_canonical is not None
-                and existing.target_canonical == self.target_canonical
-            ):
-                self._outer_session = existing
-                self._active = True
-                return self
-
-        stack.append(self)
-        self._active = True
-        AnnotationStore._LIVE_SESSIONS.add(self)
-        return self
-
-    def close(self, *, compact: Optional[bool] = None) -> int:
-        if not self._active:
-            return 0
-        self._active = False
-        if self._outer_session is not None:
-            flushed = self._outer_session.flush()
-            self._outer_session = None
-            return flushed
-
-        should_compact = self.auto_compact if compact is None else bool(compact)
-        flush_error: Optional[BaseException] = None
-        flushed = 0
-        try:
-            flushed = self.flush()
-        except BaseException as exc:
-            flush_error = exc
-        finally:
-            stack = AnnotationStore._get_thread_session_stack()
-            for idx in range(len(stack) - 1, -1, -1):
-                if stack[idx] is self:
-                    stack.pop(idx)
-                    break
-            with self._lock:
-                items = list(self._buffers.items())
-                touched = list(self._touched_stores.values())
-                self._buffers.clear()
-                self._touched_stores.clear()
-            for canonical, buf in items:
-                AnnotationStore._unregister_active_buffer(canonical, buf)
-            AnnotationStore._LIVE_SESSIONS.discard(self)
-
-        if flush_error is not None:
-            raise flush_error
-
-        if should_compact:
-            for store in touched:
-                try:
-                    metrics = store.stats()
-                    total_lines = int(metrics.get("total_lines", 0))
-                    redundant = int(metrics.get("redundant_lines", 0))
-                    if (
-                        metrics.get("exists")
-                        and total_lines > 0
-                        and redundant >= self.compact_min_redundant_lines
-                        and (float(redundant) / float(total_lines))
-                        >= self.compact_min_redundant_ratio
-                    ):
-                        self.compacted_lines += store.compact(
-                            min_redundant_lines=self.compact_min_redundant_lines,
-                            min_redundant_ratio=self.compact_min_redundant_ratio,
-                            sort_by_frame=self.compact_sort_by_frame,
-                        )
-                except (AnnotationStoreError, OSError) as exc:
-                    logger.warning(
-                        "Skipping end-of-session compaction for %s: %s",
-                        store.store_path,
-                        exc,
-                    )
-        return flushed
-
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        self.close(compact=(exc_type is None and self.auto_compact))
-
-
-def _flush_live_sessions_on_exit() -> None:
-    for session in list(AnnotationStore._LIVE_SESSIONS):
-        try:
-            session.flush()
-        except Exception:
-            pass
-
-
-atexit.register(_flush_live_sessions_on_exit)
 
 
 class AnnotationStore:
     """Append-only NDJSON store for per-frame annotations with lazy binary indexing."""
 
-    STORE_SUFFIX = "_annotations.ndjson"
-    STUB_VERSION = 1
+    STORE_SUFFIX = STORE_SUFFIX
+    STUB_VERSION = STUB_VERSION
     _CACHE: Dict[Path, Dict[str, Any]] = {}
     _CACHE_LOCK = threading.RLock()
-    _PATH_LOCKS: Dict[Path, threading.RLock] = {}
-    _PATH_LOCKS_GUARD = threading.Lock()
-    _THREAD_LOCK_STATE = threading.local()
-    _THREAD_SESSIONS = threading.local()
-    _ACTIVE_BUFFERS: Dict[Path, list[_StoreWriteBuffer]] = {}
-    _ACTIVE_BUFFERS_LOCK = threading.RLock()
-    _LIVE_SESSIONS: "weakref.WeakSet[AnnotationStoreWriteSession]" = weakref.WeakSet()
+    _PATH_LOCKS = _PATH_LOCKS
+    _PATH_LOCKS_GUARD = _PATH_LOCKS_GUARD
+    _THREAD_LOCK_STATE = _THREAD_LOCK_STATE
+    _THREAD_SESSIONS = _THREAD_SESSIONS
+    _ACTIVE_BUFFERS = _ACTIVE_BUFFERS
+    _ACTIVE_BUFFERS_LOCK = _ACTIVE_BUFFERS_LOCK
+    _LIVE_SESSIONS = _LIVE_SESSIONS
     _MAX_CACHE_ENTRIES = 32
     _MAX_FAST_FRAME_CACHE_ENTRIES = 512
-    _FRAME_PATTERN = re.compile(r'"frame"\s*:\s*(-?\d+)')
-    _FRAME_FIRST_PATTERN = re.compile(r'^\s*\{\s*"frame"\s*:\s*(-?\d+)')
-    _FRAME_LAST_PATTERN = re.compile(r',\s*"frame"\s*:\s*(-?\d+)\s*\}\s*$')
-    _FRAME_FIRST_BYTES_PATTERN = re.compile(rb'^\s*\{\s*"frame"\s*:\s*(-?\d+)')
-    _FRAME_LAST_BYTES_PATTERN = re.compile(rb',\s*"frame"\s*:\s*(-?\d+)\s*\}\s*$')
+    _FRAME_PATTERN = _FRAME_PATTERN
+    _FRAME_FIRST_PATTERN = _FRAME_FIRST_PATTERN
+    _FRAME_LAST_PATTERN = _FRAME_LAST_PATTERN
+    _FRAME_FIRST_BYTES_PATTERN = _FRAME_FIRST_BYTES_PATTERN
+    _FRAME_LAST_BYTES_PATTERN = _FRAME_LAST_BYTES_PATTERN
 
     def __init__(self, store_path: Union[str, Path]):
         self.store_path = Path(store_path)
 
     @staticmethod
     def _canonical_path_key(path: Path) -> Path:
-        try:
-            return Path(os.path.realpath(os.fspath(path)))
-        except (OSError, TypeError, ValueError):
-            try:
-                return Path(os.path.abspath(os.fspath(path)))
-            except (OSError, TypeError, ValueError):
-                return path
+        return _canonical_path_key(path)
 
     @classmethod
     def _get_path_lock(cls, path: Path) -> threading.RLock:
-        key = cls._canonical_path_key(path)
-        with cls._PATH_LOCKS_GUARD:
-            lock = cls._PATH_LOCKS.get(key)
-            if lock is None:
-                lock = threading.RLock()
-                cls._PATH_LOCKS[key] = lock
-            return lock
+        return _get_path_lock(path)
 
     def _path_lock(self) -> threading.RLock:
         return self._get_path_lock(self.store_path)
 
     @classmethod
     def _lock_file_path(cls, path: Path) -> Optional[Path]:
-        try:
-            uid_part = str(os.getuid()) if hasattr(os, "getuid") else "user"
-            lock_dir = Path(tempfile.gettempdir()) / f"annolid_store_locks_{uid_part}"
-            if lock_dir.is_symlink():
-                return None
-            lock_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                os.chmod(lock_dir, 0o700)
-            except OSError:
-                pass
-            if hasattr(os, "getuid"):
-                st = lock_dir.lstat()
-                if st.st_uid != os.getuid():
-                    return None
-            canonical = os.fspath(cls._canonical_path_key(path))
-            digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
-            return lock_dir / f"{digest}.lock"
-        except OSError:
-            return None
+        return _lock_file_path(path)
 
     @staticmethod
-    def _acquire_os_file_lock(fh) -> None:
-        if _fcntl is not None:
-            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
-            return
-        if _msvcrt is not None:  # pragma: no cover - Windows only
-            fh.seek(0)
-            for _ in range(30):
-                try:
-                    _msvcrt.locking(fh.fileno(), _msvcrt.LK_LOCK, 1)
-                    return
-                except OSError:
-                    time.sleep(0.05)
-            _msvcrt.locking(fh.fileno(), _msvcrt.LK_LOCK, 1)
+    def _acquire_os_file_lock(fh: Any) -> None:
+        _acquire_file_lock(fh)
 
     @staticmethod
-    def _release_os_file_lock(fh) -> None:
-        if _fcntl is not None:
-            _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
-            return
-        if _msvcrt is not None:  # pragma: no cover - Windows only
-            fh.seek(0)
-            _msvcrt.locking(fh.fileno(), _msvcrt.LK_UNLCK, 1)
+    def _release_os_file_lock(fh: Any) -> None:
+        _release_file_lock(fh)
 
-    @contextlib.contextmanager
     def _store_write_lock(self):
         """Serialize mutating store operations across threads and processes."""
-        canonical = self._canonical_path_key(self.store_path)
-        proc_lock = self._get_path_lock(self.store_path)
-        with proc_lock:
-            depths = getattr(self._THREAD_LOCK_STATE, "depths", None)
-            if depths is None:
-                depths = {}
-                self._THREAD_LOCK_STATE.depths = depths
-            depth = depths.get(canonical, 0)
-            if depth > 0:
-                depths[canonical] = depth + 1
-                try:
-                    yield
-                finally:
-                    depths[canonical] = depth
-                return
-
-            lock_fh = None
-            locked_os = False
-            lock_path = self._lock_file_path(self.store_path)
-            if lock_path is not None:
-                try:
-                    fd = os.open(os.fspath(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-                    lock_fh = os.fdopen(fd, "r+b")
-                    self._acquire_os_file_lock(lock_fh)
-                    locked_os = True
-                except OSError as exc:
-                    logger.debug(
-                        "Cross-process lock unavailable for %s (%s); using in-process lock.",
-                        self.store_path,
-                        exc,
-                    )
-                    if lock_fh is not None:
-                        try:
-                            lock_fh.close()
-                        except OSError:
-                            pass
-                        lock_fh = None
-
-            depths[canonical] = 1
-            try:
-                yield
-            finally:
-                depths.pop(canonical, None)
-                if lock_fh is not None:
-                    if locked_os:
-                        try:
-                            self._release_os_file_lock(lock_fh)
-                        except OSError:
-                            pass
-                    try:
-                        lock_fh.close()
-                    except OSError:
-                        pass
+        return store_write_lock(
+            self.store_path,
+            lock_file_path_fn=self._lock_file_path,
+            acquire_fn=self._acquire_os_file_lock,
+            release_fn=self._release_os_file_lock,
+        )
 
     @classmethod
     def _resolve_session_store_path(
         cls, target: Optional[Union[str, Path, "AnnotationStore"]]
     ) -> Optional[Path]:
-        if target is None:
-            return None
-        if isinstance(target, AnnotationStore):
-            return target.store_path
-        path = Path(target)
-        suffix = path.suffix.lower()
-        if suffix == ".ndjson":
-            return path
-        if suffix == ".json":
-            return cls._derive_store_path(path)
-        return path / f"{path.name}{cls.STORE_SUFFIX}"
+        return _resolve_session_store_path(target, store_suffix=cls.STORE_SUFFIX)
 
     @classmethod
     def _get_thread_session_stack(cls) -> list[AnnotationStoreWriteSession]:
-        stack = getattr(cls._THREAD_SESSIONS, "stack", None)
-        if stack is None:
-            stack = []
-            cls._THREAD_SESSIONS.stack = stack
-        return stack
+        return _get_thread_session_stack()
 
     @classmethod
     def _find_active_session_for_path(
         cls, canonical_path: Path
     ) -> Optional[AnnotationStoreWriteSession]:
-        stack = getattr(cls._THREAD_SESSIONS, "stack", None)
-        if not stack:
-            return None
-        for session in reversed(stack):
-            if session.matches(canonical_path):
-                return session
-        return None
+        return _find_active_session_for_path(canonical_path)
 
     @classmethod
     def _register_active_buffer(
         cls, canonical_path: Path, buf: _StoreWriteBuffer
     ) -> None:
-        with cls._ACTIVE_BUFFERS_LOCK:
-            bucket = cls._ACTIVE_BUFFERS.setdefault(canonical_path, [])
-            if buf not in bucket:
-                bucket.append(buf)
+        _register_active_buffer(canonical_path, buf)
 
     @classmethod
     def _unregister_active_buffer(
         cls, canonical_path: Path, buf: _StoreWriteBuffer
     ) -> None:
-        with cls._ACTIVE_BUFFERS_LOCK:
-            bucket = cls._ACTIVE_BUFFERS.get(canonical_path)
-            if not bucket:
-                return
-            try:
-                bucket.remove(buf)
-            except ValueError:
-                pass
-            if not bucket:
-                cls._ACTIVE_BUFFERS.pop(canonical_path, None)
+        _unregister_active_buffer(canonical_path, buf)
 
     @classmethod
     def _active_buffers_for_path(cls, path: Path) -> list[_StoreWriteBuffer]:
-        canonical = cls._canonical_path_key(path)
-        with cls._ACTIVE_BUFFERS_LOCK:
-            bucket = cls._ACTIVE_BUFFERS.get(canonical)
-            return list(bucket) if bucket else []
+        return _active_buffers_for_path(path)
 
     def active_buffer_signature(self) -> Tuple[int, int]:
         """Return ``(buffered_frame_count, max_last_write_ns)`` for live write sessions."""
-        buffers = self._active_buffers_for_path(self.store_path)
-        if not buffers:
-            return (0, -1)
-        total_buffered = 0
-        latest_ns = -1
-        for buf in buffers:
-            total_buffered += int(buf.buffered_count)
-            write_ns = int(buf.last_write_ns)
-            if write_ns > latest_ns:
-                latest_ns = write_ns
-        return (total_buffered, latest_ns)
+        return _active_buffer_signature_for_path(self.store_path)
 
     @classmethod
     def _flush_active_buffers_for_path(cls, path: Path) -> int:
-        buffers = cls._active_buffers_for_path(path)
-        if not buffers:
-            return 0
-        flushed = 0
-        for buf in buffers:
-            flushed += buf.flush()
-        return flushed
+        return _flush_active_buffers_for_path(path)
 
     @classmethod
     def flush_active_buffers(cls, path: Optional[Union[str, Path]] = None) -> int:
@@ -617,14 +202,7 @@ class AnnotationStore:
             if resolved is None:
                 return 0
             return cls._flush_active_buffers_for_path(resolved)
-        with cls._ACTIVE_BUFFERS_LOCK:
-            all_buffers = [
-                buf for bucket in cls._ACTIVE_BUFFERS.values() for buf in bucket
-            ]
-        flushed = 0
-        for buf in all_buffers:
-            flushed += buf.flush()
-        return flushed
+        return _flush_all_active_buffers()
 
     @classmethod
     def write_session(
@@ -676,43 +254,19 @@ class AnnotationStore:
 
     def buffered_mtime_ns(self) -> int:
         """Return latest buffered write timestamp (ns) for this store, or -1."""
-        buffers = self._active_buffers_for_path(self.store_path)
-        if not buffers:
-            return -1
-        return max(buf.last_write_ns for buf in buffers)
+        return _buffered_mtime_ns_for_path(self.store_path)
 
     def _lookup_buffered_frame(self, frame_key: Any) -> Optional[Dict[str, Any]]:
-        buffers = self._active_buffers_for_path(self.store_path)
-        for buf in reversed(buffers):
-            rec = buf.get_frame(frame_key)
-            if rec is not None:
-                return rec
-        return None
+        return _lookup_buffered_frame_for_path(self.store_path, frame_key)
 
     def _has_buffered_frame(self, frame_key: Any) -> bool:
-        buffers = self._active_buffers_for_path(self.store_path)
-        for buf in reversed(buffers):
-            if buf.has_frame(frame_key):
-                return True
-        return False
+        return _has_buffered_frame_for_path(self.store_path, frame_key)
 
     def _snapshot_buffered_records(self) -> Dict[Any, Dict[str, Any]]:
-        buffers = self._active_buffers_for_path(self.store_path)
-        if not buffers:
-            return {}
-        merged: Dict[Any, Dict[str, Any]] = {}
-        for buf in buffers:
-            merged.update(buf.snapshot_records())
-        return merged
+        return _snapshot_buffered_records_for_path(self.store_path)
 
     def _snapshot_buffered_frame_numbers(self) -> Set[int]:
-        buffers = self._active_buffers_for_path(self.store_path)
-        if not buffers:
-            return set()
-        frames: Set[int] = set()
-        for buf in buffers:
-            frames.update(buf.snapshot_frame_numbers())
-        return frames
+        return _snapshot_buffered_frame_numbers_for_path(self.store_path)
 
     @staticmethod
     def _stat_signature(stat_result: os.stat_result) -> Tuple[int, int, int]:
@@ -809,78 +363,29 @@ class AnnotationStore:
             frame_cache.pop(oldest, None)
 
     def _discover_manual_seed_frames(self) -> Set[int]:
-        seeds: Set[int] = set()
-        folder = self.store_path.parent
-        if not folder.exists() or not folder.is_dir():
-            return seeds
-
-        stem_prefix = f"{folder.name}_".lower()
-        for png_path in folder.glob("*.png"):
-            stem = png_path.stem.lower()
-            if not stem.startswith(stem_prefix):
-                continue
-            suffix = stem[len(stem_prefix) :]
-            if len(suffix) != 9 or not suffix.isdigit():
-                continue
-            if png_path.with_suffix(".json").exists():
-                seeds.add(int(suffix))
-        return seeds
+        return discover_manual_seed_frames(self.store_path.parent)
 
     def _legacy_frame_for_index(self, record_index: int) -> Optional[int]:
-        try:
-            target_index = int(record_index)
-        except (TypeError, ValueError):
-            return None
-        if target_index < 0:
-            return None
-
-        manual_seeds = self._discover_manual_seed_frames()
-        if not manual_seeds:
-            return target_index
-
-        # Legacy stores without explicit frame metadata only contain predicted
-        # frames. Map row N onto the Nth non-manual frame so manual seed frames
-        # are never mistaken for store-backed predictions.
-        seen = -1
-        frame = -1
-        while seen < target_index:
-            frame += 1
-            if frame in manual_seeds:
-                continue
-            seen += 1
-        return frame
+        return legacy_frame_for_index(
+            record_index, manual_seeds_fn=self._discover_manual_seed_frames
+        )
 
     @staticmethod
     def _explicit_frame_for_record(record: Any) -> Optional[int]:
-        if not isinstance(record, dict):
-            return None
-        frame_value = record.get("frame")
-        if isinstance(frame_value, bool):
-            return None
-        try:
-            return int(frame_value)
-        except (TypeError, ValueError):
-            return None
+        return explicit_frame_for_record(record)
 
     def _frame_key_for_record(
         self, record: Dict[str, Any], fallback_index: Optional[int] = None
     ) -> Optional[int]:
-        explicit_frame = self._explicit_frame_for_record(record)
-        if explicit_frame is not None:
-            return explicit_frame
+        return frame_key_for_record(
+            record,
+            fallback_index,
+            legacy_frame_fn=self._legacy_frame_for_index,
+        )
 
-        image_path = record.get("imagePath")
-        if image_path:
-            inferred = AnnotationStore.frame_number_from_path(image_path)
-            if inferred is not None:
-                return inferred
-
-        if fallback_index is None:
-            return None
-        return self._legacy_frame_for_index(fallback_index)
-
-    def _ensure_explicit_frame_metadata(self) -> None:
-        self._flush_active_buffers_for_path(self.store_path)
+    def _ensure_explicit_frame_metadata(self, *, _flush_buffers: bool = True) -> None:
+        if _flush_buffers:
+            self._flush_active_buffers_for_path(self.store_path)
         if not self.store_path.exists():
             return
 
@@ -900,29 +405,23 @@ class AnnotationStore:
             ):
                 return
 
-            needs_migration = False
             try:
                 with self.store_path.open("rb") as fh:
-                    for raw_line in fh:
-                        stripped = raw_line.strip()
-                        if not stripped:
-                            continue
-                        if self._frame_number_from_raw_bytes(raw_line) is not None:
-                            continue
-                        try:
-                            record = json.loads(stripped.decode("utf-8"))
-                        except (UnicodeDecodeError, json.JSONDecodeError):
-                            continue
-                        if self._explicit_frame_for_record(record) is None:
-                            needs_migration = True
-                            break
+                    needs_migration = binary_stream_needs_frame_migration(fh)
             except OSError as exc:
                 raise AnnotationStoreError(
                     f"Failed to read annotation store {self.store_path}: {exc}"
                 ) from exc
 
             if not needs_migration:
-                cache_entry = dict(cached) if isinstance(cached, dict) else {}
+                cache_entry = (
+                    dict(cached)
+                    if isinstance(cached, dict)
+                    and self._cache_matches_stat(
+                        cached, initial_stat, signature_key="signature"
+                    )
+                    else {}
+                )
                 cache_entry["mtime"] = initial_stat.st_mtime
                 cache_entry["size"] = initial_stat.st_size
                 cache_entry["signature"] = initial_signature
@@ -937,42 +436,13 @@ class AnnotationStore:
                     f"Failed to read annotation store {self.store_path}: {exc}"
                 ) from exc
 
-            rewritten_lines = []
-            cache_records: Dict[int, Dict[str, Any]] = {}
-            needs_rewrite = False
-            record_index = 0
-            for raw_line in raw_lines:
-                stripped = raw_line.strip()
-                if not stripped:
-                    rewritten_lines.append(raw_line)
-                    continue
-                try:
-                    record = json.loads(stripped)
-                except json.JSONDecodeError:
-                    rewritten_lines.append(raw_line)
-                    continue
-                if not isinstance(record, dict):
-                    rewritten_lines.append(raw_line)
-                    continue
-
-                explicit_frame = self._explicit_frame_for_record(record)
-                if explicit_frame is None:
-                    inferred_frame = self._frame_key_for_record(record, record_index)
-                    if inferred_frame is None:
-                        raise AnnotationStoreError(
-                            f"Legacy annotation store row {record_index} in {self.store_path} is missing frame metadata and cannot be inferred."
-                        )
-                    record = dict(record)
-                    record["frame"] = int(inferred_frame)
-                    cache_records[int(inferred_frame)] = dict(record)
-                    needs_rewrite = True
-                else:
-                    cache_records[int(explicit_frame)] = dict(record)
-                rewritten_lines.append(
-                    json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+            rewritten_lines, cache_records, needs_rewrite = (
+                migrate_raw_lines_with_explicit_frames(
+                    raw_lines,
+                    infer_frame_fn=self._frame_key_for_record,
+                    store_path=self.store_path,
                 )
-                record_index += 1
-
+            )
             if not needs_rewrite:
                 return
 
@@ -1003,23 +473,21 @@ class AnnotationStore:
                     latest_lines = self.store_path.read_text(
                         encoding="utf-8"
                     ).splitlines()
-                    still_needs_rewrite = False
-                    for raw_line in latest_lines:
-                        stripped = raw_line.strip()
-                        if not stripped:
-                            continue
-                        try:
-                            record = json.loads(stripped)
-                        except json.JSONDecodeError:
-                            continue
-                        if self._explicit_frame_for_record(record) is None:
-                            still_needs_rewrite = True
-                            break
-                    if not still_needs_rewrite:
+                    if not raw_lines_need_frame_migration(latest_lines):
                         AnnotationStore.invalidate_cache(self.store_path)
                         return
-                except Exception:
-                    pass
+                except (
+                    AnnotationStoreError,
+                    OSError,
+                    UnicodeError,
+                    ValueError,
+                    TypeError,
+                ):
+                    logger.debug(
+                        "Failed to re-read annotation store %s after concurrent migration conflict",
+                        self.store_path,
+                        exc_info=True,
+                    )
 
                 if isinstance(exc, PermissionError):
                     logger.warning(
@@ -1056,53 +524,11 @@ class AnnotationStore:
 
     @classmethod
     def _frame_number_from_raw_line(cls, raw_line: str) -> Optional[int]:
-        head = raw_line[:128]
-        match = cls._FRAME_FIRST_PATTERN.search(head)
-        if match is not None:
-            try:
-                return int(match.group(1))
-            except (TypeError, ValueError):
-                return None
-        tail = raw_line[-128:] if len(raw_line) > 128 else raw_line
-        match = cls._FRAME_LAST_PATTERN.search(tail)
-        if match is not None:
-            try:
-                return int(match.group(1))
-            except (TypeError, ValueError):
-                return None
-
-        if '"frame"' not in raw_line:
-            return None
-        try:
-            payload = json.loads(raw_line)
-        except json.JSONDecodeError:
-            return None
-        return cls._explicit_frame_for_record(payload)
+        return frame_number_from_raw_line(raw_line)
 
     @classmethod
     def _frame_number_from_raw_bytes(cls, raw_line: bytes) -> Optional[int]:
-        head = raw_line[:128]
-        match = cls._FRAME_FIRST_BYTES_PATTERN.search(head)
-        if match is not None:
-            try:
-                return int(match.group(1))
-            except (TypeError, ValueError):
-                return None
-        tail = raw_line[-128:] if len(raw_line) > 128 else raw_line
-        match = cls._FRAME_LAST_BYTES_PATTERN.search(tail)
-        if match is not None:
-            try:
-                return int(match.group(1))
-            except (TypeError, ValueError):
-                return None
-
-        if b'"frame"' not in raw_line:
-            return None
-        try:
-            payload = json.loads(raw_line.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return None
-        return cls._explicit_frame_for_record(payload)
+        return frame_number_from_raw_bytes(raw_line)
 
     def _remove_frames_matching(self, should_remove: Callable[[int], bool]) -> int:
         self._flush_active_buffers_for_path(self.store_path)
@@ -1113,7 +539,7 @@ class AnnotationStore:
             if not self.store_path.exists():
                 return 0
             try:
-                self._ensure_explicit_frame_metadata()
+                self._ensure_explicit_frame_metadata(_flush_buffers=False)
             except AnnotationStoreError as exc:
                 logger.error("%s", exc)
                 return 0
@@ -1159,15 +585,6 @@ class AnnotationStore:
                             os.fsync(destination.fileno())
                         except OSError:
                             pass
-            except OSError as exc:
-                logger.error(
-                    "Unable to prune annotation store %s: %s",
-                    self.store_path,
-                    exc,
-                )
-                return 0
-
-            try:
                 if removed > 0 and temp_path is not None:
                     temp_path.replace(self.store_path)
                     try:
@@ -1188,9 +605,13 @@ class AnnotationStore:
                 return removed
             except OSError as exc:
                 logger.error(
-                    "Failed to rewrite annotation store %s: %s", self.store_path, exc
+                    "Unable to prune annotation store %s: %s",
+                    self.store_path,
+                    exc,
                 )
-                return 0
+                raise AnnotationStoreError(
+                    f"Failed to prune annotation store {self.store_path}: {exc}"
+                ) from exc
             finally:
                 if temp_path is not None and temp_path.exists():
                     try:
@@ -1234,40 +655,15 @@ class AnnotationStore:
 
     @staticmethod
     def _derive_store_path(frame_path: Path, store_name: Optional[str] = None) -> Path:
-        directory = frame_path.parent
-        if store_name:
-            raw_name = str(store_name).strip()
-            cand_rel = Path(raw_name)
-            if (
-                not raw_name
-                or cand_rel.is_absolute()
-                or "/" in raw_name
-                or "\\" in raw_name
-                or cand_rel.name != raw_name
-                or raw_name in {".", ".."}
-            ):
-                raise AnnotationStoreError(
-                    f"Unsafe annotation_store name {store_name!r}; expected a plain filename inside {directory}."
-                )
-            resolved_dir = directory.resolve()
-            target = (directory / raw_name).resolve()
-            if target.parent != resolved_dir:
-                raise AnnotationStoreError(
-                    f"Annotation store path {target} escapes frame directory {resolved_dir}."
-                )
-            return directory / raw_name
-        return directory / f"{directory.name}{AnnotationStore.STORE_SUFFIX}"
+        return derive_store_path(
+            frame_path,
+            store_name,
+            store_suffix=AnnotationStore.STORE_SUFFIX,
+        )
 
     @staticmethod
     def frame_number_from_path(frame_path: Union[str, Path]) -> Optional[int]:
-        frame_path = Path(frame_path)
-        parts = frame_path.stem.split("_")
-        if not parts:
-            return None
-        candidate = parts[-1]
-        if candidate.isdigit():
-            return int(candidate)
-        return None
+        return frame_number_from_path(frame_path)
 
     def append_frame(
         self,
@@ -1281,33 +677,7 @@ class AnnotationStore:
         records: Iterable[Dict[str, Any]],
     ) -> int:
         """Append multiple frame records (buffered when inside a write_session)."""
-        encoded_entries: list[Tuple[Any, Optional[int], Dict[str, Any], bytes]] = []
-        for record in records:
-            frame = record.get("frame")
-            if frame is None:
-                raise AnnotationStoreError("Record must include a 'frame' key.")
-            try:
-                frame_key: Any = int(frame)
-                offset_frame_key: Optional[int] = int(frame_key)
-            except (TypeError, ValueError):
-                frame_key = frame
-                offset_frame_key = None
-            first_key = next(iter(record), None)
-            if first_key == "frame":
-                serializable_record = record
-            else:
-                serializable_record = {"frame": record["frame"]}
-                for k, v in record.items():
-                    if k != "frame":
-                        serializable_record[k] = v
-            raw_line = (
-                json.dumps(
-                    serializable_record, ensure_ascii=False, separators=(",", ":")
-                ).encode("utf-8")
-                + b"\n"
-            )
-            encoded_entries.append((frame_key, offset_frame_key, record, raw_line))
-
+        encoded_entries = encode_frame_records(records)
         if not encoded_entries:
             return 0
 
@@ -1449,13 +819,7 @@ class AnnotationStore:
         record: Dict[str, Any],
     ) -> None:
         """Upsert a single frame record in the append-only store."""
-        try:
-            frame_key = int(frame)
-        except (TypeError, ValueError) as exc:
-            raise AnnotationStoreError(f"Invalid frame number: {frame!r}") from exc
-        payload = dict(record)
-        payload["frame"] = frame_key
-        self.append_frame(payload)
+        self.append_frame(normalize_put_record(frame, record))
 
     def put_frames(
         self,
@@ -1464,16 +828,7 @@ class AnnotationStore:
         """Upsert multiple frame records in a single locked append."""
         if not records:
             return 0
-        normalized: list[Dict[str, Any]] = []
-        for frame, record in records.items():
-            try:
-                frame_key = int(frame)
-            except (TypeError, ValueError) as exc:
-                raise AnnotationStoreError(f"Invalid frame number: {frame!r}") from exc
-            payload = dict(record)
-            payload["frame"] = frame_key
-            normalized.append(payload)
-        return self.append_frames(normalized)
+        return self.append_frames(normalize_put_records(records))
 
     def update_frame(
         self,
@@ -1491,17 +846,7 @@ class AnnotationStore:
         if not self.store_path.exists():
             raise AnnotationStoreError(f"Annotation store not found: {self.store_path}")
 
-        normalized_updates: Dict[int, Dict[str, Any]] = {}
-        for frame, record in updates.items():
-            if frame is None:
-                raise AnnotationStoreError("Frame is required to update a record.")
-            try:
-                frame_key = int(frame)
-            except (TypeError, ValueError) as exc:
-                raise AnnotationStoreError(f"Invalid frame number: {frame!r}") from exc
-            replacement = dict(record)
-            replacement["frame"] = frame_key
-            normalized_updates[frame_key] = replacement
+        normalized_updates = normalize_update_records(updates)
 
         with self._store_write_lock():
             if not self.store_path.exists():
@@ -1509,7 +854,7 @@ class AnnotationStore:
                     f"Annotation store not found: {self.store_path}"
                 )
 
-            self._ensure_explicit_frame_metadata()
+            self._ensure_explicit_frame_metadata(_flush_buffers=False)
             try:
                 pre_update_stat: Optional[os.stat_result] = self.store_path.stat()
             except OSError:
@@ -1517,25 +862,11 @@ class AnnotationStore:
 
             # Pass 1: locate the latest line index for each updated frame so we
             # preserve canonical order while deduplicating superseded rows.
-            last_line_for_update: Dict[int, int] = {}
             try:
                 with self.store_path.open("rb") as fh:
-                    for line_idx, raw_line in enumerate(fh):
-                        if not raw_line.strip():
-                            continue
-                        payload_frame = self._frame_number_from_raw_bytes(raw_line)
-                        if payload_frame is None:
-                            try:
-                                parsed = json.loads(raw_line.decode("utf-8"))
-                            except (UnicodeDecodeError, json.JSONDecodeError):
-                                continue
-                            payload_frame = self._explicit_frame_for_record(parsed)
-                            if payload_frame is None:
-                                raise AnnotationStoreError(
-                                    f"Frame metadata missing while updating {self.store_path}."
-                                )
-                        if payload_frame in normalized_updates:
-                            last_line_for_update[payload_frame] = line_idx
+                    last_line_for_update = scan_update_line_indices(
+                        fh, normalized_updates, store_path=self.store_path
+                    )
             except OSError as exc:
                 raise AnnotationStoreError(
                     f"Failed to read annotation store {self.store_path}: {exc}"
@@ -1566,27 +897,9 @@ class AnnotationStore:
 
             def _iter_updated_lines() -> Iterable[str]:
                 with self.store_path.open("r", encoding="utf-8", newline="\n") as fh:
-                    for line_idx, raw_line in enumerate(fh):
-                        stripped = raw_line.strip()
-                        if not stripped:
-                            yield (
-                                raw_line if raw_line.endswith("\n") else f"{raw_line}\n"
-                            )
-                            continue
-                        payload_frame = self._frame_number_from_raw_line(raw_line)
-                        if payload_frame in normalized_updates:
-                            if last_line_for_update[payload_frame] == line_idx:
-                                yield (
-                                    json.dumps(
-                                        normalized_updates[payload_frame],
-                                        ensure_ascii=False,
-                                        separators=(",", ":"),
-                                    )
-                                    + "\n"
-                                )
-                            # Drop older superseded rows for updated frames.
-                            continue
-                        yield raw_line if raw_line.endswith("\n") else f"{raw_line}\n"
+                    yield from iter_updated_ndjson_lines(
+                        fh, normalized_updates, last_line_for_update
+                    )
 
             try:
                 self._write_lines_atomically(_iter_updated_lines())
@@ -1644,30 +957,19 @@ class AnnotationStore:
         with self._store_write_lock():
             if not self.store_path.exists():
                 return 0
-            self._ensure_explicit_frame_metadata()
+            self._ensure_explicit_frame_metadata(_flush_buffers=False)
             try:
                 pre_compact_stat: Optional[os.stat_result] = self.store_path.stat()
             except OSError:
                 pre_compact_stat = None
 
-            last_line_by_frame: Dict[int, int] = {}
-            last_offset_by_frame: Dict[int, int] = {}
-            total_valid_lines = 0
             try:
                 with self.store_path.open("rb") as fh:
-                    line_idx = 0
-                    while True:
-                        offset = int(fh.tell())
-                        raw_line = fh.readline()
-                        if raw_line == b"":
-                            break
-                        if raw_line.strip():
-                            frame_num = self._frame_number_from_raw_bytes(raw_line)
-                            if frame_num is not None:
-                                total_valid_lines += 1
-                                last_line_by_frame[frame_num] = line_idx
-                                last_offset_by_frame[frame_num] = offset
-                        line_idx += 1
+                    (
+                        last_line_by_frame,
+                        last_offset_by_frame,
+                        total_valid_lines,
+                    ) = scan_compaction_index(fh)
             except OSError as exc:
                 raise AnnotationStoreError(
                     f"Failed to scan annotation store {self.store_path}: {exc}"
@@ -1811,36 +1113,14 @@ class AnnotationStore:
                     AnnotationStore._cache_get_locked(self.store_path, promote=True)
                     return latest_offsets, cached_existing, signature
 
-        latest_offsets: Dict[int, int] = {}
-        total_lines = 0
-        has_legacy_frameless = False
         try:
             with self.store_path.open("rb") as fh:
-                while True:
-                    line_offset = int(fh.tell())
-                    raw_line = fh.readline()
-                    if raw_line == b"":
-                        break
-                    line_frame = self._frame_number_from_raw_bytes(raw_line)
-                    if line_frame is None:
-                        stripped = raw_line.strip()
-                        if (
-                            not has_legacy_frameless
-                            and stripped.startswith(b"{")
-                            and b'"frame"' not in stripped
-                        ):
-                            try:
-                                parsed = json.loads(stripped.decode("utf-8"))
-                            except (UnicodeDecodeError, json.JSONDecodeError):
-                                parsed = None
-                            if (
-                                isinstance(parsed, dict)
-                                and self._explicit_frame_for_record(parsed) is None
-                            ):
-                                has_legacy_frameless = True
-                        continue
-                    total_lines += 1
-                    latest_offsets[line_frame] = line_offset
+                (
+                    latest_offsets,
+                    _unused_matched,
+                    total_lines,
+                    has_legacy_frameless,
+                ) = scan_latest_frame_offsets(fh)
         except OSError:
             return None, None, None
 
@@ -1854,7 +1134,14 @@ class AnnotationStore:
         with AnnotationStore._CACHE_LOCK:
             current = AnnotationStore._cache_get_locked(self.store_path, promote=False)
             if file_unchanged:
-                cache_entry = dict(current) if isinstance(current, dict) else {}
+                cache_entry = (
+                    dict(current)
+                    if isinstance(current, dict)
+                    and self._cache_matches_stat(
+                        current, stat, signature_key="signature"
+                    )
+                    else {}
+                )
                 cache_entry["mtime"] = stat.st_mtime
                 cache_entry["size"] = stat.st_size
                 cache_entry["signature"] = signature
@@ -1891,8 +1178,10 @@ class AnnotationStore:
             cached = AnnotationStore._cache_get_locked(self.store_path, promote=False)
             if not isinstance(cached, dict):
                 return False
-            if cached.get("migration_in_memory") and isinstance(
-                cached.get("records"), dict
+            if (
+                cached.get("migration_in_memory")
+                and isinstance(cached.get("records"), dict)
+                and self._cache_matches_stat(cached, stat, signature_key="signature")
             ):
                 return True
             if cached.get("records_complete") and self._cache_matches_stat(
@@ -1920,51 +1209,27 @@ class AnnotationStore:
         no longer contains any needle, the earlier match is cleared. Also warms
         the store's byte-offset cache during the same sequential pass.
         """
-        needle_tuple = tuple(bytes(n) for n in needles if n)
+        needle_tuple = normalize_byte_needles(needles)
         if not needle_tuple:
             return {}
 
         buffered = self._snapshot_buffered_records()
         cached_records = self._cached_records_or_empty()
         if cached_records:
-            matched: Dict[int, Dict[str, Any]] = {}
-            for frame_key, rec in cached_records.items():
-                if not isinstance(rec, dict):
-                    continue
-                try:
-                    f_int = int(frame_key)
-                except (TypeError, ValueError):
-                    continue
-                if record_predicate is not None:
-                    if record_predicate(rec):
-                        matched[f_int] = rec
-                else:
-                    matched[f_int] = rec
-            for frame_key, rec in buffered.items():
-                if not isinstance(rec, dict):
-                    continue
-                try:
-                    f_int = int(frame_key)
-                except (TypeError, ValueError):
-                    continue
-                if record_predicate is None or record_predicate(rec):
-                    matched[f_int] = rec
-                else:
-                    matched.pop(f_int, None)
-            return matched
+            return filter_records_by_byte_needles(
+                cached_records,
+                needle_tuple,
+                buffered=buffered,
+                record_predicate=record_predicate,
+            )
 
         if not self.store_path.exists():
-            matched = {}
-            for frame_key, rec in buffered.items():
-                if not isinstance(rec, dict):
-                    continue
-                try:
-                    f_int = int(frame_key)
-                except (TypeError, ValueError):
-                    continue
-                if record_predicate is None or record_predicate(rec):
-                    matched[f_int] = rec
-            return matched
+            return filter_records_by_byte_needles(
+                {},
+                needle_tuple,
+                buffered=buffered,
+                record_predicate=record_predicate,
+            )
 
         try:
             stat = self.store_path.stat()
@@ -1972,69 +1237,24 @@ class AnnotationStore:
             return {}
         signature = self._stat_signature(stat)
 
-        latest_offsets: Dict[int, int] = {}
-        matched_latest_offsets: Dict[int, int] = {}
-        total_lines = 0
-        has_legacy_frameless = False
-
         try:
             with self.store_path.open("rb") as fh:
-                while True:
-                    line_offset = int(fh.tell())
-                    raw_line = fh.readline()
-                    if raw_line == b"":
-                        break
-                    line_frame = self._frame_number_from_raw_bytes(raw_line)
-                    if line_frame is None:
-                        stripped = raw_line.strip()
-                        if (
-                            not has_legacy_frameless
-                            and stripped.startswith(b"{")
-                            and b'"frame"' not in stripped
-                        ):
-                            try:
-                                parsed = json.loads(stripped.decode("utf-8"))
-                            except (UnicodeDecodeError, json.JSONDecodeError):
-                                parsed = None
-                            if (
-                                isinstance(parsed, dict)
-                                and self._explicit_frame_for_record(parsed) is None
-                            ):
-                                has_legacy_frameless = True
-                        continue
-                    total_lines += 1
-                    latest_offsets[line_frame] = line_offset
-                    if any(needle in raw_line for needle in needle_tuple):
-                        matched_latest_offsets[line_frame] = line_offset
-                    else:
-                        matched_latest_offsets.pop(line_frame, None)
+                (
+                    latest_offsets,
+                    matched_latest_offsets,
+                    total_lines,
+                    has_legacy_frameless,
+                ) = scan_latest_frame_offsets(fh, needles=needle_tuple)
         except OSError:
             return {}
 
         if has_legacy_frameless:
-            loaded = self._load_records()
-            matched = {}
-            for frame_key, rec in loaded.items():
-                if not isinstance(rec, dict):
-                    continue
-                try:
-                    f_int = int(frame_key)
-                except (TypeError, ValueError):
-                    continue
-                if record_predicate is None or record_predicate(rec):
-                    matched[f_int] = rec
-            for frame_key, rec in buffered.items():
-                if not isinstance(rec, dict):
-                    continue
-                try:
-                    f_int = int(frame_key)
-                except (TypeError, ValueError):
-                    continue
-                if record_predicate is None or record_predicate(rec):
-                    matched[f_int] = rec
-                else:
-                    matched.pop(f_int, None)
-            return matched
+            return filter_records_by_byte_needles(
+                self._load_records(),
+                needle_tuple,
+                buffered=buffered,
+                record_predicate=record_predicate,
+            )
 
         # Publish the warmed offset index into the shared cache when unchanged.
         try:
@@ -2053,7 +1273,14 @@ class AnnotationStore:
                     and current.get("latest_offset_signature") == signature
                     and isinstance(current.get("latest_frame_offsets"), dict)
                 ):
-                    cache_entry = dict(current) if isinstance(current, dict) else {}
+                    cache_entry = (
+                        dict(current)
+                        if isinstance(current, dict)
+                        and self._cache_matches_stat(
+                            current, stat, signature_key="signature"
+                        )
+                        else {}
+                    )
                     cache_entry["mtime"] = stat.st_mtime
                     cache_entry["size"] = stat.st_size
                     cache_entry["signature"] = signature
@@ -2066,39 +1293,22 @@ class AnnotationStore:
 
         results: Dict[int, Dict[str, Any]] = {}
         if matched_latest_offsets:
-            seeks = sorted(
-                ((offset, frame) for frame, offset in matched_latest_offsets.items()),
-                key=lambda item: item[0],
-            )
             try:
                 with self.store_path.open("rb") as fh:
-                    for offset, frame in seeks:
-                        fh.seek(offset)
-                        raw_line = fh.readline()
-                        try:
-                            data = json.loads(raw_line.decode("utf-8"))
-                        except (UnicodeDecodeError, json.JSONDecodeError):
-                            continue
-                        if not isinstance(data, dict):
-                            continue
-                        if record_predicate is not None and not record_predicate(data):
-                            continue
-                        results[int(frame)] = data
+                    results = read_matched_offsets_from_stream(
+                        fh,
+                        matched_latest_offsets,
+                        record_predicate=record_predicate,
+                    )
             except OSError:
                 pass
 
-        for frame_key, rec in buffered.items():
-            if not isinstance(rec, dict):
-                continue
-            try:
-                f_int = int(frame_key)
-            except (TypeError, ValueError):
-                continue
-            if record_predicate is None or record_predicate(rec):
-                results[f_int] = rec
-            else:
-                results.pop(f_int, None)
-        return results
+        return apply_buffered_needle_overlay(
+            results,
+            buffered,
+            needle_tuple,
+            record_predicate=record_predicate,
+        )
 
     def stats(self) -> Dict[str, Any]:
         """Return lightweight store metrics (unique frames, total/redundant lines, size)."""
@@ -2217,13 +1427,11 @@ class AnnotationStore:
                 with self.store_path.open("rb") as fh:
                     fh.seek(int(offset))
                     raw_line = fh.readline()
-                data = json.loads(raw_line.decode("utf-8"))
-                explicit = self._explicit_frame_for_record(data)
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                data = decode_ndjson_frame_record(raw_line, frame_key)
+            except OSError:
                 data = None
-                explicit = None
 
-            if explicit == frame_key and isinstance(data, dict):
+            if data is not None:
                 with AnnotationStore._CACHE_LOCK:
                     current = AnnotationStore._cache_get_locked(
                         self.store_path, promote=False
@@ -2290,11 +1498,11 @@ class AnnotationStore:
                 return results
             if cache_entry.get("has_legacy_frameless"):
                 loaded = self._load_records()
-                return {
-                    frame: loaded[frame]
-                    for frame in frame_keys
-                    if isinstance(loaded.get(frame), dict)
-                }
+                for frame in frame_keys:
+                    rec = loaded.get(frame)
+                    if isinstance(rec, dict):
+                        results[frame] = rec
+                return results
 
             pending_seeks: list[Tuple[int, int]] = []
             with AnnotationStore._CACHE_LOCK:
@@ -2325,13 +1533,8 @@ class AnnotationStore:
                     for offset, frame in pending_seeks:
                         fh.seek(offset)
                         raw_line = fh.readline()
-                        try:
-                            data = json.loads(raw_line.decode("utf-8"))
-                        except (UnicodeDecodeError, json.JSONDecodeError):
-                            saw_mismatch = True
-                            continue
-                        explicit = self._explicit_frame_for_record(data)
-                        if explicit != frame or not isinstance(data, dict):
+                        data = decode_ndjson_frame_record(raw_line, frame)
+                        if data is None:
                             saw_mismatch = True
                             continue
                         results[frame] = data
@@ -2383,11 +1586,7 @@ class AnnotationStore:
         if cached_records:
             with AnnotationStore._CACHE_LOCK:
                 base_frames = list(cached_records.keys())
-            if not buffered_frames:
-                return base_frames
-            seen = set(base_frames)
-            base_frames.extend(f for f in buffered_frames if f not in seen)
-            return base_frames
+            return merge_frame_numbers(base_frames, buffered_frames)
         offsets, cache_entry, _sig = self._ensure_latest_offsets()
         if offsets is None or cache_entry is None:
             return list(buffered_frames)
@@ -2395,18 +1594,10 @@ class AnnotationStore:
             loaded = self._load_records()
             with AnnotationStore._CACHE_LOCK:
                 base_frames = list(loaded.keys())
-            if not buffered_frames:
-                return base_frames
-            seen = set(base_frames)
-            base_frames.extend(f for f in buffered_frames if f not in seen)
-            return base_frames
+            return merge_frame_numbers(base_frames, buffered_frames)
         with AnnotationStore._CACHE_LOCK:
             base_frames = list(offsets.keys())
-        if not buffered_frames:
-            return base_frames
-        seen = set(base_frames)
-        base_frames.extend(f for f in buffered_frames if f not in seen)
-        return base_frames
+        return merge_frame_numbers(base_frames, buffered_frames)
 
     def _cached_records_or_empty(self) -> Dict[int, Dict[str, Any]]:
         cached = AnnotationStore._cache_get(self.store_path)
@@ -2419,8 +1610,6 @@ class AnnotationStore:
             )
         ):
             return {}
-        if bool(cached.get("migration_in_memory", False)):
-            return cached["records"]
         try:
             stat = self.store_path.stat()
         except OSError:
@@ -2435,7 +1624,8 @@ class AnnotationStore:
         self._flush_active_buffers_for_path(self.store_path)
         for attempt in range(2):
             if not self.store_path.exists():
-                return self._cached_records_or_empty()
+                AnnotationStore.invalidate_cache(self.store_path)
+                return {}
 
             try:
                 stat = self.store_path.stat()
@@ -2443,7 +1633,7 @@ class AnnotationStore:
                 AnnotationStore.invalidate_cache(self.store_path)
                 if attempt == 0:
                     continue
-                return self._cached_records_or_empty()
+                return {}
 
             cached = AnnotationStore._cache_get(self.store_path)
             cached_records = (
@@ -2457,9 +1647,11 @@ class AnnotationStore:
                 else False
             )
             if (
-                cached
+                not force_reload
+                and cached
                 and cached.get("migration_in_memory")
                 and cached_records is not None
+                and self._cache_matches_stat(cached, stat, signature_key="signature")
             ):
                 return cached_records
             if (
@@ -2474,6 +1666,13 @@ class AnnotationStore:
             # Only pay the migration cost when the cache is stale or missing.
             # This avoids re-reading large NDJSON stores on every frame render.
             self._ensure_explicit_frame_metadata()
+            try:
+                stat = self.store_path.stat()
+            except FileNotFoundError:
+                AnnotationStore.invalidate_cache(self.store_path)
+                if attempt == 0:
+                    continue
+                return {}
             cached = AnnotationStore._cache_get(self.store_path)
             cached_records = (
                 cached.get("records")
@@ -2484,39 +1683,15 @@ class AnnotationStore:
                 cached
                 and cached.get("migration_in_memory")
                 and cached_records is not None
+                and self._cache_matches_stat(cached, stat, signature_key="signature")
             ):
                 return cached_records
-            try:
-                stat = self.store_path.stat()
-            except FileNotFoundError:
-                AnnotationStore.invalidate_cache(self.store_path)
-                if attempt == 0:
-                    continue
-                return self._cached_records_or_empty()
 
-            records: Dict[int, Dict[str, Any]] = {}
             try:
                 with self.store_path.open("r", encoding="utf-8") as fh:
-                    for line in fh:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            data = json.loads(line)
-                        except json.JSONDecodeError:
-                            logger.warning(
-                                "Skipping invalid annotation store line in %s",
-                                self.store_path,
-                            )
-                            continue
-                        frame = self._explicit_frame_for_record(data)
-                        if frame is None:
-                            logger.warning(
-                                "Skipping annotation store row without explicit frame in %s",
-                                self.store_path,
-                            )
-                            continue
-                        records[int(frame)] = data
+                    records = parse_ndjson_records_stream(
+                        fh, store_path=self.store_path
+                    )
             except FileNotFoundError:
                 AnnotationStore.invalidate_cache(self.store_path)
                 if attempt == 0:
@@ -2543,20 +1718,7 @@ class AnnotationStore:
     def _normalize_protected_frames(
         protected_frames: Optional[Iterable[int]],
     ) -> Set[int]:
-        protected: Set[int] = set()
-        if protected_frames is None:
-            return protected
-        for frame in protected_frames:
-            if frame is None:
-                continue
-            try:
-                protected.add(int(frame))
-            except (TypeError, ValueError):
-                logger.warning(
-                    "Ignoring non-integer protected frame entry %r during store pruning.",
-                    frame,
-                )
-        return protected
+        return normalize_protected_frames(protected_frames)
 
     def remove_frames_after(
         self,
@@ -2646,18 +1808,12 @@ class AnnotationStore:
         record: Dict[str, Any],
     ) -> None:
         frame_file = Path(frame_file)
-        stub = {
-            "annotation_store": self.store_path.name,
-            "frame": frame,
-            "version": AnnotationStore.STUB_VERSION,
-            "imagePath": record.get("imagePath"),
-            "imageHeight": record.get("imageHeight"),
-            "imageWidth": record.get("imageWidth"),
-        }
-        if record.get("caption") is not None:
-            stub["caption"] = record["caption"]
-        if record.get("flags"):
-            stub["flags"] = record["flags"]
+        stub = build_labelme_stub_payload(
+            self.store_path.name,
+            frame,
+            record,
+            stub_version=AnnotationStore.STUB_VERSION,
+        )
         atomic_write_json(
             frame_file,
             stub,
@@ -2667,104 +1823,49 @@ class AnnotationStore:
         )
 
 
-def _record_to_labelme_payload(record: Dict[str, Any]) -> Dict[str, Any]:
-    payload: Dict[str, Any] = {
-        "version": record.get("version") or "annolid",
-        "flags": record.get("flags", {}),
-        "shapes": record.get("shapes", []),
-        "imagePath": record.get("imagePath"),
-        "imageData": record.get("imageData"),
-        "imageHeight": record.get("imageHeight"),
-        "imageWidth": record.get("imageWidth"),
-        "caption": record.get("caption"),
-    }
-
-    for key, value in (record.get("otherData") or {}).items():
-        payload[key] = value
-
-    return payload
+install_labelme_json_store_hook()
 
 
-def _load_from_store(path: Path) -> Dict[str, Any]:
-    frame = AnnotationStore.frame_number_from_path(path)
-    if frame is None:
-        raise AnnotationStoreError(f"Cannot infer frame number from path {path}")
-    store = AnnotationStore.for_frame_path(path)
-    record = store.get_frame_fast(frame)
-    if record is None:
-        raise AnnotationStoreError(
-            f"Frame {frame} not present in store {store.store_path}"
-        )
-    return _record_to_labelme_payload(record)
-
-
-def _resolve_stub(data: Dict[str, Any], source: Union[str, Path]) -> Dict[str, Any]:
-    annotation_store = data.get("annotation_store")
-    if not annotation_store:
-        return data
-
-    frame = data.get("frame")
-    if frame is None:
-        raise AnnotationStoreError("Annotation stub missing frame identifier.")
-
-    store = AnnotationStore.for_frame_path(source, annotation_store)
-    record = store.get_frame_fast(frame)
-    if record is None and not isinstance(frame, int):
-        try:
-            int(frame)
-        except (TypeError, ValueError):
-            record = store.get_frame(frame)
-    if record is None:
-        raise AnnotationStoreError(
-            f"Frame {frame} not present in store {store.store_path}"
-        )
-
-    return _record_to_labelme_payload(record)
-
-
-def load_labelme_json(path: Union[str, Path]) -> Dict[str, Any]:
-    """Load a labelme-style JSON file with annotation store support."""
-    path = Path(path)
-    try:
-        with path.open("r", encoding="utf-8") as fh:
-            data = _ORIGINAL_JSON_LOAD(fh)
-    except FileNotFoundError:
-        return _load_from_store(path)
-
-    if not isinstance(data, dict) or "annotation_store" not in data:
-        return data
-
-    return _resolve_stub(data, path)
-
-
-def _patched_json_load(fp, *args, **kwargs):
-    result = _ORIGINAL_JSON_LOAD(fp, *args, **kwargs)
-    if (
-        not isinstance(result, dict)
-        or "annotation_store" not in result
-        or "shapes" in result
-    ):
-        return result
-    if os.environ.get("ANNOLID_DISABLE_JSON_LOAD_SHIM", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-    }:
-        return result
-
-    source_name = getattr(fp, "name", None)
-    if not source_name or not isinstance(source_name, (str, os.PathLike)):
-        return result
-
-    try:
-        return _resolve_stub(result, Path(source_name))
-    except AnnotationStoreError as exc:
-        logger.warning(
-            "Failed to resolve annotation store reference for %s: %s", source_name, exc
-        )
-        return result
-
-
-if not getattr(json, "_annolid_store_patched", False):
-    json._annolid_store_patched = True
-    json.load = _patched_json_load
+__all__ = [
+    "AnnotationStore",
+    "AnnotationStoreError",
+    "AnnotationStoreWriteSession",
+    "STORE_SUFFIX",
+    "STUB_VERSION",
+    "apply_buffered_needle_overlay",
+    "binary_stream_needs_frame_migration",
+    "build_labelme_stub_payload",
+    "decode_ndjson_frame_record",
+    "derive_store_path",
+    "discover_manual_seed_frames",
+    "encode_frame_record",
+    "encode_frame_records",
+    "explicit_frame_for_record",
+    "filter_records_by_byte_needles",
+    "frame_key_for_record",
+    "frame_number_from_path",
+    "frame_number_from_raw_bytes",
+    "frame_number_from_raw_line",
+    "install_labelme_json_store_hook",
+    "is_legacy_frameless_raw_bytes",
+    "iter_updated_ndjson_lines",
+    "legacy_frame_for_index",
+    "load_labelme_json",
+    "merge_frame_numbers",
+    "migrate_raw_lines_with_explicit_frames",
+    "normalize_byte_needles",
+    "normalize_protected_frames",
+    "normalize_put_record",
+    "normalize_put_records",
+    "normalize_update_records",
+    "parse_ndjson_records_stream",
+    "raw_bytes_contain_any_needle",
+    "raw_lines_need_frame_migration",
+    "read_matched_offsets_from_stream",
+    "record_matches_byte_needles",
+    "scan_compaction_index",
+    "scan_latest_frame_offsets",
+    "scan_update_line_indices",
+    "serialize_record_line",
+    "store_write_lock",
+]

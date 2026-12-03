@@ -659,9 +659,11 @@ def download_file(
     client: BoxApiClient, file_id: str, local_file_path: str | Path
 ) -> Path:
     """Download a Box file to local disk and return written path."""
+    from annolid.utils.atomic_io import atomic_write_bytes
+
     out_path = Path(local_file_path).expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(client.download_file_content(file_id=str(file_id)))
+    atomic_write_bytes(out_path, client.download_file_content(file_id=str(file_id)))
     return out_path
 
 

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional, Tuple, Union
 
@@ -271,6 +273,95 @@ def atomic_write_dataframe_csv(
                 pass
 
 
+def _atomic_copy2(src_path: Path, dst_path: Path) -> None:
+    """Copy ``src_path`` to ``dst_path`` atomically via a synced sibling temp file."""
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(dst_path.parent),
+            prefix=f".{dst_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as dst_fh:
+            tmp_path = Path(dst_fh.name)
+            with src_path.open("rb") as src_fh:
+                shutil.copyfileobj(src_fh, dst_fh)
+            dst_fh.flush()
+            try:
+                os.fsync(dst_fh.fileno())
+            except OSError:
+                pass
+        try:
+            shutil.copystat(src_path, tmp_path)
+        except OSError:
+            pass
+        os.replace(tmp_path, dst_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def install_file(
+    src: Union[str, Path],
+    dst: Union[str, Path],
+    *,
+    mode: str = "copy",
+    overwrite: bool = True,
+) -> None:
+    """Install ``src`` at ``dst`` safely with samefile protection and atomic staging.
+
+    Args:
+        src: Existing source file path.
+        dst: Destination file path (parent directories are created as needed).
+        mode: One of ``"copy"``, ``"hardlink"``, or ``"symlink"``. Both
+            ``"hardlink"`` and ``"symlink"`` fall back to an atomic copy when
+            the underlying link operation fails with ``OSError``.
+        overwrite: When ``False``, leave an existing destination untouched.
+    """
+    if mode not in {"copy", "symlink", "hardlink"}:
+        raise ValueError(f"Unsupported install mode: {mode!r}")
+
+    src_path = Path(src)
+    dst_path = Path(dst)
+
+    if dst_path.exists() or dst_path.is_symlink():
+        try:
+            if src_path.exists() and os.path.samefile(src_path, dst_path):
+                return
+        except OSError:
+            pass
+        if not overwrite:
+            return
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if mode == "copy":
+        _atomic_copy2(src_path, dst_path)
+        return
+
+    tmp_link = dst_path.parent / (
+        f".{dst_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    )
+    try:
+        if mode == "hardlink":
+            os.link(src_path, tmp_link)
+        else:
+            os.symlink(src_path, tmp_link)
+        os.replace(tmp_link, dst_path)
+        return
+    except OSError:
+        try:
+            tmp_link.unlink(missing_ok=True)
+        except OSError:
+            pass
+        _atomic_copy2(src_path, dst_path)
+
+
 __all__ = [
     "atomic_write_bytes",
     "atomic_write_dataframe_csv",
@@ -278,4 +369,5 @@ __all__ = [
     "atomic_write_private_json",
     "atomic_write_private_text",
     "atomic_write_text",
+    "install_file",
 ]

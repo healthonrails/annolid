@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any, Iterable, Mapping
+
+logger = logging.getLogger(__name__)
 
 BODY_PART_SEMANTIC_TYPE = "body_part"
 
@@ -874,7 +877,6 @@ _SCENE_OR_APPARATUS_TOKENS: frozenset[str] = frozenset(
         "wheel",
         "feeder",
         "hopper",
-        "dish",
         "tray",
         "".join(("trou", "gh")),
         "pellet",
@@ -1071,33 +1073,51 @@ def folder_has_body_part_annotations(
 
     # 3. Probe evenly spaced frames in AnnotationStore when present
     try:
-        from annolid.utils.annotation_store import AnnotationStore
-
-        store = AnnotationStore.for_frame_path(folder / f"{folder.name}_000000000.json")
-        if store.store_path.is_file():
-            frame_nums = sorted(int(f) for f in store.iter_frames())
-            if len(frame_nums) <= probe_budget:
-                sampled_frames = frame_nums
-            else:
-                step = max(1, (len(frame_nums) - 1) // max(1, probe_budget - 1))
-                idxs = list(
-                    dict.fromkeys(
-                        [
-                            *(i * step for i in range(probe_budget - 1)),
-                            len(frame_nums) - 1,
-                        ]
+        from annolid.utils.annotation_store import (
+            AnnotationStore,
+            AnnotationStoreError,
+        )
+    except ImportError:
+        logger.debug(
+            "AnnotationStore unavailable when probing body-part polygons in %s",
+            folder,
+            exc_info=True,
+        )
+    else:
+        try:
+            store = AnnotationStore.for_frame_path(
+                folder / f"{folder.name}_000000000.json"
+            )
+            if store.store_path.is_file():
+                frame_nums = sorted(int(f) for f in store.iter_frames())
+                if len(frame_nums) <= probe_budget:
+                    sampled_frames = frame_nums
+                else:
+                    step = max(1, (len(frame_nums) - 1) // max(1, probe_budget - 1))
+                    idxs = list(
+                        dict.fromkeys(
+                            [
+                                *(i * step for i in range(probe_budget - 1)),
+                                len(frame_nums) - 1,
+                            ]
+                        )
                     )
-                )
-                sampled_frames = [frame_nums[min(i, len(frame_nums) - 1)] for i in idxs]
-            for frame_no in sampled_frames:
-                rec = store.get_frame(int(frame_no))
-                shapes = rec.get("shapes") if isinstance(rec, Mapping) else None
-                if isinstance(shapes, list) and has_body_part_polygon_annotations(
-                    shapes
-                ):
-                    return True
-    except Exception:
-        pass
+                    sampled_frames = [
+                        frame_nums[min(i, len(frame_nums) - 1)] for i in idxs
+                    ]
+                for frame_no in sampled_frames:
+                    rec = store.get_frame(int(frame_no))
+                    shapes = rec.get("shapes") if isinstance(rec, Mapping) else None
+                    if isinstance(shapes, list) and has_body_part_polygon_annotations(
+                        shapes
+                    ):
+                        return True
+        except (AnnotationStoreError, OSError, ValueError, TypeError):
+            logger.debug(
+                "Failed to probe AnnotationStore for body-part polygons in %s",
+                folder,
+                exc_info=True,
+            )
     return False
 
 

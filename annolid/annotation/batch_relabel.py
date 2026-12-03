@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import copy
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 from annolid.utils.annotation_store import AnnotationStore
+from annolid.utils.atomic_io import atomic_write_json
 
 
 @dataclass(frozen=True)
@@ -69,80 +71,81 @@ def _rename_shapes_in_payload(payload: Dict[str, Any], old: str, new: str) -> in
 def _write_json_atomic(
     path: Path, payload: Dict[str, Any], *, pretty: bool = True
 ) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    text = (
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-        if pretty
-        else json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    atomic_write_json(
+        path,
+        payload,
+        indent=2 if pretty else None,
+        ensure_ascii=False,
+        separators=None if pretty else (",", ":"),
+        trailing_newline=pretty,
     )
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+
+
+def _is_store_stub(payload: Dict[str, Any]) -> bool:
+    return "annotation_store" in payload and not isinstance(payload.get("shapes"), list)
 
 
 def _process_labelme_json(
     path: Path, old: str, new: str, *, dry_run: bool
-) -> Tuple[int, bool]:
+) -> Tuple[int, bool, Optional[int]]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
-        return 0, False
+        return 0, False, None
     if not isinstance(payload, dict):
-        return 0, False
+        return 0, False, None
     # Do not rewrite annotation-store stubs that only reference NDJSON.
-    if "annotation_store" in payload and not isinstance(payload.get("shapes"), list):
-        return 0, False
+    if _is_store_stub(payload):
+        return 0, False, None
 
+    frame_num = AnnotationStore.frame_number_from_path(path)
     changed_shapes = _rename_shapes_in_payload(payload, old, new)
     if changed_shapes <= 0:
-        return 0, False
+        return 0, False, frame_num
     if not dry_run:
         _write_json_atomic(path, payload)
-    return changed_shapes, True
+    return changed_shapes, True, frame_num
 
 
 def _process_annotation_store(
-    path: Path, old: str, new: str, *, dry_run: bool
+    path: Path,
+    old: str,
+    new: str,
+    *,
+    dry_run: bool,
+    skip_frames: Optional[Set[int]] = None,
 ) -> Tuple[int, int, bool]:
+    store = AnnotationStore(path)
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        records = store.iter_records()
     except Exception:
         return 0, 0, False
 
     changed_shapes = 0
     changed_records = 0
-    out_lines: List[str] = []
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            out_lines.append(line)
+    updates: Dict[int, Dict[str, Any]] = {}
+    for frame_key, payload in records.items():
+        if not isinstance(payload, dict):
             continue
         try:
-            payload = json.loads(stripped)
-        except Exception:
-            out_lines.append(line)
+            frame_int = int(frame_key)
+        except (TypeError, ValueError):
             continue
-        if not isinstance(payload, dict):
-            out_lines.append(line)
+        if skip_frames and frame_int in skip_frames:
             continue
 
-        changed = _rename_shapes_in_payload(payload, old, new)
+        candidate = copy.deepcopy(payload)
+        changed = _rename_shapes_in_payload(candidate, old, new)
         if changed > 0:
             changed_records += 1
             changed_shapes += changed
-            out_lines.append(
-                json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-            )
-        else:
-            out_lines.append(line)
+            updates[frame_int] = candidate
 
     if changed_records <= 0:
         return 0, 0, False
 
     if not dry_run:
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-        tmp.replace(path)
-        AnnotationStore.invalidate_cache(path)
+        store.update_frames(updates)
     return changed_shapes, changed_records, True
 
 
@@ -154,6 +157,7 @@ def collect_label_counts(
 ) -> Dict[str, int]:
     root_path = Path(root).expanduser().resolve()
     counts: Dict[str, int] = {}
+    disk_frames_by_dir: Dict[Path, Set[int]] = {}
 
     def _bump(label: str) -> None:
         token = str(label or "").strip()
@@ -169,12 +173,13 @@ def collect_label_counts(
                 payload = json.loads(path.read_text(encoding="utf-8"))
             except Exception:
                 continue
-            if not isinstance(payload, dict):
+            if not isinstance(payload, dict) or _is_store_stub(payload):
                 continue
-            if "annotation_store" in payload and not isinstance(
-                payload.get("shapes"), list
-            ):
-                continue
+            frame_num = AnnotationStore.frame_number_from_path(path)
+            if frame_num is not None:
+                disk_frames_by_dir.setdefault(path.parent.resolve(), set()).add(
+                    int(frame_num)
+                )
             shapes = payload.get("shapes")
             if not isinstance(shapes, list):
                 continue
@@ -188,19 +193,20 @@ def collect_label_counts(
         for path in root_path.rglob(pattern):
             if not path.is_file():
                 continue
+            store = AnnotationStore(path)
             try:
-                lines = path.read_text(encoding="utf-8").splitlines()
+                records = store.iter_records()
             except Exception:
                 continue
-            for line in lines:
-                stripped = line.strip()
-                if not stripped:
+            disk_frames = disk_frames_by_dir.get(path.parent.resolve(), set())
+            for frame_key, payload in records.items():
+                if not isinstance(payload, dict):
                     continue
                 try:
-                    payload = json.loads(stripped)
-                except Exception:
+                    frame_int = int(frame_key)
+                except (TypeError, ValueError):
                     continue
-                if not isinstance(payload, dict):
+                if frame_int in disk_frames:
                     continue
                 shapes = payload.get("shapes")
                 if not isinstance(shapes, list):
@@ -237,15 +243,20 @@ def run_batch_relabel(
     store_updated = 0
     shapes_renamed = 0
     records_updated = 0
+    disk_frames_by_dir: Dict[Path, Set[int]] = {}
 
     if include_json_files:
         for path in root_path.rglob("*.json"):
             if not path.is_file() or _is_non_annotation_json(path):
                 continue
             json_scanned += 1
-            changed_shapes, changed_file = _process_labelme_json(
+            changed_shapes, changed_file, frame_num = _process_labelme_json(
                 path, old, new, dry_run=dry_run
             )
+            if frame_num is not None:
+                disk_frames_by_dir.setdefault(path.parent.resolve(), set()).add(
+                    int(frame_num)
+                )
             shapes_renamed += int(changed_shapes)
             if changed_file:
                 json_updated += 1
@@ -256,8 +267,13 @@ def run_batch_relabel(
             if not path.is_file():
                 continue
             store_scanned += 1
+            skip_frames = disk_frames_by_dir.get(path.parent.resolve())
             changed_shapes, changed_rows, changed_file = _process_annotation_store(
-                path, old, new, dry_run=dry_run
+                path,
+                old,
+                new,
+                dry_run=dry_run,
+                skip_frames=skip_frames,
             )
             shapes_renamed += int(changed_shapes)
             records_updated += int(changed_rows)

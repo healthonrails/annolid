@@ -2,6 +2,7 @@
 # python annolid/main.py --labelme2yolo /path/to/labelme_json_folder/ --val_size 0.1 --test_size 0.1
 # Refer to https://docs.ultralytics.com/datasets/pose/#dataset-yaml-format for more details.
 import hashlib
+import logging
 import math
 import os
 import re
@@ -41,6 +42,8 @@ from annolid.utils.body_part_shapes import (
     is_body_part_shape_payload,
 )
 from annolid.utils.zone_shapes import is_zone_shape_payload
+
+logger = logging.getLogger(__name__)
 
 _SPLIT_NAME_PATTERN = re.compile(
     r"^(train(?:ing)?|val|valid(?:ation)?|test)(?:[_-].+)?$",
@@ -1659,7 +1662,10 @@ class Labelme2YOLO:
             x = float(point[0]) / image_width
             y = float(point[1]) / image_height
             if include_visibility:
-                visibility = int(visibility_from_labelme_shape(labelme_shape))
+                vis = visibility_from_labelme_shape(labelme_shape)
+                visibility = (
+                    int(vis) if vis is not None else int(KeypointVisibility.VISIBLE)
+                )
                 scaled_points.extend([x, y, visibility])
             else:
                 scaled_points.extend([x, y])
@@ -1759,8 +1765,12 @@ class Labelme2YOLO:
                 src_ext = Path(source_image_path).suffix.lower()
                 if src_ext in (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"):
                     ext = src_ext
-            except Exception:
-                pass
+            except (TypeError, ValueError, OSError):
+                logger.debug(
+                    "Ignoring invalid source_image_path suffix for %r",
+                    source_image_path,
+                    exc_info=True,
+                )
         if ext == ".png":
             image_path_field = json_data.get("imagePath")
             if isinstance(image_path_field, str) and image_path_field.strip():
@@ -1768,8 +1778,12 @@ class Labelme2YOLO:
                     field_ext = Path(image_path_field).suffix.lower()
                     if field_ext in (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"):
                         ext = field_ext
-                except Exception:
-                    pass
+                except (TypeError, ValueError, OSError):
+                    logger.debug(
+                        "Ignoring invalid imagePath suffix for %r",
+                        image_path_field,
+                        exc_info=True,
+                    )
         img_name = f"{output_stem}{ext}"
         img_path = os.path.join(image_dir_path, target_dir, img_name)
 

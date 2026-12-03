@@ -200,9 +200,64 @@ def _zone_occupancy_flags(zone_specs, cx: float, cy: float) -> list[int]:
     return flags
 
 
-def _existing_csv_covers_all_frames(csv_path: Path, required_frames: set[int]) -> bool:
+def _latest_annotation_source_mtime_ns(
+    json_folder_path: Path,
+    json_files: list[str] | None = None,
+) -> int:
+    """Return the latest mtime_ns across disk JSONs, AnnotationStore, and zone specs."""
+    latest_ns = -1
+    try:
+        store = AnnotationStore.for_frame_path(
+            json_folder_path / f"{json_folder_path.name}_000000000.json"
+        )
+        if store.store_path.exists():
+            latest_ns = max(latest_ns, int(store.store_path.stat().st_mtime_ns))
+        latest_ns = max(latest_ns, int(store.buffered_mtime_ns()))
+    except OSError:
+        pass
+
+    zone_file_candidate = (
+        json_folder_path.parent / f"{json_folder_path.name}_zones.json"
+    )
+    try:
+        if zone_file_candidate.exists():
+            latest_ns = max(latest_ns, int(zone_file_candidate.stat().st_mtime_ns))
+    except OSError:
+        pass
+
+    if json_files is not None:
+        candidates = (json_folder_path / name for name in json_files)
+    else:
+        candidates = json_folder_path.glob("*.json")
+    for candidate in candidates:
+        try:
+            if candidate.exists():
+                latest_ns = max(latest_ns, int(candidate.stat().st_mtime_ns))
+        except OSError:
+            continue
+    return latest_ns
+
+
+def _existing_csv_covers_all_frames(
+    csv_path: Path,
+    required_frames: set[int],
+    *,
+    json_folder_path: Path | None = None,
+    json_files: list[str] | None = None,
+) -> bool:
     if not csv_path.exists() or not required_frames:
         return False
+
+    if json_folder_path is not None:
+        try:
+            csv_mtime_ns = int(csv_path.stat().st_mtime_ns)
+        except OSError:
+            return False
+        source_mtime_ns = _latest_annotation_source_mtime_ns(
+            json_folder_path, json_files=json_files
+        )
+        if source_mtime_ns > csv_mtime_ns:
+            return False
 
     try:
         with csv_path.open("r", newline="", encoding="utf-8") as handle:
@@ -234,6 +289,7 @@ def _existing_csv_covers_all_frames(csv_path: Path, required_frames: set[int]) -
 def _temporary_sibling(path: Path) -> Path:
     """Return a unique temporary path beside ``path`` for atomic replacement."""
 
+    path.parent.mkdir(parents=True, exist_ok=True)
     file_descriptor, raw_path = tempfile.mkstemp(
         prefix=f".{path.name}.",
         suffix=".tmp",
@@ -280,8 +336,11 @@ def convert_json_to_csv(
         "tracking_id",
     ]
 
+    json_folder_path = Path(json_folder)
     if csv_file is None:
-        csv_file = json_folder + "_tracking.csv"
+        csv_file = str(
+            json_folder_path.parent / f"{json_folder_path.name}_tracking.csv"
+        )
 
     def _normalize_tracking_id(value):
         if value is None:
@@ -349,7 +408,6 @@ def convert_json_to_csv(
     fps_value = _normalize_fps(fps)
     video_fps_checked = False
 
-    json_folder_path = Path(json_folder)
     video_path_for_bounds = _find_video_for_json_folder(json_folder_path)
     video_frame_count = _video_frame_count(video_path_for_bounds)
     max_valid_frame = (
@@ -362,6 +420,10 @@ def convert_json_to_csv(
     )
     if not json_files:
         return f"No annotation files found in {json_folder}."
+
+    source_latest_mtime_ns = _latest_annotation_source_mtime_ns(
+        json_folder_path, json_files=json_files
+    )
 
     zone_specs, zone_columns = _resolve_tracked_zone_specs(json_folder_path, json_files)
     tracked_header = [
@@ -377,6 +439,11 @@ def convert_json_to_csv(
     tracked_path = Path(tracked_csv_file) if tracked_csv_file else None
     force_tracked_rewrite = False
     if tracked_path is not None and tracked_path.exists():
+        try:
+            if source_latest_mtime_ns > int(tracked_path.stat().st_mtime_ns):
+                force_tracked_rewrite = True
+        except OSError:
+            pass
         try:
             with tracked_path.open("r", newline="", encoding="utf-8") as existing_fh:
                 reader = csv.reader(existing_fh)
@@ -423,7 +490,12 @@ def convert_json_to_csv(
         if frame is not None
     }
     csv_path = Path(csv_file)
-    csv_already_complete = _existing_csv_covers_all_frames(csv_path, required_frames)
+    csv_already_complete = _existing_csv_covers_all_frames(
+        csv_path,
+        required_frames,
+        json_folder_path=json_folder_path,
+        json_files=json_files,
+    )
     missing_tracked_frames = set()
     should_collect_tracked_rows = False
     if tracked_csv_file:
@@ -482,7 +554,7 @@ def convert_json_to_csv(
             if stop_event is not None and stop_event.is_set():
                 stopped = True
                 break
-            json_path = os.path.join(json_folder, json_file)
+            json_path = str(json_folder_path / json_file)
             if os.path.exists(json_path):
                 data = read_json_file(json_path)
             else:
@@ -840,8 +912,11 @@ def convert_json_to_csv(
         if csv_output is not None:
             try:
                 csv_output.close()
-            except Exception:
-                pass
+            except (OSError, ValueError):
+                logger.debug(
+                    "Failed closing temporary CSV output stream",
+                    exc_info=True,
+                )
 
         if csv_tmp_path is not None and (stopped or not conversion_completed):
             try:
@@ -882,8 +957,9 @@ def convert_json_to_csv(
                     tracked_writer.writerow(row)
             os.replace(tracked_tmp_path, tracked_path)
             wrote_new_tracked_rows = True
-        except OSError:
-            wrote_new_tracked_rows = False
+        except OSError as exc:
+            logger.error("Failed to save tracked CSV '%s': %s", tracked_path, exc)
+            raise
         finally:
             try:
                 tracked_tmp_path.unlink(missing_ok=True)
@@ -896,7 +972,7 @@ def convert_json_to_csv(
                 annotate_csv,
             )
 
-            video_path = _find_video_for_json_folder(Path(json_folder))
+            video_path = _find_video_for_json_folder(json_folder_path)
             if video_path is not None and video_path.exists():
                 annotate_csv(Path(tracked_csv_file), video_path)
         except Exception as exc:
@@ -906,7 +982,7 @@ def convert_json_to_csv(
                 exc,
             )
 
-    return str(csv_file)
+    return str(csv_path)
 
 
 def main():

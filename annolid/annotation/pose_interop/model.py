@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import logging
 import math
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -22,6 +23,8 @@ from annolid.annotation.pose_schema import (
     infer_pose_skeleton_edges,
 )
 from annolid.utils.body_part_shapes import infer_intra_part_skeleton_edges
+
+logger = logging.getLogger(__name__)
 
 HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
 ZIP_MAGIC = b"PK\x03\x04"
@@ -374,6 +377,7 @@ def detect_pose_source_format(path: str | Path) -> str:
 
     if magic.startswith(ZIP_MAGIC):
         import zipfile
+        import zlib
 
         try:
             with zipfile.ZipFile(target, "r") as zf:
@@ -394,8 +398,20 @@ def detect_pose_source_format(path: str | Path) -> str:
                             or (suffix == ".slp" and b"nodes" in sample)
                         ):
                             return "sleap_slp"
-        except Exception:
-            pass
+        except (
+            zipfile.BadZipFile,
+            OSError,
+            RuntimeError,
+            ValueError,
+            KeyError,
+            EOFError,
+            zlib.error,
+        ):
+            logger.debug(
+                "Failed inspecting ZIP archive %s for pose format detection",
+                target,
+                exc_info=True,
+            )
         if suffix == ".slp" or target.name.lower().endswith(".pkg.slp"):
             return "sleap_slp"
         return "unknown"

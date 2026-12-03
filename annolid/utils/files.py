@@ -1,4 +1,6 @@
 import argparse
+import json
+import logging
 import re
 import cv2
 import glob as gb
@@ -8,9 +10,15 @@ import subprocess
 import platform
 import shutil
 import glob
+import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from annolid.utils.annotation_store import AnnotationStore
+from annolid.utils.atomic_io import atomic_write_dataframe_csv, atomic_write_json
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_DOWNLOAD_MAX_BYTES = 512 * 1024 * 1024
 
 
 def get_future_frame_from_mask(dir_path, current_frame):
@@ -20,12 +28,12 @@ def get_future_frame_from_mask(dir_path, current_frame):
     Returns the smallest future frame number (greater than current_frame)
     found in these filenames. If none is found, returns None.
     """
-    mask_pattern = osp.join(dir_path, "mask.png")
+    mask_pattern = osp.join(str(dir_path), "*_mask.png")
     mask_files = glob.glob(mask_pattern)
     frames = []
     for file in mask_files:
         basename = osp.basename(file)
-        m = re.search(r"(\d{9})_mask.png$", basename)
+        m = re.search(r"(\d{9})_mask\.png$", basename)
         if m:
             try:
                 frame_num = int(m.group(1))
@@ -102,7 +110,8 @@ def count_recent_json_files(folder_path, last_minute=1):
 def find_manual_labeled_json_files(folder_path):
     """
     Find manually labeled JSON files that correspond to PNG
-      files in the given folder.
+      files in the given folder, falling back to AnnotationStore frames only
+      when no discrete manual PNG+JSON sidecar files exist.
 
     Args:
         folder_path (str): Path to the folder
@@ -113,11 +122,11 @@ def find_manual_labeled_json_files(folder_path):
     """
     from annolid.datasets.labelme_collection import resolve_image_path
 
-    manually_labeled_files = []
+    manually_labeled_files: set[str] = set()
 
     # Check if the folder exists
     if not os.path.exists(folder_path):
-        return manually_labeled_files
+        return []
 
     folder_path_obj = Path(folder_path)
 
@@ -125,21 +134,20 @@ def find_manual_labeled_json_files(folder_path):
     # We scan for all JSONs, but only keep those that have a valid sidecar image
     for json_file in folder_path_obj.glob("*.json"):
         if resolve_image_path(json_file) is not None:
-            manually_labeled_files.append(json_file.name)
+            manually_labeled_files.add(json_file.name)
 
-    if manually_labeled_files:
-        return sorted(manually_labeled_files)
+    # Only fall back to AnnotationStore when no discrete manual PNG+JSON seed
+    # files exist on disk; otherwise auto-tracked store frames would masquerade
+    # as manual seeds and break manual-seed codebook anchoring.
+    if not manually_labeled_files:
+        store = AnnotationStore.for_frame_path(
+            folder_path_obj / f"{folder_path_obj.name}_000000000.json"
+        )
+        if store.store_path.exists():
+            for frame in sorted(store.iter_frame_numbers_fast()):
+                manually_labeled_files.add(f"{folder_path_obj.name}_{frame:09d}.json")
 
-    # Fallback to annotation store if no discrete JSON files exist.
-    directory = Path(folder_path)
-    store = AnnotationStore.for_frame_path(
-        directory / f"{directory.name}_000000000.json"
-    )
-    if store.store_path.exists():
-        store_frames = sorted(store.iter_frame_numbers_fast())
-        return [f"{directory.name}_{frame:09d}.json" for frame in store_frames]
-
-    return manually_labeled_files
+    return sorted(manually_labeled_files)
 
 
 def find_manual_seed_json_files(folder_path):
@@ -256,35 +264,35 @@ def get_frame_number_from_json(json_file):
 
 def count_json_files(folder_path):
     """
-    Count the number of JSON files in a given folder.
+    Count the number of unique annotation JSON files / AnnotationStore frames in a folder.
 
     Args:
     - folder_path (str): The path to the folder containing JSON files.
 
     Returns:
-    - int: The number of JSON files found in the folder.
+    - int: The number of JSON files and unique store-backed frames found in the folder.
     """
-    # Initialize a counter for the number of JSON files
-    json_file_count = 0
-
-    # Iterate through the files in the folder
-    for filename in os.listdir(folder_path):
-        # Check if the file ends with ".json"
-        if filename.endswith(".json"):
-            # Increment the JSON file counter
-            json_file_count += 1
-
-    if json_file_count:
-        return json_file_count
-
-    # Fallback to annotation store records.
     directory = Path(folder_path)
+    json_file_count = 0
+    seen_frames: set[int] = set()
+
+    for filename in os.listdir(folder_path):
+        if filename.endswith(".json"):
+            json_file_count += 1
+            frame_num = AnnotationStore.frame_number_from_path(directory / filename)
+            if frame_num is not None:
+                seen_frames.add(frame_num)
+
     store = AnnotationStore.for_frame_path(
         directory / f"{directory.name}_000000000.json"
     )
-    if not store.store_path.exists():
-        return 0
-    return len(list(store.iter_frame_numbers_fast()))
+    if store.store_path.exists():
+        for frame in store.iter_frame_numbers_fast():
+            if frame not in seen_frames:
+                seen_frames.add(frame)
+                json_file_count += 1
+
+    return json_file_count
 
 
 def find_most_recent_file(folder_path, file_ext=".json"):
@@ -385,7 +393,7 @@ def create_tracking_csv_file(
     # Try to load the existing CSV file; if it doesn't exist, start with an empty DataFrame.
     try:
         existing_data = pd.read_csv(output_file)
-    except FileNotFoundError:
+    except (FileNotFoundError, pd.errors.EmptyDataError):
         existing_data = pd.DataFrame()
 
     # Create a DataFrame for the new data.
@@ -403,27 +411,25 @@ def create_tracking_csv_file(
         # If existing_data is empty, just use the new data as the combined result
         combined_df = new_df.copy()
     else:
-        # If existing_data is not empty, proceed with filtering and merging
-        # 1. Identify the common (frame_number, instance_name) keys
+        # If existing_data is not empty, proceed with filtering and merging.
+        # Deduplicate keys before merging so duplicate (frame_number, instance_name)
+        # rows never expand the boolean mask and crash indexing.
         common_keys = pd.merge(
-            existing_data[["frame_number", "instance_name"]],
-            new_df[["frame_number", "instance_name"]],
+            existing_data[["frame_number", "instance_name"]].drop_duplicates(),
+            new_df[["frame_number", "instance_name"]].drop_duplicates(),
             on=["frame_number", "instance_name"],
             how="inner",
-        )
+        ).drop_duplicates()
 
         # 2. Filter out the old rows that are superseded by new rows
-        is_in_common = (
-            existing_data[["frame_number", "instance_name"]]
-            .merge(
-                common_keys.assign(is_common=True),
-                on=["frame_number", "instance_name"],
-                how="left",
-            )["is_common"]
-            .fillna(False)
+        merged_keys = existing_data[["frame_number", "instance_name"]].merge(
+            common_keys.assign(is_common=True),
+            on=["frame_number", "instance_name"],
+            how="left",
         )
+        is_in_common = merged_keys["is_common"].notna().to_numpy(dtype=bool)
 
-        existing_data_filtered = existing_data[~is_in_common]
+        existing_data_filtered = existing_data.loc[~is_in_common]
 
         # 3. Concatenate the filtered existing data with all new data
         combined_df = pd.concat([existing_data_filtered, new_df], ignore_index=True)
@@ -433,20 +439,29 @@ def create_tracking_csv_file(
     if "timestamps" in combined_df.columns:
         combined_df = combined_df.drop(columns=["timestamps"])
 
-    # Group the data by 'frame_number' and 'instance_name' as these must match exactly.
-    grouped = combined_df.groupby(["frame_number", "instance_name"], group_keys=False)
+    if combined_df.empty:
+        cleaned_df = combined_df.copy()
+        cleaned_df["timestamps"] = pd.Series(dtype="object")
+    else:
+        # Group the data by 'frame_number' and 'instance_name' as these must match exactly.
+        cleaned_groups = [
+            remove_custom_duplicates(group, tol_coord=3, tol_motion=0.1)
+            for _, group in combined_df.groupby(
+                ["frame_number", "instance_name"], sort=True
+            )
+        ]
+        cleaned_df = (
+            pd.concat(cleaned_groups, ignore_index=True)
+            if cleaned_groups
+            else combined_df.iloc[0:0].copy()
+        )
 
-    # Apply our custom duplicate removal within each group.
-    cleaned_df = grouped.apply(
-        lambda group: remove_custom_duplicates(group, tol_coord=3, tol_motion=0.1)
-    )
+        # Generate timestamps based on frame_number and fps.
+        timestamps_seconds = pd.to_datetime(cleaned_df["frame_number"] / fps, unit="s")
+        cleaned_df["timestamps"] = timestamps_seconds.dt.time
 
-    # Generate timestamps based on frame_number and fps.
-    timestamps_seconds = pd.to_datetime(cleaned_df["frame_number"] / fps, unit="s")
-    cleaned_df["timestamps"] = timestamps_seconds.dt.time
-
-    # Write the cleaned DataFrame back to the CSV file without the index.
-    cleaned_df.to_csv(output_file, index=False)
+    # Write the cleaned DataFrame atomically back to the CSV file without the index.
+    atomic_write_dataframe_csv(output_file, cleaned_df, index=False)
     annotate_csv(Path(output_file), Path(video_path))
 
 
@@ -482,7 +497,13 @@ def clone_git_repository(repo_url, destination_path):
 # Function to download a file
 
 
-def download_file(url, destination_path, *, timeout: float = 30.0):
+def download_file(
+    url,
+    destination_path,
+    *,
+    timeout: float = 30.0,
+    max_bytes: int | None = DEFAULT_DOWNLOAD_MAX_BYTES,
+):
     from urllib.parse import urlparse
     import requests
 
@@ -490,15 +511,86 @@ def download_file(url, destination_path, *, timeout: float = 30.0):
     parsed = urlparse(url_text)
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
         raise ValueError(f"Unsupported download URL scheme or host: {url!r}")
+    if max_bytes is not None:
+        max_bytes = int(max_bytes)
+        if max_bytes <= 0:
+            raise ValueError(f"max_bytes must be positive, got {max_bytes}")
+
+    dest = Path(destination_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
     response = requests.get(url_text, timeout=max(1.0, float(timeout)), stream=True)
-    if response.status_code == 200:
-        with open(destination_path, "wb") as file:
+    tmp_path: Path | None = None
+    try:
+        status_code = getattr(response, "status_code", None)
+        if status_code != 200:
+            logger.error("Failed to download %s (HTTP %s)", url_text, status_code)
+            raise_for_status = getattr(response, "raise_for_status", None)
+            if callable(raise_for_status):
+                raise_for_status()
+            raise RuntimeError(f"Failed to download {url_text}: HTTP {status_code}")
+
+        headers = getattr(response, "headers", None) or {}
+        raw_content_length = headers.get("Content-Length") or headers.get(
+            "content-length"
+        )
+        if max_bytes is not None and raw_content_length is not None:
+            try:
+                declared_size = int(str(raw_content_length).strip())
+            except ValueError:
+                declared_size = None
+            if declared_size is not None and declared_size > max_bytes:
+                raise ValueError(
+                    f"Download size ({declared_size} bytes) exceeds maximum allowed "
+                    f"limit ({max_bytes} bytes)."
+                )
+
+        total_bytes = 0
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(dest.parent),
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_fh:
+            tmp_path = Path(tmp_fh.name)
             for chunk in response.iter_content(chunk_size=65536):
-                if chunk:
-                    file.write(chunk)
-        print("Download complete.")
-    else:
-        print("Failed to download file.")
+                if not chunk:
+                    continue
+                total_bytes += len(chunk)
+                if max_bytes is not None and total_bytes > max_bytes:
+                    raise ValueError(
+                        f"Download exceeded maximum allowed limit ({max_bytes} bytes)."
+                    )
+                tmp_fh.write(chunk)
+            tmp_fh.flush()
+            try:
+                os.fsync(tmp_fh.fileno())
+            except OSError:
+                pass
+
+        os.replace(tmp_path, dest)
+        tmp_path = None
+        logger.info("Download complete: %s (%d bytes)", dest, total_bytes)
+        return dest
+    except Exception:
+        logger.exception("Error downloading %s to %s", url_text, dest)
+        raise
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        close_fn = getattr(response, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except (OSError, RuntimeError, AttributeError, ValueError):
+                logger.debug(
+                    "Failed to close download HTTP response",
+                    exc_info=True,
+                )
 
 
 def open_or_start_file(file_name):
@@ -523,19 +615,33 @@ def merge_annotation_folders(
     merge labeled png and json files in different folders for videos
 
     """
-    if not os.path.exists(dest_dir):
-        os.makedirs(dest_dir)
-    imgs = glob.glob(os.path.join(anno_dir, img_pattern))
+    dest_path = Path(dest_dir)
+    dest_path.mkdir(parents=True, exist_ok=True)
+    imgs = glob.glob(os.path.join(str(anno_dir), img_pattern))
 
     for img in imgs:
-        label_json = img.replace("png", "json")
+        img_path = Path(img)
+        label_json = img_path.with_suffix(".json")
         # skip json files predicted by models
-        if not os.path.exists(label_json):
+        if not label_json.exists():
             continue
-        dest_json = os.path.basename(label_json).replace(" ", "_")
-        dest_img = os.path.basename(img).replace(" ", "_")
-        shutil.copy(img, os.path.join(dest_dir, dest_img))
-        shutil.copy(label_json, os.path.join(dest_dir, dest_json))
+        dest_img = img_path.name.replace(" ", "_")
+        dest_json = Path(dest_img).with_suffix(".json").name
+        shutil.copy2(img_path, dest_path / dest_img)
+        dest_json_path = dest_path / dest_json
+        if dest_img != img_path.name:
+            try:
+                payload = json.loads(label_json.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                shutil.copy2(label_json, dest_json_path)
+            else:
+                if isinstance(payload, dict):
+                    payload["imagePath"] = dest_img
+                    atomic_write_json(dest_json_path, payload, indent=2)
+                else:
+                    shutil.copy2(label_json, dest_json_path)
+        else:
+            shutil.copy2(label_json, dest_json_path)
 
 
 def get_freezing_results(results_dir, video_name):
@@ -648,7 +754,7 @@ def create_gif(
     import imageio
 
     # Get the paths of the images
-    saved_img_paths = gb.glob(img_folder + "/*." + suffix)
+    saved_img_paths = gb.glob(os.path.join(str(img_folder), f"*.{suffix}"))
 
     # Set the frames per second and size of the images
     fps = show_fps
@@ -661,7 +767,10 @@ def create_gif(
     frames = []
     for img_path in sorted(saved_img_paths)[start_frame:end_frame]:
         img = cv2.imread(img_path)
+        if img is None:
+            continue
         img = cv2.resize(img, size)
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         frames.append(img)
 
     # Save the GIF with the specified parameters

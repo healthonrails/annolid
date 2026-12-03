@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 from PIL import Image
-from qtpy import QtGui
 
 from .base import LargeImageLoadResult, LargeImageMetadata
+
+if TYPE_CHECKING:
+    from qtpy import QtGui
 
 
 TIFF_SUFFIXES = {".tif", ".tiff", ".ome.tif", ".ome.tiff", ".btf", ".tf8"}
@@ -44,6 +47,8 @@ def normalize_array_to_uint8(array: np.ndarray) -> np.ndarray:
 
 
 def array_to_qimage(array: np.ndarray) -> QtGui.QImage:
+    from qtpy import QtGui
+
     arr = np.asarray(array)
     if arr.ndim == 3 and arr.shape[2] == 1:
         arr = arr[:, :, 0]

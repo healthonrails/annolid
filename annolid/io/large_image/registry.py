@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import logging
 from pathlib import Path
-
-from qtpy import QtCore, QtGui
 
 from .base import (
     LargeImageBackend,
@@ -16,6 +15,8 @@ from .openslide_backend import OpenSlideBackend
 from .tifffile_backend import TiffFileBackend
 from .vips_backend import VipsBackend
 
+logger = logging.getLogger(__name__)
+
 
 def _backend_usability_report(path: Path) -> dict[str, dict[str, object]]:
     report: dict[str, dict[str, object]] = {}
@@ -23,7 +24,7 @@ def _backend_usability_report(path: Path) -> dict[str, dict[str, object]]:
         try:
             usable = bool(backend.can_handle(path))
             reason = "available" if usable else "unavailable"
-            capabilities = backend.capabilities() if usable else None
+            capabilities = backend.default_capabilities() if usable else None
         except Exception as exc:
             usable = False
             reason = str(exc)
@@ -80,11 +81,21 @@ def _performance_hint_for_backend(
 
 class QtImageBackend(LargeImageBackend):
     name = "qt"
+    DEFAULT_CAPABILITIES = LargeImageBackendCapabilities(
+        supports_pages=False,
+        supports_pyramids=False,
+        supports_region_reads=True,
+        supports_label_stack=False,
+        supports_metadata_axes=False,
+        supports_cache_optimization=False,
+    )
 
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path) if path is not None else None
 
     def can_handle(self, path: Path) -> bool:
+        from qtpy import QtGui
+
         reader = QtGui.QImageReader(str(path))
         if reader.canRead():
             return True
@@ -95,6 +106,8 @@ class QtImageBackend(LargeImageBackend):
         return QtImageBackend(path)
 
     def probe(self, path: str | Path | None = None):
+        from qtpy import QtGui
+
         resolved = Path(path) if path is not None else self.path
         if resolved is None:
             return None
@@ -127,6 +140,8 @@ class QtImageBackend(LargeImageBackend):
         return metadata.width, metadata.height
 
     def read_region(self, x: int, y: int, w: int, h: int, level: int = 0):
+        from qtpy import QtGui
+
         if level != 0:
             raise IndexError("QtImageBackend only exposes level 0")
         if self.path is None:
@@ -135,6 +150,8 @@ class QtImageBackend(LargeImageBackend):
         return qimage.copy(int(x), int(y), int(w), int(h))
 
     def get_thumbnail(self, max_size: int = 2048):
+        from qtpy import QtCore, QtGui
+
         if self.path is None:
             raise ValueError("Backend is not opened")
         qimage = QtGui.QImage(str(self.path))
@@ -146,6 +163,8 @@ class QtImageBackend(LargeImageBackend):
         )
 
     def load(self, path: str | Path | None = None) -> LargeImageLoadResult:
+        from qtpy import QtGui
+
         resolved = Path(path) if path is not None else self.path
         if resolved is None:
             raise ValueError("Backend is not opened")
@@ -155,18 +174,19 @@ class QtImageBackend(LargeImageBackend):
         return LargeImageLoadResult(qimage=qimage, metadata=self.probe(resolved))
 
     def capabilities(self) -> LargeImageBackendCapabilities:
-        return LargeImageBackendCapabilities(
-            supports_pages=False,
-            supports_pyramids=False,
-            supports_region_reads=True,
-            supports_label_stack=False,
-            supports_metadata_axes=False,
-            supports_cache_optimization=False,
-        )
+        return self.DEFAULT_CAPABILITIES
 
 
 class PillowImageBackend(LargeImageBackend):
     name = "pillow"
+    DEFAULT_CAPABILITIES = LargeImageBackendCapabilities(
+        supports_pages=False,
+        supports_pyramids=False,
+        supports_region_reads=True,
+        supports_label_stack=False,
+        supports_metadata_axes=False,
+        supports_cache_optimization=False,
+    )
 
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path) if path is not None else None
@@ -272,7 +292,8 @@ def sniff_large_image(path: str | Path) -> dict[str, object]:
     probe = None
     try:
         if bool(support.get("tifffile", {}).get("usable")):
-            probe = TiffFileBackend(resolved).probe()
+            with TiffFileBackend(resolved) as tif_backend:
+                probe = tif_backend.probe()
     except Exception:
         probe = None
     if probe is not None:
@@ -312,9 +333,23 @@ def _probe_large_tiff_with_available_backend(
     support = dict(sniffed.get("backend_support") or {})
     if bool(support.get("tifffile", {}).get("usable")):
         try:
-            return TiffFileBackend(path).probe()
-        except Exception:
-            pass
+            with TiffFileBackend(path) as tif_backend:
+                return tif_backend.probe()
+        except (
+            ImportError,
+            OSError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            IndexError,
+        ):
+            logger.debug(
+                "TiffFileBackend probe failed for %s; trying fallback backends",
+                path,
+                exc_info=True,
+            )
     for backend in (
         OpenSlideBackend(),
         VipsBackend(),
