@@ -1279,7 +1279,31 @@ def test_sam3_renderer_falls_back_without_iopath(tmp_path) -> None:
     assert zoomed.size[0] > 0 and zoomed.size[1] > 0
 
 
+def _isolate_llm_settings(monkeypatch, tmp_path: Path) -> None:
+    from annolid.utils import llm_settings
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("ANNOLID_LLM_PROVIDER", raising=False)
+    monkeypatch.setattr(
+        llm_settings, "_SETTINGS_DIR", tmp_path / ".annolid", raising=False
+    )
+    monkeypatch.setattr(
+        llm_settings,
+        "_SETTINGS_FILE",
+        tmp_path / ".annolid" / "llm_settings.json",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        llm_settings,
+        "_GLOBAL_DOTENV_FILE",
+        tmp_path / ".annolid" / ".env",
+        raising=False,
+    )
+
+
 def test_agent_seeded_video_keeps_cross_window_state(monkeypatch, tmp_path) -> None:
+    _isolate_llm_settings(monkeypatch, tmp_path)
     frames_a = [
         np.full((4, 4, 3), 1, dtype=np.uint8),
         np.full((4, 4, 3), 2, dtype=np.uint8),
@@ -2742,6 +2766,7 @@ def test_vlm_boundary_box_labels_reuse_boundary_track_ids() -> None:
 def test_agent_orchestrator_applies_boundary_bundle_to_seed_mapping(
     monkeypatch, tmp_path
 ) -> None:
+    _isolate_llm_settings(monkeypatch, tmp_path)
     windows = [
         (0, 4, [np.full((40, 40, 3), 0, dtype=np.uint8) for _ in range(4)]),
         (4, 8, [np.full((40, 40, 3), 1, dtype=np.uint8) for _ in range(4)]),
@@ -2894,6 +2919,7 @@ def test_agent_orchestrator_applies_boundary_bundle_to_seed_mapping(
 def test_agent_orchestrator_cleans_window_temp_frames_between_windows(
     monkeypatch, tmp_path
 ) -> None:
+    _isolate_llm_settings(monkeypatch, tmp_path)
     windows = [
         (0, 4, [np.full((12, 12, 3), 0, dtype=np.uint8) for _ in range(4)]),
         (4, 8, [np.full((12, 12, 3), 1, dtype=np.uint8) for _ in range(4)]),
