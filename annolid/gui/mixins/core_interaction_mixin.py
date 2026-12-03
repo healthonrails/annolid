@@ -102,8 +102,8 @@ class CoreInteractionMixin:
                 bar = bar_fn()
                 if bar is not None:
                     bar.showMessage(message, timeout_ms)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug("Failed displaying prompt status message", exc_info=True)
 
     def _sync_ai_prompt_completions(self) -> None:
         widget = getattr(self, "aiRectangle", None)
@@ -121,8 +121,11 @@ class CoreInteractionMixin:
                 if val:
                     labels.append(str(val))
             setter(labels)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed syncing AI prompt completion suggestions",
+                exc_info=True,
+            )
 
     def _set_ai_rectangle_running(self, running: bool) -> None:
         widget = getattr(self, "aiRectangle", None)
@@ -130,8 +133,11 @@ class CoreInteractionMixin:
         if callable(setter):
             try:
                 setter(bool(running))
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed updating AI rectangle running state",
+                    exc_info=True,
+                )
 
     def _read_ai_rectangle_options(self) -> tuple[bool, float | None, str | None, bool]:
         widget = getattr(self, "aiRectangle", None)
@@ -153,8 +159,11 @@ class CoreInteractionMixin:
                     widget.replace_existing
                 ):
                     replace_existing = bool(widget.replace_existing())
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError, AttributeError):
+            logger.debug(
+                "Failed reading AI rectangle prompt options",
+                exc_info=True,
+            )
         return use_countgd, box_threshold, output_mode, replace_existing
 
     def _prepare_text_prompt_invocation(self) -> tuple[str | None, bool]:
@@ -188,8 +197,11 @@ class CoreInteractionMixin:
         if callable(recorder):
             try:
                 recorder(raw_prompt)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed recording AI rectangle prompt history",
+                    exc_info=True,
+                )
 
         if raw_prompt.lower().startswith("flags:"):
             flags_body = raw_prompt[len("flags:") :]

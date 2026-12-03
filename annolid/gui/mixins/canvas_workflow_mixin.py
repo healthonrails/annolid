@@ -111,6 +111,9 @@ class CanvasWorkflowMixin:
             self.canvas.loadPixmap(pixmap, defer_ai_sync=defer_ai_sync)
         except TypeError:
             self.canvas.loadPixmap(pixmap)
+        self._last_rendered_frame_number = int(frame_number)
+        if getattr(self, "_pending_frame_seek", None) == int(frame_number):
+            self._pending_frame_seek = None
         self.setClean()
 
         video_file_key_for_zoom = (
@@ -309,8 +312,12 @@ class CanvasWorkflowMixin:
                         ),
                     )
                     return
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                logger.debug(
+                    "Failed to defer cold-store enrichment fallback for frame %s",
+                    frame_number,
+                    exc_info=True,
+                )
         self._apply_pending_initial_store_enrichment()
 
     def _apply_pending_initial_store_enrichment(self) -> None:

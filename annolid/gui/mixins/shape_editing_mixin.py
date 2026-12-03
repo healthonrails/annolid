@@ -9,6 +9,7 @@ from qtpy.QtCore import Qt
 from annolid.gui.polygon_tools import collapse_polygon_shape
 from annolid.gui.polygon_tools import is_collapsed_polygon
 from annolid.gui.polygon_tools import restore_polygon_shape
+from annolid.utils.logger import logger
 from annolid.utils.zone_shapes import is_zone_shape_payload
 
 
@@ -32,10 +33,13 @@ class ShapeEditingMixin:
                 try:
                     canvas.setShapeVisible(shape, visible_flag)
                     synced = True
-                except Exception:
-                    pass
-            except Exception:
-                pass
+                except Exception as exc:
+                    logger.debug(
+                        "Failed syncing shape visibility on canvas fallback call: %s",
+                        exc,
+                    )
+            except Exception as exc:
+                logger.debug("Failed syncing shape visibility on canvas: %s", exc)
 
         large_view = getattr(self, "large_image_view", None)
         if large_view is not None and hasattr(large_view, "setShapeVisible"):
@@ -50,10 +54,13 @@ class ShapeEditingMixin:
                 try:
                     large_view.setShapeVisible(shape, visible_flag)
                     synced = True
-                except Exception:
-                    pass
-            except Exception:
-                pass
+                except Exception as exc:
+                    logger.debug(
+                        "Failed syncing shape visibility on tiled view fallback call: %s",
+                        exc,
+                    )
+            except Exception as exc:
+                logger.debug("Failed syncing shape visibility on tiled view: %s", exc)
 
         try:
             item = self._label_list_item_for_shape(shape)
@@ -67,8 +74,8 @@ class ShapeEditingMixin:
                         self.labelList.VISIBILITY_STATE_ROLE,
                         bool(visible_flag),
                     )
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug("Failed updating labelList visibility checkbox: %s", exc)
 
         return synced
 
@@ -101,16 +108,21 @@ class ShapeEditingMixin:
         if selected_shapes:
             try:
                 canvas.selectShapes(selected_shapes)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed syncing labelList selection to canvas before delete: %s",
+                    exc,
+                )
 
         if active_editor is not canvas and not selected_shapes:
             editor_selection = list(getattr(active_editor, "selectedShapes", []) or [])
             if editor_selection:
                 try:
                     canvas.selectShapes(editor_selection)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Failed syncing active editor selection to canvas: %s", exc
+                    )
 
         had_selection = bool(getattr(canvas, "selectedShapes", None))
         all_locked = had_selection and all(s.is_locked() for s in canvas.selectedShapes)
@@ -121,21 +133,27 @@ class ShapeEditingMixin:
                     active_editor.set_selected_shapes([])
                 elif hasattr(active_editor, "selectedShapes"):
                     active_editor.selectedShapes = []
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed clearing active editor selection after delete: %s", exc
+                )
             try:
                 if hasattr(active_editor, "set_shapes"):
                     active_editor.set_shapes(list(getattr(canvas, "shapes", []) or []))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed refreshing active editor shapes after delete: %s", exc
+                )
 
         if deleted:
             self.remLabels(deleted)
             self.setDirty()
             try:
                 self.labelList.clearSelection()
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed clearing labelList selection after delete: %s", exc
+                )
         elif all_locked:
             try:
                 self.statusBar().showMessage(
@@ -144,8 +162,10 @@ class ShapeEditingMixin:
                     ),
                     3000,
                 )
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed showing locked shape delete status message: %s", exc
+                )
 
     def canMergeSelectedShapes(self) -> bool:
         canvas = self.canvas
@@ -389,8 +409,8 @@ class ShapeEditingMixin:
                 ),
                 4000,
             )
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Failed showing pose merge status message: %s", exc)
         return True
 
     def viewOnlyShapes(self, shapes) -> int:
@@ -410,8 +430,11 @@ class ShapeEditingMixin:
             if want and is_collapsed_polygon(shape):
                 try:
                     restore_polygon_shape(shape)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Failed restoring collapsed polygon during view-only toggle: %s",
+                        exc,
+                    )
             if bool(getattr(shape, "visible", True)) != want:
                 changed += 1
             self._sync_shape_visibility_without_signal(shape, want)
@@ -478,8 +501,8 @@ class ShapeEditingMixin:
             self.statusBar().showMessage(
                 self.tr("Copied %d shape(s).") % len(copied), 2500
             )
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Failed showing copied shapes status message: %s", exc)
         return list(copied)
 
     @staticmethod
@@ -522,8 +545,8 @@ class ShapeEditingMixin:
         if large_view is not None and hasattr(large_view, "set_shapes"):
             try:
                 large_view.set_shapes(list(canvas.shapes))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed syncing pasted shapes to tiled view: %s", exc)
         self._rebuild_unique_label_list()
         canvas.selectShapes(pasted)
         canvas.update()
@@ -573,8 +596,8 @@ class ShapeEditingMixin:
             self.statusBar().showMessage(
                 self.tr("%s %d shape(s).") % (verb, len(changed)), 2500
             )
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Failed showing lock toggle status message: %s", exc)
         return len(changed)
 
     def toggleLockSelectedShapes(self, _value=False) -> bool:
@@ -599,8 +622,11 @@ class ShapeEditingMixin:
             if visible_flag and is_collapsed_polygon(shape):
                 try:
                     restore_polygon_shape(shape)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Failed restoring collapsed polygon during toggle-all visibility: %s",
+                        exc,
+                    )
             if bool(getattr(shape, "visible", True)) != visible_flag:
                 changed += 1
             self._sync_shape_visibility_without_signal(shape, visible_flag)
@@ -613,8 +639,8 @@ class ShapeEditingMixin:
         if hasattr(self, "_update_polygon_tool_action_state"):
             try:
                 self._update_polygon_tool_action_state()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed updating polygon tool action state: %s", exc)
         if changed:
             self.setDirty()
         return changed
@@ -867,16 +893,18 @@ class ShapeEditingMixin:
 
         try:
             self.toggleDrawMode(False, createMode="polygon")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Failed switching to polygon draw mode for adjoining polygon: %s", exc
+            )
 
         starter = getattr(editor, "startAdjoiningPolygonFromSelection", None)
         if callable(starter):
             try:
                 if starter(edge_index):
                     return
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Active editor failed starting adjoining polygon: %s", exc)
 
         if tiled_editor is None or tiled_editor is editor:
             return
@@ -898,8 +926,10 @@ class ShapeEditingMixin:
             try:
                 if starter():
                     return
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Active editor failed starting shared boundary reshape: %s", exc
+                )
 
         if tiled_editor is None or tiled_editor is editor:
             return
@@ -1022,7 +1052,11 @@ class ShapeEditingMixin:
                 self.setDirty()
             else:
                 editor.undoLastLine()
-                if hasattr(self.canvas, "shapesBackups") and self.canvas.shapesBackups:
+                if (
+                    editor is self.canvas
+                    and hasattr(self.canvas, "shapesBackups")
+                    and self.canvas.shapesBackups
+                ):
                     self.canvas.shapesBackups.pop()
 
     def _try_apply_keypoint_sequence_labeling(self) -> bool:
@@ -1070,8 +1104,8 @@ class ShapeEditingMixin:
         if should_auto_save and getattr(self, "filename", None):
             try:
                 self.saveFile()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed auto-saving after shape label update: %s", exc)
         return True
 
     @staticmethod
@@ -1163,8 +1197,10 @@ class ShapeEditingMixin:
                     shape_fn = getattr(item, "shape", None)
                     if callable(shape_fn):
                         _consider(shape_fn())
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed collecting selected shapes from labelList: %s", exc
+                )
 
         for surface in (editor, getattr(self, "canvas", None)):
             if surface is None:

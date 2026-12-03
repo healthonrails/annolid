@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -26,6 +27,8 @@ from annolid.services.embedding_search import (
     search_video_behavior,
 )
 from annolid.core.models.adapters.embeddinggemma2_onnx import l2_normalize_np
+
+logger = logging.getLogger(__name__)
 
 # Backward-compatible internal helper aliases retained for existing callers/tests.
 _l2_normalize = l2_normalize_np
@@ -191,8 +194,11 @@ class _FrameSimilarityWorker(QtCore.QObject):
         if self._backend is not None:
             try:
                 self._backend.close()
-            except Exception:
-                pass
+            except (RuntimeError, OSError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed closing frame similarity embedding backend",
+                    exc_info=True,
+                )
             self._backend = None
             self._backend_key = None
 
@@ -302,8 +308,11 @@ class _FrameSimilarityWorker(QtCore.QObject):
             if self._backend is not None:
                 try:
                     self._backend.close()
-                except Exception:
-                    pass
+                except (RuntimeError, OSError, ValueError, AttributeError):
+                    logger.debug(
+                        "Failed closing previous frame similarity embedding backend",
+                        exc_info=True,
+                    )
             backend = _build_backend(request)
             self._backend = backend
             self._backend_key = tuple(backend.key)
@@ -377,13 +386,19 @@ class FrameSimilarityService(QtCore.QObject):
         try:
             self._stop_event.set()
             self._request_close_backend.emit()
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed signaling frame similarity worker shutdown",
+                exc_info=True,
+            )
         try:
             self._thread.quit()
             self._thread.wait(2000)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed stopping frame similarity worker thread",
+                exc_info=True,
+            )
 
 
 __all__ = [

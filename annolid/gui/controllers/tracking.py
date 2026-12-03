@@ -148,6 +148,19 @@ class TrackingController(QtCore.QObject):
         self._window.set_tracking_ui_state(is_tracking=True)
         logger.info("Registered TrackAllWorker with tracking controller.")
 
+    @staticmethod
+    def _paths_match(path_a: object, path_b: object) -> bool:
+        a = str(path_a or "").strip()
+        b = str(path_b or "").strip()
+        if not a or not b:
+            return False
+        if a == b:
+            return True
+        try:
+            return Path(a).expanduser().resolve() == Path(b).expanduser().resolve()
+        except OSError:
+            return a == b
+
     @QtCore.Slot(str)
     def _on_tracking_job_error(self, error_message: str) -> None:
         QtWidgets.QMessageBox.critical(
@@ -159,6 +172,8 @@ class TrackingController(QtCore.QObject):
         worker_that_errored = self.sender()
         if worker_that_errored is None:
             return
+
+        self._disconnect_worker_signals(worker_that_errored)
 
         if worker_that_errored == self._active_worker:
             if worker_that_errored.parent() is None:
@@ -173,11 +188,11 @@ class TrackingController(QtCore.QObject):
     ) -> None:
         window = self._window
         logger.info("AnnolidWindow UI: Job started for video %s", video_path_str)
-        if window.filename != video_path_str:
+        if not self._paths_match(getattr(window, "video_file", None), video_path_str):
             logger.info(
-                "Worker started on %s, but canvas shows %s. Opening programmatically.",
+                "Worker started on %s, but active video is %s. Opening programmatically.",
                 video_path_str,
-                window.filename,
+                getattr(window, "video_file", None),
             )
             window.openVideo(
                 from_video_list=True,
@@ -185,7 +200,7 @@ class TrackingController(QtCore.QObject):
                 programmatic_call=True,
             )
 
-        if window.video_file == video_path_str:
+        if self._paths_match(getattr(window, "video_file", None), video_path_str):
             expected_results_folder = Path(output_folder_str)
             if window.video_results_folder != expected_results_folder:
                 logger.warning(

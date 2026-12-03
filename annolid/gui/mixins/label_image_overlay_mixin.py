@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from qtpy import QtCore, QtWidgets
@@ -8,6 +9,8 @@ from annolid.gui.label_image_overlay import label_entry_text, load_label_mapping
 from annolid.gui.status import post_window_status
 from annolid.gui.large_image import open_large_image
 from annolid.gui.viewer_layers import RasterLabelLayer, raster_label_layer_from_state
+
+logger = logging.getLogger(__name__)
 
 
 class LabelImageOverlayMixin:
@@ -20,8 +23,11 @@ class LabelImageOverlayMixin:
         if hasattr(self, "setDirty"):
             try:
                 self.setDirty()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed marking window dirty after label overlay change",
+                    exc_info=True,
+                )
 
     def _sync_label_overlay_other_data(self, large_view) -> dict:
         if not isinstance(getattr(self, "otherData", None), dict):
@@ -347,8 +353,18 @@ class LabelImageOverlayMixin:
                     backend.set_page(page_index)
                 else:
                     backend.set_page(selected_page)
-            except Exception:
-                pass
+            except (
+                OSError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                IndexError,
+            ):
+                logger.debug(
+                    "Failed synchronizing restored label overlay page index",
+                    exc_info=True,
+                )
         mapping = {}
         mapping_path = str(record.get("mapping_path", "") or "")
         if mapping_path:
@@ -429,8 +445,11 @@ class LabelImageOverlayMixin:
                 )
                 if base_page_count == page_count:
                     return min(max(base_page_index, 0), page_count - 1)
-            except Exception:
-                pass
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed querying base backend page for initial label overlay page",
+                    exc_info=True,
+                )
         best_page = 0
         best_score = -1
         current_page = int(getattr(label_backend, "get_current_page", lambda: 0)() or 0)
@@ -453,6 +472,17 @@ class LabelImageOverlayMixin:
         finally:
             try:
                 label_backend.set_page(current_page)
-            except Exception:
-                pass
+            except (
+                OSError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                IndexError,
+            ):
+                logger.debug(
+                    "Failed restoring label overlay backend page to %s",
+                    current_page,
+                    exc_info=True,
+                )
         return int(best_page)

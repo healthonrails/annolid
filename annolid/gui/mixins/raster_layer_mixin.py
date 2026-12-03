@@ -8,6 +8,7 @@ from qtpy import QtWidgets
 from annolid.gui.large_image import open_large_image
 from annolid.gui.status import post_window_status
 from annolid.gui.viewer_layers import AffineTransform, RasterImageLayer
+from annolid.utils.logger import logger
 
 
 def _opt_float(mapping: dict | None, key: str, default: float) -> float:
@@ -44,8 +45,10 @@ class RasterLayerMixin:
         if hasattr(self, "setDirty"):
             try:
                 self.setDirty()
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed marking window dirty after raster layer change: %s", exc
+                )
 
     def _base_raster_layer_z_index(self) -> float:
         raster = getattr(self, "currentRasterImageLayer", lambda: None)()
@@ -86,20 +89,28 @@ class RasterLayerMixin:
         if hasattr(self, "setRasterImageLayerVisible"):
             try:
                 self.setRasterImageLayerVisible(target, True)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed making target raster layer %s visible: %s", target, exc
+                )
         reference_layer_id = self._reference_raster_layer_id(target)
         if reference_layer_id == "raster_image":
             try:
                 self.setBaseRasterImageVisible(True)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed making base raster image visible for alignment: %s", exc
+                )
             return
         if hasattr(self, "setRasterImageLayerVisible"):
             try:
                 self.setRasterImageLayerVisible(reference_layer_id, True)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed making reference raster layer %s visible: %s",
+                    reference_layer_id,
+                    exc,
+                )
 
     def setBaseRasterImageVisible(self, visible: bool) -> bool:
         large_view = getattr(self, "large_image_view", None)
@@ -126,8 +137,10 @@ class RasterLayerMixin:
         visible = bool(data.get("base_raster_visible", True))
         try:
             large_view.set_base_raster_visible(visible)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            logger.debug(
+                "Failed restoring base raster visibility (%s): %s", visible, exc
+            )
 
     def addRasterImageLayersFromPaths(self, paths: list[str]) -> int:
         normalized_paths = []
@@ -379,16 +392,18 @@ class RasterLayerMixin:
                 width, height = large_view.content_size()
                 if float(width) > 0.0 and float(height) > 0.0:
                     return float(width), float(height)
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                logger.debug("Failed reading large_image_view content_size: %s", exc)
         backend = getattr(self, "large_image_backend", None)
         if backend is not None and hasattr(backend, "get_level_shape"):
             try:
                 width, height = backend.get_level_shape(0)
                 if float(width) > 0.0 and float(height) > 0.0:
                     return float(width), float(height)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed reading large_image_backend level 0 shape: %s", exc
+                )
         return (0.0, 0.0)
 
     def scaleRasterImageLayer(
@@ -527,8 +542,8 @@ class RasterLayerMixin:
                     getattr(runtime.backend, "get_page_count", lambda: 1)() or 1
                 )
                 normalized_page = max(0, min(normalized_page, max(0, page_count - 1)))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed querying active raster layer page count: %s", exc)
         else:
             temp_backend = None
             try:
@@ -537,14 +552,22 @@ class RasterLayerMixin:
                     getattr(temp_backend, "get_page_count", lambda: 1)() or 1
                 )
                 normalized_page = max(0, min(normalized_page, max(0, page_count - 1)))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed querying raster layer page count from %s: %s",
+                    source_path,
+                    exc,
+                )
             finally:
                 if temp_backend is not None and hasattr(temp_backend, "close"):
                     try:
                         temp_backend.close()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(
+                            "Failed closing temporary raster backend for %s: %s",
+                            source_path,
+                            exc,
+                        )
         current_page = _opt_int(target_record, "page_index", 0)
         if current_page == normalized_page:
             return False

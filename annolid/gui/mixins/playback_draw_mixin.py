@@ -69,8 +69,11 @@ class PlaybackDrawMixin:
                     stacked = format_tool_button_text(item.text())
                 try:
                     item.setIconText(stacked)
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, AttributeError):
+                    logger.debug(
+                        "Failed to set stacked icon text on toolbar action",
+                        exc_info=True,
+                    )
                 widget_action = self.tools.add_stacked_action(
                     item,
                     stacked,
@@ -128,6 +131,9 @@ class PlaybackDrawMixin:
         self.setScroll(orientation, value)
 
     def resetState(self, *, clear_trails: bool = True):
+        cancel_vis = getattr(self, "_cancel_pending_shape_visibility_apply", None)
+        if callable(cancel_vis):
+            cancel_vis()
         had_large_image = (
             getattr(self, "large_image_backend", None) is not None
             or getattr(self, "_active_image_view", "canvas") != "canvas"
@@ -415,8 +421,11 @@ class PlaybackDrawMixin:
                 for sig in ("triggered", "toggled"):
                     try:
                         getattr(action, sig).disconnect()
-                    except Exception:
-                        pass
+                    except (RuntimeError, TypeError, AttributeError):
+                        logger.debug(
+                            "No existing %s connection to disconnect on draw-mode action",
+                            sig,
+                        )
 
         def _wire(action: QtWidgets.QAction, *, edit: bool, mode: str) -> None:
             if action is None:
@@ -487,8 +496,11 @@ class PlaybackDrawMixin:
         try:
             if getattr(self.actions, "editMode", None) is not None:
                 self.actions.editMode.setChecked(True)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed to set initial editMode checked state",
+                exc_info=True,
+            )
 
     def _sync_draw_mode_action_checks(self, *, edit: bool, createMode: str) -> None:
         actions = {

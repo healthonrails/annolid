@@ -537,15 +537,21 @@ class MediaWorkflowMixin:
                 widget.set_video_segments(
                     getattr(self, "_current_video_defined_segments", [])
                 )
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                logger.debug(
+                    "Failed to sync video segments into caption widget",
+                    exc_info=True,
+                )
             if getattr(widget, "behavior_widget", None) is not None:
                 try:
                     widget.behavior_widget.set_current_frame(
                         getattr(self, "frame_number", None)
                     )
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    logger.debug(
+                        "Failed to sync current frame into caption behavior widget",
+                        exc_info=True,
+                    )
 
         # Sync any already-loaded caption for the active image/frame into the widget.
         existing_caption = ""

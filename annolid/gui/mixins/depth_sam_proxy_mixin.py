@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Dict, Optional
 
 import numpy as np
 from qtpy import QtCore, QtWidgets
+
+logger = logging.getLogger(__name__)
 
 
 class DepthSamProxyMixin:
@@ -23,8 +26,11 @@ class DepthSamProxyMixin:
                 gid_int = int(gid)
                 if gid_int > 0:
                     return gid_int
-            except Exception:
-                pass
+            except (TypeError, ValueError):
+                logger.debug(
+                    "Ignoring non-integer SAM3 group_id %r when inferring object ID",
+                    gid,
+                )
             try:
                 label = str(getattr(shape, "label", "") or "").strip()
                 if label:
@@ -41,8 +47,11 @@ class DepthSamProxyMixin:
                             mapped_id = int(obj_id)
                             if mapped_id > 0:
                                 return mapped_id
-            except Exception:
-                pass
+            except (TypeError, ValueError, AttributeError, RuntimeError):
+                logger.debug(
+                    "Failed to resolve SAM3 object ID from selected shape label",
+                    exc_info=True,
+                )
         return default_obj_id
 
     def close_sam3_session(self) -> None:
@@ -132,8 +141,12 @@ class DepthSamProxyMixin:
         try:
             self.loadPredictShapes(frame_idx, getattr(self, "filename", None))
             self.canvas.update()
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError, TypeError, ValueError, OSError):
+            logger.debug(
+                "Failed to refresh predicted shapes after removing SAM3 object %s",
+                obj_id,
+                exc_info=True,
+            )
         QtWidgets.QMessageBox.information(
             self,
             self.tr("SAM3 Session"),

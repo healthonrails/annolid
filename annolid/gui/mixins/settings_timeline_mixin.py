@@ -5,6 +5,8 @@ import weakref
 
 from qtpy import QtCore, QtWidgets
 
+from annolid.utils.logger import logger
+
 
 class SettingsTimelineMixin:
     """Shared settings/timeline behaviors extracted from the main app window."""
@@ -70,8 +72,8 @@ class SettingsTimelineMixin:
             self.timeline_dock.visibilityChanged.connect(
                 self._on_timeline_dock_visibility_changed
             )
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            logger.debug("Failed connecting timeline dock visibilityChanged: %s", exc)
 
     def _apply_timeline_dock_visibility(self, *, video_open: bool) -> None:
         """Apply timeline dock visibility based on video state and user preference."""
@@ -213,15 +215,15 @@ class SettingsTimelineMixin:
     def _on_toggle_timeline_requested(self, checked: bool) -> None:
         try:
             self.settings.setValue("timeline/show_dock", bool(checked))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed saving timeline/show_dock setting: %s", exc)
         video_open = self._timeline_video_open()
         self._apply_timeline_dock_visibility(video_open=video_open)
         if checked and video_open and getattr(self, "timeline_panel", None) is not None:
             try:
                 self.timeline_panel.refresh_behavior_catalog()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed refreshing timeline behavior catalog: %s", exc)
 
     def _on_timeline_dock_visibility_changed(self, visible: bool) -> None:
         """Keep the View menu action in sync when the user closes/floats the dock."""
@@ -237,8 +239,8 @@ class SettingsTimelineMixin:
             action.blockSignals(False)
         try:
             self.settings.setValue("timeline/show_dock", bool(visible))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed persisting timeline dock visibility: %s", exc)
 
     def _load_agent_run_settings(self) -> Dict[str, Any]:
         settings = self.settings
@@ -341,8 +343,8 @@ class SettingsTimelineMixin:
         if enabled:
             try:
                 dock.raise_()
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug("Failed raising dock widget: %s", exc)
 
     def _apply_agent_mode(self, enabled: bool) -> None:
         behavior_log = getattr(self, "behavior_log_dock", None)
@@ -363,40 +365,40 @@ class SettingsTimelineMixin:
             action = self.menu_controller._actions.get("run_agent")
             if action is not None:
                 action.setEnabled(bool(enabled))
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Failed toggling run_agent action state: %s", exc)
 
     def toggle_pose_edges_display(self, checked: bool = False) -> None:
         """Toggle skeleton edge overlay for pose keypoints."""
         self._show_pose_edges = bool(checked)
         try:
             self.settings.setValue("pose/show_edges", self._show_pose_edges)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed saving pose/show_edges setting: %s", exc)
         try:
             self.canvas.setShowPoseEdges(self._show_pose_edges)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Failed updating canvas pose edges visibility: %s", exc)
 
     def toggle_pose_bbox_display(self, checked: bool = False) -> None:
         """Toggle pose bounding box visibility on the canvas."""
         self._show_pose_bboxes = bool(checked)
         try:
             self.settings.setValue("pose/show_bbox", self._show_pose_bboxes)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed saving pose/show_bbox setting: %s", exc)
         try:
             self.canvas.setShowPoseBBoxes(self._show_pose_bboxes)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Failed updating canvas pose bbox visibility: %s", exc)
 
     def toggle_pose_bbox_saving(self, checked: bool = False) -> None:
         """Toggle saving pose bounding boxes for YOLO pose inference."""
         self._save_pose_bbox = bool(checked)
         try:
             self.settings.setValue("pose/save_bbox", self._save_pose_bbox)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed saving pose/save_bbox setting: %s", exc)
 
     def apply_ui_theme(self, theme_name: str, *, persist: bool = True) -> str:
         """Apply and optionally persist a UI theme, keeping theme menu checkmarks synced."""
@@ -411,13 +413,13 @@ class SettingsTimelineMixin:
                 try:
                     self.settings.setValue("ui/theme", normalized)
                     self.settings.sync()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Failed persisting ui/theme setting: %s", exc)
         try:
             app = QtWidgets.QApplication.instance()
             apply_theme(app, normalized, refresh=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed applying UI theme %s: %s", normalized, exc)
 
         theme_actions = getattr(self, "_theme_actions", None)
         if isinstance(theme_actions, dict):
@@ -530,8 +532,8 @@ class SettingsTimelineMixin:
         if callable(on_auto_save):
             try:
                 on_auto_save(auto_save)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed invoking auto-save toggle callback: %s", exc)
 
         zones_all = coerce_setting_bool(
             settings.value("zones/display_on_all_frames", True), True
@@ -557,8 +559,8 @@ class SettingsTimelineMixin:
                         1, int(raw_size_gb if raw_size_gb is not None else 8)
                     ),
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed applying large-image cache settings: %s", exc)
 
         menu_ctrl = getattr(self, "menu_controller", None)
         actions_map = getattr(menu_ctrl, "_actions", None)

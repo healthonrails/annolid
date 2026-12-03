@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 
 from qtpy.QtCore import Qt
 from qtpy import QtWidgets
@@ -11,6 +12,8 @@ from annolid.gui.features.container import GuiFeatureDeps
 from annolid.gui.widgets.frame_selection_queue_widget import (
     FrameSelectionQueueWidget,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -56,8 +59,8 @@ def setup_frame_selection_feature(
             window.tabifyDockWidget(video_dock, dock)
             video_dock.show()
             video_dock.raise_()
-    except Exception:
-        pass
+    except (AttributeError, RuntimeError, TypeError):
+        logger.debug("Unable to tabify Label Queue dock with video dock", exc_info=True)
 
     return FrameSelectionFeatureState(
         frame_selection_queue_widget=widget,

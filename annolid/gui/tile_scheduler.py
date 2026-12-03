@@ -62,11 +62,14 @@ class TileRequestScheduler:
         with self._lock:
             self._generation += 1
             self._reset_generation = self._generation
-            for _key, (_generation, future) in list(self._pending.items()):
-                future.cancel()
+            pending_futures = [
+                future for _key, (_generation, future) in self._pending.items()
+            ]
             self._pending.clear()
             self._completed.clear()
             self._stats = TileSchedulerStats()
+        for future in pending_futures:
+            future.cancel()
 
     def stats(self) -> TileSchedulerStats:
         with self._lock:
@@ -148,11 +151,21 @@ class TileRequestScheduler:
 
     def _cancel_stale_pending(self, active_keys: set[K]) -> None:
         with self._lock:
-            for key, (_generation, future) in list(self._pending.items()):
-                if key in active_keys:
-                    continue
-                if future.cancel():
-                    self._pending.pop(key, None)
+            candidates = [
+                (key, future)
+                for key, (_generation, future) in self._pending.items()
+                if key not in active_keys
+            ]
+        cancelled: list[tuple[K, Future[T]]] = []
+        for key, future in candidates:
+            if future.cancel():
+                cancelled.append((key, future))
+        if cancelled:
+            with self._lock:
+                for key, future in cancelled:
+                    pending = self._pending.get(key)
+                    if pending is not None and pending[1] is future:
+                        self._pending.pop(key, None)
                     self._stats.stale_skips += 1
 
     def _resolve_key(

@@ -94,8 +94,11 @@ class LifecycleMixin:
         if callable(atexit_cb):
             try:
                 atexit.unregister(atexit_cb)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError):
+                logger.debug(
+                    "Failed unregistering atexit cleanup callback",
+                    exc_info=True,
+                )
         find_children = getattr(self, "findChildren", None)
         if callable(find_children):
             try:
@@ -175,6 +178,24 @@ class LifecycleMixin:
                 logger.debug(
                     "Failed stopping realtime inference during cleanup: %s", exc
                 )
+        cancel_large_img = getattr(self, "_cancelLargeImageOptimization", None)
+        if callable(cancel_large_img):
+            try:
+                cancel_large_img(wait_ms=200)
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug(
+                    "Failed cancelling large-image optimization during cleanup: %s",
+                    exc,
+                )
+        cancel_agent = getattr(self, "_cancel_agent_analysis", None)
+        if callable(cancel_agent):
+            try:
+                cancel_agent(wait_ms=200)
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug(
+                    "Failed cancelling agent analysis during cleanup: %s",
+                    exc,
+                )
         quit_and_wait(self.frame_worker, "Thank you!")
         quit_and_wait(self.seg_train_thread, "See you next time!")
         startup_update_worker = getattr(self, "_startup_update_worker", None)
@@ -190,8 +211,11 @@ class LifecycleMixin:
             if callable(stop_fn):
                 try:
                     stop_fn()
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError, TypeError) as exc:
+                    logger.debug(
+                        "Failed requesting prediction worker stop during cleanup: %s",
+                        exc,
+                    )
         if getattr(self, "seg_pred_thread", None) is not None:
             req_interrupt = getattr(self.seg_pred_thread, "requestInterruption", None)
             if callable(req_interrupt):

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import math
 import copy
+import logging
+import math
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -43,6 +44,8 @@ from annolid.io.vector import (
 from annolid.gui.svg_overlay import import_vector_shapes
 from annolid.gui.widgets.vector_overlay_dock import VectorOverlayDockWidget
 
+logger = logging.getLogger(__name__)
+
 
 class VectorOverlayMixin:
     """Import external vector overlays as standard editable Annolid shapes."""
@@ -64,14 +67,20 @@ class VectorOverlayMixin:
                 width, height = large_image_view.content_size()
                 if width and height:
                     return float(width), float(height)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed querying large image view content size for vector overlay",
+                    exc_info=True,
+                )
         image = getattr(self, "image", None)
         if image is not None and hasattr(image, "isNull") and not image.isNull():
             try:
                 return float(image.width()), float(image.height())
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed querying image dimensions for vector overlay",
+                    exc_info=True,
+                )
         return None
 
     def _overlay_records(self) -> list[OverlayRecordModel]:
@@ -525,13 +534,19 @@ class VectorOverlayMixin:
                     large_image_view.set_shapes(
                         list(getattr(canvas, "shapes", []) or [])
                     )
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, ValueError, AttributeError):
+                    logger.debug(
+                        "Failed updating large image view shapes for vector overlay",
+                        exc_info=True,
+                    )
             if sync_document and hasattr(self, "_syncLargeImageDocument"):
                 try:
                     self._syncLargeImageDocument()
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, ValueError, AttributeError):
+                    logger.debug(
+                        "Failed syncing large image document for vector overlay",
+                        exc_info=True,
+                    )
 
         QtCore.QTimer.singleShot(0, _refresh)
 
@@ -700,23 +715,32 @@ class VectorOverlayMixin:
         if hasattr(self, "shape_dock"):
             try:
                 self.tabifyDockWidget(self.shape_dock, dock)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed tabifying vector overlay dock with shape dock",
+                    exc_info=True,
+                )
         canvas = getattr(self, "canvas", None)
         if canvas is not None and hasattr(canvas, "selectionChanged"):
             try:
                 canvas.selectionChanged.connect(
                     self._onVectorOverlayCanvasSelectionChanged
                 )
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed connecting canvas selectionChanged to vector overlay dock",
+                    exc_info=True,
+                )
         if canvas is not None and hasattr(canvas, "overlayLandmarkPairSelected"):
             try:
                 canvas.overlayLandmarkPairSelected.connect(
                     lambda pair_id: self._selectCurrentVectorOverlayPair(str(pair_id))
                 )
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed connecting canvas overlayLandmarkPairSelected signal",
+                    exc_info=True,
+                )
         large_image_view = getattr(self, "large_image_view", None)
         if large_image_view is not None and hasattr(
             large_image_view, "overlayLandmarkPairSelected"
@@ -725,8 +749,11 @@ class VectorOverlayMixin:
                 large_image_view.overlayLandmarkPairSelected.connect(
                     lambda pair_id: self._selectCurrentVectorOverlayPair(str(pair_id))
                 )
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed connecting large image view overlayLandmarkPairSelected signal",
+                    exc_info=True,
+                )
         self._refreshVectorOverlayDock()
 
     def _onVectorOverlayCanvasSelectionChanged(self, shapes) -> None:
@@ -1178,8 +1205,11 @@ class VectorOverlayMixin:
         if hasattr(self, "paintCanvas"):
             try:
                 self.paintCanvas()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed repainting canvas after importing vector overlay",
+                    exc_info=True,
+                )
         self._postVectorOverlayStatus(
             self.tr("Imported %d vector overlay shapes from %s")
             % (len(result.shapes), Path(filename).name)

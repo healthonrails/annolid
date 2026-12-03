@@ -10,7 +10,11 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import yaml
 from qtpy import QtCore, QtGui, QtWidgets
 
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.qt_threads import (
+    GuiThreadBridge,
+    attach_worker_to_thread,
+    retire_thread,
+)
 from annolid.gui.workers import FlexibleWorker
 from annolid.utils.logger import logger
 from annolid.utils.runs import allocate_run_dir, shared_runs_root
@@ -54,6 +58,7 @@ class YOLOTrainingManager(QtCore.QObject):
         self._temp_configs: List[Path] = []
         self._temp_dataset_dirs: List[Path] = []
         self._active_jobs: List[Tuple[QtCore.QThread, FlexibleWorker, str]] = []
+        self._job_bridges: Dict[int, GuiThreadBridge] = {}
         self._training_running = False
         self._start_dialog: Optional[QtWidgets.QMessageBox] = None
         atexit.register(self.cleanup)
@@ -241,8 +246,12 @@ class YOLOTrainingManager(QtCore.QObject):
                 (run_dir / "command.txt").write_text(
                     " ".join(cmd) + "\n", encoding="utf-8"
                 )
-            except Exception:
-                pass
+            except OSError:
+                logger.debug(
+                    "Failed writing YOLO training command.txt in %s",
+                    run_dir,
+                    exc_info=True,
+                )
 
             from annolid.yolo.tensorboard_logging import YOLORunTensorBoardLogger
 
@@ -270,8 +279,11 @@ class YOLOTrainingManager(QtCore.QObject):
                     try:
                         tb_logger.poll_and_log_metrics()
                         tb_logger.poll_and_log_images()
-                    except Exception:
-                        pass
+                    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                        logger.debug(
+                            "Failed polling YOLO TensorBoard metrics/images",
+                            exc_info=True,
+                        )
                     poll_stop.wait(2.0)
 
             poll_thread = threading.Thread(
@@ -295,8 +307,10 @@ class YOLOTrainingManager(QtCore.QObject):
                     try:
                         log_fh.write(line + "\n")
                         log_fh.flush()
-                    except Exception:
-                        pass
+                    except (OSError, ValueError):
+                        logger.debug(
+                            "Failed writing YOLO training log line", exc_info=True
+                        )
 
             try:
                 completed = run_yolo_cli(
@@ -330,19 +344,23 @@ class YOLOTrainingManager(QtCore.QObject):
                 poll_stop.set()
                 try:
                     poll_thread.join(timeout=2.0)
-                except Exception:
-                    pass
+                except RuntimeError:
+                    logger.debug(
+                        "Failed joining YOLO TensorBoard polling thread", exc_info=True
+                    )
                 try:
                     if log_fh is not None:
                         log_fh.close()
-                except Exception:
-                    pass
+                except OSError:
+                    logger.debug(
+                        "Failed closing YOLO training log file handle", exc_info=True
+                    )
                 tb_logger.close()
 
         worker = FlexibleWorker(train_task)
-        thread = configure_worker_thread_stack(QtCore.QThread(self))
-        worker.moveToThread(thread)
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
         self._active_jobs.append((thread, worker, data_config_path))
+        self._job_bridges[id(thread)] = bridge
 
         def on_finished(outcome):
             self._handle_finished(outcome, thread, worker, data_config_path)
@@ -358,9 +376,9 @@ class YOLOTrainingManager(QtCore.QObject):
                 }
             )
 
-        worker.finished_signal.connect(on_finished, QtCore.Qt.QueuedConnection)
+        bridge.connect(worker.finished_signal, on_finished, arity=1)
+        worker.finished_signal.connect(thread.quit, QtCore.Qt.DirectConnection)
         thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
-        thread.finished.connect(thread.deleteLater, QtCore.Qt.QueuedConnection)
         QtCore.QTimer.singleShot(0, thread.start)
         return True
 
@@ -380,8 +398,11 @@ class YOLOTrainingManager(QtCore.QObject):
                 self._window.statusBar().showMessage(
                     self._window.tr("Stopping YOLO training...")
                 )
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed updating status bar while stopping YOLO training",
+                    exc_info=True,
+                )
         return stopped_any
 
     def _infer_expected_task(
@@ -441,18 +462,14 @@ class YOLOTrainingManager(QtCore.QObject):
         """Stop running jobs and remove temporary config files."""
         while self._active_jobs:
             thread, worker, temp_config = self._active_jobs.pop()
+            bridge = self._job_bridges.pop(id(thread), None)
             try:
                 worker.request_stop()
-            except Exception:
-                pass
-            try:
-                self._stop_thread(thread, "YOLO training thread")
-            except RuntimeError:
-                logger.info("YOLO training thread already stopped.")
-            try:
-                worker.deleteLater()
-            except RuntimeError:
-                logger.debug("YOLO training worker already deleted.")
+            except (RuntimeError, AttributeError):
+                logger.debug(
+                    "Failed signaling YOLO worker stop during cleanup", exc_info=True
+                )
+            retire_thread(thread, worker, bridge=bridge, wait_ms=2000)
             if temp_config:
                 self._release_temp_config(temp_config)
         self._close_start_notification()
@@ -460,22 +477,13 @@ class YOLOTrainingManager(QtCore.QObject):
         self._cleanup_temp_dataset_dirs()
 
     def _stop_thread(self, thread: QtCore.QThread, label: str) -> None:
-        """Attempt graceful thread shutdown; terminate as a last resort."""
+        """Attempt cooperative thread shutdown without self-waiting or terminating."""
         if thread is None:
             return
-        try:
-            if thread.isRunning():
-                try:
-                    thread.requestInterruption()
-                except Exception:
-                    pass
-                thread.quit()
-                if not thread.wait(2000):
-                    logger.warning("%s did not stop in time; terminating.", label)
-                    thread.terminate()
-                    thread.wait(2000)
-        except RuntimeError:
-            logger.debug("%s already stopped.", label)
+        if not retire_thread(thread, wait_ms=2000):
+            logger.warning(
+                "%s still draining in background; anchored until finished.", label
+            )
 
     # ------------------------------------------------------------------ #
     # Internal helpers
@@ -509,8 +517,11 @@ class YOLOTrainingManager(QtCore.QObject):
                 try:
                     self._window.open_inference_wizard()
                     return
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, ValueError, AttributeError):
+                    logger.debug(
+                        "Could not launch InferenceWizard without model_path.",
+                        exc_info=True,
+                    )
             except Exception:
                 logger.debug("Could not launch InferenceWizard.", exc_info=True)
 
@@ -521,21 +532,10 @@ class YOLOTrainingManager(QtCore.QObject):
         worker: FlexibleWorker,
         temp_config: str,
     ) -> None:
+        del worker
         self._training_running = False
         self._active_jobs = [job for job in self._active_jobs if job[0] is not thread]
-
-        try:
-            self._stop_thread(thread, "YOLO training thread")
-        except RuntimeError:
-            logger.debug("YOLO training thread already stopped.")
-        try:
-            thread.deleteLater()
-        except RuntimeError:
-            pass
-        try:
-            worker.deleteLater()
-        except RuntimeError:
-            logger.debug("YOLO training worker already deleted.")
+        self._job_bridges.pop(id(thread), None)
 
         self._release_temp_config(temp_config)
         self._close_start_notification()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 from typing import Optional, Sequence, Tuple
 
@@ -12,6 +13,8 @@ from qtpy import QtCore
 from annolid.features import Dinov3Config, Dinov3FeatureExtractor
 from annolid.gui.qt_threads import configure_worker_thread_stack
 from annolid.infrastructure import AnnotationStore
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -196,8 +199,11 @@ class DinoFrameSearchService(QtCore.QObject):
                     updates["model_name"] = model_name
                 if updates:
                     request = replace(request, **updates)
-            except Exception:
-                pass
+            except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+                logger.debug(
+                    "Failed to read patch_similarity/model setting; using request default",
+                    exc_info=True,
+                )
 
         self._busy = True
         self.started.emit()
@@ -218,5 +224,8 @@ class DinoFrameSearchService(QtCore.QObject):
         try:
             self._thread.quit()
             self._thread.wait(2000)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError):
+            logger.debug(
+                "Failed to stop DinoFrameSearchService worker thread cleanly",
+                exc_info=True,
+            )

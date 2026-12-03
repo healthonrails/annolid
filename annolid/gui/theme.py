@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 from qtpy import QtGui, QtWidgets
+
+logger = logging.getLogger(__name__)
 
 THEME_CHOICES: tuple[tuple[str, str], ...] = (
     ("", "System"),
@@ -27,13 +30,13 @@ def _capture_system_baseline(app: Optional[QtWidgets.QApplication]) -> None:
             name = style.objectName() if style is not None else ""
             if name:
                 _SYSTEM_STYLE_NAME = str(name)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug("Failed capturing system style name baseline", exc_info=True)
     if _SYSTEM_FONT is None:
         try:
             _SYSTEM_FONT = QtGui.QFont(app.font())
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug("Failed capturing system font baseline", exc_info=True)
 
 
 def normalize_theme_name(theme_name: object) -> str:
@@ -87,18 +90,22 @@ def apply_system_theme(app: Optional[QtWidgets.QApplication]) -> None:
     _capture_system_baseline(app)
     try:
         app.setStyleSheet("")
-    except Exception:
-        pass
+    except (RuntimeError, TypeError, AttributeError):
+        logger.debug(
+            "Failed clearing application stylesheet for system theme", exc_info=True
+        )
     if _SYSTEM_STYLE_NAME:
         try:
             app.setStyle(_SYSTEM_STYLE_NAME)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed restoring system style %r", _SYSTEM_STYLE_NAME, exc_info=True
+            )
     if _SYSTEM_FONT is not None:
         try:
             app.setFont(QtGui.QFont(_SYSTEM_FONT))
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug("Failed restoring system font", exc_info=True)
 
 
 def apply_modern_theme(app: QtWidgets.QApplication) -> None:
@@ -253,8 +260,8 @@ def apply_dark_theme(app: QtWidgets.QApplication) -> None:
     _ACTIVE_THEME = "dark"
     try:
         app.setStyle("Fusion")
-    except Exception:
-        pass
+    except (RuntimeError, TypeError, AttributeError):
+        logger.debug("Failed setting Fusion style for dark theme", exc_info=True)
     f = app.font()
     if f.pointSize() < 11:
         f.setPointSize(11)
@@ -292,8 +299,8 @@ def apply_light_theme(app: QtWidgets.QApplication) -> None:
     _ACTIVE_THEME = "light"
     try:
         app.setStyle("Fusion")
-    except Exception:
-        pass
+    except (RuntimeError, TypeError, AttributeError):
+        logger.debug("Failed setting Fusion style for light theme", exc_info=True)
 
     # Slightly nicer default font
     f = app.font()
@@ -383,11 +390,11 @@ def refresh_app_styles(app: QtWidgets.QApplication) -> None:
                 style.unpolish(w)
                 style.polish(w)
                 w.update()
-            except Exception:
+            except (RuntimeError, TypeError, AttributeError):
                 # Best-effort; do not fail the whole operation for one widget
                 continue
-    except Exception:
-        pass
+    except (RuntimeError, TypeError, AttributeError):
+        logger.debug("Failed refreshing top-level application styles", exc_info=True)
 
 
 def apply_theme(

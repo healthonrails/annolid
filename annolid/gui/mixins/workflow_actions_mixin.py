@@ -324,25 +324,37 @@ class WorkflowActionsMixin:
             dialog.raise_()
             dialog.activateWindow()
             QtWidgets.QApplication.processEvents()
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed showing or activating training dashboard dialog", exc_info=True
+            )
 
         if run_dir is not None:
             try:
                 dialog.dashboard.select_run_dir(run_dir)
-            except Exception:
-                pass
+            except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed selecting run_dir %s in training dashboard",
+                    run_dir,
+                    exc_info=True,
+                )
         else:
             try:
                 dialog.dashboard._refresh_runs_list()
-            except Exception:
-                pass
+            except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed refreshing training dashboard runs list", exc_info=True
+                )
 
         if initial_tab:
             try:
                 dialog.dashboard.select_tab(initial_tab)
-            except Exception:
-                pass
+            except (RuntimeError, ValueError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed selecting training dashboard tab %r",
+                    initial_tab,
+                    exc_info=True,
+                )
 
         if start_tensorboard or open_projector:
             try:
@@ -350,8 +362,11 @@ class WorkflowActionsMixin:
                     open_projector=bool(open_projector),
                     switch_to_tab=True,
                 )
-            except Exception:
-                pass
+            except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed starting TensorBoard from training dashboard",
+                    exc_info=True,
+                )
 
         return dialog
 
@@ -365,8 +380,11 @@ class WorkflowActionsMixin:
         dialog = self.open_training_dashboard(initial_tab="monitor")
         try:
             dialog.dashboard._on_training_started(payload)
-        except Exception:
-            pass
+        except (RuntimeError, ValueError, TypeError, AttributeError):
+            logger.debug(
+                "Failed forwarding training-started payload to dashboard",
+                exc_info=True,
+            )
 
     def open_colab_studio(
         self,
@@ -614,8 +632,11 @@ class WorkflowActionsMixin:
                 self._qc_export_progress = None
             try:
                 progress.canceled.disconnect()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "QC export progress canceled signal already disconnected",
+                    exc_info=True,
+                )
             try:
                 progress.close()
                 progress.deleteLater()
@@ -840,8 +861,11 @@ class WorkflowActionsMixin:
                 self._glitter2_export_progress = None
             try:
                 progress.canceled.disconnect()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Glitter2 export progress canceled signal already disconnected",
+                    exc_info=True,
+                )
             try:
                 progress.close()
                 progress.deleteLater()

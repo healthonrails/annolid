@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import logging
 from typing import Any, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
+
+logger = logging.getLogger(__name__)
 
 
 def _qt_enum(owner: Any, enum_name: str, member_name: str) -> Any:
@@ -79,7 +82,7 @@ def normalize_orientation(value: Any) -> Any:
             resolved_ints[normalized] = enum_int
             if enum_value == enum_int:
                 return normalized
-        except Exception:
+        except (TypeError, ValueError):
             pass
     if enum_value == 0:
         return horizontal
@@ -118,5 +121,8 @@ def configure_compact_combo(
         elide_none = _qt_enum(QtCore.Qt, "TextElideMode", "ElideNone")
         try:
             view.setTextElideMode(elide_none)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError):
+            logger.debug(
+                "Unable to set TextElideMode on combo popup view",
+                exc_info=True,
+            )

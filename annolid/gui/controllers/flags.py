@@ -29,11 +29,17 @@ class FlagsController(QtCore.QObject):
         super().__init__(widget)
         self._window = window
         self._widget = widget
-        self._config_path = (
-            Path(config_path)
-            if config_path is not None
-            else window.here.parent.resolve() / "configs" / "behaviors.yaml"
-        )
+        if config_path is not None:
+            self._config_path = Path(config_path)
+            self._template_config_path: Optional[Path] = None
+        else:
+            self._config_path = Path.home() / ".annolid" / "behaviors.yaml"
+            here = getattr(window, "here", None)
+            self._template_config_path = (
+                Path(here).parent.resolve() / "configs" / "behaviors.yaml"
+                if here is not None
+                else None
+            )
         self.pinned_flags: Dict[str, bool] = {}
 
         widget.startButtonClicked.connect(self.start_flag)
@@ -233,8 +239,17 @@ class FlagsController(QtCore.QObject):
         self.flagsChanged.emit(dict(self.pinned_flags))
 
     def _load_from_disk(self) -> Dict[str, bool]:
+        read_path = self._config_path
+        if not read_path.exists():
+            if (
+                self._template_config_path is not None
+                and self._template_config_path.exists()
+            ):
+                read_path = self._template_config_path
+            else:
+                return {}
         try:
-            with self._config_path.open("r", encoding="utf-8") as file:
+            with read_path.open("r", encoding="utf-8") as file:
                 config = yaml.safe_load(file) or {}
         except FileNotFoundError:
             return {}
@@ -256,27 +271,37 @@ class FlagsController(QtCore.QObject):
                 unique_names.append(name)
 
         config: Dict[str, object] = {}
+        source_path: Optional[Path] = None
         if self._config_path.exists():
+            source_path = self._config_path
+        elif (
+            self._template_config_path is not None
+            and self._template_config_path.exists()
+        ):
+            source_path = self._template_config_path
+
+        if source_path is not None:
             try:
-                with self._config_path.open("r", encoding="utf-8") as file:
+                with source_path.open("r", encoding="utf-8") as file:
                     loaded = yaml.safe_load(file)
                 if loaded is not None and not isinstance(loaded, dict):
                     logger.error(
                         "Refusing to overwrite non-mapping flags config at %s",
-                        self._config_path,
+                        source_path,
                     )
                     return
                 config = loaded or {}
             except yaml.YAMLError as exc:
                 logger.error(
                     "Failed to read pinned flags config at %s; skipping write to preserve file: %s",
-                    self._config_path,
+                    source_path,
                     exc,
                 )
                 return
 
         config["pinned_flags"] = unique_names
         try:
+            self._config_path.parent.mkdir(parents=True, exist_ok=True)
             serialized = yaml.dump(config, default_flow_style=False)
             atomic_write_text(self._config_path, serialized)
         except Exception as exc:

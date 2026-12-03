@@ -12,6 +12,7 @@ from qtpy.QtCore import Qt
 
 from annolid.gui.label_file import LabelFile
 from annolid.gui.window_base import AnnolidToolBar, utils
+from annolid.utils.logger import logger
 
 
 _SCAN_CALLBACK_EVENT_TYPE = QtCore.QEvent.Type(QtCore.QEvent.registerEventType())
@@ -100,8 +101,11 @@ class _ImportDirScanWorker(QtCore.QObject):
             if app is not None and self.thread() != app.thread():
                 try:
                     self.moveToThread(app.thread())
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug(
+                        "Failed moving directory scan worker back to app thread: %s",
+                        exc,
+                    )
 
 
 class FileBrowserMixin:
@@ -173,15 +177,17 @@ class FileBrowserMixin:
                     apply_item_filter(item)
                 else:
                     self._apply_file_search_filter()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed applying file search visibility to new item: %s", exc
+                )
             try:
                 if hasattr(self, "_apply_file_dock_sort") and bool(
                     getattr(self, "_file_dock_sort_enabled", False)
                 ):
                     self._apply_file_dock_sort()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed sorting file dock after adding item: %s", exc)
 
     @staticmethod
     def _resolve_pending_restore_candidate(
@@ -245,14 +251,19 @@ class FileBrowserMixin:
             if callable(store_fn):
                 try:
                     store_fn()
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug(
+                        "Failed storing shapes after removing selected point: %s", exc
+                    )
             moved_signal = getattr(editor, "shapeMoved", None)
             if moved_signal is not None and hasattr(moved_signal, "emit"):
                 try:
                     moved_signal.emit()
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug(
+                        "Failed emitting shapeMoved after removing selected point: %s",
+                        exc,
+                    )
             self.setDirty()
         update_fn = getattr(editor, "update", None)
         if callable(update_fn):
@@ -284,8 +295,10 @@ class FileBrowserMixin:
         if hasattr(self, "_auto_load_pose_schema_from_dir"):
             try:
                 self._auto_load_pose_schema_from_dir(dirpath, overwrite=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed auto-loading pose schema from %s: %s", dirpath, exc
+                )
         self.filename = None
         self.imageList = []
         self._known_file_paths = set()
@@ -391,6 +404,8 @@ class FileBrowserMixin:
         QtCore.QTimer.singleShot(0, callback)
 
     def _start_import_dir_scan_worker(self, dirpath: str) -> None:
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         self._stop_import_dir_scan_worker()
         token = int(getattr(self, "_dir_scan_token", 0))
         worker = _ImportDirScanWorker(
@@ -400,9 +415,6 @@ class FileBrowserMixin:
             pattern=str(getattr(self, "_dir_scan_pattern", "") or ""),
             batch_size=320,
         )
-        parent = self if isinstance(self, QtCore.QObject) else None
-        thread = QtCore.QThread(parent)
-        worker.moveToThread(thread)
         owner_ref = weakref.ref(self)
 
         def _forward_batch(t: int, paths_obj: object, ref=owner_ref) -> None:
@@ -420,43 +432,33 @@ class FileBrowserMixin:
             if owner is not None:
                 owner._on_import_dir_scan_failed(t, err)
 
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
+        bridge.connect(worker.batchReady, _forward_batch, arity=2)
+        bridge.connect(worker.finished, _forward_finished, arity=1)
+        bridge.connect(worker.failed, _forward_failed, arity=2)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.failed.connect(thread.quit, QtCore.Qt.DirectConnection)
         thread.started.connect(worker.run)
-        worker.batchReady.connect(_forward_batch)
-        worker.finished.connect(_forward_finished)
-        worker.failed.connect(_forward_failed)
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
         self._dir_scan_worker = worker
         self._dir_scan_thread = thread
+        self._dir_scan_bridge = bridge
         thread.start()
 
     def _stop_import_dir_scan_worker(self) -> None:
+        from annolid.gui.qt_threads import retire_thread
+
         worker = getattr(self, "_dir_scan_worker", None)
         thread = getattr(self, "_dir_scan_thread", None)
+        bridge = getattr(self, "_dir_scan_bridge", None)
         self._dir_scan_worker = None
         self._dir_scan_thread = None
+        self._dir_scan_bridge = None
         if worker is not None:
             try:
                 worker.stop()
-            except Exception:
-                pass
-        if thread is not None:
-            try:
-                thread.quit()
-                thread.wait(2000)
-            except Exception:
-                pass
-        if worker is not None:
-            try:
-                if worker.thread() == QtCore.QThread.currentThread():
-                    worker.deleteLater()
-            except Exception:
-                pass
-        if thread is not None:
-            try:
-                thread.deleteLater()
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug("Failed stopping directory scan worker: %s", exc)
+        retire_thread(thread, worker, bridge=bridge, wait_ms=2000)
 
     def _on_import_dir_scan_batch(self, token: int, paths_obj: object) -> None:
         if not self._is_import_dir_scan_owner_thread():
@@ -525,8 +527,11 @@ class FileBrowserMixin:
                 try:
                     while getattr(self, "_file_dock_pending_entries", None):
                         self._load_more_file_dock_items(batch_size=500)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Failed flushing pending file dock items during scan finalization: %s",
+                        exc,
+                    )
             matches = self.fileListWidget.findItems(
                 pending_select, QtCore.Qt.MatchExactly
             )
@@ -637,8 +642,10 @@ class FileBrowserMixin:
                 if callable(clear_pending):
                     try:
                         clear_pending()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(
+                            "Failed clearing pending last-worked-file state: %s", exc
+                        )
                 return
             if bool(getattr(self, "_dir_scan_wait_for_pending_restore", False)):
                 return

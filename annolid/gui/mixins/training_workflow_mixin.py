@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import shlex
 import subprocess
 import threading
@@ -10,6 +11,8 @@ from typing import Mapping, Optional, Sequence
 from qtpy import QtCore, QtWidgets
 
 from annolid.utils.runs import allocate_run_dir, shared_runs_root
+
+logger = logging.getLogger(__name__)
 
 
 class TrainingWorkflowMixin:
@@ -846,6 +849,17 @@ class TrainingWorkflowMixin:
                         total_steps=total_steps,
                         step_unit=step_unit,
                     )
-            except Exception:
-                pass
+            except (
+                AttributeError,
+                ImportError,
+                OSError,
+                RuntimeError,
+                TypeError,
+                ValueError,
+            ):
+                logger.debug(
+                    "Failed to open training dashboard monitor for subprocess run %s",
+                    run_dir,
+                    exc_info=True,
+                )
         return proc

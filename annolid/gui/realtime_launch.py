@@ -219,7 +219,7 @@ def build_realtime_launch_payload(
     log_path: str = "",
     server_address: str = "localhost",
     server_port: int = 5002,
-    publisher_address: str = "tcp://*:5555",
+    publisher_address: str = "tcp://127.0.0.1:5555",
     frame_width: int = 1280,
     frame_height: int = 960,
     max_fps: float = 30.0,
@@ -272,7 +272,7 @@ def build_realtime_launch_payload(
         server_address=str(server_address or "localhost"),
         server_port=_to_int_or(5002, server_port),
         model_base_name=model_weight,
-        publisher_address=str(publisher_address or "tcp://*:5555"),
+        publisher_address=str(publisher_address or "tcp://127.0.0.1:5555"),
         target_behaviors=targets,
         confidence_threshold=conf,
         frame_width=max(160, _to_int_or(1280, frame_width)),
@@ -379,7 +379,7 @@ def build_realtime_launch_payload(
 def build_multi_camera_realtime_launch_payloads(
     *,
     cameras: object,
-    base_publisher_address: str = "tcp://*:5555",
+    base_publisher_address: str = "tcp://127.0.0.1:5555",
     base_subscriber_address: str = "",
     output_root: str = "",
     **kwargs: Any,
@@ -394,7 +394,7 @@ def build_multi_camera_realtime_launch_payloads(
     if not entries:
         return []
 
-    base_pub = str(base_publisher_address or "tcp://*:5555")
+    base_pub = str(base_publisher_address or "tcp://127.0.0.1:5555")
     pub_parts = _split_tcp_address(base_pub)
     base_pub_port = pub_parts[1] if pub_parts else 5555
     base_sub = str(base_subscriber_address or "")

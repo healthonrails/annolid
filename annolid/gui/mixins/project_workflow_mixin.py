@@ -89,8 +89,12 @@ class _ProjectExportWorker(QtCore.QObject):
             if app is not None and self.thread() != app.thread():
                 try:
                     self.moveToThread(app.thread())
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug(
+                        "Failed returning project export worker to main thread: %s",
+                        exc,
+                        exc_info=True,
+                    )
 
 
 class _ProjectExportBridge(QtCore.QObject):
@@ -143,34 +147,58 @@ class ProjectWorkflowMixin:
         if behavior_controller is not None:
             try:
                 behavior_controller.configure_from_schema(schema)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed configuring behavior controller from project schema: %s",
+                    exc,
+                    exc_info=True,
+                )
         try:
             self._populate_behavior_controls_from_schema(schema)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Failed populating behavior controls from project schema: %s",
+                exc,
+                exc_info=True,
+            )
         try:
             self._sync_behavior_flags_from_schema(schema)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Failed syncing behavior flags from project schema: %s",
+                exc,
+                exc_info=True,
+            )
         try:
             self._update_modifier_controls_for_behavior(
                 getattr(self, "event_type", None)
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Failed updating modifier controls for active behavior: %s",
+                exc,
+                exc_info=True,
+            )
         timeline_panel = getattr(self, "timeline_panel", None)
         if timeline_panel is not None:
             try:
                 timeline_panel.refresh_behavior_catalog()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed refreshing timeline panel behavior catalog: %s",
+                    exc,
+                    exc_info=True,
+                )
         try:
             refresh_overlay = getattr(self, "_refresh_behavior_overlay", None)
             if callable(refresh_overlay):
                 refresh_overlay()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Failed refreshing behavior overlay: %s",
+                exc,
+                exc_info=True,
+            )
 
     def behavior_catalog_entries(self) -> List[Dict[str, Any]]:
         return behavior_catalog_entries(getattr(self, "project_schema", None))
@@ -201,24 +229,36 @@ class ProjectWorkflowMixin:
         if flag_widget is not None:
             try:
                 candidate_names.extend(list(flag_widget.behavior_names()))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed reading behavior names from flag widget: %s",
+                    exc,
+                    exc_info=True,
+                )
         timeline_panel = getattr(self, "timeline_panel", None)
         if timeline_panel is not None:
             try:
                 candidate_names.extend(
                     list(timeline_panel._timeline_behavior_catalog())
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed reading behavior catalog from timeline panel: %s",
+                    exc,
+                    exc_info=True,
+                )
         behavior_controller = getattr(self, "behavior_controller", None)
         if behavior_controller is not None:
             try:
                 candidate_names.extend(
                     list(getattr(behavior_controller, "behavior_names", []) or [])
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed reading behavior names from behavior controller: %s",
+                    exc,
+                    exc_info=True,
+                )
         try:
             candidate_names.extend(
                 [
@@ -227,8 +267,12 @@ class ProjectWorkflowMixin:
                     if getattr(behavior, "code", "")
                 ]
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Failed collecting behavior codes from project schema: %s",
+                exc,
+                exc_info=True,
+            )
 
         unique_codes: List[str] = []
         for candidate in candidate_names:
@@ -411,8 +455,13 @@ class ProjectWorkflowMixin:
                 if target_behavior.code in pinned_flags:
                     pinned_flags.pop(target_behavior.code, None)
                     self.loadFlags(pinned_flags)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Failed removing deleted behavior '%s' from pinned flags: %s",
+                target_behavior.code,
+                exc,
+                exc_info=True,
+            )
         self._refresh_behavior_catalog_views()
         payload: Dict[str, Any] = {
             "ok": True,
@@ -567,8 +616,12 @@ class ProjectWorkflowMixin:
             if len(cleaned) != len(entries):
                 try:
                     settings.setValue("recentProjects", json.dumps(cleaned))
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    logger.debug(
+                        "Failed persisting pruned recentProjects list: %s",
+                        exc,
+                        exc_info=True,
+                    )
             return cleaned
         return [
             {
@@ -604,6 +657,17 @@ class ProjectWorkflowMixin:
         except Exception:
             logger.debug("Failed persisting recentProjects", exc_info=True)
 
+    def _refresh_project_hub(self, *, context: str) -> None:
+        hub = getattr(self, "_project_hub_dialog", None)
+        if hub is None:
+            return
+        try:
+            hub.refresh()
+        except Exception as exc:
+            logger.debug(
+                "Failed refreshing Project Hub %s: %s", context, exc, exc_info=True
+            )
+
     def clear_recent_history(self) -> None:
         """Clear both recent projects and recent files from memory and QSettings."""
         if hasattr(self, "recentFiles"):
@@ -620,14 +684,13 @@ class ProjectWorkflowMixin:
                 try:
                     settings.setValue("recentFiles", [])
                     settings.setValue("recentProjects", "[]")
-                except Exception:
-                    pass
-        hub = getattr(self, "_project_hub_dialog", None)
-        if hub is not None:
-            try:
-                hub.refresh()
-            except Exception:
-                pass
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    logger.debug(
+                        "Failed clearing recent history in settings: %s",
+                        exc,
+                        exc_info=True,
+                    )
+        self._refresh_project_hub(context="after clearing recent history")
         status_bar = self.statusBar() if hasattr(self, "statusBar") else None
         if status_bar is not None:
             status_bar.showMessage(self.tr("Cleared recent projects and files"), 2500)
@@ -667,12 +730,7 @@ class ProjectWorkflowMixin:
         if video_list and open_first_video and hasattr(self, "openVideo"):
             self.openVideo(from_video_list=True, video_path=video_list[0])
 
-        hub = getattr(self, "_project_hub_dialog", None)
-        if hub is not None:
-            try:
-                hub.refresh()
-            except Exception:
-                pass
+        self._refresh_project_hub(context="after project creation")
 
         self.statusBar().showMessage(
             self.tr("Project '%s' created successfully") % project_dir.name,
@@ -757,12 +815,7 @@ class ProjectWorkflowMixin:
             if browse_dir is not None:
                 self.importDirImages(str(browse_dir), load=False)
 
-        hub = getattr(self, "_project_hub_dialog", None)
-        if hub is not None:
-            try:
-                hub.refresh()
-            except Exception:
-                pass
+        self._refresh_project_hub(context="after opening project")
 
         status_bar = self.statusBar() if hasattr(self, "statusBar") else None
         if status_bar is not None:
@@ -807,12 +860,7 @@ class ProjectWorkflowMixin:
             return []
 
         self._register_videos_in_manager(registered)
-        hub = getattr(self, "_project_hub_dialog", None)
-        if hub is not None:
-            try:
-                hub.refresh()
-            except Exception:
-                pass
+        self._refresh_project_hub(context="after adding videos")
         status_bar = self.statusBar() if hasattr(self, "statusBar") else None
         if status_bar is not None:
             status_bar.showMessage(
@@ -836,12 +884,7 @@ class ProjectWorkflowMixin:
                 pass
             else:
                 self.project_schema_path = None
-        hub = getattr(self, "_project_hub_dialog", None)
-        if hub is not None:
-            try:
-                hub.refresh()
-            except Exception:
-                pass
+        self._refresh_project_hub(context="after closing project")
         status_bar = self.statusBar() if hasattr(self, "statusBar") else None
         if status_bar is not None:
             status_bar.showMessage(self.tr("Closed active project"), 3000)
@@ -859,8 +902,12 @@ class ProjectWorkflowMixin:
         if progress is not None:
             try:
                 progress.canceled.disconnect()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError) as exc:
+                logger.debug(
+                    "Project export progress cancel signal already disconnected: %s",
+                    exc,
+                    exc_info=True,
+                )
             try:
                 progress.close()
                 progress.deleteLater()
@@ -1016,8 +1063,12 @@ class ProjectWorkflowMixin:
                 self._project_export_progress = None
             try:
                 progress.canceled.disconnect()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError) as exc:
+                logger.debug(
+                    "Project export progress cancel signal already disconnected: %s",
+                    exc,
+                    exc_info=True,
+                )
             try:
                 progress.close()
                 progress.deleteLater()
@@ -1063,20 +1114,19 @@ class ProjectWorkflowMixin:
                 if controller is not None and hasattr(controller, "project_error"):
                     try:
                         controller.project_error.emit(message)
-                    except Exception:
-                        pass
+                    except (AttributeError, RuntimeError, TypeError) as exc:
+                        logger.debug(
+                            "Failed emitting project_error signal after export failure: %s",
+                            exc,
+                            exc_info=True,
+                        )
                 QtWidgets.QMessageBox.warning(
                     self,
                     self.tr("Export Project"),
                     message,
                 )
 
-            hub = getattr(self, "_project_hub_dialog", None)
-            if hub is not None:
-                try:
-                    hub.refresh()
-                except Exception:
-                    pass
+            self._refresh_project_hub(context="after project export")
 
         bridge = _ProjectExportBridge(
             on_progress=_on_progress,
@@ -1123,8 +1173,12 @@ class ProjectWorkflowMixin:
             try:
                 self.raise_()
                 self.activateWindow()
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed raising main window after opening audited file: %s",
+                    exc,
+                    exc_info=True,
+                )
         return opened
 
     def open_annotation_audit_dialog(
@@ -1613,21 +1667,33 @@ class ProjectWorkflowMixin:
                     if not model_path:
                         model_path = str(Path(current_weight).expanduser().resolve())
                     _append_model(current_weight)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed reading current weight from AI model manager: %s",
+                    exc,
+                    exc_info=True,
+                )
             try:
                 for cfg in ai_mgr.all_model_configs:
                     wf = str(getattr(cfg, "weight_file", "") or "").strip()
                     if wf and Path(wf).expanduser().is_file():
                         _append_model(wf)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed reading model configs from AI model manager: %s",
+                    exc,
+                    exc_info=True,
+                )
 
         try:
             for ckpt in discover_yolo_checkpoints(limit=12):
                 _append_model(str(ckpt.path))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Failed discovering recent YOLO checkpoints: %s",
+                exc,
+                exc_info=True,
+            )
 
         wizard = InferenceWizard(
             video_path=video_path,
@@ -1676,9 +1742,9 @@ class ProjectWorkflowMixin:
 
     def _load_labels(self, labels_csv_file):
         """Load labels from the given CSV file."""
-        import pandas as pd
+        from annolid.gui.csv_table import read_csv_table
 
-        self._df = pd.read_csv(labels_csv_file)
+        self._df = read_csv_table(labels_csv_file)
         self._df.rename(columns={"Unnamed: 0": "frame_number"}, inplace=True)
 
     def _toggle_patch_similarity_tool(self, checked=False):

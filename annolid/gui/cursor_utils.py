@@ -17,7 +17,7 @@ def set_widget_busy_cursor(widget: QtWidgets.QWidget | None, busy: bool) -> None
             widget.setCursor(QtCore.Qt.WaitCursor)
         else:
             widget.unsetCursor()
-    except Exception:
+    except (AttributeError, RuntimeError, TypeError):
         pass
 
     viewport = getattr(widget, "viewport", None)
@@ -32,5 +32,5 @@ def set_widget_busy_cursor(widget: QtWidgets.QWidget | None, busy: bool) -> None
             vp.setCursor(QtCore.Qt.WaitCursor)
         else:
             vp.unsetCursor()
-    except Exception:
+    except (AttributeError, RuntimeError, TypeError):
         pass

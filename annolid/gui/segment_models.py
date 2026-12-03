@@ -1,3 +1,4 @@
+import math
 import os
 from qtpy.QtGui import QColor
 from qtpy.QtCore import QAbstractTableModel, Qt, Signal, QModelIndex, QObject
@@ -51,13 +52,15 @@ class SegmentTableModel(QAbstractTableModel):
         self.endResetModel()
         self.model_data_changed.emit()
 
-    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
-        if parent.isValid():  # Should not have children for a flat list model
+    def rowCount(self, parent: Optional[QModelIndex] = None) -> int:
+        if (
+            parent is not None and parent.isValid()
+        ):  # Should not have children for a flat list model
             return 0
         return len(self._segments)
 
-    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
-        if parent.isValid():
+    def columnCount(self, parent: Optional[QModelIndex] = None) -> int:
+        if parent is not None and parent.isValid():
             return 0
         return self.COLUMN_COUNT
 
@@ -111,6 +114,27 @@ class SegmentTableModel(QAbstractTableModel):
 
     # --- Methods for modifying the model data ---
 
+    def _matches_active_context(self, segment: TrackingSegment) -> bool:
+        """Return True when ``segment`` matches the active video path and FPS."""
+        if self._active_video_path is not None:
+            if segment.video_path is None or Path(segment.video_path) != Path(
+                self._active_video_path
+            ):
+                return False
+        if self._active_video_fps is not None and self._active_video_fps > 0:
+            try:
+                seg_fps = float(segment.fps)
+                active_fps = float(self._active_video_fps)
+            except (TypeError, ValueError):
+                return False
+            if (
+                not math.isfinite(seg_fps)
+                or not math.isfinite(active_fps)
+                or abs(seg_fps - active_fps) > 1e-6
+            ):
+                return False
+        return True
+
     def add_segment(self, segment: TrackingSegment) -> bool:
         """Adds a new segment to the model."""
         if not isinstance(segment, TrackingSegment):
@@ -118,15 +142,11 @@ class SegmentTableModel(QAbstractTableModel):
                 "SegmentTableModel: Attempted to add non-TrackingSegment object."
             )
             return False
-        if (
-            segment.video_path != self._active_video_path
-            or segment.fps != self._active_video_fps
-        ):
+        if not self._matches_active_context(segment):
             logger.error(
                 "SegmentTableModel: Segment video/fps mismatch with model context."
             )
-            # This check ensures segments added are for the current video context.
-            # return False # Or auto-update segment's path/fps if that's desired behavior
+            return False
 
         # Optional: Add validation for overlapping segments here if needed
         # for existing_seg in self._segments:
@@ -135,11 +155,14 @@ class SegmentTableModel(QAbstractTableModel):
         #         logger.warning("SegmentTableModel: New segment overlaps with an existing one.")
         #         # return False # Or allow, depending on desired behavior
 
+        new_key = (segment.segment_start_frame, segment.annotated_frame)
         row_to_insert = len(self._segments)
+        for idx, existing in enumerate(self._segments):
+            if new_key < (existing.segment_start_frame, existing.annotated_frame):
+                row_to_insert = idx
+                break
         self.beginInsertRows(QModelIndex(), row_to_insert, row_to_insert)
-        self._segments.append(segment)
-        # Keep segments sorted, e.g., by start frame
-        self._segments.sort(key=lambda s: (s.segment_start_frame, s.annotated_frame))
+        self._segments.insert(row_to_insert, segment)
         self.endInsertRows()
         self.model_data_changed.emit()
         return True
@@ -151,22 +174,17 @@ class SegmentTableModel(QAbstractTableModel):
         if 0 <= row_index < len(self._segments):
             if not isinstance(updated_segment, TrackingSegment):
                 return False
-            if (
-                updated_segment.video_path != self._active_video_path
-                or updated_segment.fps != self._active_video_fps
-            ):
+            if not self._matches_active_context(updated_segment):
                 logger.error("SegmentTableModel: Updated segment video/fps mismatch.")
                 return False
 
+            self.layoutAboutToBeChanged.emit()
             self._segments[row_index] = updated_segment
             # Re-sort if necessary (if start_frame could change on update)
             self._segments.sort(
                 key=lambda s: (s.segment_start_frame, s.annotated_frame)
             )
-            # The row_index might change after sorting. Emit layoutChanged for simplicity,
-            # or find new index and emit dataChanged for specific rows.
-            self.layoutChanged.emit()  # Simpler than finding new index after sort
-            # self.dataChanged.emit(self.index(row_index, 0), self.index(row_index, self.COLUMN_COUNT - 1))
+            self.layoutChanged.emit()
             self.model_data_changed.emit()
             return True
         return False

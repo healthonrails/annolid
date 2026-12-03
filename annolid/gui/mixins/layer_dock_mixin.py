@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from qtpy import QtCore
@@ -13,6 +14,8 @@ from annolid.gui.viewer_layers import (
     RasterLabelLayer,
     VectorOverlayLayer,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class LayerDockMixin:
@@ -32,8 +35,12 @@ class LayerDockMixin:
                 candidates.append(
                     str(Path(image_path).expanduser().with_suffix(".json"))
                 )
-            except Exception:
-                pass
+            except (ValueError, TypeError, OSError):
+                logger.debug(
+                    "Failed deriving default layer settings JSON path from %r",
+                    image_path,
+                    exc_info=True,
+                )
         for candidate in candidates:
             path = Path(candidate).expanduser()
             if path.exists():
@@ -103,8 +110,11 @@ class LayerDockMixin:
         if vector_dock is not None:
             try:
                 self.tabifyDockWidget(dock, vector_dock)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed tabifying viewer layer dock with vector overlay dock",
+                    exc_info=True,
+                )
         return dock
 
     def _viewerLayerEntries(self) -> list[dict]:
@@ -172,8 +182,11 @@ class LayerDockMixin:
                             )
                         if abs(float(rotation_deg)) > 1e-6:
                             details.append(f"rotation={float(rotation_deg):.2f} deg")
-                    except Exception:
-                        pass
+                    except (ValueError, TypeError, AttributeError):
+                        logger.debug(
+                            "Failed formatting raster layer transform details",
+                            exc_info=True,
+                        )
             elif isinstance(layer, RasterLabelLayer):
                 details.append("Label overlay")
                 details.append(f"page {int(layer.page_index) + 1}")
@@ -267,14 +280,20 @@ class LayerDockMixin:
                 if hasattr(large_view, "setShapeVisible"):
                     try:
                         large_view.setShapeVisible(shape, visible_flag)
-                    except Exception:
-                        pass
+                    except (RuntimeError, TypeError, AttributeError):
+                        logger.debug(
+                            "Failed syncing annotation visibility on large image view",
+                            exc_info=True,
+                        )
         if not changed:
             return False
         try:
             canvas.update()
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError):
+            logger.debug(
+                "Failed updating canvas after annotation layer visibility toggle",
+                exc_info=True,
+            )
         if hasattr(self, "setDirty"):
             self.setDirty()
         if hasattr(self, "_syncLargeImageDocument"):

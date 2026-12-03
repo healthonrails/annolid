@@ -128,8 +128,12 @@ class ToolingDialogsMixin:
         if callable(trim_cache):
             try:
                 trim_cache(keep_entries=1)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed to trim frame loader cache while switching view to %s",
+                    mode,
+                    exc_info=True,
+                )
 
         stack = getattr(self, "_viewer_stack", None)
         if stack is None:
@@ -214,8 +218,18 @@ class ToolingDialogsMixin:
         ) and hasattr(self, "ensure_web_manager"):
             try:
                 manager = self.ensure_web_manager()
-            except Exception:
-                pass
+            except (
+                ImportError,
+                RuntimeError,
+                OSError,
+                AttributeError,
+                TypeError,
+                ValueError,
+            ):
+                logger.debug(
+                    "Failed to initialize web manager for URL viewer",
+                    exc_info=True,
+                )
         if manager is not None:
             return bool(manager.show_url_in_viewer(url))
         return False
@@ -819,15 +833,21 @@ class ToolingDialogsMixin:
                 except Exception as exc:
                     self.failed.emit(str(exc))
 
-        thread = QtCore.QThread(self)
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         worker = _TimestampAnnotatorWorker(folder)
-        worker.moveToThread(thread)
 
         def _cleanup() -> None:
-            self._timestamp_annotator_thread = None
-            self._timestamp_annotator_worker = None
-            worker.deleteLater()
-            thread.deleteLater()
+            if getattr(self, "_timestamp_annotator_thread", None) is thread:
+                self._timestamp_annotator_thread = None
+                self._timestamp_annotator_worker = None
+                self._timestamp_annotator_bridge = None
+
+        thread, bridge = attach_worker_to_thread(
+            worker,
+            owner=self,
+            on_thread_finished=_cleanup,
+        )
 
         def _on_finished(stats: dict) -> None:
             updated = int(stats.get("updated", 0))
@@ -872,14 +892,14 @@ class ToolingDialogsMixin:
             )
 
         thread.started.connect(worker.run)
-        worker.finished.connect(_on_finished)
-        worker.failed.connect(_on_failed)
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(_cleanup)
+        bridge.connect(worker.finished, _on_finished, arity=1)
+        bridge.connect(worker.failed, _on_failed, arity=1)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.failed.connect(thread.quit, QtCore.Qt.DirectConnection)
 
         self._timestamp_annotator_thread = thread
         self._timestamp_annotator_worker = worker
+        self._timestamp_annotator_bridge = bridge
         if hasattr(self, "status"):
             self.status(f"Annotating real-time timestamps in {folder}...")
         thread.start()
@@ -1111,8 +1131,11 @@ class ToolingDialogsMixin:
             try:
                 dock.show()
                 dock.raise_()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError, TypeError):
+                logger.debug(
+                    "Failed to show or raise pose schema dock",
+                    exc_info=True,
+                )
 
     def _persist_pose_schema_to_project_schema(
         self, schema: PoseSchema, schema_path: str

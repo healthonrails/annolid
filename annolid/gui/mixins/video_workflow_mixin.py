@@ -280,19 +280,23 @@ class VideoWorkflowMixin:
             bool(programmatic_call),
             str(video_path or ""),
         )
-        if not self._confirm_video_switch(programmatic_call=programmatic_call):
-            elapsed_ms = (time.perf_counter() - start_ts) * 1000.0
-            logger.info("Lifecycle open cancelled by user in %.1fms.", elapsed_ms)
-            return
-        _log_step("confirm_switch")
-
         video_filename = self._resolve_video_filename(
             from_video_list=from_video_list,
             video_path=video_path,
         )
         _log_step("resolve_filename")
 
-        video_filename = str(video_filename)
+        video_filename = str(video_filename or "")
+        if not video_filename:
+            elapsed_ms = (time.perf_counter() - start_ts) * 1000.0
+            logger.info("Lifecycle open cancelled by user in %.1fms.", elapsed_ms)
+            return
+
+        if not self._confirm_video_switch(programmatic_call=programmatic_call):
+            elapsed_ms = (time.perf_counter() - start_ts) * 1000.0
+            logger.info("Lifecycle open cancelled by user in %.1fms.", elapsed_ms)
+            return
+        _log_step("confirm_switch")
         if video_filename and is_large_tiff_path(video_filename):
             logger.info(
                 "Redirecting TIFF stack open to the large-image viewer path: %s",
@@ -318,20 +322,33 @@ class VideoWorkflowMixin:
                             self, "pdf", feature_title="Open PDF on Canvas"
                         ):
                             return
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "PDF capability precheck failed for %s: %s",
+                        video_filename,
+                        exc,
+                        exc_info=True,
+                    )
                 close_non_canvas = getattr(self, "_close_active_non_canvas_view", None)
                 if callable(close_non_canvas):
                     try:
                         close_non_canvas()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(
+                            "Failed closing active non-canvas view before opening PDF: %s",
+                            exc,
+                            exc_info=True,
+                        )
                 set_view = getattr(self, "_set_active_view", None)
                 if callable(set_view):
                     try:
                         set_view("canvas")
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(
+                            "Failed switching active view to canvas for PDF: %s",
+                            exc,
+                            exc_info=True,
+                        )
             if getattr(self, "isPlaying", False):
                 stop_playing = getattr(self, "stopPlaying", None)
                 if callable(stop_playing):
@@ -363,8 +380,13 @@ class VideoWorkflowMixin:
                     self.embedding_search_widget.set_annotation_dir(
                         self.video_results_folder
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed updating embedding search widget context for %s: %s",
+                    video_filename,
+                    exc,
+                    exc_info=True,
+                )
             self.behavior_controller.attach_annotation_store_for_video(
                 self.video_results_folder
             )
@@ -446,16 +468,24 @@ class VideoWorkflowMixin:
                         self.caption_widget.behavior_widget.set_current_frame(
                             self.frame_number if self.frame_number is not None else 0
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(
+                            "Failed updating caption behavior widget frame: %s",
+                            exc,
+                            exc_info=True,
+                        )
             if is_pdf_document:
                 # PDFs should step page-by-page (step=1) by default rather than
                 # skipping pages with video-oriented frame strides.
                 self.step_size = 1
                 try:
                     self.stepSizeWidget.set_value(1)
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    logger.debug(
+                        "Failed setting stepSizeWidget to 1 for PDF: %s",
+                        exc,
+                        exc_info=True,
+                    )
             else:
                 self._configure_audio_for_video(self.video_file, self.fps, eager=False)
             _log_step("ui_timeline_caption_audio")
@@ -554,8 +584,17 @@ class VideoWorkflowMixin:
             if not bool(
                 getattr(self.frame_loader, "_annolid_signals_connected", False)
             ):
-                self.frame_loader.res_frame.connect(self._on_frame_loaded)
-                if hasattr(self.frame_loader, "frame_error") and hasattr(
+                if hasattr(self.frame_loader, "res_frame_sequenced"):
+                    self.frame_loader.res_frame_sequenced.connect(self._on_frame_loaded)
+                else:
+                    self.frame_loader.res_frame.connect(self._on_frame_loaded)
+                if hasattr(self.frame_loader, "frame_error_sequenced") and hasattr(
+                    self, "_on_frame_load_error"
+                ):
+                    self.frame_loader.frame_error_sequenced.connect(
+                        self._on_frame_load_error
+                    )
+                elif hasattr(self.frame_loader, "frame_error") and hasattr(
                     self, "_on_frame_load_error"
                 ):
                     self.frame_loader.frame_error.connect(self._on_frame_load_error)
@@ -662,8 +701,12 @@ class VideoWorkflowMixin:
                 try:
                     if should_defer_cold(frame_number=0, filename=None):
                         return
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Cold store deferral check failed during neighbor prefetch: %s",
+                        exc,
+                        exc_info=True,
+                    )
             total_frames = int(getattr(self, "num_frames", 0) or 0)
             if total_frames <= 1:
                 return
@@ -759,6 +802,8 @@ class VideoWorkflowMixin:
 
     def _cancel_video_open_sidecar_worker(self) -> None:
         """Stop any in-flight video-open directory/sidecar worker safely."""
+        from annolid.gui.qt_threads import retire_thread
+
         setattr(self, "_video_open_sidecar_token", "")
         worker = getattr(self, "_video_open_sidecar_worker", None)
         thread = getattr(self, "_video_open_sidecar_thread", None)
@@ -767,20 +812,13 @@ class VideoWorkflowMixin:
         if worker is not None:
             try:
                 worker.cancel()
-            except Exception:
-                pass
-        if thread is not None:
-            try:
-                thread.quit()
-                if QtCore.QThread.currentThread() is not thread:
-                    thread.wait(200)
-            except Exception:
-                pass
-        if worker is not None:
-            try:
-                worker.deleteLater()
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed cancelling video-open sidecar worker: %s",
+                    exc,
+                    exc_info=True,
+                )
+        retire_thread(thread, worker, wait_ms=200)
 
     def _schedule_video_sidecar_preload(self, video_filename: str) -> None:
         """Preload directory/seed/embedding/depth/flow sidecars off the GUI thread."""
@@ -869,8 +907,9 @@ class VideoWorkflowMixin:
                 callbacks = _VideoOpenSidecarCallbacks(self, parent=cb_parent)
                 setattr(self, "_video_open_sidecar_callbacks", callbacks)
 
-            thread_parent = self if isinstance(self, QtCore.QObject) else None
-            thread = configure_worker_thread_stack(QtCore.QThread(thread_parent))
+            from annolid.gui.qt_threads import anchor_thread
+
+            thread = configure_worker_thread_stack(QtCore.QThread())
             worker = _VideoOpenSidecarWorker(
                 token=preload_token,
                 results_dir=Path(results_dir),
@@ -885,11 +924,10 @@ class VideoWorkflowMixin:
                 ),
             )
             worker.moveToThread(thread)
+            anchor_thread(thread, worker)
             thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
             worker.finished.connect(callbacks.on_finished, QtCore.Qt.QueuedConnection)
-            worker.finished.connect(thread.quit)
-            thread.finished.connect(worker.deleteLater)
-            thread.finished.connect(thread.deleteLater)
+            worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
             setattr(self, "_video_open_sidecar_worker", worker)
             setattr(self, "_video_open_sidecar_thread", thread)
             thread.start()
@@ -979,23 +1017,31 @@ class VideoWorkflowMixin:
         )
 
     def _confirm_video_switch(self, *, programmatic_call: bool) -> bool:
-        if programmatic_call or not (self.dirty or self.video_loader is not None):
+        is_dirty = bool(getattr(self, "dirty", False))
+        has_video = getattr(self, "video_loader", None) is not None
+        if programmatic_call or not (is_dirty or has_video):
             return True
-        message_box = QtWidgets.QMessageBox()
-        message_box.setWindowTitle("Unsaved Changes or Closing the Existing Video")
-        message_box.setText(
-            "The existing video will be closed,\n"
-            "and any unsaved changes may be lost.\n"
-            "Do you want to continue and open the new video?"
-        )
-        message_box.setStandardButtons(
-            QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Cancel
-        )
-        choice = message_box.exec()
-        if choice == QtWidgets.QMessageBox.Ok:
-            closed = self.closeFile()
-            return True if closed is None else bool(closed)
-        return False
+        if is_dirty and callable(getattr(self, "mayContinue", None)):
+            if not self.mayContinue():
+                return False
+        elif has_video:
+            message_box = QtWidgets.QMessageBox()
+            message_box.setWindowTitle("Unsaved Changes or Closing the Existing Video")
+            message_box.setText(
+                "The existing video will be closed,\n"
+                "and any unsaved changes may be lost.\n"
+                "Do you want to continue and open the new video?"
+            )
+            message_box.setStandardButtons(
+                QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Cancel
+            )
+            if message_box.exec() != QtWidgets.QMessageBox.Ok:
+                return False
+        close_non_canvas = getattr(self, "_close_active_non_canvas_view", None)
+        if callable(close_non_canvas):
+            close_non_canvas()
+        closed = self.closeFile()
+        return True if closed is None else bool(closed)
 
     def _resolve_video_filename(
         self,
@@ -1130,11 +1176,18 @@ class VideoWorkflowMixin:
             parent = path.parent
             if str(parent):
                 setattr(self, "_last_video_open_dir", str(parent))
-        except Exception:
-            pass
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug(
+                "Failed remembering last video open dir for %r: %s",
+                candidate,
+                exc,
+                exc_info=True,
+            )
 
     def _cancel_seek_proxy_worker(self) -> None:
         """Stop any in-flight background seek-proxy transcode cleanly."""
+        from annolid.gui.qt_threads import retire_thread
+
         setattr(self, "_seek_proxy_token", "")
         setattr(self, "_seek_proxy_video_filename", "")
         worker = getattr(self, "_seek_proxy_worker", None)
@@ -1144,20 +1197,11 @@ class VideoWorkflowMixin:
         if worker is not None:
             try:
                 worker.cancel()
-            except Exception:
-                pass
-        if thread is not None:
-            try:
-                thread.quit()
-                if QtCore.QThread.currentThread() is not thread:
-                    thread.wait(500)
-            except Exception:
-                pass
-        if worker is not None:
-            try:
-                worker.deleteLater()
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed cancelling seek-proxy worker: %s", exc, exc_info=True
+                )
+        retire_thread(thread, worker, wait_ms=500)
 
     def _schedule_sparse_keyframe_seek_proxy(self, video_filename: str) -> None:
         """Build a local seek-indexed proxy off-thread for sparse-keyframe CFR videos."""
@@ -1201,8 +1245,9 @@ class VideoWorkflowMixin:
             callbacks = _SeekProxyBuildCallbacks(self, parent=cb_parent)
             setattr(self, "_seek_proxy_callbacks", callbacks)
 
-        thread_parent = self if isinstance(self, QtCore.QObject) else None
-        thread = configure_worker_thread_stack(QtCore.QThread(thread_parent))
+        from annolid.gui.qt_threads import anchor_thread
+
+        thread = configure_worker_thread_stack(QtCore.QThread())
         worker = _SeekProxyBuildWorker(
             token=token,
             video_filename=str(video_filename),
@@ -1211,12 +1256,11 @@ class VideoWorkflowMixin:
             expected_height=expected_height,
         )
         worker.moveToThread(thread)
+        anchor_thread(thread, worker)
         thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
         worker.progress.connect(callbacks.on_progress, QtCore.Qt.QueuedConnection)
         worker.finished.connect(callbacks.on_finished, QtCore.Qt.QueuedConnection)
-        worker.finished.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
         setattr(self, "_seek_proxy_worker", worker)
         setattr(self, "_seek_proxy_thread", thread)
         thread.start()
@@ -1240,8 +1284,12 @@ class VideoWorkflowMixin:
                         f"Indexing sparse-keyframe video for instant seeking ({pct}%)...",
                         3000,
                     )
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed showing seek-proxy progress on status bar: %s",
+                    exc,
+                    exc_info=True,
+                )
 
     def _handle_seek_proxy_finished(self, result: object, token: str) -> None:
         if str(token) != str(getattr(self, "_seek_proxy_token", "") or ""):
@@ -1281,14 +1329,22 @@ class VideoWorkflowMixin:
             )
             try:
                 proxy_loader.release()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed releasing mismatched seek-proxy video loader: %s",
+                    exc,
+                    exc_info=True,
+                )
             return
 
         try:
             proxy_loader.source_video_file = Path(active_video)
-        except Exception:
-            pass
+        except (AttributeError, OSError, TypeError, ValueError) as exc:
+            logger.debug(
+                "Failed attaching source_video_file to seek-proxy loader: %s",
+                exc,
+                exc_info=True,
+            )
 
         frame_loader = getattr(self, "frame_loader", None)
         old_loader = getattr(self, "video_loader", None)
@@ -1308,8 +1364,12 @@ class VideoWorkflowMixin:
                 ):
                     try:
                         old_loader.release()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(
+                            "Failed releasing previous video loader after seek-proxy swap: %s",
+                            exc,
+                            exc_info=True,
+                        )
         elif (
             old_loader is not None
             and old_loader is not proxy_loader
@@ -1317,8 +1377,12 @@ class VideoWorkflowMixin:
         ):
             try:
                 old_loader.release()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed releasing previous video loader after seek-proxy swap: %s",
+                    exc,
+                    exc_info=True,
+                )
 
         elapsed_s = float(getattr(result, "elapsed_sec", 0.0) or 0.0)
         encoder = getattr(result, "encoder", None) or "cache"
@@ -1338,8 +1402,12 @@ class VideoWorkflowMixin:
                         f"Seek index ready for {video_name} — slider seeking is now instant.",
                         4000,
                     )
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed showing seek-proxy ready notice on status bar: %s",
+                    exc,
+                    exc_info=True,
+                )
 
     @staticmethod
     def _create_video_loader(video_filename: str):

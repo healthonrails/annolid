@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from qtpy import QtCore
 
 from annolid.gui.shared_vertices import SharedTopologyRegistry
@@ -8,6 +10,8 @@ from annolid.gui.shared_vertices import rebuild_polygon_topology
 from annolid.gui.shared_vertices import remove_shared_vertex_at
 from annolid.gui.shared_vertices import synchronize_shared_vertex
 from annolid.gui.polygon_tools import mark_polygon_shape_manual
+
+logger = logging.getLogger(__name__)
 
 
 class SharedPolygonEditMixin:
@@ -39,8 +43,11 @@ class SharedPolygonEditMixin:
         if callable(current_scale):
             try:
                 return max(float(current_scale()), 1e-6)
-            except Exception:
-                pass
+            except (TypeError, ValueError, RuntimeError, AttributeError):
+                logger.debug(
+                    "Failed to read current_scale for shared polygon editing; defaulting to 1.0",
+                    exc_info=True,
+                )
         return 1.0
 
     def _shared_sync_vertex(self, shape, index, point=None):
@@ -186,8 +193,11 @@ class SharedPolygonEditMixin:
         if edge_index is not None:
             try:
                 candidate_indices.append(int(edge_index))
-            except Exception:
-                pass
+            except (TypeError, ValueError):
+                logger.debug(
+                    "Ignoring non-integer edge_index %r for adjoining polygon seed",
+                    edge_index,
+                )
 
         for shape_attr, edge_attr in (
             ("hShape", "hEdge"),
@@ -199,8 +209,11 @@ class SharedPolygonEditMixin:
                 if active_edge is not None:
                     try:
                         candidate_indices.append(int(active_edge))
-                    except Exception:
-                        pass
+                    except (TypeError, ValueError):
+                        logger.debug(
+                            "Ignoring non-integer active edge %r for adjoining polygon seed",
+                            active_edge,
+                        )
 
         registry = getattr(self, "_shared_topology_registry", None)
         if isinstance(registry, SharedTopologyRegistry):

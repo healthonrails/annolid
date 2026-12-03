@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Optional
 
 from annolid.gui.models_registry import infer_model_family
 from annolid.utils.runs import find_latest_checkpoint
+
+logger = logging.getLogger(__name__)
 
 
 class ModelIdentityMixin:
@@ -47,8 +50,12 @@ class ModelIdentityMixin:
                     resolved = p.resolve()
                     if resolved.exists():
                         return str(resolved)
-            except Exception:
-                pass
+            except (OSError, RuntimeError, ValueError, TypeError):
+                logger.debug(
+                    "Failed to resolve explicit DINO kpseg weight path %r",
+                    raw,
+                    exc_info=True,
+                )
 
         try:
             saved = self.settings.value("ai/dino_kpseg_last_best", "", type=str)
@@ -59,15 +66,22 @@ class ModelIdentityMixin:
                 p = Path(saved).expanduser().resolve()
                 if p.exists():
                     return str(p)
-            except Exception:
-                pass
+            except (OSError, RuntimeError, ValueError, TypeError):
+                logger.debug(
+                    "Failed to resolve saved DINO kpseg weight path %r",
+                    saved,
+                    exc_info=True,
+                )
 
         try:
             latest = find_latest_checkpoint(task="dino_kpseg", model="train")
             if latest is not None:
                 return str(latest)
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError, TypeError):
+            logger.debug(
+                "Failed to probe latest DINO kpseg checkpoint",
+                exc_info=True,
+            )
 
         return None
 

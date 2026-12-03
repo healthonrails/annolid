@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import logging
 from pathlib import Path
 from threading import RLock
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -14,6 +15,8 @@ from annolid.features.dino_models import (
     DEFAULT_DINO_FEATURE_MODEL_ID,
     iter_dino_feature_models,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -54,8 +57,8 @@ def _describe_ocria_status(_model: ModelConfig) -> str:
         if info.get("ready"):
             scripts = ", ".join(info.get("installed_scripts") or ()) or "latin"
             return f"Ready locally ({scripts}) in {info.get('model_dir')}"
-    except Exception:
-        pass
+    except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
+        logger.debug("Unable to inspect local OCRia-nano-1 model status", exc_info=True)
     return "Auto-downloads on first run (~13.3 MB multilingual ONNX, CPU)"
 
 

@@ -2,12 +2,24 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import threading
 import time
 from typing import TYPE_CHECKING, Optional
 
 from qtpy import QtCore
 
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.csv_table import (
+    SimpleCsvTable,
+    is_missing_value,
+    is_not_missing_value,
+    is_tabular_table,
+    read_csv_table,
+)
+from annolid.gui.qt_threads import (
+    anchor_thread,
+    configure_worker_thread_stack,
+    retire_thread,
+)
 from annolid.utils.logger import logger
 
 if TYPE_CHECKING:
@@ -17,11 +29,32 @@ if TYPE_CHECKING:
 
 
 class _PandasProxy:
-    """Import pandas only when CSV-backed tracking data is used."""
+    """Import pandas lazily when available, falling back to stdlib CSV tables."""
+
+    def read_csv(self, filepath_or_buffer, *args, **kwargs):
+        return read_csv_table(filepath_or_buffer, *args, **kwargs)
+
+    def notna(self, obj):
+        try:
+            import pandas as pandas
+        except ImportError:
+            return is_not_missing_value(obj)
+        return pandas.notna(obj)
+
+    def isna(self, obj):
+        try:
+            import pandas as pandas
+        except ImportError:
+            return is_missing_value(obj)
+        return pandas.isna(obj)
 
     def __getattr__(self, name: str):
-        import pandas as pandas
-
+        try:
+            import pandas as pandas
+        except ImportError:
+            if name == "DataFrame":
+                return SimpleCsvTable
+            raise
         return getattr(pandas, name)
 
 
@@ -47,19 +80,31 @@ class _TrackingSidecarWorker(QtCore.QObject):
         self._behavior_candidates = list(behavior_candidates or [])
         self._labels_file_path = labels_file_path
         self._annotation_store_path = annotation_store_path
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
 
     @QtCore.Slot()
     def run(self) -> None:
+        if self.is_cancelled():
+            return
         try:
             payload = TrackingDataController._build_sidecar_payload(
                 behavior_candidates=self._behavior_candidates,
                 labels_file_path=self._labels_file_path,
                 annotation_store_path=self._annotation_store_path,
+                cancel_event=self._cancel_event,
             )
         except Exception as exc:
-            self.failed.emit(str(exc), self._request_token)
+            if not self.is_cancelled():
+                self.failed.emit(str(exc), self._request_token)
             return
-        self.finished.emit(payload, self._request_token)
+        if not self.is_cancelled():
+            self.finished.emit(payload, self._request_token)
 
 
 class _TrackingSidecarCallbacks(QtCore.QObject):
@@ -147,10 +192,14 @@ class TrackingDataController:
             start, end = frame_slice
             try:
                 return df.iloc[start:end].to_dict(orient="records")
-            except Exception:
+            except (IndexError, KeyError, ValueError, TypeError, AttributeError):
                 # Fall back to the indexed path below if the CSV was reloaded or
                 # the slice cache is stale.
-                pass
+                logger.debug(
+                    "Tracking slice cache lookup failed for frame %s; falling back to indexed lookup",
+                    frame_key,
+                    exc_info=True,
+                )
 
         frame_indices = self._tracking_frame_indices or {}
         indices = frame_indices.get(frame_key)
@@ -183,17 +232,15 @@ class TrackingDataController:
         self._sidecar_request_token = ""
         self._sidecar_video_name = ""
         self._sidecar_behavior_candidates = []
-        if thread is not None:
-            try:
-                thread.quit()
-                thread.wait(200)
-            except Exception:
-                pass
         if worker is not None:
             try:
-                worker.deleteLater()
-            except Exception:
-                pass
+                worker.cancel()
+            except (RuntimeError, AttributeError, TypeError):
+                logger.debug(
+                    "Failed to cancel tracking sidecar worker during teardown",
+                    exc_info=True,
+                )
+        retire_thread(thread, worker, wait_ms=200)
 
     def shutdown(self) -> None:
         """Stop in-flight sidecar loading and clear transient tracking state."""
@@ -437,6 +484,7 @@ class TrackingDataController:
         behavior_candidates: list[Path],
         labels_file_path: Optional[Path],
         annotation_store_path: Optional[Path] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> dict:
         payload: dict = {
             "loaded_behavior": False,
@@ -449,14 +497,20 @@ class TrackingDataController:
         }
         required_columns = {"Recording time", "Event", "Behavior"}
         for candidate in list(behavior_candidates or []):
+            if cancel_event is not None and cancel_event.is_set():
+                return payload
             try:
                 if candidate.stat().st_size > 8 * 1024 * 1024:
                     logger.info(
                         "Skipping large CSV during behavior discovery: %s", candidate
                     )
                     continue
-            except Exception:
-                pass
+            except (OSError, AttributeError, TypeError, ValueError):
+                logger.debug(
+                    "Failed to stat behavior CSV candidate %s",
+                    candidate,
+                    exc_info=True,
+                )
 
             try:
                 logger.info("Loading behavior data from: %s", candidate)
@@ -477,6 +531,9 @@ class TrackingDataController:
             payload["fallback_behavior_path"] = str(candidate)
             break
 
+        if cancel_event is not None and cancel_event.is_set():
+            return payload
+
         if labels_file_path is not None and labels_file_path.is_file():
             try:
                 labels_df = pd.read_csv(labels_file_path)
@@ -492,6 +549,9 @@ class TrackingDataController:
                 logger.error(
                     "Failed to load labels data from %s: %s", labels_file_path, exc
                 )
+
+        if cancel_event is not None and cancel_event.is_set():
+            return payload
 
         if annotation_store_path is not None and annotation_store_path.is_file():
             try:
@@ -640,10 +700,7 @@ class TrackingDataController:
             )
             return
 
-        thread_parent = (
-            self._window if isinstance(self._window, QtCore.QObject) else None
-        )
-        thread = configure_worker_thread_stack(QtCore.QThread(thread_parent))
+        thread = configure_worker_thread_stack(QtCore.QThread())
         worker = _TrackingSidecarWorker(
             request_token=request_token,
             behavior_candidates=behavior_candidates,
@@ -651,6 +708,7 @@ class TrackingDataController:
             annotation_store_path=annotation_store_path,
         )
         worker.moveToThread(thread)
+        anchor_thread(thread, worker)
         thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
         worker.finished.connect(
             self._sidecar_callbacks.on_finished,
@@ -660,10 +718,8 @@ class TrackingDataController:
             self._sidecar_callbacks.on_failed,
             QtCore.Qt.QueuedConnection,
         )
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.failed.connect(thread.quit, QtCore.Qt.DirectConnection)
         self._sidecar_worker = worker
         self._sidecar_thread = thread
         thread.start()
@@ -837,7 +893,7 @@ class TrackingDataController:
             )
 
         labels_df = payload.get("labels_df")
-        if labels_df is not None and isinstance(labels_df, pd.DataFrame):
+        if labels_df is not None and is_tabular_table(labels_df):
             w._labels_df = labels_df
             if self._tracking_df is None:
                 w._df = labels_df

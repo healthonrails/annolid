@@ -295,12 +295,12 @@ class AnnolidWindow(AnnolidWindowMixinBundle, AnnolidWindowBase):
                     self.actions.saveAuto.blockSignals(False)
         try:
             self.canvas.setShowPoseEdges(self._show_pose_edges)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            logger.debug("Failed applying initial pose edge display state: %s", exc)
         try:
             self.canvas.setShowPoseBBoxes(self._show_pose_bboxes)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            logger.debug("Failed applying initial pose bbox display state: %s", exc)
         self.feature_states["viewers"] = setup_viewers_feature(feature_deps)
         if getattr(self, "large_image_view", None) is not None:
             if hasattr(self.large_image_view, "setAllowPointsOutsideImage"):
@@ -485,8 +485,8 @@ class AnnolidWindow(AnnolidWindowMixinBundle, AnnolidWindowBase):
             return
         try:
             self.canvas.selectShapes(selected_shapes)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            logger.debug("Failed syncing tiled selection to canvas: %s", exc)
 
     def _setup_keypoint_sequence_quick_toggle(self) -> None:
         """Add quick toggle action (toolbar + shortcut) for keypoint sequencing."""
@@ -511,8 +511,8 @@ class AnnolidWindow(AnnolidWindowMixinBundle, AnnolidWindowBase):
         self.toggle_keypoint_sequence_action = action
         try:
             self.menus.view.addAction(action)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Failed adding keypoint sequence toggle to View menu: %s", exc)
         try:
             self.tools.add_stacked_action(
                 action,
@@ -542,12 +542,17 @@ class AnnolidWindow(AnnolidWindowMixinBundle, AnnolidWindowBase):
                     self._sync_keypoint_sequencer_from_labels_dock
                 )
                 model.modelReset.connect(self._sync_keypoint_sequencer_from_labels_dock)
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug(
+                    "Failed connecting uniqLabelList model signals for keypoint sequencer: %s",
+                    exc,
+                )
         try:
             self._sync_keypoint_sequencer_from_labels_dock()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Failed initial keypoint sequencer sync from Labels dock: %s", exc
+            )
 
     def _sync_keypoint_sequencer_from_labels_dock(self, *args) -> None:
         _ = args
@@ -567,13 +572,13 @@ class AnnolidWindow(AnnolidWindowMixinBundle, AnnolidWindowBase):
             self._pose_schema_path = str(schema_path)
         try:
             self.canvas.setPoseSchema(schema)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            logger.debug("Failed applying pose schema to canvas: %s", exc)
         if schema_path:
             try:
                 self._persist_pose_schema_to_project_schema(schema, str(schema_path))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed persisting pose schema to project schema: %s", exc)
 
     def _validate_model_registry_startup(self) -> None:
         try:
@@ -705,8 +710,8 @@ class AnnolidWindow(AnnolidWindowMixinBundle, AnnolidWindowBase):
         try:
             if self.settings.contains("ui/bot_autostart"):
                 return bool(self.settings.value("ui/bot_autostart", False, type=bool))
-        except Exception:
-            pass
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug("Failed reading ui/bot_autostart setting: %s", exc)
 
         # On Windows, hidden background channel startup can make the Qt GUI look
         # permanently busy during launch. Keep manual Bot opening available.
@@ -881,8 +886,8 @@ def main(argv=None, *, config=None):
         theme_choice = str(settings.value("ui/theme", "") or "")
         if theme_choice:
             apply_theme(app, theme_choice, refresh=False)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Failed applying saved UI theme on startup: %s", exc)
 
     app.setApplicationName(__appname__)
     annolid_icon = QtGui.QIcon(

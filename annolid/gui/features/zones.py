@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 
 from qtpy.QtCore import Qt
 from qtpy import QtWidgets
 
 from annolid.gui.features.container import GuiFeatureDeps
 from annolid.gui.widgets.zone_dock import ZoneDockWidget
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -26,8 +29,8 @@ def setup_zone_feature(deps: GuiFeatureDeps) -> ZoneFeatureState:
     window.addDockWidget(Qt.RightDockWidgetArea, window.zone_dock)
     try:
         window.tabifyDockWidget(window.shape_dock, window.zone_dock)
-    except Exception:
-        pass
+    except (AttributeError, RuntimeError, TypeError):
+        logger.debug("Unable to tabify Zone dock with shape dock", exc_info=True)
     window.zone_dock.setVisible(False)
     return ZoneFeatureState(
         zone_dock_widget=window.zone_dock_widget,

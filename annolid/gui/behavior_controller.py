@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 from typing import (
     Any,
@@ -21,6 +22,8 @@ from annolid.behavior.event_utils import ParsedEventRow, classify_event_label
 from annolid.domain import ProjectSchema, normalize_event_label
 from annolid.gui.widgets.video_slider import VideoSlider, VideoSliderMark
 from annolid.infrastructure import AnnotationStore
+
+logger = logging.getLogger(__name__)
 
 
 EventKeyType = Union[
@@ -668,8 +671,12 @@ class BehaviorMarkManager:
         ):
             try:
                 self._slider.removeMark(mark)
-            except Exception:
-                pass
+            except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+                logger.debug(
+                    "Failed to remove slider mark %r while detaching marks",
+                    mark,
+                    exc_info=True,
+                )
 
     def _reattach_marks(self) -> None:
         if self._slider is None:
@@ -847,8 +854,12 @@ class BehaviorMarkManager:
         if self._slider is not None:
             try:
                 self._slider.removeMark(mark)
-            except Exception:
-                pass
+            except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+                logger.debug(
+                    "Failed to remove generic slider mark %r",
+                    mark,
+                    exc_info=True,
+                )
             self._slider._update_visual_positions()
         if self._highlighted_mark is mark:
             self.clear_highlight()

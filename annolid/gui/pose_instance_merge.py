@@ -15,12 +15,15 @@ complete pose instance while preserving:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from typing import Any, Iterable, Sequence
 
 from annolid.annotation.keypoint_visibility import (
     keypoint_visibility_from_shape_object,
 )
 from annolid.annotation.pose_schema import PoseSchema
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "PoseInstanceGroup",
@@ -146,8 +149,12 @@ def _resolve_point_shape(
                 kp_label = kp_label or known_kps_lower.get(base_s.lower(), base_s)
                 if not delimiter:
                     delimiter = sep
-        except Exception:
-            pass
+        except (AttributeError, TypeError, ValueError):
+            logger.debug(
+                "PoseSchema.strip_instance_prefix failed for label %r",
+                raw_label,
+                exc_info=True,
+            )
 
     # 4. Candidate non-point labels prefix match.
     lower_raw = raw_label.lower()
@@ -342,8 +349,12 @@ def _retarget_shape_to_survivor(
             if hasattr(reference_survivor, color_attr) and hasattr(cloned, color_attr):
                 try:
                     setattr(cloned, color_attr, getattr(reference_survivor, color_attr))
-                except Exception:
-                    pass
+                except (AttributeError, TypeError, ValueError):
+                    logger.debug(
+                        "Unable to copy shape style attribute %r during pose merge",
+                        color_attr,
+                        exc_info=True,
+                    )
     return cloned
 
 

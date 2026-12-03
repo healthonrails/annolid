@@ -51,8 +51,10 @@ class FramePlaybackMixin:
                 previous = frame_jump.blockSignals(True)
                 frame_jump.setValue(target)
                 frame_jump.blockSignals(previous)
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                logger.debug(
+                    "Failed syncing frameJumpInput value to %s: %s", target, exc
+                )
 
     def _sync_seekbar_value(self, frame_number: int) -> None:
         seekbar = getattr(self, "seekbar", None)
@@ -72,8 +74,8 @@ class FramePlaybackMixin:
             except Exception:
                 try:
                     seekbar.setValue(target)
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    logger.debug("Failed syncing seekbar value to %s: %s", target, exc)
 
     def _resolve_frame_timestamp_ms(self, frame_number: int) -> Optional[float]:
         frame_loader = getattr(self, "frame_loader", None)
@@ -83,8 +85,12 @@ class FramePlaybackMixin:
                 cached = get_cached_ts(int(frame_number))
                 if cached is not None:
                     return cached
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed reading cached frame timestamp for frame %s: %s",
+                    frame_number,
+                    exc,
+                )
         fps = getattr(self, "fps", None)
         try:
             fps_val = float(fps) if fps is not None else 0.0
@@ -120,16 +126,16 @@ class FramePlaybackMixin:
             if status_bar is not None:
                 status_bar.showMessage(message, int(timeout_ms))
                 setattr(self, "_seek_status_message_active", True)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug("Failed showing seek status message: %s", exc)
 
     def _clear_seek_status_indicator(self) -> None:
         timer = getattr(self, "_seek_status_timer", None)
         if timer is not None:
             try:
                 timer.stop()
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug("Failed stopping seek status timer: %s", exc)
         setattr(self, "_seek_status_target_frame", None)
         if bool(getattr(self, "_seek_status_message_active", False)):
             setattr(self, "_seek_status_message_active", False)
@@ -139,8 +145,8 @@ class FramePlaybackMixin:
                     status_bar = status_bar_fn()
                     if status_bar is not None:
                         status_bar.clearMessage()
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug("Failed clearing seek status message: %s", exc)
 
     def _schedule_seek_status_indicator(self, frame_number: int) -> None:
         target = int(frame_number)
@@ -151,8 +157,12 @@ class FramePlaybackMixin:
                 if get_cached(target) is not None:
                     self._clear_seek_status_indicator()
                     return
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed checking cached frame %s for seek status indicator: %s",
+                    target,
+                    exc,
+                )
         setattr(self, "_seek_status_target_frame", target)
         if QtCore.QCoreApplication.instance() is None:
             return
@@ -215,16 +225,93 @@ class FramePlaybackMixin:
             msg = f"Seeking frame {target_idx} ({cur_idx}/{target_idx})..."
         self._show_seek_status_message(msg, timeout_ms=0)
 
-    def _on_frame_load_error(self, frame_idx: int, message: str) -> None:
+    def _sync_frame_loader_token_scope(self) -> None:
+        frame_loader = getattr(self, "frame_loader", None)
+        loader_id = id(frame_loader) if frame_loader is not None else None
+        if getattr(self, "_last_rendered_loader_id", None) != loader_id:
+            self._last_rendered_loader_id = loader_id
+            self._last_rendered_token = None
+            self._last_rendered_seq = 0
+
+    def _frame_loader_current_generation(self) -> Optional[int]:
+        frame_loader = getattr(self, "frame_loader", None)
+        if frame_loader is None:
+            return None
+        gen = getattr(frame_loader, "current_generation", None)
+        if isinstance(gen, int):
+            return gen
+        return None
+
+    def _resolve_frame_signal_token(
+        self,
+        frame_idx: int,
+        generation: Optional[int],
+        request_seq: Optional[int],
+        *,
+        for_error: bool = False,
+    ) -> Optional[tuple[int, int]]:
+        if generation is not None and request_seq is not None:
+            return (int(generation), int(request_seq))
+        frame_loader = getattr(self, "frame_loader", None)
+        if frame_loader is None:
+            return None
+        if not for_error:
+            sync_fn = getattr(frame_loader, "current_sync_emit_token", None)
+            if callable(sync_fn):
+                sync_token = sync_fn()
+                if sync_token is not None:
+                    return (int(sync_token[0]), int(sync_token[1]))
+        async_fn = getattr(frame_loader, "latest_async_emit_token", None)
+        if callable(async_fn):
+            async_token = async_fn(int(frame_idx), for_error=for_error)
+            if async_token is not None:
+                return (int(async_token[0]), int(async_token[1]))
+        return None
+
+    def _is_stale_frame_token(self, token: Optional[tuple[int, int]]) -> bool:
+        if token is None:
+            return False
+        current_gen = self._frame_loader_current_generation()
+        if current_gen is not None and token[0] < current_gen:
+            return True
+        last_token = getattr(self, "_last_rendered_token", None)
+        if last_token is not None and token < last_token:
+            return True
+        return False
+
+    def _on_frame_load_error(
+        self,
+        frame_idx: int,
+        message: str,
+        generation: Optional[int] = None,
+        request_seq: Optional[int] = None,
+    ) -> None:
         """Surface frame decode errors without blocking playback with a modal dialog."""
-        self._clear_seek_status_indicator()
+        self._sync_frame_loader_token_scope()
+        token = self._resolve_frame_signal_token(
+            frame_idx, generation, request_seq, for_error=True
+        )
+        if self._is_stale_frame_token(token):
+            logger.debug(
+                "Dropping stale frame_error for frame %s (token=%s, last_rendered=%s).",
+                frame_idx,
+                token,
+                getattr(self, "_last_rendered_token", None),
+            )
+            return
         current = getattr(self, "frame_number", None)
         if current is not None:
             try:
                 if int(frame_idx) != int(current):
                     return
-            except Exception:
-                pass
+            except (TypeError, ValueError) as exc:
+                logger.debug(
+                    "Failed comparing decode warning frame index %r to %r: %s",
+                    frame_idx,
+                    current,
+                    exc,
+                )
+        self._clear_seek_status_indicator()
         status_bar_fn = getattr(self, "statusBar", None)
         if callable(status_bar_fn):
             try:
@@ -234,8 +321,10 @@ class FramePlaybackMixin:
                         f"Frame {int(frame_idx)} decode warning: {message}",
                         4000,
                     )
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                logger.debug(
+                    "Failed showing frame decode warning in statusBar: %s", exc
+                )
 
     def _is_slider_scrubbing_active(self) -> bool:
         if bool(getattr(self, "_is_slider_scrubbing", False)):
@@ -271,13 +360,21 @@ class FramePlaybackMixin:
         if hasattr(self, "_refresh_ethogram_active_badges"):
             try:
                 self._refresh_ethogram_active_badges(frame_number)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed refreshing ethogram active badges for frame %s: %s",
+                    frame_number,
+                    exc,
+                )
         if hasattr(self, "_sync_boris_media_and_streams"):
             try:
                 self._sync_boris_media_and_streams(frame_number)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed syncing BORIS media/streams for frame %s: %s",
+                    frame_number,
+                    exc,
+                )
         self._update_audio_playhead(frame_number)
         if self.isPlaying and not self._suppress_audio_seek:
             if hasattr(self, "_play_synchronized_video_audio"):
@@ -301,8 +398,12 @@ class FramePlaybackMixin:
         if queue_widget is not None and not bool(getattr(self, "isPlaying", False)):
             try:
                 queue_widget.set_current_frame(frame_number)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed updating review queue widget to frame %s: %s",
+                    frame_number,
+                    exc,
+                )
 
     def _on_seekbar_slider_pressed(self) -> None:
         self._is_slider_scrubbing = True
@@ -358,6 +459,10 @@ class FramePlaybackMixin:
                     getattr(self, "_last_rendered_was_scrub_preview", False)
                 )
                 if needs_final_render and frame_loader is not None:
+                    cancel_autosave = getattr(self, "_cancel_auto_save", None)
+                    if callable(cancel_autosave):
+                        cancel_autosave()
+                    self._pending_frame_seek = target_idx
                     frame_loader.request(target_idx)
 
         if bool(getattr(self, "_resume_playback_after_scrub", False)):
@@ -366,7 +471,13 @@ class FramePlaybackMixin:
             if callable(start_playing):
                 start_playing()
 
-    def _on_frame_loaded(self, frame_idx: int, qimage: QtGui.QImage) -> None:
+    def _on_frame_loaded(
+        self,
+        frame_idx: int,
+        qimage: QtGui.QImage,
+        generation: Optional[int] = None,
+        request_seq: Optional[int] = None,
+    ) -> None:
         """Render frame updates with lag tolerance during playback and active dragging.
 
         In active playback/tracking runs, decoder throughput can lag behind
@@ -376,6 +487,18 @@ class FramePlaybackMixin:
         the canvas until mouse release. For paused jumps and pure slider clicks,
         we drop stale frames and render the exact target with full annotations.
         """
+        self._sync_frame_loader_token_scope()
+        token = self._resolve_frame_signal_token(
+            frame_idx, generation, request_seq, for_error=False
+        )
+        if self._is_stale_frame_token(token):
+            logger.debug(
+                "Dropping stale frame %s (token=%s, last_rendered=%s).",
+                frame_idx,
+                token,
+                getattr(self, "_last_rendered_token", None),
+            )
+            return
         is_active_drag = self._is_active_drag_scrubbing()
         current = getattr(self, "frame_number", None)
         loaded_matches_current = True
@@ -417,16 +540,26 @@ class FramePlaybackMixin:
                 and not bool(getattr(self, "_last_rendered_was_scrub_preview", False))
                 and qimage is getattr(self, "image", None)
             ):
+                if token is not None:
+                    self._last_rendered_token = token
+                    self._last_rendered_seq = int(token[1])
                 return
         resolved_ts = self._resolve_frame_timestamp_ms(int(frame_idx))
         if resolved_ts is not None:
             self.current_frame_time_stamp = resolved_ts
         frame_path = self._frame_image_path(frame_idx)
         self._last_rendered_frame_number = int(frame_idx)
+        if token is not None:
+            self._last_rendered_token = token
+            self._last_rendered_seq = int(token[1])
         self._last_rendered_was_scrub_preview = bool(
             is_active_drag or not loaded_matches_current
         )
         self.image_to_canvas(qimage, frame_path, frame_idx)
+        if loaded_matches_current and getattr(self, "_pending_frame_seek", None) == int(
+            frame_idx
+        ):
+            self._pending_frame_seek = None
 
     def _frame_image_path(self, frame_number: int) -> Path:
         if self.video_results_folder:
@@ -437,8 +570,8 @@ class FramePlaybackMixin:
         if getattr(self, "filename", None):
             try:
                 return Path(self.filename)
-            except Exception:
-                pass
+            except (TypeError, ValueError) as exc:
+                logger.debug("Invalid filename path %r: %s", self.filename, exc)
         return Path()
 
     def _confirm_unsaved_before_frame_change(self, target_frame: int) -> bool:
@@ -468,8 +601,11 @@ class FramePlaybackMixin:
                 if callable(cancel_drag):
                     try:
                         cancel_drag()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(
+                            "Failed cancelling active timeline drag during playback toggle: %s",
+                            exc,
+                        )
                 if current_frame is not None:
                     self._sync_frame_jump_input(int(current_frame))
                     self._sync_seekbar_value(int(current_frame))
@@ -485,6 +621,9 @@ class FramePlaybackMixin:
             return
         if not self._confirm_unsaved_before_frame_change(frame_number):
             return
+        cancel_autosave = getattr(self, "_cancel_auto_save", None)
+        if callable(cancel_autosave):
+            cancel_autosave()
         self.frame_number = frame_number
         self.filename = str(self._frame_image_path(frame_number))
         self.current_frame_time_stamp = self._resolve_frame_timestamp_ms(frame_number)
@@ -493,9 +632,12 @@ class FramePlaybackMixin:
         # Dispatch frame decode before timeline/side-panel updates so OpenCV seeking
         # overlaps with UI synchronization on cache misses and cache hits paint first.
         if self.frame_loader is not None:
+            self._pending_frame_seek = frame_number
             if not bool(getattr(self, "isPlaying", False)):
                 self._schedule_seek_status_indicator(frame_number)
             self.frame_loader.request(frame_number)
+        else:
+            self._pending_frame_seek = None
         if getattr(self, "timeline_panel", None) is not None:
             self.timeline_panel.set_current_frame(frame_number)
         if not self._is_slider_scrubbing_active():
@@ -529,7 +671,16 @@ class FramePlaybackMixin:
             return
 
         import math
-        import pandas as pd
+
+        try:
+            import pandas as pd
+        except ImportError:
+            logger.warning(
+                "Skipping DeepLabCut results for frame %s: 'pandas' is required for "
+                "DeepLabCut multi-index DataFrame operations.",
+                frame_number,
+            )
+            return
 
         if is_multi_animal is None:
             is_multi_animal = bool(

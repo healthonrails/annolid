@@ -18,7 +18,11 @@ import yaml
 from qtpy import QtCore, QtWidgets
 
 from annolid.datasets.labelme_collection import DEFAULT_LABEL_INDEX_DIRNAME
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.qt_threads import (
+    GuiThreadBridge,
+    attach_worker_to_thread,
+    retire_thread,
+)
 from annolid.gui.workers import FlexibleWorker
 from annolid.segmentation.dino_kpseg import defaults as dino_defaults
 from annolid.segmentation.dino_kpseg.format_utils import (
@@ -43,6 +47,7 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
         self._window = window
         self._temp_configs: List[Path] = []
         self._active_jobs: List[Tuple[QtCore.QThread, FlexibleWorker]] = []
+        self._job_bridges: Dict[int, GuiThreadBridge] = {}
         self._training_running = False
         self._start_dialog: Optional[QtWidgets.QMessageBox] = None
         self._process_lock = threading.Lock()
@@ -53,21 +58,18 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
         return self._training_running
 
     def cleanup(self) -> None:
+        self._terminate_active_process()
         while self._active_jobs:
             thread, worker = self._active_jobs.pop()
+            bridge = self._job_bridges.pop(id(thread), None)
             try:
                 worker.request_stop()
-            except Exception:
-                pass
-            try:
-                self._stop_thread(thread, "DinoKPSEG training thread")
-            except RuntimeError:
-                logger.debug("DinoKPSEG training thread already stopped.")
-            try:
-                worker.deleteLater()
-            except RuntimeError:
-                pass
-        self._terminate_active_process()
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed requesting stop on DINO kpseg worker during cleanup: %s",
+                    exc,
+                )
+            retire_thread(thread, worker, bridge=bridge, wait_ms=2000)
         self._close_start_notification()
         self._cleanup_temp_configs()
 
@@ -413,8 +415,10 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
             log_path = output_dir / "train.log"
             try:
                 output_dir.mkdir(parents=True, exist_ok=True)
-            except Exception:
-                pass
+            except OSError as exc:
+                logger.debug(
+                    "Failed creating DINO kpseg output dir %s: %s", output_dir, exc
+                )
             layers_arg = ",".join(str(int(x)) for x in layer_tuple)
             cmd: list[str] = [
                 sys.executable,
@@ -575,8 +579,12 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
                 (output_dir / "command.txt").write_text(
                     " ".join(cmd) + "\n", encoding="utf-8"
                 )
-            except Exception:
-                pass
+            except OSError as exc:
+                logger.debug(
+                    "Failed writing DINO kpseg command.txt in %s: %s",
+                    output_dir,
+                    exc,
+                )
 
             with log_path.open("w", encoding="utf-8") as fh:
                 fh.write("Command:\n")
@@ -611,8 +619,8 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
                             return
                         for line in stream:
                             output_q.put(line)
-                    except Exception:
-                        pass
+                    except (OSError, ValueError) as exc:
+                        logger.debug("DINO kpseg stdout reader stopped: %s", exc)
                     finally:
                         output_q.put(None)
 
@@ -668,12 +676,14 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
                     try:
                         if proc.stdout is not None:
                             proc.stdout.close()
-                    except Exception:
-                        pass
+                    except (OSError, ValueError) as exc:
+                        logger.debug("Failed closing DINO kpseg stdout stream: %s", exc)
                     try:
                         reader_thread.join(timeout=1.0)
-                    except Exception:
-                        pass
+                    except RuntimeError as exc:
+                        logger.debug(
+                            "Failed joining DINO kpseg stdout reader thread: %s", exc
+                        )
                     self._clear_active_process(proc)
 
             completed_rc = proc.returncode
@@ -725,9 +735,9 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
         self._show_start_notification()
 
         worker = FlexibleWorker(train_task)
-        thread = configure_worker_thread_stack(QtCore.QThread(self))
-        worker.moveToThread(thread)
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
         self._active_jobs.append((thread, worker))
+        self._job_bridges[id(thread)] = bridge
 
         def on_finished(outcome: Any) -> None:
             self._handle_finished(outcome, thread, worker, data_config_path)
@@ -746,9 +756,9 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
                 }
             )
 
-        worker.finished_signal.connect(on_finished, QtCore.Qt.QueuedConnection)
+        bridge.connect(worker.finished_signal, on_finished, arity=1)
+        worker.finished_signal.connect(thread.quit, QtCore.Qt.DirectConnection)
         thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
-        thread.finished.connect(thread.deleteLater, QtCore.Qt.QueuedConnection)
         QtCore.QTimer.singleShot(0, thread.start)
         return True
 
@@ -988,8 +998,8 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
             return
         try:
             self._terminate_process(proc)
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            logger.debug("Failed terminating active DINO kpseg process: %s", exc)
 
     def _terminate_process(self, proc: subprocess.Popen) -> None:
         if proc.poll() is not None:
@@ -1002,14 +1012,19 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
                     proc.send_signal(getattr(signal, "CTRL_BREAK_EVENT"))
                     proc.wait(timeout=2.0)
                     return
-                except Exception:
-                    pass
+                except (AttributeError, OSError, subprocess.SubprocessError) as exc:
+                    logger.debug(
+                        "CTRL_BREAK_EVENT termination fallback for DINO kpseg process: %s",
+                        exc,
+                    )
                 try:
                     proc.terminate()
                     proc.wait(timeout=2.0)
                     return
-                except Exception:
-                    pass
+                except (OSError, subprocess.SubprocessError) as exc:
+                    logger.debug(
+                        "Graceful terminate fallback for DINO kpseg process: %s", exc
+                    )
                 proc.kill()
                 proc.wait(timeout=2.0)
                 return
@@ -1017,44 +1032,47 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
             # POSIX: terminate process group if possible.
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
-            except Exception:
+            except OSError:
                 try:
                     proc.terminate()
-                except Exception:
-                    pass
+                except OSError as exc:
+                    logger.debug(
+                        "Failed terminating DINO kpseg process %s: %s",
+                        getattr(proc, "pid", None),
+                        exc,
+                    )
             try:
                 proc.wait(timeout=3.0)
                 return
-            except Exception:
-                pass
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.debug("DINO kpseg process did not exit after SIGTERM: %s", exc)
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            except Exception:
+            except OSError:
                 try:
                     proc.kill()
-                except Exception:
-                    pass
+                except OSError as exc:
+                    logger.debug(
+                        "Failed killing DINO kpseg process %s: %s",
+                        getattr(proc, "pid", None),
+                        exc,
+                    )
             try:
                 proc.wait(timeout=2.0)
-            except Exception:
-                pass
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.debug(
+                    "Timed out waiting for DINO kpseg process after SIGKILL: %s", exc
+                )
         finally:
             self._clear_active_process(proc)
 
     def _stop_thread(self, thread: QtCore.QThread, label: str) -> None:
-        try:
-            if thread.isRunning():
-                try:
-                    thread.requestInterruption()
-                except Exception:
-                    pass
-                thread.quit()
-                if not thread.wait(2000):
-                    logger.warning("%s did not stop in time; terminating.", label)
-                    thread.terminate()
-                    thread.wait(2000)
-        except RuntimeError:
-            logger.debug("%s already stopped.", label)
+        if thread is None:
+            return
+        if not retire_thread(thread, wait_ms=2000):
+            logger.warning(
+                "%s still draining in background; anchored until finished.", label
+            )
 
     def _handle_finished(
         self,
@@ -1063,21 +1081,10 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
         worker: FlexibleWorker,
         temp_config: str,
     ) -> None:
+        del worker
         self._training_running = False
         self._active_jobs = [job for job in self._active_jobs if job[0] is not thread]
-
-        try:
-            self._stop_thread(thread, "DinoKPSEG training thread")
-        except RuntimeError:
-            pass
-        try:
-            thread.deleteLater()
-        except RuntimeError:
-            pass
-        try:
-            worker.deleteLater()
-        except RuntimeError:
-            pass
+        self._job_bridges.pop(id(thread), None)
 
         self._close_start_notification()
         self._release_temp_config(temp_config)
@@ -1118,8 +1125,16 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
                             "ai/dino_kpseg_last_best", str(best_path)
                         )
                         self._window.settings.sync()
-                except Exception:
-                    pass
+                except (
+                    AttributeError,
+                    OSError,
+                    RuntimeError,
+                    TypeError,
+                    ValueError,
+                ) as exc:
+                    logger.debug(
+                        "Failed saving ai/dino_kpseg_last_best setting: %s", exc
+                    )
             if out_dir:
                 details += f"\nResults are saved to:\n{out_dir}"
             if best:

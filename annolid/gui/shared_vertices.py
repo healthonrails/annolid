@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import logging
 import uuid
 from dataclasses import dataclass, field
 
 from qtpy import QtCore
+
+logger = logging.getLogger(__name__)
 
 
 def _shape_points(shape):
@@ -51,8 +54,8 @@ def _ensure_shared_ids(shape) -> list[str]:
     if callable(ensure):
         try:
             ensure()
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError, AttributeError):
+            logger.debug("Failed ensuring shared_vertex_ids on shape", exc_info=True)
     return _shape_shared_ids(shape)
 
 
@@ -61,30 +64,32 @@ def _ensure_shared_edge_ids(shape) -> list[str]:
     if callable(ensure):
         try:
             ensure()
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError, AttributeError):
+            logger.debug("Failed ensuring shared_edge_ids on shape", exc_info=True)
     return _shape_shared_edge_ids(shape)
 
 
 def _set_shared_ids(shape, shared_ids: list[str]) -> None:
     try:
         shape.shared_vertex_ids = [str(value or "") for value in shared_ids]
-    except Exception:
-        pass
+    except (AttributeError, TypeError):
+        logger.debug("Failed assigning shared_vertex_ids on shape", exc_info=True)
 
 
 def _set_shared_edge_ids(shape, shared_ids: list[str]) -> None:
     try:
         shape.shared_edge_ids = [str(value or "") for value in shared_ids]
-    except Exception:
-        pass
+    except (AttributeError, TypeError):
+        logger.debug("Failed assigning shared_edge_ids on shape", exc_info=True)
 
 
 def _set_point(shape, index: int, point: QtCore.QPointF) -> None:
     try:
         shape.points[index] = QtCore.QPointF(point)
-    except Exception:
-        pass
+    except (IndexError, TypeError, AttributeError):
+        logger.debug(
+            "Failed setting shared vertex point at index %s", index, exc_info=True
+        )
 
 
 def _shared_vertex_id(shape, index: int) -> str:
@@ -106,8 +111,11 @@ def _set_shared_vertex_id(shape, index: int, vertex_id: str) -> None:
         try:
             setter(index, vertex_id)
             return
-        except Exception:
-            pass
+        except (RuntimeError, IndexError, TypeError, ValueError, AttributeError):
+            logger.debug(
+                "Failed calling shape.set_shared_vertex_id; falling back to list update",
+                exc_info=True,
+            )
     shared_ids = _shape_shared_ids(shape)
     if 0 <= index < len(shared_ids):
         shared_ids[index] = str(vertex_id or "")
@@ -133,8 +141,11 @@ def _set_shared_edge_id(shape, index: int, edge_id: str) -> None:
         try:
             setter(index, edge_id)
             return
-        except Exception:
-            pass
+        except (RuntimeError, IndexError, TypeError, ValueError, AttributeError):
+            logger.debug(
+                "Failed calling shape.set_shared_edge_id; falling back to list update",
+                exc_info=True,
+            )
     shared_ids = _shape_shared_edge_ids(shape)
     if 0 <= index < len(shared_ids):
         shared_ids[index] = str(edge_id or "")

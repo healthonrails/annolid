@@ -85,8 +85,12 @@ class PredictionContext:
         self.video_results_folder = results_dir
         try:
             self.window.video_results_folder = results_dir
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed setting window.video_results_folder to %s",
+                results_dir,
+                exc_info=True,
+            )
         return results_dir
 
     def compute_frame_window(
@@ -326,13 +330,15 @@ def _apply_shape_dicts_to_canvas(
 
     new_shapes.extend(pre_built_shapes)
 
+    existing_shapes = list(getattr(canvas, "shapes", None) or [])
     preserved = [
         s.copy()
-        for s in (getattr(canvas, "shapes", None) or [])
+        for s in existing_shapes
         if not (replace_predicate is not None and replace_predicate(s))
     ]
+    removed_existing = len(preserved) != len(existing_shapes)
     window.loadShapes(preserved + new_shapes, replace=True)
-    if new_shapes and callable(getattr(window, "setDirty", None)):
+    if (new_shapes or removed_existing) and callable(getattr(window, "setDirty", None)):
         window.setDirty()
     return len(new_shapes)
 
@@ -458,8 +464,12 @@ class OcriaPredictionAdapter(PredictionModelAdapter):
         if callable(scan):
             try:
                 scan(str(results_dir))
-            except Exception:
-                pass
+            except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed scanning PDF OCR results folder %s",
+                    results_dir,
+                    exc_info=True,
+                )
 
         if canvas_stack_open:
             start_frame, end_frame, step, last_sampled = ctx.compute_frame_window(
@@ -468,8 +478,11 @@ class OcriaPredictionAdapter(PredictionModelAdapter):
             if ctx.num_frames and start_frame >= ctx.num_frames:
                 try:
                     ctx.window.frame_number = int(ctx.num_frames) - 1
-                except Exception:
-                    pass
+                except (RuntimeError, ValueError, TypeError, AttributeError):
+                    logger.debug(
+                        "Failed updating window.frame_number after completed PDF scan",
+                        exc_info=True,
+                    )
                 QtWidgets.QMessageBox.information(
                     ctx.window,
                     ctx.window.tr("Prediction Complete"),
@@ -551,8 +564,12 @@ class OcriaPredictionAdapter(PredictionModelAdapter):
         if callable(scan):
             try:
                 scan(str(results_dir))
-            except Exception:
-                pass
+            except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed scanning video OCR results folder %s",
+                    results_dir,
+                    exc_info=True,
+                )
 
         start_frame, end_frame, step, last_sampled = ctx.compute_frame_window(
             default_start_from_current=True
@@ -560,8 +577,11 @@ class OcriaPredictionAdapter(PredictionModelAdapter):
         if ctx.num_frames and start_frame >= ctx.num_frames:
             try:
                 ctx.window.frame_number = int(ctx.num_frames) - 1
-            except Exception:
-                pass
+            except (RuntimeError, ValueError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed updating window.frame_number after completed video OCR scan",
+                    exc_info=True,
+                )
             QtWidgets.QMessageBox.information(
                 ctx.window,
                 ctx.window.tr("Prediction Complete"),
@@ -604,7 +624,7 @@ class OcriaPredictionAdapter(PredictionModelAdapter):
             is_video=True,
             watch_start_frame=int(start_frame),
             run_start_frame=int(start_frame),
-            target_end_frame=int(last_sampled),
+            target_end_frame=int(last_sampled) if last_sampled >= 0 else None,
             auto_continue_to_end=False,
             bind_pred_worker=True,
             use_annotation_store_session=True,
@@ -719,8 +739,11 @@ class OcriaPredictionAdapter(PredictionModelAdapter):
                 if callable(close_pdf):
                     try:
                         close_pdf()
-                    except Exception:
-                        pass
+                    except (RuntimeError, TypeError, AttributeError):
+                        logger.debug(
+                            "Failed closing PDF viewer before opening OCR page stack",
+                            exc_info=True,
+                        )
                 open_video = getattr(window, "openVideo", None)
                 if callable(open_video):
                     try:
@@ -865,8 +888,12 @@ class VideoFrameProcessorAdapter(PredictionModelAdapter):
         if callable(scan):
             try:
                 scan(str(results_dir))
-            except Exception:
-                pass
+            except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed scanning prediction results folder %s",
+                    results_dir,
+                    exc_info=True,
+                )
 
         start_frame, end_frame, step, last_sampled = ctx.compute_frame_window(
             default_start_from_current=self._default_start_from_current
@@ -898,7 +925,7 @@ class VideoFrameProcessorAdapter(PredictionModelAdapter):
             is_video=True,
             watch_start_frame=int(start_frame),
             run_start_frame=int(start_frame),
-            target_end_frame=int(last_sampled),
+            target_end_frame=int(last_sampled) if last_sampled >= 0 else None,
             auto_continue_to_end=False,
             bind_pred_worker=hasattr(processor, "set_pred_worker"),
             use_annotation_store_session=True,

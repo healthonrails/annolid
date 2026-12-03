@@ -182,12 +182,7 @@ class AgentAnalysisMixin:
         progress.setMinimumDuration(500)
         self._agent_progress_dialog = progress
 
-        self._agent_thread = QtCore.QThread(self)
         self._agent_worker = FlexibleWorker(task_function=_agent_task)
-        self._agent_worker.moveToThread(self._agent_thread)
-        self._agent_thread.started.connect(
-            self._agent_worker.run, QtCore.Qt.QueuedConnection
-        )
 
         def _update_progress(value: int) -> None:
             if self._agent_progress_dialog is None:
@@ -213,14 +208,58 @@ class AgentAnalysisMixin:
 
             self._apply_agent_results(result, config)
 
-        self._agent_worker.progress_signal.connect(_update_progress)
-        self._agent_worker.finished_signal.connect(_finish_agent)
-        self._agent_worker.finished_signal.connect(self._agent_thread.quit)
-        self._agent_worker.finished_signal.connect(self._agent_worker.deleteLater)
-        self._agent_thread.finished.connect(self._agent_thread.deleteLater)
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
+        def _clear_agent_refs() -> None:
+            if getattr(self, "_agent_thread", None) is thread:
+                self._agent_thread = None
+                self._agent_worker = None
+                self._agent_bridge = None
+
+        thread, bridge = attach_worker_to_thread(
+            self._agent_worker,
+            owner=self,
+            on_thread_finished=_clear_agent_refs,
+        )
+        self._agent_thread = thread
+        self._agent_bridge = bridge
+
+        bridge.connect(self._agent_worker.progress_signal, _update_progress, arity=1)
+        bridge.connect(self._agent_worker.finished_signal, _finish_agent, arity=1)
+        self._agent_worker.finished_signal.connect(
+            thread.quit, QtCore.Qt.DirectConnection
+        )
+        thread.started.connect(self._agent_worker.run, QtCore.Qt.QueuedConnection)
 
         progress.canceled.connect(self._agent_worker.request_stop)
-        self._agent_thread.start()
+        thread.start()
+
+    def _cancel_agent_analysis(self, wait_ms: int = 200) -> None:
+        from annolid.gui.qt_threads import retire_thread
+
+        progress = getattr(self, "_agent_progress_dialog", None)
+        thread = getattr(self, "_agent_thread", None)
+        worker = getattr(self, "_agent_worker", None)
+        bridge = getattr(self, "_agent_bridge", None)
+        self._agent_progress_dialog = None
+        self._agent_thread = None
+        self._agent_worker = None
+        self._agent_bridge = None
+        if progress is not None:
+            try:
+                progress.close()
+                progress.deleteLater()
+            except RuntimeError:
+                pass
+        if worker is not None:
+            try:
+                worker.request_stop()
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed requesting agent analysis worker stop",
+                    exc_info=True,
+                )
+        retire_thread(thread, worker, bridge=bridge, wait_ms=wait_ms)
 
     def _apply_agent_results(self, result, config: Dict[str, Any]) -> None:
         try:
@@ -236,8 +275,11 @@ class AgentAnalysisMixin:
             try:
                 if hasattr(self, "embedding_search_widget"):
                     self.embedding_search_widget.set_annotation_dir(results_dir)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, OSError, AttributeError):
+                logger.debug(
+                    "Failed updating embedding search annotation dir from agent results",
+                    exc_info=True,
+                )
 
         event_intervals = self._load_agent_event_intervals(result)
         if event_intervals:
@@ -346,8 +388,12 @@ class AgentAnalysisMixin:
                             continue
                         if isinstance(payload, dict):
                             events.append(payload)
-                except Exception:
-                    pass
+                except (OSError, UnicodeDecodeError):
+                    logger.debug(
+                        "Failed reading agent events NDJSON %s",
+                        ndjson_events,
+                        exc_info=True,
+                    )
 
         if ndjson_path is not None and ndjson_path.exists():
             try:
@@ -375,8 +421,12 @@ class AgentAnalysisMixin:
                                 events.extend(
                                     [e for e in payload if isinstance(e, dict)]
                                 )
-            except Exception:
-                pass
+            except (OSError, UnicodeDecodeError):
+                logger.debug(
+                    "Failed reading annotation NDJSON %s for agent events",
+                    ndjson_path,
+                    exc_info=True,
+                )
 
         return self._normalize_agent_events(events)
 

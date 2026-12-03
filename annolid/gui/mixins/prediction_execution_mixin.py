@@ -181,8 +181,13 @@ class PredictionExecutionMixin:
                     try:
                         frame = int(match.group(1))
                         return raw_text, frame
-                    except Exception:
-                        pass
+                    except (TypeError, ValueError) as exc:
+                        logger.debug(
+                            "Failed parsing trailing tracking frame index from %r: %s",
+                            suffix,
+                            exc,
+                            exc_info=True,
+                        )
 
         frame_match = re.search(
             r"\bframe\b(?:\s+index)?\s*(?:\(|:|#)?\s*(\d+)\)?",
@@ -205,8 +210,13 @@ class PredictionExecutionMixin:
 
         try:
             self._set_active_view("canvas")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Failed switching active view to canvas for frame %s: %s",
+                target,
+                exc,
+                exc_info=True,
+            )
 
         rendered = False
         video_loader = getattr(self, "video_loader", None)
@@ -269,8 +279,13 @@ class PredictionExecutionMixin:
         finally:
             try:
                 seekbar.blockSignals(False)
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed unblocking seekbar signals after frame %s sync: %s",
+                    target,
+                    exc,
+                    exc_info=True,
+                )
 
     def _materialize_prediction_seed(self, frame_index: int) -> bool:
         if not self.video_results_folder or not self.video_loader:
@@ -384,8 +399,13 @@ class PredictionExecutionMixin:
                     continue
                 if idx > max_frame:
                     max_frame = idx
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.debug(
+                "Failed scanning prediction folder %s for JSON outputs: %s",
+                folder,
+                exc,
+                exc_info=True,
+            )
 
         if include_store:
             try:
@@ -400,8 +420,13 @@ class PredictionExecutionMixin:
                             continue
                         if int(idx) > max_frame:
                             max_frame = int(idx)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed reading AnnotationStore frame indices in %s: %s",
+                    folder,
+                    exc,
+                    exc_info=True,
+                )
 
         return int(max_frame)
 
@@ -482,8 +507,12 @@ class PredictionExecutionMixin:
                     "Detected body-part annotations; using optimized Cutie checkpoint 'cutie-sam3-bodyparts.pth'."
                 )
                 return "cutie-sam3-bodyparts.pth"
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Body-part Cutie checkpoint auto-detection failed: %s",
+                exc,
+                exc_info=True,
+            )
         return None
 
     def _cutie_brightness_contrast_kwargs(self) -> dict:
@@ -708,8 +737,12 @@ class PredictionExecutionMixin:
             if is_video:
                 try:
                     self._finalize_prediction_progress("Prediction failed to start.")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Failed finalizing prediction progress after start error: %s",
+                        exc,
+                        exc_info=True,
+                    )
             self.reset_predict_button()
             self.stop_prediction_flag = False
             raise
@@ -1116,8 +1149,12 @@ class PredictionExecutionMixin:
                         )
                         try:
                             cached.set_dino_kpseg_inference_config(dino_infer_cfg)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug(
+                                "Failed updating cached DinoKPSEG inference config: %s",
+                                exc,
+                                exc_info=True,
+                            )
                         self.video_processor = cached
                     else:
                         self.video_processor = InferenceProcessor(
@@ -1316,9 +1353,16 @@ class PredictionExecutionMixin:
                         manual_seed_max = -1
                         manual_seed_first = -1
 
+                    persist_json = bool(
+                        getattr(
+                            getattr(self, "tracker_runtime_config", None),
+                            "persist_labelme_json",
+                            False,
+                        )
+                    )
                     max_existing = self._max_predicted_frame_index(
                         results_folder,
-                        include_store=False,
+                        include_store=not persist_json,
                         max_valid_frame=max_valid_frame,
                     )
                     if self._is_cutie_tracking_model(model_name):
@@ -1355,8 +1399,12 @@ class PredictionExecutionMixin:
                     else:
                         if max_existing >= int(inference_start_frame):
                             inference_start_frame = int(max_existing) + 1
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Failed resolving prediction start frame from existing outputs: %s",
+                        exc,
+                        exc_info=True,
+                    )
             elif has_forced_start:
                 logger.info(
                     "Prediction restart forced from seed frame: %s",
@@ -1365,8 +1413,12 @@ class PredictionExecutionMixin:
             if self.num_frames and int(inference_start_frame) >= int(self.num_frames):
                 try:
                     self.frame_number = int(self.num_frames) - 1
-                except Exception:
-                    pass
+                except (AttributeError, TypeError, ValueError) as exc:
+                    logger.debug(
+                        "Failed clamping frame_number to last frame: %s",
+                        exc,
+                        exc_info=True,
+                    )
                 QtWidgets.QMessageBox.information(
                     self,
                     self.tr("Prediction Complete"),
@@ -1406,8 +1458,13 @@ class PredictionExecutionMixin:
                     if answer == QtWidgets.QMessageBox.Yes:
                         try:
                             self._show_frame_on_canvas(int(restart_seed_frame))
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug(
+                                "Failed jumping to restart seed frame %s: %s",
+                                restart_seed_frame,
+                                exc,
+                                exc_info=True,
+                            )
                         return
 
             if not self._confirm_or_jump_on_ambiguous_keypoint_seeds(
@@ -1536,8 +1593,12 @@ class PredictionExecutionMixin:
                         if int(existing_max) >= 0:
                             inference_start_frame = 0
                             inference_skip_existing = False
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Failed checking existing outputs for DinoKPSEG second-pass enrichment: %s",
+                        exc,
+                        exc_info=True,
+                    )
                 self.pred_worker = FlexibleWorker(
                     task_function=self.video_processor.run_inference,
                     source=self.video_file,
@@ -1622,8 +1683,13 @@ class PredictionExecutionMixin:
                     try:
                         self._pending_prediction_restart_frame = None
                         self._pending_prediction_pause_frame = int(stalled_frame)
-                    except Exception:
-                        pass
+                    except (AttributeError, TypeError, ValueError) as exc:
+                        logger.debug(
+                            "Failed recording pending prediction pause frame %s: %s",
+                            stalled_frame,
+                            exc,
+                            exc_info=True,
+                        )
                     QtWidgets.QMessageBox.information(
                         self,
                         "Prediction paused",
@@ -1871,8 +1937,13 @@ class PredictionExecutionMixin:
                             else:
                                 try:
                                     self.frame_number = int(max_predicted)
-                                except Exception:
-                                    pass
+                                except (AttributeError, TypeError, ValueError) as exc:
+                                    logger.debug(
+                                        "Failed advancing frame_number to %s for point-tracker continuation: %s",
+                                        max_predicted,
+                                        exc,
+                                        exc_info=True,
+                                    )
                                 queue_point_tracker_restart = True
                         logger.info("Prediction has not reached target end frame yet.")
         except RuntimeError as e:
@@ -1889,8 +1960,12 @@ class PredictionExecutionMixin:
         if pending_pause_frame is not None:
             try:
                 self._pending_prediction_pause_frame = None
-            except Exception:
-                pass
+            except AttributeError as exc:
+                logger.debug(
+                    "Failed clearing pending prediction pause frame: %s",
+                    exc,
+                    exc_info=True,
+                )
             if self._is_cutie_tracking_model() and bool(
                 getattr(self, "automatic_pause_enabled", False)
             ):
@@ -1898,8 +1973,12 @@ class PredictionExecutionMixin:
         if pending_restart_frame is not None:
             try:
                 self._pending_prediction_restart_frame = None
-            except Exception:
-                pass
+            except AttributeError as exc:
+                logger.debug(
+                    "Failed clearing pending prediction restart frame: %s",
+                    exc,
+                    exc_info=True,
+                )
             should_restart = (
                 (not self._prediction_stop_requested)
                 and self.stop_prediction_flag is False
@@ -1909,8 +1988,13 @@ class PredictionExecutionMixin:
                 if self._materialize_prediction_seed(int(pending_restart_frame)):
                     try:
                         self.frame_number = int(pending_restart_frame)
-                    except Exception:
-                        pass
+                    except (AttributeError, TypeError, ValueError) as exc:
+                        logger.debug(
+                            "Failed setting frame_number to pending restart frame %s: %s",
+                            pending_restart_frame,
+                            exc,
+                            exc_info=True,
+                        )
                     QtCore.QTimer.singleShot(
                         0, lambda: self.predict_from_next_frame(to_frame=60)
                     )
@@ -2081,8 +2165,13 @@ class PredictionExecutionMixin:
             if answer == QtWidgets.QMessageBox.Yes:
                 try:
                     self._show_frame_on_canvas(int(ambig_frame))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Failed jumping to ambiguous keypoint seed frame %s: %s",
+                        ambig_frame,
+                        exc,
+                        exc_info=True,
+                    )
                 return False
             return True
         except Exception:

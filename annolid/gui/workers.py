@@ -239,8 +239,12 @@ class TrackAllWorker(QThread):
 
                 if folder_has_body_part_annotations(output_folder):
                     selected_weights = "cutie-sam3-bodyparts.pth"
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed checking body-part annotations in %s: %s",
+                    output_folder,
+                    exc,
+                )
         try:
             shared_cutie_engine = create_cutie_engine(
                 cutie_config_overrides=cutie_engine_config_overrides,
@@ -317,8 +321,8 @@ class TrackAllWorker(QThread):
         if shared_cutie_engine is not None:
             try:
                 shared_cutie_engine.cleanup()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed cleaning up shared Cutie engine: %s", exc)
 
         if successful_segments > 0:
             if not self.is_running:
@@ -355,8 +359,8 @@ class TrackAllWorker(QThread):
             if hasattr(processor, "cleanup"):
                 try:
                     processor.cleanup()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Failed cleaning up inference processor: %s", exc)
             if processor.cutie_processor is not None:
                 processor.cutie_processor = None
             del processor
@@ -654,6 +658,8 @@ class TrackAllWorker(QThread):
 
     def run(self):
         """Process videos sequentially, ensuring one processor per video."""
+        finished_emitted = False
+        finish_message = ""
         if _get_torch() is None:
             msg = "Track All requires PyTorch. Install torch to enable tracking."
             self.error.emit(msg)
@@ -668,21 +674,26 @@ class TrackAllWorker(QThread):
 
             for idx, video_path in enumerate(self.video_paths, start=1):
                 if not self.is_running:
-                    self.finished.emit("Track All stopped by user.")
+                    finish_message = "Track All stopped by user."
+                    self.finished.emit(finish_message)
+                    finished_emitted = True
                     return
 
                 # Process each video independently
                 if self.process_single_video(video_path, idx, total_videos):
                     processed_videos += 1
 
-            self.finished.emit(
-                f"Track All completed. Processed {processed_videos}/{total_videos} videos."
-            )
+            finish_message = f"Track All completed. Processed {processed_videos}/{total_videos} videos."
+            self.finished.emit(finish_message)
+            finished_emitted = True
         except Exception as e:
             self.error.emit(f"Unexpected error: {str(e)}")
             self.logger.error(f"Unexpected error: {str(e)}", exc_info=True)
+            finish_message = f"Track All failed: {str(e)}"
         finally:
             self.is_running = False
+            if not finished_emitted:
+                self.finished.emit(finish_message or "Track All finished.")
 
     def stop(self):
         """Stop the worker thread."""
@@ -704,7 +715,9 @@ class LoadFrameThread(QtCore.QObject):
     """
 
     res_frame = QtCore.Signal(int, QtGui.QImage)
+    res_frame_sequenced = QtCore.Signal(int, QtGui.QImage, int, int)
     frame_error = QtCore.Signal(int, str)
+    frame_error_sequenced = QtCore.Signal(int, str, int, int)
     seek_progress = QtCore.Signal(int, int, int)
     process = QtCore.Signal()
     _prefetch_process = QtCore.Signal()
@@ -773,6 +786,13 @@ class LoadFrameThread(QtCore.QObject):
         self._request_seq = 0
         self._last_emitted_seq = 0
         self._queued_frame_seqs: Dict[int, int] = {}
+        self._sync_emit_local = threading.local()
+        self._last_async_emit_tokens: "OrderedDict[int, Tuple[int, int]]" = (
+            OrderedDict()
+        )
+        self._last_async_error_tokens: "OrderedDict[int, Tuple[int, int]]" = (
+            OrderedDict()
+        )
 
         # Idle lookahead prefetch state (always preempted by demand requests).
         self._prefetch_enabled = bool(prefetch_enabled)
@@ -792,6 +812,41 @@ class LoadFrameThread(QtCore.QObject):
             self._release_retired_loaders, type=QtCore.Qt.QueuedConnection
         )
 
+    @staticmethod
+    def _record_frame_token_locked(
+        mapping: "OrderedDict[int, Tuple[int, int]]",
+        frame_number: int,
+        token: Tuple[int, int],
+    ) -> None:
+        key = int(frame_number)
+        mapping[key] = token
+        mapping.move_to_end(key)
+        while len(mapping) > 256:
+            mapping.popitem(last=False)
+
+    @property
+    def current_generation(self) -> int:
+        with self.working_lock:
+            return int(self._generation)
+
+    def current_sync_emit_token(self) -> Optional[Tuple[int, int]]:
+        return getattr(self._sync_emit_local, "token", None)
+
+    def latest_async_emit_token(
+        self, frame_number: int, *, for_error: bool = False
+    ) -> Optional[Tuple[int, int]]:
+        try:
+            key = int(frame_number)
+        except (TypeError, ValueError):
+            return None
+        with self.working_lock:
+            mapping = (
+                self._last_async_error_tokens
+                if for_error
+                else self._last_async_emit_tokens
+            )
+            return mapping.get(key)
+
     @property
     def video_loader(self):
         return self._video_loader
@@ -802,7 +857,7 @@ class LoadFrameThread(QtCore.QObject):
 
     def set_video_loader(self, loader, *, release_previous: bool = False) -> None:
         """Attach a new video loader and invalidate stale queue/cache state."""
-        previous_loader = None
+        should_release_retired = False
         with self.working_lock:
             if loader is self._video_loader:
                 return
@@ -824,18 +879,23 @@ class LoadFrameThread(QtCore.QObject):
             self._last_frame_bytes = 0
             self._last_requested_frame = None
             self._last_request_step = 1
-        if (
-            release_previous
-            and previous_loader is not None
-            and hasattr(previous_loader, "release")
-        ):
-            try:
-                previous_loader.release()
-            except Exception:
-                logger.debug(
-                    "Failed to release previous video loader on switch.",
-                    exc_info=True,
-                )
+            if (
+                release_previous
+                and previous_loader is not None
+                and hasattr(previous_loader, "release")
+            ):
+                self._retired_loaders.append(previous_loader)
+                should_release_retired = True
+        if should_release_retired:
+            worker_thread = self.thread()
+            if (
+                worker_thread is not None
+                and worker_thread != QtCore.QThread.currentThread()
+                and worker_thread.isRunning()
+            ):
+                self._release_retired_signal.emit()
+            else:
+                self._release_retired_loaders()
 
     def swap_video_loader(
         self, loader, *, release_previous: bool = True
@@ -985,12 +1045,12 @@ class LoadFrameThread(QtCore.QObject):
         if hasattr(qimage, "sizeInBytes"):
             try:
                 return max(0, int(qimage.sizeInBytes()))
-            except Exception:
+            except (AttributeError, RuntimeError, TypeError, ValueError):
                 pass
         if hasattr(qimage, "byteCount"):
             try:
                 return max(0, int(qimage.byteCount()))
-            except Exception:
+            except (AttributeError, RuntimeError, TypeError, ValueError):
                 pass
         try:
             return max(0, int(qimage.width()) * int(qimage.height()) * 4)
@@ -1104,8 +1164,10 @@ class LoadFrameThread(QtCore.QObject):
                         # during idle backward prefetch.
                         self._prefetch_queue.clear()
                         return False
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Failed reading video loader keyframe seek stats: %s", exc
+                    )
         max_steps = self._prefetch_ahead if step > 0 else min(1, self._prefetch_ahead)
         max_steps = min(max_steps, affordable_prefetch_slots)
 
@@ -1201,6 +1263,7 @@ class LoadFrameThread(QtCore.QObject):
         decoded_ok = False
         try:
             should_emit_cached = False
+            emit_seq_cached = request_seq
             with self.working_lock:
                 cached_frame = self._frame_cache.get(frame_number)
                 if cached_frame is not None:
@@ -1208,12 +1271,21 @@ class LoadFrameThread(QtCore.QObject):
                     effective_seq = max(request_seq, self._active_request_seq)
                     if effective_seq >= self._last_emitted_seq:
                         self._last_emitted_seq = effective_seq
+                        emit_seq_cached = effective_seq
+                        self._record_frame_token_locked(
+                            self._last_async_emit_tokens,
+                            frame_number,
+                            (generation, effective_seq),
+                        )
                         should_emit_cached = True
 
             if cached_frame is not None:
                 decoded_ok = True
                 if should_emit_cached:
                     self.res_frame.emit(frame_number, cached_frame)
+                    self.res_frame_sequenced.emit(
+                        frame_number, cached_frame, generation, emit_seq_cached
+                    )
             elif video_loader is None:
                 logger.debug(
                     "Skipping frame %s load: no active video loader.", frame_number
@@ -1248,6 +1320,7 @@ class LoadFrameThread(QtCore.QObject):
                     progress_callback=_report_seek_progress,
                 )
                 should_emit = False
+                emit_seq = request_seq
                 with self.working_lock:
                     if not self._shutting_down and generation == self._generation:
                         self._update_cache_locked(
@@ -1258,9 +1331,18 @@ class LoadFrameThread(QtCore.QObject):
                         effective_seq = max(request_seq, self._active_request_seq)
                         if effective_seq >= self._last_emitted_seq:
                             self._last_emitted_seq = effective_seq
+                            emit_seq = effective_seq
+                            self._record_frame_token_locked(
+                                self._last_async_emit_tokens,
+                                frame_number,
+                                (generation, effective_seq),
+                            )
                             should_emit = True
                 if should_emit:
                     self.res_frame.emit(frame_number, qimage)
+                    self.res_frame_sequenced.emit(
+                        frame_number, qimage, generation, emit_seq
+                    )
 
         except FrameLoadCancelled:
             logger.debug(
@@ -1270,11 +1352,21 @@ class LoadFrameThread(QtCore.QObject):
         except KeyError as e:
             if not self._shutting_down:
                 logger.error(f"Error loading frame {frame_number}: {e}")
-                self._handle_error(frame_number, str(e), generation=generation)
+                self._handle_error(
+                    frame_number,
+                    str(e),
+                    generation=generation,
+                    request_seq=request_seq,
+                )
         except Exception as e:
             if not self._shutting_down:
                 logger.error(f"Unexpected error loading frame {frame_number}: {e}")
-                self._handle_error(frame_number, str(e), generation=generation)
+                self._handle_error(
+                    frame_number,
+                    str(e),
+                    generation=generation,
+                    request_seq=request_seq,
+                )
         finally:
             trigger_next = False
             trigger_prefetch = False
@@ -1390,6 +1482,7 @@ class LoadFrameThread(QtCore.QObject):
         message: str = "",
         *,
         generation: Optional[int] = None,
+        request_seq: Optional[int] = None,
     ):
         """Handle frame loading errors with fallback and diagnostic signal."""
         with self.working_lock:
@@ -1397,12 +1490,38 @@ class LoadFrameThread(QtCore.QObject):
                 return
             if generation is not None and generation != self._generation:
                 return
+            active_gen = int(self._generation if generation is None else generation)
+            if request_seq is not None:
+                effective_seq = max(int(request_seq), int(self._active_request_seq))
+                if effective_seq < self._last_emitted_seq:
+                    return
+                self._last_emitted_seq = effective_seq
+            else:
+                effective_seq = int(self._active_request_seq)
             fallback_frame = self._last_frame
+            if message:
+                self._record_frame_token_locked(
+                    self._last_async_error_tokens,
+                    frame_number,
+                    (active_gen, effective_seq),
+                )
+            if fallback_frame is not None:
+                self._record_frame_token_locked(
+                    self._last_async_emit_tokens,
+                    frame_number,
+                    (active_gen, effective_seq),
+                )
         if message:
             self.frame_error.emit(int(frame_number), str(message))
+            self.frame_error_sequenced.emit(
+                int(frame_number), str(message), active_gen, effective_seq
+            )
         if fallback_frame is not None:
             # Use last successful frame as fallback so canvas does not go blank.
             self.res_frame.emit(int(frame_number), fallback_frame)
+            self.res_frame_sequenced.emit(
+                int(frame_number), fallback_frame, active_gen, effective_seq
+            )
 
     def request(self, frame_number):
         """Request a frame, serving cache hits immediately and coalescing scrubs."""
@@ -1412,11 +1531,14 @@ class LoadFrameThread(QtCore.QObject):
         frame_number = int(frame_number)
         should_trigger = False
         should_schedule_prefetch = False
+        emit_generation = 0
+        request_seq = 0
         with self.working_lock:
             if self._shutting_down:
                 return
             self._request_seq += 1
             request_seq = self._request_seq
+            emit_generation = int(self._generation)
             prev_step = int(self._last_request_step or 1)
             delta = (
                 frame_number - self._last_requested_frame
@@ -1497,7 +1619,14 @@ class LoadFrameThread(QtCore.QObject):
                         should_trigger = True
 
         if cached_frame is not None:
-            self.res_frame.emit(frame_number, cached_frame)
+            self._sync_emit_local.token = (emit_generation, request_seq)
+            try:
+                self.res_frame.emit(frame_number, cached_frame)
+                self.res_frame_sequenced.emit(
+                    frame_number, cached_frame, emit_generation, request_seq
+                )
+            finally:
+                self._sync_emit_local.token = None
             if should_schedule_prefetch:
                 self._prefetch_process.emit()
             return
@@ -1786,6 +1915,7 @@ class FrameExtractorWorker(QThread):
         self.is_running = False
 
     def run(self):
+        finished_emitted = False
         try:
             if self.extract_images and self.output_folder:
                 os.makedirs(self.output_folder, exist_ok=True)
@@ -1849,8 +1979,13 @@ class FrameExtractorWorker(QThread):
                 progress_value = int((idx / max(total, 1)) * 100)
                 self.progress.emit(progress_value)
             self.finished.emit(str(self.output_folder or ""))
+            finished_emitted = True
         except Exception as e:
             self.error.emit(str(e))
+        finally:
+            self.is_running = False
+            if not finished_emitted:
+                self.finished.emit("")
 
 
 class ProcessVideosWorker(QThread):
@@ -1933,8 +2068,8 @@ class PerceptionProcessWorker(QtCore.QThread):
         finally:
             try:
                 asyncio.set_event_loop(None)
-            except Exception:
-                pass
+            except RuntimeError as exc:
+                logger.debug("Failed clearing worker asyncio event loop: %s", exc)
             with self._state_lock:
                 loop = self._loop
                 self._loop = None
@@ -2055,16 +2190,16 @@ class RealtimeSubscriberWorker(QtCore.QThread):
                 if zmq is not None:
                     self._socket.setsockopt(zmq.LINGER, 0)
                 self._socket.close(0)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed closing ZMQ subscriber socket cleanly: %s", exc)
             finally:
                 self._socket = None
         if self._context is not None:
             if self._owns_context:
                 try:
                     self._context.term()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Failed terminating ZMQ context cleanly: %s", exc)
             self._context = None
 
     def stop(self):
@@ -2095,8 +2230,8 @@ class RealtimeSubscriberWorker(QtCore.QThread):
             self._socket.setsockopt(zmq.LINGER, 0)
             try:
                 self._socket.setsockopt(zmq.RCVHWM, self._rcvhwm)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed setting ZMQ RCVHWM=%s: %s", self._rcvhwm, exc)
             self._socket.connect(self.address)
             for topic in ("frames", "detections", "status"):
                 self._socket.setsockopt_string(zmq.SUBSCRIBE, topic)

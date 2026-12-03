@@ -30,6 +30,12 @@ from annolid.core.media.video import (
 
 logger = logging.getLogger(__name__)
 
+_CAPTURE_RELEASE_ERRORS: tuple[type[BaseException], ...] = (
+    (RuntimeError, OSError, ValueError, AttributeError, cv2.error)
+    if HAS_CV2 and cv2 is not None and hasattr(cv2, "error")
+    else (RuntimeError, OSError, ValueError, AttributeError)
+)
+
 
 @dataclass
 class _AuxCaptureState:
@@ -590,8 +596,12 @@ class VideoService:
         if aux is not None and aux.capture is not None:
             try:
                 aux.capture.release()
-            except Exception:
-                pass
+            except _CAPTURE_RELEASE_ERRORS:
+                logger.debug(
+                    "Failed releasing auxiliary video capture for %s",
+                    video_path,
+                    exc_info=True,
+                )
 
     def _close_aux_captures_locked(self) -> None:
         aux_map = getattr(self, "_aux_captures", None)
@@ -602,8 +612,11 @@ class VideoService:
             if aux.capture is not None:
                 try:
                     aux.capture.release()
-                except Exception:
-                    pass
+                except _CAPTURE_RELEASE_ERRORS:
+                    logger.debug(
+                        "Failed releasing cached auxiliary video capture",
+                        exc_info=True,
+                    )
 
     def _get_or_open_aux_capture_locked(
         self, video_path: Path
@@ -624,8 +637,12 @@ class VideoService:
         if not capture.isOpened():
             try:
                 capture.release()
-            except Exception:
-                pass
+            except _CAPTURE_RELEASE_ERRORS:
+                logger.debug(
+                    "Failed releasing unopened auxiliary video capture for %s",
+                    video_path,
+                    exc_info=True,
+                )
             return None
 
         state = _AuxCaptureState(
@@ -640,8 +657,11 @@ class VideoService:
             if evicted.capture is not None:
                 try:
                     evicted.capture.release()
-                except Exception:
-                    pass
+                except _CAPTURE_RELEASE_ERRORS:
+                    logger.debug(
+                        "Failed releasing evicted auxiliary video capture",
+                        exc_info=True,
+                    )
         return state
 
     def close_all(self) -> None:

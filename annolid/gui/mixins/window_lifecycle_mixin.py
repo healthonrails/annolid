@@ -5,7 +5,6 @@ from typing import Any, Dict
 
 from qtpy import QtCore, QtGui, QtWidgets
 
-from annolid.gui.widgets.step_size_widget import StepSizeWidget
 from annolid.gui.workers import LoadFrameThread
 from annolid.realtime.config import Config as RealtimeConfig
 from annolid.utils.logger import logger
@@ -164,14 +163,29 @@ class WindowLifecycleMixin:
                 self.audio_dock.close()
             self.audio_dock = None
         self.annotation_dir = None
-        if self.seekbar is not None:
-            self.statusBar().removeWidget(self.seekbar)
-            if self.saveButton is not None:
-                self.statusBar().removeWidget(self.saveButton)
-            if self.playButton is not None:
-                self.statusBar().removeWidget(self.playButton)
-            self.behavior_controller.attach_slider(None)
-            self.seekbar = None
+        status_bar = self.statusBar() if hasattr(self, "statusBar") else None
+        for attr in (
+            "seekbar",
+            "saveButton",
+            "playButton",
+            "frameJumpLabel",
+            "frameJumpInput",
+        ):
+            widget = getattr(self, attr, None)
+            if widget is not None:
+                if status_bar is not None:
+                    try:
+                        status_bar.removeWidget(widget)
+                    except (AttributeError, RuntimeError) as exc:
+                        logger.debug(
+                            "Failed removing status bar widget %s: %s", attr, exc
+                        )
+                try:
+                    widget.deleteLater()
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug("Failed scheduling deletion for %s: %s", attr, exc)
+                setattr(self, attr, None)
+        self.behavior_controller.attach_slider(None)
         self.behavior_controller.attach_annotation_store(None)
 
     def _closefile_reset_tracking_prediction_state(self) -> None:
@@ -179,11 +193,15 @@ class WindowLifecycleMixin:
         if callable(cancel_open_sidecars):
             try:
                 cancel_open_sidecars()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed cancelling video open sidecar worker during reset: %s",
+                    exc,
+                )
         setattr(self, "_is_slider_scrubbing", False)
         setattr(self, "_resume_playback_after_scrub", False)
         setattr(self, "_pending_initial_store_enrichment", None)
+        setattr(self, "_pending_frame_seek", None)
         setattr(self, "_last_rendered_frame_number", None)
         setattr(self, "_last_rendered_was_scrub_preview", False)
         setattr(self, "_scrub_enrichment_token", "")
@@ -220,6 +238,28 @@ class WindowLifecycleMixin:
         self.video_results_folder = None
         self.behavior_controller.clear()
         self.behavior_log_widget.clear()
+        stop_playing = getattr(self, "stopPlaying", None)
+        if callable(stop_playing):
+            try:
+                stop_playing()
+            except Exception as exc:
+                logger.debug(
+                    "Failed stopping playback during file close reset: %s", exc
+                )
+        active_timer = getattr(self, "timer", None)
+        if active_timer is not None:
+            try:
+                active_timer.stop()
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed stopping playback timer during file close reset: %s", exc
+                )
+            try:
+                active_timer.deleteLater()
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed deleting playback timer during file close reset: %s", exc
+                )
         self.isPlaying = False
         self._time_stamp = ""
         self.saveButton = None
@@ -228,7 +268,39 @@ class WindowLifecycleMixin:
         self.filename = None
         self.canvas.pixmap = None
         self.event_type = None
-        self.stepSizeWidget = StepSizeWidget()
+        step_widget = getattr(self, "stepSizeWidget", None)
+        if step_widget is not None:
+            try:
+                step_widget.setEnabled(True)
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed re-enabling stepSizeWidget during file close reset: %s",
+                    exc,
+                )
+            spin_box = getattr(step_widget, "step_size_spin_box", None)
+            if spin_box is not None:
+                try:
+                    with QtCore.QSignalBlocker(spin_box):
+                        step_widget.set_value(1)
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    logger.debug(
+                        "Failed resetting stepSizeWidget value with signal blocker: %s",
+                        exc,
+                    )
+            elif callable(getattr(step_widget, "set_value", None)):
+                try:
+                    step_widget.set_value(1)
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    logger.debug("Failed resetting stepSizeWidget value: %s", exc)
+            occ_cb = getattr(step_widget, "occclusion_checkbox", None)
+            if occ_cb is not None:
+                try:
+                    occ_cb.setChecked(True)
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug(
+                        "Failed resetting occlusion checkbox during file close reset: %s",
+                        exc,
+                    )
         self.prev_shapes = None
         self.pred_worker = None
         self.stop_prediction_flag = False
@@ -246,14 +318,20 @@ class WindowLifecycleMixin:
         if callable(cancel_open_sidecars):
             try:
                 cancel_open_sidecars()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed cancelling video open sidecar worker before stopping loader: %s",
+                    exc,
+                )
         cancel_seek_proxy = getattr(self, "_cancel_seek_proxy_worker", None)
         if callable(cancel_seek_proxy):
             try:
                 cancel_seek_proxy()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed cancelling seek proxy worker during file close reset: %s",
+                    exc,
+                )
         self._stop_frame_loader()
         self.frame_loader = LoadFrameThread()
         clear_annot_caches = getattr(self, "_clear_frame_annotation_caches", None)
@@ -413,8 +491,12 @@ class WindowLifecycleMixin:
             if dlg is not None:
                 try:
                     dlg.close()
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug(
+                        "Failed closing auxiliary dialog %s on exit: %s",
+                        dlg_attr,
+                        exc,
+                    )
         try:
             recording_widget = getattr(self, "recording_widget", None)
             if recording_widget is not None and (
@@ -425,6 +507,12 @@ class WindowLifecycleMixin:
                 recording_widget.stop_recording(show_message=False)
         except Exception as exc:
             logger.debug("Failed stopping active recording on close: %s", exc)
+        try:
+            cancel_large_img = getattr(self, "_cancelLargeImageOptimization", None)
+            if callable(cancel_large_img):
+                cancel_large_img(wait_ms=200)
+        except Exception as exc:
+            logger.debug("Failed stopping large image optimization on close: %s", exc)
         try:
             self.clean_up()
         except Exception as exc:

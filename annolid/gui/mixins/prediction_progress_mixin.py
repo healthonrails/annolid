@@ -396,8 +396,11 @@ class PredictionProgressMixin:
                 "background-color: orange; color: white;"
             )
             self.stepSizeWidget.predict_button.setEnabled(False)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed updating predict button state while stopping prediction",
+                exc_info=True,
+            )
 
         if worker is None:
             self._finalize_prediction_progress("Stop requested (no worker).")
@@ -414,14 +417,16 @@ class PredictionProgressMixin:
         try:
             if thread is not None and hasattr(thread, "requestInterruption"):
                 thread.requestInterruption()
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError):
+            logger.debug(
+                "Failed requesting interruption on prediction thread", exc_info=True
+            )
 
         try:
             if thread is not None:
                 thread.quit()
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError):
+            logger.debug("Failed calling quit() on prediction thread", exc_info=True)
 
         self._force_stop_attempts = 0
         self._force_stop_thread_ref = thread
@@ -490,12 +495,18 @@ class PredictionProgressMixin:
         try:
             if worker is not None:
                 worker.deleteLater()
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError):
+            logger.debug(
+                "Failed scheduling deletion for force-stopped prediction worker",
+                exc_info=True,
+            )
         try:
             thread.deleteLater()
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError):
+            logger.debug(
+                "Failed scheduling deletion for force-stopped prediction thread",
+                exc_info=True,
+            )
         self.pred_worker = None
         self.seg_pred_thread = None
         self._force_stop_thread_ref = None
@@ -508,8 +519,11 @@ class PredictionProgressMixin:
             thread = getattr(self, "seg_pred_thread", None)
             if isinstance(thread, QtCore.QThread) and thread.isRunning():
                 return
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed checking prediction thread running state during cleanup",
+                exc_info=True,
+            )
         self.pred_worker = None
         self.seg_pred_thread = None
         self._force_stop_thread_ref = None

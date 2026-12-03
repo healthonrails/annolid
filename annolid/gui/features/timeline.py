@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 
 from qtpy.QtCore import Qt
 from qtpy import QtWidgets
@@ -11,6 +12,8 @@ from annolid.gui.features.container import GuiFeatureDeps
 from annolid.gui.widgets.behavior_controls import BehaviorControlsWidget
 from annolid.gui.widgets.behavior_log import BehaviorEventLogWidget
 from annolid.gui.widgets.timeline_panel import TimelinePanel
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -127,8 +130,11 @@ def setup_timeline_feature(deps: GuiFeatureDeps) -> TimelineFeatureState:
         window.flags_controller.flagsChanged.connect(
             lambda _flags: window.timeline_panel.refresh_behavior_catalog()
         )
-    except Exception:
-        pass
+    except (AttributeError, RuntimeError, TypeError):
+        logger.debug(
+            "Unable to connect flag/behavior signals to timeline panel",
+            exc_info=True,
+        )
 
     window.timeline_dock = QtWidgets.QDockWidget("Timeline", window)
     window.timeline_dock.setObjectName("timelineDock")

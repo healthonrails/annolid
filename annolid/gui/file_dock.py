@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+import logging
 from pathlib import Path
 from typing import Optional
 import weakref
@@ -9,6 +10,8 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.gui.qt_compat import configure_compact_combo
 from annolid.services.project_workspace import rename_annotation_file_pair
+
+logger = logging.getLogger(__name__)
 
 
 class FileDockMixin:
@@ -420,8 +423,11 @@ class FileDockMixin:
                     known_paths = getattr(self, "_known_file_paths", None)
                     if isinstance(known_paths, set):
                         known_paths.discard(text)
-                except Exception:
-                    pass
+                except (RuntimeError, AttributeError, TypeError):
+                    logger.debug(
+                        "Failed to update known file paths while removing JSON dock item",
+                        exc_info=True,
+                    )
                 del removed
         if self._file_dock_pending_entries:
             kept = [
@@ -588,8 +594,19 @@ class FileDockMixin:
                 if manager is not None:
                     manager.show_pdf_in_viewer(path_text)
                     return
-            except Exception:
-                pass
+            except (
+                RuntimeError,
+                OSError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                ImportError,
+            ):
+                logger.debug(
+                    "PDF viewer failed for %s; falling back to loadFile",
+                    path_text,
+                    exc_info=True,
+                )
         self.loadFile(path_text)
 
     def _rename_selected_file_from_dock(self, item=None) -> None:
@@ -706,8 +723,11 @@ class FileDockMixin:
                     known_paths = getattr(self, "_known_file_paths", None)
                     if isinstance(known_paths, set):
                         known_paths.discard(text)
-                except Exception:
-                    pass
+                except (RuntimeError, AttributeError, TypeError):
+                    logger.debug(
+                        "Failed to update known file paths after deleting dock item",
+                        exc_info=True,
+                    )
                 del removed
         self._update_file_selection_counter()
         path_text = str(path)

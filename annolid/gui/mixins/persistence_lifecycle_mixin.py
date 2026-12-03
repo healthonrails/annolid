@@ -69,8 +69,8 @@ class PersistenceLifecycleMixin:
         if action is not None:
             try:
                 return bool(action.isChecked())
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug("Failed reading saveAuto checked state: %s", exc)
         return bool((self._config or {}).get("auto_save", False))
 
     def _ensure_autosave_timer(self) -> QtCore.QTimer:
@@ -89,8 +89,25 @@ class PersistenceLifecycleMixin:
         # Debounce shape edits so drag/move operations do not spam disk writes.
         timer.start(700)
 
+    def _has_pending_frame_seek(self) -> bool:
+        pending = getattr(self, "_pending_frame_seek", None)
+        if pending is None:
+            return False
+        if (
+            getattr(self, "video_loader", None) is None
+            and getattr(self, "frame_loader", None) is None
+        ):
+            return False
+        return getattr(self, "_last_rendered_frame_number", None) != int(pending)
+
     def _run_auto_save(self) -> None:
         if not self._is_auto_save_enabled() or not self.filename or not self.dirty:
+            return
+        if self._has_pending_frame_seek():
+            logger.debug(
+                "Skipping auto-save while async seek to frame %s is pending.",
+                getattr(self, "_pending_frame_seek", None),
+            )
             return
         try:
             self.saveFile()
@@ -180,6 +197,23 @@ class PersistenceLifecycleMixin:
         return enabled
 
     def saveLabels(self, filename, save_image_data=True, *, _is_backup_copy=False):
+        if not _is_backup_copy and self._has_pending_frame_seek():
+            logger.warning(
+                "Refusing to save labels to %s while async seek to frame %s is still pending.",
+                filename,
+                getattr(self, "_pending_frame_seek", None),
+            )
+            if hasattr(self, "status"):
+                try:
+                    self.status(
+                        self.tr("Waiting for frame to finish loading before saving…")
+                    )
+                except (AttributeError, RuntimeError, TypeError) as exc:
+                    logger.debug(
+                        "Failed updating status bar while waiting for frame load: %s",
+                        exc,
+                    )
+            return False
         dirty_hook = getattr(self, "_onAnnotationDirty", None)
         if callable(dirty_hook):
             try:
@@ -299,8 +333,11 @@ class PersistenceLifecycleMixin:
             if large_backend is not None:
                 try:
                     image_width, image_height = large_backend.get_level_shape(0)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Failed reading large-image level 0 shape while saving: %s",
+                        exc,
+                    )
 
             other_data = dict(self.otherData or {})
             if hasattr(self, "_has_large_image_page_navigation") and bool(
@@ -353,8 +390,12 @@ class PersistenceLifecycleMixin:
             if callable(invalidate_zones):
                 try:
                     invalidate_zones(Path(filename).parent)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Failed invalidating zone overlay cache for %s: %s",
+                        filename,
+                        exc,
+                    )
             if has_zone_shapes:
                 self.zone_path = filename
 
@@ -367,9 +408,16 @@ class PersistenceLifecycleMixin:
             if len(items) > 0:
                 if len(items) != 1:
                     raise RuntimeError("There are duplicate files.")
-                items[0].setCheckState(Qt.Checked)
-                items[0].setData(Qt.UserRole, True)
-                items[0].setForeground(QtGui.QBrush())
+                file_list_widget = getattr(self, "fileListWidget", None)
+                if isinstance(file_list_widget, QtCore.QObject):
+                    with QtCore.QSignalBlocker(file_list_widget):
+                        items[0].setCheckState(Qt.Checked)
+                        items[0].setData(Qt.UserRole, True)
+                        items[0].setForeground(QtGui.QBrush())
+                else:
+                    items[0].setCheckState(Qt.Checked)
+                    items[0].setData(Qt.UserRole, True)
+                    items[0].setForeground(QtGui.QBrush())
             if (shapes or is_negative_frame) and self.video_file:
                 self.video_manager_widget.json_saved.emit(self.video_file, filename)
                 logger.debug(
@@ -381,8 +429,12 @@ class PersistenceLifecycleMixin:
                 if callable(set_neg_mark):
                     try:
                         set_neg_mark(int(frame_num), bool(is_negative_frame))
-                    except Exception:
-                        pass
+                    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                        logger.debug(
+                            "Failed updating negative frame slider mark for frame %s: %s",
+                            frame_num,
+                            exc,
+                        )
                 queue_widget = getattr(self, "frame_selection_queue_widget", None)
                 if queue_widget is not None:
                     try:
@@ -391,8 +443,12 @@ class PersistenceLifecycleMixin:
                             labeled=bool(shapes or is_negative_frame),
                             negative=bool(is_negative_frame),
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(
+                            "Failed marking frame %s labeled in selection queue: %s",
+                            frame_num,
+                            exc,
+                        )
             return True
         except (LabelFileError, OSError, ValueError) as e:
             self.errorMessage(
@@ -763,8 +819,12 @@ class PersistenceLifecycleMixin:
                     self.caption_widget.behavior_widget.set_current_frame(
                         self.frame_number
                     )
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    logger.debug(
+                        "Failed syncing behavior widget frame to %s: %s",
+                        self.frame_number,
+                        exc,
+                    )
         _filename = os.path.basename(self.filename) if self.filename else ""
         if self.video_loader:
             if self.frame_number is not None:
@@ -845,8 +905,11 @@ class PersistenceLifecycleMixin:
         else:
             try:
                 self.setWindowTitle(self.getTitle(clean=False))
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug(
+                    "Failed updating window title after toggling negative frame: %s",
+                    exc,
+                )
         try:
             msg = (
                 self.tr("Marked current frame as Negative (Background) Frame.")
@@ -854,8 +917,8 @@ class PersistenceLifecycleMixin:
                 else self.tr("Cleared Negative (Background) Frame marker.")
             )
             self.statusBar().showMessage(msg, 3500)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            logger.debug("Failed showing negative frame toggle status message: %s", exc)
         return target
 
     def deleteAllFuturePredictions(self):
@@ -1327,8 +1390,12 @@ class PersistenceLifecycleMixin:
                 )
                 if callable(refresh_missing):
                     refresh_missing(prediction_folder)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed refreshing missing-instance slider marks for %s: %s",
+                    prediction_folder,
+                    exc,
+                )
         return deleted_files, store_removed
 
     def promptDeletePredictionsOutsideRange(self, _value=False) -> bool:
@@ -1390,8 +1457,10 @@ class PersistenceLifecycleMixin:
                 % (deleted_files, store_removed, lo, hi),
                 5000,
             )
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            logger.debug(
+                "Failed showing prediction deletion summary in statusBar: %s", exc
+            )
         return bool(deleted_files or store_removed)
 
     @staticmethod
@@ -1614,6 +1683,7 @@ class PersistenceLifecycleMixin:
                         )
                 logger.info("Label file is removed: {}".format(label_file))
 
+            frame_num = None
             if getattr(self, "video_file", None) and getattr(
                 self, "video_results_folder", None
             ):
@@ -1646,32 +1716,63 @@ class PersistenceLifecycleMixin:
                     if callable(set_neg_mark):
                         try:
                             set_neg_mark(int(frame_num), False)
-                        except Exception:
-                            pass
+                        except (
+                            AttributeError,
+                            RuntimeError,
+                            TypeError,
+                            ValueError,
+                        ) as exc:
+                            logger.debug(
+                                "Failed clearing negative frame slider mark for frame %s: %s",
+                                frame_num,
+                                exc,
+                            )
                     if getattr(self, "seekbar", None) is not None and hasattr(
                         self.seekbar, "removeMark"
                     ):
                         for mtype in ("manual_seed", "negative_frame"):
                             try:
                                 self.seekbar.removeMark(int(frame_num), mtype)
-                            except Exception:
-                                pass
+                            except (
+                                AttributeError,
+                                RuntimeError,
+                                TypeError,
+                                ValueError,
+                            ) as exc:
+                                logger.debug(
+                                    "Failed removing seekbar mark %r for frame %s: %s",
+                                    mtype,
+                                    frame_num,
+                                    exc,
+                                )
                     queue_widget = getattr(self, "frame_selection_queue_widget", None)
                     if queue_widget is not None:
                         try:
                             queue_widget.mark_frame_labeled(
                                 int(frame_num), labeled=False, negative=False
                             )
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug(
+                                "Failed clearing labeled mark for frame %s in selection queue: %s",
+                                frame_num,
+                                exc,
+                            )
                 item = (
                     self.fileListWidget.currentItem()
                     if getattr(self, "fileListWidget", None) is not None
                     else None
                 )
                 if item:
-                    item.setData(Qt.UserRole, False)
-                    item.setForeground(QtGui.QBrush(QtGui.QColor(160, 160, 160)))
+                    file_list_widget = getattr(self, "fileListWidget", None)
+                    if isinstance(file_list_widget, QtCore.QObject):
+                        with QtCore.QSignalBlocker(file_list_widget):
+                            item.setData(Qt.UserRole, False)
+                            item.setForeground(
+                                QtGui.QBrush(QtGui.QColor(160, 160, 160))
+                            )
+                    else:
+                        item.setData(Qt.UserRole, False)
+                        item.setForeground(QtGui.QBrush(QtGui.QColor(160, 160, 160)))
 
                 self.resetState()
 
@@ -1719,8 +1820,8 @@ class PersistenceLifecycleMixin:
         self._config["auto_save"] = bool(enabled)
         try:
             self.settings.setValue("app/auto_save", bool(enabled))
-        except Exception:
-            pass
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug("Failed persisting app/auto_save setting: %s", exc)
         if bool(enabled):
             self._schedule_auto_save()
             self.statusBar().showMessage("Auto Save enabled", 2500)

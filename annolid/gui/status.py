@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 
 def post_window_status(target, message: str, timeout: int = 4000) -> None:
     """Post a status message across the supported Annolid window APIs."""
@@ -21,5 +25,5 @@ def post_window_status(target, message: str, timeout: int = 4000) -> None:
             bar = status_bar()
             if bar is not None:
                 bar.showMessage(str(message), int(timeout))
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            logger.debug("Unable to display status bar message", exc_info=True)

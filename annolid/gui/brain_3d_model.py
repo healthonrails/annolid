@@ -27,7 +27,7 @@ def _as_point2_list(points: Sequence[Any] | None) -> list[Point2]:
             qpoint = QtCore.QPointF(point)
             result.append((float(qpoint.x()), float(qpoint.y())))
             continue
-        except Exception:
+        except (AttributeError, RuntimeError, TypeError, ValueError):
             pass
         try:
             result.append((float(point[0]), float(point[1])))

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import csv
+import logging
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 
 ID_COLUMN_CANDIDATES = (
@@ -97,8 +100,11 @@ def label_color_table() -> np.ndarray:
         cmap = np.asarray(imgviz.label_colormap(), dtype=np.uint8)
         if cmap.ndim == 2 and cmap.shape[1] >= 3:
             return cmap[:, :3]
-    except Exception:
-        pass
+    except (AttributeError, ImportError, RuntimeError, TypeError, ValueError):
+        logger.debug(
+            "imgviz label_colormap unavailable; using deterministic fallback palette",
+            exc_info=True,
+        )
     indices = np.arange(256, dtype=np.uint32)
     r = ((indices * 37) % 255).astype(np.uint8)
     g = ((indices * 67) % 255).astype(np.uint8)

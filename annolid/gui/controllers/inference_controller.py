@@ -7,6 +7,7 @@ Handles UI interactions and coordinates AI inference operations.
 from __future__ import annotations
 
 import logging
+import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -58,8 +59,12 @@ class InferenceController(QtCore.QObject):
     def __del__(self) -> None:
         try:
             self.shutdown(timeout_ms=2000)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError):
+            if not sys.is_finalizing():
+                logger.debug(
+                    "Ignored error during InferenceController.__del__ shutdown",
+                    exc_info=True,
+                )
 
     def _is_worker_running(self) -> bool:
         return self._inference_thread is not None and self._inference_thread.isRunning()

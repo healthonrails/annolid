@@ -20,7 +20,7 @@ class NavigationWorkflowMixin:
             try:
                 if int(val_fn()) == target:
                     return
-            except Exception:
+            except (AttributeError, RuntimeError, TypeError, ValueError):
                 pass
         try:
             with QtCore.QSignalBlocker(seekbar):
@@ -98,7 +98,7 @@ class NavigationWorkflowMixin:
                 tip = queue_widget.tooltip_for_frame(int(val))
                 if tip:
                     return tip
-            except Exception:
+            except (AttributeError, RuntimeError, TypeError, ValueError):
                 pass
         return ""
 
@@ -186,8 +186,11 @@ class NavigationWorkflowMixin:
                             self.handle_uniq_label_list_selection_change
                         )
                         self._uniq_label_selection_connected = True
-                    except Exception:
-                        pass
+                    except (AttributeError, RuntimeError, TypeError) as exc:
+                        logger.debug(
+                            "Failed connecting uniqLabelList selection handler: %s",
+                            exc,
+                        )
 
             else:
                 visible_files = self._checked_file_paths()
@@ -310,14 +313,18 @@ class NavigationWorkflowMixin:
             labeled.update(
                 discover_labeled_frame_indices(folder_path, include_negative=True)
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Failed discovering labeled frame indices in %s: %s", folder_path, exc
+            )
         discover_seeds = getattr(self, "_discover_manual_seed_frames", None)
         if callable(discover_seeds):
             try:
                 labeled.update(int(f) for f in discover_seeds(folder_path))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed discovering manual seed frames in %s: %s", folder_path, exc
+                )
         num_frames = getattr(self, "num_frames", None)
         if num_frames is not None and int(num_frames) > 0:
             labeled = {f for f in labeled if 0 <= f < int(num_frames)}
@@ -338,8 +345,10 @@ class NavigationWorkflowMixin:
                     self.statusBar().showMessage(
                         self.tr("No labeled frames found in this video."), 3000
                     )
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug(
+                        "Failed showing empty labeled-frames status message: %s", exc
+                    )
                 return False
             cur = int(getattr(self, "frame_number", 0) or 0)
             if direction > 0:
@@ -351,8 +360,10 @@ class NavigationWorkflowMixin:
                             % labeled[-1],
                             2500,
                         )
-                    except Exception:
-                        pass
+                    except (AttributeError, RuntimeError) as exc:
+                        logger.debug(
+                            "Failed showing last-labeled-frame status message: %s", exc
+                        )
                     return False
                 target = labeled[pos]
             else:
@@ -364,8 +375,11 @@ class NavigationWorkflowMixin:
                             % labeled[0],
                             2500,
                         )
-                    except Exception:
-                        pass
+                    except (AttributeError, RuntimeError) as exc:
+                        logger.debug(
+                            "Failed showing first-labeled-frame status message: %s",
+                            exc,
+                        )
                     return False
                 target = labeled[pos]
             self.set_frame_number(int(target))
@@ -378,8 +392,10 @@ class NavigationWorkflowMixin:
                     % (target, idx_1, len(labeled)),
                     2500,
                 )
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, ValueError) as exc:
+                logger.debug(
+                    "Failed showing jumped-labeled-frame status message: %s", exc
+                )
             return True
 
         # Image-folder mode: scan sibling LabelMe JSONs.
@@ -418,8 +434,10 @@ class NavigationWorkflowMixin:
             self.statusBar().showMessage(
                 self.tr("No %s labeled image found.") % edge, 2500
             )
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug(
+                "Failed showing labeled-image boundary status message: %s", exc
+            )
         return False
 
     def jumpToNextLabeledFrame(self, _value=False) -> bool:

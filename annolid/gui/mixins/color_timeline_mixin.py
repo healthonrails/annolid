@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from typing import List, Optional, Tuple
 
 import imgviz
 from qtpy import QtGui
 
 from annolid.core.behavior.catalog import behavior_catalog_entries
+
+logger = logging.getLogger(__name__)
 
 try:
     LABEL_COLORMAP = imgviz.label_colormap(value=200)
@@ -95,8 +98,8 @@ class ColorTimelineMixin:
         try:
             settings.setValue(self.LABEL_COLOR_OVERRIDES_KEY, json.dumps(payload))
             settings.sync()
-        except Exception:
-            pass
+        except (RuntimeError, OSError, TypeError, ValueError, AttributeError):
+            logger.debug("Failed persisting label color overrides", exc_info=True)
 
     def _set_label_color_override(self, label: str, color) -> bool:
         label = str(label or "").strip()
@@ -191,26 +194,36 @@ class ColorTimelineMixin:
                     for item in entries
                     if str(item.get("name") or "").strip()
                 )
-            except Exception:
-                pass
+            except (TypeError, ValueError, KeyError, AttributeError):
+                logger.debug(
+                    "Failed reading behavior catalog entries from project_schema",
+                    exc_info=True,
+                )
         try:
             behaviors.update(getattr(self, "pinned_flags", {}).keys())
-        except Exception:
-            pass
+        except (TypeError, AttributeError):
+            logger.debug(
+                "Failed reading pinned_flags keys for timeline catalog", exc_info=True
+            )
         try:
             if getattr(self, "flag_widget", None) is not None:
                 if hasattr(self.flag_widget, "behavior_names"):
                     behaviors.update(self.flag_widget.behavior_names())
                 else:
                     behaviors.update(self.flag_widget._get_existing_flag_names().keys())
-        except Exception:
-            pass
-        try:
-            behaviors.update(
-                getattr(self, "behavior_controller", None).behavior_names or set()
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed reading behavior names from flag_widget", exc_info=True
             )
-        except Exception:
-            pass
+        behavior_controller = getattr(self, "behavior_controller", None)
+        if behavior_controller is not None:
+            try:
+                behaviors.update(behavior_controller.behavior_names or set())
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed reading behavior_names from behavior_controller",
+                    exc_info=True,
+                )
         return sorted({b for b in behaviors if b})
 
     def _timeline_add_behavior(self, name: str) -> None:
@@ -221,8 +234,19 @@ class ColorTimelineMixin:
         if callable(creator):
             try:
                 creator(code=name, name=name, save=True)
-            except Exception:
-                pass
+            except (
+                RuntimeError,
+                OSError,
+                ValueError,
+                TypeError,
+                KeyError,
+                AttributeError,
+            ):
+                logger.debug(
+                    "Failed adding behavior %r to behavior catalog",
+                    name,
+                    exc_info=True,
+                )
         current_flags = dict(getattr(self, "pinned_flags", {}) or {})
         if name not in current_flags:
             current_flags[name] = False
@@ -231,14 +255,20 @@ class ColorTimelineMixin:
         except Exception:
             try:
                 self.pinned_flags = current_flags
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed setting pinned_flags fallback for behavior %r",
+                    name,
+                    exc_info=True,
+                )
         timeline_panel = getattr(self, "timeline_panel", None)
         if timeline_panel is not None:
             try:
                 timeline_panel.refresh_behavior_catalog()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed refreshing timeline_panel behavior catalog", exc_info=True
+                )
 
     def _update_shape_color(self, shape):
         r, g, b = self._get_rgb_by_label(shape.label)

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, Dict, List, Optional
 
 from qtpy import QtWidgets
 
 from annolid.gui.widgets.canvas_overlays import BehaviorOverlayItem
 from annolid.gui.widgets.flags import FlagTableWidget
+
+logger = logging.getLogger(__name__)
 
 
 class FlagsOverlayMixin:
@@ -138,8 +141,11 @@ class FlagsOverlayMixin:
                     cleaned = str(name or "").strip()
                     if cleaned:
                         subjects.add(cleaned)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed to query distinct behavior subjects for overlay display",
+                    exc_info=True,
+                )
         return len(subjects) > 1
 
     def _active_frame_label_file_flags(self, managed_behaviors: set[str]) -> set[str]:
@@ -166,14 +172,20 @@ class FlagsOverlayMixin:
             return
         try:
             self._refresh_behavior_overlay()
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError, AttributeError):
+            logger.debug(
+                "Failed to refresh behavior overlay on controller change",
+                exc_info=True,
+            )
         refresh_badges = getattr(self, "_refresh_ethogram_active_badges", None)
         if callable(refresh_badges):
             try:
                 refresh_badges()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed to refresh ethogram active badges on controller change",
+                    exc_info=True,
+                )
 
     def _refresh_behavior_overlay(self, frame_number: Optional[int] = None) -> None:
         """Synchronize canvas label badges and flag widget with timeline behaviors."""

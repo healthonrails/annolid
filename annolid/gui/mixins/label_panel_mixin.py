@@ -15,6 +15,7 @@ from annolid.gui.polygon_tools import is_collapsed_polygon
 from annolid.gui.polygon_tools import restore_polygon_shape
 from annolid.gui.shape import Shape
 from annolid.gui.window_base import AnnolidLabelListItem
+from annolid.utils.logger import logger
 
 
 class LabelPanelMixin:
@@ -25,29 +26,33 @@ class LabelPanelMixin:
         if canvas is not None:
             try:
                 canvas.update()
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed updating canvas during shape view refresh: %s", exc
+                )
 
         large_view = getattr(self, "large_image_view", None)
         if large_view is not None:
             try:
                 if hasattr(large_view, "_refresh_overlay_geometry"):
                     large_view._refresh_overlay_geometry()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed refreshing tiled overlay geometry: %s", exc)
             try:
                 if hasattr(large_view, "update"):
                     large_view.update()
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug("Failed updating tiled view during shape refresh: %s", exc)
             try:
                 selected_pair_id = getattr(
                     self, "_selected_overlay_landmark_pair_id", None
                 )
                 if hasattr(large_view, "set_selected_landmark_pair"):
                     large_view.set_selected_landmark_pair(selected_pair_id)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed syncing selected landmark pair to tiled view: %s", exc
+                )
 
     def _refresh_label_colors_for_label(self, label: str) -> None:
         label = str(label or "").strip()
@@ -66,8 +71,10 @@ class LabelPanelMixin:
         if timeline_panel is not None:
             try:
                 timeline_panel.update()
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed updating timeline panel for label color change: %s", exc
+                )
 
     def _choose_label_color(self, label: str) -> None:
         label = str(label or "").strip()
@@ -88,8 +95,10 @@ class LabelPanelMixin:
                 self.statusBar().showMessage(
                     self.tr("Updated color for label '%s'.") % label, 3000
                 )
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed showing label color update status message: %s", exc
+                )
 
     def _reset_label_color(self, label: str) -> None:
         label = str(label or "").strip()
@@ -104,8 +113,8 @@ class LabelPanelMixin:
                 else self.tr("Label '%s' already uses its default color.") % label
             )
             self.statusBar().showMessage(message, 3000)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Failed showing label color reset status message: %s", exc)
 
     def _label_list_item_for_shape(self, shape):
         if shape is None:
@@ -212,18 +221,39 @@ class LabelPanelMixin:
         finally:
             self.uniqLabelList.blockSignals(False)
 
+    def _cancel_pending_shape_visibility_apply(self) -> None:
+        """Stop any queued deferred shape visibility timer and drop stale updates."""
+        timer = getattr(self, "_shape_visibility_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug("Failed stopping shape visibility timer: %s", exc)
+        self._shape_visibility_apply_pending = False
+        self._pending_shape_visibility = {}
+
     def _schedule_shape_visibility_apply(self) -> None:
-        """Coalesce repeated shape visibility changes into one deferred apply."""
+        """Coalesce repeated shape visibility changes into one cancellable deferred apply."""
         if getattr(self, "_shape_visibility_apply_pending", False):
             return
         self._shape_visibility_apply_pending = True
-        QtCore.QTimer.singleShot(0, self._apply_pending_shape_visibility_changes)
+        timer = getattr(self, "_shape_visibility_timer", None)
+        if timer is None:
+            parent = self if isinstance(self, QtCore.QObject) else None
+            timer = QtCore.QTimer(parent)
+            timer.setSingleShot(True)
+            timer.setInterval(0)
+            timer.timeout.connect(self._apply_pending_shape_visibility_changes)
+            self._shape_visibility_timer = timer
+        timer.start(0)
 
     def _apply_pending_shape_visibility_changes(self) -> None:
         """Apply queued visibility changes after the current event loop turn."""
         self._shape_visibility_apply_pending = False
         pending = getattr(self, "_pending_shape_visibility", None) or {}
         self._pending_shape_visibility = {}
+        if not pending:
+            return
         self._shape_visibility_apply_in_progress = True
 
         canvas = getattr(self, "canvas", None)
@@ -249,8 +279,8 @@ class LabelPanelMixin:
 
                 try:
                     shape.visible = visible_flag
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug("Failed setting shape.visible in batch apply: %s", exc)
 
                 # Clear selection before hiding to avoid stale selected handles/items.
                 if not visible_flag and canvas is not None:
@@ -273,20 +303,22 @@ class LabelPanelMixin:
                                         canvas_shape.selected = (
                                             id(canvas_shape) in selected_ids
                                         )
-                                    except Exception:
+                                    except (AttributeError, RuntimeError):
                                         continue
                                 if hasattr(canvas, "update"):
                                     canvas.update()
                             else:
                                 canvas.selectShapes(selected)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(
+                            "Failed clearing canvas selection for hidden shape: %s", exc
+                        )
 
                 try:
                     if canvas is not None and hasattr(canvas, "setShapeVisible"):
                         canvas.setShapeVisible(shape, visible_flag)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Failed syncing shape visibility to canvas: %s", exc)
 
                 try:
                     if large_view is not None and hasattr(
@@ -303,8 +335,10 @@ class LabelPanelMixin:
                             == "tiled"
                         ):
                             tiled_hide_applied = True
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Failed syncing shape visibility to tiled view: %s", exc
+                    )
 
                 # Keep label-list checkbox/data consistent with the final applied state.
                 try:
@@ -320,8 +354,10 @@ class LabelPanelMixin:
                                 Qt.Checked if visible_flag else Qt.Unchecked
                             )
                             item.setData(role, visible_flag)
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError, TypeError) as exc:
+                    logger.debug(
+                        "Failed syncing label-list checkbox visibility state: %s", exc
+                    )
         finally:
             self._shape_visibility_apply_in_progress = False
 
@@ -329,24 +365,26 @@ class LabelPanelMixin:
             try:
                 if canvas is not None and hasattr(canvas, "update"):
                     canvas.update()
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug("Failed updating canvas after tiled hide: %s", exc)
             try:
                 if large_view is not None and hasattr(large_view, "update"):
                     large_view.update()
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug("Failed updating tiled view after tiled hide: %s", exc)
         else:
             try:
                 self._refresh_shape_views()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed refreshing shape views after visibility toggle: %s", exc
+                )
 
         try:
             if hasattr(self, "_update_polygon_tool_action_state"):
                 self._update_polygon_tool_action_state()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed updating polygon tool action state: %s", exc)
 
         # Refresh the overlay dock in the same apply pass so tests and UI state
         # stay consistent after a single event-loop flush. The visibility change
@@ -355,13 +393,15 @@ class LabelPanelMixin:
         try:
             if hasattr(self, "_refreshVectorOverlayDock"):
                 self._refreshVectorOverlayDock()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Failed refreshing vector overlay dock after visibility toggle: %s", exc
+            )
 
         try:
             self.setDirty()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed marking window dirty after visibility toggle: %s", exc)
 
     def _setup_label_list_connections(self) -> None:
         if getattr(self, "_label_list_connections_setup", False):
@@ -401,8 +441,10 @@ class LabelPanelMixin:
             )
             try:
                 self.labelList.itemSelectionChanged.disconnect()
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug(
+                    "labelList.itemSelectionChanged had no prior connection: %s", exc
+                )
         self.labelList.itemSelectionChanged.connect(on_selection_changed)
 
         with warnings.catch_warnings():
@@ -413,8 +455,10 @@ class LabelPanelMixin:
             )
             try:
                 self.labelList.itemDoubleClicked.disconnect()
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug(
+                    "labelList.itemDoubleClicked had no prior connection: %s", exc
+                )
         self.labelList.itemDoubleClicked.connect(self.editLabel)
 
         def on_shape_visibility_changed(shape: Shape, visible: bool) -> None:
@@ -433,8 +477,8 @@ class LabelPanelMixin:
             if visible_flag and is_collapsed_polygon(shape):
                 try:
                     restore_polygon_shape(shape)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Failed restoring collapsed polygon on show: %s", exc)
 
             if not hasattr(self, "_pending_shape_visibility"):
                 self._pending_shape_visibility = {}
@@ -468,8 +512,8 @@ class LabelPanelMixin:
                 self._noSelectionSlot = False
             try:
                 callback()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed running label-list action callback: %s", exc)
 
         def on_shape_delete_requested(shape: Shape) -> None:
             if shape is not None:
@@ -536,15 +580,19 @@ class LabelPanelMixin:
                 if sig is not None:
                     try:
                         sig.disconnect()
-                    except Exception:
-                        pass
+                    except (AttributeError, RuntimeError, TypeError) as exc:
+                        logger.debug(
+                            "labelList.%s disconnect skipped: %s", sig_name, exc
+                        )
             for sig_name in ("labelColorChangeRequested", "labelColorResetRequested"):
                 sig = getattr(self.uniqLabelList, sig_name, None)
                 if sig is not None:
                     try:
                         sig.disconnect()
-                    except Exception:
-                        pass
+                    except (AttributeError, RuntimeError, TypeError) as exc:
+                        logger.debug(
+                            "uniqLabelList.%s disconnect skipped: %s", sig_name, exc
+                        )
 
         signal_bindings = (
             (self.labelList, "shapeVisibilityChanged", on_shape_visibility_changed),
@@ -580,8 +628,8 @@ class LabelPanelMixin:
             if sig is not None:
                 try:
                     sig.connect(handler)
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError, TypeError) as exc:
+                    logger.debug("Failed connecting %s signal: %s", sig_name, exc)
 
         if not getattr(self, "_label_list_shortcuts_setup", False):
             self._label_list_shortcuts_setup = True
@@ -664,8 +712,10 @@ class LabelPanelMixin:
         try:
             if hasattr(self, "_update_file_selection_counter"):
                 self._update_file_selection_counter()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Failed updating file selection counter after refresh: %s", exc
+            )
 
     def _nearest_checked_file_path(self, row: int) -> str | None:
         count = self.fileListWidget.count()
@@ -686,8 +736,10 @@ class LabelPanelMixin:
         try:
             if hasattr(self, "_update_file_selection_counter"):
                 self._update_file_selection_counter()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Failed updating file selection counter on current item change: %s", exc
+            )
         if current is None:
             return
         if self.video_loader is not None:
@@ -759,7 +811,13 @@ class LabelPanelMixin:
             item.checkState() != Qt.Unchecked
             and self.fileListWidget.currentItem() is item
         ):
+            active_filename = str(getattr(self, "filename", "") or "")
+            active_image_path = str(getattr(self, "imagePath", "") or "")
+            if path and (active_filename == path or active_image_path == path):
+                return
             if not self.mayContinue():
+                with QtCore.QSignalBlocker(self.fileListWidget):
+                    item.setCheckState(Qt.Unchecked)
                 return
             if self._try_open_pdf_from_file_list_path(path):
                 return
@@ -817,8 +875,10 @@ class LabelPanelMixin:
                 )
                 label_list_item.setCheckState(Qt.Checked if visible else Qt.Unchecked)
                 label_list_item.setData(role, bool(visible))
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            logger.debug(
+                "Failed initializing label list item visibility state: %s", exc
+            )
 
         self.labelList.addItem(label_list_item)
         self.labelDialog.addLabelHistory(str(shape.label))
@@ -949,8 +1009,8 @@ class LabelPanelMixin:
                     ),
                     3000,
                 )
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug("Failed showing locked shape edit status message: %s", exc)
             return
 
         raw_flags = dict(shape.flags or {})

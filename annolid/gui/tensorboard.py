@@ -240,17 +240,38 @@ def _terminate_process(proc: subprocess.Popen, *, grace_s: float = 1.5) -> None:
         return
     try:
         proc.terminate()
-    except Exception:
-        pass
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        RuntimeError,
+        ValueError,
+        AttributeError,
+    ):
+        logger.debug("Failed terminating TensorBoard process", exc_info=True)
     try:
         proc.wait(timeout=max(0.1, float(grace_s)))
         return
-    except Exception:
-        pass
+    except (
+        subprocess.TimeoutExpired,
+        subprocess.SubprocessError,
+        OSError,
+        RuntimeError,
+        ValueError,
+    ):
+        logger.debug(
+            "Timed out or failed waiting for TensorBoard process termination",
+            exc_info=True,
+        )
     try:
         proc.kill()
-    except Exception:
-        pass
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        RuntimeError,
+        ValueError,
+        AttributeError,
+    ):
+        logger.debug("Failed killing TensorBoard process", exc_info=True)
     with contextlib.suppress(Exception):
         proc.wait(timeout=1.0)
 
@@ -286,8 +307,8 @@ def _start_output_drain(proc: subprocess.Popen) -> Deque[str]:
                 line = str(raw).rstrip()
                 if line:
                     tail.append(line)
-        except Exception:
-            pass
+        except (OSError, ValueError, AttributeError):
+            logger.debug("Stopped draining TensorBoard output stream", exc_info=True)
         finally:
             with contextlib.suppress(Exception):
                 stream.close()
@@ -506,11 +527,19 @@ def start_tensorboard(
     """Backward-compatible wrapper: starts TensorBoard and returns the process."""
     preferred_port = 6006
     try:
+        if not isinstance(tensorboard_url, (str, QtCore.QUrl)):
+            raise TypeError(
+                f"Expected str or QUrl for tensorboard_url, got {type(tensorboard_url).__name__}"
+            )
         parsed = QtCore.QUrl(tensorboard_url)
         if parsed.port() != -1:
             preferred_port = int(parsed.port())
-    except Exception:
-        pass
+    except (TypeError, ValueError, RuntimeError, AttributeError):
+        logger.debug(
+            "Failed parsing TensorBoard URL port from %r",
+            tensorboard_url,
+            exc_info=True,
+        )
     process, _url = ensure_tensorboard(
         log_dir=log_dir,
         preferred_port=int(preferred_port),

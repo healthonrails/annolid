@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 
 from qtpy.QtCore import Qt
 from qtpy import QtWidgets
 
 from annolid.gui.features.container import GuiFeatureDeps
 from annolid.gui.widgets.embedding_search_widget import EmbeddingSearchWidget
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -61,8 +64,11 @@ def setup_search_feature(deps: GuiFeatureDeps) -> SearchFeatureState:
         window.tabifyDockWidget(window.video_dock, window.embedding_search_dock)
         window.video_dock.show()
         window.video_dock.raise_()
-    except Exception:
-        pass
+    except (AttributeError, RuntimeError, TypeError):
+        logger.debug(
+            "Unable to tabify Embedding Search dock with video dock",
+            exc_info=True,
+        )
     return SearchFeatureState(
         embedding_search_widget=window.embedding_search_widget,
         embedding_search_dock=window.embedding_search_dock,

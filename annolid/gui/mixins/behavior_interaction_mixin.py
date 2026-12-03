@@ -517,20 +517,29 @@ class BehaviorInteractionMixin:
             self.embedding_search_widget.set_video_path(
                 Path(self.video_file) if getattr(self, "video_file", None) else None
             )
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError, OSError, AttributeError):
+            logger.debug(
+                "Failed syncing embedding search widget video path",
+                exc_info=True,
+            )
         try:
             self.embedding_search_widget.set_annotation_dir(
                 Path(self.annotation_dir)
                 if getattr(self, "annotation_dir", None)
                 else None
             )
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError, OSError, AttributeError):
+            logger.debug(
+                "Failed syncing embedding search widget annotation directory",
+                exc_info=True,
+            )
         try:
             self.embedding_search_widget.set_query_frame_index(int(self.frame_number))
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError, AttributeError):
+            logger.debug(
+                "Failed syncing embedding search widget query frame index",
+                exc_info=True,
+            )
 
     def _mark_similar_frames_from_search(self, frames: list[int]) -> None:
         if not frames:
@@ -545,8 +554,11 @@ class BehaviorInteractionMixin:
         try:
             if self.seekbar is not None:
                 self.seekbar._update_visual_positions()
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed refreshing seekbar visual positions after marking similar frames",
+                exc_info=True,
+            )
 
     def _clear_similar_frame_marks(self) -> None:
         try:
@@ -556,8 +568,11 @@ class BehaviorInteractionMixin:
         try:
             if self.seekbar is not None:
                 self.seekbar._update_visual_positions()
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed refreshing seekbar visual positions after clearing similar frame marks",
+                exc_info=True,
+            )
 
     @staticmethod
     def _scan_embedding_image_files(folder: Path) -> list[Path]:

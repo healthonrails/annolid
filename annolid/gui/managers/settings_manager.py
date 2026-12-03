@@ -227,8 +227,12 @@ class SettingsManager:
         if ok and sync:
             try:
                 self._qt_settings.sync()
-            except Exception:
-                pass
+            except (AttributeError, OSError, RuntimeError, TypeError):
+                logger.debug(
+                    "Failed to sync QSettings after updating JSON dict '%s'",
+                    key,
+                    exc_info=True,
+                )
         return ok
 
     def has_setting(self, key: str) -> bool:

@@ -271,8 +271,11 @@ class ViewerToolsMixin:
                 and self.video_file
             ):
                 source_path = str(self.video_file)
-        except Exception:
-            pass
+        except (ImportError, OSError, AttributeError, TypeError):
+            logger.debug(
+                "Failed checking whether active video_loader is a TiffStackVideo",
+                exc_info=True,
+            )
 
         if source_path and supports_threejs_canvas(source_path):
             return source_path
@@ -711,8 +714,10 @@ class ViewerToolsMixin:
             timeout_timer.stop()
             try:
                 progress.close()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed closing FlyBody live rollout progress dialog", exc_info=True
+                )
             self._flybody_live_process = None
             self._flybody_live_progress = None
             self._flybody_live_timeout_timer = None
@@ -734,8 +739,10 @@ class ViewerToolsMixin:
                     base_dir,
                 )
                 manager.show_simulation_in_viewer(fallback_path)
-            except Exception:
-                pass
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed loading bundled FlyBody fallback simulation", exc_info=True
+                )
 
         def _on_timeout() -> None:
             if process.state() != QtCore.QProcess.NotRunning:
@@ -804,8 +811,10 @@ class ViewerToolsMixin:
         if progress is not None:
             try:
                 progress.close()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed closing FlyBody progress dialog on stop", exc_info=True
+                )
         self._flybody_live_process = None
         self._flybody_live_progress = None
         self._flybody_live_timeout_timer = None
@@ -881,19 +890,18 @@ class ViewerToolsMixin:
             )
             return str(dest)
 
-        thread = QtCore.QThread(self)
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         worker = FlexibleWorker(_task)
-        worker.moveToThread(thread)
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
 
         def _finish(result) -> None:
             try:
                 progress.close()
-            except Exception:
-                pass
-            thread.quit()
-            thread.wait(2000)
-            worker.deleteLater()
-            thread.deleteLater()
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed closing FlyBody install progress dialog", exc_info=True
+                )
             if isinstance(result, Exception):
                 QtWidgets.QMessageBox.warning(
                     self,
@@ -910,8 +918,9 @@ class ViewerToolsMixin:
                 ).replace("%1", str(result)),
             )
 
+        bridge.connect(worker.finished_signal, _finish, arity=1)
+        worker.finished_signal.connect(thread.quit, QtCore.Qt.DirectConnection)
         thread.started.connect(worker.run)
-        worker.finished_signal.connect(_finish)
         progress.show()
         thread.start()
 
@@ -1129,19 +1138,18 @@ class ViewerToolsMixin:
         def _task() -> str:
             return str(run_simulation_workflow(request))
 
-        thread = QtCore.QThread(self)
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         worker = FlexibleWorker(_task)
-        worker.moveToThread(thread)
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
 
         def _finish(result) -> None:
             try:
                 progress.close()
-            except Exception:
-                pass
-            thread.quit()
-            thread.wait(2000)
-            worker.deleteLater()
-            thread.deleteLater()
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed closing simulation workflow progress dialog", exc_info=True
+                )
             if isinstance(result, Exception):
                 QtWidgets.QMessageBox.warning(
                     self,
@@ -1155,8 +1163,9 @@ class ViewerToolsMixin:
                     3000,
                 )
 
+        bridge.connect(worker.finished_signal, _finish, arity=1)
+        worker.finished_signal.connect(thread.quit, QtCore.Qt.DirectConnection)
         thread.started.connect(worker.run)
-        worker.finished_signal.connect(_finish)
         progress.show()
         thread.start()
 

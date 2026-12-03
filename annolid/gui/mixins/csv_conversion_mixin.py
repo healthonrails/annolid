@@ -95,8 +95,11 @@ class CsvConversionMixin:
             try:
                 if hasattr(self, "_hide_progress_bar"):
                     self._hide_progress_bar()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError, TypeError):
+                logger.debug(
+                    "Failed to hide progress bar after CSV conversion start error",
+                    exc_info=True,
+                )
             self.csv_worker = None
             self.csv_thread = None
             self._last_tracking_csv_path = None
@@ -117,8 +120,11 @@ class CsvConversionMixin:
         try:
             if hasattr(self, "_hide_progress_bar"):
                 self._hide_progress_bar()
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError, TypeError):
+            logger.debug(
+                "Failed to hide progress bar when CSV conversion finished",
+                exc_info=True,
+            )
         self._progress_bar_owner = None
 
         if result == "Stopped":
@@ -182,8 +188,11 @@ class CsvConversionMixin:
             ):
                 if self.csv_thread.isRunning():
                     return
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError, TypeError):
+            logger.debug(
+                "CSV conversion thread already deleted during cleanup check",
+                exc_info=True,
+            )
         self.csv_thread = None
         self.csv_worker = None
 

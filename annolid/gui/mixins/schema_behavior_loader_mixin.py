@@ -56,8 +56,8 @@ class SchemaBehaviorLoaderMixin:
             canvas = getattr(self, "canvas", None)
             if canvas is not None and hasattr(canvas, "setPoseSchema"):
                 canvas.setPoseSchema(self._pose_schema)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            logger.debug("Failed to apply pose schema to canvas", exc_info=True)
         try:
             widget = getattr(self, "keypoint_sequence_widget", None)
             if widget is not None:
@@ -70,8 +70,11 @@ class SchemaBehaviorLoaderMixin:
                         and bool(getattr(schema, "keypoints", None))
                     ),
                 )
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            logger.debug(
+                "Failed to apply pose schema to keypoint sequence widget",
+                exc_info=True,
+            )
 
     def _auto_load_pose_schema_from_dir(
         self,
@@ -261,11 +264,20 @@ class SchemaBehaviorLoaderMixin:
 
     def _load_deeplabcut_table(self, behavior_csv_file: str) -> bool:
         """Load DeepLabCut / Lightning Pose tracking results (3- or 4-level CSV or H5)."""
-        import pandas as pd
-
-        from annolid.annotation.pose_interop.deeplabcut import parse_dlc_table
+        try:
+            import pandas as pd
+        except ImportError:
+            logger.warning(
+                "Skipping %s: 'pandas' is required for DeepLabCut multi-index "
+                "DataFrame loading.",
+                Path(behavior_csv_file).name,
+            )
+            self._clear_deeplabcut_table()
+            return False
 
         try:
+            from annolid.annotation.pose_interop.deeplabcut import parse_dlc_table
+
             table = parse_dlc_table(behavior_csv_file, for_training=False)
         except Exception as exc:
             logger.debug(
