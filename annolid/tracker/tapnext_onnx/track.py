@@ -569,11 +569,30 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
         visibility_by_frame: list[np.ndarray] = []
         video_source: list[np.ndarray] = []
         chunk_size = max(1, int(self._temporal_window))
+        torch_mod = _try_import_torch()
+        original_seed_queries = _as_numpy(self.queries, dtype=np.float32).copy()
+        if torch_mod is not None:
+            current_queries: Any = torch_mod.as_tensor(
+                original_seed_queries, dtype=torch_mod.float32, device=self.device
+            )
+        else:
+            current_queries = original_seed_queries.copy()
 
-        for chunk_start in range(int(start_frame), actual_end + 1, chunk_size):
+        query_times = original_seed_queries[:, 0]
+        finite_query_times = query_times[np.isfinite(query_times)]
+        seed_frame = (
+            int(np.min(finite_query_times))
+            if finite_query_times.size
+            else int(start_frame)
+        )
+        chunk_start_iter = min(int(start_frame), max(0, seed_frame))
+        saved_until: int | None = None
+
+        while chunk_start_iter <= actual_end:
             if self._should_stop():
                 self._stop_triggered = True
                 break
+            chunk_start = int(chunk_start_iter)
             chunk_end = min(chunk_start + chunk_size - 1, actual_end)
             frames: list[np.ndarray] = []
             for frame_number in range(chunk_start, chunk_end + 1):
@@ -587,26 +606,68 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
             if not frames:
                 break
 
+            anchor_overlap = saved_until is not None and chunk_start == int(saved_until)
             try:
                 tracks, visibility = self._run_query_batches(
                     session,
                     frames,
-                    queries=self.queries,
+                    queries=current_queries,
                     chunk_start_frame=chunk_start,
                 )
             except InferenceCancelledError:
                 self._stop_triggered = True
                 break
-            tracks_by_frame.extend(tracks)
-            visibility_by_frame.extend(visibility)
-            video_source.extend(frames)
+
+            for local_idx in range(len(frames)):
+                if chunk_start + local_idx < int(start_frame):
+                    continue
+                if anchor_overlap and local_idx == 0:
+                    continue
+                tracks_by_frame.append(tracks[local_idx])
+                visibility_by_frame.append(visibility[local_idx])
+                video_source.append(frames[local_idx])
+
+            saved_until = chunk_start + len(frames) - 1
+            if int(saved_until) >= actual_end:
+                break
+
+            next_chunk_start = (
+                int(saved_until) if chunk_size > 1 else int(saved_until) + 1
+            )
+            if next_chunk_start <= chunk_start:
+                next_chunk_start = chunk_start + chunk_size
+            prev_queries_np = _as_numpy(current_queries, dtype=np.float32)
+            boundary_xy = tracks[-1].astype(np.float32)
+            finite_xy = np.all(np.isfinite(boundary_xy), axis=-1)
+            next_x = np.where(finite_xy, boundary_xy[:, 0], prev_queries_np[:, 1])
+            next_y = np.where(finite_xy, boundary_xy[:, 1], prev_queries_np[:, 2])
+            next_queries_np = np.column_stack(
+                [
+                    np.full(
+                        (tracks.shape[1],), float(next_chunk_start), dtype=np.float32
+                    ),
+                    next_x.astype(np.float32),
+                    next_y.astype(np.float32),
+                ]
+            )
+            future_mask = original_seed_queries[:, 0] > float(saved_until)
+            if np.any(future_mask):
+                next_queries_np[future_mask] = original_seed_queries[
+                    future_mask
+                ].astype(np.float32)
+            if torch_mod is not None:
+                current_queries = torch_mod.as_tensor(
+                    next_queries_np, dtype=torch_mod.float32, device=self.device
+                )
+            else:
+                current_queries = next_queries_np
+            chunk_start_iter = next_chunk_start
 
         if not tracks_by_frame:
             return None, None, None
 
         tracks_np = np.stack(tracks_by_frame, axis=0)[None, ...]
         visibility_np = np.stack(visibility_by_frame, axis=0)[None, ...]
-        torch_mod = _try_import_torch()
         if torch_mod is not None:
             pred_tracks: Any = torch_mod.from_numpy(tracks_np).to(self.device)
             pred_visibility: Any = torch_mod.from_numpy(visibility_np).to(self.device)

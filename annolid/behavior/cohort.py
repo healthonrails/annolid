@@ -23,21 +23,52 @@ import io
 import json
 import math
 from pathlib import Path
-from statistics import mean, median, stdev
+from statistics import mean, median
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-try:
-    from scipy import stats as _scipy_stats
-except Exception:  # pragma: no cover - optional scientific tier
-    _scipy_stats = None  # type: ignore[assignment]
-
 from annolid.behavior.event_utils import ParsedEventRow, read_parsed_event_rows
+from annolid.behavior.stats import (
+    _benjamini_hochberg,
+    _betainc_cf as _betainc_cf,
+    _betainc_reg as _betainc_reg,
+    _chi2_contingency_exact,
+    _chi2_sf_fallback as _chi2_sf_fallback,
+    _dispersion,
+    _fisher_exact_2x2,
+    _gammaincc_reg as _gammaincc_reg,
+    _kaplan_meier_median,
+    _kruskal_wallis_exact,
+    _logrank_test,
+    _mann_whitney_u_exact,
+    _midranks_and_ties as _midranks_and_ties,
+    _one_way_anova_exact,
+    _percentile_linear as _percentile_linear,
+    _scipy_stats as _scipy_stats,
+    _snedecor_f_sf as _snedecor_f_sf,
+    _student_t_two_sided_p as _student_t_two_sided_p,
+    welch_t_test,
+)
 from annolid.behavior.time_budget import (
     BehaviorInterval,
     TimeBudgetComputationError,
+    clip_intervals_to_window,
     extract_behavior_intervals,
+    merge_overlapping_intervals,
+)
+from annolid.behavior.transitions import (
+    TransitionEdge,
+    _escape_dot as _escape_dot,
+    _xml_escape as _xml_escape,
+    build_boris_transition_grid,
+    compute_observation_transitions,
+    compute_transition_matrix,
+    export_transitions_graphviz_dot,
+    render_transitions_svg,
+    write_transition_matrix_csv,
+    write_transitions_graphviz_dot,
+    write_transitions_svg,
 )
 from annolid.core.behavior.spec import ProjectSchema
 from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
@@ -194,32 +225,6 @@ class CohortGroupSummaryRow:
 
 
 @dataclass(frozen=True)
-class TransitionEdge:
-    """First-order Markov transition edge ``from_behavior -> to_behavior``."""
-
-    group: str
-    from_behavior: str
-    to_behavior: str
-    count: int
-    from_total: int
-    probability: float
-    target_base_rate: float
-    lift: float
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "group": self.group,
-            "from_behavior": self.from_behavior,
-            "to_behavior": self.to_behavior,
-            "count": int(self.count),
-            "from_total": int(self.from_total),
-            "probability": round(float(self.probability), 6),
-            "target_base_rate": round(float(self.target_base_rate), 6),
-            "lift": round(float(self.lift), 6),
-        }
-
-
-@dataclass(frozen=True)
 class CohortComparisonRow:
     """Inferential group comparison, effect sizes, and survival latency statistics."""
 
@@ -330,38 +335,6 @@ def _safe_float(value: Any) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return out if math.isfinite(out) else None
-
-
-def _percentile_linear(sorted_vals: Sequence[float], q: float) -> float:
-    if not sorted_vals:
-        return 0.0
-    if len(sorted_vals) == 1:
-        return float(sorted_vals[0])
-    pos = max(0.0, min(1.0, float(q))) * (len(sorted_vals) - 1)
-    lo = int(math.floor(pos))
-    hi = int(math.ceil(pos))
-    if lo == hi:
-        return float(sorted_vals[lo])
-    frac = pos - lo
-    return float(sorted_vals[lo]) * (1.0 - frac) + float(sorted_vals[hi]) * frac
-
-
-def _dispersion(values: Sequence[float]) -> Tuple[float, float, float, float, float]:
-    """Return ``(mean, sd, sem, median, iqr)`` for non-empty ``values``."""
-    if not values:
-        return 0.0, 0.0, 0.0, 0.0, 0.0
-    ordered = sorted(float(v) for v in values)
-    avg = float(mean(ordered))
-    med = float(median(ordered))
-    if len(ordered) >= 2:
-        sd = float(stdev(ordered))
-        sem = sd / math.sqrt(len(ordered))
-        iqr = _percentile_linear(ordered, 0.75) - _percentile_linear(ordered, 0.25)
-    else:
-        sd = 0.0
-        sem = 0.0
-        iqr = 0.0
-    return avg, sd, sem, med, max(0.0, iqr)
 
 
 def _match_header(
@@ -660,78 +633,6 @@ def apply_cohort_metadata_csv(
     return enriched
 
 
-def compute_transition_matrix(
-    sequences_by_group: Mapping[str, Sequence[Sequence[BehaviorInterval]]],
-    *,
-    max_transition_gap_s: Optional[float] = None,
-    include_self_transitions: bool = True,
-) -> Tuple[TransitionEdge, ...]:
-    """Compute first-order Markov transition probabilities per group and pooled ``__all__``."""
-
-    def _edges_for_group(
-        group_name: str, sequences: Sequence[Sequence[BehaviorInterval]]
-    ) -> List[TransitionEdge]:
-        pair_counts: Counter[Tuple[str, str]] = Counter()
-        from_totals: Counter[str] = Counter()
-        target_totals: Counter[str] = Counter()
-        grand_total = 0
-
-        for seq in sequences:
-            ordered = sorted(seq, key=lambda iv: (iv.start, iv.end, iv.behavior))
-            for prev_iv, next_iv in zip(ordered, ordered[1:]):
-                if (
-                    not include_self_transitions
-                    and prev_iv.behavior == next_iv.behavior
-                ):
-                    continue
-                gap = next_iv.start - prev_iv.end
-                if max_transition_gap_s is not None and gap > float(
-                    max_transition_gap_s
-                ):
-                    continue
-                pair_counts[(prev_iv.behavior, next_iv.behavior)] += 1
-                from_totals[prev_iv.behavior] += 1
-                target_totals[next_iv.behavior] += 1
-                grand_total += 1
-
-        if grand_total == 0:
-            return []
-
-        edges: List[TransitionEdge] = []
-        for (src, dst), count in sorted(
-            pair_counts.items(), key=lambda kv: (-kv[1], kv[0][0], kv[0][1])
-        ):
-            denom = from_totals[src]
-            prob = count / float(denom) if denom > 0 else 0.0
-            base_rate = target_totals[dst] / float(grand_total)
-            lift = (prob / base_rate) if base_rate > 0 else 0.0
-            edges.append(
-                TransitionEdge(
-                    group=group_name,
-                    from_behavior=src,
-                    to_behavior=dst,
-                    count=int(count),
-                    from_total=int(denom),
-                    probability=prob,
-                    target_base_rate=base_rate,
-                    lift=lift,
-                )
-            )
-        return edges
-
-    all_edges: List[TransitionEdge] = []
-    pooled_sequences: List[Sequence[BehaviorInterval]] = []
-    for grp in sorted(sequences_by_group):
-        seqs = list(sequences_by_group[grp])
-        pooled_sequences.extend(seqs)
-        all_edges.extend(_edges_for_group(grp, seqs))
-
-    if len(sequences_by_group) > 1 and pooled_sequences:
-        all_edges.extend(_edges_for_group("__all__", pooled_sequences))
-
-    return tuple(all_edges)
-
-
 def _extract_recording_events(
     parsed_rows: Sequence[ParsedEventRow],
     *,
@@ -794,450 +695,6 @@ def _extract_recording_events(
     return combined, warnings, t_min, t_max
 
 
-def _benjamini_hochberg(p_values: Sequence[float]) -> List[float]:
-    m = len(p_values)
-    if m == 0:
-        return []
-    indexed = sorted(
-        enumerate(max(0.0, min(1.0, float(p))) for p in p_values),
-        key=lambda item: item[1],
-    )
-    adjusted = [1.0] * m
-    running_min = 1.0
-    for rank_rev in range(m - 1, -1, -1):
-        orig_idx, p_val = indexed[rank_rev]
-        rank = rank_rev + 1
-        q_val = min(running_min, p_val * float(m) / float(rank))
-        running_min = q_val
-        adjusted[orig_idx] = max(0.0, min(1.0, q_val))
-    return adjusted
-
-
-def _betainc_cf(a: float, b: float, x: float) -> float:
-    """Modified Lentz continued fraction for regularized incomplete beta ``I_x(a, b)``."""
-    tiny = 1e-30
-    qab = a + b
-    qap = a + 1.0
-    qam = a - 1.0
-    c = 1.0
-    d = 1.0 - qab * x / qap
-    if abs(d) < tiny:
-        d = tiny
-    d = 1.0 / d
-    h = d
-    for m in range(1, 251):
-        m2 = 2 * m
-        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
-        d = 1.0 + aa * d
-        if abs(d) < tiny:
-            d = tiny
-        c = 1.0 + aa / c
-        if abs(c) < tiny:
-            c = tiny
-        d = 1.0 / d
-        h *= d * c
-        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
-        d = 1.0 + aa * d
-        if abs(d) < tiny:
-            d = tiny
-        c = 1.0 + aa / c
-        if abs(c) < tiny:
-            c = tiny
-        d = 1.0 / d
-        delta = d * c
-        h *= delta
-        if abs(delta - 1.0) < 1e-14:
-            break
-    return h
-
-
-def _betainc_reg(a: float, b: float, x: float) -> float:
-    """Exact regularized incomplete beta ``I_x(a, b)`` without SciPy."""
-    if x <= 0.0:
-        return 0.0
-    if x >= 1.0:
-        return 1.0
-    if a <= 0.0 or b <= 0.0:
-        return 0.0
-    if x > (a + 1.0) / (a + b + 2.0):
-        return max(0.0, min(1.0, 1.0 - _betainc_reg(b, a, 1.0 - x)))
-    lbeta = math.lgamma(a) + math.lgamma(b) - math.lgamma(a + b)
-    log_front = a * math.log(x) + b * math.log1p(-x) - lbeta
-    if log_front < -740.0:
-        return 0.0
-    front = math.exp(log_front) / a
-    return max(0.0, min(1.0, front * _betainc_cf(a, b, x)))
-
-
-def _gammaincc_reg(a: float, x: float) -> float:
-    """Exact regularized upper incomplete gamma ``Q(a, x)`` without SciPy."""
-    if x <= 0.0:
-        return 1.0
-    if a <= 0.0:
-        return 0.0
-    lg_a = math.lgamma(a)
-    if x < a + 1.0:
-        ap = a
-        term = 1.0 / a
-        total = term
-        for _ in range(300):
-            ap += 1.0
-            term *= x / ap
-            total += term
-            if abs(term) < abs(total) * 1e-14:
-                break
-        log_pref = -x + a * math.log(x) - lg_a
-        if log_pref < -740.0:
-            return 1.0
-        p_lower = total * math.exp(log_pref)
-        return max(0.0, min(1.0, 1.0 - p_lower))
-
-    tiny = 1e-30
-    b0 = x + 1.0 - a
-    c = 1.0 / tiny
-    d = 1.0 / (b0 if abs(b0) >= tiny else tiny)
-    h = d
-    for idx in range(1, 301):
-        an = -float(idx) * (float(idx) - a)
-        b0 += 2.0
-        d = an * d + b0
-        if abs(d) < tiny:
-            d = tiny
-        c = b0 + an / c
-        if abs(c) < tiny:
-            c = tiny
-        d = 1.0 / d
-        delta = d * c
-        h *= delta
-        if abs(delta - 1.0) < 1e-14:
-            break
-    log_pref = -x + a * math.log(x) - lg_a
-    if log_pref < -740.0:
-        return 0.0
-    return max(0.0, min(1.0, math.exp(log_pref) * h))
-
-
-def _student_t_two_sided_p(t_stat: float, df: float) -> float:
-    """Two-sided p-value for Student's t distribution with real ``df > 0``."""
-    if df <= 0.0 or not math.isfinite(t_stat):
-        return 1.0
-    t_abs = abs(float(t_stat))
-    if t_abs == 0.0:
-        return 1.0
-    if _scipy_stats is not None:
-        return float(max(0.0, min(1.0, 2.0 * _scipy_stats.t.sf(t_abs, df))))
-    x = float(df) / (float(df) + t_abs * t_abs)
-    return _betainc_reg(0.5 * float(df), 0.5, x)
-
-
-def _snedecor_f_sf(f_stat: float, df1: float, df2: float) -> float:
-    """Upper-tail survival probability for Snedecor's F(df1, df2) distribution."""
-    if df1 <= 0.0 or df2 <= 0.0 or not math.isfinite(f_stat) or f_stat <= 0.0:
-        return 1.0
-    if _scipy_stats is not None:
-        return float(max(0.0, min(1.0, _scipy_stats.f.sf(float(f_stat), df1, df2))))
-    x = float(df2) / (float(df2) + float(df1) * float(f_stat))
-    return _betainc_reg(0.5 * float(df2), 0.5 * float(df1), x)
-
-
-def _chi2_sf_fallback(chi2_val: float, df: int) -> float:
-    x = max(0.0, float(chi2_val))
-    if df <= 0 or x == 0.0:
-        return 1.0
-    if _scipy_stats is not None:
-        return float(max(0.0, min(1.0, _scipy_stats.chi2.sf(x, df))))
-    return _gammaincc_reg(0.5 * float(df), 0.5 * x)
-
-
-def _midranks_and_ties(values: np.ndarray) -> Tuple[np.ndarray, float]:
-    """Return 1-based midranks and tie correction sum ``sum(t^3 - t)``."""
-    n = len(values)
-    if n == 0:
-        return np.empty(0, dtype=np.float64), 0.0
-    order = np.argsort(values, kind="mergesort")
-    sorted_vals = values[order]
-    ranks = np.empty(n, dtype=np.float64)
-    tie_sum = 0.0
-    idx = 0
-    while idx < n:
-        end = idx + 1
-        while end < n and sorted_vals[end] == sorted_vals[idx]:
-            end += 1
-        avg_rank = 0.5 * float(idx + 1 + end)
-        ranks[order[idx:end]] = avg_rank
-        t_len = end - idx
-        if t_len > 1:
-            tie_sum += float(t_len * t_len * t_len - t_len)
-        idx = end
-    return ranks, tie_sum
-
-
-def _one_way_anova_exact(groups: Sequence[np.ndarray]) -> Tuple[float, float]:
-    """Compute one-way ANOVA ``(F_stat, p_value)`` with or without SciPy."""
-    valid_g = [np.asarray(g, dtype=np.float64) for g in groups if len(g) >= 1]
-    k = len(valid_g)
-    n_tot = sum(len(g) for g in valid_g)
-    if k < 2 or n_tot <= k:
-        return 0.0, 1.0
-    all_vals = np.concatenate(valid_g)
-    grand_mean = float(np.mean(all_vals))
-    ss_between = sum(
-        float(len(g)) * ((float(np.mean(g)) - grand_mean) ** 2) for g in valid_g
-    )
-    ss_within = sum(float(np.sum((g - np.mean(g)) ** 2)) for g in valid_g)
-    df1 = float(k - 1)
-    df2 = float(n_tot - k)
-    if ss_within <= 1e-24:
-        return (0.0, 1.0) if ss_between <= 1e-24 else (1e9, 0.0)
-    f_stat = (ss_between / df1) / (ss_within / df2)
-    if not math.isfinite(f_stat):
-        return 0.0, 1.0
-    return float(f_stat), _snedecor_f_sf(float(f_stat), df1, df2)
-
-
-def _mann_whitney_u_exact(x1: np.ndarray, x2: np.ndarray) -> Tuple[float, float]:
-    """Compute two-sided Mann-Whitney U ``(U_stat, p_value)`` with exact small-N DP & tie correction."""
-    n1, n2 = len(x1), len(x2)
-    if n1 < 1 or n2 < 1:
-        return 0.0, 1.0
-    if _scipy_stats is not None:
-        try:
-            res_u = _scipy_stats.mannwhitneyu(x1, x2, alternative="two-sided")
-            if math.isfinite(float(res_u.statistic)):
-                return float(res_u.statistic), float(res_u.pvalue)
-        except ValueError:
-            return 0.5 * float(n1 * n2), 1.0
-
-    pooled = np.concatenate([x1, x2])
-    ranks, tie_sum = _midranks_and_ties(pooled)
-    r1 = float(np.sum(ranks[:n1]))
-    u1 = r1 - 0.5 * float(n1 * (n1 + 1))
-    n_tot = n1 + n2
-
-    # Exact discrete distribution via dynamic programming when tie-free and N <= 40
-    if tie_sum == 0.0 and n_tot <= 40:
-        n_small = min(n1, n2)
-        max_u = n1 * n2
-        dp = [[0] * (max_u + 1) for _ in range(n_small + 1)]
-        dp[0][0] = 1
-        for item_idx in range(n_tot):
-            for c in range(min(item_idx + 1, n_small), 0, -1):
-                contrib = item_idx - (c - 1)
-                if contrib < 0:
-                    continue
-                row_prev = dp[c - 1]
-                row_cur = dp[c]
-                for u_prev in range(max_u - contrib + 1):
-                    if row_prev[u_prev]:
-                        row_cur[u_prev + contrib] += row_prev[u_prev]
-        u_int = int(round(u1))
-        u_tail = min(u_int, max_u - u_int)
-        total_ways = math.comb(n_tot, n_small)
-        p_exact = min(
-            1.0, 2.0 * float(sum(dp[n_small][: u_tail + 1])) / float(total_ways)
-        )
-        return float(u1), p_exact
-
-    # Tie-corrected asymptotic normal with continuity correction
-    mu_u = 0.5 * float(n1 * n2)
-    tie_term = tie_sum / float(n_tot * (n_tot - 1)) if n_tot > 1 else 0.0
-    var_u = (float(n1 * n2) / 12.0) * max(0.0, float(n_tot + 1) - tie_term)
-    if var_u <= 1e-24:
-        return float(u1), 1.0
-    z_num = max(0.0, abs(u1 - mu_u) - 0.5)
-    z_u = z_num / math.sqrt(var_u)
-    return float(u1), float(math.erfc(z_u / math.sqrt(2.0)))
-
-
-def _kruskal_wallis_exact(groups: Sequence[np.ndarray]) -> Tuple[float, float]:
-    """Compute tie-corrected Kruskal-Wallis ``(H_stat, p_value)`` with or without SciPy."""
-    valid_g = [np.asarray(g, dtype=np.float64) for g in groups if len(g) >= 1]
-    if len(valid_g) < 2:
-        return 0.0, 1.0
-    pooled = np.concatenate(valid_g)
-    if len(pooled) <= len(valid_g) or float(np.ptp(pooled)) <= 0.0:
-        return 0.0, 1.0
-    if _scipy_stats is not None:
-        try:
-            res_kw = _scipy_stats.kruskal(*valid_g)
-            if math.isfinite(float(res_kw.statistic)):
-                return float(res_kw.statistic), float(res_kw.pvalue)
-        except ValueError:
-            return 0.0, 1.0
-
-    n_tot = len(pooled)
-    ranks, tie_sum = _midranks_and_ties(pooled)
-    denom_ties = float(n_tot * n_tot * n_tot - n_tot)
-    if denom_ties <= 0.0 or tie_sum >= denom_ties - 1e-12:
-        return 0.0, 1.0
-    offset = 0
-    sum_sq_over_n = 0.0
-    for g in valid_g:
-        ng = len(g)
-        rg = float(np.sum(ranks[offset : offset + ng]))
-        sum_sq_over_n += (rg * rg) / float(ng)
-        offset += ng
-    h_raw = (12.0 / float(n_tot * (n_tot + 1))) * sum_sq_over_n - 3.0 * float(n_tot + 1)
-    tie_corr = 1.0 - (tie_sum / denom_ties)
-    h_stat = max(0.0, h_raw / tie_corr)
-    return float(h_stat), _chi2_sf_fallback(float(h_stat), len(valid_g) - 1)
-
-
-def _fisher_exact_2x2(table: np.ndarray) -> float:
-    """Two-sided exact Fisher hypergeometric p-value for a 2x2 contingency table."""
-    if _scipy_stats is not None:
-        try:
-            _, p_val = _scipy_stats.fisher_exact(table, alternative="two-sided")
-            return float(max(0.0, min(1.0, p_val)))
-        except Exception:
-            pass
-    a, b = int(table[0, 0]), int(table[0, 1])
-    c, d = int(table[1, 0]), int(table[1, 1])
-    r1 = a + b
-    r2 = c + d
-    c1 = a + c
-    n_tot = r1 + r2
-    if n_tot <= 0:
-        return 1.0
-    k_min = max(0, c1 - r2)
-    k_max = min(r1, c1)
-
-    def _log_hypergeom(k_val: int) -> float:
-        return (
-            math.lgamma(r1 + 1)
-            - math.lgamma(k_val + 1)
-            - math.lgamma(r1 - k_val + 1)
-            + math.lgamma(r2 + 1)
-            - math.lgamma(c1 - k_val + 1)
-            - math.lgamma(r2 - (c1 - k_val) + 1)
-            - (
-                math.lgamma(n_tot + 1)
-                - math.lgamma(c1 + 1)
-                - math.lgamma(n_tot - c1 + 1)
-            )
-        )
-
-    lp_obs = _log_hypergeom(a)
-    total_p = 0.0
-    for k_val in range(k_min, k_max + 1):
-        lp_k = _log_hypergeom(k_val)
-        if lp_k <= lp_obs + 1e-12:
-            total_p += math.exp(lp_k)
-    return max(0.0, min(1.0, total_p))
-
-
-def _chi2_contingency_exact(table: np.ndarray) -> float:
-    """Pearson chi-square contingency test p-value for a R x C table."""
-    if _scipy_stats is not None:
-        try:
-            _, p_val, _, _ = _scipy_stats.chi2_contingency(table)
-            return float(max(0.0, min(1.0, p_val)))
-        except Exception:
-            return 1.0
-    arr = np.asarray(table, dtype=np.float64)
-    if arr.ndim != 2 or arr.shape[0] < 2 or arr.shape[1] < 2:
-        return 1.0
-    row_sums = arr.sum(axis=1)
-    col_sums = arr.sum(axis=0)
-    n_tot = float(row_sums.sum())
-    if n_tot <= 0.0 or np.any(row_sums <= 0.0) or np.any(col_sums <= 0.0):
-        return 1.0
-    expected = np.outer(row_sums, col_sums) / n_tot
-    chi2_stat = float(np.sum(((arr - expected) ** 2) / expected))
-    df = int((arr.shape[0] - 1) * (arr.shape[1] - 1))
-    return _chi2_sf_fallback(chi2_stat, df)
-
-
-def _kaplan_meier_median(
-    times: Sequence[float], events: Sequence[bool]
-) -> Optional[float]:
-    if not times:
-        return None
-    pairs = sorted(zip((float(t) for t in times), (bool(e) for e in events)))
-    n_at_risk = len(pairs)
-    surv = 1.0
-    idx = 0
-    m = len(pairs)
-    while idx < m and n_at_risk > 0:
-        t_cur = pairs[idx][0]
-        d_j = 0
-        c_j = 0
-        while idx < m and abs(pairs[idx][0] - t_cur) <= 1e-12:
-            if pairs[idx][1]:
-                d_j += 1
-            else:
-                c_j += 1
-            idx += 1
-        if d_j > 0:
-            surv *= 1.0 - float(d_j) / float(n_at_risk)
-            if surv <= 0.5 + 1e-12:
-                return float(t_cur)
-        n_at_risk -= d_j + c_j
-    return None
-
-
-def _logrank_test(
-    grouped_survival: Mapping[str, Sequence[Tuple[float, bool]]],
-    ordered_groups: Sequence[str],
-) -> Tuple[float, float]:
-    k = len(ordered_groups)
-    if k < 2:
-        return 0.0, 1.0
-
-    obs_records: List[Tuple[float, int, bool]] = []
-    n_vec = np.zeros(k, dtype=np.float64)
-    for g_idx, g in enumerate(ordered_groups):
-        for t, ev in grouped_survival.get(g, ()):
-            t_f = float(t)
-            if math.isfinite(t_f):
-                obs_records.append((t_f, g_idx, bool(ev)))
-                n_vec[g_idx] += 1.0
-
-    if not any(ev for _, _, ev in obs_records):
-        return 0.0, 1.0
-
-    obs_records.sort(key=lambda item: item[0])
-    obs_minus_exp = np.zeros(k - 1, dtype=np.float64)
-    cov = np.zeros((k - 1, k - 1), dtype=np.float64)
-
-    idx = 0
-    m = len(obs_records)
-    while idx < m:
-        t_cur = obs_records[idx][0]
-        d_vec = np.zeros(k, dtype=np.float64)
-        c_vec = np.zeros(k, dtype=np.float64)
-        while idx < m and abs(obs_records[idx][0] - t_cur) <= 1e-12:
-            _, g_idx, is_ev = obs_records[idx]
-            if is_ev:
-                d_vec[g_idx] += 1.0
-            else:
-                c_vec[g_idx] += 1.0
-            idx += 1
-        n_tot = float(n_vec.sum())
-        d_tot = float(d_vec.sum())
-        if n_tot > 1.0 and d_tot > 0.0:
-            e_vec = n_vec * (d_tot / n_tot)
-            obs_minus_exp += (d_vec - e_vec)[: k - 1]
-            factor = (d_tot * (n_tot - d_tot)) / (n_tot * n_tot * (n_tot - 1.0))
-            if factor > 0.0:
-                p_vec = n_vec[: k - 1]
-                v_step = -np.outer(p_vec, p_vec) * factor
-                for idx_d in range(k - 1):
-                    v_step[idx_d, idx_d] = (
-                        p_vec[idx_d] * (n_tot - p_vec[idx_d]) * factor
-                    )
-                cov += v_step
-        n_vec -= d_vec + c_vec
-
-    try:
-        inv_cov = np.linalg.pinv(cov)
-        chi2_stat = float(max(0.0, obs_minus_exp @ inv_cov @ obs_minus_exp))
-    except Exception:
-        chi2_stat = 0.0
-    p_val = _chi2_sf_fallback(chi2_stat, k - 1)
-    return chi2_stat, p_val
-
-
 def compute_cohort_comparisons(
     rows: Sequence[CohortSubjectRow],
     *,
@@ -1275,32 +732,8 @@ def compute_cohort_comparisons(
 
         # Parametric test (Welch t for 2 groups, One-way ANOVA for >=3)
         param_name = "welch_t" if k == 2 else "one_way_anova"
-        param_stat = 0.0
-        p_param = 1.0
         if k == 2:
-            x1, x2 = group_vals[0], group_vals[1]
-            n1_v, n2_v = len(x1), len(x2)
-            if n1_v >= 2 and n2_v >= 2:
-                v1 = float(np.var(x1, ddof=1))
-                v2 = float(np.var(x2, ddof=1))
-                term1 = v1 / float(n1_v)
-                term2 = v2 / float(n2_v)
-                se = math.sqrt(term1 + term2)
-                mean_diff_val = float(np.mean(x1) - np.mean(x2))
-                if se > 1e-12:
-                    param_stat = float(mean_diff_val / se)
-                    df_denom = (term1 * term1) / float(n1_v - 1) + (
-                        term2 * term2
-                    ) / float(n2_v - 1)
-                    df_welch = (
-                        ((term1 + term2) ** 2) / df_denom
-                        if df_denom > 1e-24
-                        else float(n1_v + n2_v - 2)
-                    )
-                    p_param = _student_t_two_sided_p(param_stat, df_welch)
-                elif abs(mean_diff_val) > 1e-12:
-                    param_stat = math.copysign(1e9, mean_diff_val)
-                    p_param = 0.0
+            param_stat, p_param = welch_t_test(group_vals[0], group_vals[1])
         else:
             param_stat, p_param = _one_way_anova_exact(group_vals)
 
@@ -1585,6 +1018,13 @@ def analyze_behavior_cohort(
         else:
             duration_s = 0.0
 
+        if duration_s > 0.0:
+            intervals = clip_intervals_to_window(
+                intervals,
+                start_time=start_s,
+                end_time=start_s + duration_s,
+            )
+
         per_recording_data.append(
             (spec, subjects_in_rec, intervals, start_s, duration_s)
         )
@@ -1622,8 +1062,12 @@ def analyze_behavior_cohort(
                 tot_dur = sum(durations)
                 mean_dur = float(mean(durations)) if durations else 0.0
                 med_dur = float(median(durations)) if durations else 0.0
+                merged_spans = merge_overlapping_intervals(beh_ivs)
+                union_dur = sum(e_val - s_val for s_val, e_val in merged_spans)
                 pct_session = (
-                    (tot_dur / duration_s) * 100.0 if duration_s > 0.0 else 0.0
+                    min(100.0, (union_dur / duration_s) * 100.0)
+                    if duration_s > 0.0
+                    else 0.0
                 )
                 rate_min = (occ / (duration_s / 60.0)) if duration_s > 0.0 else 0.0
                 if occ > 0:
@@ -2046,341 +1490,4 @@ def write_cohort_comparisons_csv(
             ]
         )
     atomic_write_text(dst, buf.getvalue(), encoding="utf-8")
-    return dst
-
-
-def write_transition_matrix_csv(
-    edges: Iterable[TransitionEdge], output_path: Path | str
-) -> Path:
-    """Atomically write behavioral Markov transition matrix edges to CSV."""
-    dst = Path(output_path)
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(
-        [
-            "Group",
-            "FromBehavior",
-            "ToBehavior",
-            "Count",
-            "FromTotal",
-            "Probability",
-            "TargetBaseRate",
-            "Lift",
-        ]
-    )
-    for e in edges:
-        writer.writerow(
-            [
-                e.group,
-                e.from_behavior,
-                e.to_behavior,
-                e.count,
-                e.from_total,
-                f"{e.probability:.6f}",
-                f"{e.target_base_rate:.6f}",
-                f"{e.lift:.6f}",
-            ]
-        )
-    atomic_write_text(dst, buf.getvalue(), encoding="utf-8")
-    return dst
-
-
-def compute_observation_transitions(
-    intervals: Iterable[BehaviorInterval],
-    *,
-    group_name: str = "session",
-    max_transition_gap_s: Optional[float] = None,
-    include_self_transitions: bool = True,
-) -> Tuple[TransitionEdge, ...]:
-    """Compute per-subject sequential Markov transitions for a single observation."""
-    by_subj: Dict[str, List[BehaviorInterval]] = defaultdict(list)
-    for iv in intervals:
-        by_subj[iv.subject].append(iv)
-    if not by_subj:
-        return ()
-    return compute_transition_matrix(
-        {group_name: list(by_subj.values())},
-        max_transition_gap_s=max_transition_gap_s,
-        include_self_transitions=include_self_transitions,
-    )
-
-
-def build_boris_transition_grid(
-    edges: Iterable[TransitionEdge],
-    *,
-    group: Optional[str] = None,
-    mode: str = "probability",
-) -> Tuple[List[str], List[List[float]]]:
-    """Build a square BORIS transition matrix ``(behaviors, grid)``.
-
-    Args:
-        edges: TransitionEdge sequence.
-        group: Optional group filter (defaults to ``"__all__"`` if present, else first group).
-        mode: One of:
-            - ``"probability"``: row-normalized $P(j \\mid i)$ (frequencies after each behavior)
-            - ``"count"``: raw number of transitions $N(i \\to j)$
-            - ``"total_frequency"``: fraction of all transitions $N(i \\to j) / \\sum N$
-    """
-    edge_list = list(edges)
-    if not edge_list:
-        return [], []
-    groups_present = {e.group for e in edge_list}
-    target_group = (
-        group
-        if group is not None
-        else ("__all__" if "__all__" in groups_present else sorted(groups_present)[0])
-    )
-    filtered = [e for e in edge_list if e.group == target_group]
-    if not filtered:
-        return [], []
-
-    behaviors = sorted(
-        {e.from_behavior for e in filtered} | {e.to_behavior for e in filtered}
-    )
-    idx_map = {b: i for i, b in enumerate(behaviors)}
-    n = len(behaviors)
-    grid = [[0.0 for _ in range(n)] for _ in range(n)]
-    grand_total = sum(e.count for e in filtered)
-
-    norm_mode = str(mode or "probability").strip().lower()
-    if norm_mode not in {"probability", "count", "total_frequency"}:
-        raise ValueError(
-            f"Unsupported transition matrix mode '{mode}'. Choose probability, count, or total_frequency."
-        )
-
-    for e in filtered:
-        r = idx_map[e.from_behavior]
-        c = idx_map[e.to_behavior]
-        if norm_mode == "count":
-            grid[r][c] = float(e.count)
-        elif norm_mode == "total_frequency":
-            grid[r][c] = (
-                (float(e.count) / float(grand_total)) if grand_total > 0 else 0.0
-            )
-        else:
-            grid[r][c] = float(e.probability)
-
-    return behaviors, grid
-
-
-def _escape_dot(text: str) -> str:
-    return str(text).replace("\\", "\\\\").replace('"', '\\"')
-
-
-def export_transitions_graphviz_dot(
-    edges: Iterable[TransitionEdge],
-    *,
-    group: Optional[str] = None,
-    min_probability: float = 0.01,
-    min_count: int = 1,
-    title: Optional[str] = None,
-) -> str:
-    """Export behavioral transitions as a BORIS-compatible Graphviz DOT script."""
-    edge_list = list(edges)
-    groups_present = {e.group for e in edge_list}
-    target_group = (
-        group
-        if group is not None
-        else (
-            "__all__"
-            if "__all__" in groups_present
-            else (sorted(groups_present)[0] if groups_present else "session")
-        )
-    )
-    filtered = [
-        e
-        for e in edge_list
-        if e.group == target_group
-        and e.count >= max(1, int(min_count))
-        and e.probability >= float(min_probability)
-    ]
-
-    lines = [
-        "digraph BehavioralTransitions {",
-        "  rankdir=LR;",
-        '  node [shape=box, style="rounded,filled", fillcolor="#EEF4FB", color="#3B6EA5", fontname="Helvetica"];',
-        '  edge [fontname="Helvetica", fontsize=10];',
-    ]
-    graph_title = title or f"Behavioral Transitions ({target_group})"
-    lines.append(f'  labelloc="t"; label="{_escape_dot(graph_title)}";')
-
-    nodes = sorted(
-        {e.from_behavior for e in filtered} | {e.to_behavior for e in filtered}
-    )
-    for node in nodes:
-        lines.append(f'  "{_escape_dot(node)}";')
-
-    for e in filtered:
-        pen = 1.0 + 4.0 * max(0.0, min(1.0, float(e.probability)))
-        lbl = f"{e.probability:.2f} (n={e.count})"
-        lines.append(
-            f'  "{_escape_dot(e.from_behavior)}" -> "{_escape_dot(e.to_behavior)}" '
-            f'[label="{lbl}", penwidth={pen:.2f}];'
-        )
-    lines.append("}")
-    return "\n".join(lines) + "\n"
-
-
-def write_transitions_graphviz_dot(
-    edges: Iterable[TransitionEdge],
-    output_path: Path | str,
-    *,
-    group: Optional[str] = None,
-    min_probability: float = 0.01,
-    min_count: int = 1,
-    title: Optional[str] = None,
-) -> Path:
-    dst = Path(output_path)
-    dot_text = export_transitions_graphviz_dot(
-        edges,
-        group=group,
-        min_probability=min_probability,
-        min_count=min_count,
-        title=title,
-    )
-    atomic_write_text(dst, dot_text, encoding="utf-8")
-    return dst
-
-
-def _xml_escape(text: object) -> str:
-    return (
-        str(text)
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace('"', "&quot;")
-    )
-
-
-def render_transitions_svg(
-    edges: Iterable[TransitionEdge],
-    *,
-    group: Optional[str] = None,
-    min_probability: float = 0.05,
-    min_count: int = 1,
-    title: str = "Behavioral Transition Diagram",
-    width: int = 720,
-    height: int = 560,
-) -> str:
-    """Render a deterministic, self-contained SVG flow diagram of behavioral transitions."""
-    edge_list = list(edges)
-    groups_present = {e.group for e in edge_list}
-    target_group = (
-        group
-        if group is not None
-        else (
-            "__all__"
-            if "__all__" in groups_present
-            else (sorted(groups_present)[0] if groups_present else "session")
-        )
-    )
-    filtered = [
-        e
-        for e in edge_list
-        if e.group == target_group
-        and e.count >= max(1, int(min_count))
-        and e.probability >= float(min_probability)
-    ]
-    nodes = sorted(
-        {e.from_behavior for e in filtered} | {e.to_behavior for e in filtered}
-    )
-
-    parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">',
-        "<defs>",
-        '  <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">',
-        '    <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>',
-        "  </marker>",
-        "</defs>",
-        f'<rect width="{width}" height="{height}" fill="#ffffff"/>',
-        f'<text x="{width / 2:.1f}" y="30" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="16" font-weight="bold" fill="#0f172a">{_xml_escape(title)} ({_xml_escape(target_group)})</text>',
-    ]
-
-    if not nodes:
-        parts.append(
-            f'<text x="{width / 2:.1f}" y="{height / 2:.1f}" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#64748b">No transitions meet threshold.</text>'
-        )
-        parts.append("</svg>")
-        return "\n".join(parts)
-
-    cx = width / 2.0
-    cy = (height + 30.0) / 2.0
-    radius = min(width, height - 60) * 0.34 if len(nodes) > 1 else 0.0
-    node_r = 34.0
-    coords: Dict[str, Tuple[float, float]] = {}
-    for idx, node in enumerate(nodes):
-        angle = -math.pi / 2.0 + (2.0 * math.pi * idx) / max(1, len(nodes))
-        coords[node] = (cx + radius * math.cos(angle), cy + radius * math.sin(angle))
-
-    for e in filtered:
-        x1, y1 = coords[e.from_behavior]
-        x2, y2 = coords[e.to_behavior]
-        stroke_w = 1.2 + 4.2 * max(0.0, min(1.0, float(e.probability)))
-        if e.from_behavior == e.to_behavior:
-            lx = x1
-            ly = y1 - node_r - 22.0
-            parts.append(
-                f'<path d="M {x1 - 14:.1f} {y1 - node_r + 4:.1f} C {x1 - 36:.1f} {ly - 20:.1f}, {x1 + 36:.1f} {ly - 20:.1f}, {x1 + 14:.1f} {y1 - node_r + 4:.1f}" '
-                f'fill="none" stroke="#475569" stroke-width="{stroke_w:.2f}" marker-end="url(#arrow)"/>'
-            )
-            parts.append(
-                f'<text x="{lx:.1f}" y="{ly - 14:.1f}" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#1e293b">{e.probability:.2f}</text>'
-            )
-            continue
-
-        dx = x2 - x1
-        dy = y2 - y1
-        dist = max(1e-6, math.hypot(dx, dy))
-        ux = dx / dist
-        uy = dy / dist
-        nx = -uy * 16.0
-        ny = ux * 16.0
-        sx = x1 + ux * node_r + nx * 0.35
-        sy = y1 + uy * node_r + ny * 0.35
-        ex = x2 - ux * (node_r + 4.0) + nx * 0.35
-        ey = y2 - uy * (node_r + 4.0) + ny * 0.35
-        qx = 0.5 * (x1 + x2) + nx
-        qy = 0.5 * (y1 + y2) + ny
-        parts.append(
-            f'<path d="M {sx:.1f} {sy:.1f} Q {qx:.1f} {qy:.1f} {ex:.1f} {ey:.1f}" '
-            f'fill="none" stroke="#334155" stroke-opacity="0.82" stroke-width="{stroke_w:.2f}" marker-end="url(#arrow)"/>'
-        )
-        lx = 0.25 * sx + 0.5 * qx + 0.25 * ex
-        ly = 0.25 * sy + 0.5 * qy + 0.25 * ey
-        parts.append(
-            f'<text x="{lx:.1f}" y="{ly - 3:.1f}" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#0f172a">{e.probability:.2f}</text>'
-        )
-
-    palette = (
-        "#dbeafe",
-        "#dcfce7",
-        "#fef3c7",
-        "#f3e8ff",
-        "#ffe4e6",
-        "#cffafe",
-        "#e2e8f0",
-    )
-    for idx, node in enumerate(nodes):
-        nx_pos, ny_pos = coords[node]
-        fill_c = palette[idx % len(palette)]
-        label = node if len(node) <= 14 else node[:12] + "…"
-        parts.append(
-            f'<circle cx="{nx_pos:.1f}" cy="{ny_pos:.1f}" r="{node_r:.1f}" fill="{fill_c}" stroke="#1e3a8a" stroke-width="1.6"/>'
-        )
-        parts.append(
-            f'<text x="{nx_pos:.1f}" y="{ny_pos + 4:.1f}" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a">{_xml_escape(label)}</text>'
-        )
-
-    parts.append("</svg>")
-    return "\n".join(parts)
-
-
-def write_transitions_svg(
-    edges: Iterable[TransitionEdge],
-    output_path: Path | str,
-    **kwargs: Any,
-) -> Path:
-    dst = Path(output_path)
-    svg_text = render_transitions_svg(edges, **kwargs)
-    atomic_write_text(dst, svg_text, encoding="utf-8")
     return dst

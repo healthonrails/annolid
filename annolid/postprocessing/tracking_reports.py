@@ -183,8 +183,19 @@ def find_tracking_gaps(video_path: str) -> dict:
             )
             if store.store_path.is_file():
                 frame_candidates.extend(int(f) for f in store.iter_frame_numbers_fast())
-        except Exception:
-            pass
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            RuntimeError,
+            json.JSONDecodeError,
+        ):
+            logger.debug(
+                "Failed to scan AnnotationStore frame numbers in %s",
+                json_directory,
+                exc_info=True,
+            )
         if not frame_candidates:
             logger.warning("No JSON files found to infer frame range.")
             return {}
@@ -351,8 +362,20 @@ def summarize_tracking_gaps(
                             payload.get("shapes", [])
                         ):
                             all_labels.add(str(name))
-            except Exception:
-                pass
+            except (
+                ImportError,
+                OSError,
+                ValueError,
+                TypeError,
+                KeyError,
+                RuntimeError,
+                json.JSONDecodeError,
+            ):
+                logger.debug(
+                    "Failed to read tracking labels from AnnotationStore %s",
+                    store_path,
+                    exc_info=True,
+                )
         for p in json_dir.glob("*.json"):
             if p.name.endswith("_tracking_stats.json") or p.name.endswith(
                 "_zones.json"
@@ -367,8 +390,19 @@ def summarize_tracking_gaps(
                         payload.get("shapes", [])
                     ):
                         all_labels.add(str(name))
-                except Exception:
-                    pass
+                except (
+                    OSError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    AttributeError,
+                    json.JSONDecodeError,
+                ):
+                    logger.debug(
+                        "Failed to parse tracking JSON %s while summarizing labels",
+                        p,
+                        exc_info=True,
+                    )
         if total_frames <= 0 and max_f >= 0:
             total_frames = max_f + 1
 

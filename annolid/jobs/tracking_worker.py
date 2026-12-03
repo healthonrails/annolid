@@ -141,8 +141,11 @@ class TrackingWorker(QThread):
             if hasattr(processor, "cleanup"):
                 try:
                     processor.cleanup()
-                except Exception:
-                    pass
+                except (RuntimeError, OSError, AttributeError, TypeError, ValueError):
+                    self.logger.debug(
+                        "Failed to clean up tracking processor cleanly",
+                        exc_info=True,
+                    )
             # If VideoProcessor has specific cleanup for Cutie, it should handle it.
             # This generic cleanup is for the VideoProcessor object itself.
             if (
@@ -422,9 +425,12 @@ class TrackingWorker(QThread):
             if shared_cutie_engine is not None:
                 try:
                     shared_cutie_engine.cleanup()
-                except Exception:
+                except (RuntimeError, OSError, AttributeError, TypeError, ValueError):
                     # Best-effort cleanup; avoid failing the run due to teardown.
-                    pass
+                    self.logger.debug(
+                        "Failed to clean up shared Cutie engine cleanly",
+                        exc_info=True,
+                    )
 
         if (
             segments_processed_successfully_count > 0

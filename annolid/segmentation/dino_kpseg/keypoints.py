@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from typing import Iterable, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 def infer_flip_idx_from_names(
@@ -208,14 +211,22 @@ def stabilize_symmetric_keypoints_xy(
             try:
                 if float(prev_scores[i]) < float(config.min_score):
                     return False
-            except Exception:
-                pass
+            except (IndexError, KeyError, TypeError, ValueError):
+                logger.debug(
+                    "Ignoring invalid previous keypoint score at index %d",
+                    i,
+                    exc_info=True,
+                )
         if curr_scores is not None:
             try:
                 if float(curr_scores[i]) < float(config.min_score):
                     return False
-            except Exception:
-                pass
+            except (IndexError, KeyError, TypeError, ValueError):
+                logger.debug(
+                    "Ignoring invalid current keypoint score at index %d",
+                    i,
+                    exc_info=True,
+                )
         return True
 
     for i, j in pairs:

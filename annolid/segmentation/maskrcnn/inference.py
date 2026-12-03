@@ -12,8 +12,11 @@ here = Path(__file__).parent
 
 def get_coco_labels(config_file=str(here.parent.parent / "configs/coco_labels.yaml")):
     with open(config_file, "r", encoding="utf-8") as cfg:
-        coco_labels = yaml.safe_load(cfg)
-    return coco_labels.split()
+        raw_text = cfg.read()
+    parsed = yaml.safe_load(raw_text)
+    if isinstance(parsed, list):
+        return [str(item).strip() for item in parsed if str(item).strip()]
+    return [line.strip() for line in raw_text.splitlines() if line.strip()]
 
 
 def predict_mask_to_labelme(img_path=None, score_threshold=0.29):

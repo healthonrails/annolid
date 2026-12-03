@@ -46,5 +46,5 @@ def test_default_oks_sigmas_prefers_nose_value() -> None:
 
 def test_oks_from_error_matches_formula() -> None:
     value = oks_from_error(error_px=10.0, scale_px=100.0, sigma=0.067)
-    expected = math.exp(-(10.0**2) / (2.0 * (100.0**2) * (0.067**2)))
+    expected = math.exp(-(10.0**2) / (2.0 * (100.0**2) * ((2.0 * 0.067) ** 2)))
     assert value == pytest.approx(expected)

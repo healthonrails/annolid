@@ -2,7 +2,6 @@
 # https://github.com/NirAharon/BoT-SORT/blob/main/tracker/gmc.py
 
 import cv2
-import matplotlib.pyplot as plt
 import numpy as np
 import copy
 
@@ -180,9 +179,12 @@ class GMC:
             (cc, H) = cv2.findTransformECC(
                 self.prevFrame, frame, H, self.warp_mode, self.criteria, None, 1
             )
+            if self.downscale > 1.0:
+                H[:, 2] *= self.downscale
         except cv2.error:
             # Handle exception by setting warp as identity
             print("Warning: find transform failed. Set warp as identity")
+            H = np.eye(2, 3, dtype=np.float32)
 
         # Set current frame as previous frame for next iteration
         self.prevFrame = frame.copy()
@@ -247,6 +249,19 @@ class GMC:
             return H
 
         # Match descriptors.
+        if (
+            self.prevDescriptors is None
+            or descriptors is None
+            or not self.prevKeyPoints
+            or not keypoints
+            or len(self.prevDescriptors) < 2
+            or len(descriptors) < 2
+        ):
+            self.prevFrame = frame.copy()
+            self.prevKeyPoints = copy.copy(keypoints)
+            self.prevDescriptors = copy.copy(descriptors)
+            return H
+
         knnMatches = self.matcher.knnMatch(self.prevDescriptors, descriptors, 2)
 
         # Filtered matches based on smallest spatial distance
@@ -264,7 +279,10 @@ class GMC:
 
             return H
 
-        for m, n in knnMatches:
+        for match_pair in knnMatches:
+            if len(match_pair) < 2:
+                continue
+            m, n = match_pair
             if m.distance < 0.9 * n.distance:
                 prevKeyPointLocation = self.prevKeyPoints[m.queryIdx].pt
                 currKeyPointLocation = keypoints[m.trainIdx].pt
@@ -280,10 +298,20 @@ class GMC:
                     spatialDistances.append(spatialDistance)
                     matches.append(m)
 
-        meanSpatialDistances = np.mean(spatialDistances, 0)
-        stdSpatialDistances = np.std(spatialDistances, 0)
+        if not matches:
+            self.prevFrame = frame.copy()
+            self.prevKeyPoints = copy.copy(keypoints)
+            self.prevDescriptors = copy.copy(descriptors)
+            return H
 
-        inliesrs = (spatialDistances - meanSpatialDistances) < 2.5 * stdSpatialDistances
+        spatialDistances_arr = np.asarray(spatialDistances, dtype=np.float64)
+        meanSpatialDistances = np.mean(spatialDistances_arr, 0)
+        stdSpatialDistances = np.std(spatialDistances_arr, 0)
+
+        inliesrs = (
+            np.abs(spatialDistances_arr - meanSpatialDistances)
+            <= 2.5 * stdSpatialDistances
+        )
 
         goodMatches = []
         prevPoints = []
@@ -297,40 +325,19 @@ class GMC:
         prevPoints = np.array(prevPoints)
         currPoints = np.array(currPoints)
 
-        # Draw the keypoint matches on the output image
-        if 0:
-            matches_img = np.hstack((self.prevFrame, frame))
-            matches_img = cv2.cvtColor(matches_img, cv2.COLOR_GRAY2BGR)
-            W = np.size(self.prevFrame, 1)
-            for m in goodMatches:
-                prev_pt = np.array(self.prevKeyPoints[m.queryIdx].pt, dtype=np.int_)
-                curr_pt = np.array(keypoints[m.trainIdx].pt, dtype=np.int_)
-                curr_pt[0] += W
-                color = np.random.randint(0, 255, (3,))
-                color = (int(color[0]), int(color[1]), int(color[2]))
-
-                matches_img = cv2.line(
-                    matches_img, prev_pt, curr_pt, tuple(color), 1, cv2.LINE_AA
-                )
-                matches_img = cv2.circle(matches_img, prev_pt, 2, tuple(color), -1)
-                matches_img = cv2.circle(matches_img, curr_pt, 2, tuple(color), -1)
-
-            plt.figure()
-            plt.imshow(matches_img)
-            plt.show()
-
         # Find rigid matrix
         if (np.size(prevPoints, 0) > 4) and (
-            np.size(prevPoints, 0) == np.size(prevPoints, 0)
+            np.size(prevPoints, 0) == np.size(currPoints, 0)
         ):
-            H, inliesrs = cv2.estimateAffinePartial2D(
+            estimated_H, inliesrs = cv2.estimateAffinePartial2D(
                 prevPoints, currPoints, cv2.RANSAC
             )
-
-            # Handle downscale
-            if self.downscale > 1.0:
-                H[0, 2] *= self.downscale
-                H[1, 2] *= self.downscale
+            if estimated_H is not None:
+                H = estimated_H
+                # Handle downscale
+                if self.downscale > 1.0:
+                    H[0, 2] *= self.downscale
+                    H[1, 2] *= self.downscale
         else:
             print("Warning: not enough matching points")
 
@@ -380,9 +387,18 @@ class GMC:
             return H
 
         # Find correspondences between the current and previous frame using Lucas-Kanade optical flow
+        if self.prevKeyPoints is None or len(self.prevKeyPoints) == 0:
+            self.prevFrame = frame.copy()
+            self.prevKeyPoints = copy.copy(keypoints)
+            return H
+
         matchedKeypoints, status, err = cv2.calcOpticalFlowPyrLK(
             self.prevFrame, frame, self.prevKeyPoints, None
         )
+        if matchedKeypoints is None or status is None:
+            self.prevFrame = frame.copy()
+            self.prevKeyPoints = copy.copy(keypoints)
+            return H
 
         # Filter out keypoints with a bad status value
         prevPoints = []
@@ -398,14 +414,17 @@ class GMC:
 
         # Find affine transformation using RANSAC algorithm
         if (np.size(prevPoints, 0) > 4) and (
-            np.size(prevPoints, 0) == np.size(prevPoints, 0)
+            np.size(prevPoints, 0) == np.size(currPoints, 0)
         ):
-            H, inliers = cv2.estimateAffinePartial2D(prevPoints, currPoints, cv2.RANSAC)
-
-            # Handle downscale
-            if self.downscale > 1.0:
-                H[0, 2] *= self.downscale
-                H[1, 2] *= self.downscale
+            estimated_H, inliers = cv2.estimateAffinePartial2D(
+                prevPoints, currPoints, cv2.RANSAC
+            )
+            if estimated_H is not None:
+                H = estimated_H
+                # Handle downscale
+                if self.downscale > 1.0:
+                    H[0, 2] *= self.downscale
+                    H[1, 2] *= self.downscale
         else:
             print("Warning: not enough matching points")
 
@@ -436,7 +455,7 @@ class GMC:
         tokens = line.split("\t")
 
         # Parse the transformation matrix from the line
-        H = np.eye(2, 3, dtype=np.float_)
+        H = np.eye(2, 3, dtype=np.float64)
         H[0, 0] = float(tokens[1])
         H[0, 1] = float(tokens[2])
         H[0, 2] = float(tokens[3])

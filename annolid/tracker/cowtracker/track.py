@@ -137,15 +137,26 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
             return None, None, None
 
         del grid_size, grid_query_frame
-        total_frames = int(getattr(self.video_loader, "num_frames", 0) or 0)
+        if hasattr(self.video_loader, "total_frames") and callable(
+            self.video_loader.total_frames
+        ):
+            total_frames = int(self.video_loader.total_frames() or 0)
+        else:
+            total_frames = int(getattr(self.video_loader, "num_frames", 0) or 0)
         if end_frame is None or int(end_frame) < 0:
-            actual_end = max(int(start_frame), total_frames - 1)
+            actual_end = (
+                max(int(start_frame), total_frames - 1)
+                if total_frames > 0
+                else int(start_frame)
+            )
         else:
             actual_end = (
                 min(int(end_frame), max(0, total_frames - 1))
                 if total_frames > 0
                 else int(end_frame)
             )
+        if total_frames > 0 and int(start_frame) > actual_end:
+            return None, None, None
         logger.info(
             "Running CoWTracker inference: frames %d to %d", start_frame, actual_end
         )
@@ -218,7 +229,15 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
         first_frame = images[:, 0:1]
 
         # Prepare queries for sampling
-        queries = self.queries.cpu().numpy()
+        if self.queries is None:
+            raise RuntimeError("No query points loaded for CoWTracker.")
+        queries = (
+            self.queries.detach().cpu().numpy()
+            if torch.is_tensor(self.queries)
+            else np.asarray(self.queries, dtype=np.float32)
+        )
+        if queries.ndim < 2 or queries.shape[0] == 0:
+            raise RuntimeError("No query points loaded for CoWTracker.")
         N = queries.shape[0]
 
         # Process each window

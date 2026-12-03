@@ -238,16 +238,19 @@ def _patch_generation_defaults() -> None:
     try:
         if not hasattr(GenerationMixin, "_supports_sdpa"):
             setattr(GenerationMixin, "_supports_sdpa", False)
-    except Exception:
-        pass
+    except (AttributeError, TypeError):
+        logger.debug("Unable to set _supports_sdpa on GenerationMixin", exc_info=True)
 
     if Florence2ForConditionalGeneration is not None and not hasattr(
         Florence2ForConditionalGeneration, "_supports_sdpa"
     ):
         try:
             setattr(Florence2ForConditionalGeneration, "_supports_sdpa", False)
-        except Exception:
-            pass
+        except (AttributeError, TypeError):
+            logger.debug(
+                "Unable to set _supports_sdpa on Florence2ForConditionalGeneration",
+                exc_info=True,
+            )
 
     if Florence2ForConditionalGeneration is not None:
         cfg_cls = getattr(Florence2ForConditionalGeneration, "config_class", None)
@@ -256,8 +259,12 @@ def _patch_generation_defaults() -> None:
                 if not hasattr(cfg_cls, attr):
                     try:
                         setattr(cfg_cls, attr, "eager")
-                    except Exception:
-                        pass
+                    except (AttributeError, TypeError):
+                        logger.debug(
+                            "Unable to set %s on Florence-2 config class",
+                            attr,
+                            exc_info=True,
+                        )
 
     _SDPA_PATCHED = True
 
@@ -310,22 +317,29 @@ def _ensure_sdpa_flag(model: AutoModelForCausalLM) -> None:
         try:
             if not hasattr(module, "_supports_sdpa"):
                 setattr(module, "_supports_sdpa", False)
-        except Exception:
-            pass
+        except (AttributeError, TypeError):
+            logger.debug(
+                "Unable to set _supports_sdpa on module %s", type(module).__name__
+            )
         module_cls = getattr(module, "__class__", None)
         if module_cls is not None:
             try:
                 if not hasattr(module_cls, "_supports_sdpa"):
                     setattr(module_cls, "_supports_sdpa", False)
-            except Exception:
-                pass
+            except (AttributeError, TypeError):
+                logger.debug(
+                    "Unable to set _supports_sdpa on module class %s",
+                    getattr(module_cls, "__name__", module_cls),
+                )
 
     _set_flag(model)
     try:
         for _, submodule in model.named_modules():
             _set_flag(submodule)
-    except Exception:
-        pass
+    except (AttributeError, TypeError, RuntimeError):
+        logger.debug(
+            "Failed iterating Florence-2 submodules for SDPA patch", exc_info=True
+        )
 
     try:
         for base in type(model).mro():
@@ -334,10 +348,12 @@ def _ensure_sdpa_flag(model: AutoModelForCausalLM) -> None:
             if not hasattr(base, "_supports_sdpa"):
                 try:
                     setattr(base, "_supports_sdpa", False)
-                except Exception:
+                except (AttributeError, TypeError):
                     continue
-    except Exception:
-        pass
+    except (AttributeError, TypeError):
+        logger.debug(
+            "Failed inspecting Florence-2 model MRO for SDPA patch", exc_info=True
+        )
 
     try:
         if hasattr(model, "config"):
@@ -345,8 +361,11 @@ def _ensure_sdpa_flag(model: AutoModelForCausalLM) -> None:
             for attr in ("_attn_implementation", "attn_implementation"):
                 if not getattr(cfg, attr, None):
                     setattr(cfg, attr, "eager")
-    except Exception:
-        pass
+    except (AttributeError, TypeError):
+        logger.debug(
+            "Failed setting eager attention implementation on Florence-2 config",
+            exc_info=True,
+        )
 
 
 def florence2(
@@ -846,8 +865,10 @@ def process_nth_frame_from_video(
     finally:
         try:
             video_reader.cap.release()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, AttributeError):
+            logger.debug(
+                "Failed releasing video capture for %s", video_path, exc_info=True
+            )
 
     logger.info(
         "Florence-2 video processing finished: processed=%s skipped=%s path=%s",

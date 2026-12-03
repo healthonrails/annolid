@@ -7,8 +7,10 @@ from dataclasses import dataclass, field
 import io
 import ipaddress
 import json
+import logging
 import os
 import re
+import socket
 import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib import error as urllib_error
@@ -27,6 +29,8 @@ from annolid.image_editing.mask_utils import (
     prepare_edit_mask,
 )
 from annolid.image_editing.types import ImageEditRequest, ImageEditResult
+
+logger = logging.getLogger(__name__)
 
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
@@ -52,21 +56,50 @@ def _is_local_url(url: str) -> bool:
     return _host_of(url) in _LOCAL_HOSTS
 
 
-def _is_private_or_loopback_host(host: str) -> bool:
-    h = (host or "").strip().lower()
-    if h in _LOCAL_HOSTS or h.endswith(".local"):
+def _is_ip_private_or_special(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        if _is_ip_private_or_special(ip.ipv4_mapped):
+            return True
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
+def _is_private_or_loopback_host(host: str, *, resolve_dns: bool = True) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return True
+    if h in _LOCAL_HOSTS or h.endswith(".local") or h.endswith(".localhost"):
         return True
     try:
         ip = ipaddress.ip_address(h)
-        return bool(
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-        )
+        return _is_ip_private_or_special(ip)
     except ValueError:
+        pass
+    if not resolve_dns:
         return False
+    try:
+        infos = socket.getaddrinfo(h, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    for _family, _socktype, _proto, _canonname, sockaddr in infos:
+        if not sockaddr:
+            continue
+        addr_str = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(addr_str)
+        except ValueError:
+            continue
+        if _is_ip_private_or_special(resolved_ip):
+            return True
+    return False
 
 
 def _sanitize_header_token(value: str) -> str:
@@ -92,6 +125,7 @@ class _SafeRedirectHandler(urllib_request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         resolved = urllib_parse.urljoin(req.full_url, str(newurl))
+        orig_parsed = urllib_parse.urlparse(req.full_url)
         parsed_new = urllib_parse.urlparse(resolved)
         if parsed_new.scheme.lower() not in _ALLOWED_SCHEMES or not parsed_new.netloc:
             raise urllib_error.HTTPError(
@@ -106,9 +140,19 @@ class _SafeRedirectHandler(urllib_request.HTTPRedirectHandler):
                 headers,
                 fp,
             )
+        if (
+            orig_parsed.scheme.lower() == "https"
+            and parsed_new.scheme.lower() != "https"
+        ):
+            raise urllib_error.HTTPError(
+                resolved,
+                code,
+                "Blocked HTTPS-to-HTTP redirect downgrade",
+                headers,
+                fp,
+            )
         redirected = super().redirect_request(req, fp, code, msg, headers, resolved)
         if redirected is not None:
-            orig_parsed = urllib_parse.urlparse(req.full_url)
             if (
                 orig_parsed.scheme.lower() != parsed_new.scheme.lower()
                 or orig_parsed.netloc.lower() != parsed_new.netloc.lower()
@@ -183,8 +227,11 @@ def _resolve_api_key(
             key = str(openai_cfg.get("api_key") or "").strip()
             if key:
                 return key
-        except Exception:
-            pass
+        except (ImportError, OSError, ValueError, TypeError, KeyError, AttributeError):
+            logger.debug(
+                "Failed to load saved OpenAI API key from Annolid LLM settings",
+                exc_info=True,
+            )
     return ""
 
 
@@ -204,6 +251,7 @@ class OpenAICompatImageBackend(ImageEditingBackend):
     timeout_s: float = 120.0
     max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES
     allow_anonymous: bool = False
+    allow_private_host: bool = False
 
     name: str = "openai_compat"
 
@@ -220,8 +268,11 @@ class OpenAICompatImageBackend(ImageEditingBackend):
         if resp is not None:
             try:
                 resp.close()
-            except Exception:
-                pass
+            except (OSError, RuntimeError, AttributeError, ValueError):
+                logger.debug(
+                    "Failed to close active OpenAI-compatible HTTP response during cancel",
+                    exc_info=True,
+                )
 
     def run(self, request: ImageEditRequest) -> ImageEditResult:
         self._cancel_requested = False
@@ -327,7 +378,7 @@ class OpenAICompatImageBackend(ImageEditingBackend):
         if not isinstance(items, list) or not items:
             raise ImageEditingError("Image API returned no images in 'data'.")
 
-        allow_private_downloads = _is_private_or_loopback_host(_host_of(base))
+        allow_private_downloads = bool(self.allow_private_host) or _is_local_url(base)
         images: List[Image.Image] = []
         for entry in items:
             if self._cancel_requested:
@@ -373,16 +424,28 @@ class OpenAICompatImageBackend(ImageEditingBackend):
                     self._active_resp = None
 
     def _http_post(self, url: str, *, body: bytes, headers: Dict[str, str]) -> bytes:
-        req = urllib_request.Request(url, data=body, headers=headers, method="POST")
-        allow_private = _is_private_or_loopback_host(_host_of(url))
+        safe_url = _validate_http_url(url)
+        host = _host_of(safe_url)
+        allow_private = bool(self.allow_private_host) or _is_local_url(safe_url)
+        if not allow_private and _is_private_or_loopback_host(host):
+            raise ImageEditingError(
+                f"Blocked request to private/loopback host {host!r}. "
+                "Set allow_private_host=True to allow private network endpoints."
+            )
+        req = urllib_request.Request(
+            safe_url, data=body, headers=headers, method="POST"
+        )
         try:
             return self._open_url(req, allow_private=allow_private)
         except urllib_error.HTTPError as exc:
             detail = ""
             try:
                 detail = exc.read(4096).decode("utf-8", errors="replace").strip()
-            except Exception:
-                pass
+            except (OSError, ValueError, AttributeError, RuntimeError):
+                logger.debug(
+                    "Failed to read HTTP error response body from OpenAI-compatible endpoint",
+                    exc_info=True,
+                )
             raise ImageEditingError(
                 f"Image API HTTP {exc.code}: {detail or exc.reason}"
             ) from exc

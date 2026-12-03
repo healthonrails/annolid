@@ -178,49 +178,62 @@ class BehaviorDataset(Dataset):
     def create_label_mapping(self) -> Dict[str, int]:
         behaviors = set()
         for annotations in self.all_annotations.values():
-            behaviors.update(annotations["Behavior"].unique())
-        label_mapping = {behavior: i for i, behavior in enumerate(behaviors)}
-        label_mapping["unlabeled"] = len(label_mapping)
+            if "Behavior" in annotations.columns:
+                behaviors.update(annotations["Behavior"].dropna().unique())
+        sorted_behaviors = sorted(behaviors, key=str)
+        label_mapping = {behavior: i for i, behavior in enumerate(sorted_behaviors)}
+        if "unlabeled" not in label_mapping:
+            label_mapping["unlabeled"] = len(label_mapping)
         return label_mapping
 
     def load_video_frames(
         self, video_path: str, row_index: int, annotations: pd.DataFrame
     ) -> Optional[torch.Tensor]:
         cap = cv2.VideoCapture(video_path)
-        if not cap.isOpened():
-            logger.error(f"Could not open video: {video_path}")
-            return None
-
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
         try:
-            start_frame = int(annotations.iloc[row_index]["Trial time"] * self.fps)
-        except KeyError as e:
-            logger.error(f"Missing 'Trial time' column in CSV for {video_path}: {e}")
-            return None
-
-        start_frame = max(
-            0, min(start_frame, total_frames - int(self.clip_len * self.fps))
-        )
-        end_frame = start_frame + int(self.clip_len * self.fps)
-
-        frames = []
-        frame_indices = torch.linspace(
-            start_frame, end_frame - 1, self.num_frames, dtype=torch.int
-        ).tolist()
-
-        for i in frame_indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, i)
-            ret, frame = cap.read()
-            if ret:
-                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                frames.append(torch.from_numpy(frame).permute(2, 0, 1).float() / 255.0)
-            else:
-                logger.warning(f"Failed to read frame {i} from {video_path}")
-                cap.release()
+            if not cap.isOpened():
+                logger.error(f"Could not open video: {video_path}")
                 return None
 
-        cap.release()
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            if total_frames <= 0:
+                logger.error(f"Video has no readable frames: {video_path}")
+                return None
+
+            try:
+                start_frame = int(annotations.iloc[row_index]["Trial time"] * self.fps)
+            except KeyError as e:
+                logger.error(
+                    f"Missing 'Trial time' column in CSV for {video_path}: {e}"
+                )
+                return None
+
+            clip_frames = max(1, int(self.clip_len * self.fps))
+            start_frame = max(0, min(start_frame, max(0, total_frames - clip_frames)))
+            end_frame = min(total_frames, start_frame + clip_frames)
+
+            frames = []
+            frame_indices = torch.linspace(
+                start_frame,
+                max(start_frame, end_frame - 1),
+                self.num_frames,
+                dtype=torch.int,
+            ).tolist()
+
+            for i in frame_indices:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+                ret, frame = cap.read()
+                if ret:
+                    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    frames.append(
+                        torch.from_numpy(frame).permute(2, 0, 1).float() / 255.0
+                    )
+                else:
+                    logger.warning(f"Failed to read frame {i} from {video_path}")
+                    return None
+        finally:
+            cap.release()
+
         if len(frames) != self.num_frames:
             logger.warning(
                 f"Expected {self.num_frames} frames, but got {len(frames)} from {video_path}"

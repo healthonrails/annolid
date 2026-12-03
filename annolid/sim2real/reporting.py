@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import html
 import json
+import logging
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
@@ -15,6 +16,8 @@ from .models import (
     VideoEnvironmentProfile,
     utc_now_iso,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _fmt_float(val: Any, digits: int = 3, default: str = "—") -> str:
@@ -410,8 +413,13 @@ def generate_sim2real_reports(
         if Path(latest_overlay).resolve() != dst_overlay.resolve():
             try:
                 dst_overlay.write_bytes(Path(latest_overlay).read_bytes())
-            except Exception:
-                pass
+            except OSError:
+                logger.debug(
+                    "Failed to copy overlay preview %s to %s",
+                    latest_overlay,
+                    dst_overlay,
+                    exc_info=True,
+                )
         md_lines.extend(
             [
                 "## 3. Real-Video Prediction Overlay Preview",

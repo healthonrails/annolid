@@ -219,8 +219,12 @@ class Dinov3FeatureExtractor:
                 torch.mps.empty_cache()
             elif device.type == "cuda" and torch.cuda.is_available():
                 torch.cuda.empty_cache()
-        except Exception:
-            pass
+        except (AttributeError, OSError, RuntimeError):
+            logger.debug(
+                "Failed to empty accelerator cache for device %s",
+                device,
+                exc_info=True,
+            )
 
     def _load_model(self):
         try:

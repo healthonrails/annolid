@@ -295,8 +295,11 @@ class AsyncRemoteVideoPlayer(NetworkProtocolHandler):
             try:
                 self.writer.close()
                 await self.writer.wait_closed()
-            except Exception:
-                pass
+            except (OSError, RuntimeError, AttributeError):
+                logger.debug(
+                    "Failed to close realtime network writer during cleanup",
+                    exc_info=True,
+                )
         self.writer = self.reader = None
 
     async def disconnect(self) -> None:
@@ -451,8 +454,18 @@ class CameraSource:
                 cap_obj.set(cv2.CAP_PROP_FRAME_WIDTH, self.config.frame_width)
                 cap_obj.set(cv2.CAP_PROP_FRAME_HEIGHT, self.config.frame_height)
                 cap_obj.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            except Exception:
-                pass
+            except (
+                cv2.error,
+                OSError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                AttributeError,
+            ):
+                logger.debug(
+                    "Camera backend rejected capture property configuration",
+                    exc_info=True,
+                )
             return cap_obj
 
         if backends:
@@ -598,8 +611,11 @@ class CameraSource:
                 if self.cap is not None:
                     try:
                         await asyncio.to_thread(self.cap.release)
-                    except Exception:
-                        pass
+                    except (cv2.error, OSError, RuntimeError, AttributeError):
+                        logger.debug(
+                            "Failed to release camera capture before reconnect",
+                            exc_info=True,
+                        )
                 self.cap = await asyncio.to_thread(self._init_camera)
                 if self.cap is not None and self.cap.isOpened():
                     logger.info("Recovered local network stream connection.")

@@ -36,6 +36,7 @@ from annolid.postprocessing.identity_governor import (
     IdentityGovernorResult,
     merge_contiguous_corrections,
 )
+from annolid.utils.assignment import solve_linear_assignment
 
 
 _TRACK_ID_KEYS = TRACK_ID_KEYS
@@ -351,10 +352,19 @@ def _choose_reference_templates(
     raw_ids = [_shape_track_id(shape) for shape in chosen]
     id_counts = Counter(raw_ids)
     duplicate_ids = {tid for tid, cnt in id_counts.items() if cnt > 1}
-    for idx, shape in enumerate(chosen):
+    reserved_ids: set[str] = {
+        tid for tid in raw_ids if tid and tid not in duplicate_ids
+    }
+    next_synthetic = 1
+    for shape in chosen:
         raw_id = _shape_track_id(shape)
         if not raw_id or raw_id in duplicate_ids:
-            template = _track_template_with_id(shape, f"track_{idx + 1}")
+            while f"track_{next_synthetic}" in reserved_ids:
+                next_synthetic += 1
+            synthetic_id = f"track_{next_synthetic}"
+            reserved_ids.add(synthetic_id)
+            next_synthetic += 1
+            template = _track_template_with_id(shape, synthetic_id)
         else:
             template = _track_template_from_shape(shape)
         if template.track_id:
@@ -487,117 +497,8 @@ def _match_cost(
 def _solve_global_assignment(
     cost_matrix: Sequence[Sequence[float | None]],
 ) -> list[tuple[int, int]]:
-    """Return optimal ``(track_idx, shape_idx)`` pairs maximizing match count, then minimizing cost.
-
-    Uses a polynomial-time ``O(T^2 * (S + T))`` pure-Python Kuhn-Munkres (Hungarian)
-    solver with zero external dependencies, scaling cleanly to arbitrary animal counts.
-    """
-    n_tracks = len(cost_matrix)
-    if n_tracks == 0:
-        return []
-    n_shapes = max((len(row) for row in cost_matrix), default=0)
-    if n_shapes <= 0:
-        return []
-
-    min_finite_cost = math.inf
-    max_finite_cost = -math.inf
-    for row in cost_matrix:
-        for val in row:
-            if val is not None:
-                fval = float(val)
-                if fval < min_finite_cost:
-                    min_finite_cost = fval
-                if fval > max_finite_cost:
-                    max_finite_cost = fval
-    if not math.isfinite(min_finite_cost):
-        return []
-    shift = -min_finite_cost if min_finite_cost < 0.0 else 0.0
-    shifted_max = max(0.0, max_finite_cost + shift)
-
-    # Transpose when n_tracks > n_shapes so the outer loop runs over min(T, S).
-    transposed = n_tracks > n_shapes
-    if transposed:
-        n_rows, n_cols_real = n_shapes, n_tracks
-    else:
-        n_rows, n_cols_real = n_tracks, n_shapes
-
-    # Any real match strictly beats leaving a row unmatched, while dummy unmatched
-    # columns strictly beat forbidden (None) edges.
-    unmatched_cost = (n_rows + 1) * (shifted_max + 1.0) + 1.0
-    forbidden_cost = (n_rows + 2) * unmatched_cost * 10.0
-    m_cols = n_cols_real + n_rows
-
-    # 1-indexed cost table: real columns 1..n_cols_real, dummy columns n_cols_real+1..m_cols.
-    table: list[list[float]] = [[0.0] * (m_cols + 1)]
-    for r in range(n_rows):
-        row_costs = [0.0] + [forbidden_cost] * n_cols_real + [unmatched_cost] * n_rows
-        for c in range(n_cols_real):
-            raw = (
-                cost_matrix[c][r]
-                if transposed
-                else (cost_matrix[r][c] if c < len(cost_matrix[r]) else None)
-            )
-            if raw is not None:
-                row_costs[c + 1] = float(raw) + shift
-        table.append(row_costs)
-
-    u = [0.0] * (n_rows + 1)
-    v = [0.0] * (m_cols + 1)
-    p = [0] * (m_cols + 1)
-    way = [0] * (m_cols + 1)
-
-    for i in range(1, n_rows + 1):
-        p[0] = i
-        j0 = 0
-        minv = [math.inf] * (m_cols + 1)
-        used = [False] * (m_cols + 1)
-        while True:
-            used[j0] = True
-            i0 = p[j0]
-            delta = math.inf
-            j1 = 0
-            row_i0 = table[i0]
-            for j in range(1, m_cols + 1):
-                if not used[j]:
-                    cur = row_i0[j] - u[i0] - v[j]
-                    if cur < minv[j]:
-                        minv[j] = cur
-                        way[j] = j0
-                    if minv[j] < delta:
-                        delta = minv[j]
-                        j1 = j
-            for j in range(m_cols + 1):
-                if used[j]:
-                    u[p[j]] += delta
-                    v[j] -= delta
-                else:
-                    minv[j] -= delta
-            j0 = j1
-            if p[j0] == 0:
-                break
-        while True:
-            j1 = way[j0]
-            p[j0] = p[j1]
-            j0 = j1
-            if j0 == 0:
-                break
-
-    selected: list[tuple[int, int]] = []
-    for col_1 in range(1, n_cols_real + 1):
-        row_1 = p[col_1]
-        if row_1 <= 0:
-            continue
-        r_idx = row_1 - 1
-        c_idx = col_1 - 1
-        track_idx, shape_idx = (c_idx, r_idx) if transposed else (r_idx, c_idx)
-        if (
-            track_idx < len(cost_matrix)
-            and shape_idx < len(cost_matrix[track_idx])
-            and cost_matrix[track_idx][shape_idx] is not None
-        ):
-            selected.append((track_idx, shape_idx))
-    selected.sort()
-    return selected
+    """Return optimal ``(track_idx, shape_idx)`` pairs maximizing match count, then minimizing cost."""
+    return solve_linear_assignment(cost_matrix)
 
 
 def _match_shapes_to_tracks(

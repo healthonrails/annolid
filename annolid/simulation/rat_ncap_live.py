@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import logging
 from pathlib import Path
 import sys
 from typing import Any
@@ -19,6 +20,8 @@ from annolid.simulation.rat_ncap import (
     SUPPORTED_RAT_INTERFACES,
     run_rat_ncap_rollout,
 )
+
+logger = logging.getLogger(__name__)
 
 LIVE_PAYLOAD_VERSION = 1
 
@@ -40,8 +43,11 @@ def probe_rat_ncap_runtime() -> dict[str, Any]:
         repo_root = str(repo) if repo is not None else None
         xml = resolve_rat_xml_path()
         rat_xml_path = str(xml) if xml is not None else None
-    except Exception:
-        pass
+    except (ImportError, OSError, RuntimeError, ValueError):
+        logger.debug(
+            "Failed to resolve optional local rat-ncap checkout",
+            exc_info=True,
+        )
 
     return {
         "python": sys.executable,

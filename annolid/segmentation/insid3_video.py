@@ -148,6 +148,8 @@ class Insid3VideoSegmenter:
         output_size: Tuple[int, int],
         priors: Optional[Dict[str, np.ndarray]] = None,
     ) -> Dict[str, np.ndarray]:
+        if not references:
+            return {}
         feats = self._extract_features(image)
         debiased = self._debias_feature_grid(feats)
         cluster_labels = self._cluster_features(feats, tau=float(self.config.tau))
@@ -233,7 +235,8 @@ class Insid3VideoSegmenter:
 
     @staticmethod
     def _downsample_mask(mask: np.ndarray, grid_hw: Tuple[int, int]) -> torch.Tensor:
-        tensor = torch.from_numpy(np.asarray(mask, dtype=np.float32))[None, None]
+        mask_bool = np.asarray(mask, dtype=bool)
+        tensor = torch.from_numpy(mask_bool.astype(np.float32))[None, None]
         down = (
             F.interpolate(tensor, size=grid_hw, mode="bilinear", align_corners=False)[
                 0, 0
@@ -785,8 +788,11 @@ class Insid3VideoProcessor:
     def cleanup(self) -> None:
         try:
             self.video_loader.release()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, AttributeError):
+            logger.debug(
+                "Failed to release INSID3 video loader during cleanup",
+                exc_info=True,
+            )
 
     def process_video_frames(self, *args: Any, **kwargs: Any) -> str:
         _ = args
@@ -823,8 +829,13 @@ class Insid3VideoProcessor:
                 return "No valid INSID3 reference masks after patch-grid downsampling."
 
             start_frame = max(0, int(kwargs.get("start_frame", seed_frame)))
-            end_arg = kwargs.get("end_frame", self.num_frames - 1)
-            end_frame = min(self.num_frames - 1, int(end_arg))
+            end_arg = kwargs.get("end_frame")
+            if self.num_frames <= 0:
+                return "No frames selected for INSID3 video segmentation."
+            if end_arg is None or int(end_arg) < 0:
+                end_frame = max(0, self.num_frames - 1)
+            else:
+                end_frame = min(max(0, self.num_frames - 1), int(end_arg))
             if end_frame < start_frame:
                 return "No frames selected for INSID3 video segmentation."
 

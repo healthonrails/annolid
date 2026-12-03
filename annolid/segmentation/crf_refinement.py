@@ -93,7 +93,7 @@ class CrfMaskRefiner:
             image_tensor = torch.from_numpy(image.astype(np.float32) / 255.0)
             image_tensor = image_tensor.permute(2, 0, 1).unsqueeze(0).to(device)
             logits, band, inside_core, outside = self._binary_logits(mask, device)
-            with torch.no_grad():
+            with torch.inference_mode():
                 refined_logits = crf(image_tensor, logits)
             fg = (refined_logits[0, 1] > refined_logits[0, 0]).detach().cpu().numpy()
             refined = mask.copy()
@@ -221,8 +221,16 @@ def _rgb_array(image: np.ndarray) -> np.ndarray:
     if arr.shape[2] != 3:
         raise ValueError(f"Expected RGB image, got {arr.shape}.")
     if np.issubdtype(arr.dtype, np.floating):
-        scale = 255.0 if float(np.nanmax(arr)) <= 1.0 else 1.0
-        arr = np.clip(arr * scale, 0, 255).astype(np.uint8)
+        finite = arr[np.isfinite(arr)]
+        max_val = float(finite.max()) if finite.size > 0 else 0.0
+        scale = 255.0 if max_val <= 1.0 else 1.0
+        sanitized = np.nan_to_num(
+            arr * scale,
+            nan=0.0,
+            posinf=255.0,
+            neginf=0.0,
+        )
+        arr = np.clip(sanitized, 0.0, 255.0).astype(np.uint8)
     return np.ascontiguousarray(arr, dtype=np.uint8)
 
 

@@ -275,8 +275,11 @@ class DetectionSegmentRecorder:
             if writer is not None:
                 try:
                     writer.release()
-                except Exception:
-                    pass
+                except (cv2.error, OSError, RuntimeError, AttributeError):
+                    logger.debug(
+                        "Failed to release segment VideoWriter after start error",
+                        exc_info=True,
+                    )
             return False
 
     def _safe_write_frame(self, frame: np.ndarray, timestamp: float) -> bool:
@@ -329,8 +332,11 @@ class DetectionSegmentRecorder:
         if writer is not None:
             try:
                 writer.release()
-            except Exception:
-                pass
+            except (cv2.error, OSError, RuntimeError, AttributeError):
+                logger.debug(
+                    "Failed to release segment VideoWriter during close",
+                    exc_info=True,
+                )
         if path is None:
             return
 
@@ -352,8 +358,12 @@ class DetectionSegmentRecorder:
         if duration < self.min_duration_sec:
             try:
                 path.unlink(missing_ok=True)
-            except Exception:
-                pass
+            except OSError:
+                logger.debug(
+                    "Failed to delete short detection segment %s",
+                    path,
+                    exc_info=True,
+                )
             logger.info(
                 "Discarded short detection segment (< %.2fs): %s",
                 self.min_duration_sec,

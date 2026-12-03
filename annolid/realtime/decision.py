@@ -116,7 +116,7 @@ class DecisionProcess:
                 except asyncio.CancelledError:
                     logger.info("Decision process cancellation requested.")
                     self.running = False
-                except json.JSONDecodeError as exc:
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
                     logger.warning("Ignoring malformed detection payload: %s", exc)
                 except Exception as e:
                     logger.error(
@@ -169,7 +169,9 @@ class DecisionProcess:
         if confidence is None or confidence < self.min_confidence:
             return False
         if self.camera_id:
-            metadata = detection.get("metadata") or {}
+            metadata = detection.get("metadata")
+            if not isinstance(metadata, dict):
+                return False
             det_camera = str(metadata.get("camera_id") or "").strip()
             if det_camera != self.camera_id:
                 return False
@@ -195,7 +197,14 @@ class DecisionProcess:
             "confidence": confidence,
             "timestamp": time.time(),
         }
-        await self.action_push.send_json(command)
+        try:
+            await asyncio.wait_for(self.action_push.send_json(command), timeout=1.0)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Timed out pushing reward command to %s; downstream action receiver may be offline.",
+                self.action_address,
+            )
+            return False
         self.rewards_triggered += 1
         await self._transition_to(TrialState.REWARD_PENDING, now=now)
         return True

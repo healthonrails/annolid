@@ -4,6 +4,7 @@ import argparse
 import importlib
 import inspect
 import json
+import logging
 import math
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,8 @@ from annolid.simulation.fly_brain import (
     ensure_calibrated_wingbeat_path,
     load_connectome_graph,
 )
+
+logger = logging.getLogger(__name__)
 
 
 LIVE_PAYLOAD_VERSION = 3
@@ -50,8 +53,11 @@ def probe_flybody_runtime() -> dict[str, Any]:
         if callable(close_fn):
             try:
                 close_fn()
-            except Exception:
-                pass
+            except (OSError, RuntimeError, AttributeError, ValueError):
+                logger.debug(
+                    "Failed to close FlyBody probe environment",
+                    exc_info=True,
+                )
     return payload
 
 
@@ -583,8 +589,11 @@ def generate_live_rollout_payload(
         if callable(close_fn):
             try:
                 close_fn()
-            except Exception:
-                pass
+            except (OSError, RuntimeError, AttributeError, ValueError):
+                logger.debug(
+                    "Failed to close FlyBody live rollout environment",
+                    exc_info=True,
+                )
 
 
 def _parse_args() -> argparse.Namespace:

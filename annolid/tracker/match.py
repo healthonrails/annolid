@@ -41,8 +41,8 @@ def iou(bbox, candidates):
         np.maximum(top_left[1], candidates_top_left[:, 1])[:, np.newaxis],
     ]
     br = np.c_[
-        np.maximum(bottom_right[0], candidates_bottom_right[:, 0])[:, np.newaxis],
-        np.maximum(bottom_right[1], candidates_bottom_right[:, 1])[:, np.newaxis],
+        np.minimum(bottom_right[0], candidates_bottom_right[:, 0])[:, np.newaxis],
+        np.minimum(bottom_right[1], candidates_bottom_right[:, 1])[:, np.newaxis],
     ]
 
     wh = np.maximum(0.0, br - tl)
@@ -51,7 +51,9 @@ def iou(bbox, candidates):
 
     area_bbox = bbox[2:].prod()
     area_candidates = candidates[:, 2:].prod(axis=1)
-    return area_intersection / (area_bbox + area_candidates - area_intersection)
+    denom = area_bbox + area_candidates - area_intersection
+    safe_denom = np.where(denom > 0.0, denom, 1.0)
+    return np.where(denom > 0.0, area_intersection / safe_denom, 0.0)
 
 
 def iou_cost(tracks, detections, track_indices=None, detection_indices=None):
@@ -221,7 +223,7 @@ def non_max_suppression(boxes, max_bbox_overlap, scores=None):
     if len(boxes) == 0:
         return []
 
-    boxes = boxes.astype(np.float)
+    boxes = np.asarray(boxes, dtype=np.float64)
     pick = []
 
     x1 = boxes[:, 0]

@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
 from PIL import Image
+
+logger = logging.getLogger(__name__)
 
 FLY_PART_ID_TO_NAME: dict[int, str] = {
     1: "head",
@@ -101,8 +104,11 @@ def _resolve_camera_id(physics: Any, preferred_camera: str) -> tuple[int, str]:
                 physics.model.cam_fovy[idx] = min(
                     float(physics.model.cam_fovy[idx]), 4.5
                 )
-            except Exception:
-                pass
+            except (AttributeError, IndexError, TypeError, ValueError):
+                logger.debug(
+                    "Failed to tighten FlyBody top_camera FOV",
+                    exc_info=True,
+                )
         return idx, cam_names[idx]
     for fallback in ("walker/track1", "walker/track2", "walker/hero", "walker/side"):
         if fallback in cam_names:
@@ -302,8 +308,12 @@ def render_flybody_scenarios(
             if callable(close_fn):
                 try:
                     close_fn()
-                except Exception:
-                    pass
+                except (OSError, RuntimeError, AttributeError, ValueError):
+                    logger.debug(
+                        "Failed to close FlyBody environment for behavior %r",
+                        behavior,
+                        exc_info=True,
+                    )
 
     manifest = {
         "renderer": "flybody_mujoco",

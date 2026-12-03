@@ -111,6 +111,8 @@ def validate_model(model, val_loader, criterion, device):
             total += labels.size(0)
             correct += (predicted == labels).sum().item()
 
+    if total == 0 or len(val_loader) == 0:
+        return 0.0, 0.0
     accuracy = 100 * correct / total
     avg_val_loss = val_loss / len(val_loader)
     return avg_val_loss, accuracy
@@ -201,8 +203,14 @@ def main():
     num_of_classes = dataset.get_num_classes()
 
     # Split dataset into train and validation sets
-    val_size = int(VALIDATION_SPLIT * len(dataset))
-    train_size = len(dataset) - val_size
+    total_samples = len(dataset)
+    if total_samples < 2:
+        logger.error(
+            f"Dataset must contain at least 2 samples for train/validation split, got {total_samples}."
+        )
+        exit(1)
+    val_size = max(1, min(total_samples - 1, int(VALIDATION_SPLIT * total_samples)))
+    train_size = total_samples - val_size
     train_dataset, val_dataset = random_split(dataset, [train_size, val_size])
 
     train_loader = DataLoader(

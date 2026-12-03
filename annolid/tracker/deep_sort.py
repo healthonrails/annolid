@@ -82,12 +82,33 @@ class DeepSort(object):
 
     @staticmethod
     def _xywh_to_tlwh(bbox_xywh):
-        if isinstance(bbox_xywh, np.ndarray):
-            bbox_tlwh = bbox_xywh.copy()
-        elif isinstance(bbox_xywh, torch.Tensor):
+        if isinstance(bbox_xywh, torch.Tensor):
             bbox_tlwh = bbox_xywh.clone()
-        bbox_tlwh[:, 0] = bbox_xywh[:, 0] - bbox_xywh[:, 2] / 2.0
-        bbox_tlwh[:, 1] = bbox_xywh[:, 1] - bbox_xywh[:, 3] / 2.0
+            if bbox_tlwh.numel() == 0:
+                return bbox_tlwh
+            if bbox_tlwh.ndim == 1:
+                bbox_tlwh[0] = bbox_xywh[0] - bbox_xywh[2] / 2.0
+                bbox_tlwh[1] = bbox_xywh[1] - bbox_xywh[3] / 2.0
+            else:
+                bbox_tlwh[:, 0] = bbox_xywh[:, 0] - bbox_xywh[:, 2] / 2.0
+                bbox_tlwh[:, 1] = bbox_xywh[:, 1] - bbox_xywh[:, 3] / 2.0
+            return bbox_tlwh
+
+        bbox_tlwh = (
+            bbox_xywh.copy()
+            if isinstance(bbox_xywh, np.ndarray)
+            else np.asarray(bbox_xywh, dtype=np.float64).copy()
+        )
+        if bbox_tlwh.size == 0:
+            return bbox_tlwh
+        if np.issubdtype(bbox_tlwh.dtype, np.integer):
+            bbox_tlwh = bbox_tlwh.astype(np.float64, copy=False)
+        if bbox_tlwh.ndim == 1:
+            bbox_tlwh[0] = bbox_tlwh[0] - bbox_tlwh[2] / 2.0
+            bbox_tlwh[1] = bbox_tlwh[1] - bbox_tlwh[3] / 2.0
+        else:
+            bbox_tlwh[:, 0] = bbox_tlwh[:, 0] - bbox_tlwh[:, 2] / 2.0
+            bbox_tlwh[:, 1] = bbox_tlwh[:, 1] - bbox_tlwh[:, 3] / 2.0
         return bbox_tlwh
 
     def _xywh_to_xyxy(self, bbox_xywh):

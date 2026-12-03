@@ -166,7 +166,7 @@ class DinoKPSEGAdapter(RuntimeModel):
             image_rgb = np.asarray(request.image)
             if image_rgb.ndim != 3 or image_rgb.shape[2] < 3:
                 raise ValueError("Expected RGB image array with shape HxWx3.")
-            return image_rgb[..., ::-1].copy()
+            return image_rgb[:, :, :3][..., ::-1].copy()
 
         if request.image_path:
             try:
@@ -249,8 +249,13 @@ class DinoKPSEGAdapter(RuntimeModel):
         self._registry.apply_tracker_results(results)
 
         if seed_keypoints:
-            corrections = {k: (v[0], v[1]) for k, v in seed_keypoints.items()}
-            self._tracker.apply_external_corrections(corrections)
+            corrections = {
+                k: (float(x), float(y))
+                for k, (x, y, visible) in seed_keypoints.items()
+                if bool(visible)
+            }
+            if corrections:
+                self._tracker.apply_external_corrections(corrections)
             for name, (x, y, visible) in seed_keypoints.items():
                 kp = self._registry.get_keypoint(str(name))
                 if kp is None:
@@ -291,11 +296,14 @@ class DinoKPSEGAdapter(RuntimeModel):
 
         for name in names:
             x, y, v, conf = keypoints.get(str(name), (0.0, 0.0, False, 0.0))
-            coords.append([float(x), float(y)])
+            fx, fy = float(x), float(y)
+            is_vis = bool(v)
+            coords.append([fx, fy])
             scores.append(float(conf))
-            visible.append(bool(v))
-            xs.append(float(x))
-            ys.append(float(y))
+            visible.append(is_vis)
+            if is_vis:
+                xs.append(fx)
+                ys.append(fy)
 
         h, w = int(image_hw[0]), int(image_hw[1])
         pad = max(0.0, self._bbox_padding_px)

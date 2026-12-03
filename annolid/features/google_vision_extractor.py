@@ -223,8 +223,12 @@ class GoogleVisionFeatureExtractor(Dinov3FeatureExtractor):
                     return "embeddinggemma"
                 if "siglip" in top_mt:
                     return "siglip"
-        except Exception:
-            pass
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            logger.debug(
+                "Could not inspect local config.json for model %r",
+                raw_text,
+                exc_info=True,
+            )
         return "siglip"
 
     @staticmethod

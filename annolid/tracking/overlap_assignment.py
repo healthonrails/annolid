@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+import logging
 import math
 import os
 from pathlib import Path
@@ -11,6 +12,8 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw
+
+logger = logging.getLogger(__name__)
 
 try:
     from scipy.ndimage import distance_transform_edt as _distance_transform_edt
@@ -778,18 +781,32 @@ def find_neighbor_frame_paths(
 
     if parent.name.lower() == prefix.lower():
         try:
-            from annolid.utils.annotation_store import AnnotationStore
-
-            store = AnnotationStore.for_frame_path(json_path)
-            if store.store_path.exists():
-                for frame_idx in store.iter_frames():
-                    other_frame = int(frame_idx)
-                    if other_frame != current_frame and other_frame not in by_frame:
-                        by_frame[other_frame] = (
-                            parent / f"{prefix}_{other_frame:0{pad_width}d}.json"
-                        )
-        except Exception:
-            pass
+            from annolid.utils.annotation_store import (
+                AnnotationStore,
+                AnnotationStoreError,
+            )
+        except ImportError:
+            logger.debug(
+                "AnnotationStore unavailable when scanning neighbor frames for %s",
+                json_path,
+                exc_info=True,
+            )
+        else:
+            try:
+                store = AnnotationStore.for_frame_path(json_path)
+                if store.store_path.exists():
+                    for frame_idx in store.iter_frames():
+                        other_frame = int(frame_idx)
+                        if other_frame != current_frame and other_frame not in by_frame:
+                            by_frame[other_frame] = (
+                                parent / f"{prefix}_{other_frame:0{pad_width}d}.json"
+                            )
+            except (AnnotationStoreError, OSError, ValueError, TypeError):
+                logger.debug(
+                    "Failed to scan AnnotationStore neighbor frames for %s",
+                    json_path,
+                    exc_info=True,
+                )
 
     ordered = sorted(
         by_frame.items(),

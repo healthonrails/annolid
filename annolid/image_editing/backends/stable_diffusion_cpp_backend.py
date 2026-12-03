@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -18,6 +19,8 @@ from annolid.image_editing.mask_utils import (
     prepare_edit_mask,
 )
 from annolid.image_editing.types import ImageEditRequest, ImageEditResult
+
+logger = logging.getLogger(__name__)
 
 
 def _ensure_file(path: str, label: str) -> str:
@@ -86,8 +89,11 @@ class StableDiffusionCppBackend(ImageEditingBackend):
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
-            except Exception:
-                pass
+            except (OSError, subprocess.SubprocessError, RuntimeError):
+                logger.debug(
+                    "Failed to terminate stable-diffusion.cpp subprocess during cancel",
+                    exc_info=True,
+                )
 
     def run(self, request: ImageEditRequest) -> ImageEditResult:
         self._cancel_requested = False

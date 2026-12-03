@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import logging
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Mapping, Sequence
 
@@ -35,6 +36,8 @@ _ALLOWED_DOTTED_MODULE_PREFIXES = (
     "flybody.",
     "annolid.simulation.",
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_dotted_callable(path: str) -> Callable[..., Any]:
@@ -201,8 +204,11 @@ class FlyBodyAdapter(SimulationAdapter):
             if callable(close_fn):
                 try:
                     close_fn()
-                except Exception:
-                    pass
+                except (OSError, RuntimeError, AttributeError, ValueError):
+                    logger.debug(
+                        "Failed to close FlyBody adapter environment",
+                        exc_info=True,
+                    )
             self._env = None
 
     def __enter__(self) -> FlyBodyAdapter:

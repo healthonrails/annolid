@@ -128,8 +128,13 @@ class InferenceProcessor:
                 continue
             try:
                 setattr(target, "names", mapping)
-            except Exception:
-                pass
+            except (AttributeError, TypeError) as exc:
+                logger.debug(
+                    "Could not assign prompt class names on %s: %s",
+                    type(target).__name__,
+                    exc,
+                    exc_info=True,
+                )
 
     def _resolve_keypoint_names(
         self,
@@ -152,8 +157,13 @@ class InferenceProcessor:
                 self.pose_schema = schema
                 if schema.keypoints:
                     return list(schema.keypoints)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed loading pose schema from %s: %s",
+                    pose_schema_path,
+                    exc,
+                    exc_info=True,
+                )
 
         inferred = self._infer_keypoint_names_from_training_artifacts()
         if inferred:
@@ -445,8 +455,8 @@ class InferenceProcessor:
             try:
                 if stop_event is not None and stop_event.is_set():
                     return True
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug("Stop-event check failed: %s", exc, exc_info=True)
             try:
                 if (
                     pred_worker is not None
@@ -454,19 +464,39 @@ class InferenceProcessor:
                     and pred_worker.is_stopped()
                 ):
                     return True
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug("Worker stop-state check failed: %s", exc, exc_info=True)
             try:
                 from qtpy import QtCore  # Optional dependency for GUI runs
 
                 thread = QtCore.QThread.currentThread()
                 if thread is not None and thread.isInterruptionRequested():
                     return True
-            except Exception:
-                pass
+            except (ImportError, AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Qt thread interruption check unavailable: %s", exc, exc_info=True
+                )
             return False
 
         return should_stop
+
+    @staticmethod
+    def _invoke_progress_callback(
+        progress_callback, done: int, total: int, *, context: str
+    ) -> None:
+        if not (progress_callback and total):
+            return
+        try:
+            progress_callback(done, total)
+        except Exception as exc:
+            logger.debug(
+                "Progress callback failed during %s (%s/%s): %s",
+                context,
+                done,
+                total,
+                exc,
+                exc_info=True,
+            )
 
     def _build_ultralytics_infer_kwargs(
         self,
@@ -539,8 +569,13 @@ class InferenceProcessor:
                 ".webp",
             }:
                 return 1
-        except Exception:
-            pass
+        except (OSError, TypeError, ValueError) as exc:
+            logger.debug(
+                "Could not inspect source path %r as image file: %s",
+                source,
+                exc,
+                exc_info=True,
+            )
         try:
             import cv2
 
@@ -561,8 +596,13 @@ class InferenceProcessor:
             )
             if store.store_path.exists() and store.store_path.stat().st_size > 0:
                 return True
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.debug(
+                "Could not inspect annotation store in %s: %s",
+                output_dir,
+                exc,
+                exc_info=True,
+            )
         try:
             return any(output_dir.glob("*.json"))
         except OSError:
@@ -676,7 +716,9 @@ class InferenceProcessor:
         )
         output_directory.mkdir(parents=True, exist_ok=True)
         start_frame = max(0, int(start_frame))
-        end_frame = None if end_frame is None else int(end_frame)
+        end_frame = (
+            None if (end_frame is None or int(end_frame) < 0) else int(end_frame)
+        )
         step = max(1, abs(int(step)))
         skip_existing = bool(skip_existing)
         batch_size = max(1, int(batch_size or 1))
@@ -829,18 +871,23 @@ class InferenceProcessor:
                         annotations, frame_shape, output_directory
                     )
                     self.frame_count += 1
-                    if progress_callback and total_frames:
-                        try:
-                            progress_callback(self.frame_count, total_frames)
-                        except Exception:
-                            pass
+                    self._invoke_progress_callback(
+                        progress_callback,
+                        self.frame_count,
+                        total_frames,
+                        context="streaming YOLO inference",
+                    )
         finally:
             try:
                 close = getattr(results, "close", None)
                 if callable(close):
                     close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed closing Ultralytics streaming results iterator: %s",
+                    exc,
+                    exc_info=True,
+                )
 
         if stopped:
             return f"Stopped#{self.frame_count}"
@@ -874,7 +921,9 @@ class InferenceProcessor:
 
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
         start_frame = max(0, int(start_frame))
-        end_frame = None if end_frame is None else int(end_frame)
+        end_frame = (
+            None if (end_frame is None or int(end_frame) < 0) else int(end_frame)
+        )
         if total_frames > 0 and end_frame is not None:
             end_frame = min(end_frame, total_frames - 1)
         if end_frame is not None:
@@ -892,8 +941,13 @@ class InferenceProcessor:
             if int(start_frame) > 0:
                 try:
                     cap.set(cv2.CAP_PROP_POS_FRAMES, float(int(start_frame)))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Failed seeking VideoCapture to start_frame=%s for DinoKPSEG: %s",
+                        start_frame,
+                        exc,
+                        exc_info=True,
+                    )
             frame_index = int(start_frame)
             while True:
                 if should_stop():
@@ -909,11 +963,12 @@ class InferenceProcessor:
                         break
                     self.frame_count += 1
                     processed_steps += 1
-                    if progress_callback and total_steps:
-                        try:
-                            progress_callback(processed_steps, total_steps)
-                        except Exception:
-                            pass
+                    self._invoke_progress_callback(
+                        progress_callback,
+                        processed_steps,
+                        total_steps,
+                        context="skipped DinoKPSEG frame",
+                    )
                     if int(step) > 1:
                         for _ in range(int(step) - 1):
                             frame_index += 1
@@ -957,11 +1012,12 @@ class InferenceProcessor:
                 )
                 self.frame_count += 1
                 processed_steps += 1
-                if progress_callback and total_steps:
-                    try:
-                        progress_callback(processed_steps, total_steps)
-                    except Exception:
-                        pass
+                self._invoke_progress_callback(
+                    progress_callback,
+                    processed_steps,
+                    total_steps,
+                    context="DinoKPSEG inference",
+                )
 
                 if int(step) > 1:
                     for _ in range(int(step) - 1):
@@ -1024,7 +1080,9 @@ class InferenceProcessor:
         if fps <= 0.0:
             fps = 30.0
         start_frame = max(0, int(start_frame))
-        end_frame = None if end_frame is None else int(end_frame)
+        end_frame = (
+            None if (end_frame is None or int(end_frame) < 0) else int(end_frame)
+        )
         if total_frames > 0 and end_frame is not None:
             end_frame = min(end_frame, total_frames - 1)
         if end_frame is not None:
@@ -1145,11 +1203,12 @@ class InferenceProcessor:
                 )
                 self.frame_count += 1
                 processed_steps += 1
-                if progress_callback and total_steps:
-                    try:
-                        progress_callback(processed_steps, total_steps)
-                    except Exception:
-                        pass
+                self._invoke_progress_callback(
+                    progress_callback,
+                    processed_steps,
+                    total_steps,
+                    context="batched YOLO inference",
+                )
             pending.clear()
 
         stopped = False
@@ -1158,8 +1217,13 @@ class InferenceProcessor:
             if int(start_frame) > 0:
                 try:
                     cap.set(cv2.CAP_PROP_POS_FRAMES, float(int(start_frame)))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Failed seeking VideoCapture to start_frame=%s for YOLO inference: %s",
+                        start_frame,
+                        exc,
+                        exc_info=True,
+                    )
             frame_index = int(start_frame)
             while True:
                 if should_stop():
@@ -1175,11 +1239,12 @@ class InferenceProcessor:
                         break
                     self.frame_count += 1
                     processed_steps += 1
-                    if progress_callback and total_steps:
-                        try:
-                            progress_callback(processed_steps, total_steps)
-                        except Exception:
-                            pass
+                    self._invoke_progress_callback(
+                        progress_callback,
+                        processed_steps,
+                        total_steps,
+                        context="skipped YOLO frame",
+                    )
                     if step > 1:
                         for _ in range(step - 1):
                             frame_index += 1
@@ -1243,11 +1308,12 @@ class InferenceProcessor:
                     )
                     self.frame_count += 1
                     processed_steps += 1
-                    if progress_callback and total_steps:
-                        try:
-                            progress_callback(processed_steps, total_steps)
-                        except Exception:
-                            pass
+                    self._invoke_progress_callback(
+                        progress_callback,
+                        processed_steps,
+                        total_steps,
+                        context="YOLO frame inference",
+                    )
 
                 if step > 1:
                     for _ in range(step - 1):
@@ -1271,8 +1337,12 @@ class InferenceProcessor:
             if writer is not None:
                 try:
                     writer.release()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Failed releasing annotated video writer: %s",
+                        exc,
+                        exc_info=True,
+                    )
 
         if stopped:
             return f"Stopped#{self.frame_count}"
@@ -1436,8 +1506,12 @@ class InferenceProcessor:
                     track_ids = track_tensor.int().cpu().tolist()
                     if isinstance(track_ids, list) and len(track_ids) == num_instances:
                         group_ids = [int(t) for t in track_ids]
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    logger.debug(
+                        "Failed extracting YOLO track IDs; using sequential group IDs: %s",
+                        exc,
+                        exc_info=True,
+                    )
 
         masks = getattr(detection_result, "masks", None)
         names = getattr(detection_result, "names", {}) or {}

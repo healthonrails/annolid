@@ -5,8 +5,10 @@ from __future__ import annotations
 import copy
 from dataclasses import asdict, dataclass, field
 import math
+import os
 from pathlib import Path
 import random
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -35,6 +37,29 @@ from annolid.pose.model import (
 )
 from annolid.utils.atomic_io import atomic_write_json
 from annolid.utils.devices import get_device
+
+
+def _atomic_torch_save(payload: Any, dest: Path) -> None:
+    """Write a PyTorch checkpoint atomically via a same-directory temp file."""
+    target = Path(dest)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
 
 __all__ = [
     "FastPoseTrainConfig",
@@ -543,7 +568,11 @@ def train_fastpose(
         if should_validate:
             eval_model = (
                 ema.ema
-                if (ema is not None and epoch >= max(3, warmup_ep + 1))
+                if (
+                    ema is not None
+                    and ema.updates > 0
+                    and epoch >= max(3, warmup_ep + 1)
+                )
                 else model
             )
             val_loss, val_rmse = _quick_val_rmse(
@@ -574,7 +603,7 @@ def train_fastpose(
         if cfg.early_stop_patience > 0 and no_improve >= int(cfg.early_stop_patience):
             break
 
-    final_model = ema.ema if ema is not None else model
+    final_model = ema.ema if (ema is not None and ema.updates > 0) else model
     last_state = {
         k: v.detach().cpu().clone() for k, v in final_model.state_dict().items()
     }
@@ -592,8 +621,8 @@ def train_fastpose(
         "best_val_loss": float(best_val_loss),
         "best_val_rmse_px": best_val_rmse,
     }
-    torch.save({**base_payload, "model_state": best_state}, best_ckpt)
-    torch.save({**base_payload, "model_state": last_state}, last_ckpt)
+    _atomic_torch_save({**base_payload, "model_state": best_state}, best_ckpt)
+    _atomic_torch_save({**base_payload, "model_state": last_state}, last_ckpt)
 
     onnx_path: Optional[Path] = None
     if cfg.export_onnx and not was_cancelled:

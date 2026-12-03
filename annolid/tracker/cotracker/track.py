@@ -206,21 +206,82 @@ class CoTrackerProcessor(BasePointTrackingProcessor):
                 raise
         return self._normalize_model_output(output, online=online)
 
+    @staticmethod
+    def _record_tracked_positions(
+        tracked_positions: dict[int, torch.Tensor],
+        pred_tracks: torch.Tensor | None,
+        chunk_start_frame: int,
+        min_keep_frame: int | None = None,
+    ) -> None:
+        if pred_tracks is None or pred_tracks.ndim < 4:
+            return
+        num_frames = int(pred_tracks.shape[1])
+        for local_idx in range(num_frames):
+            tracked_positions[int(chunk_start_frame) + local_idx] = pred_tracks[
+                0, local_idx
+            ].detach()
+        if min_keep_frame is not None:
+            for frame_idx in [
+                f for f in tracked_positions.keys() if f < int(min_keep_frame)
+            ]:
+                del tracked_positions[frame_idx]
+
     def _build_chunk_queries(
-        self, chunk_start_frame: int, chunk_num_frames: int
+        self,
+        chunk_start_frame: int,
+        chunk_num_frames: int,
+        tracked_positions: Optional[Mapping[int, torch.Tensor]] = None,
     ) -> Optional[torch.Tensor]:
         """Map global query frame indices into the local chunk frame range."""
         if self.queries is None or chunk_num_frames <= 0:
             return None
 
         q = self.queries.clone()
+        is_batched = q.ndim == 3
+        q_2d = q[0] if is_batched else q
+
+        if tracked_positions and q_2d.shape[0] > 0:
+            available_frames = sorted(int(f) for f in tracked_positions.keys())
+            chunk_end_frame = int(chunk_start_frame) + int(chunk_num_frames) - 1
+            for idx in range(int(q_2d.shape[0])):
+                orig_t = float(q_2d[idx, 0].item())
+                if orig_t >= float(chunk_start_frame):
+                    continue
+                anchor_frame: Optional[int] = None
+                if int(chunk_start_frame) in tracked_positions:
+                    anchor_frame = int(chunk_start_frame)
+                else:
+                    in_chunk = [
+                        f
+                        for f in available_frames
+                        if int(chunk_start_frame) <= f <= chunk_end_frame
+                    ]
+                    if in_chunk:
+                        anchor_frame = in_chunk[0]
+                    else:
+                        earlier = [
+                            f for f in available_frames if f < int(chunk_start_frame)
+                        ]
+                        if earlier:
+                            anchor_frame = earlier[-1]
+                if anchor_frame is None:
+                    continue
+                pos_tensor = tracked_positions[anchor_frame]
+                if pos_tensor.shape[0] <= idx:
+                    continue
+                xy = pos_tensor[idx]
+                if bool(torch.all(torch.isfinite(xy)).item()):
+                    q_2d[idx, 0] = float(max(anchor_frame, int(chunk_start_frame)))
+                    q_2d[idx, 1] = xy[0].to(dtype=q_2d.dtype, device=q_2d.device)
+                    q_2d[idx, 2] = xy[1].to(dtype=q_2d.dtype, device=q_2d.device)
+
         # CoTracker expects query timestamps in [0, T-1] for the provided chunk.
-        q[:, 0] = torch.clamp(
-            q[:, 0] - float(chunk_start_frame),
+        q_2d[:, 0] = torch.clamp(
+            q_2d[:, 0] - float(chunk_start_frame),
             min=0.0,
             max=float(chunk_num_frames - 1),
         )
-        return q[None]
+        return q if is_batched else q_2d[None]
 
     def process_step(
         self,
@@ -229,6 +290,7 @@ class CoTrackerProcessor(BasePointTrackingProcessor):
         grid_size,
         grid_query_frame,
         chunk_start_frame: int,
+        tracked_positions: Optional[Mapping[int, torch.Tensor]] = None,
     ):
         model = self._ensure_model()
         window = window_frames[-model.step * 2 :]
@@ -246,6 +308,7 @@ class CoTrackerProcessor(BasePointTrackingProcessor):
         queries = self._build_chunk_queries(
             chunk_start_frame=chunk_start_frame,
             chunk_num_frames=video_chunk.shape[1],
+            tracked_positions=tracked_positions,
         )
         if queries is not None:
             kwargs["queries"] = queries
@@ -297,6 +360,13 @@ class CoTrackerProcessor(BasePointTrackingProcessor):
 
         # Save first window frames
         num_local_frames = int(pred_tracks.shape[1])
+        tracked_positions: dict[int, torch.Tensor] = {}
+        self._record_tracked_positions(
+            tracked_positions,
+            pred_tracks,
+            self.start_frame,
+            min_keep_frame=self.start_frame,
+        )
         self.extract_frame_points(
             pred_tracks,
             pred_visibility,
@@ -356,6 +426,7 @@ class CoTrackerProcessor(BasePointTrackingProcessor):
                         grid_size,
                         grid_query_frame,
                         chunk_start_frame=i - min_window_size + 1,
+                        tracked_positions=tracked_positions,
                     )
                 except InferenceCancelledError:
                     self._stop_triggered = True
@@ -365,6 +436,12 @@ class CoTrackerProcessor(BasePointTrackingProcessor):
                 if pred_tracks is not None:
                     num_local_frames = int(pred_tracks.shape[1])
                     chunk_start_frame = max(self.start_frame, i - num_local_frames + 1)
+                    self._record_tracked_positions(
+                        tracked_positions,
+                        pred_tracks,
+                        chunk_start_frame,
+                        min_keep_frame=chunk_start_frame,
+                    )
                     local_start = max(0, (last_saved_frame + 1) - chunk_start_frame)
 
                     if local_start < num_local_frames:
@@ -398,6 +475,7 @@ class CoTrackerProcessor(BasePointTrackingProcessor):
                     chunk_start_frame=frame_idx
                     - min(len(window_frames), min_window_size)
                     + 1,
+                    tracked_positions=tracked_positions,
                 )
             except InferenceCancelledError:
                 self._stop_triggered = True
@@ -468,21 +546,28 @@ class CoTrackerProcessor(BasePointTrackingProcessor):
                 ),
             )
 
-        kwargs = {"grid_size": grid_size, "grid_query_frame": grid_query_frame}
         queries = self._build_chunk_queries(
             chunk_start_frame=start_frame,
             chunk_num_frames=video_tensor.shape[1],
         )
+        kwargs = {
+            "grid_size": grid_size,
+            "grid_query_frame": grid_query_frame,
+            "backward_tracking": self._needs_backward_tracking(
+                queries,
+                grid_query_frame=grid_query_frame,
+            ),
+            "segm_mask": getattr(self, "mask", None),
+        }
         if queries is not None:
             kwargs["queries"] = queries
 
-        with torch.no_grad():
-            pred_tracks, pred_visibility = self._call_cotracker_model(
-                offline_model,
-                video_tensor,
-                online=False,
-                **kwargs,
-            )
+        pred_tracks, pred_visibility = self._call_cotracker_model(
+            offline_model,
+            video_tensor,
+            online=False,
+            **kwargs,
+        )
 
         return pred_tracks, pred_visibility
 

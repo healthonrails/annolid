@@ -1,3 +1,4 @@
+import cv2
 import numpy as np
 import pandas as pd
 import json
@@ -92,8 +93,12 @@ class TrackingResultsAnalyzer:
                 if cap_obj is not None and hasattr(cap_obj, "release"):
                     try:
                         cap_obj.release()
-                    except Exception:
-                        pass
+                    except (cv2.error, OSError, RuntimeError, AttributeError):
+                        logger.debug(
+                            "Failed to release video capture after FPS probe for %s",
+                            self.video_path,
+                            exc_info=True,
+                        )
         self.zone_specs: list[ZoneShapeSpec] = []
         self.zone_shapes = None
         self.zone_time_dict = None

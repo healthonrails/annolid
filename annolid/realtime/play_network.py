@@ -10,37 +10,55 @@ from itertools import accumulate
 import traceback
 import sys
 import struct
-from functools import partial
 import socket
 from queue import Queue, Empty
 import select
 from threading import Thread
+from typing import Any
 
-from tree_config.utils import (
-    yaml_loads as orig_yaml_loads,
-    get_yaml,
-    yaml_dumps as orig_yaml_dumps,
-)
+import yaml
 
 try:
     from ffpyplayer.pic import Image, SWScale
-except Exception as exc:
-    raise RuntimeError(
-        "Remote video playback requires ffpyplayer. Install Annolid with "
-        "the `remote_video` extra before importing annolid.realtime.play_network."
-    ) from exc
+except Exception:
+    Image = None  # type: ignore[assignment]
+    SWScale = None  # type: ignore[assignment]
+
+MAX_METADATA_BYTES = 1 * 1024 * 1024  # 1 MiB cap for YAML control/header payloads
+MAX_BINARY_BYTES = 64 * 1024 * 1024  # 64 MiB cap for raw image plane payloads
+MAX_MESSAGE_BYTES = MAX_METADATA_BYTES + MAX_BINARY_BYTES
 
 
-def yaml_loads(value):
+def _require_ffpyplayer():
+    if Image is None or SWScale is None:
+        raise RuntimeError(
+            "Remote video playback requires ffpyplayer. Install Annolid with "
+            "the `remote_video` extra before decoding network video images."
+        )
+    return Image, SWScale
+
+
+def _to_safe_yaml_obj(obj: Any) -> Any:
+    if isinstance(obj, tuple):
+        return [_to_safe_yaml_obj(item) for item in obj]
+    if isinstance(obj, list):
+        return [_to_safe_yaml_obj(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _to_safe_yaml_obj(v) for k, v in obj.items()}
+    return obj
+
+
+def yaml_loads(value: str):
     # somehow in older versions, b'yuv420p' got encoded to
     # '!!binary |\neXV2NDIwcA==\n' instead of '!!binary |\n eXV2NDIwcA==\n'.
     # So now it can't be parsed. Hence add the space
     if len(value) >= 12 and value.startswith("!!binary |\n") and value[11] != " ":
         value = value[:11] + " " + value[11:]
-    return orig_yaml_loads(value, get_yaml_obj=get_yaml)
+    return yaml.safe_load(value)
 
 
-yaml_dumps = partial(orig_yaml_dumps, get_yaml_obj=get_yaml)
+def yaml_dumps(value: Any) -> str:
+    return yaml.safe_dump(_to_safe_yaml_obj(value))
 
 
 class EndConnection(Exception):
@@ -55,6 +73,30 @@ connection_errors = (EndConnection, ConnectionAbortedError, ConnectionResetError
 
 class RemoteData:
     """Internal class that handles sending and receiving messages from a socket."""
+
+    max_metadata_bytes: int = MAX_METADATA_BYTES
+    max_binary_bytes: int = MAX_BINARY_BYTES
+    max_message_bytes: int = MAX_MESSAGE_BYTES
+
+    def _validate_msg_len(self, msg_len) -> tuple[int, int]:
+        if not isinstance(msg_len, (tuple, list)) or len(msg_len) != 2:
+            raise ValueError(f"Invalid message length header: {msg_len!r}")
+        n, bin_n = int(msg_len[0]), int(msg_len[1])
+        if n <= 0 or bin_n < 0:
+            raise ValueError(f"Invalid message lengths (metadata={n}, binary={bin_n}).")
+        if n > self.max_metadata_bytes:
+            raise ValueError(
+                f"Metadata payload ({n} bytes) exceeds safety limit ({self.max_metadata_bytes} bytes)."
+            )
+        if bin_n > self.max_binary_bytes:
+            raise ValueError(
+                f"Binary payload ({bin_n} bytes) exceeds safety limit ({self.max_binary_bytes} bytes)."
+            )
+        if n + bin_n > self.max_message_bytes:
+            raise ValueError(
+                f"Total message size ({n + bin_n} bytes) exceeds safety limit ({self.max_message_bytes} bytes)."
+            )
+        return n, bin_n
 
     def send_msg(self, sock, msg, value):
         """Sends message to the server.
@@ -97,21 +139,43 @@ class RemoteData:
         :return: A tuple of the message name and value, or (None, None) if
             we haven't read the full message.
         """
-        n, bin_n = msg_len
-        assert n + bin_n == len(msg_buff)
+        n, bin_n = self._validate_msg_len(msg_len)
+        if n + bin_n != len(msg_buff):
+            raise ValueError(
+                f"Message buffer length mismatch: expected {n + bin_n}, got {len(msg_buff)}."
+            )
         data = msg_buff[:n].decode("utf8")
-        msg, value = yaml_loads(data)
+        decoded = yaml_loads(data)
+        if not isinstance(decoded, (list, tuple)) or len(decoded) != 2:
+            raise ValueError(
+                "Malformed network message payload: expected 2-element sequence."
+            )
+        msg, value = decoded
 
         if msg == "image":
             bin_data = msg_buff[n:]
+            if not isinstance(value, (list, tuple)) or len(value) != 5:
+                raise ValueError("Malformed image message payload: expected 5 fields.")
             planes_sizes, pix_fmt, size, linesize, metadata = value
-            starts = list(accumulate([0] + list(planes_sizes[:-1])))
-            ends = accumulate(planes_sizes)
+            if not isinstance(planes_sizes, (list, tuple)) or not planes_sizes:
+                raise ValueError(
+                    "Malformed image message payload: invalid planes_sizes."
+                )
+            plane_lens = [int(sz) for sz in planes_sizes]
+            if any(sz < 0 for sz in plane_lens) or sum(plane_lens) > len(bin_data):
+                raise ValueError(
+                    "Malformed image message payload: plane sizes exceed binary payload length."
+                )
+            starts = list(accumulate([0] + plane_lens[:-1]))
+            ends = accumulate(plane_lens)
             planes = [bin_data[s:e] for s, e in zip(starts, ends)]
 
             value = planes, pix_fmt, size, linesize, metadata
         else:
-            assert not bin_n
+            if bin_n != 0:
+                raise ValueError(
+                    f"Unexpected binary payload ({bin_n} bytes) for message type {msg!r}."
+                )
         return msg, value
 
     def read_msg(self, sock, msg_len, msg_buff):
@@ -129,19 +193,29 @@ class RemoteData:
         # still reading msg size
         msg = value = None
         if not msg_len:
-            assert 8 - len(msg_buff)
-            data = sock.recv(8 - len(msg_buff))
+            remaining_hdr = 8 - len(msg_buff)
+            if remaining_hdr <= 0:
+                raise ValueError(
+                    f"Invalid header buffer length {len(msg_buff)} while awaiting 8-byte header."
+                )
+            data = sock.recv(remaining_hdr)
             if not data:
                 raise EndConnection("Remote client was closed")
 
             msg_buff += data
             if len(msg_buff) == 8:
-                msg_len = struct.unpack(">II", msg_buff)
+                parsed_len = struct.unpack(">II", msg_buff)
+                msg_len = self._validate_msg_len(parsed_len)
                 msg_buff = b""
         else:
-            total = sum(msg_len)
-            assert total - len(msg_buff)
-            data = sock.recv(total - len(msg_buff))
+            n, bin_n = self._validate_msg_len(msg_len)
+            total = n + bin_n
+            remaining = total - len(msg_buff)
+            if remaining <= 0:
+                raise ValueError(
+                    f"Message buffer ({len(msg_buff)} bytes) exceeds expected total ({total} bytes)."
+                )
+            data = sock.recv(remaining)
             if not data:
                 raise EndConnection("Remote client was closed")
 
@@ -312,9 +386,10 @@ class RemoteVideoPlayer(RemoteData):
                 elif msg == "stopped_playing":
                     pass
                 elif msg == "image":
+                    img_cls, sws_cls = _require_ffpyplayer()
                     plane_buffers, pix_fmt, size, linesize, metadata = value
-                    sws = SWScale(*size, pix_fmt, ofmt=pix_fmt)
-                    img = Image(
+                    sws = sws_cls(*size, pix_fmt, ofmt=pix_fmt)
+                    img = img_cls(
                         plane_buffers=plane_buffers,
                         pix_fmt=pix_fmt,
                         size=size,

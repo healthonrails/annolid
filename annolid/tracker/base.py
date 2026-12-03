@@ -153,8 +153,11 @@ class BasePointTracker(ABC):
         if stop_event is not None and callable(getattr(stop_event, "set", None)):
             try:
                 stop_event.set()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError, TypeError, OSError):
+                logger.debug(
+                    "Failed to signal tracker stop_event",
+                    exc_info=True,
+                )
 
     def _resolve_stop_event(self) -> Any:
         stop_event = getattr(self, "_stop_event", None)

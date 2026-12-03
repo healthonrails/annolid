@@ -641,6 +641,7 @@ class DinoKPSEGPredictor:
 
         return probs, (int(resized_h), int(resized_w)), int(patch_size)
 
+    @torch.inference_mode()
     def predict_multi_peaks_from_features(
         self,
         feats: torch.Tensor,
@@ -705,6 +706,7 @@ class DinoKPSEGPredictor:
 
         return out
 
+    @torch.inference_mode()
     def predict_multi_peaks(
         self,
         frame_bgr: np.ndarray,

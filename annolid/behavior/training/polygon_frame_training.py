@@ -232,27 +232,48 @@ def _apply_rolling_median_probs(
     probs: np.ndarray,
     video_ids: np.ndarray,
     window: int,
+    *,
+    frame_indices: Optional[np.ndarray] = None,
+    segment_ids: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     if window <= 1 or probs.size == 0:
         return probs
     smoothed = probs.copy()
     half = window // 2
+    has_frames = frame_indices is not None and len(frame_indices) == probs.shape[0]
+    has_segments = segment_ids is not None and len(segment_ids) == probs.shape[0]
     unique_videos = np.unique(video_ids)
     for vid in unique_videos:
         idxs = np.where(video_ids == vid)[0]
         if idxs.size == 0:
             continue
-        sub = probs[idxs]  # (T, C)
-        t_len, n_classes = sub.shape
-        for c in range(n_classes):
-            series = sub[:, c]
-            pad_left = np.repeat(series[0], half)
-            pad_right = np.repeat(series[-1], max(0, window - half - 1))
-            padded = np.concatenate([pad_left, series, pad_right])
-            out = np.empty_like(series)
-            for t in range(t_len):
-                out[t] = np.median(padded[t : t + window])
-            smoothed[idxs, c] = out
+        split_points: List[int] = [0]
+        for k in range(1, idxs.size):
+            prev_i = idxs[k - 1]
+            curr_i = idxs[k]
+            seg_break = has_segments and (segment_ids[curr_i] != segment_ids[prev_i])
+            frame_break = has_frames and (
+                int(frame_indices[curr_i]) - int(frame_indices[prev_i]) != 1
+            )
+            if seg_break or frame_break:
+                split_points.append(k)
+        split_points.append(int(idxs.size))
+
+        for start_k, end_k in zip(split_points[:-1], split_points[1:]):
+            run_idxs = idxs[start_k:end_k]
+            if run_idxs.size == 0:
+                continue
+            sub = probs[run_idxs]  # (T, C)
+            t_len, n_classes = sub.shape
+            for c in range(n_classes):
+                series = sub[:, c]
+                pad_left = np.repeat(series[0], half)
+                pad_right = np.repeat(series[-1], max(0, window - half - 1))
+                padded = np.concatenate([pad_left, series, pad_right])
+                out = np.empty_like(series)
+                for t in range(t_len):
+                    out[t] = np.median(padded[t : t + window])
+                smoothed[run_idxs, c] = out
     return smoothed
 
 
@@ -303,8 +324,27 @@ def _evaluate(
     if smooth_predictions and prob_array.size and hasattr(dataset, "indices"):
         video_ids = np.asarray([vid for vid, _ in dataset.indices])
         if video_ids.shape[0] == prob_array.shape[0]:
+            frame_indices = np.asarray(
+                [int(center) for _, center in dataset.indices], dtype=np.int64
+            )
+            seg_bounds_map = getattr(dataset, "video_segment_bounds", None)
+            segment_ids: Optional[np.ndarray] = None
+            if isinstance(seg_bounds_map, dict) and all(
+                vid in seg_bounds_map for vid, _ in dataset.indices
+            ):
+                segment_ids = np.asarray(
+                    [
+                        int(seg_bounds_map[vid][int(center)][0])
+                        for vid, center in dataset.indices
+                    ],
+                    dtype=np.int64,
+                )
             prob_array = _apply_rolling_median_probs(
-                prob_array, video_ids, smooth_window
+                prob_array,
+                video_ids,
+                smooth_window,
+                frame_indices=frame_indices,
+                segment_ids=segment_ids,
             )
             pred_array = prob_array.argmax(axis=1)
 

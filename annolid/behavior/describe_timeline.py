@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import csv
 from datetime import datetime, timezone
+import inspect
 import io
 import json
 import logging
@@ -162,6 +163,16 @@ def call_describe_with_resilience(
     backoffs = 0
     last_ts = float(last_request_at or 0.0)
 
+    accepts_stream = False
+    try:
+        sig = inspect.signature(describe_fn)
+        accepts_stream = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD or name == "stream"
+            for name, param in sig.parameters.items()
+        )
+    except (TypeError, ValueError):
+        accepts_stream = False
+
     while True:
         if cancel_event is not None and cancel_event.is_set():
             raise CaptionCancelledError("Cancelled by user.")
@@ -180,11 +191,10 @@ def call_describe_with_resilience(
         }
         if ollama_module is not None:
             call_kwargs["ollama_module"] = ollama_module
+        if accepts_stream:
+            call_kwargs["stream"] = stream
         try:
-            try:
-                text = describe_fn(stream=stream, **call_kwargs)
-            except TypeError:
-                text = describe_fn(**call_kwargs)
+            text = describe_fn(**call_kwargs)
             last_ts = time.monotonic()
             return str(text or ""), last_ts, backoffs
         except CaptionCancelledError:
@@ -212,10 +222,24 @@ def call_describe_with_resilience(
                 raise CaptionCancelledError("Cancelled by user.")
 
 
+def _parse_hhmmss_seconds(timestamp: str) -> Optional[float]:
+    parts = [p.strip() for p in str(timestamp or "").strip().split(":")]
+    if len(parts) not in (2, 3):
+        return None
+    try:
+        vals = [float(p) for p in parts]
+    except ValueError:
+        return None
+    if len(vals) == 2:
+        return vals[0] * 60.0 + vals[1]
+    return vals[0] * 3600.0 + vals[1] * 60.0 + vals[2]
+
+
 def build_timeline_intervals(
     *,
     points: Sequence[Mapping[str, Any]],
     end_frame: int,
+    fps: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Convert ordered timestamped points into inclusive non-overlapping intervals."""
     intervals: List[Dict[str, Any]] = []
@@ -243,6 +267,21 @@ def build_timeline_intervals(
     if not ordered:
         return intervals
 
+    resolved_fps: Optional[float] = None
+    if fps is not None:
+        try:
+            fps_val = float(fps)
+            if fps_val > 0.0:
+                resolved_fps = fps_val
+        except (TypeError, ValueError):
+            resolved_fps = None
+    if resolved_fps is None and len(ordered) >= 2:
+        t0 = _parse_hhmmss_seconds(ordered[0]["timestamp"])
+        t1 = _parse_hhmmss_seconds(ordered[-1]["timestamp"])
+        df = int(ordered[-1]["frame"]) - int(ordered[0]["frame"])
+        if t0 is not None and t1 is not None and (t1 - t0) > 0.0 and df > 0:
+            resolved_fps = float(df) / float(t1 - t0)
+
     max_end = max(int(end_frame), int(ordered[-1]["frame"]))
     for idx, point in enumerate(ordered):
         start_frame = int(point["frame"])
@@ -250,16 +289,18 @@ def build_timeline_intervals(
         if idx + 1 < len(ordered):
             next_frame = int(ordered[idx + 1]["frame"]) - 1
         next_frame = max(start_frame, min(next_frame, max_end))
+        if idx + 1 < len(ordered):
+            end_time = ordered[idx + 1]["timestamp"]
+        elif next_frame > start_frame and resolved_fps is not None:
+            end_time = format_hhmmss(float(next_frame) / resolved_fps)
+        else:
+            end_time = point["timestamp"]
         intervals.append(
             {
                 "start_frame": start_frame,
                 "end_frame": next_frame,
                 "start_time": point["timestamp"],
-                "end_time": (
-                    ordered[idx + 1]["timestamp"]
-                    if idx + 1 < len(ordered)
-                    else point["timestamp"]
-                ),
+                "end_time": end_time,
                 "description": point["description"],
             }
         )
@@ -377,8 +418,17 @@ def load_timeline_from_disk(
                         row = {"frame": frame, "timestamp": ts, "description": desc}
                         mapping[ts] = row
                         cleaned_points.append(row)
+                    saved_fps: Optional[float] = None
+                    try:
+                        raw_fps = payload.get("fps")
+                        if raw_fps is not None and float(raw_fps) > 0.0:
+                            saved_fps = float(raw_fps)
+                    except Exception:
+                        saved_fps = None
                     intervals = build_timeline_intervals(
-                        points=cleaned_points, end_frame=end_frame
+                        points=cleaned_points,
+                        end_frame=end_frame,
+                        fps=saved_fps,
                     )
                     if intervals:
                         return mapping, intervals
@@ -685,8 +735,18 @@ def describe_video_behavior_headless(
         if callable(on_progress):
             try:
                 on_progress(dict(info))
-            except Exception:
-                pass
+            except (
+                RuntimeError,
+                TypeError,
+                ValueError,
+                OSError,
+                AttributeError,
+                KeyError,
+            ):
+                logger.debug(
+                    "Behavior timeline progress callback failed",
+                    exc_info=True,
+                )
 
     video = CV2Video(resolved_video)
     try:
@@ -870,6 +930,7 @@ def describe_video_behavior_headless(
             intervals = build_timeline_intervals(
                 points=sorted_pts,
                 end_frame=resolved_end,
+                fps=fps,
             )
             sidecar_p: Optional[Path] = None
             csv_p: Optional[Path] = None
@@ -897,8 +958,10 @@ def describe_video_behavior_headless(
                 )
             return sorted_pts, intervals, sidecar_p, csv_p, log_p
 
+        newly_described = 0
+
         def _flush() -> None:
-            nonlocal last_request_at, total_backoffs, pending_done
+            nonlocal last_request_at, total_backoffs, pending_done, newly_described
             if not batch_images:
                 return
             batch_prompt = behavior_prompting.build_behavior_timeline_batch_prompt(
@@ -933,6 +996,7 @@ def describe_video_behavior_headless(
                     "description": desc_val,
                 }
                 timeline_points.append(latest_row)
+                newly_described += 1
             pending_done += len(batch_images)
             _persist_snapshot()
             processed_now = min(total_points, len(skipped_points) + pending_done)
@@ -1020,7 +1084,7 @@ def describe_video_behavior_headless(
         sorted_points, intervals, sidecar_path, csv_path, log_path = _persist_snapshot()
         lines = [f"{row['timestamp']}: {row['description']}" for row in sorted_points]
         result_payload: Dict[str, Any] = {
-            "ok": not rate_limited or bool(sorted_points),
+            "ok": (not rate_limited) or (newly_described > 0),
             "mode": "timeline",
             "video_path": str(resolved_video),
             "provider": resolved_provider,
@@ -1047,7 +1111,7 @@ def describe_video_behavior_headless(
                 f"Paused after provider rate limit with {len(sorted_points)}/{total_points} "
                 "point(s) saved; re-run to resume."
             )
-            if not sorted_points:
+            if newly_described == 0:
                 result_payload["error"] = rate_limit_error
         return result_payload
     except CaptionCancelledError:

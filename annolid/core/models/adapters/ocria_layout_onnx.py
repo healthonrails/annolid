@@ -577,7 +577,7 @@ def _decode_single_grid(
             vgap = max(bxs[b, 1] - bxs[a, 3], bxs[a, 1] - bxs[b, 3])
             xov = min(bxs[a, 2], bxs[b, 2]) - max(bxs[a, 0], bxs[b, 0])
             lim = 0.8 * min(hh[a], hh[b])
-            stacked = vgap < lim and vgap > -0.5 * hh[a] and xov > 0.0
+            stacked = vgap < lim and vgap > -0.5 * min(hh[a], hh[b]) and xov > 0.0
             forced = (
                 min(float(pair_logits[1, ia, ib]), float(pair_logits[2, ia, ib])) - 1.5
                 if stacked

@@ -1,5 +1,6 @@
 from collections import OrderedDict
 import inspect
+import logging
 import os
 import cv2
 import numpy as np
@@ -19,6 +20,8 @@ from annolid.utils.prompts import (
     parse_text_prompt,
     sanitize_and_nms_box_candidates,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class GroundingDINO:
@@ -104,8 +107,11 @@ class GroundingDINO:
         if callable(close_fn):
             try:
                 close_fn()
-            except Exception:
-                pass
+            except (AttributeError, OSError, RuntimeError, TypeError):
+                logger.debug(
+                    "Failed to close GroundingDINO ONNX session cleanly",
+                    exc_info=True,
+                )
         self.net = None
 
     def _encode_caption_cached(self, captions: str) -> Dict[str, object]:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import shutil
 import signal
@@ -12,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, Full, Queue
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set
+
+logger = logging.getLogger(__name__)
 
 
 def locate_yolo_cli() -> List[str]:
@@ -210,11 +213,15 @@ def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
             proc.send_signal(signal.CTRL_BREAK_EVENT)
         else:
             os.killpg(proc.pid, signal.SIGTERM)
-    except Exception:
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
         try:
             proc.terminate()
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError):
+            logger.debug(
+                "Failed to terminate YOLO CLI subprocess pid=%s",
+                getattr(proc, "pid", None),
+                exc_info=True,
+            )
 
 
 @dataclass(frozen=True)

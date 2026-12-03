@@ -47,10 +47,12 @@ class DPTHead(nn.Module):
         in_channels,
         features=256,
         use_bn=False,
-        out_channels=[256, 512, 1024, 1024],
+        out_channels=None,
         use_clstoken=False,
     ):
         super(DPTHead, self).__init__()
+        if out_channels is None:
+            out_channels = [256, 512, 1024, 1024]
 
         self.use_clstoken = use_clstoken
 

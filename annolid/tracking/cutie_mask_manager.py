@@ -392,8 +392,11 @@ class CutieMaskManager:
         ):
             try:
                 torch.mps.empty_cache()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError, OSError):
+                logger.debug(
+                    "Failed to empty PyTorch MPS cache during Cutie OOM fallback",
+                    exc_info=True,
+                )
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         logger.warning(

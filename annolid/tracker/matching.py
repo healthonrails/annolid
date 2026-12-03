@@ -107,8 +107,6 @@ def linear_assignment(cost_matrix: np.ndarray, thresh: float) -> tuple:
             - unmatched_a (tuple): A tuple containing the indices of unmatched rows.
             - unmatched_b (tuple): A tuple containing the indices of unmatched columns.
     """
-    import lap
-
     if cost_matrix.size == 0:
         return (
             np.empty((0, 2), dtype=int),
@@ -116,19 +114,71 @@ def linear_assignment(cost_matrix: np.ndarray, thresh: float) -> tuple:
             tuple(range(cost_matrix.shape[1])),
         )
 
-    matches, unmatched_a, unmatched_b = [], [], []
-    cost, x, y = lap.lapjv(cost_matrix, extend_cost=True, cost_limit=thresh)
+    try:
+        import lap
 
-    for ix, mx in enumerate(x):
-        if mx >= 0:
-            matches.append([ix, mx])
+        matches, unmatched_a, unmatched_b = [], [], []
+        cost, x, y = lap.lapjv(cost_matrix, extend_cost=True, cost_limit=thresh)
 
-    unmatched_a = np.where(x < 0)[0]
-    unmatched_b = np.where(y < 0)[0]
+        for ix, mx in enumerate(x):
+            if mx >= 0:
+                matches.append([ix, mx])
 
-    matches = np.asarray(matches)
+        unmatched_a = np.where(x < 0)[0]
+        unmatched_b = np.where(y < 0)[0]
 
-    return matches, unmatched_a, unmatched_b
+        matches = np.asarray(matches)
+
+        return matches, unmatched_a, unmatched_b
+    except ImportError:
+        from scipy.optimize import linear_sum_assignment
+
+        cost_arr = np.asarray(cost_matrix, dtype=np.float64)
+        n_rows, n_cols = cost_arr.shape
+        finite_vals = cost_arr[np.isfinite(cost_arr)]
+        fill_val = max(
+            float(thresh) + 1.0,
+            (float(np.max(finite_vals)) + 1.0) if finite_vals.size else 1.0,
+        )
+        safe_cost = np.where(np.isfinite(cost_arr), cost_arr, fill_val)
+        row_ind, col_ind = linear_sum_assignment(safe_cost)
+        matched_pairs = [
+            [int(r), int(c)]
+            for r, c in zip(row_ind.tolist(), col_ind.tolist())
+            if cost_arr[r, c] <= thresh
+        ]
+        matched_rows = {pair[0] for pair in matched_pairs}
+        matched_cols = {pair[1] for pair in matched_pairs}
+        unmatched_a = np.asarray(
+            [r for r in range(n_rows) if r not in matched_rows], dtype=int
+        )
+        unmatched_b = np.asarray(
+            [c for c in range(n_cols) if c not in matched_cols], dtype=int
+        )
+        matches = (
+            np.asarray(matched_pairs, dtype=int)
+            if matched_pairs
+            else np.empty((0, 2), dtype=int)
+        )
+        return matches, unmatched_a, unmatched_b
+
+
+def _bbox_ious_numpy(atlbrs: np.ndarray, btlbrs: np.ndarray) -> np.ndarray:
+    a = np.asarray(atlbrs, dtype=np.float64)
+    b = np.asarray(btlbrs, dtype=np.float64)
+    if a.size == 0 or b.size == 0:
+        return np.zeros((len(a), len(b)), dtype=np.float64)
+    xx1 = np.maximum(a[:, None, 0], b[None, :, 0])
+    yy1 = np.maximum(a[:, None, 1], b[None, :, 1])
+    xx2 = np.minimum(a[:, None, 2], b[None, :, 2])
+    yy2 = np.minimum(a[:, None, 3], b[None, :, 3])
+    iw = np.maximum(0.0, xx2 - xx1)
+    ih = np.maximum(0.0, yy2 - yy1)
+    inter = iw * ih
+    area_a = np.maximum(0.0, a[:, 2] - a[:, 0]) * np.maximum(0.0, a[:, 3] - a[:, 1])
+    area_b = np.maximum(0.0, b[:, 2] - b[:, 0]) * np.maximum(0.0, b[:, 3] - b[:, 1])
+    union = area_a[:, None] + area_b[None, :] - inter
+    return np.where(union > 0.0, inter / np.where(union > 0.0, union, 1.0), 0.0)
 
 
 def ious(atlbrs, btlbrs):
@@ -138,18 +188,18 @@ def ious(atlbrs, btlbrs):
     :param btlbrs: list[tlbr] | np.ndarray
     :return: ious np.ndarray
     """
-    from cython_bbox import bbox_overlaps as bbox_ious
+    ious_mat = np.zeros((len(atlbrs), len(btlbrs)), dtype=np.float64)
+    if ious_mat.size == 0:
+        return ious_mat
 
-    ious = np.zeros((len(atlbrs), len(btlbrs)), dtype=np.float)
-    if ious.size == 0:
-        return ious
+    a_arr = np.ascontiguousarray(atlbrs, dtype=np.float64)
+    b_arr = np.ascontiguousarray(btlbrs, dtype=np.float64)
+    try:
+        from cython_bbox import bbox_overlaps as bbox_ious
 
-    ious = bbox_ious(
-        np.ascontiguousarray(atlbrs, dtype=np.float),
-        np.ascontiguousarray(btlbrs, dtype=np.float),
-    )
-
-    return ious
+        return bbox_ious(a_arr, b_arr)
+    except ImportError:
+        return _bbox_ious_numpy(a_arr, b_arr)
 
 
 def tlbr_expand(tlbr, scale=1.2):
@@ -228,15 +278,19 @@ def embedding_distance(tracks, detections, metric="cosine"):
         Cost matrix for the embeddings of the tracks and detections.
     """
     # Initialize cost matrix with zeros
-    cost_matrix = np.zeros((len(tracks), len(detections)), dtype=np.float)
+    cost_matrix = np.zeros((len(tracks), len(detections)), dtype=np.float64)
 
     # Check if cost matrix is empty
     if cost_matrix.size == 0:
         return cost_matrix
 
     # Convert detection and track features to numpy arrays
-    det_features = np.asarray([track.curr_feat for track in detections], dtype=np.float)
-    track_features = np.asarray([track.smooth_feat for track in tracks], dtype=np.float)
+    det_features = np.asarray(
+        [track.curr_feat for track in detections], dtype=np.float64
+    )
+    track_features = np.asarray(
+        [track.smooth_feat for track in tracks], dtype=np.float64
+    )
 
     # Calculate the distance matrix between track and detection embeddings
     # using the specified metric

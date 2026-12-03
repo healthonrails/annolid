@@ -30,6 +30,8 @@ from annolid.utils.tb_utils import (
 )
 from annolid.utils.runs import allocate_run_dir, shared_runs_root
 
+logger = logging.getLogger(__name__)
+
 
 def _get_device() -> str:
     """Return the best available torch device for Mask R-CNN training.
@@ -147,15 +149,20 @@ class MaskRCNNTBLogger:
             try:
                 self._csv_file.flush()
                 self._csv_file.close()
-            except Exception:
-                pass
+            except (OSError, ValueError):
+                logger.debug(
+                    "Failed flushing or closing Mask R-CNN metrics CSV", exc_info=True
+                )
         w = self._writer
         if w is not None:
             try:
                 w.flush()
                 w.close()
-            except Exception:
-                pass
+            except (OSError, RuntimeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed flushing or closing Mask R-CNN TensorBoard writer",
+                    exc_info=True,
+                )
 
     # --- logging methods ----------------------------------------------------
 
@@ -195,8 +202,12 @@ class MaskRCNNTBLogger:
             for k, v in loss_dict.items():
                 row[k] = float(v.item() if hasattr(v, "item") else v)
             self._csv_writer.writerow(row)  # type: ignore[union-attr]
-        except Exception:
-            pass
+        except (OSError, csv.Error, ValueError, TypeError, RuntimeError):
+            logger.debug(
+                "Failed writing Mask R-CNN iteration %s metrics to CSV",
+                iteration,
+                exc_info=True,
+            )
         self._last_step_logged = iteration
 
     def log_eval(self, eval_results: Dict[str, float], iteration: int) -> None:
@@ -226,8 +237,12 @@ class MaskRCNNTBLogger:
                 safe = _sanitize_tb_image_tensor(img)
                 w.add_image("maskrcnn/loss_curve", safe, iteration)
                 w.flush()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError, TypeError, ImportError):
+            logger.debug(
+                "Failed rendering or logging Mask R-CNN loss curve at iter %s",
+                iteration,
+                exc_info=True,
+            )
 
     def log_sample_images(
         self, images: list, targets: list, iteration: int, max_samples: int = 4
@@ -268,8 +283,20 @@ class MaskRCNNTBLogger:
             safe = _sanitize_tb_image_tensor(grid)
             w.add_image("maskrcnn/train_samples", safe, iteration)
             w.flush()
-        except Exception:
-            pass
+        except (
+            ImportError,
+            OSError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+        ):
+            logger.debug(
+                "Failed logging Mask R-CNN training sample images at iter %s",
+                iteration,
+                exc_info=True,
+            )
 
     def log_prediction_images(
         self, images: list, predictions: list, iteration: int, max_samples: int = 4
@@ -328,8 +355,20 @@ class MaskRCNNTBLogger:
             safe = _sanitize_tb_image_tensor(grid)
             w.add_image("maskrcnn/val_predictions", safe, iteration)
             w.flush()
-        except Exception:
-            pass
+        except (
+            ImportError,
+            OSError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+        ):
+            logger.debug(
+                "Failed logging Mask R-CNN validation prediction images at iter %s",
+                iteration,
+                exc_info=True,
+            )
 
     def finalize(self, *, ok: bool, error: Optional[str] = None) -> None:
         """Write final status text and flush."""
@@ -343,8 +382,11 @@ class MaskRCNNTBLogger:
             w.add_text("annolid/error", f"```\n{error}\n```", step)
         try:
             w.flush()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, AttributeError):
+            logger.debug(
+                "Failed flushing Mask R-CNN TensorBoard writer on finalize",
+                exc_info=True,
+            )
 
 
 class Segmentor:

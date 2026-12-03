@@ -18,6 +18,8 @@ except ModuleNotFoundError:  # pragma: no cover
 
     serial = SimpleNamespace(Serial=_MissingPySerial, SerialException=Exception)
 
+logger = logging.getLogger(__name__)
+
 
 class BpodStateMachine:
     """
@@ -68,8 +70,18 @@ class BpodStateMachine:
         if ser:
             try:
                 self.send_command("Z")  # Disconnect command
-            except Exception:
-                pass
+            except (
+                serial.SerialException,
+                OSError,
+                RuntimeError,
+                AttributeError,
+                ValueError,
+            ):
+                logger.debug(
+                    "Failed to send Bpod disconnect command before closing port %s",
+                    self.port,
+                    exc_info=True,
+                )
             finally:
                 try:
                     ser.close()

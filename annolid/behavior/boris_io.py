@@ -513,7 +513,9 @@ def import_boris_project(
             or None
         )
         b_type_str = str(b_entry.get("type") or "State event").strip().lower()
-        is_state = "point" not in b_type_str
+        from annolid.behavior.event_utils import is_point_behavior_type
+
+        is_state = not is_point_behavior_type(b_type_str)
         state_by_code[raw_code] = is_state
         state_by_code[b_name] = is_state
 
@@ -534,6 +536,16 @@ def import_boris_project(
         b_color = str(b_entry.get("color") or "").strip() or None
 
         # Parse BORIS modifier sets attached to this behavior
+        def _unique_mod_id(base_label: str) -> str:
+            base_mid = _slugify_id(base_label, f"mod_{len(modifiers) + 1}")
+            existing_mids = {m.id for m in modifiers}
+            candidate = base_mid
+            suffix = 2
+            while candidate in existing_mids:
+                candidate = f"{base_mid}_{suffix}"
+                suffix += 1
+            return candidate
+
         beh_mod_ids: List[str] = []
         raw_mods = b_entry.get("modifiers")
         if isinstance(raw_mods, Mapping):
@@ -554,16 +566,12 @@ def import_boris_project(
                     lookup_k = (group_name.lower(), val_name.lower())
                     mid = mod_by_key.get(lookup_k)
                     if mid is None:
-                        base_mid = _slugify_id(
+                        base_label = (
                             f"{group_name}_{val_name}"
                             if group_name.lower() != val_name.lower()
-                            else val_name,
-                            f"mod_{len(modifiers) + 1}",
+                            else val_name
                         )
-                        existing_mids = {m.id for m in modifiers}
-                        mid = base_mid
-                        if mid in existing_mids:
-                            mid = f"{base_mid}_{len(modifiers) + 1}"
+                        mid = _unique_mod_id(base_label)
                         modifiers.append(
                             ModifierDefinition(
                                 id=mid,
@@ -592,7 +600,12 @@ def import_boris_project(
                         lookup_k = (group_name.lower(), val_name.lower())
                         mid = mod_by_key.get(lookup_k)
                         if mid is None:
-                            mid = _slugify_id(val_name, f"mod_{len(modifiers) + 1}")
+                            base_label = (
+                                f"{group_name}_{val_name}"
+                                if group_name.lower() != val_name.lower()
+                                else val_name
+                            )
+                            mid = _unique_mod_id(base_label)
                             modifiers.append(
                                 ModifierDefinition(
                                     id=mid,
@@ -610,7 +623,7 @@ def import_boris_project(
                     lookup_k = ("default", val_name.lower())
                     mid = mod_by_key.get(lookup_k)
                     if mid is None:
-                        mid = _slugify_id(val_name, f"mod_{len(modifiers) + 1}")
+                        mid = _unique_mod_id(val_name)
                         modifiers.append(
                             ModifierDefinition(
                                 id=mid,
@@ -970,7 +983,8 @@ def export_boris_project(
         ordered_rows = sorted(
             obs.events,
             key=lambda r: (
-                float(r.recording_time or 0.0),
+                0 if r.recording_time is not None else 1,
+                float(r.recording_time) if r.recording_time is not None else 0.0,
                 0 if r.event_kind == "end" else 1,
                 r.line_number,
             ),
@@ -1128,38 +1142,17 @@ def write_annolid_events_csv(
     return out
 
 
-def write_boris_tabular_csv(
+def _build_boris_tabular_rows(
     rows: Iterable[ParsedEventRow | Mapping[str, object]],
-    path: Path | str,
     *,
     observation_id: str = "Observation_1",
     media_file: str = "",
     schema: Optional[ProjectSchema] = None,
-    delimiter: Optional[str] = None,
-) -> Path:
-    """Write BORIS Tabular Events CSV/TSV (``Status`` = START / STOP / POINT)."""
-    out = Path(path)
-    delim = delimiter or ("\t" if out.suffix.lower() == ".tsv" else ",")
+) -> List[List[str]]:
     parsed = _normalize_event_stream(rows)
     beh_map = schema.behavior_map() if schema else {}
     cat_map = schema.category_map() if schema else {}
-
-    buf = io.StringIO()
-    writer = csv.writer(buf, delimiter=delim)
-    writer.writerow(
-        [
-            "Observation id",
-            "Media file",
-            "Subject",
-            "Behavior",
-            "Behavioral category",
-            "Modifiers",
-            "Behavior type",
-            "Time",
-            "Status",
-            "Comment",
-        ]
-    )
+    out_rows: List[List[str]] = []
     for row in parsed:
         if row.recording_time is None or not row.behavior:
             continue
@@ -1177,7 +1170,7 @@ def write_boris_tabular_csv(
         else:
             btype = "STATE"
             status = "START"
-        writer.writerow(
+        out_rows.append(
             [
                 observation_id,
                 media_file,
@@ -1191,11 +1184,10 @@ def write_boris_tabular_csv(
                 row.comment or "",
             ]
         )
-    atomic_write_text(out, buf.getvalue(), encoding="utf-8")
-    return out
+    return out_rows
 
 
-def write_boris_aggregated_csv(
+def write_boris_tabular_csv(
     rows: Iterable[ParsedEventRow | Mapping[str, object]],
     path: Path | str,
     *,
@@ -1204,9 +1196,82 @@ def write_boris_aggregated_csv(
     schema: Optional[ProjectSchema] = None,
     delimiter: Optional[str] = None,
 ) -> Path:
-    """Write BORIS Aggregated Events CSV/TSV (``Start (s)``, ``Stop (s)``, ``Duration (s)``)."""
+    """Write BORIS Tabular Events CSV/TSV (``Status`` = START / STOP / POINT)."""
     out = Path(path)
     delim = delimiter or ("\t" if out.suffix.lower() == ".tsv" else ",")
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=delim)
+    writer.writerow(
+        [
+            "Observation id",
+            "Media file",
+            "Subject",
+            "Behavior",
+            "Behavioral category",
+            "Modifiers",
+            "Behavior type",
+            "Time",
+            "Status",
+            "Comment",
+        ]
+    )
+    for rec in _build_boris_tabular_rows(
+        rows,
+        observation_id=observation_id,
+        media_file=media_file,
+        schema=schema,
+    ):
+        writer.writerow(rec)
+    atomic_write_text(out, buf.getvalue(), encoding="utf-8")
+    return out
+
+
+def write_boris_observations_tabular_csv(
+    observations: Sequence[BorisObservation],
+    path: Path | str,
+    *,
+    schema: Optional[ProjectSchema] = None,
+    delimiter: Optional[str] = None,
+) -> Path:
+    """Write BORIS Tabular Events CSV/TSV across multiple observations, preserving each observation_id."""
+    out = Path(path)
+    delim = delimiter or ("\t" if out.suffix.lower() == ".tsv" else ",")
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=delim)
+    writer.writerow(
+        [
+            "Observation id",
+            "Media file",
+            "Subject",
+            "Behavior",
+            "Behavioral category",
+            "Modifiers",
+            "Behavior type",
+            "Time",
+            "Status",
+            "Comment",
+        ]
+    )
+    for obs in observations:
+        media_file = obs.media_files[0] if obs.media_files else ""
+        for rec in _build_boris_tabular_rows(
+            obs.events,
+            observation_id=obs.observation_id,
+            media_file=media_file,
+            schema=schema,
+        ):
+            writer.writerow(rec)
+    atomic_write_text(out, buf.getvalue(), encoding="utf-8")
+    return out
+
+
+def _build_boris_aggregated_records(
+    rows: Iterable[ParsedEventRow | Mapping[str, object]],
+    *,
+    observation_id: str = "Observation_1",
+    media_file: str = "",
+    schema: Optional[ProjectSchema] = None,
+) -> List[List[str]]:
     parsed = _normalize_event_stream(rows)
     beh_map = schema.behavior_map() if schema else {}
     cat_map = schema.category_map() if schema else {}
@@ -1220,7 +1285,8 @@ def write_boris_aggregated_csv(
     ordered = sorted(
         parsed,
         key=lambda r: (
-            float(r.recording_time or 0.0),
+            0 if r.recording_time is not None else 1,
+            float(r.recording_time) if r.recording_time is not None else 0.0,
             r.line_number,
         ),
     )
@@ -1341,6 +1407,21 @@ def write_boris_aggregated_csv(
                     open_queues[series_key].append(start_row)
 
     agg_records.sort(key=lambda item: item[0])
+    return [rec for _sort_t, rec in agg_records]
+
+
+def write_boris_aggregated_csv(
+    rows: Iterable[ParsedEventRow | Mapping[str, object]],
+    path: Path | str,
+    *,
+    observation_id: str = "Observation_1",
+    media_file: str = "",
+    schema: Optional[ProjectSchema] = None,
+    delimiter: Optional[str] = None,
+) -> Path:
+    """Write BORIS Aggregated Events CSV/TSV (``Start (s)``, ``Stop (s)``, ``Duration (s)``)."""
+    out = Path(path)
+    delim = delimiter or ("\t" if out.suffix.lower() == ".tsv" else ",")
     buf = io.StringIO()
     writer = csv.writer(buf, delimiter=delim)
     writer.writerow(
@@ -1359,8 +1440,54 @@ def write_boris_aggregated_csv(
             "Comment stop",
         ]
     )
-    for _sort_t, rec in agg_records:
+    for rec in _build_boris_aggregated_records(
+        rows,
+        observation_id=observation_id,
+        media_file=media_file,
+        schema=schema,
+    ):
         writer.writerow(rec)
+    atomic_write_text(out, buf.getvalue(), encoding="utf-8")
+    return out
+
+
+def write_boris_observations_aggregated_csv(
+    observations: Sequence[BorisObservation],
+    path: Path | str,
+    *,
+    schema: Optional[ProjectSchema] = None,
+    delimiter: Optional[str] = None,
+) -> Path:
+    """Write BORIS Aggregated Events CSV/TSV per observation, pairing START/STOP within each observation."""
+    out = Path(path)
+    delim = delimiter or ("\t" if out.suffix.lower() == ".tsv" else ",")
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=delim)
+    writer.writerow(
+        [
+            "Observation id",
+            "Media file",
+            "Subject",
+            "Behavior",
+            "Behavioral category",
+            "Modifiers",
+            "Behavior type",
+            "Start (s)",
+            "Stop (s)",
+            "Duration (s)",
+            "Comment start",
+            "Comment stop",
+        ]
+    )
+    for obs in observations:
+        media_file = obs.media_files[0] if obs.media_files else ""
+        for rec in _build_boris_aggregated_records(
+            obs.events,
+            observation_id=obs.observation_id,
+            media_file=media_file,
+            schema=schema,
+        ):
+            writer.writerow(rec)
     atomic_write_text(out, buf.getvalue(), encoding="utf-8")
     return out
 
@@ -1399,9 +1526,12 @@ def materialize_boris_project(
         if allowed_obs is not None and obs.observation_id not in allowed_obs:
             continue
         safe_stem = _slugify_id(obs.observation_id, "observation")
-        csv_path = out_dir / f"{safe_stem}_events.csv"
-        if csv_path in obs_csvs.values():
-            csv_path = out_dir / f"{safe_stem}_{len(obs_csvs) + 1}_events.csv"
+        out_path = out_dir / f"{safe_stem}_events.csv"
+        suffix_idx = 2
+        while out_path in obs_csvs.values() or out_path.exists():
+            out_path = out_dir / f"{safe_stem}_{suffix_idx}_events.csv"
+            suffix_idx += 1
+        csv_path = out_path
         write_annolid_events_csv(obs.events, csv_path)
         obs_csvs[obs.observation_id] = csv_path
 

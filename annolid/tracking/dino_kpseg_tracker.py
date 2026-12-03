@@ -46,7 +46,7 @@ from annolid.tracking.video_seed_utils import (
     normalize_tracking_frame_range,
     report_processor_progress,
 )
-from annolid.utils.annotation_store import AnnotationStore
+from annolid.utils.annotation_store import AnnotationStore, AnnotationStoreError
 from annolid.utils.files import (
     find_manual_labeled_json_files,
     get_frame_number_from_json,
@@ -572,8 +572,19 @@ class DinoKPSEGVideoProcessor:
                     "Using requested seed frame %s for DinoKPSEG tracking.", requested
                 )
                 return resolved
-        except Exception:
-            pass
+        except (
+            AnnotationStoreError,
+            OSError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+        ):
+            logger.debug(
+                "Requested seed frame %s could not be loaded for DinoKPSEG tracking",
+                requested,
+                exc_info=True,
+            )
 
         base_seed = manual_seed
         available_frames: List[int] = []
@@ -594,8 +605,19 @@ class DinoKPSEGVideoProcessor:
                     base_seed = self.annotation_parser.read_manual_annotation(
                         int(candidate), candidate_path
                     )
-                except Exception:
-                    pass
+                except (
+                    AnnotationStoreError,
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                ):
+                    logger.debug(
+                        "Candidate seed frame %s could not be loaded for DinoKPSEG tracking",
+                        candidate,
+                        exc_info=True,
+                    )
 
         tracked_candidate = find_latest_tracked_frame_before(
             self.video_result_folder,
@@ -1153,16 +1175,16 @@ class DinoKPSEGVideoProcessor:
                     prev_xy = (
                         (float(prev.x), float(prev.y)) if prev is not None else None
                     )
-                    projected = self._project_coord_to_instance_mask(
-                        coord, context, fallback_xy=prev_xy
-                    )
                     ok = self._is_kpseg_measurement_reliable(
                         context=context,
-                        coord=projected,
+                        coord=coord,
                         score=float(score),
                         prev=prev,
                         min_score=min_score,
                         instance_fallback=instance_fallback,
+                    )
+                    projected = self._project_coord_to_instance_mask(
+                        coord, context, fallback_xy=prev_xy
                     )
 
                     input_coord = projected
@@ -1266,16 +1288,9 @@ class DinoKPSEGVideoProcessor:
             key = self._keypoint_key(context.instance_key, str(label))
             prev = context.instance.keypoints.get(key)
             score = float(scores[idx]) if idx < len(scores) else 0.0
-            coord = self._project_coord_to_instance_mask(
-                coords[idx],
-                context,
-                fallback_xy=(float(prev.x), float(prev.y))
-                if prev is not None
-                else None,
-            )
             ok = self._is_kpseg_measurement_reliable(
                 context=context,
-                coord=coord,
+                coord=coords[idx],
                 score=score,
                 prev=prev,
                 min_score=min_score,
@@ -1373,22 +1388,21 @@ class DinoKPSEGVideoProcessor:
             key = self._keypoint_key(context.instance_key, str(label))
             prev = context.instance.keypoints.get(key)
             prev_xy = (float(prev.x), float(prev.y)) if prev is not None else None
-            projected = self._project_coord_to_instance_mask(
-                coord, context, fallback_xy=prev_xy
-            )
             reliable = self._is_kpseg_measurement_reliable(
                 context=context,
-                coord=projected,
+                coord=coord,
                 score=float(score),
                 prev=prev,
                 min_score=min_score,
                 instance_fallback=instance_fallback,
             )
+            projected = self._project_coord_to_instance_mask(
+                coord, context, fallback_xy=prev_xy
+            )
 
             if not reliable and fallback_to_track and prev is not None:
                 coord = prev_xy or projected
                 score = float(prev.confidence)
-                prev.misses += 1
             elif reliable and prev is not None and blend_alpha < 1.0:
                 x = blend_alpha * float(projected[0]) + (1.0 - blend_alpha) * float(
                     prev.x
@@ -1397,17 +1411,11 @@ class DinoKPSEGVideoProcessor:
                     prev.y
                 )
                 coord = (float(x), float(y))
-                prev.misses = 0
             elif not reliable:
                 coord = self._project_coord_to_instance_mask(
                     projected, context, fallback_xy=prev_xy
                 )
                 score = float(max(0.0, min(float(score), min_score)))
-                if prev is not None:
-                    prev.misses += 1
-            elif prev is not None:
-                coord = projected
-                prev.misses = 0
             else:
                 coord = projected
 

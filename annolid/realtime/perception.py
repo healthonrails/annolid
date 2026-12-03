@@ -187,9 +187,10 @@ class PerceptionProcess:
                 from annolid.realtime.mediapipe_engine import MediaPipeEngine
 
                 if not MediaPipeEngine.is_installed():
-                    logger.info("MediaPipe not found. Attempting installation...")
-                    if not MediaPipeEngine.install():
-                        raise ImportError("Failed to install MediaPipe automatically.")
+                    raise ImportError(
+                        "MediaPipe is not installed. Install it explicitly with "
+                        "`pip install mediapipe` before using a MediaPipe realtime model."
+                    )
 
                 logger.info("Loading MediaPipe engine: %s", model_ref)
                 model = await asyncio.to_thread(MediaPipeEngine, model_ref)
@@ -880,8 +881,11 @@ class PerceptionProcess:
                     )
                 else:
                     cv2.destroyAllWindows()
-            except Exception:
-                pass
+            except (cv2.error, RuntimeError, OSError, AttributeError):
+                logger.debug(
+                    "Failed to close OpenCV visualization windows during shutdown",
+                    exc_info=True,
+                )
 
         if cleanup_errors:
             logger.error(
@@ -922,7 +926,10 @@ def create_config_from_args(argv: Optional[List[str]] = None) -> Config:
         "--model", type=str, default="yolo11n-seg.pt", help="YOLO model file name"
     )
     parser.add_argument(
-        "--publisher", type=str, default="tcp://*:5555", help="ZeroMQ publisher address"
+        "--publisher",
+        type=str,
+        default="tcp://127.0.0.1:5555",
+        help="ZeroMQ publisher address",
     )
     parser.add_argument(
         "--targets", type=str, nargs="+", default=["mouse"], help="Target class names"

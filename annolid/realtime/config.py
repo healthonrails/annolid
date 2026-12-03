@@ -13,7 +13,7 @@ class Config:
     server_address: str = "localhost"
     server_port: int = 5002
     model_base_name: str = "yolo11n-seg.pt"
-    publisher_address: str = "tcp://*:5555"
+    publisher_address: str = "tcp://127.0.0.1:5555"
     target_behaviors: List[str] = field(default_factory=lambda: ["mouse"])
     confidence_threshold: float = 0.25
     frame_width: int = 640

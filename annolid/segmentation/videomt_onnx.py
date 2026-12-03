@@ -28,7 +28,7 @@ from annolid.annotation.keypoints import save_labels
 from annolid.annotation.masks import mask_to_polygons
 from annolid.core.media.video import CV2Video
 from annolid.gui.shape import Shape
-from annolid.utils.annotation_store import load_labelme_json
+from annolid.utils.annotation_store import AnnotationStore, load_labelme_json
 from annolid.utils.cancellation import (
     InferenceCancelledError,
     is_stop_requested,
@@ -231,6 +231,8 @@ class VideoMTOnnxVideoProcessor:
         self.video_path = str(video_path)
         self.video_loader = CV2Video(self.video_path)
         first_frame = self.video_loader.get_first_frame()
+        if first_frame is None:
+            raise RuntimeError(f"Video contains no readable frames: {self.video_path}")
         self.video_height, self.video_width = (
             int(first_frame.shape[0]),
             int(first_frame.shape[1]),
@@ -283,8 +285,11 @@ class VideoMTOnnxVideoProcessor:
     def cleanup(self) -> None:
         try:
             self.video_loader.release()
-        except Exception:
-            pass
+        except (cv2.error, OSError, RuntimeError, AttributeError):
+            logger.debug(
+                "Failed to release VideoMT video_loader during cleanup",
+                exc_info=True,
+            )
         self._session = None
 
     def _resolve_model_path(self, kwargs: dict[str, Any]) -> Path:
@@ -457,6 +462,17 @@ class VideoMTOnnxVideoProcessor:
         if legacy.exists():
             return legacy
 
+        store = AnnotationStore.for_frame_path(primary)
+        try:
+            if store.has_frame_fast(int(frame_idx)):
+                return primary
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            logger.debug(
+                "Failed to probe VideoMT seed frame %s in AnnotationStore",
+                frame_idx,
+                exc_info=True,
+            )
+
         candidates_by_frame: dict[int, Path] = {}
         for path in self.results_folder.glob("*.json"):
             try:
@@ -474,10 +490,26 @@ class VideoMTOnnxVideoProcessor:
             except Exception:
                 continue
 
+        try:
+            for idx in store.iter_frame_numbers_fast():
+                candidates_by_frame.setdefault(
+                    int(idx), self._frame_json_path(int(idx))
+                )
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            logger.debug(
+                "Failed to enumerate VideoMT candidate frames from AnnotationStore",
+                exc_info=True,
+            )
+
         chosen = _choose_seed_frame(int(frame_idx), list(candidates_by_frame.keys()))
         if chosen is not None:
             chosen_path = candidates_by_frame.get(chosen)
-            if chosen_path is not None and chosen_path.exists():
+            has_store_seed = False
+            try:
+                has_store_seed = bool(store.has_frame_fast(int(chosen)))
+            except Exception:
+                has_store_seed = False
+            if chosen_path is not None and (chosen_path.exists() or has_store_seed):
                 if int(chosen) != int(frame_idx):
                     logger.info(
                         "VideoMT seed fallback: requested frame %s, using seed frame %s (%s).",
@@ -991,7 +1023,7 @@ class VideoMTOnnxVideoProcessor:
         start = max(0, int(start_frame))
         end = (
             self.num_frames - 1
-            if int(end_frame) < 0
+            if (end_frame is None or int(end_frame) < 0)
             else min(int(end_frame), self.num_frames - 1)
         )
         if start > end:

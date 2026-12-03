@@ -14,6 +14,10 @@ import numpy as np
 import torch
 from PIL import Image, ImageOps
 
+from annolid.domain.pose_metrics import (
+    default_oks_sigmas,
+    oks_from_error,
+)
 from annolid.segmentation.dino_kpseg.cli_utils import normalize_device
 from annolid.segmentation.dino_kpseg.data import (
     _image_to_label_path,
@@ -557,28 +561,6 @@ def _collect_gt_candidates(
     return candidates
 
 
-def _default_oks_sigma_for_name(name: str) -> float:
-    token = str(name or "").strip().lower()
-    if token and any(k in token for k in ("nose", "snout", "muzzle")):
-        return 0.026
-    return 0.067
-
-
-def default_oks_sigmas(
-    *,
-    kpt_count: int,
-    keypoint_names: Optional[Sequence[str]] = None,
-) -> List[float]:
-    names = list(keypoint_names or [])
-    out: List[float] = []
-    for idx in range(int(kpt_count)):
-        if idx < len(names):
-            out.append(float(_default_oks_sigma_for_name(str(names[idx]))))
-        else:
-            out.append(0.067)
-    return out
-
-
 def _gt_instance_scale_px(
     gt_kpts: np.ndarray,
     *,
@@ -603,8 +585,10 @@ def _gt_instance_scale_px(
         return None
     box_w = max(xs) - min(xs)
     box_h = max(ys) - min(ys)
-    area = max(1.0, float(box_w) * float(box_h))
-    return float(math.sqrt(area))
+    raw_area = float(box_w) * float(box_h)
+    if raw_area > 0.0:
+        return float(math.sqrt(max(1.0, raw_area)))
+    return float(max(1.0, float(box_w), float(box_h)))
 
 
 def _min_error_and_scale_px(
@@ -644,19 +628,6 @@ def _min_error_and_scale_px(
     if best_err is None or best_scale is None:
         return None
     return (float(best_err), float(best_scale))
-
-
-def oks_from_error(
-    *,
-    error_px: float,
-    scale_px: float,
-    sigma: float,
-) -> float:
-    err = max(0.0, float(error_px))
-    s = max(1e-6, float(scale_px))
-    k = max(1e-6, float(sigma))
-    denom = 2.0 * (s**2) * (k**2)
-    return float(math.exp(-(err**2) / denom))
 
 
 def _min_error_px(

@@ -12,7 +12,9 @@ from __future__ import annotations
 import ast
 import json
 import math
+import os
 import random
+import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
@@ -268,8 +270,11 @@ class PolygonFrameDataset(Dataset):
                 # use vector from centroid to the furthest intruder point
                 # and compare to vector from centroid to resident.
                 intruder_coords = _parse_array(row.get("intruder_features", []))
-                if intruder_coords and distance > 0.0:
-                    arr = np.asarray(intruder_coords, dtype=float).reshape(-1, 2)
+                even_len = (len(intruder_coords) // 2) * 2
+                if even_len >= 2 and distance > 0.0:
+                    arr = np.asarray(intruder_coords[:even_len], dtype=float).reshape(
+                        -1, 2
+                    )
                     centroid_arr = np.asarray(centroid_i[:2], dtype=float)
                     offsets = arr - centroid_arr
                     dists = np.linalg.norm(offsets, axis=1)
@@ -366,14 +371,15 @@ class PolygonFrameDataset(Dataset):
             padded = _pad_or_truncate(parsed, self._polygon_lengths[col])
             if self.feature_config.rescale_coordinates and len(padded) >= 2:
                 # treat pairs as x,y; clip to [0,1] after scaling
-                arr = np.asarray(padded, dtype=float).reshape(-1, 2)
+                even_len = (len(padded) // 2) * 2
+                arr = np.asarray(padded[:even_len], dtype=float).reshape(-1, 2)
                 arr[:, 0] = np.clip(
                     arr[:, 0] / max(self.feature_config.frame_width, 1), 0.0, 1.0
                 )
                 arr[:, 1] = np.clip(
                     arr[:, 1] / max(self.feature_config.frame_height, 1), 0.0, 1.0
                 )
-                padded = arr.flatten().tolist()
+                padded = arr.flatten().tolist() + list(padded[even_len:])
             values.extend(padded)
 
         for col in self.feature_config.extra_cols:
@@ -707,12 +713,15 @@ def _make_loss(
 
             with torch.no_grad():
                 true_dist = torch.zeros_like(log_probs)
-                true_dist.fill_(self.smoothing / (num_classes - 1))
-                true_dist.scatter_(1, targets.unsqueeze(1), 1.0 - self.smoothing)
+                if num_classes <= 1:
+                    true_dist.fill_(1.0)
+                else:
+                    true_dist.fill_(self.smoothing / (num_classes - 1))
+                    true_dist.scatter_(1, targets.unsqueeze(1), 1.0 - self.smoothing)
 
             nll_loss = -(true_dist * log_probs).sum(dim=1)
             weights = self.weights[targets]
-            loss = (nll_loss * weights).sum() / weights.sum()
+            loss = (nll_loss * weights).sum() / weights.sum().clamp_min(1e-12)
             return loss
 
     return LabelSmoothingCrossEntropy(class_weights, smoothing)
@@ -904,7 +913,22 @@ def train_polygon_frame_classifier(
             return None
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
         path = checkpoint_dir / f"{checkpoint_prefix}_{label}.pt"
-        torch.save(state, path)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(checkpoint_dir),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            torch.save(state, tmp_path)
+            os.replace(tmp_path, path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
         logger.info(f"Checkpoint saved ({label}) to {path}")
         return path
 
@@ -969,7 +993,7 @@ def train_polygon_frame_classifier(
         val_loss = 0.0
         val_probs: List[np.ndarray] = []
         val_targets: List[int] = []
-        with torch.no_grad():
+        with torch.inference_mode():
             for inputs, targets in val_loader:
                 inputs = inputs.to(device)
                 targets = targets.to(device)

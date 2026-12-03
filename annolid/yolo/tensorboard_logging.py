@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import logging
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -14,6 +15,8 @@ from annolid.utils.tb_utils import (
     _safe_float,
     sanitize_tensorboard_tag,
 )
+
+logger = logging.getLogger(__name__)
 
 
 # Shared helpers imported from annolid.utils.tb_utils.
@@ -222,8 +225,11 @@ class YOLORunTensorBoardLogger:
         if written:
             try:
                 w.flush()
-            except Exception:
-                pass
+            except (OSError, RuntimeError, AttributeError, ValueError):
+                logger.debug(
+                    "Failed to flush TensorBoard writer after logging YOLO images",
+                    exc_info=True,
+                )
         return written
 
     def _write_log_tail(self, *, step: int) -> None:
@@ -257,12 +263,18 @@ class YOLORunTensorBoardLogger:
             return
         try:
             w.flush()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, AttributeError, ValueError):
+            logger.debug(
+                "Failed to flush TensorBoard writer during close",
+                exc_info=True,
+            )
         try:
             w.close()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, AttributeError, ValueError):
+            logger.debug(
+                "Failed to close TensorBoard writer",
+                exc_info=True,
+            )
 
     def _discover_plot_images(self) -> list[Path]:
         patterns = [

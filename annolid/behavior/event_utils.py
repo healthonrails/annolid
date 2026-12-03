@@ -52,6 +52,19 @@ _START_BOUNDARY_RE = re.compile(
     r"(?:^|[^a-z0-9]|_)(?:start|begin|onset)(?:$|[^a-z0-9]|_)"
 )
 _END_BOUNDARY_RE = re.compile(r"(?:^|[^a-z0-9]|_)(?:end|stop|offset)(?:$|[^a-z0-9]|_)")
+_POINT_BOUNDARY_RE = re.compile(r"(?:^|[^a-z0-9]|_)point(?:$|[^a-z0-9]|_)")
+
+
+def is_point_behavior_type(behavior_type: Optional[str]) -> bool:
+    """Return True when ``behavior_type`` contains the standalone word ``point``.
+
+    Uses word/delimiter boundaries so unrelated words such as ``"checkpoint"`` or
+    ``"midpoint"`` are not misclassified as point events.
+    """
+    text = str(behavior_type or "").strip().lower()
+    if not text:
+        return False
+    return bool(_POINT_BOUNDARY_RE.search(text))
 
 
 def normalize_event_label(event_label: Optional[str]) -> Optional[str]:
@@ -245,7 +258,7 @@ def parse_event_mapping_rows(
                 .strip()
                 .lower()
             )
-            is_point_row = "point" in btype or (
+            is_point_row = is_point_behavior_type(btype) or (
                 not btype and not stop_str and start_sec is not None
             )
             if is_point_row:
@@ -451,18 +464,22 @@ AGGRESSION_SUB_EVENT_CODES: tuple[str, ...] = (
 _AGGRESSION_ALIAS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "slap_in_face",
-        re.compile(r"\bslap(?:\s+in(?:\s+the)?\s+face)?\b", flags=re.IGNORECASE),
+        re.compile(
+            r"(?:^|[^a-z0-9]|_)slap(?:[\s_-]+(?:in[\s_-]+(?:the[\s_-]+)?)?face)?(?:$|[^a-z0-9]|_)",
+            flags=re.IGNORECASE,
+        ),
     ),
     (
         "run_away",
         re.compile(
-            r"\b(run[\s_-]?away|runs?[\s_-]?away|ran[\s_-]?away)\b", flags=re.IGNORECASE
+            r"(?:^|[^a-z0-9]|_)(?:run[\s_-]?away|runs?[\s_-]?away|ran[\s_-]?away)(?:$|[^a-z0-9]|_)",
+            flags=re.IGNORECASE,
         ),
     ),
     (
         "fight_initiation",
         re.compile(
-            r"\b(fight[\s_-]?initiation|initiation\s+of\s+(?:a\s+)?(?:big(?:ger)?)?\s*fights?|initiat(?:e|es|ed|ing)\s+(?:a\s+)?(?:big(?:ger)?)?\s*fights?)\b",
+            r"(?:^|[^a-z0-9]|_)(?:fight[\s_-]?initiation|initiation[\s_-]+of[\s_-]+(?:a[\s_-]+)?(?:big(?:ger)?)?[\s_-]*fights?|initiat(?:e|es|ed|ing)[\s_-]+(?:a[\s_-]+)?(?:big(?:ger)?)?[\s_-]*fights?)(?:$|[^a-z0-9]|_)",
             flags=re.IGNORECASE,
         ),
     ),

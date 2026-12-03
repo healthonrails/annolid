@@ -401,8 +401,11 @@ def list_available_yolo_devices() -> list[tuple[str, str]]:
                     options.append((f"CUDA (GPU {idx})", str(idx)))
         if _mps_is_available(torch):
             options.append(("Apple MPS", "mps"))
-    except Exception:
-        pass
+    except (ImportError, RuntimeError, AttributeError, OSError, ValueError):
+        logger.debug(
+            "Failed to enumerate PyTorch accelerator devices for YOLO",
+            exc_info=True,
+        )
     options.append(("CPU", "cpu"))
     return options
 

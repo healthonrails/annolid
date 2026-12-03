@@ -420,7 +420,7 @@ def extract_behavior_intervals(
     return intervals, warnings
 
 
-def _merge_overlapping_intervals(
+def merge_overlapping_intervals(
     items: Sequence[BehaviorInterval],
 ) -> List[Tuple[float, float]]:
     positive = sorted(
@@ -439,7 +439,36 @@ def _merge_overlapping_intervals(
     return merged
 
 
-def _clip_intervals_to_window(
+_merge_overlapping_intervals = merge_overlapping_intervals
+
+
+def _subtract_span_lists(
+    spans: Sequence[Tuple[float, float]],
+    excluded: Sequence[Tuple[float, float]],
+) -> List[Tuple[float, float]]:
+    """Subtract sorted disjoint ``excluded`` spans from sorted disjoint ``spans``."""
+    if not spans or not excluded:
+        return list(spans)
+    remaining: List[Tuple[float, float]] = []
+    eps = 1e-9
+    for s_val, e_val in spans:
+        cur_s = s_val
+        for ex_s, ex_e in excluded:
+            if ex_e <= cur_s + eps:
+                continue
+            if ex_s >= e_val - eps:
+                break
+            if ex_s > cur_s + eps:
+                remaining.append((cur_s, ex_s))
+            cur_s = max(cur_s, ex_e)
+            if cur_s >= e_val - eps:
+                break
+        if cur_s < e_val - eps:
+            remaining.append((cur_s, e_val))
+    return remaining
+
+
+def clip_intervals_to_window(
     intervals: Sequence[BehaviorInterval],
     *,
     start_time: Optional[float] = None,
@@ -483,6 +512,9 @@ def _clip_intervals_to_window(
                     )
                 )
     return clipped
+
+
+_clip_intervals_to_window = clip_intervals_to_window
 
 
 def summarize_intervals(
@@ -537,13 +569,15 @@ def summarize_intervals(
 
     excl_set = {str(b).strip() for b in (exclude_behaviors or ()) if str(b).strip()}
     excluded_duration_by_subject: Dict[str, float] = {}
+    excluded_spans_by_subject: Dict[str, List[Tuple[float, float]]] = {}
     if excl_set:
         by_subj_excl: Dict[str, List[BehaviorInterval]] = defaultdict(list)
         for iv in interval_list:
             if iv.behavior in excl_set:
                 by_subj_excl[iv.subject].append(iv)
         for subj, excl_ivs in by_subj_excl.items():
-            merged_excl = _merge_overlapping_intervals(excl_ivs)
+            merged_excl = merge_overlapping_intervals(excl_ivs)
+            excluded_spans_by_subject[subj] = merged_excl
             excluded_duration_by_subject[subj] = sum(
                 e_val - s_val for s_val, e_val in merged_excl
             )
@@ -558,10 +592,20 @@ def summarize_intervals(
             continue
         total_duration = sum(durations)
         std_dur = float(stdev(durations)) if len(durations) >= 2 else 0.0
-        merged_spans = _merge_overlapping_intervals(ordered_items)
-        union_duration = sum(e_val - s_val for s_val, e_val in merged_spans)
+        merged_spans = merge_overlapping_intervals(ordered_items)
 
-        # Subtract out-of-sight / excluded time for non-excluded behaviors
+        # Subtract out-of-sight / excluded spans from both denominator and
+        # overlapping behavior numerators for non-excluded behaviors.
+        subj_excl_spans = (
+            () if behavior in excl_set else excluded_spans_by_subject.get(subject, ())
+        )
+        visible_spans = (
+            _subtract_span_lists(merged_spans, subj_excl_spans)
+            if subj_excl_spans
+            else merged_spans
+        )
+        union_duration = sum(e_val - s_val for s_val, e_val in visible_spans)
+
         subj_excl_dur = (
             0.0
             if behavior in excl_set

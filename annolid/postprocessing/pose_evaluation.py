@@ -35,6 +35,8 @@ except Exception:  # pragma: no cover - pure-Python fallback below
 from annolid.annotation.pose_interop.converters import read_pose_dataset
 from annolid.annotation.pose_interop.model import PoseDataset, PoseFrame, PoseInstance
 from annolid.annotation.pose_schema import PoseSchema, find_pose_schema_in_dir
+from annolid.domain.pose_metrics import oks_from_squared_error
+from annolid.utils.assignment import solve_linear_assignment
 from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
 
 __all__ = [
@@ -50,29 +52,12 @@ _OKS_THRESHOLDS: Tuple[float, ...] = tuple(round(0.50 + 0.05 * i, 2) for i in ra
 
 
 def _linear_sum_assignment(cost: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Solve rectangular minimum-cost assignment via SciPy or a deterministic greedy fallback."""
+    """Solve rectangular minimum-cost assignment via SciPy or exact pure-Python Kuhn-Munkres."""
     if cost.size == 0:
         return np.array([], dtype=np.int64), np.array([], dtype=np.int64)
     if _scipy_linear_sum_assignment is not None:
         return _scipy_linear_sum_assignment(cost)
-    # Deterministic greedy fallback when scipy is unavailable.
-    n_rows, n_cols = cost.shape
-    used_rows: set[int] = set()
-    used_cols: set[int] = set()
-    pairs: List[Tuple[int, int]] = []
-    flat = [
-        (float(cost[r, c]), r, c)
-        for r in range(n_rows)
-        for c in range(n_cols)
-        if math.isfinite(float(cost[r, c]))
-    ]
-    flat.sort(key=lambda item: (item[0], item[1], item[2]))
-    for _val, r, c in flat:
-        if r in used_rows or c in used_cols:
-            continue
-        used_rows.add(r)
-        used_cols.add(c)
-        pairs.append((r, c))
+    pairs = solve_linear_assignment(cost, use_scipy=False)
     if not pairs:
         return np.array([], dtype=np.int64), np.array([], dtype=np.int64)
     return (
@@ -168,8 +153,7 @@ def _compute_instance_oks(
         d2 = dx * dx + dy * dy
         dists.append(math.sqrt(d2))
         sigma = max(1e-4, float(sigmas.get(kp, default_sigma)))
-        denom = 2.0 * (sigma * sigma) * area * 2.0
-        oks_terms.append(math.exp(-d2 / max(denom, 1e-9)))
+        oks_terms.append(oks_from_squared_error(d2, area, sigma))
 
     if gt_visible == 0:
         return 0.0, float("inf"), 0

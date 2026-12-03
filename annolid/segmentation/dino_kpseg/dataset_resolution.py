@@ -100,7 +100,7 @@ def _guess_labelme_json_paths(images: List[Path]) -> List[Path]:
     paths: List[Path] = []
     for img_path in images:
         json_path = _image_to_labelme_path(Path(img_path))
-        paths.append(json_path if json_path.exists() else json_path)
+        paths.append(json_path)
     return paths
 
 

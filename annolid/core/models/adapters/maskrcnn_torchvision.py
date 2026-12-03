@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import gc
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..base import ModelCapabilities, ModelRequest, ModelResponse, RuntimeModel
 from annolid.utils.devices import clear_device_cache
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -75,8 +78,12 @@ class TorchvisionMaskRCNNAdapter(RuntimeModel):
         self._torch = torch
         if self._device_override:
             self._device = torch.device(self._device_override)
+        elif torch.cuda.is_available():
+            self._device = torch.device("cuda")
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            self._device = torch.device("mps")
         else:
-            self._device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            self._device = torch.device("cpu")
 
         if self._model_factory is not None:
             model = self._model_factory()
@@ -87,12 +94,18 @@ class TorchvisionMaskRCNNAdapter(RuntimeModel):
 
         try:
             model.to(self._device)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            logger.debug(
+                "Could not move Mask R-CNN model to device %s",
+                self._device,
+                exc_info=True,
+            )
         try:
             model.eval()
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            logger.debug(
+                "Could not switch Mask R-CNN model to eval mode", exc_info=True
+            )
 
         self._model = model
 
@@ -107,7 +120,12 @@ class TorchvisionMaskRCNNAdapter(RuntimeModel):
         image_rgb = self._load_image_rgb(request)
         tensor = self._to_tensor(image_rgb).to(self._device)
 
-        with self._torch.no_grad():
+        infer_ctx = (
+            self._torch.inference_mode()
+            if hasattr(self._torch, "inference_mode")
+            else self._torch.no_grad()
+        )
+        with infer_ctx:
             outputs = self._model([tensor])
 
         detections = self._parse_detections(outputs)
@@ -163,12 +181,33 @@ class TorchvisionMaskRCNNAdapter(RuntimeModel):
         )
 
     def _to_tensor(self, image_rgb):
-        arr = image_rgb
-        if hasattr(arr, "dtype") and getattr(arr, "ndim", None) == 3:
-            return self._torch.from_numpy(arr).permute(2, 0, 1).float() / 255.0
-        raise ValueError(
-            "Unsupported image type for TorchvisionMaskRCNNAdapter; expected HxWxC numpy array."
-        )
+        import numpy as np
+
+        if not hasattr(image_rgb, "dtype"):
+            raise ValueError(
+                "Unsupported image type for TorchvisionMaskRCNNAdapter; expected HxWxC numpy array."
+            )
+        arr = np.asarray(image_rgb)
+        if arr.ndim == 2:
+            arr = np.repeat(arr[:, :, None], 3, axis=2)
+        if arr.ndim != 3 or arr.shape[2] < 3:
+            raise ValueError(
+                "Unsupported image type for TorchvisionMaskRCNNAdapter; expected HxWxC numpy array."
+            )
+        if arr.shape[2] == 4:
+            arr = arr[:, :, :3]
+        elif arr.shape[2] != 3:
+            raise ValueError(
+                f"Unsupported channel count for TorchvisionMaskRCNNAdapter: {arr.shape}."
+            )
+        arr = np.ascontiguousarray(arr)
+        tensor = self._torch.from_numpy(arr).permute(2, 0, 1).float()
+        if np.issubdtype(arr.dtype, np.floating):
+            finite = arr[np.isfinite(arr)]
+            max_val = float(finite.max()) if finite.size > 0 else 0.0
+            if max_val <= 1.0:
+                return tensor
+        return tensor / 255.0
 
     def _parse_detections(self, outputs) -> List[Detection]:
         if not outputs:

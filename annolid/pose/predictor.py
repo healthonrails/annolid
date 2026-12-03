@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -36,6 +37,8 @@ from annolid.pose.export import (
     onnx_metadata_path_for,
 )
 from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["FastPosePredictor"]
 
@@ -305,8 +308,11 @@ def _optimal_ort_cpu_threads() -> int:
             pcores = int(out)
             if pcores > 0:
                 return pcores
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            logger.debug(
+                "Could not query Apple Silicon P-core count via sysctl",
+                exc_info=True,
+            )
         return max(1, min(4, cpu_cnt // 2))
     return max(1, min(8, cpu_cnt))
 

@@ -933,8 +933,12 @@ def calc_optical_flow_farneback_torch(
             if prev_threads is not None and dev_run.type == "cpu":
                 try:
                     torch.set_num_threads(prev_threads)
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, ValueError):
+                    logger.debug(
+                        "Could not restore PyTorch CPU thread count to %s",
+                        prev_threads,
+                        exc_info=True,
+                    )
 
     if dev.type == "mps":
         try:

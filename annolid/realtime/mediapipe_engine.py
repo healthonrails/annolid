@@ -164,12 +164,29 @@ class MediaPipeResult:
             elif self.model_type == "pose" and hasattr(
                 self.landmarks, "pose_landmarks"
             ):
-                for pose_lms in self.landmarks.pose_landmarks:
-                    drawing_utils.draw_landmarks(
-                        annotated_frame,
-                        pose_lms,
-                        pose_landmarker.PoseLandmarker.POSE_CONNECTIONS,
+                pose_connections_cls = getattr(
+                    pose_landmarker, "PoseLandmarksConnections", None
+                )
+                pose_connections = (
+                    getattr(pose_connections_cls, "POSE_CONNECTIONS", None)
+                    if pose_connections_cls is not None
+                    else None
+                )
+                if pose_connections is None:
+                    pose_connections = getattr(
+                        getattr(pose_landmarker, "PoseLandmarker", None),
+                        "POSE_CONNECTIONS",
+                        None,
                     )
+                if pose_connections is not None:
+                    for pose_lms in self.landmarks.pose_landmarks:
+                        drawing_utils.draw_landmarks(
+                            annotated_frame,
+                            pose_lms,
+                            pose_connections,
+                        )
+                else:
+                    self._fallback_plot(annotated_frame, h, w)
             else:
                 self._fallback_plot(annotated_frame, h, w)
         except Exception as e:
@@ -219,6 +236,15 @@ class MediaPipeEngine:
         "mediapipe_face": "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
     }
 
+    @classmethod
+    def _normalize_model_identifier(cls, model_identifier: str) -> str:
+        raw = str(model_identifier or "mediapipe_pose").strip().lower()
+        if "hand" in raw:
+            return "mediapipe_hands"
+        if "face" in raw:
+            return "mediapipe_face"
+        return "mediapipe_pose"
+
     def __init__(self, model_identifier: str = "mediapipe_pose"):
         # Lazy import MediaPipe
         try:
@@ -235,7 +261,7 @@ class MediaPipeEngine:
                 "or use the MediaPipeEngine.install() helper."
             )
 
-        self.model_identifier = model_identifier.lower()
+        self.model_identifier = self._normalize_model_identifier(model_identifier)
         self.model_path = self._ensure_model_exists()
 
         base_options = self._build_base_options()
@@ -287,9 +313,12 @@ class MediaPipeEngine:
             )
             if cpu_delegate is not None:
                 kwargs["delegate"] = cpu_delegate
-        except Exception:
+        except (AttributeError, TypeError, RuntimeError):
             # Fall back to default options if delegate enum is unavailable.
-            pass
+            logger.debug(
+                "MediaPipe CPU delegate enum unavailable; using default options",
+                exc_info=True,
+            )
         return self.python.BaseOptions(**kwargs)
 
     @staticmethod
@@ -326,9 +355,13 @@ class MediaPipeEngine:
 
     def _ensure_model_exists(self) -> Path:
         """Return an existing .task model or download atomically to a writable cache."""
-        if "hands" in self.model_identifier:
+        normalized_id = self._normalize_model_identifier(
+            getattr(self, "model_identifier", "mediapipe_pose")
+        )
+        self.model_identifier = normalized_id
+        if normalized_id == "mediapipe_hands":
             model_name = "hand_landmarker.task"
-        elif "face" in self.model_identifier:
+        elif normalized_id == "mediapipe_face":
             model_name = "face_landmarker.task"
         else:
             model_name = "pose_landmarker_heavy.task"
@@ -342,9 +375,7 @@ class MediaPipeEngine:
         local_path = cache_dir / model_name
 
         if not local_path.is_file():
-            url = self.MODEL_URLS.get(
-                self.model_identifier, self.MODEL_URLS["mediapipe_pose"]
-            )
+            url = self.MODEL_URLS[normalized_id]
             parsed = urllib.parse.urlparse(str(url or "").strip())
             if parsed.scheme.lower() != "https" or not parsed.hostname:
                 raise ValueError(f"Unsupported MediaPipe model URL: {url!r}")
@@ -396,6 +427,7 @@ class MediaPipeEngine:
         norm_landmarks = []
         mask = None
         distance_cm = None
+        metadata: Dict[str, Any] = {}
 
         if self.type == "hands" and results.hand_landmarks:
             metadata_hands = {"hands": []}
@@ -421,26 +453,32 @@ class MediaPipeEngine:
                     hand_info["score"] = results.handedness[i][0].score
 
                 # Basic gesture: Pinch (Thumb tip 4 to Index tip 8)
-                p4 = hand_landmarks[4]
-                p8 = hand_landmarks[8]
-                dist = np.sqrt(
-                    (p4.x - p8.x) ** 2 + (p4.y - p8.y) ** 2 + (p4.z - p8.z) ** 2
-                )
-                # Threshold for pinch can be around 0.05 normalized distance
-                hand_info["pinch_score"] = float(dist)
-                hand_info["is_pinching"] = bool(dist < 0.05)
+                if len(hand_landmarks) > 8:
+                    p4 = hand_landmarks[4]
+                    p8 = hand_landmarks[8]
+                    dist = np.sqrt(
+                        (p4.x - p8.x) ** 2 + (p4.y - p8.y) ** 2 + (p4.z - p8.z) ** 2
+                    )
+                    # Threshold for pinch can be around 0.05 normalized distance
+                    hand_info["pinch_score"] = float(dist)
+                    hand_info["is_pinching"] = bool(dist < 0.05)
 
                 metadata_hands["hands"].append(hand_info)
 
                 # Keep backward compatibility with norm_landmarks
                 norm_landmarks.append(hand_info["landmarks"])
 
-            metadata_gaze = metadata_hands  # Reusing variable name for final assignment
+            metadata = metadata_hands
         elif self.type == "face" and results.face_landmarks:
-            metadata_gaze = {}
-            for face_landmarks in results.face_landmarks:
+            faces_meta: List[Dict[str, Any]] = []
+            for face_idx, face_landmarks in enumerate(results.face_landmarks):
                 face_lms_norm = [[lm.x, lm.y, 1.0] for lm in face_landmarks]
                 norm_landmarks.append(face_lms_norm)
+
+                face_info: Dict[str, Any] = {
+                    "index": face_idx,
+                    "distance_cm": None,
+                }
 
                 # Iris depth estimation
                 # Indices: 468-472 (left), 473-477 (right)
@@ -486,7 +524,10 @@ class MediaPipeEngine:
                             distance_mm = (
                                 focal_length_px * real_iris_diameter_mm
                             ) / avg_diameter_px
-                            distance_cm = distance_mm / 10.0
+                            face_distance_cm = float(distance_mm / 10.0)
+                            face_info["distance_cm"] = face_distance_cm
+                            if distance_cm is None:
+                                distance_cm = face_distance_cm
 
                             # Gaze estimation
                             def get_gaze(eye_indices, iris_center_idx):
@@ -557,17 +598,25 @@ class MediaPipeEngine:
 
                             gaze_right = get_gaze(RIGHT_EYE, 473)
                             gaze_left = get_gaze(LEFT_EYE, 468)
+                            gaze_avg = [
+                                (gaze_left[0] + gaze_right[0]) / 2.0,
+                                (gaze_left[1] + gaze_right[1]) / 2.0,
+                            ]
 
-                            metadata_gaze = {
-                                "gaze_left": gaze_left,
-                                "gaze_right": gaze_right,
-                                "gaze_avg": [
-                                    (gaze_left[0] + gaze_right[0]) / 2.0,
-                                    (gaze_left[1] + gaze_right[1]) / 2.0,
-                                ],
-                            }
+                            face_info["gaze_left"] = gaze_left
+                            face_info["gaze_right"] = gaze_right
+                            face_info["gaze_avg"] = gaze_avg
+                            if "gaze_avg" not in metadata:
+                                metadata["gaze_left"] = gaze_left
+                                metadata["gaze_right"] = gaze_right
+                                metadata["gaze_avg"] = gaze_avg
                     except Exception as e:
                         logger.debug(f"Iris depth/gaze estimation error: {e}")
+
+                faces_meta.append(face_info)
+
+            metadata["faces"] = faces_meta
+            metadata["distances_cm"] = [f.get("distance_cm") for f in faces_meta]
 
         elif self.type == "pose" and results.pose_landmarks:
             for pose_landmarks in results.pose_landmarks:
@@ -588,7 +637,7 @@ class MediaPipeEngine:
             names=self.names,
             orig_img=frame,
             distance_cm=distance_cm,
-            metadata=metadata_gaze if "metadata_gaze" in locals() else {},
+            metadata=metadata,
         )
         return [res]
 

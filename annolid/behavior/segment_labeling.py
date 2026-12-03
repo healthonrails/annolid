@@ -44,6 +44,10 @@ class BehaviorLabelEmptyResponseError(RuntimeError):
     """Raised when a provider repeatedly returns empty behavior-label text."""
 
 
+class _BehaviorLabelingCancelled(Exception):
+    """Internal control-flow signal raised when behavior labeling is cancelled."""
+
+
 def behavior_label_model_controls(
     provider: str,
     model: str,
@@ -172,19 +176,17 @@ def infer_behavior_subject_term(
         return raw_subject
     text = f"{video_path or ''} {context_text or ''}".lower()
     hints = (
-        ("fly", "fly"),
-        ("drosophila", "fly"),
-        ("mouse", "mouse"),
-        ("mice", "mouse"),
-        ("rat", "rat"),
-        ("zebrafish", "zebrafish"),
-        ("fish", "fish"),
-        ("worm", "worm"),
-        ("c elegans", "worm"),
-        ("celegans", "worm"),
+        (r"(?<![a-z])(?:fly|flies)(?![a-z])", "fly"),
+        (r"(?<![a-z])drosophila(?![a-z])", "fly"),
+        (r"(?<![a-z])(?:mouse|mice)(?![a-z])", "mouse"),
+        (r"(?<![a-z])rats?(?![a-z])", "rat"),
+        (r"(?<![a-z])zebrafish(?![a-z])", "zebrafish"),
+        (r"(?<![a-z])fish(?![a-z])", "fish"),
+        (r"(?<![a-z])worms?(?![a-z])", "worm"),
+        (r"(?<![a-z])c[\s._-]*elegans(?![a-z])", "worm"),
     )
-    for token, term in hints:
-        if token in text:
+    for pattern, term in hints:
+        if re.search(pattern, text):
             return term
     return "animal"
 
@@ -361,8 +363,12 @@ def behavior_label_rate_limit_backoff_seconds(exc: Exception) -> Optional[float]
     if match:
         try:
             return max(1.0, min(60.0, float(match.group(1))))
-        except Exception:
-            pass
+        except (ValueError, TypeError, OverflowError):
+            logger.debug(
+                "Failed parsing retry-after value %r from rate-limit error",
+                match.group(1),
+                exc_info=True,
+            )
     return 8.0
 
 
@@ -558,6 +564,7 @@ def run_behavior_segment_vlm_worker(
         except Exception:
             continue
     skipped_segments = 0
+    cancelled = False
     rate_limited = False
     rate_limit_error = ""
     empty_response_paused = False
@@ -635,6 +642,7 @@ def run_behavior_segment_vlm_worker(
         total = max(1, len(intervals))
         for idx, item in enumerate(intervals, start=1):
             if stop_event is not None and bool(stop_event.is_set()):
+                cancelled = True
                 break
             start_frame = int(item["start_frame"])
             end_frame = int(item["end_frame"])
@@ -731,11 +739,11 @@ def run_behavior_segment_vlm_worker(
                 ):
                     nonlocal last_request_at, rate_limit_backoffs
                     if stop_event is not None and bool(stop_event.is_set()):
-                        raise RuntimeError("Behavior labeling cancelled.")
+                        raise _BehaviorLabelingCancelled("Behavior labeling cancelled.")
                     elapsed = time.monotonic() - last_request_at
                     wait_seconds = max(0.0, float(request_interval_seconds) - elapsed)
                     if wait_seconds > 0 and sleep_func(stop_event, wait_seconds):
-                        raise RuntimeError("Behavior labeling cancelled.")
+                        raise _BehaviorLabelingCancelled("Behavior labeling cancelled.")
                     try:
                         response = local_adapter.predict(
                             ModelRequest(
@@ -747,7 +755,7 @@ def run_behavior_segment_vlm_worker(
                         )
                         last_request_at = time.monotonic()
                         return response
-                    except BehaviorLabelRateLimitError:
+                    except (BehaviorLabelRateLimitError, _BehaviorLabelingCancelled):
                         raise
                     except Exception as exc:
                         last_request_at = time.monotonic()
@@ -763,7 +771,9 @@ def run_behavior_segment_vlm_worker(
                             backoff,
                         )
                         if sleep_func(stop_event, backoff):
-                            raise RuntimeError("Behavior labeling cancelled.")
+                            raise _BehaviorLabelingCancelled(
+                                "Behavior labeling cancelled."
+                            )
                         raise BehaviorLabelRateLimitError(
                             "Provider rate limit reached while labeling "
                             f"frames {start_frame}-{end_frame}. "
@@ -806,7 +816,7 @@ def run_behavior_segment_vlm_worker(
                             text=str(attempt.get("text") or "").strip(),
                             params=dict(attempt.get("params") or {}),
                         )
-                    except BehaviorLabelRateLimitError:
+                    except (BehaviorLabelRateLimitError, _BehaviorLabelingCancelled):
                         raise
                     except Exception as exc:
                         logger.info(
@@ -895,7 +905,7 @@ def run_behavior_segment_vlm_worker(
                                 parsed.setdefault(
                                     "fallback_reason", "caption_profile_rescue"
                                 )
-                    except BehaviorLabelRateLimitError:
+                    except (BehaviorLabelRateLimitError, _BehaviorLabelingCancelled):
                         raise
                     except Exception as exc:
                         logger.info(
@@ -1247,6 +1257,14 @@ def run_behavior_segment_vlm_worker(
                     )
                     pred_worker.report_progress(progress_value)
                 empty_response_streak = 0
+            except _BehaviorLabelingCancelled:
+                cancelled = True
+                logger.info(
+                    "Behavior segment grid labeling cancelled at frames %s-%s.",
+                    start_frame,
+                    end_frame,
+                )
+                break
             except BehaviorLabelRateLimitError as exc:
                 skipped_segments += 1
                 rate_limited = True
@@ -1334,7 +1352,9 @@ def run_behavior_segment_vlm_worker(
         "skipped_predictions": skipped_predictions,
         "skipped_segments": int(skipped_segments),
         "processed_segments": int(len(intervals)),
-        "cancelled": bool(stop_event is not None and stop_event.is_set()),
+        "cancelled": bool(
+            cancelled or (stop_event is not None and stop_event.is_set())
+        ),
         "rate_limited": bool(rate_limited),
         "empty_response_paused": bool(empty_response_paused),
         "empty_response_segment_limit": int(max_consecutive_empty_segments),

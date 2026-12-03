@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from annolid.utils.runs import shared_runs_root
+
+logger = logging.getLogger(__name__)
 
 
 YOLO_FAMILIES: Tuple[Tuple[str, str], ...] = (
@@ -280,14 +283,28 @@ def infer_yolo_task(
                 if args_yaml.is_file():
                     import yaml
 
-                    data = yaml.safe_load(args_yaml.read_text(encoding="utf-8")) or {}
+                    try:
+                        data = (
+                            yaml.safe_load(args_yaml.read_text(encoding="utf-8")) or {}
+                        )
+                    except (OSError, yaml.YAMLError, ValueError, TypeError):
+                        logger.debug(
+                            "Failed to parse %s while inferring YOLO task",
+                            args_yaml,
+                            exc_info=True,
+                        )
+                        continue
                     if isinstance(data, dict):
                         task_val = str(data.get("task") or "").strip().lower()
                         mapped = task_label_to_key(task_key_to_label(task_val))
                         if mapped:
                             return mapped
-        except Exception:
-            pass
+        except (ImportError, OSError, RuntimeError, ValueError, TypeError):
+            logger.debug(
+                "Failed to inspect sibling args.yaml for YOLO weight %r",
+                raw,
+                exc_info=True,
+            )
     return None
 
 
@@ -368,8 +385,11 @@ def discover_yolo_checkpoints(
     else:
         try:
             roots.append(shared_runs_root())
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError):
+            logger.debug(
+                "Failed to resolve shared runs root for YOLO checkpoint discovery",
+                exc_info=True,
+            )
     if extra_roots:
         for r in extra_roots:
             roots.append(Path(r).expanduser())

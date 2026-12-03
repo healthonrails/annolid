@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections import Counter
 from itertools import combinations
@@ -14,6 +15,8 @@ from annolid.utils.body_part_shapes import (
     is_anatomical_body_part_label,
     split_body_part_csv_instance_name,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _normalize_text(value: Any) -> str:
@@ -99,8 +102,8 @@ def _is_point_visible(shape: Mapping[str, Any]) -> bool:
         try:
             if int(vis) <= 0:
                 return False
-        except Exception:
-            pass
+        except (TypeError, ValueError):
+            logger.debug("Ignoring non-integer kp_visibility value %r", vis)
     flags = shape.get("flags") or {}
     if isinstance(flags, Mapping):
         if flags.get("kp_visible") is False:
@@ -110,8 +113,8 @@ def _is_point_visible(shape: Mapping[str, Any]) -> bool:
             try:
                 if int(fvis) <= 0:
                     return False
-            except Exception:
-                pass
+            except (TypeError, ValueError):
+                logger.debug("Ignoring non-integer flags kp_visibility value %r", fvis)
     return True
 
 
@@ -185,8 +188,20 @@ def load_pose_keypoint_observations(
                     shapes = rec.get("shapes") or []
                     if isinstance(shapes, list):
                         frame_payloads[frame_number] = shapes
-    except Exception:
-        pass
+    except (
+        ImportError,
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        RuntimeError,
+        json.JSONDecodeError,
+    ):
+        logger.debug(
+            "Failed to read pose keypoints from AnnotationStore in %s",
+            folder,
+            exc_info=True,
+        )
 
     records: list[dict[str, Any]] = []
     for frame_number in sorted(frame_payloads):

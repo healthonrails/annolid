@@ -60,7 +60,29 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "render_flow_overlay": ("annolid.motion.flow_runner", "render_flow_overlay"),
 }
 
-__all__ = sorted(_EXPORTS.keys())
+__all__ = [
+    "OPTICAL_FLOW_BACKENDS",
+    "OPTICAL_FLOW_BACKEND_LABELS",
+    "OPTICAL_FLOW_VISUALIZATIONS",
+    "OpticalFlowPreferences",
+    "compute_mask_motion_index",
+    "compute_optical_flow",
+    "compute_optical_flow_field",
+    "decode_flow_component",
+    "decode_flow_record",
+    "encode_flow_array",
+    "flow_hsv_to_bgr",
+    "flow_to_color",
+    "flow_to_colorwheel",
+    "flow_to_hsv_map",
+    "flow_to_quiver_rgba",
+    "normalize_optical_flow_backend",
+    "optical_flow_compute_kwargs",
+    "optical_flow_settings_from",
+    "process_video_flow",
+    "render_flow_overlay",
+    "resolve_optical_flow_backend_flags",
+]
 
 
 def __getattr__(name: str) -> Any:

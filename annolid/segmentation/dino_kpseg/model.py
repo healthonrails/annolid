@@ -1126,14 +1126,7 @@ def checkpoint_unpack(
             except Exception:
                 flip_idx = None
 
-    head_type = (
-        str(
-            meta_raw.get("head_type")
-            or ("conv" if fmt == "annolid.dino_kpseg.v1" else "conv")
-        )
-        .strip()
-        .lower()
-    )
+    head_type = str(meta_raw.get("head_type") or "conv").strip().lower()
     if head_type in {"attn", "hybrid", "videomt"}:
         head_type = "relational"
     if head_type not in ("conv", "multitask", "relational"):
@@ -1150,7 +1143,7 @@ def checkpoint_unpack(
 
     attn_dropout = meta_raw.get("attn_dropout")
     if attn_dropout is None:
-        attn_dropout = 0.0 if fmt == "annolid.dino_kpseg.v1" else 0.0
+        attn_dropout = 0.0
     try:
         attn_dropout = float(attn_dropout)
     except Exception:

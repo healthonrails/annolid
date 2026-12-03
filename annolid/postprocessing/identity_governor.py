@@ -870,6 +870,22 @@ class IdentityGovernor:
         if op in {"in", "not_in"}:
             if not isinstance(right, (list, tuple, set, frozenset)):
                 return False
+            if isinstance(left, bool):
+                matched = False
+                for item in right:
+                    if isinstance(item, bool):
+                        if item == left:
+                            matched = True
+                            break
+                    elif isinstance(item, str):
+                        token = item.strip().lower()
+                        if token in {"1", "true", "yes", "on"} and left is True:
+                            matched = True
+                            break
+                        if token in {"0", "false", "no", "off"} and left is False:
+                            matched = True
+                            break
+                return matched if op == "in" else not matched
             if isinstance(left, str):
                 normalized_right = {
                     normalize_text(item)
@@ -882,10 +898,13 @@ class IdentityGovernor:
             if isinstance(left, (int, float)) and not isinstance(left, bool):
                 coerced_right = []
                 for item in right:
+                    if isinstance(item, bool):
+                        continue
                     if isinstance(item, str):
                         parsed = safe_float(item)
-                        coerced_right.append(parsed if parsed is not None else item)
-                    else:
+                        if parsed is not None:
+                            coerced_right.append(parsed)
+                    elif isinstance(item, (int, float)):
                         coerced_right.append(item)
                 matched = left in coerced_right
                 return matched if op == "in" else not matched
@@ -1183,9 +1202,17 @@ class IdentityGovernor:
             for row in by_frame[frame_number]:
                 effective_label = row.observed_label
                 for corr in by_track.get(row.track_id, ()):
-                    if corr.frame_start <= frame_number <= corr.frame_end:
-                        effective_label = corr.corrected_label
-                        break
+                    if not (corr.frame_start <= frame_number <= corr.frame_end):
+                        continue
+                    if row.observed_label == corr.corrected_label:
+                        continue
+                    if (
+                        row.evidence_label
+                        and row.evidence_label != corr.corrected_label
+                    ):
+                        continue
+                    effective_label = corr.corrected_label
+                    break
                 label_tracks.setdefault(effective_label, []).append(row.track_id)
             for label, tids in sorted(label_tracks.items()):
                 unique_tids = sorted(set(tids))

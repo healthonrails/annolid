@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import logging
 from pathlib import Path
 import threading
 from dataclasses import dataclass, field
@@ -17,6 +18,12 @@ from annolid.image_editing.mask_utils import (
     prepare_edit_mask,
 )
 from annolid.image_editing.types import ImageEditMode, ImageEditRequest, ImageEditResult
+
+logger = logging.getLogger(__name__)
+
+
+class EditCancelledError(ImageEditingError):
+    """Raised when a Diffusers image editing run is cooperatively cancelled."""
 
 
 def _resolve_device(device: str) -> str:
@@ -47,8 +54,11 @@ def _resolve_dtype(dtype: str, *, device: str) -> str:
                 and torch.cuda.is_bf16_supported()
             ):
                 return "bfloat16"
-        except Exception:
-            pass
+        except (ImportError, RuntimeError, OSError, AttributeError):
+            logger.debug(
+                "Failed probing CUDA bf16 support; falling back to float16",
+                exc_info=True,
+            )
         return "float16"
     if device == "mps":
         return "float16"
@@ -143,13 +153,26 @@ class DiffusersBackend(ImageEditingBackend):
                 and hasattr(torch.mps, "empty_cache")
             ):
                 torch.mps.empty_cache()
-        except Exception:
-            pass
+        except (ImportError, RuntimeError, OSError, AttributeError):
+            logger.debug(
+                "Failed releasing accelerator cache during Diffusers unload",
+                exc_info=True,
+            )
 
     def run(self, request: ImageEditRequest) -> ImageEditResult:
         self._cancel_requested = False
         pipe = self._get_pipe(request.mode)
-        call = getattr(pipe, "__call__", pipe)
+        if callable(pipe):
+            call = pipe
+        else:
+            pipe_dict = vars(pipe) if hasattr(pipe, "__dict__") else {}
+            instance_call = pipe_dict.get("__call__")
+            if callable(instance_call):
+                call = instance_call
+            else:
+                raise ImageEditingError(
+                    f"Diffusers pipeline {type(pipe).__name__!r} is not callable."
+                )
 
         try:
             import torch
@@ -171,7 +194,7 @@ class DiffusersBackend(ImageEditingBackend):
             generator = gens[0] if len(gens) == 1 else gens
 
         if self._cancel_requested:
-            raise ImageEditingError("Diffusers generation cancelled.")
+            raise EditCancelledError("Diffusers generation cancelled.")
 
         scale_factor = int(getattr(pipe, "vae_scale_factor", 8) or 8)
         if scale_factor < 1 or scale_factor > 64:
@@ -235,6 +258,7 @@ class DiffusersBackend(ImageEditingBackend):
         def _step_callback(pipeline_obj, _step, _timestep, callback_kwargs):
             if self._cancel_requested:
                 setattr(pipeline_obj, "_interrupt", True)
+                raise EditCancelledError("Diffusers generation cancelled.")
             return callback_kwargs
 
         kwargs["callback_on_step_end"] = _step_callback
@@ -252,18 +276,25 @@ class DiffusersBackend(ImageEditingBackend):
         try:
             with infer_ctx:
                 out = call(**call_kwargs)
+        except EditCancelledError:
+            raise
         except TypeError as exc:
             raise ImageEditingError(
                 f"Diffusers pipeline did not accept provided arguments: {exc}"
             ) from exc
         except Exception as exc:
+            if self._cancel_requested:
+                raise EditCancelledError("Diffusers generation cancelled.") from exc
             if "out of memory" in str(exc).lower():
                 if torch is not None and hasattr(torch, "cuda"):
                     try:
                         if torch.cuda.is_available():
                             torch.cuda.empty_cache()
-                    except Exception:
-                        pass
+                    except (RuntimeError, OSError, AttributeError):
+                        logger.debug(
+                            "Failed clearing CUDA cache after Diffusers OOM",
+                            exc_info=True,
+                        )
                 raise ImageEditingError(
                     "Diffusers ran out of GPU memory. Try enabling --cpu-offload "
                     "(or CPU offload in the dock), reducing image dimensions, or choosing a smaller model."
@@ -271,7 +302,7 @@ class DiffusersBackend(ImageEditingBackend):
             raise ImageEditingError(f"Diffusers inference failed: {exc}") from exc
 
         if self._cancel_requested:
-            raise ImageEditingError("Diffusers generation cancelled.")
+            raise EditCancelledError("Diffusers generation cancelled.")
 
         images: Optional[Sequence[Image.Image]] = None
         if hasattr(out, "images"):
@@ -357,12 +388,29 @@ class DiffusersBackend(ImageEditingBackend):
                     if callable(from_pipe):
                         try:
                             switched = from_pipe(existing)
-                            self._configure_pipe(switched, device=device)
-                            self._pipes[mode] = switched
-                            self._pipe = switched
-                            return switched
                         except Exception:
                             continue
+                        # Do not re-run _configure_pipe() here: existing weights/hooks
+                        # (e.g. device placement or CPU offload) are already configured,
+                        # and failing inside _configure_pipe would fall through to a
+                        # duplicate multi-GB reload via _load_from_source().
+                        pb_fn = getattr(switched, "set_progress_bar_config", None)
+                        if callable(pb_fn):
+                            try:
+                                pb_fn(disable=True)
+                            except (
+                                TypeError,
+                                ValueError,
+                                RuntimeError,
+                                AttributeError,
+                            ):
+                                logger.debug(
+                                    "Failed disabling progress bar on switched Diffusers pipeline",
+                                    exc_info=True,
+                                )
+                        self._pipes[mode] = switched
+                        self._pipe = switched
+                        return switched
 
             pipe = self._load_from_source(
                 loaders=loaders,
@@ -437,5 +485,15 @@ class DiffusersBackend(ImageEditingBackend):
             if callable(fn):
                 try:
                     fn(*args, **kwargs)
-                except Exception:
-                    pass
+                except (
+                    TypeError,
+                    ValueError,
+                    RuntimeError,
+                    AttributeError,
+                    NotImplementedError,
+                ):
+                    logger.debug(
+                        "Optional Diffusers pipeline hook %s failed",
+                        method_name,
+                        exc_info=True,
+                    )

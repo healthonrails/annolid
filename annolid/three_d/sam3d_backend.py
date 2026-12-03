@@ -182,9 +182,12 @@ class Sam3DBackend:
                     "run_layout_model",
                     _run_layout_model_stub,
                 )
-        except Exception:
+        except (ImportError, AttributeError, TypeError, RuntimeError, OSError):
             # Non-fatal; continue and let initialization raise if needed
-            pass
+            logger.debug(
+                "Skipping SAM 3D InferencePipelinePointMap run_layout_model compatibility patch",
+                exc_info=True,
+            )
 
         try:
             self._inference = sam3d_inference.Inference(
@@ -205,8 +208,11 @@ class Sam3DBackend:
                         "SAM 3D pipeline missing run_layout_model; continuing without layout postprocess."
                     )
                     setattr(pipeline_obj, "run_layout_model", _run_layout_model_stub)
-            except Exception:
-                pass
+            except (AttributeError, TypeError, RuntimeError):
+                logger.debug(
+                    "Skipping SAM 3D pipeline run_layout_model compatibility patch",
+                    exc_info=True,
+                )
         except Exception as exc:  # pragma: no cover - external dependency
             raise Sam3DBackendError(f"Failed to initialize SAM 3D: {exc}") from exc
         return self._inference

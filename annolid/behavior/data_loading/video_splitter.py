@@ -12,14 +12,14 @@ TRAIN_JSONL_PATH = "train_video_annotations.jsonl"
 TEST_JSONL_PATH = "test_video_annotations.jsonl"
 TRAIN_SPLIT_RATIO = 0.97
 
-# Ensure output folder exists
-os.makedirs(OUTPUT_VIDEO_FOLDER, exist_ok=True)
-
 
 def extract_video_segment(video_file_path, start_time, end_time, output_path):
     """Extracts a video segment from a file between start and end times."""
     from moviepy.video.io.ffmpeg_tools import ffmpeg_extract_subclip
 
+    parent = os.path.dirname(output_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     ffmpeg_extract_subclip(
         video_file_path, start_time, end_time, targetname=output_path
     )
@@ -52,6 +52,7 @@ def find_gaps(start_events, stop_events, video_duration, gap_duration):
     """Finds gaps between behavior events to sample as 'Others'."""
     gaps = []
     last_end_time = 0
+    remaining_stops = list(stop_events)
 
     for start_event in start_events:
         start_time = start_event["time"]
@@ -61,14 +62,14 @@ def find_gaps(start_events, stop_events, video_duration, gap_duration):
         matching_stop = next(
             (
                 s
-                for s in stop_events
+                for s in remaining_stops
                 if s["behavior"] == start_event["behavior"] and s["time"] > start_time
             ),
             None,
         )
         if matching_stop:
             last_end_time = matching_stop["time"]
-            stop_events.remove(matching_stop)
+            remaining_stops.remove(matching_stop)
 
     if video_duration - last_end_time >= gap_duration:
         gaps.append((last_end_time, video_duration))
@@ -131,13 +132,14 @@ def process_video_file(csv_path, video_file_path, gap_duration=5):
     # Extract labeled segments and count occurrences of each behavior
     labeled_entries = []
     behavior_counts = defaultdict(int)
+    remaining_stops = list(stop_events)
     for start_event in start_events:
         start_time = start_event["time"]
         behavior = start_event["behavior"]
         matching_stop = next(
             (
                 stop
-                for stop in stop_events
+                for stop in remaining_stops
                 if stop["behavior"] == behavior and stop["time"] > start_time
             ),
             None,
@@ -145,7 +147,7 @@ def process_video_file(csv_path, video_file_path, gap_duration=5):
 
         if matching_stop:
             end_time = matching_stop["time"]
-            stop_events.remove(matching_stop)
+            remaining_stops.remove(matching_stop)
             segment_path = f"{OUTPUT_VIDEO_FOLDER}/{video_name}_{behavior.replace(' ', '_')}_{start_time}-{end_time}.mp4"
             extract_video_segment(video_file_path, start_time, end_time, segment_path)
             labeled_entries.append(create_annotation_entry(behavior, segment_path))
@@ -157,7 +159,7 @@ def process_video_file(csv_path, video_file_path, gap_duration=5):
     # Extract "Others" segments, limited by max_behavior_count
     with VideoFileClip(video_file_path) as video:
         video_duration = video.duration
-    gaps = find_gaps(start_events, stop_events, video_duration, gap_duration)
+    gaps = find_gaps(start_events, list(stop_events), video_duration, gap_duration)
     other_entries = sample_limited_segments_from_gaps(
         gaps, video_file_path, video_name, gap_duration, max_behavior_count
     )

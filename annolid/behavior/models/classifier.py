@@ -27,8 +27,8 @@ class PositionalEncoding(nn.Module):
         )
         pe[:, 0::2] = torch.sin(position * div_term)
         pe[:, 1::2] = torch.cos(position * div_term)
-        # Make (max_len, 1, d_model) for proper broadcasting
-        pe = pe.unsqueeze(0).transpose(0, 1)
+        # Make (1, max_len, d_model) for batch-first (batch_size, seq_len, d_model) inputs
+        pe = pe.unsqueeze(0)
         self.register_buffer("pe", pe)  # Register as a buffer, not a parameter
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -36,13 +36,13 @@ class PositionalEncoding(nn.Module):
         Forward pass for positional encoding.
 
         Args:
-            x (torch.Tensor): The input tensor (seq_len, batch_size, d_model).
+            x (torch.Tensor): The input tensor (batch_size, seq_len, d_model).
 
         Returns:
             torch.Tensor: The output tensor with positional encoding added.
         """
         x = (
-            x + self.pe[: x.size(0), :]
+            x + self.pe[:, : x.size(1), :]
         )  # Use slicing for correct positional encoding length.
         return x
 
@@ -109,8 +109,7 @@ class BehaviorClassifier(nn.Module):
         x = x.view(-1, c, h, w)
         features = self.feature_extractor(x)
 
-        # Reshape and transpose
-        # (frames, batch_size, feature_dim)
+        # Reshape to batch-first (batch_size, frames, feature_dim)
         features = features.view(batch_size, frames, -1)
         features = self.input_projection(features)
 

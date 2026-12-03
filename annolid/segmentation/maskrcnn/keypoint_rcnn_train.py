@@ -126,8 +126,9 @@ def compute_oks(
     Returns:
         float: OKS score [0.0, 1.0]. Returns 0.0 if no visible GT keypoints.
     """
-    import math
     import numpy as np
+
+    from annolid.domain.pose_metrics import oks_from_squared_error
 
     if not gt_kps or not pred_kps:
         return 0.0
@@ -150,12 +151,10 @@ def compute_oks(
 
     oks_sum = 0.0
     for i in visible_idx:
-        dx = xg[i] - xp[i]
-        dy = yg[i] - yp[i]
-        sigma = sigmas[i]
-        # OKS exponent: -d^2 / (2 * area * (2 * sigma)^2)
-        exponent = -(dx**2 + dy**2) / (2 * box_area * (2 * sigma) ** 2 + 1e-9)
-        oks_sum += math.exp(exponent)
+        dx = float(xg[i] - xp[i])
+        dy = float(yg[i] - yp[i])
+        sigma = float(sigmas[i])
+        oks_sum += oks_from_squared_error(dx * dx + dy * dy, float(box_area), sigma)
 
     return float(oks_sum / len(visible_idx))
 
@@ -360,15 +359,21 @@ class KeypointRCNNTBLogger:
             try:
                 self._csv_file.flush()
                 self._csv_file.close()
-            except Exception:
-                pass
+            except (OSError, ValueError):
+                logger.debug(
+                    "Failed flushing/closing Keypoint R-CNN metrics CSV",
+                    exc_info=True,
+                )
         w = self._writer
         if w is not None:
             try:
                 w.flush()
                 w.close()
-            except Exception:
-                pass
+            except (OSError, RuntimeError, ValueError, AttributeError):
+                logger.debug(
+                    "Failed flushing/closing Keypoint R-CNN TensorBoard writer",
+                    exc_info=True,
+                )
 
     def log_hparams(self, hparams: Dict[str, Any]) -> None:
         w = self.writer
@@ -403,8 +408,11 @@ class KeypointRCNNTBLogger:
             for k, v in loss_dict.items():
                 row[k] = float(v.item() if hasattr(v, "item") else v)
             self._csv_writer.writerow(row)  # type: ignore[union-attr]
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, csv.Error, AttributeError):
+            logger.debug(
+                "Failed writing Keypoint R-CNN iteration metrics to CSV",
+                exc_info=True,
+            )
         self._last_step_logged = iteration
 
     def log_eval(self, eval_results: Dict[str, float], iteration: int) -> None:
@@ -432,8 +440,11 @@ class KeypointRCNNTBLogger:
                 safe = _sanitize_tb_image_tensor(img)
                 w.add_image("kprcnn/loss_curve", safe, iteration)
                 w.flush()
-        except Exception:
-            pass
+        except (ImportError, OSError, RuntimeError, ValueError, TypeError):
+            logger.debug(
+                "Failed logging Keypoint R-CNN loss curve to TensorBoard",
+                exc_info=True,
+            )
 
     def finalize(self, *, ok: bool, error: Optional[str] = None) -> None:
         w = self.writer
@@ -446,8 +457,11 @@ class KeypointRCNNTBLogger:
             w.add_text("annolid/error", f"```\n{error}\n```", step)
         try:
             w.flush()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError, AttributeError):
+            logger.debug(
+                "Failed flushing Keypoint R-CNN TensorBoard writer on finalize",
+                exc_info=True,
+            )
 
     def log_gt_examples(
         self,

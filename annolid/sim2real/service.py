@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import sys
 import threading
@@ -28,6 +29,8 @@ from .models import (
 )
 from .reporting import generate_sim2real_reports
 
+logger = logging.getLogger(__name__)
+
 LogCallback = Optional[Callable[[str], None]]
 ProgressCallback = Optional[Callable[[int, str], None]]
 
@@ -36,16 +39,16 @@ def _emit_log(cb: LogCallback, msg: str) -> None:
     if cb is not None:
         try:
             cb(msg)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError, OSError, AttributeError):
+            logger.debug("Sim2Real log callback failed", exc_info=True)
 
 
 def _emit_progress(cb: ProgressCallback, pct: int, label: str) -> None:
     if cb is not None:
         try:
             cb(max(0, min(100, int(pct))), label)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError, OSError, AttributeError):
+            logger.debug("Sim2Real progress callback failed", exc_info=True)
 
 
 def _default_base_weights_for_task(task: str, model: str = "yolo") -> str:
@@ -1238,8 +1241,18 @@ class Sim2RealWorkflowService:
                         f"Cleaning up shared Colab session '{loop_session}'...",
                     )
                     self.colab.stop_session(loop_session, backend=colab_backend)
-                except Exception:
-                    pass
+                except (
+                    RuntimeError,
+                    OSError,
+                    subprocess.SubprocessError,
+                    ValueError,
+                    TypeError,
+                ):
+                    logger.debug(
+                        "Failed stopping shared Colab session %s",
+                        loop_session,
+                        exc_info=True,
+                    )
 
         self.write_report()
         return completed
@@ -1342,8 +1355,18 @@ class Sim2RealWorkflowService:
             if train_backend == "colab" and not keep_runtime and created_session_name:
                 try:
                     self.colab.stop_session(created_session_name, backend=colab_backend)
-                except Exception:
-                    pass
+                except (
+                    RuntimeError,
+                    OSError,
+                    subprocess.SubprocessError,
+                    ValueError,
+                    TypeError,
+                ):
+                    logger.debug(
+                        "Failed stopping temporary Colab session %s",
+                        created_session_name,
+                        exc_info=True,
+                    )
 
         return evaluate_iteration_outputs(
             example_videos=example_videos,

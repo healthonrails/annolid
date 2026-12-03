@@ -528,6 +528,22 @@ def smooth_pose_dataset_temporal(
                         score=inst_c.score,
                         is_predicted=inst_c.is_predicted,
                     )
+                    p0_fix = fixed_kps.get(head_kp)
+                    p1_fix = fixed_kps.get(tail_kp)
+                    if (
+                        p0_fix is not None
+                        and p1_fix is not None
+                        and p0_fix.is_valid
+                        and p1_fix.is_valid
+                    ):
+                        dx_f = float(p0_fix.x - p1_fix.x)
+                        dy_f = float(p0_fix.y - p1_fix.y)
+                        nrm_f = math.hypot(dx_f, dy_f)
+                        headings[i] = (
+                            (dx_f / nrm_f, dy_f / nrm_f) if nrm_f > 3.0 else None
+                        )
+                    else:
+                        headings[i] = None
 
     # 2. Velocity-adaptive One-Euro temporal filter (strictly reset across frame gaps).
     dt_base = 1.0 / max(1.0, float(fps))

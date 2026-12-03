@@ -329,13 +329,17 @@ def load_pose_samples(
     if include_negative_frames and source_path is not None and source_path.is_dir():
         neg_frames, _conflicts = discover_negative_frame_indices(source_path)
         for json_path in sorted(source_path.glob("*.json")):
-            if json_path.name.startswith("pose_schema"):
+            if _is_auxiliary_json_name(json_path.name):
                 continue
             try:
                 payload = load_labelme_json(json_path)
             except Exception:
                 continue
-            if not isinstance(payload, dict) or not is_negative_frame_payload(payload):
+            if (
+                not isinstance(payload, dict)
+                or not isinstance(payload.get("shapes"), list)
+                or not is_negative_frame_payload(payload)
+            ):
                 continue
             img_path = resolve_image_path(json_path)
             if img_path is None or not img_path.is_file():
@@ -693,6 +697,32 @@ def _parse_point_shapes_record(
     return instances, discovered_kps
 
 
+_NON_ANNOTATION_JSON_NAMES = frozenset(
+    {
+        "project.annolid.json",
+        "pose_schema.json",
+        "pose_label_qc.json",
+        "identity_governor_report.json",
+        "temporal_identity_repair_report.json",
+    }
+)
+_NON_ANNOTATION_JSON_SUFFIXES = (
+    "_report.json",
+    "_zones.json",
+    "_stats.json",
+    ".segments.json",
+)
+
+
+def _is_auxiliary_json_name(name: str) -> bool:
+    low = str(name or "").lower()
+    if not low.endswith(".json"):
+        return True
+    if low in _NON_ANNOTATION_JSON_NAMES or low.startswith("pose_schema"):
+        return True
+    return any(low.endswith(suffix) for suffix in _NON_ANNOTATION_JSON_SUFFIXES)
+
+
 def _discover_annotation_records(
     video_path: Path,
     annotation_source: Optional[str | Path] = None,
@@ -735,14 +765,14 @@ def _discover_annotation_records(
     if src.is_dir():
         # Always overlay per-frame disk JSONs (manual seeds / edits) over store records.
         json_files = sorted(
-            p for p in src.glob("*.json") if not p.name.startswith("pose_schema")
+            p for p in src.glob("*.json") if not _is_auxiliary_json_name(p.name)
         )
         for idx, jp in enumerate(json_files):
             try:
                 rec = load_labelme_json(jp)
             except Exception:
                 continue
-            if not isinstance(rec, dict):
+            if not isinstance(rec, dict) or not isinstance(rec.get("shapes"), list):
                 continue
             m = _FRAME_NUM_RE.search(jp.stem)
             fallback_f = int(m.group(1)) if m else idx

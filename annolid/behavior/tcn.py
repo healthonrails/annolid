@@ -15,7 +15,9 @@ with Annolid's current PyTorch/NumPy dependency stack.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import os
 from pathlib import Path
+import tempfile
 from typing import Any, Iterable, Mapping
 
 import numpy as np
@@ -86,19 +88,35 @@ class TCNRunConfig:
 
     @classmethod
     def from_mapping(cls, payload: Mapping[str, Any]) -> "TCNRunConfig":
-        sessions = [
-            TCNSession(
-                session_id=str(item.get("id") or item.get("session_id")),
-                features=Path(str(item["features"])).expanduser(),
-                labels=(
-                    Path(str(item["labels"])).expanduser()
-                    if item.get("labels") is not None
-                    else None
-                ),
-                split=str(item.get("split", "train")),
+        sessions: list[TCNSession] = []
+        seen_ids: set[str] = set()
+        for idx, item in enumerate(payload.get("sessions", [])):
+            features_path = Path(str(item["features"])).expanduser()
+            raw_id = item.get("id")
+            if raw_id is None or str(raw_id).strip() == "":
+                raw_id = item.get("session_id")
+            if raw_id is None or str(raw_id).strip() == "":
+                base_id = features_path.stem or f"session_{idx + 1}"
+            else:
+                base_id = str(raw_id).strip()
+            session_id = base_id
+            suffix = 2
+            while session_id in seen_ids:
+                session_id = f"{base_id}_{suffix}"
+                suffix += 1
+            seen_ids.add(session_id)
+            sessions.append(
+                TCNSession(
+                    session_id=session_id,
+                    features=features_path,
+                    labels=(
+                        Path(str(item["labels"])).expanduser()
+                        if item.get("labels") is not None
+                        else None
+                    ),
+                    split=str(item.get("split", "train")),
+                )
             )
-            for item in payload.get("sessions", [])
-        ]
         if not sessions:
             raise ValueError("TCN config requires at least one session")
         return cls(
@@ -432,12 +450,16 @@ def class_weights_from_dataset(
     num_classes: int,
     background_index: int = 0,
 ) -> torch.Tensor:
-    counts = np.zeros(int(num_classes), dtype=np.float64)
+    n_cls = int(num_classes)
+    counts = np.zeros(n_cls, dtype=np.float64)
     for labels in dataset.labels_by_session.values():
         if labels is None:
             continue
         values, curr = np.unique(labels, return_counts=True)
-        counts[values.astype(int)] += curr
+        int_values = values.astype(int)
+        valid = (int_values >= 0) & (int_values < n_cls)
+        if np.any(valid):
+            counts[int_values[valid]] += curr[valid]
     weights = np.ones(int(num_classes), dtype=np.float32)
     has_background = 0 <= int(background_index) < int(num_classes)
     classes = [
@@ -564,7 +586,7 @@ def predict_tcn(
         for session_id, features in dataset.features_by_session.items()
     }
     loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
-    with torch.no_grad():
+    with torch.inference_mode():
         for batch in loader:
             session_id = str(batch["session_id"][0])
             start = int(batch["start"][0])
@@ -708,7 +730,22 @@ def save_tcn_checkpoint(
         payload["metadata"] = dict(metadata)
     path = Path(path).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(payload, path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def safe_load_behavior_checkpoint(
