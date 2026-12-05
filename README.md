@@ -204,6 +204,7 @@ See the [labeling guide](docs/labeling_guide.md) (what to label, shape choices, 
 | --- | --- |
 | Pretrained models by behavioral paradigm & few-shot fine-tuning | [Pretrained Model Zoo](docs/model_zoo.md) |
 | Behavior events, Timeline, and Flags | [Behavior labeling](docs/tutorials/behavior_timeline_flags_bot.md) |
+| Unsupervised behavioral syllables (Keypoint-MoSeq) | [Keypoint-MoSeq Studio](docs/keypoint_moseq.md), [Step-by-Step Tutorial](docs/tutorials/keypoint_moseq_studio_tutorial.md) |
 | Zones and assay summaries | [Zone Analysis](docs/zone_analysis.md) |
 | Sparse body-part tracking | [DINOv3](docs/dinov3_keypoint_tracking.md), [TAPNext ONNX](docs/tapnext.md), [CoWTracker](docs/cowtracker.md) |
 | SAM3 segmentation and tracking | [SAM3](docs/sam3.md) |

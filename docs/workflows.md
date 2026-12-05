@@ -12,6 +12,7 @@ This page summarizes the main workflows supported by Annolid today. Start with t
 | Label and track animals in a video | [Standard GUI Video Workflow](#1-standard-gui-video-workflow) |
 | Track sparse body-part points without training a pose model | [Sparse Keypoint Tracking Workflow](#sparse-keypoint-tracking-workflow) |
 | Import or export DeepLabCut, SLEAP, Lightning Pose, or SimBA pose data | [DeepLabCut, SLEAP & Pose Interoperability](pose_interoperability.md) |
+| Discover unsupervised behavioral syllables from tracked keypoints | [Keypoint-MoSeq Studio](keypoint_moseq.md) and [Keypoint-MoSeq Studio Tutorial](tutorials/keypoint_moseq_studio_tutorial.md) |
 | Fine-tune and run inference with YOLO / YOLOE models | [YOLO & YOLOE Workflow](yolo_workflow.md) |
 | Run model training, prediction, or evaluation from scripts | [CLI Model Workflow](#3-cli-model-workflow) |
 | Score behavior events or time budgets | [Behavior Analysis Workflow](#4-behavior-analysis-workflow) |
@@ -180,6 +181,7 @@ For behavior-centric projects, a typical path is:
 For GUI-first behavior scoring with timeline playhead dragging, shared behavior catalog usage across Flags/Timeline, and Annolid Bot segment labeling prompts, see:
 
 - [Behavior labeling with Timeline, Flags, and Annolid Bot](tutorials/behavior_timeline_flags_bot.md)
+- [Keypoint-MoSeq Studio (Unsupervised Behavioral Syllable Discovery)](keypoint_moseq.md) and [Step-by-Step Tutorial](tutorials/keypoint_moseq_studio_tutorial.md)
 - [Behavior Agent User Guide](behavior_agent_user_guide.md)
 
 Example headless behavior analytics commands via `annolid-run`:

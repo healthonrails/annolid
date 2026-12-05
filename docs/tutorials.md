@@ -10,6 +10,7 @@ This page points to practical tutorial material that exists in the repository to
 | Reuse pretrained weights by behavioral paradigm or fine-tune on 20–50 frames | [Pretrained Model Zoo](model_zoo.md) |
 | Follow a complete worked real-data demo (polygons, 14 keypoints, QC, zones, report) | [Resident-Intruder End-to-End Walkthrough (`mouse083_task1_annotator1`)](tutorials/mouse083_resident_intruder_showcase.md) |
 | Train FastPose models, run ONNX/INT8 inference, benchmark vs. SLEAP, and build HTML reports | [FastPose Studio End-to-End GUI Tutorial (with generated dataset)](tutorials/fastpose_studio_tutorial.md) |
+| Discover behavioral syllables from tracked keypoints (PCA, κ scan, Student-*t* SLDS, ΔP syntax & cohort stats) | [Keypoint-MoSeq Studio Tutorial (GUI & CLI)](tutorials/keypoint_moseq_studio_tutorial.md) and [Keypoint-MoSeq Reference Guide](keypoint_moseq.md) |
 | Create, customize, and drive 3D Mouse, Rat, and *Drosophila* digital twins (GUI, Sim-to-Real, Real-to-Sim & Python) | [Create 3D Animal Digital Twins Step-by-Step Tutorial](tutorials/create_3d_animal_digital_twins.md) |
 | Learn the basic GUI tracking loop | [Tracking four interacting mice with one labeled frame](https://youtu.be/PNbPA649r78) and [Workflows](workflows.md) |
 | Downsample or preprocess videos | [GUI video downsample workflow](tutorials/video_downsample_workflow.md) and [Video Processing with FFmpeg](tutorials/video_ffmpeg_processing.md) |
@@ -35,6 +36,7 @@ This page points to practical tutorial material that exists in the repository to
 
 - [Resident-Intruder End-to-End Walkthrough (`mouse083_task1_annotator1`)](tutorials/mouse083_resident_intruder_showcase.md)
 - [FastPose Studio Tutorial: End-to-End Pose Training, Inference, Processing & Reports](tutorials/fastpose_studio_tutorial.md)
+- [Keypoint-MoSeq Studio Tutorial: Unsupervised Behavioral Syllable Discovery (GUI & CLI)](tutorials/keypoint_moseq_studio_tutorial.md)
 - [OCR Tutorial: Video Overlays, Multi-Page PDFs & Images with OCRia-nano-1](tutorials/ocr_video_pdf_tutorial.md)
 - [Step-by-Step Tutorial: Creating 3D Animal Digital Twins in Annolid](tutorials/create_3d_animal_digital_twins.md)
 - [GUI video downsample workflow (single video + batch overrides)](tutorials/video_downsample_workflow.md)
@@ -71,6 +73,7 @@ Each notebook below runs offline in a standard Annolid Python environment (auto-
 - `book/tutorials/Annolid_post_processing_fix_left_right_switch.ipynb` — midline swap repair, static landmark mode fill, rolling-window gap repair, and `evaluate_track_qc`
 - `book/tutorials/Annolid_post_processing_masks_ious_and_areas.ipynb` — COCO RLE mask areas/perimeters, IoU overlap merging, and batch CSV cleanup (consolidates both single-file and batch mask post-processing tutorials)
 - `book/tutorials/Digging_Analysis_tutorial.ipynb` — timestamp conversions, smoothed `rat`–`cup` mask IoU bout onset detection, and CSV export
+- `book/tutorials/Keypoint_MoSeq_tutorial.ipynb` — 2-group mouse cohort alignment, posture PCA, κ scan, 2-stage Sticky AR-HMM + Student-*t* SLDS fitting, NBO naming, dendrogram cutting, Markov syntax (`ΔP`), cohort stats, and official KPMS export
 
 ### Active Google Colab GPU Notebooks (`docs/tutorials/`)
 

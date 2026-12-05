@@ -39,6 +39,7 @@ parts:
     chapters:
       - file: tutorials/Place_preference
       - file: tutorials/Behavior_classification
+      - file: tutorials/Keypoint_moseq_syllable_discovery
       - file: tutorials/TCN_behavior_classification
       - file: tutorials/Freezing_and motion_assays
       - file: tutorials/Calculate_distances_between_instances
@@ -72,6 +73,7 @@ parts:
       - file: tutorials/Annolid_post_processing_fix_left_right_switch
       - file: tutorials/Annolid_post_processing_masks_ious_and_areas
       - file: tutorials/Digging_Analysis_tutorial
+      - file: tutorials/Keypoint_MoSeq_tutorial
 
   - caption: Resources & Community
     chapters:
