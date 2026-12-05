@@ -101,6 +101,7 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "glitter2-export",
             "social-hierarchy",
             "discover-motifs",
+            "keypoint-moseq",
             "sync-led",
             "usv-coupling",
             "study",

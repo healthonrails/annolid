@@ -856,6 +856,47 @@ class ToolingDialogsMixin:
         except Exception as exc:
             logger.debug("Could not open FastPose Studio: %s", exc)
 
+    def open_keypoint_moseq_studio(self, *, initial_tab: str = "setup") -> None:
+        """Open the non-modal Keypoint-MoSeq Studio (PCA, Kappa Scan, Student-t SLDS, Syllables & Stats)."""
+        try:
+            from annolid.gui.widgets.keypoint_moseq_dialog import (
+                KeypointMoSeqStudioDialog,
+            )
+
+            dialog = getattr(self, "_keypoint_moseq_dialog", None)
+            if dialog is None:
+                dialog = KeypointMoSeqStudioDialog(
+                    owner_window=self,
+                    initial_tab=initial_tab,
+                    parent=self,
+                )
+                jump_fn = getattr(self, "_jump_to_frame_from_log", None)
+                if callable(jump_fn):
+                    dialog.jumpToFrameRequested.connect(jump_fn)
+                replay_fn = getattr(self, "_replay_frame_range", None)
+                if callable(replay_fn):
+                    dialog.replayBoutRequested.connect(replay_fn)
+                open_dir_fn = getattr(self, "importDirImages", None)
+                if callable(open_dir_fn):
+                    dialog.openDirectoryRequested.connect(open_dir_fn)
+                dialog.finished.connect(
+                    lambda *_: setattr(self, "_keypoint_moseq_dialog", None)
+                )
+                dialog.destroyed.connect(
+                    lambda *_: setattr(self, "_keypoint_moseq_dialog", None)
+                )
+                self._keypoint_moseq_dialog = dialog
+            else:
+                dialog.studio.apply_owner_context()
+                dialog.studio.select_tab(initial_tab)
+
+            dialog.show()
+            dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
+            dialog.raise_()
+            dialog.activateWindow()
+        except Exception as exc:
+            logger.debug("Could not open Keypoint-MoSeq Studio: %s", exc)
+
     def open_model_zoo(self) -> None:
         """Open the non-modal Pretrained Model Zoo browser (~/.annolid/models)."""
         try:

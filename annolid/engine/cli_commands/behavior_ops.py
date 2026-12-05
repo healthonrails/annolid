@@ -25,6 +25,7 @@ __all__ = [
     "_cmd_filter_pose",
     "_cmd_gap_report",
     "_cmd_glitter2_export",
+    "_cmd_keypoint_moseq",
     "_cmd_kinematics",
     "_cmd_pose_kinematics",
     "_cmd_pose_qc",
@@ -1081,6 +1082,7 @@ def _cmd_blind(args: argparse.Namespace) -> int:
                 print(f"  Manifest (annotator): {bundle.manifest_path}")
                 print(f"  Key (PI private):     {bundle.key_path}")
             return 0
+
         if action == "status":
             summary = summarize_blinding_status(args.manifest_path)
             if bool(getattr(args, "json", False)):
@@ -1093,6 +1095,7 @@ def _cmd_blind(args: argparse.Namespace) -> int:
                     f"pending={counts.get('pending', 0)}, audit_events={summary['audit_events']})"
                 )
             return 0
+
         if action == "unblind":
             dst = unblind_to_cohort_metadata_csv(
                 args.key_path, output_csv=args.output_csv
@@ -1102,6 +1105,7 @@ def _cmd_blind(args: argparse.Namespace) -> int:
             else:
                 print(f"Exported unblinded cohort metadata CSV: {dst}")
             return 0
+
         print(
             "[annolid-run] blind expects subcommand: create, status, or unblind.",
             file=sys.stderr,
@@ -1361,6 +1365,7 @@ def _cmd_study(args: argparse.Namespace) -> int:
                     f"{len(manifest.sessions)} session(s) -> {out_path}"
                 )
             return 0
+
         if action == "status":
             manifest = load_study_manifest(args.manifest_path)
             if bool(getattr(args, "refresh", False)):
@@ -1391,6 +1396,7 @@ def _cmd_study(args: argparse.Namespace) -> int:
                     f"{s['tracked']} tracked, {s['qc_alert_sessions']} QC alert(s)"
                 )
             return 0
+
         print("Specify a study subcommand: init | status", file=sys.stderr)
         return 2
     except (FileNotFoundError, ValueError, OSError) as exc:
@@ -1588,3 +1594,41 @@ def _cmd_triangulate_3d(args: argparse.Namespace) -> int:
             f"{tri['mean_reprojection_error_px']} px, total 3D dist={kin3d['total_distance_3d']})"
         )
     return 0
+
+
+def _cmd_keypoint_moseq(args: argparse.Namespace) -> int:
+    from annolid.services.keypoint_moseq import run_keypoint_moseq_cli
+
+    try:
+        return int(
+            run_keypoint_moseq_cli(
+                action=str(getattr(args, "action", "fit") or "fit"),
+                sources=list(getattr(args, "sources", None) or ()),
+                index_csv=getattr(args, "index_csv", None),
+                output_dir=str(
+                    getattr(args, "output_dir", "./kpms_project") or "./kpms_project"
+                ),
+                checkpoint=getattr(args, "checkpoint", None),
+                import_path=getattr(args, "import_path", None),
+                pose_schema=getattr(args, "pose_schema", None),
+                model_name=str(getattr(args, "model_name", "model_1") or "model_1"),
+                engine=str(getattr(args, "engine", "native") or "native"),
+                fps=float(getattr(args, "fps", 30.0) or 30.0),
+                latent_dim=getattr(args, "latent_dim", None),
+                num_states=int(getattr(args, "num_states", 20) or 20),
+                kappa=float(getattr(args, "kappa", 1e4)),
+                nlags=int(getattr(args, "nlags", 3) or 3),
+                ar_iters=int(getattr(args, "ar_iters", 30) or 30),
+                full_iters=int(getattr(args, "full_iters", 40) or 40),
+                target_duration_ms=float(
+                    getattr(args, "target_duration_ms", 400.0) or 400.0
+                ),
+                min_frequency=float(getattr(args, "min_frequency", 0.005) or 0.005),
+                render_grid_movies=bool(getattr(args, "grid_movies", False)),
+                events_csv_out=getattr(args, "events_csv_out", None),
+                json_stdout=bool(getattr(args, "json", False)),
+            )
+        )
+    except (FileNotFoundError, ValueError, RuntimeError, OSError, ImportError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2

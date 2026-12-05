@@ -269,6 +269,14 @@ class MenuViewAnalysisMixin:
                 ),
             },
             {
+                "name": "keypoint_moseq_studio",
+                "text": w.tr("Keypoint-&MoSeq Studio…"),
+                "slot": w.open_keypoint_moseq_studio,
+                "tip": w.tr(
+                    "Unsupervised behavioral syllable discovery from keypoint trajectories (PCA, Kappa scan, Student-t SLDS, trajectories, dendrograms, transitions & group stats)"
+                ),
+            },
+            {
                 "name": "video_timing_guard",
                 "text": w.tr("Video &Timing && CFR Guard…"),
                 "slot": w.open_video_timing_dialog,
@@ -742,6 +750,7 @@ class MenuViewAnalysisMixin:
                 actions["identity_governor"],
                 actions["bidirectional_verify"],
                 actions["active_motif_explorer"],
+                actions["keypoint_moseq_studio"],
                 actions["behavior_time_budget"],
                 actions["run_agent"],
                 actions["place_preference"],

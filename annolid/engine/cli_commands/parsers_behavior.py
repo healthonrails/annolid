@@ -1345,3 +1345,126 @@ def register_behavior_subparsers(
     )
     usv_p.add_argument("--json", action="store_true", help="Print JSON output.")
     usv_p.set_defaults(_handler=resolve("_cmd_usv_coupling"))
+
+    kpms_p = sub.add_parser(
+        "keypoint-moseq",
+        help="Run Keypoint-MoSeq unsupervised behavioral syllable discovery (PCA, kappa scan, AR-HMM + Student-t SLDS, stats, and KPMS interop).",
+    )
+    kpms_p.add_argument(
+        "sources",
+        nargs="*",
+        help="Pose source file(s)/folder(s) (LabelMe, SLEAP, DLC CSV/H5, COCO, Tracking CSV).",
+    )
+    kpms_p.add_argument(
+        "--action",
+        choices=(
+            "fit",
+            "pca",
+            "kappa-scan",
+            "apply",
+            "demo",
+            "export-kpms",
+            "import-kpms",
+        ),
+        default="fit",
+        help="Keypoint-MoSeq workflow action (default: fit).",
+    )
+    kpms_p.add_argument(
+        "--index-csv",
+        default=None,
+        help="Optional Keypoint-MoSeq index.csv mapping recording names, groups, pose sources, and videos.",
+    )
+    kpms_p.add_argument(
+        "-o",
+        "--output-dir",
+        default="./kpms_project",
+        help="Project/output directory for config.yml, checkpoints, CSVs, SVGs, and HTML report.",
+    )
+    kpms_p.add_argument(
+        "--checkpoint",
+        default=None,
+        help="Saved checkpoint.json path (required for --action apply).",
+    )
+    kpms_p.add_argument(
+        "--import-path",
+        default=None,
+        help="Existing external Keypoint-MoSeq project dir, results.h5, or results/*.csv (for --action import-kpms).",
+    )
+    kpms_p.add_argument(
+        "--pose-schema",
+        default=None,
+        help="Optional pose_schema.json/.yaml for skeleton edges and bodypart ordering.",
+    )
+    kpms_p.add_argument(
+        "--model-name",
+        default="model_1",
+        help="Model subfolder name inside the project directory.",
+    )
+    kpms_p.add_argument(
+        "--engine",
+        choices=("native", "kpms"),
+        default="native",
+        help="Modeling backend: built-in pure-NumPy Student-t SLDS ('native') or installed official 'keypoint-moseq' ('kpms').",
+    )
+    kpms_p.add_argument(
+        "--fps", type=float, default=30.0, help="Recording FPS (default: 30)."
+    )
+    kpms_p.add_argument(
+        "--latent-dim",
+        type=int,
+        default=None,
+        help="PCA latent dimension (default: auto-selected at 90%% cumulative variance).",
+    )
+    kpms_p.add_argument(
+        "--num-states",
+        type=int,
+        default=20,
+        help="Maximum syllable states for Sticky HDP-HMM (default: 20).",
+    )
+    kpms_p.add_argument(
+        "--kappa",
+        type=float,
+        default=1e4,
+        help="Sticky self-transition hyperparameter kappa (default: 1e4).",
+    )
+    kpms_p.add_argument(
+        "--nlags", type=int, default=3, help="Autoregressive lag order (default: 3)."
+    )
+    kpms_p.add_argument(
+        "--ar-iters",
+        type=int,
+        default=30,
+        help="Stage-1 AR-HMM iterations (default: 30).",
+    )
+    kpms_p.add_argument(
+        "--full-iters",
+        type=int,
+        default=40,
+        help="Stage-2 Full SLDS iterations (default: 40).",
+    )
+    kpms_p.add_argument(
+        "--target-duration-ms",
+        type=float,
+        default=400.0,
+        help="Target median syllable duration (ms) for --action kappa-scan (default: 400).",
+    )
+    kpms_p.add_argument(
+        "--min-frequency",
+        type=float,
+        default=0.005,
+        help="Minimum pooled usage frequency cutoff for reporting syllables (default: 0.005).",
+    )
+    kpms_p.add_argument(
+        "--grid-movies",
+        action="store_true",
+        help="Render per-syllable multi-instance MP4 grid movies when paired videos are available.",
+    )
+    kpms_p.add_argument(
+        "--events-csv-out",
+        default=None,
+        help="Optional Annolid/BORIS state-events CSV path to export discovered syllables.",
+    )
+    kpms_p.add_argument(
+        "--json", action="store_true", help="Print structured JSON output."
+    )
+    kpms_p.set_defaults(_handler=resolve("_cmd_keypoint_moseq"))

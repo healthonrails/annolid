@@ -210,6 +210,12 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         )
         self.open_fastpose_studio_btn.clicked.connect(self._open_fastpose_studio)
         schema_row.addWidget(self.open_fastpose_studio_btn)
+        self.open_kpms_studio_btn = QtWidgets.QPushButton("Keypoint-MoSeq…")
+        self.open_kpms_studio_btn.setToolTip(
+            "Open Keypoint-MoSeq Studio for unsupervised behavioral syllable discovery, trajectory plots, dendrograms, and cohort stats"
+        )
+        self.open_kpms_studio_btn.clicked.connect(self._open_keypoint_moseq_studio)
+        schema_row.addWidget(self.open_kpms_studio_btn)
         root.addLayout(schema_row)
 
         self.tabs = QtWidgets.QTabWidget()
@@ -1142,6 +1148,20 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         from annolid.gui.widgets.fastpose_studio_dialog import FastPoseStudioDialog
 
         dlg = FastPoseStudioDialog(owner_window=owner, initial_tab="train", parent=self)
+        dlg.show()
+
+    def _open_keypoint_moseq_studio(self) -> None:
+        owner = self._owner_window
+        if owner is not None and callable(
+            getattr(owner, "open_keypoint_moseq_studio", None)
+        ):
+            owner.open_keypoint_moseq_studio(initial_tab="setup")
+            return
+        from annolid.gui.widgets.keypoint_moseq_dialog import KeypointMoSeqStudioDialog
+
+        dlg = KeypointMoSeqStudioDialog(
+            owner_window=owner, initial_tab="setup", parent=self
+        )
         dlg.show()
 
     def _emit_jump_from_table(self, table: QtWidgets.QTableWidget, row: int) -> None:

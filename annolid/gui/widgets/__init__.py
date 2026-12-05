@@ -96,6 +96,14 @@ _LAZY_EXPORTS = {
         "annolid.gui.widgets.identity_governor_dialog",
         "IdentityGovernorDialog",
     ),
+    "KeypointMoSeqStudioDialog": (
+        "annolid.gui.widgets.keypoint_moseq_dialog",
+        "KeypointMoSeqStudioDialog",
+    ),
+    "KeypointMoSeqStudioWidget": (
+        "annolid.gui.widgets.keypoint_moseq_dialog",
+        "KeypointMoSeqStudioWidget",
+    ),
     "KeypointSequencerWidget": (
         "annolid.gui.widgets.keypoint_sequencer",
         "KeypointSequencerWidget",
@@ -153,6 +161,8 @@ __all__ = [
     "Glitter2Dialog",
     "IdentityGovernorDialog",
     "InferenceWizard",
+    "KeypointMoSeqStudioDialog",
+    "KeypointMoSeqStudioWidget",
     "KeypointSequencerWidget",
     "LabelCollectionDialog",
     "LabelingProgressDashboardDialog",
