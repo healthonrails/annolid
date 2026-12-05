@@ -496,6 +496,7 @@ class TrackingResultsAnalyzer:
             filtered_specs,
             fps=self.fps,
             anchor_part=self.anchor_part,
+            assay_profile=resolved.name,
         )
 
     def _zone_metrics_dataframe(
@@ -1005,6 +1006,23 @@ class TrackingResultsAnalyzer:
         md_chunks.append(
             ", ".join(f"`{name}`" for name in zone_stats["metric_names"]) + "\n\n"
         )
+        assay_cols = [c for c in summary_df.columns if str(c).startswith("assay__")]
+        if assay_cols:
+            md_chunks.append("## Assay-Specific Behavioral Indices\n\n")
+            headers = ["Instance"] + [c[len("assay__") :] for c in assay_cols]
+            idx_rows: list[list[object]] = []
+            for inst_name, row_s in summary_df.iterrows():
+                vals = []
+                for c in assay_cols:
+                    v = row_s.get(c)
+                    if pd.isna(v):
+                        vals.append("—")
+                    elif isinstance(v, float):
+                        vals.append(f"{v:.4g}")
+                    else:
+                        vals.append(str(v))
+                idx_rows.append([str(inst_name), *vals])
+            md_chunks.append(self._markdown_table(headers, idx_rows) + "\n\n")
         md_chunks.append("## Per-Instance Metrics\n\n")
         md_chunks.append(
             "The CSV companion contains one row per instance with the metrics listed above, plus profile metadata and the included/excluded zone lists.\n"

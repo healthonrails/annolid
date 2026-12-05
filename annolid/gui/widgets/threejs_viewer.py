@@ -621,6 +621,154 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
         self._web_view.setUrl(QtCore.QUrl(url))
         self.status_changed.emit(f"Loading URL: {url}")
 
+    @staticmethod
+    def build_3d_pose_skeleton_html(
+        skeleton_payload: dict,
+        *,
+        title: str = "Annolid 3D Pose Skeleton",
+    ) -> str:
+        """Build self-contained Three.js HTML to animate triangulated 3D animal skeletons."""
+        safe_title = html.escape(str(title or "Annolid 3D Pose Skeleton"))
+        payload_js = (
+            json.dumps(skeleton_payload, ensure_ascii=False)
+            .replace("&", "\\u0026")
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
+        return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>{safe_title}</title>
+<style>
+  html, body {{ margin: 0; height: 100%; overflow: hidden; background: #0f172a; color: #f8fafc; font-family: system-ui, sans-serif; }}
+  #hud {{ position: fixed; top: 10px; left: 12px; z-index: 10; background: rgba(15,23,42,0.82); padding: 8px 12px; border-radius: 8px; border: 1px solid #334155; display: flex; gap: 10px; align-items: center; }}
+  #hud button {{ background: #2563eb; color: #fff; border: none; border-radius: 4px; padding: 4px 10px; cursor: pointer; }}
+</style>
+<script type="importmap">{_THREEJS_IMPORTMAP}</script>
+</head>
+<body>
+<div id="hud">
+  <strong>{safe_title}</strong>
+  <button id="playBtn">Play</button>
+  <input id="scrubber" type="range" min="0" max="0" value="0" />
+  <span id="frameLbl">Frame 0</span>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import {{ OrbitControls }} from 'three/examples/jsm/controls/OrbitControls.js';
+
+const DATA = {payload_js};
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0f172a);
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 2000);
+const renderer = new THREE.WebGLRenderer({{ antialias: true }});
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+const controls = new OrbitControls(camera, renderer.domElement);
+scene.add(new THREE.GridHelper(60, 20, 0x334155, 0x1e293b));
+scene.add(new THREE.AxesHelper(10));
+scene.add(new THREE.AmbientLight(0xffffff, 0.9));
+
+const center = (DATA.bounds && DATA.bounds.center) ? DATA.bounds.center : [0, 0, 0];
+camera.position.set(center[0] + 30, center[2] + 25, center[1] + 30);
+controls.target.set(center[0], center[2], center[1]);
+controls.update();
+
+const kpCount = (DATA.keypoints || []).length;
+const spheres = [];
+const sphereGeo = new THREE.SphereGeometry(0.45, 12, 12);
+for (let i = 0; i < kpCount; i++) {{
+  const mat = new THREE.MeshStandardMaterial({{ color: new THREE.Color().setHSL(i / Math.max(1, kpCount), 0.85, 0.6) }});
+  const mesh = new THREE.Mesh(sphereGeo, mat);
+  scene.add(mesh);
+  spheres.push(mesh);
+}}
+const edgePairs = DATA.edges || [];
+const lineGeo = new THREE.BufferGeometry();
+const linePositions = new Float32Array(Math.max(1, edgePairs.length) * 6);
+lineGeo.setAttribute('position', new THREE.BufferAttribute(linePositions, 3));
+const boneLines = new THREE.LineSegments(lineGeo, new THREE.LineBasicMaterial({{ color: 0x38bdf8 }}));
+scene.add(boneLines);
+
+const scrubber = document.getElementById('scrubber');
+const frameLbl = document.getElementById('frameLbl');
+const playBtn = document.getElementById('playBtn');
+const frames = DATA.frames || [];
+scrubber.max = Math.max(0, frames.length - 1);
+let curIdx = 0;
+let playing = false;
+
+function renderPoseFrame(idx) {{
+  if (!frames.length) return;
+  curIdx = Math.max(0, Math.min(frames.length - 1, idx));
+  scrubber.value = String(curIdx);
+  const fr = frames[curIdx];
+  frameLbl.textContent = `Frame ${{fr.frame}} (${{(fr.time_s || 0).toFixed(2)}}s)`;
+  const pts = fr.points || [];
+  for (let i = 0; i < kpCount; i++) {{
+    const p = pts[i];
+    if (p && p.length >= 3) {{
+      spheres[i].visible = true;
+      spheres[i].position.set(p[0], p[2], p[1]);
+    }} else {{
+      spheres[i].visible = false;
+    }}
+  }}
+  let ptr = 0;
+  for (const [a, b] of edgePairs) {{
+    const pa = pts[a], pb = pts[b];
+    if (pa && pb) {{
+      linePositions[ptr++] = pa[0]; linePositions[ptr++] = pa[2]; linePositions[ptr++] = pa[1];
+      linePositions[ptr++] = pb[0]; linePositions[ptr++] = pb[2]; linePositions[ptr++] = pb[1];
+    }} else {{
+      for (let k = 0; k < 6; k++) linePositions[ptr++] = 0;
+    }}
+  }}
+  lineGeo.attributes.position.needsUpdate = true;
+}}
+
+scrubber.addEventListener('input', () => renderPoseFrame(parseInt(scrubber.value, 10) || 0));
+playBtn.addEventListener('click', () => {{ playing = !playing; playBtn.textContent = playing ? 'Pause' : 'Play'; }});
+renderPoseFrame(0);
+
+let lastTick = performance.now();
+const fps = Math.max(1, Number(DATA.fps) || 30);
+function animate(now) {{
+  requestAnimationFrame(animate);
+  if (playing && frames.length > 1 && (now - lastTick) >= (1000 / fps)) {{
+    lastTick = now;
+    renderPoseFrame((curIdx + 1) % frames.length);
+  }}
+  controls.update();
+  renderer.render(scene, camera);
+}}
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>"""
+
+    def load_3d_pose_skeleton(
+        self,
+        skeleton_payload: dict | str | Path,
+        *,
+        title: str = "Annolid 3D Pose Skeleton",
+    ) -> str:
+        """Stream a triangulated 3D pose skeleton payload directly into the Three.js viewer."""
+        if isinstance(skeleton_payload, (str, Path)):
+            p = Path(skeleton_payload).expanduser().resolve()
+            payload = json.loads(p.read_text(encoding="utf-8"))
+            self._current_path = p
+        else:
+            payload = dict(skeleton_payload)
+        viewer_html = self.build_3d_pose_skeleton_html(payload, title=title)
+        if self._web_view is not None:
+            self._web_view.setHtml(viewer_html)
+            self.status_changed.emit(f"Loaded 3D pose skeleton: {title}")
+        return viewer_html
+
     def clear_model(self) -> None:
         self._current_path = None
         if self._web_view is not None:

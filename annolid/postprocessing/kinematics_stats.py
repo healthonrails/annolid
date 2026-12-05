@@ -26,6 +26,10 @@ try:
 except Exception:  # pragma: no cover - optional plotting dependency
     plt = None  # type: ignore[assignment]
 
+from annolid.core.media.timing import (
+    FrameTimestamps,
+    load_frame_timestamps_csv,
+)
 from annolid.postprocessing.spatial_calibration import (
     CalibrationError,
     PlanarCalibration,
@@ -249,6 +253,7 @@ class KinematicsReport:
         default_factory=dict, repr=False
     )
     calibration: Optional[PlanarCalibration] = None
+    timing_diagnostics: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -261,6 +266,11 @@ class KinematicsReport:
             ),
             "calibration": (
                 self.calibration.to_dict() if self.calibration is not None else None
+            ),
+            "timing_diagnostics": (
+                dict(self.timing_diagnostics)
+                if self.timing_diagnostics is not None
+                else None
             ),
             "frame_min": self.frame_min,
             "frame_max": self.frame_max,
@@ -662,6 +672,7 @@ def analyze_kinematics(
     fps: Optional[float] = None,
     px_per_cm: Optional[float] = None,
     calibration: PlanarCalibration | Path | str | Mapping[str, Any] | None = None,
+    timestamps: FrameTimestamps | Path | str | None = None,
     smooth_window: int = 5,
     freeze_speed_threshold: Optional[float] = None,
     min_freeze_duration_s: float = 0.5,
@@ -671,14 +682,28 @@ def analyze_kinematics(
     raw_source = Path(source_path).expanduser().resolve()
     resolved_data, source_kind, video_path = _resolve_kinematics_source(raw_source)
 
+    frame_ts: Optional[FrameTimestamps] = None
+    if isinstance(timestamps, FrameTimestamps):
+        frame_ts = timestamps
+    elif timestamps is not None and str(timestamps).strip() != "":
+        frame_ts = load_frame_timestamps_csv(timestamps)
+
     probed_fps, probed_total_frames = (
         _probe_video_fps_and_frames(video_path)
         if video_path is not None
         else (None, None)
     )
     eff_fps = (
-        float(fps) if (fps is not None and float(fps) > 0) else (probed_fps or 30.0)
+        float(fps)
+        if (fps is not None and float(fps) > 0)
+        else (
+            frame_ts.effective_fps() if frame_ts is not None else (probed_fps or 30.0)
+        )
     )
+    timing_diag = frame_ts.timing_diagnostics() if frame_ts is not None else None
+    if timing_diag is not None and frame_ts is not None:
+        timing_diag["source_format"] = frame_ts.source_format
+        timing_diag["source_path"] = frame_ts.source_path
     plan_cal = resolve_planar_calibration(calibration=calibration, px_per_cm=px_per_cm)
     cal = plan_cal.px_per_cm_nominal if plan_cal is not None else None
 
@@ -701,6 +726,7 @@ def analyze_kinematics(
             pairwise=(),
             trajectories={},
             calibration=plan_cal,
+            timing_diagnostics=timing_diag,
         )
 
     frame_min = int(obs_df["frame"].min())
@@ -777,7 +803,10 @@ def analyze_kinematics(
 
         if n_obs >= 2:
             df_steps = np.diff(frames).astype(np.float64)
-            dt = np.maximum(df_steps / eff_fps, 1.0 / eff_fps)
+            if frame_ts is not None:
+                dt = frame_ts.dt_for_frames(frames, fallback_fps=eff_fps)
+            else:
+                dt = np.maximum(df_steps / eff_fps, 1.0 / eff_fps)
             dx = np.diff(xs_eval)
             dy = np.diff(ys_eval)
             dists = np.hypot(dx, dy)
@@ -898,8 +927,16 @@ def analyze_kinematics(
             if freeze_frame_set
             else np.zeros(n_obs, dtype=bool)
         )
-        dur_s = float(n_obs) / eff_fps
-        freeze_s = min(dur_s, float(np.sum(freeze_mask)) / eff_fps)
+        if frame_ts is not None and n_obs >= 2:
+            t_obs = frame_ts.time_for_frames(frames, fallback_fps=eff_fps)
+            dur_s = max(float(t_obs[-1] - t_obs[0]) + (1.0 / eff_fps), 1.0 / eff_fps)
+            step_dt = np.empty(n_obs, dtype=np.float64)
+            step_dt[0] = 1.0 / eff_fps
+            step_dt[1:] = np.maximum(np.diff(t_obs), 1.0 / eff_fps)
+            freeze_s = min(dur_s, float(np.sum(step_dt[freeze_mask])))
+        else:
+            dur_s = float(n_obs) / eff_fps
+            freeze_s = min(dur_s, float(np.sum(freeze_mask)) / eff_fps)
 
         eval_mask = valid_spd_mask | freeze_mask
         n_eval = int(np.sum(eval_mask))
@@ -1145,6 +1182,7 @@ def analyze_kinematics(
         pairwise=tuple(pairwise_rows),
         trajectories=trajectories,
         calibration=plan_cal,
+        timing_diagnostics=timing_diag,
     )
 
 

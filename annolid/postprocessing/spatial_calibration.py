@@ -21,6 +21,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from annolid.utils.atomic_io import atomic_write_json
+
 __all__ = [
     "CalibrationError",
     "PlanarCalibration",
@@ -151,6 +153,70 @@ def _expand_shape_corners_px(shape: Mapping[str, Any]) -> Optional[np.ndarray]:
     return None
 
 
+def _undistort_xy_with_intrinsics(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    camera_matrix: Sequence[Sequence[float]],
+    dist_coeffs: Sequence[float],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy iterative Brown-Conrady lens undistortion into ideal pinhole pixels."""
+    d = list(dist_coeffs) + [0.0] * max(0, 5 - len(dist_coeffs))
+    k1, k2, p1, p2, k3 = (float(d[i]) for i in range(5))
+    if max(abs(k1), abs(k2), abs(p1), abs(p2), abs(k3)) <= 1e-12:
+        return xs, ys
+    K = np.asarray(camera_matrix, dtype=np.float64)
+    fx, fy = float(K[0, 0]), float(K[1, 1])
+    cx, cy = float(K[0, 2]), float(K[1, 2])
+    if abs(fx) <= 1e-9 or abs(fy) <= 1e-9:
+        return xs, ys
+    xd = (xs - cx) / fx
+    yd = (ys - cy) / fy
+    xu = xd.copy()
+    yu = yd.copy()
+    for _ in range(10):
+        r2 = np.clip(xu * xu + yu * yu, 0.0, 25.0)
+        rad = 1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2
+        dx = 2.0 * p1 * xu * yu + p2 * (r2 + 2.0 * xu * xu)
+        dy = p1 * (r2 + 2.0 * yu * yu) + 2.0 * p2 * xu * yu
+        safe_rad = np.where(np.abs(rad) > 1e-6, rad, 1.0)
+        next_xu = (xd - dx) / safe_rad
+        next_yu = (yd - dy) / safe_rad
+        valid = (
+            np.isfinite(next_xu)
+            & np.isfinite(next_yu)
+            & (np.abs(next_xu) <= 10.0)
+            & (np.abs(next_yu) <= 10.0)
+        )
+        xu = np.where(valid, next_xu, xu)
+        yu = np.where(valid, next_yu, yu)
+    return xu * fx + cx, yu * fy + cy
+
+
+def _distort_xy_with_intrinsics(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    camera_matrix: Sequence[Sequence[float]],
+    dist_coeffs: Sequence[float],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Forward Brown-Conrady distortion mapping ideal pinhole pixels to distorted pixels."""
+    d = list(dist_coeffs) + [0.0] * max(0, 5 - len(dist_coeffs))
+    k1, k2, p1, p2, k3 = (float(d[i]) for i in range(5))
+    if max(abs(k1), abs(k2), abs(p1), abs(p2), abs(k3)) <= 1e-12:
+        return xs, ys
+    K = np.asarray(camera_matrix, dtype=np.float64)
+    fx, fy = float(K[0, 0]), float(K[1, 1])
+    cx, cy = float(K[0, 2]), float(K[1, 2])
+    if abs(fx) <= 1e-9 or abs(fy) <= 1e-9:
+        return xs, ys
+    xu = (xs - cx) / fx
+    yu = (ys - cy) / fy
+    r2 = xu * xu + yu * yu
+    rad = 1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2
+    xd = xu * rad + 2.0 * p1 * xu * yu + p2 * (r2 + 2.0 * xu * xu)
+    yd = yu * rad + p1 * (r2 + 2.0 * yu * yu) + 2.0 * p2 * xu * yu
+    return xd * fx + cx, yd * fy + cy
+
+
 @dataclass(frozen=True)
 class PlanarCalibration:
     """Immutable planar spatial calibration model (uniform or perspective homography)."""
@@ -165,6 +231,70 @@ class PlanarCalibration:
     unit: str = "cm"
     reprojection_rmse_cm: Optional[float] = None
     source: Optional[str] = None
+    camera_matrix: Optional[
+        Tuple[
+            Tuple[float, float, float],
+            Tuple[float, float, float],
+            Tuple[float, float, float],
+        ]
+    ] = None
+    dist_coeffs: Optional[Tuple[float, ...]] = None
+
+    def with_lens_distortion(
+        self,
+        camera_matrix: Sequence[Sequence[float]],
+        dist_coeffs: Sequence[float],
+    ) -> "PlanarCalibration":
+        """Return a copy with optional Brown-Conrady radial/tangential lens undistortion."""
+        k_arr = np.asarray(camera_matrix, dtype=np.float64)
+        if k_arr.shape != (3, 3) or not np.all(np.isfinite(k_arr)):
+            raise CalibrationError("camera_matrix must be a finite 3x3 array.")
+        d_arr = np.asarray(dist_coeffs, dtype=np.float64).ravel()
+        if d_arr.size == 0 or not np.all(np.isfinite(d_arr)):
+            raise CalibrationError(
+                "dist_coeffs must be a non-empty finite 1-D sequence."
+            )
+        k_tup = (
+            (float(k_arr[0, 0]), float(k_arr[0, 1]), float(k_arr[0, 2])),
+            (float(k_arr[1, 0]), float(k_arr[1, 1]), float(k_arr[1, 2])),
+            (float(k_arr[2, 0]), float(k_arr[2, 1]), float(k_arr[2, 2])),
+        )
+        return PlanarCalibration(
+            mode=self.mode,
+            homography=self.homography,
+            px_per_cm_nominal=self.px_per_cm_nominal,
+            unit=self.unit,
+            reprojection_rmse_cm=self.reprojection_rmse_cm,
+            source=self.source,
+            camera_matrix=k_tup,
+            dist_coeffs=tuple(float(v) for v in d_arr.tolist()),
+        )
+
+    @property
+    def has_lens_distortion(self) -> bool:
+        return (
+            self.camera_matrix is not None
+            and self.dist_coeffs is not None
+            and any(abs(float(v)) > 1e-12 for v in self.dist_coeffs)
+        )
+
+    def _undistort_xy(
+        self, xs: np.ndarray, ys: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Pure-NumPy iterative Brown-Conrady lens undistortion into ideal pinhole pixels."""
+        if self.camera_matrix is None or self.dist_coeffs is None:
+            return xs, ys
+        return _undistort_xy_with_intrinsics(
+            xs, ys, self.camera_matrix, self.dist_coeffs
+        )
+
+    def _distort_xy(
+        self, xs: np.ndarray, ys: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Apply forward Brown-Conrady lens distortion from ideal pixels to camera pixels."""
+        if self.camera_matrix is None or self.dist_coeffs is None:
+            return xs, ys
+        return _distort_xy_with_intrinsics(xs, ys, self.camera_matrix, self.dist_coeffs)
 
     @classmethod
     def from_px_per_cm(
@@ -192,6 +322,47 @@ class PlanarCalibration:
             reprojection_rmse_cm=0.0,
             source=source,
         )
+
+    @classmethod
+    def from_ruler_points(
+        cls,
+        p1_px: Sequence[float],
+        p2_px: Sequence[float],
+        length_cm: float,
+        *,
+        unit: str = "cm",
+        source: Optional[str] = None,
+        camera_matrix: Optional[Sequence[Sequence[float]]] = None,
+        dist_coeffs: Optional[Sequence[float]] = None,
+    ) -> "PlanarCalibration":
+        """Build a uniform planar calibration from two pixel endpoints and known length."""
+        if len(p1_px) < 2 or len(p2_px) < 2:
+            raise CalibrationError("Ruler calibration requires two 2D pixel points.")
+        length = float(length_cm)
+        if not math.isfinite(length) or length <= 0.0:
+            raise CalibrationError(
+                f"Ruler physical length must be positive and finite, got {length_cm!r}."
+            )
+        x1, y1 = float(p1_px[0]), float(p1_px[1])
+        x2, y2 = float(p2_px[0]), float(p2_px[1])
+        if camera_matrix is not None and dist_coeffs is not None:
+            ux, uy = _undistort_xy_with_intrinsics(
+                np.asarray([x1, x2], dtype=np.float64),
+                np.asarray([y1, y2], dtype=np.float64),
+                camera_matrix,
+                dist_coeffs,
+            )
+            x1, x2 = float(ux[0]), float(ux[1])
+            y1, y2 = float(uy[0]), float(uy[1])
+        dist_px = math.hypot(x2 - x1, y2 - y1)
+        if not math.isfinite(dist_px) or dist_px <= 1e-9:
+            raise CalibrationError(
+                "Ruler endpoints are identical; select two distinct points."
+            )
+        cal = cls.from_px_per_cm(dist_px / length, unit=unit, source=source)
+        if camera_matrix is not None and dist_coeffs is not None:
+            cal = cal.with_lens_distortion(camera_matrix, dist_coeffs)
+        return cal
 
     @classmethod
     def from_homography(
@@ -253,17 +424,27 @@ class PlanarCalibration:
         *,
         unit: str = "cm",
         source: Optional[str] = None,
+        camera_matrix: Optional[Sequence[Sequence[float]]] = None,
+        dist_coeffs: Optional[Sequence[float]] = None,
     ) -> "PlanarCalibration":
         src = np.asarray(src_points_px, dtype=np.float64)
         dst = np.asarray(dst_points_cm, dtype=np.float64)
-        h_mat = _estimate_dlt_homography(src, dst)
-        ref_px = (float(np.mean(src[:, 0])), float(np.mean(src[:, 1])))
+        fit_src = src
+        if camera_matrix is not None and dist_coeffs is not None:
+            ux, uy = _undistort_xy_with_intrinsics(
+                src[:, 0], src[:, 1], camera_matrix, dist_coeffs
+            )
+            fit_src = np.column_stack([ux, uy])
+        h_mat = _estimate_dlt_homography(fit_src, dst)
+        ref_px = (float(np.mean(fit_src[:, 0])), float(np.mean(fit_src[:, 1])))
         prelim = cls.from_homography(
             h_mat,
             reference_point_px=ref_px,
             unit=unit,
             source=source,
         )
+        if camera_matrix is not None and dist_coeffs is not None:
+            prelim = prelim.with_lens_distortion(camera_matrix, dist_coeffs)
         proj_x, proj_y = prelim.project_points(src[:, 0], src[:, 1])
         err = np.hypot(proj_x - dst[:, 0], proj_y - dst[:, 1])
         rmse = float(np.sqrt(np.mean(err * err)))
@@ -274,6 +455,8 @@ class PlanarCalibration:
             unit=prelim.unit,
             reprojection_rmse_cm=rmse,
             source=source,
+            camera_matrix=prelim.camera_matrix,
+            dist_coeffs=prelim.dist_coeffs,
         )
 
     @classmethod
@@ -286,6 +469,8 @@ class PlanarCalibration:
         origin_cm: Tuple[float, float] = (0.0, 0.0),
         unit: str = "cm",
         source: Optional[str] = None,
+        camera_matrix: Optional[Sequence[Sequence[float]]] = None,
+        dist_coeffs: Optional[Sequence[float]] = None,
     ) -> "PlanarCalibration":
         w_cm = float(width_cm)
         h_cm = float(height_cm)
@@ -313,7 +498,14 @@ class PlanarCalibration:
             ],
             dtype=np.float64,
         )
-        return cls.from_correspondences(src, dst, unit=unit, source=source)
+        return cls.from_correspondences(
+            src,
+            dst,
+            unit=unit,
+            source=source,
+            camera_matrix=camera_matrix,
+            dist_coeffs=dist_coeffs,
+        )
 
     @classmethod
     def load(
@@ -342,7 +534,20 @@ class PlanarCalibration:
         unit = str(data.get("unit") or "cm")
 
         if data.get("homography") is not None:
-            ref_pt = data.get("reference_point_px") or (0.0, 0.0)
+            ref_pt = data.get("reference_point_px")
+            if ref_pt is None:
+                raw_src = data.get("src_points_px") or data.get("image_points_px")
+                if isinstance(raw_src, Sequence) and len(raw_src) >= 1:
+                    try:
+                        src_arr = np.asarray(raw_src, dtype=np.float64)
+                        if src_arr.ndim == 2 and src_arr.shape[1] >= 2:
+                            ref_pt = (
+                                float(np.mean(src_arr[:, 0])),
+                                float(np.mean(src_arr[:, 1])),
+                            )
+                    except (TypeError, ValueError):
+                        ref_pt = None
+            ref_pt = ref_pt or (0.0, 0.0)
             ref_tuple = (
                 (float(ref_pt[0]), float(ref_pt[1]))
                 if isinstance(ref_pt, Sequence) and len(ref_pt) >= 2
@@ -363,21 +568,49 @@ class PlanarCalibration:
                 str(data.get("mode") or "").lower() == "homography"
                 and cal.mode != "homography"
             ):
-                return cls(
-                    mode="homography",
-                    homography=cal.homography,
-                    px_per_cm_nominal=cal.px_per_cm_nominal,
-                    unit=cal.unit,
-                    reprojection_rmse_cm=cal.reprojection_rmse_cm,
-                    source=source_label,
+                return (
+                    cls(
+                        mode="homography",
+                        homography=cal.homography,
+                        px_per_cm_nominal=cal.px_per_cm_nominal,
+                        unit=cal.unit,
+                        reprojection_rmse_cm=cal.reprojection_rmse_cm,
+                        source=source_label,
+                    ).with_lens_distortion(data["camera_matrix"], data["dist_coeffs"])
+                    if (
+                        data.get("camera_matrix") is not None
+                        and data.get("dist_coeffs") is not None
+                    )
+                    else cls(
+                        mode="homography",
+                        homography=cal.homography,
+                        px_per_cm_nominal=cal.px_per_cm_nominal,
+                        unit=cal.unit,
+                        reprojection_rmse_cm=cal.reprojection_rmse_cm,
+                        source=source_label,
+                    )
+                )
+            if (
+                data.get("camera_matrix") is not None
+                and data.get("dist_coeffs") is not None
+            ):
+                cal = cal.with_lens_distortion(
+                    data["camera_matrix"], data["dist_coeffs"]
                 )
             return cal
 
         src_pts = data.get("src_points_px") or data.get("image_points_px")
         dst_pts = data.get("dst_points_cm") or data.get("world_points_cm")
+        cam_mat = data.get("camera_matrix")
+        dist_c = data.get("dist_coeffs")
         if src_pts is not None and dst_pts is not None:
             return cls.from_correspondences(
-                src_pts, dst_pts, unit=unit, source=source_label
+                src_pts,
+                dst_pts,
+                unit=unit,
+                source=source_label,
+                camera_matrix=cam_mat,
+                dist_coeffs=dist_c,
             )
 
         width_cm = data.get("width_cm") or data.get("arena_width_cm")
@@ -389,12 +622,17 @@ class PlanarCalibration:
                 float(height_cm),
                 unit=unit,
                 source=source_label,
+                camera_matrix=cam_mat,
+                dist_coeffs=dist_c,
             )
 
         if data.get("px_per_cm") is not None:
-            return cls.from_px_per_cm(
+            cal = cls.from_px_per_cm(
                 float(data["px_per_cm"]), unit=unit, source=source_label
             )
+            if cam_mat is not None and dist_c is not None:
+                cal = cal.with_lens_distortion(cam_mat, dist_c)
+            return cal
 
         # Support LabelMe / Annolid Zone JSON files containing calibrated shapes
         shapes = data.get("shapes")
@@ -456,6 +694,7 @@ class PlanarCalibration:
             raise CalibrationError("x_px and y_px must have matching shapes.")
         if xs.size == 0:
             return xs.copy(), ys.copy()
+        xs, ys = self._undistort_xy(xs, ys)
         if self.mode == "uniform":
             inv = 1.0 / self.px_per_cm_nominal
             return xs * inv, ys * inv
@@ -472,6 +711,29 @@ class PlanarCalibration:
         safe_w = np.where(np.abs(w) > 1e-9, w, np.nan)
         return u / safe_w, v / safe_w
 
+    def unproject_points(
+        self, x_cm: Sequence[float] | np.ndarray, y_cm: Sequence[float] | np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Project physical world coordinates ``(X_cm, Y_cm)`` back to pixel ``(x_px, y_px)``."""
+        xs = np.asarray(x_cm, dtype=np.float64)
+        ys = np.asarray(y_cm, dtype=np.float64)
+        if xs.shape != ys.shape:
+            raise CalibrationError("x_cm and y_cm must have matching shapes.")
+        if xs.size == 0:
+            return xs.copy(), ys.copy()
+        if self.mode == "uniform":
+            px_ideal = xs * self.px_per_cm_nominal
+            py_ideal = ys * self.px_per_cm_nominal
+        else:
+            h_inv = np.linalg.inv(np.asarray(self.homography, dtype=np.float64))
+            u = h_inv[0, 0] * xs + h_inv[0, 1] * ys + h_inv[0, 2]
+            v = h_inv[1, 0] * xs + h_inv[1, 1] * ys + h_inv[1, 2]
+            w = h_inv[2, 0] * xs + h_inv[2, 1] * ys + h_inv[2, 2]
+            safe_w = np.where(np.abs(w) > 1e-9, w, np.nan)
+            px_ideal = u / safe_w
+            py_ideal = v / safe_w
+        return self._distort_xy(px_ideal, py_ideal)
+
     def transform_areas(
         self,
         x_px: Sequence[float] | np.ndarray,
@@ -482,11 +744,23 @@ class PlanarCalibration:
         areas = np.asarray(area_px, dtype=np.float64)
         if areas.size == 0:
             return areas.copy()
+        xs = np.asarray(x_px, dtype=np.float64)
+        ys = np.asarray(y_px, dtype=np.float64)
+        if self.has_lens_distortion:
+            eps = 1e-3
+            x_px_p, y_px_p = self.project_points(xs + eps, ys)
+            x_px_m, y_px_m = self.project_points(xs - eps, ys)
+            x_py_p, y_py_p = self.project_points(xs, ys + eps)
+            x_py_m, y_py_m = self.project_points(xs, ys - eps)
+            dX_dx = (x_px_p - x_px_m) / (2.0 * eps)
+            dY_dx = (y_px_p - y_px_m) / (2.0 * eps)
+            dX_dy = (x_py_p - x_py_m) / (2.0 * eps)
+            dY_dy = (y_py_p - y_py_m) / (2.0 * eps)
+            jac_det = np.abs(dX_dx * dY_dy - dX_dy * dY_dx)
+            return areas * jac_det
         if self.mode == "uniform":
             return areas / (self.px_per_cm_nominal * self.px_per_cm_nominal)
 
-        xs = np.asarray(x_px, dtype=np.float64)
-        ys = np.asarray(y_px, dtype=np.float64)
         h = np.asarray(self.homography, dtype=np.float64)
         det_h = abs(float(np.linalg.det(h)))
         w = h[2, 0] * xs + h[2, 1] * ys + h[2, 2]
@@ -505,7 +779,7 @@ class PlanarCalibration:
         return f"{self.px_per_cm_nominal:.2f} px/{self.unit}"
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "mode": self.mode,
             "unit": self.unit,
             "px_per_cm_nominal": round(float(self.px_per_cm_nominal), 6),
@@ -519,6 +793,18 @@ class PlanarCalibration:
             ),
             "source": self.source,
         }
+        if self.camera_matrix is not None and self.dist_coeffs is not None:
+            payload["camera_matrix"] = [
+                [round(float(v), 8) for v in row] for row in self.camera_matrix
+            ]
+            payload["dist_coeffs"] = [round(float(v), 8) for v in self.dist_coeffs]
+        return payload
+
+    def save(self, path: Path | str) -> Path:
+        """Persist this planar calibration atomically to JSON."""
+        dst = Path(path).expanduser().resolve()
+        atomic_write_json(dst, self.to_dict())
+        return dst
 
 
 def resolve_planar_calibration(

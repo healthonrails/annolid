@@ -493,6 +493,19 @@ CAPABILITIES: dict[str, RuntimeCapability] = {
         docs_url=INSTALL_DOCS_URL,
         description="HDF5 (.slp / .h5) reader for SLEAP pose import.",
     ),
+    "nwb": RuntimeCapability(
+        name="nwb",
+        title="NWB & ndx-pose Interoperability",
+        category="io",
+        approx_download_mb=35,
+        dependencies=(
+            RuntimeDependency("pynwb", "pynwb>=2.8.0"),
+            RuntimeDependency("ndx_pose", "ndx-pose>=0.2.0"),
+        ),
+        package_specs=("pynwb>=2.8.0", "ndx-pose>=0.2.0"),
+        docs_url=INSTALL_DOCS_URL,
+        description="Neurodata Without Borders (NWB) + ndx-pose export and DANDI import runtime.",
+    ),
     "remote_video": RuntimeCapability(
         name="remote_video",
         title="Remote Stream Video Decoding",

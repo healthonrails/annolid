@@ -8,11 +8,17 @@ from typing import Any, Iterable, Sequence
 import numpy as np
 import pandas as pd
 
+from annolid.postprocessing.zone_assay_profiles import (
+    compute_assay_indices,
+    compute_nor_nose_oriented_exploration,
+    resolve_assay_profile,
+)
 from annolid.postprocessing.zone_schema import (
     ZoneShapeSpec,
     zone_shape_area,
     zone_shape_covers_point,
     zone_shape_covers_points_xy,
+    zone_shape_polygon,
 )
 from annolid.utils.body_part_shapes import (
     format_body_part_csv_instance_name,
@@ -161,6 +167,7 @@ class ZoneAnalysisResult:
     outside_frames: int = 0
     aggregate_occupancy_frames: dict[str, int] = field(default_factory=dict)
     aggregate_entry_counts: dict[str, int] = field(default_factory=dict)
+    assay_indices: dict[str, float | int | None] = field(default_factory=dict)
 
     def _seconds(self, fps: float | None, frames: int) -> float:
         if fps and fps > 0:
@@ -262,6 +269,8 @@ class ZoneAnalysisResult:
                     row[f"transition_count__{source_label}__{target_label}"] = targets[
                         target_label
                     ]
+        for idx_key in sorted(self.assay_indices.keys()):
+            row[f"assay__{idx_key}"] = self.assay_indices[idx_key]
         return row
 
 
@@ -277,6 +286,8 @@ class GenericZoneEngine:
         include_body_parts: bool = False,
         anchor_part: str | None = None,
         allow_overlapping_point_zones: bool = False,
+        assay_profile: str = "generic",
+        min_body_overlap_fraction: float | None = None,
     ) -> None:
         self.zone_specs = [spec for spec in zone_specs if spec.is_zone]
         self.fps = fps
@@ -284,6 +295,16 @@ class GenericZoneEngine:
         self.include_body_parts = bool(include_body_parts)
         self.anchor_part = str(anchor_part).strip() if anchor_part else None
         self.allow_overlapping_point_zones = bool(allow_overlapping_point_zones)
+        self.assay_profile = resolve_assay_profile(assay_profile).name
+        if min_body_overlap_fraction is not None:
+            frac = float(min_body_overlap_fraction)
+            if not math.isfinite(frac) or frac <= 0.0 or frac > 1.0:
+                raise ValueError(
+                    "min_body_overlap_fraction must be in the interval (0, 1]."
+                )
+            self.min_body_overlap_fraction: float | None = frac
+        else:
+            self.min_body_overlap_fraction = None
         self._ordered_zone_specs = sorted(
             enumerate(self.zone_specs),
             key=lambda item: (_zone_area(item[1]), item[0]),
@@ -464,6 +485,59 @@ class GenericZoneEngine:
                     row_sets[pos].add(label)
             return list(zip(frames, row_sets))
 
+        if self.min_body_overlap_fraction is not None and {
+            "x1",
+            "y1",
+            "x2",
+            "y2",
+        }.issubset(instance_df.columns):
+            from shapely.geometry import box as shapely_box
+
+            x1s = pd.to_numeric(instance_df["x1"], errors="coerce").to_numpy(
+                dtype=np.float64
+            )
+            y1s = pd.to_numeric(instance_df["y1"], errors="coerce").to_numpy(
+                dtype=np.float64
+            )
+            x2s = pd.to_numeric(instance_df["x2"], errors="coerce").to_numpy(
+                dtype=np.float64
+            )
+            y2s = pd.to_numeric(instance_df["y2"], errors="coerce").to_numpy(
+                dtype=np.float64
+            )
+            zone_polys = [
+                (spec.display_label, zone_shape_polygon(spec))
+                for _order, spec in self._ordered_zone_specs
+            ]
+            row_sets_box: list[set[str]] = [set() for _ in range(n_rows)]
+            thresh = float(self.min_body_overlap_fraction)
+            for pos in range(n_rows):
+                bx1, by1, bx2, by2 = x1s[pos], y1s[pos], x2s[pos], y2s[pos]
+                if not (
+                    math.isfinite(bx1)
+                    and math.isfinite(by1)
+                    and math.isfinite(bx2)
+                    and math.isfinite(by2)
+                ):
+                    continue
+                lo_x, hi_x = (bx1, bx2) if bx1 <= bx2 else (bx2, bx1)
+                lo_y, hi_y = (by1, by2) if by1 <= by2 else (by2, by1)
+                if hi_x - lo_x <= 0.0 or hi_y - lo_y <= 0.0:
+                    continue
+                body_geom = shapely_box(lo_x, lo_y, hi_x, hi_y)
+                body_area = float(body_geom.area)
+                if body_area <= 0.0:
+                    continue
+                for z_label, z_poly in zone_polys:
+                    if z_poly is None or z_poly.is_empty:
+                        continue
+                    inter_area = float(body_geom.intersection(z_poly).area)
+                    if (inter_area / body_area) >= thresh:
+                        row_sets_box[pos].add(z_label)
+                        if not self.allow_overlapping_point_zones:
+                            break
+            return list(zip(frames, row_sets_box))
+
         if self.point_columns is not None:
             x_col, y_col = self.point_columns
             if x_col not in instance_df.columns or y_col not in instance_df.columns:
@@ -600,10 +674,10 @@ class GenericZoneEngine:
 
         finalize_all_segments()
 
-        return ZoneAnalysisResult(
+        result = ZoneAnalysisResult(
             instance_name=instance_label,
             frame_count=len(observations),
-            assay_profile="generic",
+            assay_profile=self.assay_profile,
             occupancy_frames=dict(occupancy_frames),
             dwell_frames=dict(dwell_frames),
             entry_counts=dict(entry_counts),
@@ -617,6 +691,12 @@ class GenericZoneEngine:
             aggregate_occupancy_frames=dict(aggregate_occupancy_frames),
             aggregate_entry_counts=dict(aggregate_entry_counts),
         )
+        result.assay_indices = compute_assay_indices(
+            result,
+            assay_profile=self.assay_profile,
+            fps=self.fps,
+        )
+        return result
 
     def analyze_dataframe(
         self,
@@ -655,8 +735,98 @@ class GenericZoneEngine:
 
         results: dict[str, ZoneAnalysisResult] = {}
         for subject_label in target_subjects:
-            results[subject_label] = self.analyze_instance(dataframe, subject_label)
+            sub_res = self.analyze_instance(dataframe, subject_label)
+            if self.assay_profile == "novel_object_recognition":
+                self._enrich_nor_nose_orientation(dataframe, subject_label, sub_res)
+            results[subject_label] = sub_res
         return results
+
+    def _enrich_nor_nose_orientation(
+        self,
+        dataframe: pd.DataFrame,
+        subject: str,
+        result: ZoneAnalysisResult,
+    ) -> None:
+        """Attach nose-oriented NOR exploration indices when nose+body tracks and object zones exist."""
+        import math
+
+        novel_spec = None
+        fam_spec = None
+        for spec in self.zone_specs:
+            low = str(spec.label or "").strip().lower()
+            if "novel" in low and novel_spec is None:
+                novel_spec = spec
+            elif "familiar" in low and fam_spec is None:
+                fam_spec = spec
+        if novel_spec is None or fam_spec is None:
+            return
+
+        frame_col = _frame_column(dataframe)
+        if frame_col is None:
+            return
+        if self.point_columns is not None and set(self.point_columns).issubset(
+            dataframe.columns
+        ):
+            x_col, y_col = self.point_columns
+        else:
+            try:
+                x_col, y_col = _shape_point_columns(dataframe)
+            except KeyError:
+                return
+
+        inst_str = dataframe["instance_name"].astype(str)
+        body_df = dataframe[inst_str == subject]
+        nose_canonical = format_body_part_csv_instance_name(subject, "nose").lower()
+        nose_candidates = {
+            nose_canonical,
+            f"{subject.lower()}:nose",
+            f"{subject.lower()}_nose",
+        }
+        nose_df = dataframe[inst_str.str.lower().isin(nose_candidates)]
+        if body_df.empty or nose_df.empty:
+            return
+
+        body_map = {
+            int(float(r[frame_col])): (float(r[x_col]), float(r[y_col]))
+            for _, r in body_df.dropna(subset=[frame_col, x_col, y_col]).iterrows()
+        }
+        nose_map = {
+            int(float(r[frame_col])): (float(r[x_col]), float(r[y_col]))
+            for _, r in nose_df.dropna(subset=[frame_col, x_col, y_col]).iterrows()
+        }
+        shared = sorted(set(body_map.keys()) & set(nose_map.keys()))
+        if not shared:
+            return
+
+        nov_poly = zone_shape_polygon(novel_spec)
+        fam_poly = zone_shape_polygon(fam_spec)
+        if nov_poly is None or fam_poly is None:
+            return
+        nov_c = (float(nov_poly.centroid.x), float(nov_poly.centroid.y))
+        fam_c = (float(fam_poly.centroid.x), float(fam_poly.centroid.y))
+        inter_r = max(
+            math.sqrt(max(1.0, float(nov_poly.area)) / math.pi),
+            math.sqrt(max(1.0, float(fam_poly.area)) / math.pi),
+        )
+        obj_r = inter_r * 0.55
+
+        fps_val = (
+            float(self.fps)
+            if (self.fps is not None and float(self.fps) > 0.0)
+            else 30.0
+        )
+        oriented = compute_nor_nose_oriented_exploration(
+            [nose_map[f] for f in shared],
+            [body_map[f] for f in shared],
+            novel_center_xy=nov_c,
+            familiar_center_xy=fam_c,
+            object_radius=obj_r,
+            interaction_radius=inter_r,
+            fps=fps_val,
+        )
+        for k, v in oriented.items():
+            if not k.endswith("_frames"):
+                result.assay_indices[k] = v
 
     def occupancy_seconds_for_instance(
         self, dataframe: pd.DataFrame, instance_label: str

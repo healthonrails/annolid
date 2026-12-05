@@ -488,6 +488,9 @@ class VideoWorkflowMixin:
                     )
             else:
                 self._configure_audio_for_video(self.video_file, self.fps, eager=False)
+                audit_fn = getattr(self, "audit_opened_video_timing_async", None)
+                if callable(audit_fn) and self.video_file:
+                    audit_fn(self.video_file)
             _log_step("ui_timeline_caption_audio")
             clear_media_controls = getattr(
                 self, "_clear_status_bar_media_controls", None

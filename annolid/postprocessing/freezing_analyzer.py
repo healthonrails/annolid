@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 import pycocotools.mask as mask_util
 
+from annolid.core.media.timing import FrameTimestamps, load_frame_timestamps_csv
 from annolid.motion.optical_flow import (
     compute_mask_motion_index,
     compute_optical_flow_field,
@@ -108,6 +109,7 @@ class FreezingAnalyzer:
         flow_backend: str = "farneback",
         flow_scale: float = 1.0,
         flow_max_dim: Optional[int] = None,
+        timestamps: FrameTimestamps | Path | str | None = None,
     ):
         self.video_file = str(video_file) if video_file is not None else ""
         self.iou_threshold = float(iou_threshold)
@@ -120,6 +122,12 @@ class FreezingAnalyzer:
             if (flow_max_dim is not None and int(flow_max_dim) > 0)
             else None
         )
+        if isinstance(timestamps, FrameTimestamps):
+            self.timestamps: Optional[FrameTimestamps] = timestamps
+        elif timestamps is not None:
+            self.timestamps = load_frame_timestamps_csv(timestamps)
+        else:
+            self.timestamps = None
         self.tracking_results_name = (
             str(tracking_results) if tracking_results is not None else None
         )
@@ -690,9 +698,114 @@ class FreezingAnalyzer:
         else:
             df_res = df_motion
 
+        if (
+            self.timestamps is not None
+            and "frame_number" in df_res.columns
+            and not df_res.empty
+        ):
+            f_nums = pd.to_numeric(df_res["frame_number"], errors="coerce")
+            df_res["timestamp_s"] = [
+                self.timestamps.time_for_frame(int(f)) if pd.notna(f) else float("nan")
+                for f in f_nums
+            ]
+
         if not cancelled and self.tracking_results_name:
             motion_csv_path = _derive_motion_csv_path(self.tracking_results_name)
             _atomic_write_dataframe_csv(df_res, motion_csv_path)
             self.last_motion_csv_path = motion_csv_path
 
         return df_res
+
+
+def summarize_freezing_bouts(
+    motion_df: pd.DataFrame,
+    *,
+    fps: float = 30.0,
+    timestamps: FrameTimestamps | Path | str | None = None,
+    min_bout_duration_s: float = 0.5,
+) -> dict[str, Any]:
+    """Summarize freezing bouts using exact per-frame hardware timestamps when provided."""
+    if motion_df is None or motion_df.empty or "freezing" not in motion_df.columns:
+        return {"instances": {}, "total_bouts": 0}
+    ts_obj: Optional[FrameTimestamps] = None
+    if isinstance(timestamps, FrameTimestamps):
+        ts_obj = timestamps
+    elif timestamps is not None:
+        ts_obj = load_frame_timestamps_csv(timestamps)
+
+    fps_val = float(fps) if float(fps) > 0.0 else 30.0
+    inst_col = "instance_name" if "instance_name" in motion_df.columns else None
+    groups = (
+        motion_df.groupby(inst_col, sort=True)
+        if inst_col is not None
+        else [("subject", motion_df)]
+    )
+    out_insts: dict[str, Any] = {}
+    total_bouts = 0
+    for inst_name, sub_df in groups:
+        sub = sub_df.sort_values("frame_number")
+        frames = [
+            int(f)
+            for f in pd.to_numeric(sub["frame_number"], errors="coerce")
+            .dropna()
+            .tolist()
+        ]
+        frz = [
+            bool(float(v) >= 0.5)
+            for v in pd.to_numeric(sub["freezing"], errors="coerce")
+            .fillna(0.0)
+            .tolist()
+        ]
+        n = min(len(frames), len(frz))
+        if n == 0:
+            continue
+        if ts_obj is not None:
+            times = [ts_obj.time_for_frame(frames[i]) for i in range(n)]
+            default_dt = float(np.median(np.diff(times))) if n > 1 else (1.0 / fps_val)
+            if not math.isfinite(default_dt) or default_dt <= 0.0:
+                default_dt = 1.0 / fps_val
+        elif "timestamp_s" in sub.columns and sub["timestamp_s"].notna().all():
+            times = [float(t) for t in sub["timestamp_s"].tolist()[:n]]
+            default_dt = float(np.median(np.diff(times))) if n > 1 else (1.0 / fps_val)
+        else:
+            times = [float(frames[i]) / fps_val for i in range(n)]
+            default_dt = 1.0 / fps_val
+
+        bouts: list[dict[str, Any]] = []
+        i = 0
+        while i < n:
+            if not frz[i]:
+                i += 1
+                continue
+            j = i
+            while j + 1 < n and frz[j + 1] and (frames[j + 1] - frames[j]) <= 2:
+                j += 1
+            t_start = times[i]
+            t_end = times[j] + (
+                (times[j + 1] - times[j])
+                if (j + 1 < n and (frames[j + 1] - frames[j]) == 1)
+                else default_dt
+            )
+            dur = max(0.0, t_end - t_start)
+            if dur >= float(min_bout_duration_s):
+                bouts.append(
+                    {
+                        "start_frame": frames[i],
+                        "end_frame": frames[j],
+                        "start_time_s": round(t_start, 4),
+                        "end_time_s": round(t_end, 4),
+                        "duration_s": round(dur, 4),
+                    }
+                )
+            i = j + 1
+
+        total_dur = sum(b["duration_s"] for b in bouts)
+        sess_dur = max(default_dt, (times[-1] - times[0]) + default_dt)
+        total_bouts += len(bouts)
+        out_insts[str(inst_name)] = {
+            "bout_count": len(bouts),
+            "total_freezing_s": round(total_dur, 4),
+            "freezing_pct": round(100.0 * total_dur / sess_dur, 2),
+            "bouts": bouts,
+        }
+    return {"instances": out_insts, "total_bouts": total_bouts}

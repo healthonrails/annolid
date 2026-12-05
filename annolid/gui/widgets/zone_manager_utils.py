@@ -486,6 +486,600 @@ def generate_social_door_layout(
     return social_shapes
 
 
+def _preset_rect_shape(
+    label: str,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    *,
+    zone_kind: str = "chamber",
+    phase: str = "custom",
+    occupant_role: str = "unknown",
+    access_state: str = "open",
+    layout_tag: str,
+    tags: list[str],
+    extra_flags: Mapping[str, Any] | None = None,
+) -> Shape:
+    merged_flags: dict[str, Any] = {
+        "layout_tag": layout_tag,
+        "tags": list(tags),
+    }
+    if extra_flags:
+        merged_flags.update(dict(extra_flags))
+    payload = build_zone_shape(
+        label,
+        [[float(x1), float(y1)], [float(x2), float(y2)]],
+        shape_type="rectangle",
+        zone_kind=zone_kind,
+        phase=phase,
+        occupant_role=occupant_role,
+        access_state=access_state,
+        description=f"preset:{layout_tag}",
+        extra_flags=merged_flags,
+    )
+    return zone_payload_to_shape(payload)
+
+
+def _preset_poly_shape(
+    label: str,
+    points: Sequence[Sequence[float]],
+    *,
+    shape_type: str = "polygon",
+    zone_kind: str = "chamber",
+    phase: str = "custom",
+    occupant_role: str = "unknown",
+    access_state: str = "open",
+    layout_tag: str,
+    tags: list[str],
+    extra_flags: Mapping[str, Any] | None = None,
+) -> Shape:
+    merged_flags: dict[str, Any] = {
+        "layout_tag": layout_tag,
+        "tags": list(tags),
+    }
+    if extra_flags:
+        merged_flags.update(dict(extra_flags))
+    payload = build_zone_shape(
+        label,
+        [[float(pt[0]), float(pt[1])] for pt in points],
+        shape_type=shape_type,
+        zone_kind=zone_kind,
+        phase=phase,
+        occupant_role=occupant_role,
+        access_state=access_state,
+        description=f"preset:{layout_tag}",
+        extra_flags=merged_flags,
+    )
+    return zone_payload_to_shape(payload)
+
+
+def generate_open_field_layout(
+    image_width: int,
+    image_height: int,
+    *,
+    margin_ratio: float = 0.08,
+    layout_tag: str = "open_field",
+) -> list[Shape]:
+    """Open Field Test layout: outer arena periphery, inner 50%-area center, and 4 corners."""
+    import math
+
+    w = max(1.0, float(image_width))
+    h = max(1.0, float(image_height))
+    mx = w * float(margin_ratio)
+    my = h * float(margin_ratio)
+    ax1, ay1, ax2, ay2 = mx, my, w - mx, h - my
+    aw = max(1.0, ax2 - ax1)
+    ah = max(1.0, ay2 - ay1)
+    # Center square/rectangle covers ~50% of total arena area (side = 1/sqrt(2))
+    side_frac = 1.0 / math.sqrt(2.0)
+    cw, ch = aw * side_frac, ah * side_frac
+    cx1 = ax1 + (aw - cw) * 0.5
+    cy1 = ay1 + (ah - ch) * 0.5
+    cx2, cy2 = cx1 + cw, cy1 + ch
+    kw, kh = aw * 0.2, ah * 0.2
+
+    return [
+        _preset_rect_shape(
+            "periphery_zone",
+            ax1,
+            ay1,
+            ax2,
+            ay2,
+            zone_kind="chamber",
+            phase="open_field",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "periphery", "thigmotaxis"],
+        ),
+        _preset_rect_shape(
+            "center_zone",
+            cx1,
+            cy1,
+            cx2,
+            cy2,
+            zone_kind="chamber",
+            phase="open_field",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "center"],
+        ),
+        _preset_rect_shape(
+            "nw_corner",
+            ax1,
+            ay1,
+            ax1 + kw,
+            ay1 + kh,
+            zone_kind="custom",
+            phase="open_field",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "corner", "periphery"],
+        ),
+        _preset_rect_shape(
+            "ne_corner",
+            ax2 - kw,
+            ay1,
+            ax2,
+            ay1 + kh,
+            zone_kind="custom",
+            phase="open_field",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "corner", "periphery"],
+        ),
+        _preset_rect_shape(
+            "sw_corner",
+            ax1,
+            ay2 - kh,
+            ax1 + kw,
+            ay2,
+            zone_kind="custom",
+            phase="open_field",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "corner", "periphery"],
+        ),
+        _preset_rect_shape(
+            "se_corner",
+            ax2 - kw,
+            ay2 - kh,
+            ax2,
+            ay2,
+            zone_kind="custom",
+            phase="open_field",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "corner", "periphery"],
+        ),
+    ]
+
+
+def generate_elevated_plus_maze_layout(
+    image_width: int,
+    image_height: int,
+    *,
+    layout_tag: str = "elevated_plus_maze",
+) -> list[Shape]:
+    """Elevated Plus Maze layout: 2 open arms (N/S), 2 closed arms (E/W), and center platform."""
+    w = max(1.0, float(image_width))
+    h = max(1.0, float(image_height))
+    side = min(w, h) * 0.84
+    cx, cy = w * 0.5, h * 0.5
+    arm_w = side * 0.14
+    half_arm = arm_w * 0.5
+    half_span = side * 0.5
+
+    return [
+        _preset_rect_shape(
+            "center_platform",
+            cx - half_arm,
+            cy - half_arm,
+            cx + half_arm,
+            cy + half_arm,
+            zone_kind="custom",
+            phase="elevated_plus_maze",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "center"],
+        ),
+        _preset_rect_shape(
+            "open_arm_north",
+            cx - half_arm,
+            cy - half_span,
+            cx + half_arm,
+            cy - half_arm,
+            zone_kind="chamber",
+            phase="elevated_plus_maze",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "open_arm"],
+        ),
+        _preset_rect_shape(
+            "open_arm_south",
+            cx - half_arm,
+            cy + half_arm,
+            cx + half_arm,
+            cy + half_span,
+            zone_kind="chamber",
+            phase="elevated_plus_maze",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "open_arm"],
+        ),
+        _preset_rect_shape(
+            "closed_arm_west",
+            cx - half_span,
+            cy - half_arm,
+            cx - half_arm,
+            cy + half_arm,
+            zone_kind="chamber",
+            phase="elevated_plus_maze",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "closed_arm"],
+        ),
+        _preset_rect_shape(
+            "closed_arm_east",
+            cx + half_arm,
+            cy - half_arm,
+            cx + half_span,
+            cy + half_arm,
+            zone_kind="chamber",
+            phase="elevated_plus_maze",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "closed_arm"],
+        ),
+    ]
+
+
+def generate_three_chamber_social_layout(
+    image_width: int,
+    image_height: int,
+    *,
+    layout_tag: str = "three_chamber_social",
+) -> list[Shape]:
+    """Three-Chamber Social Preference layout: 3 chambers, 2 circular cup interaction rings, 2 doors."""
+    w = max(1.0, float(image_width))
+    h = max(1.0, float(image_height))
+    mx, my = w * 0.06, h * 0.12
+    ax1, ay1, ax2, ay2 = mx, my, w - mx, h - my
+    aw, ah = max(1.0, ax2 - ax1), max(1.0, ay2 - ay1)
+    ch_w = aw / 3.0
+    cup_r = min(ch_w, ah) * 0.22
+    door_w = ch_w * 0.14
+    door_h = ah * 0.24
+    mid_y = ay1 + ah * 0.5
+
+    return [
+        _preset_rect_shape(
+            "left_social_chamber",
+            ax1,
+            ay1,
+            ax1 + ch_w,
+            ay2,
+            zone_kind="chamber",
+            phase="three_chamber_social",
+            occupant_role="stim",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "left", "social"],
+        ),
+        _preset_rect_shape(
+            "center_chamber",
+            ax1 + ch_w,
+            ay1,
+            ax1 + 2.0 * ch_w,
+            ay2,
+            zone_kind="chamber",
+            phase="three_chamber_social",
+            occupant_role="neutral",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "center", "neutral"],
+        ),
+        _preset_rect_shape(
+            "right_nonsocial_chamber",
+            ax1 + 2.0 * ch_w,
+            ay1,
+            ax2,
+            ay2,
+            zone_kind="chamber",
+            phase="three_chamber_social",
+            occupant_role="stim",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "right", "nonsocial"],
+        ),
+        _preset_poly_shape(
+            "left_cup_interaction_zone",
+            [[ax1 + ch_w * 0.45, mid_y], [ax1 + ch_w * 0.45 + cup_r, mid_y]],
+            shape_type="circle",
+            zone_kind="interaction_zone",
+            phase="three_chamber_social",
+            occupant_role="rover",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "left", "cup", "social_zone"],
+        ),
+        _preset_poly_shape(
+            "right_cup_interaction_zone",
+            [[ax2 - ch_w * 0.45, mid_y], [ax2 - ch_w * 0.45 + cup_r, mid_y]],
+            shape_type="circle",
+            zone_kind="interaction_zone",
+            phase="three_chamber_social",
+            occupant_role="rover",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "right", "cup", "social_zone"],
+        ),
+        _preset_rect_shape(
+            "left_doorway",
+            ax1 + ch_w - door_w * 0.5,
+            mid_y - door_h * 0.5,
+            ax1 + ch_w + door_w * 0.5,
+            mid_y + door_h * 0.5,
+            zone_kind="doorway",
+            phase="three_chamber_social",
+            occupant_role="neutral",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "doorway", "neutral"],
+        ),
+        _preset_rect_shape(
+            "right_doorway",
+            ax1 + 2.0 * ch_w - door_w * 0.5,
+            mid_y - door_h * 0.5,
+            ax1 + 2.0 * ch_w + door_w * 0.5,
+            mid_y + door_h * 0.5,
+            zone_kind="doorway",
+            phase="three_chamber_social",
+            occupant_role="neutral",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "doorway", "neutral"],
+        ),
+    ]
+
+
+def generate_novel_object_layout(
+    image_width: int,
+    image_height: int,
+    *,
+    layout_tag: str = "novel_object_recognition",
+) -> list[Shape]:
+    """Novel Object Recognition layout: arena + novel/familiar object circles and outer sniff rings."""
+    w = max(1.0, float(image_width))
+    h = max(1.0, float(image_height))
+    mx, my = w * 0.08, h * 0.08
+    ax1, ay1, ax2, ay2 = mx, my, w - mx, h - my
+    aw, ah = max(1.0, ax2 - ax1), max(1.0, ay2 - ay1)
+    obj_r = min(aw, ah) * 0.07
+    ring_r = min(aw, ah) * 0.14
+    lx, rx = ax1 + aw * 0.30, ax1 + aw * 0.70
+    oy = ay1 + ah * 0.45
+
+    return [
+        _preset_rect_shape(
+            "arena_floor",
+            ax1,
+            ay1,
+            ax2,
+            ay2,
+            zone_kind="chamber",
+            phase="novel_object_recognition",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "arena"],
+        ),
+        _preset_poly_shape(
+            "familiar_interaction_zone",
+            [[lx, oy], [lx + ring_r, oy]],
+            shape_type="circle",
+            zone_kind="interaction_zone",
+            phase="novel_object_recognition",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "familiar", "interaction"],
+        ),
+        _preset_poly_shape(
+            "novel_interaction_zone",
+            [[rx, oy], [rx + ring_r, oy]],
+            shape_type="circle",
+            zone_kind="interaction_zone",
+            phase="novel_object_recognition",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "novel", "interaction"],
+        ),
+        _preset_poly_shape(
+            "familiar_object",
+            [[lx, oy], [lx + obj_r, oy]],
+            shape_type="circle",
+            zone_kind="barrier_edge",
+            phase="novel_object_recognition",
+            access_state="blocked",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "familiar", "object"],
+        ),
+        _preset_poly_shape(
+            "novel_object",
+            [[rx, oy], [rx + obj_r, oy]],
+            shape_type="circle",
+            zone_kind="barrier_edge",
+            phase="novel_object_recognition",
+            access_state="blocked",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "novel", "object"],
+        ),
+    ]
+
+
+def generate_y_maze_layout(
+    image_width: int,
+    image_height: int,
+    *,
+    layout_tag: str = "y_maze",
+) -> list[Shape]:
+    """Y-Maze layout: 3 radiating arms (120 degrees apart) and triangular center hub."""
+    import math
+
+    w = max(1.0, float(image_width))
+    h = max(1.0, float(image_height))
+    cx, cy = w * 0.5, h * 0.52
+    arm_len = min(w, h) * 0.40
+    hub_r = min(w, h) * 0.08
+    half_w = min(w, h) * 0.065
+
+    angles_deg = [("arm_a", -90.0), ("arm_b", 30.0), ("arm_c", 150.0)]
+    shapes: list[Shape] = []
+    hub_pts: list[list[float]] = []
+    for _, deg in angles_deg:
+        rad = math.radians(deg + 60.0)
+        hub_pts.append([cx + hub_r * math.cos(rad), cy + hub_r * math.sin(rad)])
+    shapes.append(
+        _preset_poly_shape(
+            "center_hub",
+            hub_pts,
+            shape_type="polygon",
+            zone_kind="custom",
+            phase="y_maze",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "center", "hub"],
+        )
+    )
+    for arm_name, deg in angles_deg:
+        rad = math.radians(deg)
+        dx, dy = math.cos(rad), math.sin(rad)
+        px, py = -dy * half_w, dx * half_w
+        sx, sy = cx + dx * hub_r * 0.6, cy + dy * hub_r * 0.6
+        ex, ey = cx + dx * arm_len, cy + dy * arm_len
+        pts = [
+            [sx - px, sy - py],
+            [sx + px, sy + py],
+            [ex + px, ey + py],
+            [ex - px, ey - py],
+        ]
+        shapes.append(
+            _preset_poly_shape(
+                arm_name,
+                pts,
+                shape_type="polygon",
+                zone_kind="chamber",
+                phase="y_maze",
+                layout_tag=layout_tag,
+                tags=[layout_tag, "arm"],
+            )
+        )
+    return shapes
+
+
+def generate_morris_water_maze_layout(
+    image_width: int,
+    image_height: int,
+    *,
+    layout_tag: str = "morris_water_maze",
+) -> list[Shape]:
+    """Morris Water Maze layout: circular pool split into 4 quadrants + target platform circle."""
+    import math
+
+    w = max(1.0, float(image_width))
+    h = max(1.0, float(image_height))
+    cx, cy = w * 0.5, h * 0.5
+    radius = min(w, h) * 0.42
+
+    def _wedge(start_deg: float, end_deg: float, steps: int = 16) -> list[list[float]]:
+        pts = [[cx, cy]]
+        for i in range(steps + 1):
+            deg = start_deg + (end_deg - start_deg) * (float(i) / float(steps))
+            rad = math.radians(deg)
+            pts.append([cx + radius * math.cos(rad), cy + radius * math.sin(rad)])
+        return pts
+
+    plat_cx = cx + radius * 0.45
+    plat_cy = cy - radius * 0.45
+    plat_r = radius * 0.12
+
+    return [
+        _preset_poly_shape(
+            "target_ne_quadrant",
+            _wedge(-90.0, 0.0),
+            zone_kind="chamber",
+            phase="morris_water_maze",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "quadrant", "target", "ne"],
+        ),
+        _preset_poly_shape(
+            "se_quadrant",
+            _wedge(0.0, 90.0),
+            zone_kind="chamber",
+            phase="morris_water_maze",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "quadrant", "se"],
+        ),
+        _preset_poly_shape(
+            "sw_quadrant",
+            _wedge(90.0, 180.0),
+            zone_kind="chamber",
+            phase="morris_water_maze",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "quadrant", "sw"],
+        ),
+        _preset_poly_shape(
+            "nw_quadrant",
+            _wedge(180.0, 270.0),
+            zone_kind="chamber",
+            phase="morris_water_maze",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "quadrant", "nw"],
+        ),
+        _preset_poly_shape(
+            "target_platform",
+            [[plat_cx, plat_cy], [plat_cx + plat_r, plat_cy]],
+            shape_type="circle",
+            zone_kind="interaction_zone",
+            phase="morris_water_maze",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "platform", "target"],
+        ),
+    ]
+
+
+def generate_light_dark_box_layout(
+    image_width: int,
+    image_height: int,
+    *,
+    layout_tag: str = "light_dark_box",
+) -> list[Shape]:
+    """Light-Dark Box layout: illuminated chamber (2/3), dark chamber (1/3), and transition doorway."""
+    w = max(1.0, float(image_width))
+    h = max(1.0, float(image_height))
+    mx, my = w * 0.08, h * 0.14
+    ax1, ay1, ax2, ay2 = mx, my, w - mx, h - my
+    aw, ah = max(1.0, ax2 - ax1), max(1.0, ay2 - ay1)
+    split_x = ax1 + aw * (2.0 / 3.0)
+    door_w = aw * 0.05
+    door_h = ah * 0.22
+    mid_y = ay1 + ah * 0.5
+
+    return [
+        _preset_rect_shape(
+            "light_chamber",
+            ax1,
+            ay1,
+            split_x,
+            ay2,
+            zone_kind="chamber",
+            phase="light_dark_box",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "light"],
+        ),
+        _preset_rect_shape(
+            "dark_chamber",
+            split_x,
+            ay1,
+            ax2,
+            ay2,
+            zone_kind="chamber",
+            phase="light_dark_box",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "dark"],
+        ),
+        _preset_rect_shape(
+            "transition_doorway",
+            split_x - door_w * 0.5,
+            mid_y - door_h * 0.5,
+            split_x + door_w * 0.5,
+            mid_y + door_h * 0.5,
+            zone_kind="doorway",
+            phase="light_dark_box",
+            occupant_role="neutral",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "doorway", "transition"],
+        ),
+    ]
+
+
 ARENA_LAYOUT_PRESETS: tuple[dict[str, str], ...] = (
     {
         "key": "3x3_chamber",
@@ -499,6 +1093,55 @@ ARENA_LAYOUT_PRESETS: tuple[dict[str, str], ...] = (
         "title": "3x3 Social Door Layout",
         "description": (
             "Generate eight editable rover-side social zones around the mesh doors."
+        ),
+    },
+    {
+        "key": "open_field",
+        "title": "Open Field (OFT)",
+        "description": (
+            "Outer periphery, inner 50%-area center zone, and four corner zones for thigmotaxis."
+        ),
+    },
+    {
+        "key": "elevated_plus_maze",
+        "title": "Elevated Plus Maze (EPM)",
+        "description": (
+            "Two open arms (N/S), two closed arms (E/W), and central platform."
+        ),
+    },
+    {
+        "key": "three_chamber_social",
+        "title": "Three-Chamber Social",
+        "description": (
+            "Left, center, and right chambers with circular stimulus cup rings and doorways."
+        ),
+    },
+    {
+        "key": "novel_object_recognition",
+        "title": "Novel Object Recognition (NOR)",
+        "description": (
+            "Arena floor with familiar/novel circular objects and concentric interaction rings."
+        ),
+    },
+    {
+        "key": "y_maze",
+        "title": "Y-Maze (3 Arms)",
+        "description": (
+            "Three radiating arms (A/B/C) and center hub for spontaneous alternation."
+        ),
+    },
+    {
+        "key": "morris_water_maze",
+        "title": "Morris Water Maze",
+        "description": (
+            "Circular pool divided into four quadrants (NE target) plus target platform circle."
+        ),
+    },
+    {
+        "key": "light_dark_box",
+        "title": "Light-Dark Box",
+        "description": (
+            "Illuminated light chamber, dark chamber, and connecting transition doorway."
         ),
     },
 )
@@ -528,6 +1171,20 @@ def generate_arena_layout_preset(
             image_height,
             layout_tag="3x3_social_doors",
         )
+    if key == "open_field":
+        return generate_open_field_layout(image_width, image_height)
+    if key == "elevated_plus_maze":
+        return generate_elevated_plus_maze_layout(image_width, image_height)
+    if key == "three_chamber_social":
+        return generate_three_chamber_social_layout(image_width, image_height)
+    if key == "novel_object_recognition":
+        return generate_novel_object_layout(image_width, image_height)
+    if key == "y_maze":
+        return generate_y_maze_layout(image_width, image_height)
+    if key == "morris_water_maze":
+        return generate_morris_water_maze_layout(image_width, image_height)
+    if key == "light_dark_box":
+        return generate_light_dark_box_layout(image_width, image_height)
     raise ValueError(f"Unsupported arena layout preset: {preset_key!r}")
 
 

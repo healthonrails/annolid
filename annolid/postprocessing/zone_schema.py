@@ -465,6 +465,12 @@ def zone_shape_area(shape: ZoneShapeSpec) -> float | None:
     return compiled.area if compiled is not None else None
 
 
+def zone_shape_polygon(shape: ZoneShapeSpec) -> Any:
+    """Return the cached prepared Shapely geometry for *shape*, or None if invalid."""
+    compiled = _get_compiled_zone_geometry(shape)
+    return compiled.geometry if compiled is not None else None
+
+
 def zone_shape_covers_point(shape: ZoneShapeSpec, point: Sequence[float]) -> bool:
     compiled = _get_compiled_zone_geometry(shape)
     if compiled is None or len(point) < 2:
