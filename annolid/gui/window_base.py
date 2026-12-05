@@ -1534,7 +1534,11 @@ class AnnolidWindowBase(
                 float(total_ms),
             )
 
-        self.setWindowTitle(f"Annolid - {osp.basename(self.filename)}")
+        blind_alias = str(getattr(self, "_active_blind_alias", "") or "").strip()
+        if blind_alias:
+            self.setWindowTitle(f"Annolid — [BLINDED] {blind_alias}")
+        else:
+            self.setWindowTitle(f"Annolid - {osp.basename(self.filename)}")
         try:
             matches = self.fileListWidget.findItems(
                 self.filename, QtCore.Qt.MatchExactly

@@ -13,6 +13,63 @@ from annolid.gui.widgets.dashboard import (
     _parse_iso_datetime,
 )
 from annolid.services.project_workspace import PROJECT_CONFIG_FILENAME
+from annolid.services.study_manager import (
+    BatchStudyManifest,
+    StudySessionRow,
+    discover_study_sessions,
+    filter_study_sessions,
+    list_assay_recipes,
+    list_workspace_profiles,
+    load_study_manifest,
+    refresh_study_status,
+    run_study_batch,
+    save_study_manifest,
+)
+
+
+class _StudyBatchWorker(QtCore.QObject):
+    progressChanged = QtCore.Signal(int, int, str)
+    batchCompleted = QtCore.Signal(object)
+    errorOccurred = QtCore.Signal(str)
+    finished = QtCore.Signal()
+
+    def __init__(
+        self,
+        manifest_path: Path,
+        session_runner: Callable[[StudySessionRow], Any],
+        *,
+        retry_failed: bool = False,
+    ) -> None:
+        super().__init__()
+        self._manifest_path = manifest_path
+        self._session_runner = session_runner
+        self._retry_failed = bool(retry_failed)
+
+    @QtCore.Slot()
+    def run(self) -> None:
+        try:
+            manifest = load_study_manifest(self._manifest_path)
+            total = max(1, len(manifest.sessions))
+            done = 0
+
+            def _wrapped(row: StudySessionRow):
+                nonlocal done
+                res = self._session_runner(row)
+                done += 1
+                self.progressChanged.emit(done, total, f"Processed {row.session_id}")
+                return res
+
+            updated = run_study_batch(
+                self._manifest_path,
+                session_runner=_wrapped,
+                resume=True,
+                retry_failed=self._retry_failed,
+            )
+            self.batchCompleted.emit(updated)
+        except Exception as exc:
+            self.errorOccurred.emit(str(exc))
+        finally:
+            self.finished.emit()
 
 
 class ProjectHubDialog(QtWidgets.QDialog):
@@ -27,6 +84,8 @@ class ProjectHubDialog(QtWidgets.QDialog):
     auditAnnotationsRequested = QtCore.Signal()
     openVideoRequested = QtCore.Signal(str)
     workflowStepRequested = QtCore.Signal(str)
+    workspaceProfileSelected = QtCore.Signal(str)
+    assayRecipeSelected = QtCore.Signal(str)
 
     def __init__(
         self,
@@ -40,8 +99,12 @@ class ProjectHubDialog(QtWidgets.QDialog):
         self._project_controller = project_controller
         self._recent_projects_getter = recent_projects_getter
         self._recent_files_getter = recent_files_getter
+        self._study_manifest: Optional[BatchStudyManifest] = None
+        self._study_manifest_path: Optional[Path] = None
+        self._batch_thread: Optional[QtCore.QThread] = None
+        self._batch_worker: Optional[_StudyBatchWorker] = None
         self.setWindowTitle("Project & Workflow Hub")
-        self.resize(980, 720)
+        self.resize(1040, 760)
         self._build_ui()
         self.refresh()
 
@@ -122,7 +185,9 @@ class ProjectHubDialog(QtWidgets.QDialog):
 
         root.addWidget(self.project_group)
 
-        # Embedded DashboardWidget for 6-step workflow progress & recent activity
+        self.tabs = QtWidgets.QTabWidget(self)
+
+        # Tab 1: Overview & Workflow (embedded DashboardWidget)
         self.dashboard = DashboardWidget(self)
         self.dashboard.new_project_requested.connect(self.newProjectRequested.emit)
         self.dashboard.open_project_requested.connect(
@@ -140,7 +205,13 @@ class ProjectHubDialog(QtWidgets.QDialog):
         )
         self.dashboard.workflow_step_requested.connect(self.workflowStepRequested.emit)
         self.dashboard.open_recent_requested.connect(self._on_recent_clicked)
-        root.addWidget(self.dashboard, 1)
+        self.tabs.addTab(self.dashboard, "Overview & Workflow")
+
+        # Tab 2: Workspace Profiles, Guided Assay Recipes & Batch Study Table
+        self._study_tab = self._build_study_and_profiles_tab()
+        self.tabs.addTab(self._study_tab, "Batch Study & Workspace Profiles")
+
+        root.addWidget(self.tabs, 1)
 
         footer = QtWidgets.QHBoxLayout()
         self.status_label = QtWidgets.QLabel("", self)
@@ -314,3 +385,324 @@ class ProjectHubDialog(QtWidgets.QDialog):
         QtGui.QDesktopServices.openUrl(
             QtCore.QUrl.fromLocalFile(str(Path(project_path).resolve()))
         )
+
+    def _build_study_and_profiles_tab(self) -> QtWidgets.QWidget:
+        tab = QtWidgets.QWidget(self)
+        layout = QtWidgets.QVBoxLayout(tab)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+
+        # Workspace profile & guided assay recipe bar
+        prof_group = QtWidgets.QGroupBox("Workspace Profile & Guided Assay Recipe", tab)
+        prof_grid = QtWidgets.QGridLayout(prof_group)
+
+        prof_grid.addWidget(QtWidgets.QLabel("Workspace Profile:", prof_group), 0, 0)
+        self.workspace_profile_combo = QtWidgets.QComboBox(prof_group)
+        for prof in list_workspace_profiles():
+            self.workspace_profile_combo.addItem(prof.title, prof.key)
+        self.workspace_profile_combo.currentIndexChanged.connect(
+            self._on_workspace_profile_changed
+        )
+        prof_grid.addWidget(self.workspace_profile_combo, 0, 1)
+
+        self.apply_profile_btn = QtWidgets.QPushButton("Apply Profile", prof_group)
+        self.apply_profile_btn.clicked.connect(
+            lambda: self.workspaceProfileSelected.emit(
+                str(self.workspace_profile_combo.currentData() or "behavioral_assay")
+            )
+        )
+        prof_grid.addWidget(self.apply_profile_btn, 0, 2)
+
+        prof_grid.addWidget(QtWidgets.QLabel("Assay Recipe:", prof_group), 1, 0)
+        self.assay_recipe_combo = QtWidgets.QComboBox(prof_group)
+        for rec in list_assay_recipes():
+            self.assay_recipe_combo.addItem(rec.title, rec.key)
+        self.assay_recipe_combo.currentIndexChanged.connect(
+            self._on_assay_recipe_changed
+        )
+        prof_grid.addWidget(self.assay_recipe_combo, 1, 1)
+
+        self.apply_recipe_btn = QtWidgets.QPushButton("Use Recipe", prof_group)
+        self.apply_recipe_btn.clicked.connect(
+            lambda: self.assayRecipeSelected.emit(
+                str(self.assay_recipe_combo.currentData() or "open_field_maze")
+            )
+        )
+        prof_grid.addWidget(self.apply_recipe_btn, 1, 2)
+
+        self.recipe_steps_label = QtWidgets.QLabel("", prof_group)
+        self.recipe_steps_label.setWordWrap(True)
+        prof_grid.addWidget(self.recipe_steps_label, 2, 0, 1, 3)
+        layout.addWidget(prof_group)
+
+        # Study batch table toolbar
+        study_bar = QtWidgets.QHBoxLayout()
+        self.scan_study_btn = QtWidgets.QPushButton("Scan Video Folder…", tab)
+        self.scan_study_btn.clicked.connect(self._scan_study_folder)
+        study_bar.addWidget(self.scan_study_btn)
+
+        self.load_study_btn = QtWidgets.QPushButton("Load Study Manifest…", tab)
+        self.load_study_btn.clicked.connect(self._load_study_manifest_dialog)
+        study_bar.addWidget(self.load_study_btn)
+
+        self.save_study_btn = QtWidgets.QPushButton("Save Manifest…", tab)
+        self.save_study_btn.clicked.connect(self._save_study_manifest_dialog)
+        study_bar.addWidget(self.save_study_btn)
+
+        self.refresh_study_btn = QtWidgets.QPushButton("Refresh Status", tab)
+        self.refresh_study_btn.clicked.connect(self._refresh_study_table_status)
+        study_bar.addWidget(self.refresh_study_btn)
+
+        self.run_batch_btn = QtWidgets.QPushButton("Run Batch Queue", tab)
+        self.run_batch_btn.setToolTip(
+            "Run crash-safe resumable timing & report audit across pending study sessions in background"
+        )
+        self.run_batch_btn.clicked.connect(lambda: self.start_study_batch())
+        study_bar.addWidget(self.run_batch_btn)
+
+        self.qc_alerts_only_check = QtWidgets.QCheckBox("QC Alerts Only", tab)
+        self.qc_alerts_only_check.toggled.connect(
+            lambda _c: self._populate_study_table()
+        )
+        study_bar.addWidget(self.qc_alerts_only_check)
+        study_bar.addStretch(1)
+        layout.addLayout(study_bar)
+
+        self.batch_progress_bar = QtWidgets.QProgressBar(tab)
+        self.batch_progress_bar.setVisible(False)
+        layout.addWidget(self.batch_progress_bar)
+
+        self.study_table = QtWidgets.QTableWidget(0, 10, tab)
+        self.study_table.setHorizontalHeaderLabels(
+            [
+                "Session / Arena",
+                "Subject",
+                "Group",
+                "Sex",
+                "Day",
+                "Timing",
+                "Seeded",
+                "Tracked",
+                "QC Warnings",
+                "Status",
+            ]
+        )
+        self.study_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.study_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.study_table.horizontalHeader().setStretchLastSection(True)
+        self.study_table.cellDoubleClicked.connect(self._on_study_row_double_clicked)
+        layout.addWidget(self.study_table, 1)
+
+        self._on_assay_recipe_changed()
+        return tab
+
+    def set_study_manifest(
+        self,
+        manifest: BatchStudyManifest,
+        manifest_path: Optional[Path | str] = None,
+    ) -> None:
+        self._study_manifest = manifest
+        self._study_manifest_path = (
+            Path(manifest_path).expanduser().resolve() if manifest_path else None
+        )
+        self._populate_study_table()
+
+    def _on_workspace_profile_changed(self) -> None:
+        key = str(self.workspace_profile_combo.currentData() or "")
+        for prof in list_workspace_profiles():
+            if prof.key == key:
+                self.status_label.setText(prof.description)
+                break
+
+    def _on_assay_recipe_changed(self) -> None:
+        key = str(self.assay_recipe_combo.currentData() or "")
+        for rec in list_assay_recipes():
+            if rec.key == key:
+                steps_txt = " → ".join(rec.recommended_steps)
+                self.recipe_steps_label.setText(
+                    f"{rec.description}\nSteps: {steps_txt}"
+                )
+                break
+
+    def _scan_study_folder(self) -> None:
+        folder = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Select Cohort Video Folder"
+        )
+        if not folder:
+            return
+        try:
+            manifest = discover_study_sessions(
+                folder,
+                workspace_profile=str(
+                    self.workspace_profile_combo.currentData() or "behavioral_assay"
+                ),
+                recipe_key=str(
+                    self.assay_recipe_combo.currentData() or "open_field_maze"
+                ),
+            )
+            self.set_study_manifest(manifest)
+            self.status_label.setText(
+                f"Discovered {len(manifest.sessions)} study session(s) in {Path(folder).name}."
+            )
+        except Exception as exc:
+            self.status_label.setText(f"Study scan failed: {exc}")
+
+    def _load_study_manifest_dialog(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Load Batch Study Manifest", "", "JSON Files (*.json)"
+        )
+        if not path:
+            return
+        try:
+            manifest = load_study_manifest(path)
+            self.set_study_manifest(manifest, path)
+            self.status_label.setText(
+                f"Loaded study '{manifest.study_name}' ({len(manifest.sessions)} sessions)."
+            )
+        except Exception as exc:
+            self.status_label.setText(f"Failed to load study manifest: {exc}")
+
+    def _save_study_manifest_dialog(self) -> None:
+        if self._study_manifest is None:
+            self.status_label.setText("No study loaded to save.")
+            return
+        default_path = (
+            str(self._study_manifest_path)
+            if self._study_manifest_path is not None
+            else "study_manifest.json"
+        )
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save Batch Study Manifest", default_path, "JSON Files (*.json)"
+        )
+        if not path:
+            return
+        try:
+            saved = save_study_manifest(self._study_manifest, path)
+            self._study_manifest_path = saved
+            self.status_label.setText(f"Saved study manifest: {saved.name}")
+        except Exception as exc:
+            self.status_label.setText(f"Failed to save study manifest: {exc}")
+
+    def _refresh_study_table_status(self) -> None:
+        if self._study_manifest is None:
+            return
+        refresh_study_status(self._study_manifest, probe_timing=False)
+        self._populate_study_table()
+
+    def _populate_study_table(self) -> None:
+        self.study_table.setRowCount(0)
+        if self._study_manifest is None:
+            return
+        rows = filter_study_sessions(
+            self._study_manifest,
+            qc_alerts_only=self.qc_alerts_only_check.isChecked(),
+        )
+        self.study_table.setRowCount(len(rows))
+        for r_idx, row in enumerate(rows):
+            vals = [
+                row.session_id,
+                row.subject,
+                row.group,
+                row.sex,
+                row.day,
+                row.timing_status,
+                "Yes" if row.seeded else "No",
+                "Yes" if row.tracked else "No",
+                str(row.qc_warnings) + (f" ({row.qc_notes})" if row.qc_notes else ""),
+                row.status,
+            ]
+            for c_idx, text in enumerate(vals):
+                item = QtWidgets.QTableWidgetItem(text)
+                if c_idx == 0:
+                    item.setData(QtCore.Qt.UserRole, row.video_path)
+                self.study_table.setItem(r_idx, c_idx, item)
+
+    def _on_study_row_double_clicked(self, row: int, _col: int) -> None:
+        item = self.study_table.item(row, 0)
+        if item is None:
+            return
+        video_path = str(item.data(QtCore.Qt.UserRole) or "").strip()
+        if video_path:
+            self.openVideoRequested.emit(video_path)
+
+    @staticmethod
+    def _default_study_session_runner(row: StudySessionRow) -> Dict[str, Any]:
+        from annolid.core.media.timing import inspect_video_timing
+
+        vpath = Path(row.video_path)
+        if not vpath.is_file():
+            raise FileNotFoundError(f"Video missing: {vpath}")
+        t_rep = inspect_video_timing(vpath, max_packets=600)
+        gap_cnt = len(t_rep.dropped_frame_gaps)
+        qc_w = 1 if (t_rep.is_vfr or gap_cnt > 0) else 0
+        return {
+            "qc_warnings": qc_w,
+            "qc_notes": f"VFR={t_rep.is_vfr}, gaps={gap_cnt}" if qc_w else "",
+        }
+
+    def start_study_batch(
+        self,
+        *,
+        session_runner: Optional[Callable[[StudySessionRow], Any]] = None,
+        retry_failed: bool = False,
+    ) -> bool:
+        """Run the active study manifest in a background ``QThread`` with live progress."""
+        if self._study_manifest is None or self._batch_thread is not None:
+            self.status_label.setText(
+                "Load or scan a study manifest before running batch queue."
+            )
+            return False
+        if self._study_manifest_path is None:
+            root = Path(self._study_manifest.root_dir or Path.cwd())
+            self._study_manifest_path = save_study_manifest(
+                self._study_manifest, root / "study_manifest.json"
+            )
+        else:
+            save_study_manifest(self._study_manifest, self._study_manifest_path)
+
+        runner = session_runner or self._default_study_session_runner
+        self.run_batch_btn.setEnabled(False)
+        self.batch_progress_bar.setRange(0, max(1, len(self._study_manifest.sessions)))
+        self.batch_progress_bar.setValue(0)
+        self.batch_progress_bar.setVisible(True)
+        self.status_label.setText("Running resumable batch study queue…")
+
+        thread = QtCore.QThread(self)
+        worker = _StudyBatchWorker(
+            self._study_manifest_path, runner, retry_failed=retry_failed
+        )
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progressChanged.connect(self._on_batch_progress)
+        worker.batchCompleted.connect(self._on_batch_completed)
+        worker.errorOccurred.connect(
+            lambda msg: self.status_label.setText(f"Batch queue failed: {msg}")
+        )
+        worker.finished.connect(self._cleanup_batch_thread)
+        self._batch_thread = thread
+        self._batch_worker = worker
+        thread.start()
+        return True
+
+    def _on_batch_progress(self, done: int, total: int, msg: str) -> None:
+        self.batch_progress_bar.setMaximum(max(1, int(total)))
+        self.batch_progress_bar.setValue(int(done))
+        self.status_label.setText(f"[{done}/{total}] {msg}")
+
+    def _on_batch_completed(self, manifest: BatchStudyManifest) -> None:
+        self._study_manifest = manifest
+        self._populate_study_table()
+        counts = manifest.summary_counts()
+        self.status_label.setText(
+            f"Batch complete: {counts['completed']}/{counts['total']} completed, "
+            f"{counts['failed']} failed, {counts['qc_alert_sessions']} QC alert(s)."
+        )
+
+    def _cleanup_batch_thread(self) -> None:
+        self.run_batch_btn.setEnabled(True)
+        self.batch_progress_bar.setVisible(False)
+        if self._batch_thread is not None:
+            self._batch_thread.quit()
+            self._batch_thread.wait(2000)
+            self._batch_thread = None
+        self._batch_worker = None

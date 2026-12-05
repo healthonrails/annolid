@@ -442,6 +442,9 @@ class AnnolidWindow(AnnolidWindowMixinBundle, AnnolidWindowBase):
             win = weak_self()
             if win is None or bool(getattr(win, "_cleanup_done", False)):
                 return
+            restore_prof = getattr(win, "restore_saved_workspace_profile", None)
+            if callable(restore_prof):
+                restore_prof()
             win._restore_last_worked_file_if_available()
 
         def _raise_initial_shape_dock(dock=self.shape_dock) -> None:

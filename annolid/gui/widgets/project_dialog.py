@@ -147,7 +147,7 @@ class ProjectDialog(QtWidgets.QDialog):
                 "ID",
                 "Name",
                 "Group / Set",
-                "Mode (multi/single)",
+                "Mode (multi/single/numeric/text)",
                 "Key Binding",
                 "Description",
             ]
@@ -265,6 +265,30 @@ class ProjectDialog(QtWidgets.QDialog):
         buttons.addWidget(remove_btn)
         buttons.addStretch(1)
 
+        # Neuro Behavior Ontology (NBO) autocomplete helper row
+        nbo_row = QtWidgets.QHBoxLayout()
+        nbo_row.addWidget(QtWidgets.QLabel("NBO Ontology Lookup:"))
+        self.nbo_search_edit = QtWidgets.QLineEdit()
+        self.nbo_search_edit.setPlaceholderText(
+            "Type behavior (e.g. grooming, freezing, rearing, sniffing)…"
+        )
+        self.nbo_search_edit.textChanged.connect(self._refresh_nbo_suggestions)
+        nbo_row.addWidget(self.nbo_search_edit, 1)
+
+        self.nbo_suggest_combo = QtWidgets.QComboBox()
+        self.nbo_suggest_combo.setMinimumWidth(260)
+        nbo_row.addWidget(self.nbo_suggest_combo, 1)
+
+        self.apply_nbo_btn = QtWidgets.QPushButton("Tag / Add NBO Behavior")
+        self.apply_nbo_btn.setToolTip(
+            "Attach the selected Neuro Behavior Ontology (NBO) ID to the selected behavior row, "
+            "or insert a new standardized behavior row if none is selected."
+        )
+        self.apply_nbo_btn.clicked.connect(self.apply_nbo_term_to_selected_behavior)
+        nbo_row.addWidget(self.apply_nbo_btn)
+        layout.addLayout(nbo_row)
+        self._refresh_nbo_suggestions("")
+
         self.tab_widget.addTab(tab, "Behaviors (Ethogram)")
 
     def _build_exclusion_matrix_tab(self) -> None:
@@ -354,6 +378,65 @@ class ProjectDialog(QtWidgets.QDialog):
         for row in rows:
             table.removeRow(row)
         self._refresh_validation_banner()
+
+    def _refresh_nbo_suggestions(self, query: str) -> None:
+        combo = getattr(self, "nbo_suggest_combo", None)
+        if combo is None:
+            return
+        from annolid.behavior.active_motif_workbench import suggest_nbo_terms
+
+        matches = suggest_nbo_terms(query, limit=8)
+        combo.blockSignals(True)
+        combo.clear()
+        for term in matches:
+            combo.addItem(f"{term.nbo_id} — {term.label} ({term.category})", term)
+        combo.blockSignals(False)
+
+    def apply_nbo_term_to_selected_behavior(self) -> Optional[str]:
+        """Attach the chosen NBO term to the selected behavior row or add a new row."""
+        combo = getattr(self, "nbo_suggest_combo", None)
+        if combo is None or combo.count() == 0:
+            return None
+        term = combo.currentData()
+        if term is None:
+            return None
+        tag = f"[{term.nbo_id}: {term.label}]"
+        selected_rows = sorted(
+            {index.row() for index in self.behaviors_table.selectedIndexes()}
+        )
+        if selected_rows:
+            row = selected_rows[0]
+            code_item = self.behaviors_table.item(row, 0)
+            name_item = self.behaviors_table.item(row, 1)
+            desc_item = self.behaviors_table.item(row, 2)
+            if code_item is None or not code_item.text().strip():
+                self.behaviors_table.setItem(
+                    row,
+                    0,
+                    QtWidgets.QTableWidgetItem(
+                        term.label.replace(" behavior", "").replace(" ", "_")
+                    ),
+                )
+            if name_item is None or not name_item.text().strip():
+                self.behaviors_table.setItem(
+                    row, 1, QtWidgets.QTableWidgetItem(term.label.title())
+                )
+            existing_desc = desc_item.text().strip() if desc_item is not None else ""
+            if term.nbo_id not in existing_desc:
+                new_desc = f"{existing_desc} {tag}".strip() if existing_desc else tag
+                self.behaviors_table.setItem(
+                    row, 2, QtWidgets.QTableWidgetItem(new_desc)
+                )
+            self._refresh_validation_banner()
+            return term.nbo_id
+
+        code = term.label.replace(" behavior", "").replace(" ", "_")
+        desc = f"{tag} {term.definition}".strip()
+        self._insert_row(
+            self.behaviors_table,
+            [code, term.label.title(), desc, "", "", "", "true", "", ""],
+        )
+        return term.nbo_id
 
     def _on_tab_changed(self, index: int) -> None:
         if index == getattr(self, "_exclusion_tab_index", -1):

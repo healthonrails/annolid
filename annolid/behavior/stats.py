@@ -15,10 +15,11 @@ the optional ``scientific`` extra:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 from statistics import mean, median, stdev
 import sys
-from typing import Any, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -30,21 +31,26 @@ except Exception:  # pragma: no cover - optional scientific tier
 _scipy_stats = _DEFAULT_SCIPY_STATS
 
 __all__ = [
+    "TwoWayAnovaResult",
     "benjamini_hochberg",
     "chi2_contingency_exact",
     "chi2_sf",
     "dispersion",
     "fisher_exact_2x2",
+    "friedman_test",
     "kaplan_meier_median",
     "kruskal_wallis_exact",
     "logrank_test",
     "mann_whitney_u_exact",
     "midranks_and_ties",
     "one_way_anova_exact",
+    "paired_t_test",
     "percentile_linear",
     "snedecor_f_sf",
     "student_t_two_sided_p",
+    "two_way_anova",
     "welch_t_test",
+    "wilcoxon_signed_rank_exact",
 ]
 
 
@@ -573,6 +579,280 @@ def logrank_test(
         chi2_stat = 0.0
     p_val = chi2_sf(chi2_stat, k - 1)
     return chi2_stat, p_val
+
+
+def paired_t_test(
+    before: Sequence[float] | np.ndarray,
+    after: Sequence[float] | np.ndarray,
+) -> Tuple[float, float, float, float]:
+    """Within-subject paired t-test returning ``(t_stat, p_value, mean_diff, cohens_dz)``."""
+    a = np.asarray(before, dtype=np.float64)
+    b = np.asarray(after, dtype=np.float64)
+    if a.ndim != 1 or b.ndim != 1 or a.size != b.size:
+        raise ValueError("before and after must be 1-D sequences of equal length.")
+    valid = np.isfinite(a) & np.isfinite(b)
+    diff = b[valid] - a[valid]
+    n = int(diff.size)
+    if n < 2:
+        return 0.0, 1.0, float(np.mean(diff)) if n == 1 else 0.0, 0.0
+    mean_diff = float(np.mean(diff))
+    sd_diff = float(np.std(diff, ddof=1))
+    if sd_diff <= 1e-12:
+        if abs(mean_diff) <= 1e-12:
+            return 0.0, 1.0, 0.0, 0.0
+        return (
+            math.copysign(float("inf"), mean_diff),
+            0.0,
+            mean_diff,
+            math.copysign(float("inf"), mean_diff),
+        )
+    t_stat = mean_diff / (sd_diff / math.sqrt(float(n)))
+    p_val = student_t_two_sided_p(t_stat, float(n - 1))
+    dz = mean_diff / sd_diff
+    return float(t_stat), float(max(0.0, min(1.0, p_val))), mean_diff, float(dz)
+
+
+def wilcoxon_signed_rank_exact(
+    before: Sequence[float] | np.ndarray,
+    after: Sequence[float] | np.ndarray,
+) -> Tuple[float, float]:
+    """Two-sided Wilcoxon signed-rank test returning ``(w_stat, p_value)``."""
+    a = np.asarray(before, dtype=np.float64)
+    b = np.asarray(after, dtype=np.float64)
+    if a.ndim != 1 or b.ndim != 1 or a.size != b.size:
+        raise ValueError("before and after must be 1-D sequences of equal length.")
+    valid = np.isfinite(a) & np.isfinite(b)
+    diff = b[valid] - a[valid]
+    nz = diff[np.abs(diff) > 1e-12]
+    n = int(nz.size)
+    if n == 0:
+        return 0.0, 1.0
+
+    ranks, tie_sum = midranks_and_ties(np.abs(nz))
+    w_plus = float(np.sum(ranks[nz > 0.0]))
+    w_minus = float(np.sum(ranks[nz < 0.0]))
+    w_stat = min(w_plus, w_minus)
+
+    # Exact distribution when n <= 16 and no ties
+    if n <= 16 and tie_sum == 0.0:
+        # Dynamic programming over subset sums of {1..n}
+        max_sum = n * (n + 1) // 2
+        dp = np.zeros(max_sum + 1, dtype=np.int64)
+        dp[0] = 1
+        for r in range(1, n + 1):
+            dp[r:] += dp[:-r]
+        target = int(round(w_stat))
+        tail = int(np.sum(dp[: target + 1]))
+        p_val = min(1.0, 2.0 * float(tail) / float(1 << n))
+        return float(w_stat), float(p_val)
+
+    mu = n * (n + 1) / 4.0
+    tie_corr = tie_sum / 48.0
+    var = n * (n + 1) * (2 * n + 1) / 24.0 - tie_corr
+    if var <= 1e-12:
+        return float(w_stat), 1.0
+    z = (abs(w_plus - mu) - 0.5) / math.sqrt(var)
+    p_val = math.erfc(max(0.0, z) / math.sqrt(2.0))
+    return float(w_stat), float(max(0.0, min(1.0, p_val)))
+
+
+def friedman_test(
+    conditions_matrix: Sequence[Sequence[float]] | np.ndarray,
+) -> Tuple[float, float]:
+    """Nonparametric Friedman repeated-measures test across ``k >= 2`` conditions (shape ``n x k``)."""
+    mat = np.asarray(conditions_matrix, dtype=np.float64)
+    if mat.ndim != 2:
+        raise ValueError(
+            "conditions_matrix must be a 2-D array of shape (n_subjects, k_conditions)."
+        )
+    valid_rows = np.all(np.isfinite(mat), axis=1)
+    mat = mat[valid_rows]
+    n, k = mat.shape
+    if n < 2 or k < 2:
+        return 0.0, 1.0
+
+    rank_mat = np.zeros_like(mat)
+    tie_sum = 0.0
+    for i in range(n):
+        ranks, row_tie_sum = midranks_and_ties(mat[i])
+        rank_mat[i] = ranks
+        tie_sum += row_tie_sum
+
+    r_sums = np.sum(rank_mat, axis=0)
+    ss_between = float(np.sum((r_sums - 0.5 * n * (k + 1)) ** 2))
+    denom = float(n * k * (k + 1)) / 12.0 - tie_sum / float(12 * (k - 1))
+    if denom <= 1e-12:
+        return 0.0, 1.0
+    q_stat = ss_between / denom
+    p_val = chi2_sf(q_stat, k - 1)
+    return float(q_stat), float(max(0.0, min(1.0, p_val)))
+
+
+@dataclass(frozen=True)
+class TwoWayAnovaResult:
+    """Two-way factorial ANOVA (Type-III / OLS sum of squares) for e.g. Genotype x Sex designs."""
+
+    factor_a_levels: Tuple[str, ...]
+    factor_b_levels: Tuple[str, ...]
+    n_total: int
+    df_a: int
+    f_a: float
+    p_a: float
+    partial_eta2_a: float
+    df_b: int
+    f_b: float
+    p_b: float
+    partial_eta2_b: float
+    df_interaction: int
+    f_interaction: float
+    p_interaction: float
+    partial_eta2_interaction: float
+    df_resid: int
+    cell_means: Dict[str, float]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "factor_a_levels": list(self.factor_a_levels),
+            "factor_b_levels": list(self.factor_b_levels),
+            "n_total": int(self.n_total),
+            "factor_a": {
+                "df": int(self.df_a),
+                "f_stat": round(float(self.f_a), 6),
+                "p_value": round(float(self.p_a), 6),
+                "partial_eta2": round(float(self.partial_eta2_a), 6),
+            },
+            "factor_b": {
+                "df": int(self.df_b),
+                "f_stat": round(float(self.f_b), 6),
+                "p_value": round(float(self.p_b), 6),
+                "partial_eta2": round(float(self.partial_eta2_b), 6),
+            },
+            "interaction": {
+                "df": int(self.df_interaction),
+                "f_stat": round(float(self.f_interaction), 6),
+                "p_value": round(float(self.p_interaction), 6),
+                "partial_eta2": round(float(self.partial_eta2_interaction), 6),
+            },
+            "df_resid": int(self.df_resid),
+            "cell_means": {k: round(float(v), 6) for k, v in self.cell_means.items()},
+        }
+
+
+def _ols_sse(X: np.ndarray, y: np.ndarray) -> float:
+    beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+    resid = y - X @ beta
+    return float(np.sum(resid * resid))
+
+
+def two_way_anova(
+    values: Sequence[float] | np.ndarray,
+    factor_a: Sequence[str],
+    factor_b: Sequence[str],
+) -> TwoWayAnovaResult:
+    """Compute Type-III two-way factorial ANOVA (sum-to-zero effect coding, works for unbalanced designs)."""
+    y_raw = np.asarray(values, dtype=np.float64)
+    fa_raw = [str(v).strip() for v in factor_a]
+    fb_raw = [str(v).strip() for v in factor_b]
+    if y_raw.ndim != 1 or len(fa_raw) != y_raw.size or len(fb_raw) != y_raw.size:
+        raise ValueError("values, factor_a, and factor_b must have equal 1-D lengths.")
+
+    keep = [
+        i
+        for i in range(y_raw.size)
+        if math.isfinite(float(y_raw[i])) and fa_raw[i] and fb_raw[i]
+    ]
+    y = y_raw[keep]
+    fa = [fa_raw[i] for i in keep]
+    fb = [fb_raw[i] for i in keep]
+    levels_a = sorted(set(fa))
+    levels_b = sorted(set(fb))
+    if len(levels_a) < 2 or len(levels_b) < 2:
+        raise ValueError(
+            "Two-way ANOVA requires at least 2 distinct levels in both factor_a and factor_b."
+        )
+
+    n = int(y.size)
+    a_k, b_k = len(levels_a), len(levels_b)
+    df_a = a_k - 1
+    df_b = b_k - 1
+    df_ab = df_a * df_b
+    df_resid = n - a_k * b_k
+    if df_resid <= 0:
+        raise ValueError(
+            f"Two-way ANOVA requires replication (n={n} must exceed {a_k}x{b_k}={a_k * b_k} cells)."
+        )
+
+    cell_means: Dict[str, float] = {}
+    for la in levels_a:
+        for lb in levels_b:
+            vals_cell = [float(y[i]) for i in range(n) if fa[i] == la and fb[i] == lb]
+            if not vals_cell:
+                raise ValueError(
+                    f"Two-way ANOVA requires at least one observation in every cell (missing '{la} | {lb}')."
+                )
+            cell_means[f"{la} | {lb}"] = float(np.mean(vals_cell))
+
+    # Sum-to-zero (deviation) effect coding so Type-III SS equals SSE(drop block) - SSE(full)
+    def _effect_code(labels: Sequence[str], levels: Sequence[str]) -> np.ndarray:
+        cols = len(levels) - 1
+        mat = np.zeros((len(labels), cols), dtype=np.float64)
+        idx_map = {lv: idx for idx, lv in enumerate(levels)}
+        for row_i, lv in enumerate(labels):
+            lv_i = idx_map[lv]
+            if lv_i < cols:
+                mat[row_i, lv_i] = 1.0
+            else:
+                mat[row_i, :] = -1.0
+        return mat
+
+    X_0 = np.ones((n, 1), dtype=np.float64)
+    X_a = _effect_code(fa, levels_a)
+    X_b = _effect_code(fb, levels_b)
+    X_ab = np.column_stack(
+        [X_a[:, i] * X_b[:, j] for i in range(df_a) for j in range(df_b)]
+    )
+
+    X_full = np.hstack([X_0, X_a, X_b, X_ab])
+    sse_full = _ols_sse(X_full, y)
+    ms_resid = sse_full / float(df_resid)
+
+    ss_a = max(0.0, _ols_sse(np.hstack([X_0, X_b, X_ab]), y) - sse_full)
+    ss_b = max(0.0, _ols_sse(np.hstack([X_0, X_a, X_ab]), y) - sse_full)
+    ss_ab = max(0.0, _ols_sse(np.hstack([X_0, X_a, X_b]), y) - sse_full)
+
+    def _f_p_eta(ss: float, df_num: int) -> Tuple[float, float, float]:
+        if ss <= 1e-15 and ms_resid <= 1e-15:
+            return 0.0, 1.0, 0.0
+        if ms_resid <= 1e-15:
+            return float("inf"), 0.0, 1.0
+        f_val = (ss / float(df_num)) / ms_resid
+        p_val = snedecor_f_sf(f_val, float(df_num), float(df_resid))
+        eta2 = ss / (ss + sse_full) if (ss + sse_full) > 1e-15 else 0.0
+        return float(f_val), float(max(0.0, min(1.0, p_val))), float(eta2)
+
+    f_a, p_a, eta_a = _f_p_eta(ss_a, df_a)
+    f_b, p_b, eta_b = _f_p_eta(ss_b, df_b)
+    f_ab, p_ab, eta_ab = _f_p_eta(ss_ab, df_ab)
+
+    return TwoWayAnovaResult(
+        factor_a_levels=tuple(levels_a),
+        factor_b_levels=tuple(levels_b),
+        n_total=n,
+        df_a=df_a,
+        f_a=f_a,
+        p_a=p_a,
+        partial_eta2_a=eta_a,
+        df_b=df_b,
+        f_b=f_b,
+        p_b=p_b,
+        partial_eta2_b=eta_b,
+        df_interaction=df_ab,
+        f_interaction=f_ab,
+        p_interaction=p_ab,
+        partial_eta2_interaction=eta_ab,
+        df_resid=df_resid,
+        cell_means=cell_means,
+    )
 
 
 # Backward-compatible underscore aliases used by cohort.py and existing callers/tests.

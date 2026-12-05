@@ -1311,6 +1311,10 @@ class ProjectWorkflowMixin:
                 else (self.openVideo() if hasattr(self, "openVideo") else None)
             )
             dialog.workflowStepRequested.connect(self._dispatch_workflow_step)
+            if hasattr(dialog, "workspaceProfileSelected"):
+                dialog.workspaceProfileSelected.connect(self.apply_workspace_profile)
+            if hasattr(dialog, "assayRecipeSelected"):
+                dialog.assayRecipeSelected.connect(self.apply_assay_recipe)
             dialog.finished.connect(
                 lambda *_: setattr(self, "_project_hub_dialog", None)
             )
@@ -1325,6 +1329,95 @@ class ProjectWorkflowMixin:
         dialog.raise_()
         dialog.activateWindow()
         return dialog
+
+    def apply_workspace_profile(self, profile_key: str) -> bool:
+        """Apply a named workspace profile by showing relevant docks and hiding unrelated toolboxes."""
+        from annolid.services.study_manager import get_workspace_profile
+
+        try:
+            profile = get_workspace_profile(profile_key)
+        except KeyError:
+            return False
+
+        self._active_workspace_profile = profile.key
+        settings = getattr(self, "settings", None)
+        if settings is not None and hasattr(settings, "setValue"):
+            try:
+                settings.setValue("ui/workspace_profile", profile.key)
+            except Exception as exc:
+                logger.debug(
+                    "Could not persist workspace profile %s: %s", profile.key, exc
+                )
+
+        visible_set = set(profile.visible_docks)
+        hidden_groups = set(profile.hidden_menu_groups)
+        group_docks = {
+            "pdf_reader": (
+                "pdf_reader_dock",
+                "pdf_controls_dock",
+                "pdf_log_dock",
+                "pdf_tts_dock",
+            ),
+            "ocr": ("florence_dock", "caption_dock"),
+            "microscopy": ("viewer_layer_dock", "vector_overlay_dock"),
+            "3d_atlas": ("brain3d_session_dock",),
+            "sim2real": ("image_editing_dock",),
+        }
+
+        for dock_attr in visible_set:
+            dock = getattr(self, dock_attr, None)
+            if dock is not None and hasattr(dock, "setVisible"):
+                try:
+                    dock.setVisible(True)
+                except RuntimeError:
+                    pass
+
+        for grp, dock_attrs in group_docks.items():
+            should_hide = grp in hidden_groups
+            for dock_attr in dock_attrs:
+                dock = getattr(self, dock_attr, None)
+                if dock is not None and hasattr(dock, "setVisible") and should_hide:
+                    try:
+                        dock.setVisible(False)
+                    except RuntimeError:
+                        pass
+
+        status_fn = getattr(self, "status", None)
+        if callable(status_fn):
+            status_fn(f"Workspace profile applied: {profile.title}")
+        return True
+
+    def apply_assay_recipe(self, recipe_key: str) -> bool:
+        """Apply a guided assay recipe (switching workspace profile and recording default assay)."""
+        from annolid.services.study_manager import list_assay_recipes
+
+        norm = str(recipe_key or "").strip().lower()
+        recipe = next((r for r in list_assay_recipes() if r.key == norm), None)
+        if recipe is None:
+            return False
+        self.apply_workspace_profile(recipe.workspace_profile)
+        self._active_assay_recipe = recipe.key
+        if recipe.assay_profile:
+            self._preferred_assay_profile = recipe.assay_profile
+        status_fn = getattr(self, "status", None)
+        if callable(status_fn):
+            status_fn(f"Assay recipe active: {recipe.title}")
+        return True
+
+    def restore_saved_workspace_profile(self) -> Optional[str]:
+        """Restore the last persisted workspace profile from ``settings`` if set."""
+        settings = getattr(self, "settings", None)
+        if settings is None or not hasattr(settings, "value"):
+            return None
+        try:
+            saved = str(settings.value("ui/workspace_profile", "") or "").strip()
+        except Exception:
+            return None
+        if not saved:
+            return None
+        if self.apply_workspace_profile(saved):
+            return saved
+        return None
 
     def open_export_dataset_wizard(self) -> None:
         """Open the dataset export wizard."""
