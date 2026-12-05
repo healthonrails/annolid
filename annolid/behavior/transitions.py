@@ -14,19 +14,25 @@ from dataclasses import dataclass
 import io
 import math
 from pathlib import Path
+import random
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from annolid.behavior.stats import _benjamini_hochberg
 from annolid.behavior.time_budget import BehaviorInterval
 from annolid.utils.atomic_io import atomic_write_text
 
 __all__ = [
     "TransitionEdge",
+    "TransitionSignificanceRow",
     "build_boris_transition_grid",
     "compute_observation_transitions",
+    "compute_observation_transition_permutations",
     "compute_transition_matrix",
+    "compute_transition_permutation_test",
     "export_transitions_graphviz_dot",
     "render_transitions_svg",
     "write_transition_matrix_csv",
+    "write_transition_significance_csv",
     "write_transitions_graphviz_dot",
     "write_transitions_svg",
 ]
@@ -55,6 +61,46 @@ class TransitionEdge:
             "probability": round(float(self.probability), 6),
             "target_base_rate": round(float(self.target_base_rate), 6),
             "lift": round(float(self.lift), 6),
+        }
+
+
+@dataclass(frozen=True)
+class TransitionSignificanceRow:
+    """Behatrix-style Monte Carlo permutation significance result for ``A -> B``."""
+
+    group: str
+    from_behavior: str
+    to_behavior: str
+    observed_count: int
+    observed_probability: float
+    expected_mean_count: float
+    expected_sd_count: float
+    z_score: float
+    p_value_greater: float
+    p_value_less: float
+    p_value_two_sided: float
+    q_value_bh: float
+    significant: bool
+    direction: str  # "enriched", "depleted", or "ns"
+    n_permutations: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "group": self.group,
+            "from_behavior": self.from_behavior,
+            "to_behavior": self.to_behavior,
+            "observed_count": int(self.observed_count),
+            "observed_probability": round(float(self.observed_probability), 6),
+            "expected_mean_count": round(float(self.expected_mean_count), 6),
+            "expected_sd_count": round(float(self.expected_sd_count), 6),
+            "z_score": round(float(self.z_score), 4),
+            "p_value_greater": round(float(self.p_value_greater), 6),
+            "p_value_less": round(float(self.p_value_less), 6),
+            "p_value_two_sided": round(float(self.p_value_two_sided), 6),
+            "q_value_bh": round(float(self.q_value_bh), 6),
+            "significant": bool(self.significant),
+            "direction": self.direction,
+            "n_permutations": int(self.n_permutations),
         }
 
 
@@ -186,6 +232,251 @@ def compute_observation_transitions(
     )
 
 
+def compute_transition_permutation_test(
+    sequences_by_group: Mapping[str, Sequence[Sequence[BehaviorInterval]]],
+    *,
+    n_permutations: int = 1000,
+    seed: int = 42,
+    max_transition_gap_s: Optional[float] = None,
+    include_self_transitions: bool = True,
+    alpha: float = 0.05,
+) -> Tuple[TransitionSignificanceRow, ...]:
+    """Run Behatrix-style Monte Carlo sequence permutation tests per group.
+
+    Shuffles behavior token order within each contiguous sequence chain ``n_permutations``
+    times (preserving marginal behavior counts and chain boundaries) to test whether each
+    observed transition ``A -> B`` occurs significantly more (``enriched``) or less
+    (``depleted``) frequently than expected by chance.
+    """
+    n_perm = int(n_permutations)
+    if n_perm <= 0:
+        return ()
+    alpha_f = max(0.0, min(1.0, float(alpha)))
+    rng = random.Random(int(seed))
+
+    def _split_chains(
+        sequences: Sequence[Sequence[BehaviorInterval]],
+    ) -> List[List[str]]:
+        chains: List[List[str]] = []
+        for seq in sequences:
+            ordered = sorted(seq, key=lambda iv: (iv.start, iv.end, iv.behavior))
+            if len(ordered) < 2:
+                continue
+            cur_chain: List[str] = [ordered[0].behavior]
+            for prev_iv, next_iv in zip(ordered, ordered[1:]):
+                gap = next_iv.start - prev_iv.end
+                if max_transition_gap_s is not None and gap > float(
+                    max_transition_gap_s
+                ):
+                    if len(cur_chain) >= 2:
+                        chains.append(cur_chain)
+                    cur_chain = [next_iv.behavior]
+                else:
+                    cur_chain.append(next_iv.behavior)
+            if len(cur_chain) >= 2:
+                chains.append(cur_chain)
+        return chains
+
+    def _test_group(
+        group_name: str, sequences: Sequence[Sequence[BehaviorInterval]]
+    ) -> List[TransitionSignificanceRow]:
+        chains_str = _split_chains(sequences)
+        if not chains_str:
+            return []
+
+        vocab = sorted({b for ch in chains_str for b in ch})
+        tok_id = {b: idx for idx, b in enumerate(vocab)}
+        k = len(vocab)
+        chains_int = [[tok_id[b] for b in ch] for ch in chains_str]
+
+        obs_counts: Counter[int] = Counter()
+        from_totals: Counter[int] = Counter()
+        for ch in chains_int:
+            for a, b in zip(ch, ch[1:]):
+                if not include_self_transitions and a == b:
+                    continue
+                obs_counts[a * k + b] += 1
+                from_totals[a] += 1
+
+        if not obs_counts:
+            return []
+
+        tracked_keys = sorted(obs_counts.keys())
+        sim_sum: Dict[int, float] = {key: 0.0 for key in tracked_keys}
+        sim_sq_sum: Dict[int, float] = {key: 0.0 for key in tracked_keys}
+        ge_counts: Dict[int, int] = {key: 0 for key in tracked_keys}
+        le_counts: Dict[int, int] = {key: 0 for key in tracked_keys}
+
+        work_chains = [list(ch) for ch in chains_int]
+        for _ in range(n_perm):
+            perm_tally: Counter[int] = Counter()
+            for ch in work_chains:
+                rng.shuffle(ch)
+                for a, b in zip(ch, ch[1:]):
+                    if not include_self_transitions and a == b:
+                        continue
+                    perm_tally[a * k + b] += 1
+            for key in tracked_keys:
+                c_sim = perm_tally.get(key, 0)
+                c_obs = obs_counts[key]
+                sim_sum[key] += float(c_sim)
+                sim_sq_sum[key] += float(c_sim * c_sim)
+                if c_sim >= c_obs:
+                    ge_counts[key] += 1
+                if c_sim <= c_obs:
+                    le_counts[key] += 1
+
+        raw_stats: List[
+            Tuple[int, int, int, float, float, float, float, float, float, float]
+        ] = []
+        p_two_list: List[float] = []
+        denom_perm = float(n_perm + 1)
+        for key in tracked_keys:
+            a = key // k
+            b = key % k
+            c_obs = int(obs_counts[key])
+            f_tot = from_totals[a]
+            obs_prob = (float(c_obs) / float(f_tot)) if f_tot > 0 else 0.0
+            exp_mean = sim_sum[key] / float(n_perm)
+            var = max(0.0, (sim_sq_sum[key] / float(n_perm)) - exp_mean * exp_mean)
+            exp_sd = math.sqrt(var)
+            z_val = (float(c_obs) - exp_mean) / exp_sd if exp_sd > 1e-12 else 0.0
+            p_gt = (ge_counts[key] + 1) / denom_perm
+            p_lt = (le_counts[key] + 1) / denom_perm
+            p_two = min(1.0, 2.0 * min(p_gt, p_lt))
+            p_two_list.append(p_two)
+            raw_stats.append(
+                (a, b, c_obs, obs_prob, exp_mean, exp_sd, z_val, p_gt, p_lt, p_two)
+            )
+
+        q_vals = _benjamini_hochberg(p_two_list)
+        out_rows: List[TransitionSignificanceRow] = []
+        for stat, q_val in zip(raw_stats, q_vals):
+            a, b, c_obs, obs_prob, exp_mean, exp_sd, z_val, p_gt, p_lt, p_two = stat
+            q_num = float(q_val) if q_val is not None else p_two
+            is_sig = bool(p_two < alpha_f)
+            if is_sig and float(c_obs) > exp_mean:
+                direction = "enriched"
+            elif is_sig and float(c_obs) < exp_mean:
+                direction = "depleted"
+            else:
+                direction = "ns"
+            out_rows.append(
+                TransitionSignificanceRow(
+                    group=group_name,
+                    from_behavior=vocab[a],
+                    to_behavior=vocab[b],
+                    observed_count=c_obs,
+                    observed_probability=obs_prob,
+                    expected_mean_count=exp_mean,
+                    expected_sd_count=exp_sd,
+                    z_score=z_val,
+                    p_value_greater=p_gt,
+                    p_value_less=p_lt,
+                    p_value_two_sided=p_two,
+                    q_value_bh=q_num,
+                    significant=is_sig,
+                    direction=direction,
+                    n_permutations=n_perm,
+                )
+            )
+        out_rows.sort(
+            key=lambda r: (
+                r.p_value_two_sided,
+                -r.observed_count,
+                r.from_behavior,
+                r.to_behavior,
+            )
+        )
+        return out_rows
+
+    all_rows: List[TransitionSignificanceRow] = []
+    pooled: List[Sequence[BehaviorInterval]] = []
+    for grp in sorted(sequences_by_group):
+        seqs = list(sequences_by_group[grp])
+        pooled.extend(seqs)
+        all_rows.extend(_test_group(grp, seqs))
+    if len(sequences_by_group) > 1 and pooled:
+        all_rows.extend(_test_group("__all__", pooled))
+    return tuple(all_rows)
+
+
+def compute_observation_transition_permutations(
+    intervals: Iterable[BehaviorInterval],
+    *,
+    group_name: str = "session",
+    n_permutations: int = 1000,
+    seed: int = 42,
+    max_transition_gap_s: Optional[float] = None,
+    include_self_transitions: bool = True,
+    alpha: float = 0.05,
+) -> Tuple[TransitionSignificanceRow, ...]:
+    """Run Behatrix-style transition permutation test for a single observation."""
+    by_subj: Dict[str, List[BehaviorInterval]] = defaultdict(list)
+    for iv in intervals:
+        by_subj[iv.subject].append(iv)
+    if not by_subj:
+        return ()
+    return compute_transition_permutation_test(
+        {group_name: list(by_subj.values())},
+        n_permutations=n_permutations,
+        seed=seed,
+        max_transition_gap_s=max_transition_gap_s,
+        include_self_transitions=include_self_transitions,
+        alpha=alpha,
+    )
+
+
+def write_transition_significance_csv(
+    rows: Iterable[TransitionSignificanceRow], output_path: Path | str
+) -> Path:
+    """Atomically write Behatrix-style transition permutation significance rows to CSV."""
+    dst = Path(output_path)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "Group",
+            "FromBehavior",
+            "ToBehavior",
+            "ObservedCount",
+            "ObservedProbability",
+            "ExpectedMeanCount",
+            "ExpectedSDCount",
+            "ZScore",
+            "PValueGreater",
+            "PValueLess",
+            "PValueTwoSided",
+            "QValueBH",
+            "Significant",
+            "Direction",
+            "Permutations",
+        ]
+    )
+    for r in rows:
+        writer.writerow(
+            [
+                r.group,
+                r.from_behavior,
+                r.to_behavior,
+                r.observed_count,
+                f"{r.observed_probability:.6f}",
+                f"{r.expected_mean_count:.6f}",
+                f"{r.expected_sd_count:.6f}",
+                f"{r.z_score:.4f}",
+                f"{r.p_value_greater:.6f}",
+                f"{r.p_value_less:.6f}",
+                f"{r.p_value_two_sided:.6f}",
+                f"{r.q_value_bh:.6f}",
+                "true" if r.significant else "false",
+                r.direction,
+                r.n_permutations,
+            ]
+        )
+    atomic_write_text(dst, buf.getvalue(), encoding="utf-8")
+    return dst
+
+
 def build_boris_transition_grid(
     edges: Iterable[TransitionEdge],
     *,
@@ -254,6 +545,35 @@ def _escape_dot(text: str) -> str:
     )
 
 
+def _sig_stars(p_val: Optional[float]) -> str:
+    if p_val is None:
+        return ""
+    if p_val < 0.001:
+        return "***"
+    if p_val < 0.01:
+        return "**"
+    if p_val < 0.05:
+        return "*"
+    return ""
+
+
+def _build_significance_lookup(
+    significance_rows: Optional[Iterable[TransitionSignificanceRow]],
+    target_group: str,
+) -> Dict[Tuple[str, str], TransitionSignificanceRow]:
+    if significance_rows is None:
+        return {}
+    exact: Dict[Tuple[str, str], TransitionSignificanceRow] = {}
+    fallback: Dict[Tuple[str, str], TransitionSignificanceRow] = {}
+    for row in significance_rows:
+        pair = (row.from_behavior, row.to_behavior)
+        if row.group == target_group:
+            exact[pair] = row
+        elif pair not in fallback:
+            fallback[pair] = row
+    return exact or fallback
+
+
 def export_transitions_graphviz_dot(
     edges: Iterable[TransitionEdge],
     *,
@@ -261,8 +581,10 @@ def export_transitions_graphviz_dot(
     min_probability: float = 0.01,
     min_count: int = 1,
     title: Optional[str] = None,
+    significance_rows: Optional[Iterable[TransitionSignificanceRow]] = None,
+    only_significant: bool = False,
 ) -> str:
-    """Export behavioral transitions as a BORIS-compatible Graphviz DOT script."""
+    """Export behavioral transitions as a BORIS/Behatrix-compatible Graphviz DOT script."""
     edge_list = list(edges)
     groups_present = {e.group for e in edge_list}
     target_group = (
@@ -274,12 +596,21 @@ def export_transitions_graphviz_dot(
             else (sorted(groups_present)[0] if groups_present else "session")
         )
     )
+    sig_lookup = _build_significance_lookup(significance_rows, target_group)
     filtered = [
         e
         for e in edge_list
         if e.group == target_group
         and e.count >= max(1, int(min_count))
         and e.probability >= float(min_probability)
+        and (
+            not only_significant
+            or not sig_lookup
+            or (
+                (e.from_behavior, e.to_behavior) in sig_lookup
+                and sig_lookup[(e.from_behavior, e.to_behavior)].significant
+            )
+        )
     ]
 
     lines = [
@@ -299,10 +630,20 @@ def export_transitions_graphviz_dot(
 
     for e in filtered:
         pen = 1.0 + 4.0 * max(0.0, min(1.0, float(e.probability)))
-        lbl = f"{e.probability:.2f} (n={e.count})"
+        sig = sig_lookup.get((e.from_behavior, e.to_behavior))
+        stars = _sig_stars(sig.p_value_two_sided) if sig is not None else ""
+        lbl = f"{e.probability:.2f}{stars} (n={e.count})"
+        extra = ""
+        if sig is not None:
+            if sig.direction == "enriched":
+                extra = ', color="#1d4ed8", fontcolor="#1d4ed8"'
+            elif sig.direction == "depleted":
+                extra = ', color="#d97706", fontcolor="#b45309", style="dashed"'
+            else:
+                extra = ', color="#94a3b8", fontcolor="#64748b"'
         lines.append(
             f'  "{_escape_dot(e.from_behavior)}" -> "{_escape_dot(e.to_behavior)}" '
-            f'[label="{lbl}", penwidth={pen:.2f}];'
+            f'[label="{lbl}", penwidth={pen:.2f}{extra}];'
         )
     lines.append("}")
     return "\n".join(lines) + "\n"
@@ -316,6 +657,8 @@ def write_transitions_graphviz_dot(
     min_probability: float = 0.01,
     min_count: int = 1,
     title: Optional[str] = None,
+    significance_rows: Optional[Iterable[TransitionSignificanceRow]] = None,
+    only_significant: bool = False,
 ) -> Path:
     dst = Path(output_path)
     dot_text = export_transitions_graphviz_dot(
@@ -324,6 +667,8 @@ def write_transitions_graphviz_dot(
         min_probability=min_probability,
         min_count=min_count,
         title=title,
+        significance_rows=significance_rows,
+        only_significant=only_significant,
     )
     atomic_write_text(dst, dot_text, encoding="utf-8")
     return dst
@@ -348,6 +693,8 @@ def render_transitions_svg(
     title: str = "Behavioral Transition Diagram",
     width: int = 720,
     height: int = 560,
+    significance_rows: Optional[Iterable[TransitionSignificanceRow]] = None,
+    only_significant: bool = False,
 ) -> str:
     """Render a deterministic, self-contained SVG flow diagram of behavioral transitions."""
     edge_list = list(edges)
@@ -361,12 +708,21 @@ def render_transitions_svg(
             else (sorted(groups_present)[0] if groups_present else "session")
         )
     )
+    sig_lookup = _build_significance_lookup(significance_rows, target_group)
     filtered = [
         e
         for e in edge_list
         if e.group == target_group
         and e.count >= max(1, int(min_count))
         and e.probability >= float(min_probability)
+        and (
+            not only_significant
+            or not sig_lookup
+            or (
+                (e.from_behavior, e.to_behavior) in sig_lookup
+                and sig_lookup[(e.from_behavior, e.to_behavior)].significant
+            )
+        )
     ]
     nodes = sorted(
         {e.from_behavior for e in filtered} | {e.to_behavior for e in filtered}
@@ -377,6 +733,15 @@ def render_transitions_svg(
         "<defs>",
         '  <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">',
         '    <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>',
+        "  </marker>",
+        '  <marker id="arrow-enriched" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">',
+        '    <path d="M 0 1 L 10 5 L 0 9 z" fill="#1d4ed8"/>',
+        "  </marker>",
+        '  <marker id="arrow-depleted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">',
+        '    <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/>',
+        "  </marker>",
+        '  <marker id="arrow-ns" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">',
+        '    <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>',
         "  </marker>",
         "</defs>",
         f'<rect width="{width}" height="{height}" fill="#ffffff"/>',
@@ -391,8 +756,8 @@ def render_transitions_svg(
         return "\n".join(parts)
 
     cx = width / 2.0
-    cy = (height + 30.0) / 2.0
-    radius = min(width, height - 60) * 0.34 if len(nodes) > 1 else 0.0
+    cy = (height + 24.0) / 2.0
+    radius = min(width, height - 76) * 0.34 if len(nodes) > 1 else 0.0
     node_r = 34.0
     coords: Dict[str, Tuple[float, float]] = {}
     for idx, node in enumerate(nodes):
@@ -403,15 +768,51 @@ def render_transitions_svg(
         x1, y1 = coords[e.from_behavior]
         x2, y2 = coords[e.to_behavior]
         stroke_w = 1.2 + 4.2 * max(0.0, min(1.0, float(e.probability)))
+        sig = sig_lookup.get((e.from_behavior, e.to_behavior))
+        stars = _sig_stars(sig.p_value_two_sided) if sig is not None else ""
+        stroke_col = "#334155"
+        text_col = "#0f172a"
+        marker_ref = "url(#arrow)"
+        dash_attr = ""
+        stroke_op = "0.82"
+        if sig is not None:
+            if sig.direction == "enriched":
+                stroke_col = "#1d4ed8"
+                text_col = "#1d4ed8"
+                marker_ref = "url(#arrow-enriched)"
+                stroke_op = "0.95"
+            elif sig.direction == "depleted":
+                stroke_col = "#d97706"
+                text_col = "#b45309"
+                marker_ref = "url(#arrow-depleted)"
+                dash_attr = ' stroke-dasharray="5,3"'
+                stroke_op = "0.85"
+            else:
+                stroke_col = "#94a3b8"
+                text_col = "#64748b"
+                marker_ref = "url(#arrow-ns)"
+                stroke_op = "0.55"
+
+        edge_lbl = f"{e.probability:.2f}{stars}"
+        tip = (
+            f"{e.from_behavior} -> {e.to_behavior}: p={e.probability:.3f}, n={e.count}"
+            + (
+                f", perm p={sig.p_value_two_sided:.4f} (z={sig.z_score:.2f}, {sig.direction})"
+                if sig is not None
+                else ""
+            )
+        )
+
         if e.from_behavior == e.to_behavior:
             lx = x1
             ly = y1 - node_r - 22.0
             parts.append(
                 f'<path d="M {x1 - 14:.1f} {y1 - node_r + 4:.1f} C {x1 - 36:.1f} {ly - 20:.1f}, {x1 + 36:.1f} {ly - 20:.1f}, {x1 + 14:.1f} {y1 - node_r + 4:.1f}" '
-                f'fill="none" stroke="#475569" stroke-width="{stroke_w:.2f}" marker-end="url(#arrow)"/>'
+                f'fill="none" stroke="{stroke_col}" stroke-opacity="{stroke_op}" stroke-width="{stroke_w:.2f}"{dash_attr} marker-end="{marker_ref}">'
+                f"<title>{_xml_escape(tip)}</title></path>"
             )
             parts.append(
-                f'<text x="{lx:.1f}" y="{ly - 14:.1f}" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#1e293b">{e.probability:.2f}</text>'
+                f'<text x="{lx:.1f}" y="{ly - 14:.1f}" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="{text_col}">{_xml_escape(edge_lbl)}</text>'
             )
             continue
 
@@ -430,12 +831,13 @@ def render_transitions_svg(
         qy = 0.5 * (y1 + y2) + ny
         parts.append(
             f'<path d="M {sx:.1f} {sy:.1f} Q {qx:.1f} {qy:.1f} {ex:.1f} {ey:.1f}" '
-            f'fill="none" stroke="#334155" stroke-opacity="0.82" stroke-width="{stroke_w:.2f}" marker-end="url(#arrow)"/>'
+            f'fill="none" stroke="{stroke_col}" stroke-opacity="{stroke_op}" stroke-width="{stroke_w:.2f}"{dash_attr} marker-end="{marker_ref}">'
+            f"<title>{_xml_escape(tip)}</title></path>"
         )
         lx = 0.25 * sx + 0.5 * qx + 0.25 * ex
         ly = 0.25 * sy + 0.5 * qy + 0.25 * ey
         parts.append(
-            f'<text x="{lx:.1f}" y="{ly - 3:.1f}" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#0f172a">{e.probability:.2f}</text>'
+            f'<text x="{lx:.1f}" y="{ly - 3:.1f}" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="{text_col}">{_xml_escape(edge_lbl)}</text>'
         )
 
     palette = (
@@ -456,6 +858,13 @@ def render_transitions_svg(
         )
         parts.append(
             f'<text x="{nx_pos:.1f}" y="{ny_pos + 4:.1f}" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a">{_xml_escape(label)}</text>'
+        )
+
+    if sig_lookup:
+        parts.append(
+            f'<text x="{width / 2:.1f}" y="{height - 10}" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#475569">'
+            "Permutation significance: blue solid = enriched (* p&lt;0.05, ** p&lt;0.01, *** p&lt;0.001) · amber dashed = depleted · gray = n.s."
+            "</text>"
         )
 
     parts.append("</svg>")

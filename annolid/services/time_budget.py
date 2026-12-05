@@ -8,16 +8,19 @@ from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
 from annolid.behavior.time_budget import (
     BehaviorCooccurrenceRow,
     BehaviorInterval,
+    BehaviorLatencyRow,
     BoutDefinition,
     BoutSummaryRow,
     TimeBudgetComputationError,
     TimeBudgetRow,
     clip_intervals_to_window,
     compute_behavior_cooccurrence,
+    compute_behavior_latency,
     compute_bout_summary,
     extract_behavior_intervals,
     format_bout_summary_table,
     format_cooccurrence_table,
+    format_latency_table,
     format_time_budget_table,
     summarize_by_category,
     summarize_intervals,
@@ -51,6 +54,8 @@ class BehaviorTimeBudgetReport:
     bout_table_text: str = ""
     cooccurrence_summary: Sequence[BehaviorCooccurrenceRow] = ()
     cooccurrence_table_text: str = ""
+    latency_summary: Sequence[BehaviorLatencyRow] = ()
+    latency_table_text: str = ""
 
 
 def compute_behavior_time_budget_report(
@@ -63,6 +68,11 @@ def compute_behavior_time_budget_report(
     end_time: Optional[float] = None,
     exclude_behaviors: Optional[Sequence[str]] = None,
     omit_excluded_rows: bool = False,
+    include_modifiers: bool = False,
+    latency_references: Optional[Sequence[str]] = None,
+    latency_targets: Optional[Sequence[str]] = None,
+    latency_edge: str = "start",
+    latency_max_s: Optional[float] = None,
 ) -> BehaviorTimeBudgetReport:
     """Compute a reusable time-budget report from exported behavior rows."""
     data_rows = []
@@ -129,6 +139,7 @@ def compute_behavior_time_budget_report(
         end_time=end_time,
         exclude_behaviors=exclude_behaviors,
         omit_excluded_rows=omit_excluded_rows,
+        include_modifiers=include_modifiers,
     )
     warnings: List[str] = local_warnings + list(compute_warnings)
     category_summary: List[Tuple[str, float, int]] = []
@@ -137,6 +148,19 @@ def compute_behavior_time_budget_report(
 
     cooccurrences = compute_behavior_cooccurrence(windowed_intervals)
     coocc_text = format_cooccurrence_table(cooccurrences) if cooccurrences else ""
+
+    latency_rows: Sequence[BehaviorLatencyRow] = ()
+    latency_text = ""
+    if latency_references:
+        computed_lat = compute_behavior_latency(
+            windowed_intervals,
+            latency_references,
+            target_behaviors=latency_targets,
+            reference_edge=latency_edge,
+            max_latency_s=latency_max_s,
+        )
+        latency_rows = tuple(computed_lat)
+        latency_text = format_latency_table(computed_lat) if computed_lat else ""
 
     bout_summary: Sequence[BoutSummaryRow] = ()
     bout_table_text = ""
@@ -160,6 +184,8 @@ def compute_behavior_time_budget_report(
         bout_table_text=bout_table_text,
         cooccurrence_summary=tuple(cooccurrences),
         cooccurrence_table_text=coocc_text,
+        latency_summary=latency_rows,
+        latency_table_text=latency_text,
     )
 
 

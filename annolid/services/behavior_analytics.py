@@ -18,34 +18,54 @@ from annolid.behavior.cohort import (
     CohortRecordingSpec,
     CohortSubjectRow,
     TransitionEdge,
+    TransitionSignificanceRow,
     analyze_behavior_cohort,
     apply_cohort_metadata_csv,
+    compute_observation_transition_permutations,
+    compute_observation_transitions,
     format_cohort_report_table,
     load_cohort_manifest,
     write_cohort_comparisons_csv,
     write_cohort_group_summary_csv,
     write_cohort_subject_rows_csv,
     write_transition_matrix_csv,
-    compute_observation_transitions,
+    write_transition_significance_csv,
     write_transitions_graphviz_dot,
     write_transitions_svg,
 )
-from annolid.behavior.ethogram import write_ethogram_svg
+from annolid.behavior.cohort_reporting import (
+    compose_cohort_html_report,
+    compose_cohort_markdown_report,
+    write_behavior_excel_workbook,
+    write_cohort_group_bars_svg,
+)
+from annolid.behavior.ethogram import write_ethogram_svg, write_time_budget_svg
 from annolid.behavior.external_data import (
     ExternalDataError,
+    compute_peri_event_histogram,
     load_external_data_stream,
     summarize_external_stream_by_behavior,
     write_external_data_svg,
+    write_peth_csv,
+    write_peth_svg,
 )
 from annolid.behavior.boris_io import (
     BorisIOError,
     BorisObservation,
     load_boris_observation_from_csv,
     materialize_boris_project,
+    write_annolid_events_csv,
+    write_behavioral_sequences,
+    write_boris_binary_table_csv,
     write_boris_observations_aggregated_csv,
     write_boris_observations_tabular_csv,
     write_boris_project,
+    write_events_srt,
+    write_praat_textgrid,
+    write_sdis,
+    write_synthetic_time_budget_csv,
 )
+from annolid.behavior.event_utils import read_parsed_event_rows
 from annolid.behavior.irr import (
     BehaviorIRRRow,
     IRRComputationError,
@@ -60,8 +80,12 @@ from annolid.behavior.irr import (
 from annolid.behavior.qc import (
     EthogramIssue,
     EthogramQCReport,
+    find_replace_events,
     format_qc_report_table,
+    repair_unpaired_state_events,
+    shift_event_timestamps,
     validate_behavior_csv,
+    validate_behavior_events,
     write_qc_issues_csv,
     write_qc_report_json,
 )
@@ -72,6 +96,7 @@ from annolid.behavior.time_budget import (
     _read_event_rows,
     aggression_bout_definition,
     compute_behavior_cooccurrence,
+    compute_behavior_latency,
     compute_binned_time_budget,
     compute_bout_summary,
     extract_behavior_intervals,
@@ -79,11 +104,13 @@ from annolid.behavior.time_budget import (
     format_bout_summary_table,
     format_category_summary,
     format_cooccurrence_table,
+    format_latency_table,
     format_time_budget_table,
     summarize_by_category,
     summarize_intervals,
     write_bout_summary_csv,
     write_cooccurrence_csv,
+    write_latency_csv,
     write_time_budget_csv,
 )
 from annolid.services.time_budget import clip_behavior_intervals
@@ -158,14 +185,51 @@ def run_behavior_qc_cli(
     json_stdout: bool = False,
     out_json: Optional[Path | str] = None,
     csv_out: Optional[Path | str] = None,
+    fix_out: Optional[Path | str] = None,
+    close_unclosed_at: Optional[float] = None,
+    shift_seconds: Optional[float] = None,
+    find_field: Optional[str] = None,
+    find_value: Optional[str] = None,
+    replace_value: Optional[str] = None,
 ) -> int:
-    """Execute ``annolid-run behavior-qc`` and return a process exit code."""
+    """Execute ``annolid-run behavior-qc`` (with optional BORIS repair/batch edits)."""
+    repair_actions: List[Dict[str, Any]] = []
     try:
-        report = run_behavior_qc(
-            events_csv,
-            schema_path=schema_path,
-            strict_schema=strict_schema,
-        )
+        resolved_schema = _load_optional_schema(schema_path)
+        if fix_out is not None:
+            parsed = read_parsed_event_rows(Path(events_csv))
+            if find_field and find_value:
+                fr_res = find_replace_events(
+                    parsed,
+                    field=find_field,
+                    find_value=find_value,
+                    replace_value=replace_value or "",
+                )
+                parsed = list(fr_res.events)
+                repair_actions.extend(a.to_dict() for a in fr_res.actions)
+            if shift_seconds is not None and abs(float(shift_seconds)) > 1e-12:
+                sh_res = shift_event_timestamps(parsed, float(shift_seconds))
+                parsed = list(sh_res.events)
+                repair_actions.extend(a.to_dict() for a in sh_res.actions)
+            rep_res = repair_unpaired_state_events(
+                parsed,
+                close_unclosed_at=close_unclosed_at,
+            )
+            parsed = list(rep_res.events)
+            repair_actions.extend(a.to_dict() for a in rep_res.actions)
+            written_fix = write_annolid_events_csv(parsed, Path(fix_out))
+            report = validate_behavior_events(
+                parsed,
+                schema=resolved_schema,
+                strict_schema=strict_schema,
+                source_path=written_fix,
+            )
+        else:
+            report = run_behavior_qc(
+                events_csv,
+                schema=resolved_schema,
+                strict_schema=strict_schema,
+            )
     except (FileNotFoundError, ValueError, OSError) as exc:
         print(f"[annolid-run] {exc}", file=sys.stderr)
         return 2
@@ -176,8 +240,18 @@ def run_behavior_qc_cli(
         write_qc_issues_csv(report, Path(csv_out))
 
     if json_stdout:
-        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        out_payload = report.to_dict()
+        if fix_out is not None:
+            out_payload["fix_out"] = str(fix_out)
+            out_payload["repair_actions"] = repair_actions
+        print(json.dumps(out_payload, indent=2, ensure_ascii=False))
     else:
+        if fix_out is not None:
+            print(
+                f"Wrote repaired events CSV to: {fix_out} ({len(repair_actions)} repair action(s))"
+            )
+            for act in repair_actions:
+                print(f"  - [{act['action']}] {act['message']}")
         print(format_qc_report_table(report))
 
     return 0 if report.is_clean(strict=bool(strict)) else 2
@@ -196,6 +270,7 @@ def run_behavior_irr(
     session_end: Optional[float] = None,
     session_duration: Optional[float] = None,
     include_empty_schema_behaviors: bool = False,
+    include_modifiers: bool = False,
 ) -> IRRReport:
     """Compute Inter-Rater Reliability across 2+ behavior event CSV exports."""
     schema = _load_optional_schema(schema_path)
@@ -211,6 +286,7 @@ def run_behavior_irr(
         session_end=session_end,
         session_duration=session_duration,
         include_empty_schema_behaviors=include_empty_schema_behaviors,
+        include_modifiers=include_modifiers,
     )
 
 
@@ -227,6 +303,7 @@ def run_behavior_irr_cli(
     session_end: Optional[float] = None,
     session_duration: Optional[float] = None,
     include_empty_schema_behaviors: bool = False,
+    include_modifiers: bool = False,
     min_kappa: Optional[float] = None,
     json_stdout: bool = False,
     out_json: Optional[Path | str] = None,
@@ -254,6 +331,7 @@ def run_behavior_irr_cli(
             session_end=session_end,
             session_duration=session_duration,
             include_empty_schema_behaviors=include_empty_schema_behaviors,
+            include_modifiers=include_modifiers,
         )
     except (FileNotFoundError, ValueError, OSError, IRRComputationError) as exc:
         print(f"[annolid-run] {exc}", file=sys.stderr)
@@ -301,6 +379,13 @@ def run_behavior_time_budget_cli(
     start_time: Optional[float] = None,
     end_time: Optional[float] = None,
     exclude_behaviors: Optional[str] = None,
+    include_modifiers: bool = False,
+    latency_reference: Optional[str] = None,
+    latency_targets: Optional[str] = None,
+    latency_edge: str = "start",
+    latency_max_s: Optional[float] = None,
+    latency_within_subject: bool = True,
+    latency_csv: Optional[Path | str] = None,
     schema_path: Optional[Path | str] = None,
     bout_profile: Optional[str] = None,
     bout_name: str = "custom_bout",
@@ -309,11 +394,23 @@ def run_behavior_time_budget_cli(
     bout_gap_seconds: Optional[float] = None,
     cooccurrence_csv: Optional[Path | str] = None,
     ethogram_svg: Optional[Path | str] = None,
+    time_budget_svg: Optional[Path | str] = None,
     transitions_dot: Optional[Path | str] = None,
     transitions_svg: Optional[Path | str] = None,
+    transition_permutations: int = 0,
+    transitions_sig_csv: Optional[Path | str] = None,
+    xlsx_out: Optional[Path | str] = None,
     external_data_csvs: Optional[Sequence[Path | str]] = None,
     external_offset_s: float = 0.0,
     external_data_svg: Optional[Path | str] = None,
+    peth_behavior: Optional[str] = None,
+    peth_align: str = "onset",
+    peth_pre_s: float = 5.0,
+    peth_post_s: float = 10.0,
+    peth_bin_s: float = 0.1,
+    peth_svg: Optional[Path | str] = None,
+    peth_csv: Optional[Path | str] = None,
+    peth_permutations: int = 200,
 ) -> int:
     """Execute ``annolid-run time-budget`` and return a process exit code."""
     csv_path = Path(events_csv)
@@ -352,6 +449,7 @@ def run_behavior_time_budget_cli(
             start_time=start_time,
             end_time=end_time,
             exclude_behaviors=excl_list,
+            include_modifiers=include_modifiers,
         )
         binned_rows = (
             compute_binned_time_budget(
@@ -359,9 +457,26 @@ def run_behavior_time_budget_cli(
                 float(bin_size),
                 start_time=start_time,
                 end_time=end_time,
+                include_modifiers=include_modifiers,
             )
             if bin_size is not None
             else None
+        )
+        latency_rows = (
+            compute_behavior_latency(
+                windowed_intervals,
+                latency_reference,
+                target_behaviors=(
+                    [x.strip() for x in str(latency_targets).split(",") if x.strip()]
+                    if latency_targets
+                    else None
+                ),
+                reference_edge=latency_edge,
+                max_latency_s=latency_max_s,
+                within_subject=latency_within_subject,
+            )
+            if latency_reference
+            else []
         )
     except ValueError as exc:
         print(f"[annolid-run] {exc}", file=sys.stderr)
@@ -369,6 +484,14 @@ def run_behavior_time_budget_cli(
 
     coocc_rows = compute_behavior_cooccurrence(windowed_intervals)
     obs_transitions = compute_observation_transitions(windowed_intervals)
+    obs_trans_sig: tuple[TransitionSignificanceRow, ...] = (
+        compute_observation_transition_permutations(
+            windowed_intervals,
+            n_permutations=int(transition_permutations),
+        )
+        if obs_transitions and int(transition_permutations) > 0
+        else ()
+    )
 
     loaded_ext_streams = []
     ext_bout_rows = []
@@ -472,10 +595,17 @@ def run_behavior_time_budget_cli(
                     if r.inter_event_interval_std is not None
                     else None
                 ),
+                **(
+                    {"modifiers": list(r.modifiers)}
+                    if (include_modifiers or r.modifiers)
+                    else {}
+                ),
             }
             for r in summary
         ],
     }
+    if latency_rows:
+        payload["latencies"] = [r.to_dict() for r in latency_rows]
     if category_summary:
         payload["categories"] = [
             {
@@ -544,10 +674,14 @@ def run_behavior_time_budget_cli(
             for r in ext_bout_rows
         ]
 
+    if obs_trans_sig:
+        payload["transition_significance"] = [s.to_dict() for s in obs_trans_sig]
     if json_out is not None:
         atomic_write_json(Path(json_out), payload, indent=2, ensure_ascii=False)
     if cooccurrence_csv is not None:
         write_cooccurrence_csv(coocc_rows, Path(cooccurrence_csv))
+    if latency_csv is not None:
+        write_latency_csv(latency_rows, Path(latency_csv))
     if ethogram_svg is not None:
         write_ethogram_svg(
             intervals,
@@ -557,10 +691,33 @@ def run_behavior_time_budget_cli(
             end_time=end_time,
             exclude_behaviors=excl_list,
         )
+    if time_budget_svg is not None:
+        write_time_budget_svg(summary, Path(time_budget_svg), schema=schema)
+    if transitions_sig_csv is not None:
+        write_transition_significance_csv(obs_trans_sig, Path(transitions_sig_csv))
     if transitions_dot is not None:
-        write_transitions_graphviz_dot(obs_transitions, Path(transitions_dot))
+        write_transitions_graphviz_dot(
+            obs_transitions,
+            Path(transitions_dot),
+            significance_rows=obs_trans_sig or None,
+        )
     if transitions_svg is not None:
-        write_transitions_svg(obs_transitions, Path(transitions_svg))
+        write_transitions_svg(
+            obs_transitions,
+            Path(transitions_svg),
+            significance_rows=obs_trans_sig or None,
+        )
+    if xlsx_out is not None:
+        write_behavior_excel_workbook(
+            Path(xlsx_out),
+            time_budget_rows=summary or None,
+            binned_rows=binned_rows or None,
+            latency_rows=latency_rows or None,
+            cooccurrence_rows=coocc_rows or None,
+            transition_edges=obs_transitions or None,
+            transition_significance=obs_trans_sig or None,
+            events_rows=rows or None,
+        )
     if external_data_svg is not None and loaded_ext_streams:
         write_external_data_svg(
             loaded_ext_streams,
@@ -569,6 +726,29 @@ def run_behavior_time_budget_cli(
             start_time=start_time,
             end_time=end_time,
         )
+    if loaded_ext_streams and (
+        peth_behavior is not None or peth_svg is not None or peth_csv is not None
+    ):
+        try:
+            peth_res = compute_peri_event_histogram(
+                loaded_ext_streams[0],
+                windowed_intervals,
+                behavior=peth_behavior,
+                align_to=peth_align,
+                pre_s=float(peth_pre_s),
+                post_s=float(peth_post_s),
+                bin_s=float(peth_bin_s),
+                n_permutations=int(peth_permutations),
+            )
+            payload["peri_event_histogram"] = peth_res.to_dict()
+            if json_out is not None:
+                atomic_write_json(Path(json_out), payload, indent=2, ensure_ascii=False)
+            if peth_svg is not None:
+                write_peth_svg(peth_res, Path(peth_svg))
+            if peth_csv is not None:
+                write_peth_csv(peth_res, Path(peth_csv))
+        except ExternalDataError as exc:
+            print(f"[annolid-run] PETH skipped: {exc}", file=sys.stderr)
 
     out_path = Path(output_csv) if output_csv is not None else None
     if out_path is not None:
@@ -635,6 +815,10 @@ def run_behavior_time_budget_cli(
             print()
             print("Behavioral Co-occurrence")
             print(format_cooccurrence_table(coocc_rows))
+        if latency_rows:
+            print()
+            print("Cue-to-Target Latency")
+            print(format_latency_table(latency_rows))
         if bout_rows is not None and bout_definition is not None:
             print()
             print(
@@ -723,6 +907,7 @@ def run_behavior_cohort(
     include_schema_behaviors: bool = False,
     strict: bool = False,
     analysis_unit: str = "subject",
+    transition_permutations: int = 0,
     excluded_paths: Optional[Sequence[Path]] = None,
 ) -> CohortBehaviorReport:
     """Aggregate behavioral endpoints and Markov transitions across a cohort."""
@@ -742,6 +927,7 @@ def run_behavior_cohort(
         include_schema_behaviors=include_schema_behaviors,
         strict=strict,
         analysis_unit=analysis_unit,
+        transition_permutations=int(transition_permutations),
     )
 
 
@@ -765,6 +951,16 @@ def run_behavior_cohort_cli(
     comparisons_csv: Optional[Path | str] = None,
     transitions_dot: Optional[Path | str] = None,
     transitions_svg: Optional[Path | str] = None,
+    transition_permutations: int = 0,
+    transitions_sig_csv: Optional[Path | str] = None,
+    synthetic_csv: Optional[Path | str] = None,
+    html_report: Optional[Path | str] = None,
+    markdown_report: Optional[Path | str] = None,
+    group_bars_svg: Optional[Path | str] = None,
+    xlsx_out: Optional[Path | str] = None,
+    repeated_measures_column: Optional[str] = None,
+    two_way_factors: Optional[tuple[str, str]] = None,
+    stats_metric: str = "total_duration_s",
 ) -> int:
     """Execute ``annolid-run behavior-cohort`` and return a process exit code."""
     excluded: List[Path] = [
@@ -777,6 +973,12 @@ def run_behavior_cohort_cli(
             comparisons_csv,
             transitions_dot,
             transitions_svg,
+            transitions_sig_csv,
+            synthetic_csv,
+            html_report,
+            markdown_report,
+            group_bars_svg,
+            xlsx_out,
         )
         if p is not None
     ]
@@ -792,6 +994,7 @@ def run_behavior_cohort_cli(
             include_schema_behaviors=bool(include_schema_behaviors),
             strict=bool(strict),
             analysis_unit=analysis_unit,
+            transition_permutations=int(transition_permutations),
             excluded_paths=excluded,
         )
     except (FileNotFoundError, ValueError, OSError, CohortComputationError) as exc:
@@ -820,6 +1023,25 @@ def run_behavior_cohort_cli(
     }
 
     payload = report.to_dict()
+    if repeated_measures_column:
+        from annolid.behavior.cohort import compute_repeated_measures_comparisons
+
+        rm_rows = compute_repeated_measures_comparisons(
+            report,
+            condition_column=repeated_measures_column,
+            metric=stats_metric,
+        )
+        payload["repeated_measures"] = [r.to_dict() for r in rm_rows]
+    if two_way_factors and len(two_way_factors) == 2:
+        from annolid.behavior.cohort import compute_two_way_cohort_anova
+
+        tw_rows = compute_two_way_cohort_anova(
+            report,
+            factor_a_column=two_way_factors[0],
+            factor_b_column=two_way_factors[1],
+            metric=stats_metric,
+        )
+        payload["two_way_anova"] = [r.to_dict() for r in tw_rows]
     payload["provenance"] = provenance
 
     if out_json is not None:
@@ -830,12 +1052,70 @@ def run_behavior_cohort_cli(
         write_cohort_subject_rows_csv(report.subject_rows, Path(subjects_csv))
     if transitions_csv is not None:
         write_transition_matrix_csv(report.transitions, Path(transitions_csv))
+    if transitions_sig_csv is not None:
+        write_transition_significance_csv(
+            report.transition_significance, Path(transitions_sig_csv)
+        )
     if transitions_dot is not None:
-        write_transitions_graphviz_dot(report.transitions, Path(transitions_dot))
+        write_transitions_graphviz_dot(
+            report.transitions,
+            Path(transitions_dot),
+            significance_rows=report.transition_significance or None,
+        )
     if transitions_svg is not None:
-        write_transitions_svg(report.transitions, Path(transitions_svg))
+        write_transitions_svg(
+            report.transitions,
+            Path(transitions_svg),
+            significance_rows=report.transition_significance or None,
+        )
     if comparisons_csv is not None:
         write_cohort_comparisons_csv(report.comparisons, Path(comparisons_csv))
+    if group_bars_svg is not None:
+        write_cohort_group_bars_svg(report, Path(group_bars_svg))
+    if html_report is not None:
+        atomic_write_text(
+            Path(html_report),
+            compose_cohort_html_report(report),
+            encoding="utf-8",
+        )
+    if markdown_report is not None:
+        atomic_write_text(
+            Path(markdown_report),
+            compose_cohort_markdown_report(report),
+            encoding="utf-8",
+        )
+    if xlsx_out is not None:
+        write_behavior_excel_workbook(Path(xlsx_out), cohort_report=report)
+    if synthetic_csv is not None:
+        synth_specs = _resolve_cohort_specs(
+            manifest_path=manifest_path,
+            events_csvs=events_csvs,
+            metadata_csv=metadata_csv,
+            excluded_paths=excluded,
+        )
+        synth_obs = []
+        for spec in synth_specs:
+            obs = load_boris_observation_from_csv(
+                spec.events_csv, observation_id=spec.recording_id
+            )
+            iv_map = {
+                "group": spec.group,
+                **{k: str(v) for k, v in spec.metadata.items()},
+            }
+            synth_obs.append(
+                BorisObservation(
+                    observation_id=obs.observation_id,
+                    events=obs.events,
+                    media_files=obs.media_files,
+                    independent_variables=iv_map,
+                )
+            )
+        write_synthetic_time_budget_csv(
+            synth_obs,
+            Path(synthetic_csv),
+            schema=_load_optional_schema(schema_path),
+            session_duration=session_duration,
+        )
 
     if json_stdout:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -900,13 +1180,39 @@ def run_boris_export_cli(
     output_boris: Optional[Path | str] = None,
     tabular_csv: Optional[Path | str] = None,
     aggregated_csv: Optional[Path | str] = None,
+    binary_table_csv: Optional[Path | str] = None,
+    binary_bin_size: float = 1.0,
+    sequences_out: Optional[Path | str] = None,
+    textgrid_out: Optional[Path | str] = None,
+    srt_out: Optional[Path | str] = None,
+    srt_point_duration: float = 1.0,
+    sdis_out: Optional[Path | str] = None,
+    synthetic_budget_csv: Optional[Path | str] = None,
+    synthetic_bin_size: Optional[float] = None,
+    include_modifiers: bool = False,
     project_name: str = "Annolid Behavioral Project",
     json_stdout: bool = False,
 ) -> int:
     """Execute ``annolid-run boris-export`` and return a process exit code."""
-    if output_boris is None and tabular_csv is None and aggregated_csv is None:
+    any_output = any(
+        x is not None
+        for x in (
+            output_boris,
+            tabular_csv,
+            aggregated_csv,
+            binary_table_csv,
+            sequences_out,
+            textgrid_out,
+            srt_out,
+            sdis_out,
+            synthetic_budget_csv,
+        )
+    )
+    if not any_output:
         print(
-            "[annolid-run] Provide at least one output: -o/--output (.boris), --tabular-csv, or --aggregated-csv.",
+            "[annolid-run] Provide at least one output: -o/--output (.boris), "
+            "--tabular-csv, --aggregated-csv, --binary-table-csv, --sequences-out, "
+            "--textgrid-out, --srt-out, --sdis-out, or --synthetic-budget-csv.",
             file=sys.stderr,
         )
         return 2
@@ -950,6 +1256,11 @@ def run_boris_export_cli(
                         )
                     )
 
+        all_events = [ev for obs in observations for ev in obs.events]
+        primary_obs_id = (
+            observations[0].observation_id if observations else project_name
+        )
+
         written: Dict[str, str] = {}
         if output_boris is not None:
             p_boris = write_boris_project(
@@ -969,6 +1280,54 @@ def run_boris_export_cli(
                 observations, aggregated_csv, schema=schema
             )
             written["aggregated_csv"] = str(p_agg)
+        if binary_table_csv is not None:
+            p_bin = write_boris_binary_table_csv(
+                all_events,
+                binary_table_csv,
+                time_bin_s=float(binary_bin_size),
+                include_modifiers=include_modifiers,
+            )
+            written["binary_table_csv"] = str(p_bin)
+        if sequences_out is not None:
+            p_seq = write_behavioral_sequences(
+                all_events,
+                sequences_out,
+                observation_id=primary_obs_id,
+                include_modifiers=include_modifiers,
+            )
+            written["sequences_out"] = str(p_seq)
+        if textgrid_out is not None:
+            p_tg = write_praat_textgrid(
+                all_events,
+                textgrid_out,
+                include_modifiers=True,
+            )
+            written["textgrid_out"] = str(p_tg)
+        if srt_out is not None:
+            p_srt = write_events_srt(
+                all_events,
+                srt_out,
+                point_duration_s=float(srt_point_duration),
+                include_modifiers=True,
+            )
+            written["srt_out"] = str(p_srt)
+        if sdis_out is not None:
+            p_sdis = write_sdis(
+                all_events,
+                sdis_out,
+                observation_id=primary_obs_id,
+                include_modifiers=include_modifiers,
+            )
+            written["sdis_out"] = str(p_sdis)
+        if synthetic_budget_csv is not None:
+            p_syn = write_synthetic_time_budget_csv(
+                observations,
+                synthetic_budget_csv,
+                schema=schema,
+                include_modifiers=include_modifiers,
+                time_bin_s=synthetic_bin_size,
+            )
+            written["synthetic_budget_csv"] = str(p_syn)
     except (FileNotFoundError, ValueError, OSError, BorisIOError) as exc:
         print(f"[annolid-run] {exc}", file=sys.stderr)
         return 2

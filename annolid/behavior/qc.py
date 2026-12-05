@@ -43,8 +43,13 @@ __all__ = [
     "PointBehaviorEvent",
     "EthogramIssue",
     "EthogramQCReport",
+    "EventRepairAction",
+    "EventRepairResult",
     "validate_behavior_events",
     "validate_behavior_csv",
+    "repair_unpaired_state_events",
+    "shift_event_timestamps",
+    "find_replace_events",
     "format_qc_report_table",
     "write_qc_report_json",
     "write_qc_issues_csv",
@@ -61,14 +66,21 @@ class PointBehaviorEvent:
     behavior: str
     timestamp: float
     line_number: Optional[int] = None
+    modifiers: Tuple[str, ...] = ()
+    comment: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "subject": self.subject,
             "behavior": self.behavior,
             "timestamp": float(self.timestamp),
             "line_number": self.line_number,
         }
+        if self.modifiers:
+            payload["modifiers"] = list(self.modifiers)
+        if self.comment:
+            payload["comment"] = self.comment
+        return payload
 
 
 @dataclass(frozen=True)
@@ -494,6 +506,8 @@ def validate_behavior_events(
                     behavior=row.behavior,
                     timestamp=float(row.recording_time),
                     line_number=row.line_number,
+                    modifiers=row.modifiers,
+                    comment=row.comment,
                 )
             )
             continue
@@ -513,7 +527,7 @@ def validate_behavior_events(
 
     for (subject, behavior), series_rows in sorted(by_series.items()):
         series_rows.sort(key=lambda r: (float(r.recording_time or 0.0), r.line_number))
-        queue: Deque[Tuple[float, int]] = deque()
+        queue: Deque[Tuple[float, int, ParsedEventRow]] = deque()
 
         idx = 0
         n_rows = len(series_rows)
@@ -534,7 +548,7 @@ def validate_behavior_events(
 
             # 1) Close open intervals started before `ts` first.
             while queue and bucket_ends:
-                start_ts, _start_line = queue.popleft()
+                start_ts, _start_line, start_row = queue.popleft()
                 end_row = bucket_ends.popleft()
                 end_ts = float(end_row.recording_time or ts)
                 if abs(end_ts - start_ts) <= _EPSILON:
@@ -560,6 +574,8 @@ def validate_behavior_events(
                         behavior=behavior,
                         start=start_ts,
                         end=end_ts,
+                        modifiers=start_row.modifiers or end_row.modifiers,
+                        comment=start_row.comment or end_row.comment,
                     )
                 )
 
@@ -591,6 +607,8 @@ def validate_behavior_events(
                         behavior=behavior,
                         start=start_ts,
                         end=end_ts,
+                        modifiers=start_row.modifiers or end_row.modifiers,
+                        comment=start_row.comment or end_row.comment,
                     )
                 )
 
@@ -618,7 +636,7 @@ def validate_behavior_events(
                 start_row = bucket_starts.popleft()
                 start_ts = float(start_row.recording_time or ts)
                 if queue:
-                    active_start, active_line = queue[-1]
+                    active_start, active_line, _ = queue[-1]
                     issues.append(
                         EthogramIssue(
                             severity="error",
@@ -634,10 +652,10 @@ def validate_behavior_events(
                             ),
                         )
                     )
-                queue.append((start_ts, start_row.line_number))
+                queue.append((start_ts, start_row.line_number, start_row))
 
         while queue:
-            start_ts, start_line = queue.popleft()
+            start_ts, start_line, _ = queue.popleft()
             issues.append(
                 EthogramIssue(
                     severity="error",
@@ -836,3 +854,420 @@ def write_qc_issues_csv(report: EthogramQCReport, path: Path | str) -> None:
             ]
         )
     atomic_write_text(Path(path), buffer.getvalue(), encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# BORIS-Inspired Event-Log Auto-Repair & Batch Editing Operations
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EventRepairAction:
+    """Single audited edit performed by an event repair or batch transform."""
+
+    action: str
+    message: str
+    subject: Optional[str] = None
+    behavior: Optional[str] = None
+    timestamp: Optional[float] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"action": self.action, "message": self.message}
+        if self.subject is not None:
+            payload["subject"] = self.subject
+        if self.behavior is not None:
+            payload["behavior"] = self.behavior
+        if self.timestamp is not None:
+            payload["timestamp"] = round(float(self.timestamp), 6)
+        return payload
+
+
+@dataclass(frozen=True)
+class EventRepairResult:
+    """Result of repairing or batch-editing a stream of behavior events."""
+
+    events: Tuple[ParsedEventRow, ...]
+    actions: Tuple[EventRepairAction, ...]
+    modified_count: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "event_count": len(self.events),
+            "modified_count": int(self.modified_count),
+            "actions": [a.to_dict() for a in self.actions],
+        }
+
+
+def _ensure_parsed_rows(
+    rows: Iterable[ParsedEventRow | Mapping[str, object]],
+    *,
+    default_subject: str = DEFAULT_SUBJECT_LABEL,
+) -> List[ParsedEventRow]:
+    raw_items = list(rows)
+    if not raw_items:
+        return []
+    if all(isinstance(x, ParsedEventRow) for x in raw_items):
+        return list(raw_items)  # type: ignore[return-value]
+    return parse_event_mapping_rows(
+        [x if isinstance(x, Mapping) else {} for x in raw_items],
+        default_subject=default_subject,
+    )
+
+
+def repair_unpaired_state_events(
+    rows: Iterable[ParsedEventRow | Mapping[str, object]],
+    *,
+    close_unclosed_at: Optional[float] = None,
+    drop_orphan_ends: bool = True,
+    close_duplicate_starts: bool = True,
+    default_subject: str = DEFAULT_SUBJECT_LABEL,
+) -> EventRepairResult:
+    """BORIS-style 'Fix unpaired state events' repair pass with explicit audit actions.
+
+    - Drops orphan ``STOP`` events that lack a matching active ``START`` (when
+      ``drop_orphan_ends=True``).
+    - Inserts a closing ``STOP`` immediately before a duplicate ``START`` on the
+      same ``(subject, behavior)`` stream (when ``close_duplicate_starts=True``).
+    - Closes any unclosed trailing ``START`` at ``close_unclosed_at`` (or the
+      maximum timestamp observed in the session if omitted).
+    """
+    parsed = _ensure_parsed_rows(rows, default_subject=default_subject)
+    if not parsed:
+        return EventRepairResult(events=(), actions=(), modified_count=0)
+
+    valid_ts = [float(r.recording_time) for r in parsed if r.recording_time is not None]
+    max_session_ts = max(valid_ts) if valid_ts else 0.0
+
+    passthrough: List[ParsedEventRow] = []
+    by_series: Dict[Tuple[str, str], List[ParsedEventRow]] = defaultdict(list)
+    for row in parsed:
+        if (
+            row.recording_time is None
+            or not row.behavior
+            or row.event_kind
+            not in {
+                "start",
+                "end",
+            }
+        ):
+            passthrough.append(row)
+        else:
+            by_series[(row.subject, row.behavior)].append(row)
+
+    repaired: List[ParsedEventRow] = list(passthrough)
+    actions: List[EventRepairAction] = []
+    next_line = max((r.line_number for r in parsed), default=0) + 1
+
+    for (subject, behavior), series in sorted(by_series.items()):
+        series.sort(
+            key=lambda r: (
+                float(r.recording_time or 0.0),
+                0 if r.event_kind == "end" else 1,
+                r.line_number,
+            )
+        )
+        active_start: Optional[ParsedEventRow] = None
+
+        for row in series:
+            ts = float(row.recording_time or 0.0)
+            if row.event_kind == "end":
+                if active_start is None:
+                    if drop_orphan_ends:
+                        actions.append(
+                            EventRepairAction(
+                                action="orphan_end_dropped",
+                                subject=subject,
+                                behavior=behavior,
+                                timestamp=ts,
+                                message=(
+                                    f"Dropped orphan stop for '{subject}' / '{behavior}' at {ts:.3f}s."
+                                ),
+                            )
+                        )
+                        continue
+                    repaired.append(row)
+                else:
+                    repaired.append(row)
+                    active_start = None
+            else:  # "start"
+                if active_start is not None:
+                    if close_duplicate_starts:
+                        close_ts = max(float(active_start.recording_time or 0.0), ts)
+                        repaired.append(
+                            ParsedEventRow(
+                                line_number=next_line,
+                                recording_time=close_ts,
+                                raw_recording_time=f"{close_ts:.6f}",
+                                trial_time=close_ts,
+                                subject=subject,
+                                has_explicit_subject=active_start.has_explicit_subject,
+                                behavior=behavior,
+                                raw_event="state stop",
+                                event_kind="end",
+                                modifiers=active_start.modifiers,
+                                comment="auto-closed before duplicate start",
+                            )
+                        )
+                        next_line += 1
+                        actions.append(
+                            EventRepairAction(
+                                action="duplicate_start_closed",
+                                subject=subject,
+                                behavior=behavior,
+                                timestamp=close_ts,
+                                message=(
+                                    f"Closed active '{subject}' / '{behavior}' bout at {close_ts:.3f}s "
+                                    "before duplicate start."
+                                ),
+                            )
+                        )
+                        repaired.append(row)
+                        active_start = row
+                    else:
+                        repaired.append(row)
+                else:
+                    repaired.append(row)
+                    active_start = row
+
+        if active_start is not None:
+            start_ts = float(active_start.recording_time or 0.0)
+            target_close = (
+                float(close_unclosed_at)
+                if close_unclosed_at is not None
+                else max_session_ts
+            )
+            close_ts = max(start_ts, target_close)
+            repaired.append(
+                ParsedEventRow(
+                    line_number=next_line,
+                    recording_time=close_ts,
+                    raw_recording_time=f"{close_ts:.6f}",
+                    trial_time=close_ts,
+                    subject=subject,
+                    has_explicit_subject=active_start.has_explicit_subject,
+                    behavior=behavior,
+                    raw_event="state stop",
+                    event_kind="end",
+                    modifiers=active_start.modifiers,
+                    comment="auto-closed unpaired state",
+                )
+            )
+            next_line += 1
+            actions.append(
+                EventRepairAction(
+                    action="unclosed_start_closed",
+                    subject=subject,
+                    behavior=behavior,
+                    timestamp=close_ts,
+                    message=(
+                        f"Closed unclosed '{subject}' / '{behavior}' start ({start_ts:.3f}s) "
+                        f"at {close_ts:.3f}s."
+                    ),
+                )
+            )
+
+    order_rank = {"end": 0, "point": 1, "start": 2}
+    repaired.sort(
+        key=lambda r: (
+            0 if r.recording_time is not None else 1,
+            float(r.recording_time or 0.0),
+            order_rank.get(r.event_kind or "point", 1),
+            r.line_number,
+        )
+    )
+    return EventRepairResult(
+        events=tuple(repaired),
+        actions=tuple(actions),
+        modified_count=len(actions),
+    )
+
+
+def shift_event_timestamps(
+    rows: Iterable[ParsedEventRow | Mapping[str, object]],
+    delta_seconds: float,
+    *,
+    clamp_zero: bool = True,
+    subject: Optional[str] = None,
+    behavior: Optional[str] = None,
+    default_subject: str = DEFAULT_SUBJECT_LABEL,
+) -> EventRepairResult:
+    """BORIS-style time-shift operation adding ``delta_seconds`` to matching events."""
+    import math
+
+    delta = float(delta_seconds)
+    if not math.isfinite(delta):
+        raise ValueError("delta_seconds must be finite.")
+    parsed = _ensure_parsed_rows(rows, default_subject=default_subject)
+    subj_filter = str(subject).strip() if subject and str(subject).strip() else None
+    beh_filter = str(behavior).strip() if behavior and str(behavior).strip() else None
+
+    shifted: List[ParsedEventRow] = []
+    changed = 0
+    for row in parsed:
+        if row.recording_time is None:
+            shifted.append(row)
+            continue
+        if subj_filter is not None and row.subject != subj_filter:
+            shifted.append(row)
+            continue
+        if beh_filter is not None and row.behavior != beh_filter:
+            shifted.append(row)
+            continue
+        new_rec = float(row.recording_time) + delta
+        if clamp_zero and new_rec < 0.0:
+            new_rec = 0.0
+        new_trial = (
+            (
+                max(0.0, float(row.trial_time) + delta)
+                if clamp_zero
+                else float(row.trial_time) + delta
+            )
+            if row.trial_time is not None
+            else new_rec
+        )
+        shifted.append(
+            ParsedEventRow(
+                line_number=row.line_number,
+                recording_time=new_rec,
+                raw_recording_time=f"{new_rec:.6f}",
+                trial_time=new_trial,
+                subject=row.subject,
+                has_explicit_subject=row.has_explicit_subject,
+                behavior=row.behavior,
+                raw_event=row.raw_event,
+                event_kind=row.event_kind,
+                modifiers=row.modifiers,
+                comment=row.comment,
+            )
+        )
+        changed += 1
+
+    actions: Tuple[EventRepairAction, ...] = ()
+    if changed > 0:
+        actions = (
+            EventRepairAction(
+                action="timestamps_shifted",
+                subject=subj_filter,
+                behavior=beh_filter,
+                message=f"Shifted {changed} event(s) by {delta:+.3f}s.",
+            ),
+        )
+    return EventRepairResult(
+        events=tuple(shifted),
+        actions=actions,
+        modified_count=changed,
+    )
+
+
+def find_replace_events(
+    rows: Iterable[ParsedEventRow | Mapping[str, object]],
+    *,
+    field: str,
+    find_value: str,
+    replace_value: str,
+    case_sensitive: bool = True,
+    exact_match: bool = True,
+    default_subject: str = DEFAULT_SUBJECT_LABEL,
+) -> EventRepairResult:
+    """BORIS-style Find & Replace across behavior, subject, modifier, or comment fields."""
+    norm_field = str(field or "").strip().lower()
+    if norm_field not in {"behavior", "subject", "modifier", "comment"}:
+        raise ValueError(
+            "field must be one of 'behavior', 'subject', 'modifier', or 'comment'."
+        )
+    needle = str(find_value or "")
+    if not needle:
+        raise ValueError("find_value must be non-empty.")
+    repl = str(replace_value or "")
+    parsed = _ensure_parsed_rows(rows, default_subject=default_subject)
+
+    def _replace_str(src: str) -> Tuple[str, bool]:
+        if exact_match:
+            matched = (
+                (src == needle) if case_sensitive else (src.lower() == needle.lower())
+            )
+            return (repl, True) if matched else (src, False)
+        if case_sensitive:
+            if needle in src:
+                return src.replace(needle, repl), True
+            return src, False
+        import re as _re
+
+        new_val, count = _re.subn(
+            _re.escape(needle), lambda _m: repl, src, flags=_re.IGNORECASE
+        )
+        return new_val, count > 0
+
+    updated: List[ParsedEventRow] = []
+    changed = 0
+    for row in parsed:
+        new_subj = row.subject
+        new_has_subj = row.has_explicit_subject
+        new_beh = row.behavior
+        new_mods = row.modifiers
+        new_comment = row.comment
+        row_changed = False
+
+        if norm_field == "behavior":
+            cand, did = _replace_str(row.behavior)
+            if did and cand.strip():
+                new_beh = cand.strip()
+                row_changed = True
+        elif norm_field == "subject":
+            cand, did = _replace_str(row.subject)
+            if did and cand.strip():
+                new_subj = cand.strip()
+                new_has_subj = True
+                row_changed = True
+        elif norm_field == "comment":
+            cand, did = _replace_str(row.comment)
+            if did:
+                new_comment = cand
+                row_changed = True
+        elif norm_field == "modifier":
+            out_mods: List[str] = []
+            for m in row.modifiers:
+                cand, did = _replace_str(m)
+                if did:
+                    row_changed = True
+                    if cand.strip() and cand.strip() not in out_mods:
+                        out_mods.append(cand.strip())
+                elif m not in out_mods:
+                    out_mods.append(m)
+            new_mods = tuple(out_mods)
+
+        if row_changed:
+            changed += 1
+            updated.append(
+                ParsedEventRow(
+                    line_number=row.line_number,
+                    recording_time=row.recording_time,
+                    raw_recording_time=row.raw_recording_time,
+                    trial_time=row.trial_time,
+                    subject=new_subj,
+                    has_explicit_subject=new_has_subj,
+                    behavior=new_beh,
+                    raw_event=row.raw_event,
+                    event_kind=row.event_kind,
+                    modifiers=new_mods,
+                    comment=new_comment,
+                )
+            )
+        else:
+            updated.append(row)
+
+    actions: Tuple[EventRepairAction, ...] = ()
+    if changed > 0:
+        actions = (
+            EventRepairAction(
+                action="find_replace",
+                message=(
+                    f"Replaced {norm_field} '{needle}' -> '{repl}' across {changed} event(s)."
+                ),
+            ),
+        )
+    return EventRepairResult(
+        events=tuple(updated),
+        actions=actions,
+        modified_count=changed,
+    )

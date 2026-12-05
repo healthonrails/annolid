@@ -33,6 +33,7 @@ __all__ = [
     "TimeBudgetRow",
     "BinnedTimeBudgetRow",
     "BehaviorCooccurrenceRow",
+    "BehaviorLatencyRow",
     "BoutDefinition",
     "BoutSummaryRow",
     "aggression_bout_definition",
@@ -41,13 +42,16 @@ __all__ = [
     "compute_time_budget",
     "compute_binned_time_budget",
     "compute_behavior_cooccurrence",
+    "compute_behavior_latency",
     "compute_bout_summary",
     "format_time_budget_table",
     "format_binned_time_budget_table",
     "format_cooccurrence_table",
+    "format_latency_table",
     "format_bout_summary_table",
     "write_time_budget_csv",
     "write_cooccurrence_csv",
+    "write_latency_csv",
     "write_bout_summary_csv",
     "TimeBudgetComputationError",
 ]
@@ -74,7 +78,7 @@ class BehaviorInterval:
 
 @dataclass(frozen=True)
 class TimeBudgetRow:
-    """Aggregate metrics for a subject/behavior pair (BORIS-compatible)."""
+    """Aggregate metrics for a subject/behavior[/modifiers] group (BORIS-compatible)."""
 
     subject: str
     behavior: str
@@ -90,6 +94,7 @@ class TimeBudgetRow:
     latency_to_first: float = 0.0
     inter_event_interval_mean: Optional[float] = None
     inter_event_interval_std: Optional[float] = None
+    modifiers: Tuple[str, ...] = ()
 
 
 class TimeBudgetComputationError(Exception):
@@ -106,6 +111,46 @@ class BinnedTimeBudgetRow:
     bin_end: float
     duration: float
     occurrences: int = 0
+    modifiers: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BehaviorLatencyRow:
+    """Cue-to-target latency statistics inspired by BORIS's Latency analysis."""
+
+    subject: str
+    reference_behavior: str
+    target_behavior: str
+    reference_count: int
+    paired_count: int
+    censored_count: int
+    first_latency: Optional[float] = None
+    mean_latency: Optional[float] = None
+    std_latency: Optional[float] = None
+    median_latency: Optional[float] = None
+    min_latency: Optional[float] = None
+    max_latency: Optional[float] = None
+    latencies: Tuple[float, ...] = ()
+
+    def to_dict(self) -> Dict[str, object]:
+        def _r(val: Optional[float]) -> Optional[float]:
+            return round(float(val), 6) if val is not None else None
+
+        return {
+            "subject": self.subject,
+            "reference_behavior": self.reference_behavior,
+            "target_behavior": self.target_behavior,
+            "reference_count": int(self.reference_count),
+            "paired_count": int(self.paired_count),
+            "censored_count": int(self.censored_count),
+            "first_latency_s": _r(self.first_latency),
+            "mean_latency_s": _r(self.mean_latency),
+            "std_latency_s": _r(self.std_latency),
+            "median_latency_s": _r(self.median_latency),
+            "min_latency_s": _r(self.min_latency),
+            "max_latency_s": _r(self.max_latency),
+            "latencies_s": [round(float(x), 6) for x in self.latencies],
+        }
 
 
 @dataclass(frozen=True)
@@ -525,8 +570,9 @@ def summarize_intervals(
     end_time: Optional[float] = None,
     exclude_behaviors: Optional[Sequence[str]] = None,
     omit_excluded_rows: bool = False,
+    include_modifiers: bool = False,
 ) -> List[TimeBudgetRow]:
-    """Aggregate BORIS-compatible time-budget statistics per subject/behavior.
+    """Aggregate BORIS-compatible time-budget statistics per subject/behavior[/modifiers].
 
     Args:
         intervals: Balanced behavior intervals (state spans and zero-duration points).
@@ -537,6 +583,8 @@ def summarize_intervals(
             per-subject union duration is subtracted from the observation denominator
             when computing ``percent_of_session`` and ``rate_per_min`` (BORIS parity).
         omit_excluded_rows: When True, omit ``exclude_behaviors`` from returned rows.
+        include_modifiers: When True, stratify rows by ``(subject, behavior, modifiers)``
+            just like BORIS's "Include modifiers" time-budget option.
     """
     raw_list = list(intervals)
     if not raw_list:
@@ -548,9 +596,12 @@ def summarize_intervals(
     if not interval_list:
         return []
 
-    grouped: Dict[Tuple[str, str], List[BehaviorInterval]] = defaultdict(list)
+    grouped: Dict[Tuple[str, str, Tuple[str, ...]], List[BehaviorInterval]] = (
+        defaultdict(list)
+    )
     for interval in interval_list:
-        grouped[(interval.subject, interval.behavior)].append(interval)
+        mod_key: Tuple[str, ...] = interval.modifiers if include_modifiers else ()
+        grouped[(interval.subject, interval.behavior, mod_key)].append(interval)
 
     win_start = (
         float(start_time)
@@ -583,7 +634,7 @@ def summarize_intervals(
             )
 
     summary: List[TimeBudgetRow] = []
-    for (subject, behavior), items in sorted(grouped.items()):
+    for (subject, behavior, mod_key), items in sorted(grouped.items()):
         if omit_excluded_rows and behavior in excl_set:
             continue
         ordered_items = sorted(items, key=lambda x: (x.start, x.end))
@@ -647,6 +698,7 @@ def summarize_intervals(
                 latency_to_first=latency_first,
                 inter_event_interval_mean=iei_mean,
                 inter_event_interval_std=iei_std,
+                modifiers=mod_key,
             )
         )
 
@@ -661,6 +713,7 @@ def compute_time_budget(
     end_time: Optional[float] = None,
     exclude_behaviors: Optional[Sequence[str]] = None,
     omit_excluded_rows: bool = False,
+    include_modifiers: bool = False,
 ) -> Tuple[List[TimeBudgetRow], List[str]]:
     """Compute aggregated time-budget metrics from raw event rows or a CSV/TSV path."""
     intervals, warnings = extract_behavior_intervals(rows)
@@ -671,6 +724,7 @@ def compute_time_budget(
         end_time=end_time,
         exclude_behaviors=exclude_behaviors,
         omit_excluded_rows=omit_excluded_rows,
+        include_modifiers=include_modifiers,
     )
     return summary, warnings
 
@@ -712,6 +766,7 @@ def compute_binned_time_budget(
     *,
     start_time: Optional[float] = None,
     end_time: Optional[float] = None,
+    include_modifiers: bool = False,
 ) -> List[BinnedTimeBudgetRow]:
     """Compute per-bin durations and occurrence counts for state AND point behaviors."""
 
@@ -742,14 +797,23 @@ def compute_binned_time_budget(
         session_end = session_start + bin_size
 
     n_bins = max(1, int(math.ceil((session_end - session_start - epsilon) / bin_size)))
-    bin_totals: Dict[Tuple[str, str, float, float], float] = defaultdict(float)
-    bin_counts: Dict[Tuple[str, str, float, float], int] = defaultdict(int)
+    bin_totals: Dict[Tuple[str, str, Tuple[str, ...], float, float], float] = (
+        defaultdict(float)
+    )
+    bin_counts: Dict[Tuple[str, str, Tuple[str, ...], float, float], int] = defaultdict(
+        int
+    )
 
-    grouped_for_bins: Dict[Tuple[str, str], List[BehaviorInterval]] = defaultdict(list)
+    grouped_for_bins: Dict[Tuple[str, str, Tuple[str, ...]], List[BehaviorInterval]] = (
+        defaultdict(list)
+    )
     for interval in interval_list:
-        grouped_for_bins[(interval.subject, interval.behavior)].append(interval)
+        mod_key: Tuple[str, ...] = interval.modifiers if include_modifiers else ()
+        grouped_for_bins[(interval.subject, interval.behavior, mod_key)].append(
+            interval
+        )
 
-    for (subject, behavior), items in grouped_for_bins.items():
+    for (subject, behavior, mod_key), items in grouped_for_bins.items():
         # 1) Union durations from positive-width state intervals
         for span_start, span_end in _merge_overlapping_intervals(items):
             start_idx = min(
@@ -770,7 +834,7 @@ def compute_binned_time_budget(
                 overlap_end = min(span_end, bin_end)
                 duration = overlap_end - overlap_start
                 if duration > epsilon:
-                    key = (subject, behavior, bin_start, bin_end)
+                    key = (subject, behavior, mod_key, bin_start, bin_end)
                     bin_totals[key] += duration
 
         # 2) Occurrence counts (both state bouts overlapping a bin and point events in a bin)
@@ -782,7 +846,7 @@ def compute_binned_time_budget(
                 )
                 bin_start = session_start + idx * bin_size
                 bin_end = min(bin_start + bin_size, session_end)
-                key = (subject, behavior, bin_start, bin_end)
+                key = (subject, behavior, mod_key, bin_start, bin_end)
                 bin_counts[key] += 1
             else:
                 start_idx = min(
@@ -802,7 +866,7 @@ def compute_binned_time_budget(
                     bin_start = session_start + idx * bin_size
                     bin_end = min(bin_start + bin_size, session_end)
                     if min(item.end, bin_end) - max(item.start, bin_start) > epsilon:
-                        key = (subject, behavior, bin_start, bin_end)
+                        key = (subject, behavior, mod_key, bin_start, bin_end)
                         bin_counts[key] += 1
 
     all_keys = set(bin_totals.keys()) | set(bin_counts.keys())
@@ -812,14 +876,20 @@ def compute_binned_time_budget(
             behavior=behavior,
             bin_start=bin_start,
             bin_end=bin_end,
-            duration=bin_totals.get((subject, behavior, bin_start, bin_end), 0.0),
-            occurrences=bin_counts.get((subject, behavior, bin_start, bin_end), 0),
+            duration=bin_totals.get(
+                (subject, behavior, mod_key, bin_start, bin_end), 0.0
+            ),
+            occurrences=bin_counts.get(
+                (subject, behavior, mod_key, bin_start, bin_end), 0
+            ),
+            modifiers=mod_key,
         )
-        for (subject, behavior, bin_start, bin_end) in all_keys
-        if bin_totals.get((subject, behavior, bin_start, bin_end), 0.0) > epsilon
-        or bin_counts.get((subject, behavior, bin_start, bin_end), 0) > 0
+        for (subject, behavior, mod_key, bin_start, bin_end) in all_keys
+        if bin_totals.get((subject, behavior, mod_key, bin_start, bin_end), 0.0)
+        > epsilon
+        or bin_counts.get((subject, behavior, mod_key, bin_start, bin_end), 0) > 0
     ]
-    rows.sort(key=lambda r: (r.subject, r.behavior, r.bin_start))
+    rows.sort(key=lambda r: (r.subject, r.behavior, r.modifiers, r.bin_start))
     return rows
 
 
@@ -891,6 +961,142 @@ def compute_behavior_cooccurrence(
             )
     rows.sort(key=lambda r: (-r.overlap_duration, r.subject_a, r.behavior_a))
     return rows
+
+
+def compute_behavior_latency(
+    intervals: Iterable[BehaviorInterval],
+    reference_behaviors: str | Sequence[str],
+    target_behaviors: Optional[Sequence[str]] = None,
+    *,
+    reference_edge: str = "start",
+    max_latency_s: Optional[float] = None,
+    within_subject: bool = True,
+    first_reference_only: bool = False,
+) -> List[BehaviorLatencyRow]:
+    """Compute BORIS-style cue-to-target latencies from reference markers to target behaviors.
+
+    For each reference behavior event (e.g., ``tone_cue``, ``intruder_entry``),
+    measures the elapsed time to the next onset of each target behavior.
+    Reference events without a qualifying subsequent target are counted as censored.
+    """
+    edge = str(reference_edge or "start").strip().lower()
+    if edge not in {"start", "end"}:
+        raise ValueError("reference_edge must be 'start' or 'end'.")
+    if max_latency_s is not None and (
+        not math.isfinite(float(max_latency_s)) or float(max_latency_s) < 0.0
+    ):
+        raise ValueError("max_latency_s must be a non-negative finite number.")
+
+    if isinstance(reference_behaviors, str):
+        ref_list = [x.strip() for x in reference_behaviors.split(",") if x.strip()]
+    else:
+        ref_list = [str(x).strip() for x in reference_behaviors if str(x).strip()]
+    ref_set = set(ref_list)
+    if not ref_set:
+        return []
+
+    iv_list = list(intervals)
+    if not iv_list:
+        return []
+
+    if target_behaviors is not None:
+        tgt_list = [str(x).strip() for x in target_behaviors if str(x).strip()]
+        tgt_set = set(tgt_list)
+    else:
+        tgt_set = {iv.behavior for iv in iv_list if iv.behavior not in ref_set}
+    if not tgt_set:
+        return []
+
+    eps = 1e-9
+    subjects_all = sorted({iv.subject for iv in iv_list})
+
+    # Index target onset timestamps by (subject, behavior)
+    targets_by_sb: Dict[Tuple[str, str], List[Tuple[float, BehaviorInterval]]] = (
+        defaultdict(list)
+    )
+    refs_by_sb: Dict[Tuple[str, str], List[Tuple[float, BehaviorInterval]]] = (
+        defaultdict(list)
+    )
+    global_refs_by_b: Dict[str, List[Tuple[float, BehaviorInterval]]] = defaultdict(
+        list
+    )
+
+    for iv in iv_list:
+        if iv.behavior in tgt_set:
+            targets_by_sb[(iv.subject, iv.behavior)].append((float(iv.start), iv))
+        if iv.behavior in ref_set:
+            ref_t = float(iv.start) if edge == "start" else float(iv.end)
+            refs_by_sb[(iv.subject, iv.behavior)].append((ref_t, iv))
+            global_refs_by_b[iv.behavior].append((ref_t, iv))
+
+    for lst in targets_by_sb.values():
+        lst.sort(key=lambda p: (p[0], p[1].end))
+    for lst in refs_by_sb.values():
+        lst.sort(key=lambda p: (p[0], p[1].end))
+    for lst in global_refs_by_b.values():
+        lst.sort(key=lambda p: (p[0], p[1].end))
+
+    results: List[BehaviorLatencyRow] = []
+    for subj in subjects_all:
+        for ref_beh in sorted(ref_set):
+            ref_events = (
+                refs_by_sb.get((subj, ref_beh), [])
+                if within_subject
+                else global_refs_by_b.get(ref_beh, [])
+            )
+            if not ref_events:
+                continue
+            if first_reference_only:
+                ref_events = ref_events[:1]
+            for tgt_beh in sorted(tgt_set):
+                tgt_events = targets_by_sb.get((subj, tgt_beh), [])
+                latencies: List[float] = []
+                censored = 0
+                for ref_t, ref_iv in ref_events:
+                    matched_lat: Optional[float] = None
+                    for tgt_t, tgt_iv in tgt_events:
+                        if tgt_iv is ref_iv:
+                            continue
+                        if tgt_t < ref_t - eps:
+                            continue
+                        if ref_beh == tgt_beh and abs(tgt_t - ref_t) <= eps:
+                            continue
+                        diff = max(0.0, tgt_t - ref_t)
+                        if (
+                            max_latency_s is not None
+                            and diff > float(max_latency_s) + eps
+                        ):
+                            break
+                        matched_lat = diff
+                        break
+                    if matched_lat is not None:
+                        latencies.append(matched_lat)
+                    else:
+                        censored += 1
+
+                results.append(
+                    BehaviorLatencyRow(
+                        subject=subj,
+                        reference_behavior=ref_beh,
+                        target_behavior=tgt_beh,
+                        reference_count=len(ref_events),
+                        paired_count=len(latencies),
+                        censored_count=censored,
+                        first_latency=latencies[0] if latencies else None,
+                        mean_latency=float(mean(latencies)) if latencies else None,
+                        std_latency=(
+                            float(stdev(latencies))
+                            if len(latencies) >= 2
+                            else (0.0 if len(latencies) == 1 else None)
+                        ),
+                        median_latency=float(median(latencies)) if latencies else None,
+                        min_latency=min(latencies) if latencies else None,
+                        max_latency=max(latencies) if latencies else None,
+                        latencies=tuple(latencies),
+                    )
+                )
+
+    return results
 
 
 def compute_bout_summary(
@@ -989,6 +1195,7 @@ def format_time_budget_table(
         return "No completed behavior intervals were found."
 
     include_category = schema is not None
+    include_mods = any(bool(row.modifiers) for row in rows)
     headers = [
         "Subject",
         "Behavior",
@@ -1004,6 +1211,8 @@ def format_time_budget_table(
         "Latency (s)",
         "Mean IEI (s)",
     ]
+    if include_mods:
+        headers.insert(2, "Modifiers")
     if include_category:
         headers.insert(2, "Category")
 
@@ -1031,6 +1240,9 @@ def format_time_budget_table(
         for row in rows
     ]
 
+    if include_mods:
+        for row, formatted in zip(rows, str_rows):
+            formatted.insert(2, "|".join(row.modifiers) if row.modifiers else "—")
     if include_category:
         for row, formatted in zip(rows, str_rows):
             behavior = behavior_map.get(row.behavior)
@@ -1222,6 +1434,107 @@ def format_category_summary(rows: Sequence[Tuple[str, float, int]]) -> str:
     return "\n".join(lines)
 
 
+def format_latency_table(rows: Sequence[BehaviorLatencyRow]) -> str:
+    if not rows:
+        return "No cue-to-target latencies matched the requested reference behaviors."
+    headers = [
+        "Subject",
+        "Reference",
+        "Target",
+        "Cues",
+        "Paired",
+        "Censored",
+        "First (s)",
+        "Mean (s)",
+        "SD (s)",
+        "Median (s)",
+        "Min (s)",
+        "Max (s)",
+    ]
+
+    def _f(val: Optional[float]) -> str:
+        return f"{val:.3f}" if val is not None else "—"
+
+    str_rows = [
+        [
+            r.subject,
+            r.reference_behavior,
+            r.target_behavior,
+            str(r.reference_count),
+            str(r.paired_count),
+            str(r.censored_count),
+            _f(r.first_latency),
+            _f(r.mean_latency),
+            _f(r.std_latency),
+            _f(r.median_latency),
+            _f(r.min_latency),
+            _f(r.max_latency),
+        ]
+        for r in rows
+    ]
+    col_widths = [len(h) for h in headers]
+    for r in str_rows:
+        for idx, val in enumerate(r):
+            col_widths[idx] = max(col_widths[idx], len(val))
+
+    def fmt_row(values: Sequence[str]) -> str:
+        return "  ".join(
+            value.ljust(col_widths[idx]) for idx, value in enumerate(values)
+        )
+
+    lines = [fmt_row(headers), fmt_row(["-" * len(h) for h in headers])]
+    lines.extend(fmt_row(r) for r in str_rows)
+    return "\n".join(lines)
+
+
+def write_latency_csv(
+    rows: Sequence[BehaviorLatencyRow],
+    path: Path | str,
+) -> Path:
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(
+        [
+            "Subject",
+            "ReferenceBehavior",
+            "TargetBehavior",
+            "ReferenceCount",
+            "PairedCount",
+            "CensoredCount",
+            "FirstLatencySeconds",
+            "MeanLatencySeconds",
+            "StdLatencySeconds",
+            "MedianLatencySeconds",
+            "MinLatencySeconds",
+            "MaxLatencySeconds",
+        ]
+    )
+
+    def _f(val: Optional[float]) -> str:
+        return f"{val:.6f}" if val is not None else ""
+
+    for r in rows:
+        writer.writerow(
+            [
+                r.subject,
+                r.reference_behavior,
+                r.target_behavior,
+                int(r.reference_count),
+                int(r.paired_count),
+                int(r.censored_count),
+                _f(r.first_latency),
+                _f(r.mean_latency),
+                _f(r.std_latency),
+                _f(r.median_latency),
+                _f(r.min_latency),
+                _f(r.max_latency),
+            ]
+        )
+    dst = Path(path)
+    atomic_write_text(dst, buffer.getvalue(), encoding="utf-8")
+    return dst
+
+
 def write_time_budget_csv(
     rows: Sequence[TimeBudgetRow], path: Path, schema: Optional[ProjectSchema] = None
 ) -> None:
@@ -1244,8 +1557,11 @@ def write_time_budget_csv(
         "StdIEISeconds",
     ]
     include_category = schema is not None
+    include_mods = any(bool(row.modifiers) for row in rows)
     behavior_map = schema.behavior_map() if schema else {}
     category_map = schema.category_map() if schema else {}
+    if include_mods:
+        headers.insert(2, "Modifiers")
     if include_category:
         headers.insert(2, "Category")
     writer.writerow(headers)
@@ -1270,6 +1586,8 @@ def write_time_budget_csv(
             if row.inter_event_interval_std is not None
             else "",
         ]
+        if include_mods:
+            item.insert(2, "|".join(row.modifiers) if row.modifiers else "")
         if include_category:
             behavior = behavior_map.get(row.behavior)
             category_name = None

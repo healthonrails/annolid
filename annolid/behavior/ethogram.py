@@ -11,7 +11,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple
 
 from annolid.behavior.project_schema import ProjectSchema
-from annolid.behavior.time_budget import BehaviorInterval, extract_behavior_intervals
+from annolid.behavior.time_budget import (
+    BehaviorInterval,
+    TimeBudgetRow,
+    extract_behavior_intervals,
+)
 from annolid.utils.atomic_io import atomic_write_text
 
 if TYPE_CHECKING:
@@ -21,6 +25,8 @@ __all__ = [
     "create_ethogram",
     "render_ethogram_svg",
     "write_ethogram_svg",
+    "render_time_budget_svg",
+    "write_time_budget_svg",
 ]
 
 _DEFAULT_SVG_COLORS = (
@@ -319,4 +325,136 @@ def write_ethogram_svg(
 ) -> Path:
     dst = Path(output_path)
     atomic_write_text(dst, render_ethogram_svg(intervals, **kwargs), encoding="utf-8")
+    return dst
+
+
+def render_time_budget_svg(
+    rows: Iterable[TimeBudgetRow],
+    *,
+    schema: Optional[ProjectSchema] = None,
+    behavior_colors: Optional[Dict[str, str]] = None,
+    title: str = "Behavior Time Budget (Duration & Occurrences)",
+    width: int = 920,
+) -> str:
+    """Render a BORIS-style dual-panel Time Budget bar chart SVG (duration/% + occurrences)."""
+    row_list = list(rows)
+    if not row_list:
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} 140" width="{width}" height="140">'
+            f'<rect width="{width}" height="140" fill="#ffffff"/>'
+            f'<text x="{width / 2:.1f}" y="75" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#64748b">No time-budget rows to plot.</text>'
+            "</svg>"
+        )
+
+    ordered = sorted(
+        row_list,
+        key=lambda r: (
+            r.subject,
+            -float(r.total_duration),
+            -int(r.occurrences),
+            r.behavior,
+            getattr(r, "modifiers", ()),
+        ),
+    )
+    color_map = _resolve_behavior_color_map(
+        (r.behavior for r in ordered),
+        schema=schema,
+        behavior_colors=behavior_colors,
+    )
+
+    max_dur = max((float(r.total_duration) for r in ordered), default=0.0)
+    max_dur = max(max_dur, 1e-6)
+    max_occ = max((int(r.occurrences) for r in ordered), default=0)
+    max_occ = max(max_occ, 1)
+
+    left_pad = 215
+    right_pad = 24
+    panel_gap = 42
+    top_pad = 58
+    bottom_pad = 28
+    row_h = 26
+    value_pad = 92
+
+    avail_w = max(320, width - left_pad - right_pad - panel_gap)
+    panel_w = avail_w / 2.0
+    bar_max_w = max(60.0, panel_w - value_pad)
+    dur_x0 = float(left_pad)
+    occ_x0 = float(left_pad) + panel_w + float(panel_gap)
+    height = top_pad + len(ordered) * row_h + bottom_pad
+
+    svg: List[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">',
+        f'<rect width="{width}" height="{height}" fill="#ffffff"/>',
+        f'<text x="{width / 2.0:.1f}" y="24" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#0f172a">{_xml_escape(title)}</text>',
+        f'<text x="{dur_x0:.1f}" y="46" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Total Duration (s) &amp; % Session</text>',
+        f'<text x="{occ_x0:.1f}" y="46" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Occurrences &amp; Rate (/min)</text>',
+        f'<line x1="{dur_x0:.1f}" y1="{top_pad - 4}" x2="{dur_x0:.1f}" y2="{top_pad + len(ordered) * row_h}" stroke="#94a3b8" stroke-width="1"/>',
+        f'<line x1="{occ_x0:.1f}" y1="{top_pad - 4}" x2="{occ_x0:.1f}" y2="{top_pad + len(ordered) * row_h}" stroke="#94a3b8" stroke-width="1"/>',
+    ]
+
+    for idx, row in enumerate(ordered):
+        ry = top_pad + idx * row_h
+        cy = ry + row_h / 2.0
+        bg = "#f8fafc" if idx % 2 == 0 else "#ffffff"
+        svg.append(
+            f'<rect x="8" y="{ry}" width="{width - 16}" height="{row_h}" fill="{bg}" stroke="#f1f5f9" stroke-width="0.6"/>'
+        )
+        mods = getattr(row, "modifiers", ())
+        beh_disp = f"{row.behavior} ({'|'.join(mods)})" if mods else row.behavior
+        full_lbl = f"{row.subject} · {beh_disp}"
+        short_lbl = full_lbl if len(full_lbl) <= 30 else full_lbl[:28] + "…"
+        svg.append(
+            f'<text x="{left_pad - 10}" y="{cy + 4:.1f}" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10.8" fill="#1e293b">'
+            f"{_xml_escape(short_lbl)}"
+            f"<title>{_xml_escape(full_lbl)} — {row.occurrences} occ, {row.total_duration:.2f}s ({row.percent_of_session:.1f}%), mean {row.mean_duration:.2f}s</title></text>"
+        )
+
+        col = color_map.get(row.behavior, "#2563eb")
+        bar_h = row_h * 0.58
+        by = cy - bar_h / 2.0
+
+        dur_w = (
+            max(2.0, (float(row.total_duration) / max_dur) * bar_max_w)
+            if float(row.total_duration) > 0.0
+            else 0.0
+        )
+        if dur_w > 0.0:
+            svg.append(
+                f'<rect x="{dur_x0:.1f}" y="{by:.1f}" width="{dur_w:.1f}" height="{bar_h:.1f}" rx="2.5" fill="{col}" fill-opacity="0.88">'
+                f"<title>{_xml_escape(full_lbl)}: {row.total_duration:.3f}s ({row.percent_of_session:.2f}%)</title></rect>"
+            )
+        dur_txt = (
+            f"{float(row.total_duration):.1f}s ({float(row.percent_of_session):.1f}%)"
+        )
+        svg.append(
+            f'<text x="{dur_x0 + dur_w + 6:.1f}" y="{cy + 3.8:.1f}" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#334155">{_xml_escape(dur_txt)}</text>'
+        )
+
+        occ_w = (
+            max(2.0, (int(row.occurrences) / float(max_occ)) * bar_max_w)
+            if int(row.occurrences) > 0
+            else 0.0
+        )
+        if occ_w > 0.0:
+            svg.append(
+                f'<rect x="{occ_x0:.1f}" y="{by:.1f}" width="{occ_w:.1f}" height="{bar_h:.1f}" rx="2.5" fill="{col}" fill-opacity="0.58" stroke="{col}" stroke-width="0.9">'
+                f"<title>{_xml_escape(full_lbl)}: {row.occurrences} occurrence(s), {row.rate_per_min:.2f}/min</title></rect>"
+            )
+        occ_txt = f"{int(row.occurrences)} ({float(row.rate_per_min):.1f}/m)"
+        svg.append(
+            f'<text x="{occ_x0 + occ_w + 6:.1f}" y="{cy + 3.8:.1f}" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#334155">{_xml_escape(occ_txt)}</text>'
+        )
+
+    svg.append("</svg>")
+    return "\n".join(svg)
+
+
+def write_time_budget_svg(
+    rows: Iterable[TimeBudgetRow],
+    output_path: Path | str,
+    **kwargs,
+) -> Path:
+    """Atomically write a BORIS-style Time Budget bar chart SVG."""
+    dst = Path(output_path)
+    atomic_write_text(dst, render_time_budget_svg(rows, **kwargs), encoding="utf-8")
     return dst

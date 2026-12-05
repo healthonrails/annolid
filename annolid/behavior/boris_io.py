@@ -23,6 +23,21 @@ from pathlib import Path
 import re
 from typing import Any, Deque, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from annolid.behavior.boris_exports import (
+    build_boris_binary_table,
+    build_synthetic_time_budget,
+    export_behavioral_sequences,
+    export_events_srt,
+    export_praat_textgrid,
+    export_sdis,
+    read_praat_textgrid,
+    write_behavioral_sequences,
+    write_boris_binary_table_csv,
+    write_events_srt,
+    write_praat_textgrid,
+    write_sdis,
+    write_synthetic_time_budget_csv,
+)
 from annolid.behavior.event_utils import (
     DEFAULT_SUBJECT_LABEL,
     ParsedEventRow,
@@ -54,7 +69,23 @@ __all__ = [
     "materialize_boris_project",
     "write_annolid_events_csv",
     "write_boris_tabular_csv",
+    "write_boris_observations_tabular_csv",
     "write_boris_aggregated_csv",
+    "write_boris_observations_aggregated_csv",
+    "load_boris_observation_from_csv",
+    "build_boris_binary_table",
+    "write_boris_binary_table_csv",
+    "export_behavioral_sequences",
+    "write_behavioral_sequences",
+    "export_praat_textgrid",
+    "write_praat_textgrid",
+    "read_praat_textgrid",
+    "export_events_srt",
+    "write_events_srt",
+    "export_sdis",
+    "write_sdis",
+    "build_synthetic_time_budget",
+    "write_synthetic_time_budget_csv",
 ]
 
 _MODIFIER_KEY_SUFFIX_RE = re.compile(r"^(.*?)\s*\(([A-Za-z0-9])\)\s*$")
@@ -1590,9 +1621,12 @@ def load_boris_observation_from_csv(
     observation_id: Optional[str] = None,
     media_file: Optional[str] = None,
 ) -> BorisObservation:
-    """Helper to wrap an Annolid or BORIS events CSV into a :class:`BorisObservation`."""
+    """Helper to wrap an Annolid, BORIS, or Praat TextGrid file into a :class:`BorisObservation`."""
     resolved = Path(csv_path)
-    rows = read_parsed_event_rows(resolved)
+    if resolved.suffix.lower() == ".textgrid":
+        rows = read_praat_textgrid(resolved)
+    else:
+        rows = read_parsed_event_rows(resolved)
     obs_id = observation_id or resolved.stem.removesuffix("_events").removesuffix(
         "_timestamps"
     )

@@ -376,7 +376,7 @@ def read_parsed_event_rows(
     *,
     default_subject: str = DEFAULT_SUBJECT_LABEL,
 ) -> List[ParsedEventRow]:
-    """Read an Annolid or BORIS behavior event CSV/TSV file into :class:`ParsedEventRow` records.
+    """Read an Annolid CSV, BORIS CSV/TSV, or Praat TextGrid into :class:`ParsedEventRow` records.
 
     Raises:
         FileNotFoundError: When ``path`` does not exist.
@@ -385,6 +385,11 @@ def read_parsed_event_rows(
     csv_path = Path(path)
     if not csv_path.exists():
         raise FileNotFoundError(f"Behavior events CSV not found: {csv_path}")
+
+    if csv_path.suffix.lower() == ".textgrid":
+        from annolid.behavior.boris_io import read_praat_textgrid
+
+        return read_praat_textgrid(csv_path, default_subject=default_subject)
 
     text = csv_path.read_text(encoding="utf-8-sig")
     if not text.strip():

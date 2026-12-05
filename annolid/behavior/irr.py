@@ -38,10 +38,12 @@ __all__ = [
     "IRRComputationError",
     "BehaviorIRRRow",
     "IRRDisagreementBout",
+    "SequenceAlignmentResult",
     "IRRReport",
     "compute_binary_cohens_kappa",
     "compute_fleiss_kappa",
     "compute_krippendorff_alpha_binary",
+    "compute_needleman_wunsch_similarity",
     "compute_onset_matching_f1",
     "compute_irr",
     "compute_irr_from_csvs",
@@ -134,6 +136,38 @@ class BehaviorIRRRow:
 
 
 @dataclass(frozen=True)
+class SequenceAlignmentResult:
+    """BORIS / Behatrix Needleman-Wunsch global sequence alignment between two raters."""
+
+    subject: str
+    rater_a: str
+    rater_b: str
+    similarity_pct: float
+    raw_score: float
+    matches: int
+    mismatches: int
+    gaps: int
+    aligned_length: int
+    aligned_a: Tuple[str, ...] = ()
+    aligned_b: Tuple[str, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "subject": self.subject,
+            "rater_a": self.rater_a,
+            "rater_b": self.rater_b,
+            "similarity_pct": round(float(self.similarity_pct), 4),
+            "raw_score": round(float(self.raw_score), 4),
+            "matches": int(self.matches),
+            "mismatches": int(self.mismatches),
+            "gaps": int(self.gaps),
+            "aligned_length": int(self.aligned_length),
+            "aligned_a": list(self.aligned_a),
+            "aligned_b": list(self.aligned_b),
+        }
+
+
+@dataclass(frozen=True)
 class IRRReport:
     """Complete Inter-Rater Reliability report across 2+ raters."""
 
@@ -153,6 +187,9 @@ class IRRReport:
     rater_qc_issue_counts: Dict[str, Dict[str, int]]
     macro_krippendorff_alpha: float = 1.0
     disagreements: Tuple[IRRDisagreementBout, ...] = ()
+    macro_sequence_similarity: float = 100.0
+    sequence_alignments: Tuple[SequenceAlignmentResult, ...] = ()
+    include_modifiers: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -164,18 +201,23 @@ class IRRReport:
             "window_end": round(float(self.window_end), 6),
             "total_bins": int(self.total_bins),
             "pool_subjects": bool(self.pool_subjects),
+            "include_modifiers": bool(self.include_modifiers),
             "macro_cohens_kappa": round(float(self.macro_cohens_kappa), 6),
             "macro_fleiss_kappa": round(float(self.macro_fleiss_kappa), 6),
             "macro_krippendorff_alpha": round(float(self.macro_krippendorff_alpha), 6),
             "macro_pabak": round(float(self.macro_pabak), 6),
             "macro_onset_f1": round(float(self.macro_onset_f1), 6),
             "multiclass_cohens_kappa": round(float(self.multiclass_cohens_kappa), 6),
+            "macro_sequence_similarity": round(
+                float(self.macro_sequence_similarity), 4
+            ),
             "rater_qc_issue_counts": {
                 name: dict(counts)
                 for name, counts in self.rater_qc_issue_counts.items()
             },
             "rows": [row.to_dict() for row in self.rows],
             "disagreements": [d.to_dict() for d in self.disagreements],
+            "sequence_alignments": [a.to_dict() for a in self.sequence_alignments],
         }
 
 
@@ -488,6 +530,161 @@ def compute_onset_matching_f1(
     return float(2 * matched) / float(len(sorted_a) + len(sorted_b))
 
 
+def compute_needleman_wunsch_similarity(
+    seq_a: Sequence[str],
+    seq_b: Sequence[str],
+    *,
+    match_score: float = 1.0,
+    mismatch_penalty: float = -1.0,
+    gap_penalty: float = -1.0,
+    gap_token: str = "-",
+    subject: str = "ALL",
+    rater_a: str = "rater_a",
+    rater_b: str = "rater_b",
+) -> SequenceAlignmentResult:
+    """Compute BORIS / Behatrix Needleman-Wunsch global sequence similarity (0–100%).
+
+    Aligns two chronological behavioral event sequences and returns exact percent
+    identity ``100 * matches / aligned_length``, raw alignment score, and aligned
+    token streams.
+    """
+    a = [str(tok) for tok in seq_a]
+    b = [str(tok) for tok in seq_b]
+    m, n = len(a), len(b)
+    if m == 0 and n == 0:
+        return SequenceAlignmentResult(
+            subject=subject,
+            rater_a=rater_a,
+            rater_b=rater_b,
+            similarity_pct=100.0,
+            raw_score=0.0,
+            matches=0,
+            mismatches=0,
+            gaps=0,
+            aligned_length=0,
+        )
+    if m == 0:
+        return SequenceAlignmentResult(
+            subject=subject,
+            rater_a=rater_a,
+            rater_b=rater_b,
+            similarity_pct=0.0,
+            raw_score=float(n) * float(gap_penalty),
+            matches=0,
+            mismatches=0,
+            gaps=n,
+            aligned_length=n,
+            aligned_a=(gap_token,) * n,
+            aligned_b=tuple(b),
+        )
+    if n == 0:
+        return SequenceAlignmentResult(
+            subject=subject,
+            rater_a=rater_a,
+            rater_b=rater_b,
+            similarity_pct=0.0,
+            raw_score=float(m) * float(gap_penalty),
+            matches=0,
+            mismatches=0,
+            gaps=m,
+            aligned_length=m,
+            aligned_a=tuple(a),
+            aligned_b=(gap_token,) * m,
+        )
+
+    # Guard memory for very long sequences (>2000 x 2000) by capping DP matrix size
+    max_len = 2000
+    if m > max_len:
+        a = a[:max_len]
+        m = max_len
+    if n > max_len:
+        b = b[:max_len]
+        n = max_len
+
+    dp = np.zeros((m + 1, n + 1), dtype=np.float64)
+    bt = np.zeros(
+        (m + 1, n + 1), dtype=np.int8
+    )  # 0=diag, 1=up (gap in b), 2=left (gap in a)
+    dp[:, 0] = np.arange(m + 1, dtype=np.float64) * float(gap_penalty)
+    dp[0, :] = np.arange(n + 1, dtype=np.float64) * float(gap_penalty)
+    bt[1:, 0] = 1
+    bt[0, 1:] = 2
+
+    ms = float(match_score)
+    mp = float(mismatch_penalty)
+    gp = float(gap_penalty)
+
+    for i in range(1, m + 1):
+        ai = a[i - 1]
+        prev_row = dp[i - 1]
+        cur_row = dp[i]
+        bt_row = bt[i]
+        for j in range(1, n + 1):
+            diag = prev_row[j - 1] + (ms if ai == b[j - 1] else mp)
+            up = prev_row[j] + gp
+            left = cur_row[j - 1] + gp
+            if diag >= up and diag >= left:
+                cur_row[j] = diag
+                bt_row[j] = 0
+            elif up >= left:
+                cur_row[j] = up
+                bt_row[j] = 1
+            else:
+                cur_row[j] = left
+                bt_row[j] = 2
+
+    aligned_a: List[str] = []
+    aligned_b: List[str] = []
+    i, j = m, n
+    matches = 0
+    mismatches = 0
+    gaps = 0
+    while i > 0 or j > 0:
+        move = int(bt[i, j])
+        if i > 0 and j > 0 and move == 0:
+            ta = a[i - 1]
+            tb = b[j - 1]
+            aligned_a.append(ta)
+            aligned_b.append(tb)
+            if ta == tb:
+                matches += 1
+            else:
+                mismatches += 1
+            i -= 1
+            j -= 1
+        elif i > 0 and (j == 0 or move == 1):
+            aligned_a.append(a[i - 1])
+            aligned_b.append(gap_token)
+            gaps += 1
+            i -= 1
+        else:
+            aligned_a.append(gap_token)
+            aligned_b.append(b[j - 1])
+            gaps += 1
+            j -= 1
+
+    aligned_a.reverse()
+    aligned_b.reverse()
+    aligned_len = len(aligned_a)
+    sim_pct = (
+        (100.0 * float(matches) / float(aligned_len)) if aligned_len > 0 else 100.0
+    )
+
+    return SequenceAlignmentResult(
+        subject=subject,
+        rater_a=rater_a,
+        rater_b=rater_b,
+        similarity_pct=sim_pct,
+        raw_score=float(dp[m, n]),
+        matches=matches,
+        mismatches=mismatches,
+        gaps=gaps,
+        aligned_length=aligned_len,
+        aligned_a=tuple(aligned_a),
+        aligned_b=tuple(aligned_b),
+    )
+
+
 def _disambiguate_rater_names(raw_names: Sequence[str]) -> Tuple[str, ...]:
     seen: Dict[str, int] = {}
     resolved: List[str] = []
@@ -593,6 +790,7 @@ def compute_irr(
     session_end: Optional[float] = None,
     session_duration: Optional[float] = None,
     include_empty_schema_behaviors: bool = False,
+    include_modifiers: bool = False,
     default_subject: str = DEFAULT_SUBJECT_LABEL,
 ) -> IRRReport:
     """Compute Inter-Rater Reliability across 2 or more raters."""
@@ -638,21 +836,31 @@ def compute_irr(
         name: [] for name in rater_names
     }
 
+    def _beh_label(behavior: str, modifiers: Sequence[str]) -> str:
+        if include_modifiers and modifiers:
+            mod_str = "|".join(str(m).strip() for m in modifiers if str(m).strip())
+            if mod_str:
+                return f"{behavior} ({mod_str})"
+        return behavior
+
     for rater_name in rater_names:
         report = qc_reports[rater_name]
         for iv in report.intervals:
             if subject_filter is not None and iv.subject != subject_filter:
                 continue
             target_subject = "ALL" if pool_subjects else iv.subject
+            beh_key = _beh_label(iv.behavior, iv.modifiers)
             norm_iv = BehaviorInterval(
                 subject=target_subject,
-                behavior=iv.behavior,
+                behavior=beh_key,
                 start=iv.start,
                 end=iv.end,
+                modifiers=iv.modifiers,
+                comment=iv.comment,
             )
             filtered_intervals[rater_name].append(norm_iv)
             observed_subjects.add(target_subject)
-            observed_behaviors.add(iv.behavior)
+            observed_behaviors.add(beh_key)
             all_timestamps.append(iv.start)
             all_timestamps.append(iv.end)
 
@@ -660,15 +868,18 @@ def compute_irr(
             if subject_filter is not None and pt.subject != subject_filter:
                 continue
             target_subject = "ALL" if pool_subjects else pt.subject
+            beh_key = _beh_label(pt.behavior, pt.modifiers)
             norm_pt = PointBehaviorEvent(
                 subject=target_subject,
-                behavior=pt.behavior,
+                behavior=beh_key,
                 timestamp=pt.timestamp,
                 line_number=pt.line_number,
+                modifiers=pt.modifiers,
+                comment=pt.comment,
             )
             filtered_points[rater_name].append(norm_pt)
             observed_subjects.add(target_subject)
-            observed_behaviors.add(pt.behavior)
+            observed_behaviors.add(beh_key)
             all_timestamps.append(pt.timestamp)
 
     if include_empty_schema_behaviors and schema is not None:
@@ -735,6 +946,7 @@ def compute_irr(
             macro_onset_f1=1.0,
             multiclass_cohens_kappa=1.0,
             rater_qc_issue_counts=rater_qc_issue_counts,
+            include_modifiers=bool(include_modifiers),
         )
 
     subjects_ordered = sorted(observed_subjects)
@@ -906,6 +1118,42 @@ def compute_irr(
     ]
     multiclass_kappa = mean(multiclass_pair_kappas) if multiclass_pair_kappas else 1.0
 
+    # BORIS / Behatrix Needleman-Wunsch sequence alignment per subject & rater pair
+    sequence_alignments: List[SequenceAlignmentResult] = []
+    for subj in subjects_ordered:
+        per_rater_seq: Dict[str, List[str]] = {}
+        for rater_name in rater_names:
+            timed_tokens: List[Tuple[float, str]] = []
+            for iv in filtered_intervals[rater_name]:
+                if (
+                    iv.subject == subj
+                    and win_start - 1e-9 <= iv.start <= win_end + 1e-9
+                ):
+                    timed_tokens.append((float(iv.start), iv.behavior))
+            for pt in filtered_points[rater_name]:
+                if (
+                    pt.subject == subj
+                    and win_start - 1e-9 <= pt.timestamp <= win_end + 1e-9
+                ):
+                    timed_tokens.append((float(pt.timestamp), pt.behavior))
+            timed_tokens.sort(key=lambda pair: (pair[0], pair[1]))
+            per_rater_seq[rater_name] = [tok for _t, tok in timed_tokens]
+        for ra, rb in rater_pairs:
+            sequence_alignments.append(
+                compute_needleman_wunsch_similarity(
+                    per_rater_seq[ra],
+                    per_rater_seq[rb],
+                    subject=subj,
+                    rater_a=ra,
+                    rater_b=rb,
+                )
+            )
+    macro_seq_sim = (
+        mean(a.similarity_pct for a in sequence_alignments)
+        if sequence_alignments
+        else 100.0
+    )
+
     if rows_out:
         macro_cohen = mean(r.cohens_kappa for r in rows_out)
         macro_fleiss = mean(r.fleiss_kappa for r in rows_out)
@@ -943,6 +1191,9 @@ def compute_irr(
         rater_qc_issue_counts=rater_qc_issue_counts,
         macro_krippendorff_alpha=macro_alpha,
         disagreements=disagreements_sorted,
+        macro_sequence_similarity=macro_seq_sim,
+        sequence_alignments=tuple(sequence_alignments),
+        include_modifiers=bool(include_modifiers),
     )
 
 
@@ -959,6 +1210,7 @@ def compute_irr_from_csvs(
     session_end: Optional[float] = None,
     session_duration: Optional[float] = None,
     include_empty_schema_behaviors: bool = False,
+    include_modifiers: bool = False,
     default_subject: str = DEFAULT_SUBJECT_LABEL,
 ) -> IRRReport:
     """Load 2+ behavior event CSV files and compute Inter-Rater Reliability."""
@@ -1002,6 +1254,7 @@ def compute_irr_from_csvs(
         session_end=session_end,
         session_duration=session_duration,
         include_empty_schema_behaviors=include_empty_schema_behaviors,
+        include_modifiers=include_modifiers,
         default_subject=default_subject,
     )
 
@@ -1014,12 +1267,14 @@ def format_irr_report_table(report: IRRReport) -> str:
             f"Window: {report.window_start:.3f}s - {report.window_end:.3f}s  "
             f"|  Bin: {report.bin_seconds:.3f}s ({report.total_bins} bins)  "
             f"|  Onset Tol: {report.onset_tolerance_seconds:.3f}s"
+            + ("  |  Modifiers: included" if report.include_modifiers else "")
         ),
         (
             f"Macro Cohen's Kappa: {report.macro_cohens_kappa:.4f}  "
             f"|  Multiclass Kappa: {report.multiclass_cohens_kappa:.4f}  "
             f"|  Macro Fleiss' Kappa: {report.macro_fleiss_kappa:.4f}  "
-            f"|  Macro PABAK: {report.macro_pabak:.4f}"
+            f"|  Macro PABAK: {report.macro_pabak:.4f}  "
+            f"|  Needleman-Wunsch Seq Sim: {report.macro_sequence_similarity:.1f}%"
         ),
     ]
 

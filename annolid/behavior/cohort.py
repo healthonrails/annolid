@@ -48,7 +48,12 @@ from annolid.behavior.stats import (
     _scipy_stats as _scipy_stats,
     _snedecor_f_sf as _snedecor_f_sf,
     _student_t_two_sided_p as _student_t_two_sided_p,
+    TwoWayAnovaResult,
+    friedman_test,
+    paired_t_test,
+    two_way_anova,
     welch_t_test,
+    wilcoxon_signed_rank_exact,
 )
 from annolid.behavior.time_budget import (
     BehaviorInterval,
@@ -59,14 +64,18 @@ from annolid.behavior.time_budget import (
 )
 from annolid.behavior.transitions import (
     TransitionEdge,
+    TransitionSignificanceRow,
     _escape_dot as _escape_dot,
     _xml_escape as _xml_escape,
     build_boris_transition_grid,
+    compute_observation_transition_permutations,
     compute_observation_transitions,
     compute_transition_matrix,
+    compute_transition_permutation_test,
     export_transitions_graphviz_dot,
     render_transitions_svg,
     write_transition_matrix_csv,
+    write_transition_significance_csv,
     write_transitions_graphviz_dot,
     write_transitions_svg,
 )
@@ -79,20 +88,28 @@ __all__ = [
     "CohortSubjectRow",
     "CohortGroupSummaryRow",
     "CohortComparisonRow",
+    "CohortRepeatedMeasuresRow",
+    "CohortTwoWayAnovaRow",
     "TransitionEdge",
+    "TransitionSignificanceRow",
     "CohortBehaviorReport",
     "load_cohort_manifest",
     "apply_cohort_metadata_csv",
     "analyze_behavior_cohort",
     "compute_cohort_comparisons",
+    "compute_repeated_measures_comparisons",
+    "compute_two_way_cohort_anova",
     "compute_transition_matrix",
+    "compute_transition_permutation_test",
     "format_cohort_report_table",
     "write_cohort_report_json",
     "write_cohort_group_summary_csv",
     "write_cohort_subject_rows_csv",
     "write_cohort_comparisons_csv",
     "write_transition_matrix_csv",
+    "write_transition_significance_csv",
     "compute_observation_transitions",
+    "compute_observation_transition_permutations",
     "build_boris_transition_grid",
     "export_transitions_graphviz_dot",
     "write_transitions_graphviz_dot",
@@ -311,6 +328,7 @@ class CohortBehaviorReport:
     warnings: Tuple[str, ...] = ()
     comparisons: Tuple[CohortComparisonRow, ...] = ()
     analysis_unit: str = "subject"
+    transition_significance: Tuple[TransitionSignificanceRow, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -323,6 +341,9 @@ class CohortBehaviorReport:
             "comparisons": [row.to_dict() for row in self.comparisons],
             "subject_rows": [row.to_dict() for row in self.subject_rows],
             "transitions": [edge.to_dict() for edge in self.transitions],
+            "transition_significance": [
+                s.to_dict() for s in self.transition_significance
+            ],
             "warnings": list(self.warnings),
         }
 
@@ -865,6 +886,323 @@ def compute_cohort_comparisons(
     return tuple(out)
 
 
+@dataclass(frozen=True)
+class CohortRepeatedMeasuresRow:
+    """Within-subject paired or multi-timepoint repeated-measures comparison for one behavior."""
+
+    behavior: str
+    conditions: Tuple[str, ...]
+    metric: str
+    n_subjects_complete: int
+    parametric_test: str
+    parametric_stat: Optional[float]
+    p_parametric: Optional[float]
+    q_parametric_bh: Optional[float]
+    mean_diff: Optional[float]
+    cohens_dz: Optional[float]
+    nonparametric_test: str
+    nonparametric_stat: float
+    p_nonparametric: float
+    q_nonparametric_bh: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "behavior": self.behavior,
+            "conditions": list(self.conditions),
+            "metric": self.metric,
+            "n_subjects_complete": int(self.n_subjects_complete),
+            "parametric_test": self.parametric_test,
+            "parametric_stat": (
+                round(float(self.parametric_stat), 6)
+                if self.parametric_stat is not None
+                and math.isfinite(self.parametric_stat)
+                else None
+            ),
+            "p_parametric": (
+                round(float(self.p_parametric), 6)
+                if self.p_parametric is not None
+                else None
+            ),
+            "q_parametric_bh": (
+                round(float(self.q_parametric_bh), 6)
+                if self.q_parametric_bh is not None
+                else None
+            ),
+            "mean_diff": (
+                round(float(self.mean_diff), 6) if self.mean_diff is not None else None
+            ),
+            "cohens_dz": (
+                round(float(self.cohens_dz), 6)
+                if self.cohens_dz is not None and math.isfinite(self.cohens_dz)
+                else None
+            ),
+            "nonparametric_test": self.nonparametric_test,
+            "nonparametric_stat": round(float(self.nonparametric_stat), 6),
+            "p_nonparametric": round(float(self.p_nonparametric), 6),
+            "q_nonparametric_bh": round(float(self.q_nonparametric_bh), 6),
+        }
+
+
+@dataclass(frozen=True)
+class CohortTwoWayAnovaRow:
+    """Two-way factorial ANOVA (e.g. Genotype x Sex) result for a single behavior."""
+
+    behavior: str
+    metric: str
+    factor_a_name: str
+    factor_b_name: str
+    result: TwoWayAnovaResult
+    q_a_bh: float
+    q_b_bh: float
+    q_interaction_bh: float
+    pseudoreplication_warning: str = ""
+    posthoc_contrasts: Tuple[Dict[str, Any], ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = self.result.to_dict()
+        d.update(
+            {
+                "behavior": self.behavior,
+                "metric": self.metric,
+                "factor_a_name": self.factor_a_name,
+                "factor_b_name": self.factor_b_name,
+                "q_a_bh": round(float(self.q_a_bh), 6),
+                "q_b_bh": round(float(self.q_b_bh), 6),
+                "q_interaction_bh": round(float(self.q_interaction_bh), 6),
+                "pseudoreplication_warning": self.pseudoreplication_warning,
+                "posthoc_contrasts": list(self.posthoc_contrasts),
+            }
+        )
+        return d
+
+
+def _extract_row_metric(row: CohortSubjectRow, metric: str) -> float:
+    m = str(metric or "total_duration_s").strip()
+    if not hasattr(row, m):
+        raise CohortComputationError(f"Unknown cohort metric '{metric}'.")
+    val = getattr(row, m)
+    if val is None:
+        return float("nan")
+    return float(val)
+
+
+def compute_repeated_measures_comparisons(
+    report: "CohortBehaviorReport",
+    *,
+    condition_column: str = "condition",
+    subject_id_column: Optional[str] = None,
+    metric: str = "total_duration_s",
+) -> Tuple[CohortRepeatedMeasuresRow, ...]:
+    """Run within-subject paired t / Wilcoxon (k=2) or Friedman (k>=3) tests across behaviors."""
+    cond_key = str(condition_column or "condition").strip()
+
+    def _get_cond(r: CohortSubjectRow) -> str:
+        if cond_key in r.metadata and str(r.metadata[cond_key]).strip():
+            return str(r.metadata[cond_key]).strip()
+        if cond_key == "group":
+            return str(r.group).strip()
+        return ""
+
+    def _get_subj(r: CohortSubjectRow) -> str:
+        if subject_id_column and str(r.metadata.get(subject_id_column) or "").strip():
+            return str(r.metadata[subject_id_column]).strip()
+        return str(r.subject).strip()
+
+    by_beh: Dict[str, Dict[Tuple[str, str], List[float]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    all_conds: set[str] = set()
+    for row in report.subject_rows:
+        cond = _get_cond(row)
+        subj = _get_subj(row)
+        val = _extract_row_metric(row, metric)
+        if not cond or not subj or not math.isfinite(val):
+            continue
+        all_conds.add(cond)
+        by_beh[row.behavior][(subj, cond)].append(val)
+
+    ordered_conds = tuple(sorted(all_conds))
+    if len(ordered_conds) < 2:
+        return ()
+
+    raw_items: List[Dict[str, Any]] = []
+    for beh in sorted(by_beh.keys()):
+        cell_map = by_beh[beh]
+        subjs = sorted({s for s, _c in cell_map.keys()})
+        complete_rows: List[List[float]] = []
+        for s in subjs:
+            if all((s, c) in cell_map for c in ordered_conds):
+                complete_rows.append(
+                    [float(mean(cell_map[(s, c)])) for c in ordered_conds]
+                )
+        n_comp = len(complete_rows)
+        if n_comp < 2:
+            continue
+        mat = np.asarray(complete_rows, dtype=np.float64)
+        if len(ordered_conds) == 2:
+            t_stat, p_t, m_diff, dz = paired_t_test(mat[:, 0], mat[:, 1])
+            w_stat, p_w = wilcoxon_signed_rank_exact(mat[:, 0], mat[:, 1])
+            raw_items.append(
+                {
+                    "behavior": beh,
+                    "n_comp": n_comp,
+                    "param_test": "paired_t",
+                    "param_stat": t_stat,
+                    "p_param": p_t,
+                    "mean_diff": m_diff,
+                    "dz": dz,
+                    "nonparam_test": "wilcoxon_signed_rank",
+                    "nonparam_stat": w_stat,
+                    "p_nonparam": p_w,
+                }
+            )
+        else:
+            q_stat, p_f = friedman_test(mat)
+            raw_items.append(
+                {
+                    "behavior": beh,
+                    "n_comp": n_comp,
+                    "param_test": "none",
+                    "param_stat": None,
+                    "p_param": None,
+                    "mean_diff": None,
+                    "dz": None,
+                    "nonparam_test": "friedman",
+                    "nonparam_stat": q_stat,
+                    "p_nonparam": p_f,
+                }
+            )
+
+    if not raw_items:
+        return ()
+
+    q_nonparam = _benjamini_hochberg([r["p_nonparam"] for r in raw_items])
+    param_indices = [i for i, r in enumerate(raw_items) if r["p_param"] is not None]
+    q_param_map: Dict[int, float] = {}
+    if param_indices:
+        qp = _benjamini_hochberg([raw_items[i]["p_param"] for i in param_indices])
+        for idx_pos, orig_idx in enumerate(param_indices):
+            q_param_map[orig_idx] = qp[idx_pos]
+
+    out: List[CohortRepeatedMeasuresRow] = []
+    for idx, r in enumerate(raw_items):
+        out.append(
+            CohortRepeatedMeasuresRow(
+                behavior=r["behavior"],
+                conditions=ordered_conds,
+                metric=metric,
+                n_subjects_complete=r["n_comp"],
+                parametric_test=r["param_test"],
+                parametric_stat=r["param_stat"],
+                p_parametric=r["p_param"],
+                q_parametric_bh=q_param_map.get(idx),
+                mean_diff=r["mean_diff"],
+                cohens_dz=r["dz"],
+                nonparametric_test=r["nonparam_test"],
+                nonparametric_stat=r["nonparam_stat"],
+                p_nonparametric=r["p_nonparam"],
+                q_nonparametric_bh=q_nonparam[idx],
+            )
+        )
+    return tuple(out)
+
+
+def compute_two_way_cohort_anova(
+    report: "CohortBehaviorReport",
+    *,
+    factor_a_column: str = "group",
+    factor_b_column: str = "sex",
+    metric: str = "total_duration_s",
+) -> Tuple[CohortTwoWayAnovaRow, ...]:
+    """Run Type-III two-way factorial ANOVA (e.g. Genotype x Sex) per behavior with BH-FDR."""
+    fa_key = str(factor_a_column or "group").strip()
+    fb_key = str(factor_b_column or "sex").strip()
+
+    def _get_factor(r: CohortSubjectRow, key: str) -> str:
+        if key in r.metadata and str(r.metadata[key]).strip():
+            return str(r.metadata[key]).strip()
+        if key == "group":
+            return str(r.group).strip()
+        return ""
+
+    by_beh: Dict[str, List[Tuple[float, str, str, str]]] = defaultdict(list)
+    for row in report.subject_rows:
+        la = _get_factor(row, fa_key)
+        lb = _get_factor(row, fb_key)
+        val = _extract_row_metric(row, metric)
+        if not la or not lb or not math.isfinite(val):
+            continue
+        by_beh[row.behavior].append((val, la, lb, row.subject))
+
+    computed: List[Tuple[str, TwoWayAnovaResult, str, Tuple[Dict[str, Any], ...]]] = []
+    for beh in sorted(by_beh.keys()):
+        items = by_beh[beh]
+        vals = [it[0] for it in items]
+        fa = [it[1] for it in items]
+        fb = [it[2] for it in items]
+        cell_subj_counts = Counter((it[3], it[1], it[2]) for it in items)
+        pseudo_warn = (
+            "Potential pseudoreplication: repeated observations for the same subject within a factor cell."
+            if any(c > 1 for c in cell_subj_counts.values())
+            else ""
+        )
+        try:
+            res = two_way_anova(vals, fa, fb)
+        except ValueError:
+            continue
+
+        # Pairwise cell Welch t-tests with BH-FDR adjustment
+        by_cell: Dict[str, List[float]] = defaultdict(list)
+        for v, la, lb, _s in items:
+            by_cell[f"{la} | {lb}"].append(v)
+        cell_keys = sorted(by_cell.keys())
+        raw_pairs: List[Dict[str, Any]] = []
+        for i in range(len(cell_keys)):
+            for j in range(i + 1, len(cell_keys)):
+                c1, c2 = cell_keys[i], cell_keys[j]
+                x1 = np.asarray(by_cell[c1], dtype=np.float64)
+                x2 = np.asarray(by_cell[c2], dtype=np.float64)
+                if x1.size >= 2 and x2.size >= 2:
+                    t_s, p_v = welch_t_test(x1, x2)
+                    raw_pairs.append(
+                        {
+                            "cell_a": c1,
+                            "cell_b": c2,
+                            "mean_diff": round(float(np.mean(x1) - np.mean(x2)), 6),
+                            "t_stat": round(float(t_s), 6),
+                            "p_value": round(float(p_v), 6),
+                        }
+                    )
+        if raw_pairs:
+            q_pairs = _benjamini_hochberg([p["p_value"] for p in raw_pairs])
+            for p_item, qv in zip(raw_pairs, q_pairs):
+                p_item["q_bh"] = round(float(qv), 6)
+        computed.append((beh, res, pseudo_warn, tuple(raw_pairs)))
+
+    if not computed:
+        return ()
+
+    qa = _benjamini_hochberg([r.p_a for _, r, _, _ in computed])
+    qb = _benjamini_hochberg([r.p_b for _, r, _, _ in computed])
+    qab = _benjamini_hochberg([r.p_interaction for _, r, _, _ in computed])
+
+    return tuple(
+        CohortTwoWayAnovaRow(
+            behavior=beh,
+            metric=metric,
+            factor_a_name=fa_key,
+            factor_b_name=fb_key,
+            result=res,
+            q_a_bh=qa[idx],
+            q_b_bh=qb[idx],
+            q_interaction_bh=qab[idx],
+            pseudoreplication_warning=warn,
+            posthoc_contrasts=contrasts,
+        )
+        for idx, (beh, res, warn, contrasts) in enumerate(computed)
+    )
+
+
 def _aggregate_subject_rows_by_recording(
     subject_rows: Sequence[CohortSubjectRow],
 ) -> List[CohortSubjectRow]:
@@ -936,6 +1274,8 @@ def analyze_behavior_cohort(
     include_schema_behaviors: bool = False,
     strict: bool = False,
     analysis_unit: str = "subject",
+    transition_permutations: int = 0,
+    transition_seed: int = 42,
 ) -> CohortBehaviorReport:
     """Aggregate behavioral metrics and transition matrices across a cohort of recordings."""
     if not recordings:
@@ -1205,6 +1545,16 @@ def analyze_behavior_cohort(
         analysis_unit=unit_norm,
     )
 
+    transition_sig: Tuple[TransitionSignificanceRow, ...] = ()
+    if int(transition_permutations) > 0 and sequences_by_group:
+        transition_sig = compute_transition_permutation_test(
+            sequences_by_group,
+            n_permutations=int(transition_permutations),
+            seed=int(transition_seed),
+            max_transition_gap_s=max_transition_gap_s,
+            include_self_transitions=include_self_transitions,
+        )
+
     return CohortBehaviorReport(
         recording_count=len(recordings),
         subject_unit_count=subject_unit_count,
@@ -1216,6 +1566,7 @@ def analyze_behavior_cohort(
         warnings=tuple(warnings_out),
         comparisons=comparisons,
         analysis_unit=unit_norm,
+        transition_significance=transition_sig,
     )
 
 
