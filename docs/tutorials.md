@@ -16,8 +16,9 @@ This page points to practical tutorial material that exists in the repository to
 | Speed up CUTIE tracking | [Segment-based batch tracking](tutorials/segment-based-batch-tracking.md#11-reduce-cutie-analysis-time) and [GUI video downsample workflow](tutorials/video_downsample_workflow.md#practical-presets) |
 | Track sparse body-part keypoints without training a pose model | [DINOv3 Keypoint Tracking](dinov3_keypoint_tracking.md), [TAPNext ONNX point tracking](tapnext.md), or [CoWTracker point tracking](cowtracker.md) |
 | Score behavior events | [Behavior labeling with Timeline, Flags, and Annolid Bot](tutorials/behavior_timeline_flags_bot.md) |
+| Run BORIS/Behatrix coding, transition permutations, modifier IRR, Praat/SRT/SDIS exports & HTML/Excel reports | [BORIS Ethogram Coding, Sequence Analysis & Reporting Tutorial](tutorials/boris_ethogram_analysis_reporting.md) |
 | Define zones and export zone metrics | [Draw zones quickstart](tutorials/draw_zones_quickstart.md) and [Zone analysis workflow](tutorials/zone_analysis_workflow.md) |
-| Correct CUTIE ID switches, drift, or missing frames | [Segment-based batch tracking](tutorials/segment-based-batch-tracking.md#10-repair-id-switches-with-manual-seed-frames) and [Tracking correction with SAM3 Agent and Annolid Bot](tutorials/tracking_correction_with_sam3_bot.md) |
+| Correct CUTIE ID switches, drift, or missing frames | [Bidirectional Cutie Tutorial](tutorials/bidirectional_cutie_tutorial.md), [Segment-based batch tracking](tutorials/segment-based-batch-tracking.md#10-repair-id-switches-with-manual-seed-frames), and [Tracking correction with SAM3 Agent and Annolid Bot](tutorials/tracking_correction_with_sam3_bot.md) |
 | Train or evaluate models | [Google Colab Training and Inference](google_colab.md), notebook tutorials in `docs/tutorials/`, and model-specific `annolid-run help` output |
 | Run realtime camera workflows | [Realtime Wireless Camera Detection](tutorials/realtime_wireless_camera_detection.md) and [Multi-Camera Realtime Detection](tutorials/multi_camera_realtime.md) |
 | Run local CPU OCR on video overlays, multi-page PDFs, or scanned images | [OCR Tutorial (Video, PDF & Images)](tutorials/ocr_video_pdf_tutorial.md) and [Local OCR (`OCRia-nano-1`)](ocr_ocria_nano.md) |
@@ -38,7 +39,10 @@ This page points to practical tutorial material that exists in the repository to
 - [Step-by-Step Tutorial: Creating 3D Animal Digital Twins in Annolid](tutorials/create_3d_animal_digital_twins.md)
 - [GUI video downsample workflow (single video + batch overrides)](tutorials/video_downsample_workflow.md)
 - [Behavior labeling with Timeline, Flags, and Annolid Bot](tutorials/behavior_timeline_flags_bot.md)
+- [BORIS Ethogram Coding, Sequence Analysis & Reporting](tutorials/boris_ethogram_analysis_reporting.md)
 - [Segment-based batch tracking](tutorials/segment-based-batch-tracking.md)
+- [Bidirectional Cutie tracking & swap triage (step-by-step)](tutorials/bidirectional_cutie_tutorial.md)
+- [Bidirectional Cutie reference guide](bidirectional_cutie.md)
 - [Tracking correction with SAM3 Agent and Annolid Bot](tutorials/tracking_correction_with_sam3_bot.md)
 - [Draw zones quickstart (GUI)](tutorials/draw_zones_quickstart.md)
 - [Zone analysis workflow](tutorials/zone_analysis_workflow.md)

@@ -95,23 +95,30 @@ Latency is measured from the first analyzed frame unless you supply an explicit 
 
 ## Available Assay Profiles
 
-- **Generic**
-  - Analyze every explicit zone without profile-specific access filtering.
-- **Phase 1**
-  - Intended for partially blocked chamber layouts.
-- **Phase 2**
-  - Intended for fully open chamber layouts.
+- **Generic** (`generic`) — Analyze every explicit zone without profile-specific access filtering.
+- **Phase 1 / Phase 2** (`phase_1`, `phase_2`) — Partially blocked vs. fully open multi-chamber layouts.
+- **Open Field (OFT)** (`open_field` / `oft`) — Computes center vs. periphery time %, Thigmotaxis Index, center entries, and first-center latency.
+- **Elevated Plus Maze (EPM)** (`elevated_plus_maze` / `epm`) — Computes open-arm time %, open-arm entry %, closed-arm metrics, and the composite EPM Anxiety Index (also supports `min_body_overlap_fraction` to exclude head-poke false entries).
+- **Three-Chamber Social** (`three_chamber_social` / `3_chamber`) — Computes left/right/center chamber occupancy, stimulus cup dwell, and Sociability Preference Index.
+- **Novel Object Recognition (NOR)** (`novel_object_recognition` / `nor`) — Computes novel vs. familiar exploration time, Discrimination Index `(T_novel - T_familiar) / (T_novel + T_familiar)`, and Preference %.
+- **Y-Maze** (`y_maze` / `ymaze`) — Computes total arm entries, valid triplets, and Spontaneous Alternation % (`ABC` triplets / `(entries - 2)`).
+- **Morris Water Maze** (`morris_water_maze` / `mwm`) — Computes target quadrant %, platform annulus crossings, and escape latency.
+- **Light-Dark Box** (`light_dark_box` / `light_dark`) — Computes light vs. dark occupancy %, light entries, and latency to first light entry.
 
 The same saved zone file can produce different summaries by changing the selected profile.
 
 ## Arena Presets
 
-The Zone Dock currently includes two one-click presets:
+The Zone Dock includes one-click editable presets for standard behavioral paradigms:
 
-- **3x3 Chamber Layout**
-- **3x3 Social Door Layout**
-
-The chamber preset creates nine editable chamber zones on the live canvas. The social-door preset creates rover-side approach zones around the mesh doors.
+- **3x3 Chamber Layout** & **3x3 Social Door Layout**
+- **Open Field (OFT)** (periphery, inner 50%-area center, 4 corners)
+- **Elevated Plus Maze (EPM)** (2 open arms, 2 closed arms, center platform)
+- **Three-Chamber Social** (3 chambers, 2 circular cup interaction rings, 2 doorways)
+- **Novel Object Recognition (NOR)** (arena floor, novel/familiar objects, concentric interaction rings)
+- **Y-Maze (3 Arms)** (3 radiating arms + center hub)
+- **Morris Water Maze** (4 quadrants + target platform circle)
+- **Light-Dark Box** (illuminated chamber, dark chamber, transition doorway)
 
 You can still:
 

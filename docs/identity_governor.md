@@ -7,6 +7,10 @@ correct the first switched frame, save it, and rerun CUTIE from that frame or
 from a bounded segment. Saved manual frames supersede automatic prediction and
 become reset points for the following tracking window. See
 [Segment-Based Batch Tracking](tutorials/segment-based-batch-tracking.md#10-repair-id-switches-with-manual-seed-frames).
+For multi-animal recordings where you want automated forward-vs-reverse swap
+detection, side-by-side mask triage, and an auditable verified-frame percentage,
+see [Bidirectional Cutie Verification](bidirectional_cutie.md) and its
+[step-by-step tutorial](tutorials/bidirectional_cutie_tutorial.md).
 
 Use this Identity Governor page for advanced post-processing after tracking:
 policy rules, report-driven temporal repair, and batch audits. These tools are

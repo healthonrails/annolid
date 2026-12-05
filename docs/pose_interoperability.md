@@ -12,6 +12,7 @@ Annolid provides bidirectional import and export for pose and keypoint tracking 
 | **SimBA / B-SOiD / VAME / Keypoint-MoSeq / `movement`** | Standard DLC CSV or SLEAP `.analysis.h5` | `--format deeplabcut-csv`, `--format simba`, `--format b-soid`, `--format vame`, `--format keypoint-moseq`, `--format movement`, or `--format sleap-h5` | Works directly from Annolid segmentation/detection LabelMe folders (polygons, masks, bboxes), `AnnotationStore` NDJSON, `*_tracking.csv` / `*_tracked.csv`, or pose keypoints. Use `--single-animal` for 3-row flattened CSVs and `--fill-missing-frames` for video-aligned `0..N-1` rows. |
 | **Annolid Tracking CSV (`*_tracking.csv`)** | `*_tracking.csv` & `*_tracked.csv` (auto-discovers `pose_schema.json`, splits `<animal>:<part>` & multi-animal prefixes, filters mixed parent polygons cleanly) | `--format tracking-csv` / `--format annolid-tracking-csv` | Bidirectional bridge: export DeepLabCut / SLEAP / COCO pose predictions into Annolid `*_tracking.csv` for Annolid zone, kinematics, and Track QC post-processing. |
 | **COCO Keypoints** (`.json`) | Keypoints + skeleton edges (with bbox-center fallback) and optional `pose_schema.json` export | COCO keypoints export with canonical `PoseSchema` order, 1-indexed `skeleton` edges, and `coco2deeplabcut` real DLC CSV export | Preserves visibility (`1=occluded`, `2=visible`) in both directions. |
+| **`movement` / NWB (`ndx-pose`)** | Standard DLC/SLEAP/LabelMe sources | `annolid-run export-movement` (`.nc` via `xarray` or lean `.npz` + `.json`) & `annolid-run export-nwb` (`.nwb` via optional `pynwb` + `ndx-pose`) | Preserves physical calibration (`cm`), hardware `--timestamps-csv`, skeleton edges, and optional behavior `TimeIntervals`. |
 
 ---
 
@@ -169,3 +170,14 @@ python -m annolid.annotation.coco2deeplabcut annotations.json output_dlc.csv --s
   ```
 - **External HDF5 compression filters**: Standard uncompressed, `gzip`, and `lzf` DeepLabCut `.h5` files (both `fixed` and PyTables `table` formats) are read directly via `h5py` without requiring `tables`; files compressed with optional third-party filters such as `blosc` require `hdf5plugin` or `tables` (or use the sibling `.csv`).
 - **LabelMe flag safety**: Imported point shapes store boolean-only values in `shape["flags"]` (`kp_visible`, `predicted`) and keep string/numeric metadata (`instance_label`, `display_label`, `kp_visibility`, `score`) as top-level shape fields so LabelMe and Annolid GUI flag widgets never fail.
+
+## NWB (`ndx-pose`) Round-Trip Import & Multi-Camera 3D Triangulation
+
+- **NWB Import**: `annolid.annotation.pose_interop.nwb_movement.import_pose_and_intervals_from_nwb` reads existing `.nwb` files containing `ndx-pose` `PoseEstimation` and `TimeIntervals` back into Annolid's canonical `PoseDataset` and interval records (requiring optional `pynwb` and `ndx-pose`).
+- **Anipose Multi-Camera Calibration, Epipolar Lines & Robust 3D Pose Triangulation** (`annolid.postprocessing.multicam_3d`):
+  - Reads and writes Anipose-compatible `calibration.toml` files (`load_anipose_calibration_toml`, `save_anipose_calibration_toml`).
+  - Projects epipolar lines across synchronized camera views (`compute_fundamental_matrix`, `project_epipolar_line`, `epipolar_distance_px`) to guide multi-view annotation and verify cross-camera identities.
+  - Performs RANSAC multi-view 3D triangulation with per-view reprojection outlier rejection, gap-aware smoothing, and calibrated 3D kinematics (3D speed, vertical rearing height *z*, and 3D head pitch/yaw):
+    ```bash
+    annolid-run triangulate-3d calibration.toml multiview_2d.json --fps 30 --reproj-threshold-px 8.0 --output-dir pose3d_out
+    ```

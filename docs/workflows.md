@@ -16,6 +16,7 @@ This page summarizes the main workflows supported by Annolid today. Start with t
 | Run model training, prediction, or evaluation from scripts | [CLI Model Workflow](#3-cli-model-workflow) |
 | Score behavior events or time budgets | [Behavior Analysis Workflow](#4-behavior-analysis-workflow) |
 | Generate kinematics, IRR, cohort stats, or HTML5/SVG reports | [Reporting, Statistics & Analysis Studio](reporting_and_statistics.md) |
+| Verify multi-animal CUTIE passes & isolate ID swaps | [Bidirectional Cutie Verification](bidirectional_cutie.md) and [Step-by-Step Tutorial](tutorials/bidirectional_cutie_tutorial.md) |
 | Repair identity switches after tracking | [Identity Repair Workflow](#identity-repair-workflow) |
 | Use Annolid Bot or external tools | [Annolid Bot Workflow](#2-annolid-bot-workflow) |
 | Run local CPU OCR on videos, multi-page PDFs, or images (Cutie-style `Pred` + LayoutNet tables) | [Local OCR (`OCRia-nano-1`)](ocr_ocria_nano.md) and [OCR Tutorial](tutorials/ocr_video_pdf_tutorial.md) |
@@ -278,6 +279,11 @@ For difficult multi-animal sessions where identity can flip after overlap/occlus
 Manual seed frames supersede automatic prediction and become new CUTIE reset
 points. If you know difficult crossing or occlusion frames ahead of time, save
 corrected manual labels at those frames before running the full tracking pass.
+
+For visually similar multi-animal recordings where you want automated swap
+isolation and a quantitative verified-frame percentage (`verified_frame_pct`),
+run forward and reverse Cutie passes and triage only disagreement spans via
+[Bidirectional Cutie Verification](bidirectional_cutie.md) (`Analysis -> Bidirectional VOS Verification…`, `annolid-run verify-bidirectional`, or the [step-by-step tutorial](tutorials/bidirectional_cutie_tutorial.md)).
 
 Use [Identity Governor](identity_governor.md) only for advanced post-processing
 cases where the IDs can be inferred from explicit assay logic or where you need a

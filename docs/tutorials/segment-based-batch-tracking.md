@@ -256,8 +256,10 @@ Use one of these workflows:
 - If tracking paused at the first bad frame, correct the missing animal on that
   frame, save the annotation, then continue tracking from there.
 - If IDs switch after crossing or occlusion, use the manual seed-frame workflow
-  above first. It gives CUTIE a new ground-truth starting point and is usually the
-  most reliable correction.
+  above first, or run forward and reverse Cutie passes between verified boundary
+  seeds to isolate exact swap spans automatically—see the
+  [Bidirectional Cutie Step-by-Step Tutorial](bidirectional_cutie_tutorial.md)
+  and [Bidirectional Cutie Reference](../bidirectional_cutie.md).
 - If the saved NDJSON has empty frames, use Annolid Bot tracking correction with
   `replace_only_empty_shapes=true` to fill only frames that currently have no
   shapes.

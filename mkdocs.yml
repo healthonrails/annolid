@@ -113,12 +113,15 @@ nav:
       - Reorder Annotation Lists (GUI): tutorials/reorder_annotation_lists.md
       - Video Downsample Workflow (GUI): tutorials/video_downsample_workflow.md
       - Behavior Labeling (Timeline + Flags + Bot): tutorials/behavior_timeline_flags_bot.md
+      - BORIS Ethogram, Sequence Analysis & Reporting: tutorials/boris_ethogram_analysis_reporting.md
       - Polygon TCN Video Collection: tutorials/polygon_tcn_video_collection.md
       - TCN Behavior Classification: tutorials/tcn_behavior_pipeline.md
       - Realtime Wireless Camera Detection (GUI): tutorials/realtime_wireless_camera_detection.md
       - Multi-Camera Realtime Detection: tutorials/multi_camera_realtime.md
       - Video Processing with FFmpeg: tutorials/video_ffmpeg_processing.md
       - Segment-based Batch Tracking: tutorials/segment-based-batch-tracking.md
+      - Bidirectional Cutie Verification: bidirectional_cutie.md
+      - Bidirectional Cutie Tutorial (Step-by-Step): tutorials/bidirectional_cutie_tutorial.md
       - Tracking Correction with SAM3 Bot: tutorials/tracking_correction_with_sam3_bot.md
       - DINOv3 Keypoint Tracking: dinov3_keypoint_tracking.md
       - Instance Body Part Segmentation: body_part_segmentation.md
