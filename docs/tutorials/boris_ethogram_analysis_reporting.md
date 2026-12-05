@@ -54,7 +54,7 @@ For the full CLI reference across tracking, kinematics, zones, and ARRIVE 2.0 pr
    - Choose **`Convert -> Import BORIS Project / Events…`** and select a `.boris` project, BORIS Tabular CSV/TSV, BORIS Aggregated CSV/TSV, or **Praat `.TextGrid`** file.
    - Praat `IntervalTier` spans import cleanly as paired state start/stop bouts, and `TextTier` markers import as point events (preserving modifiers in `behavior (mod1|mod2)` labels).
 
-### From the CLI
+### From the CLI (`annolid-run boris-import`)
 
 ```bash
 # Convert a .boris project into an Annolid schema + per-observation event CSVs + cohort manifest
@@ -114,7 +114,7 @@ When `--fix-out` is specified, Annolid applies Find & Replace, applies `--shift-
 3. Inspect the **`Latency (N)`** subtab alongside `Time Budget`, `Binned`, and `Ethogram QC`.
 4. Click **`Export Ethogram SVG…`**, **`Export Time Budget SVG…`**, **`Export Transitions SVG / DOT…`**, **`Export BORIS / SRT / TextGrid…`**, or **`Export Excel (.xlsx)…`**.
 
-### From the CLI
+### From the CLI (`annolid-run time-budget`)
 
 ```bash
 annolid-run time-budget cleaned_events.csv \
@@ -149,7 +149,7 @@ Annolid implements **Behatrix-style Monte Carlo sequence permutation testing**:
   - **Dashed amber arrows**: significantly **depleted** transitions.
   - **Muted gray arrows**: non-significant transitions (or hidden when `only_significant=True`).
 
-### From the CLI
+### From the CLI (`annolid-run time-budget --transition-permutations`)
 
 ```bash
 annolid-run time-budget cleaned_events.csv \
@@ -196,7 +196,7 @@ Every IRR run also computes **Needleman–Wunsch global sequence alignment simil
 2. Check **`Include modifiers`** if modifier agreement should be audited.
 3. Click **`Compute IRR & Disagreements`** to populate the **Macro Cohen κ**, **Macro Fleiss κ**, **Krippendorff α**, **Bout Onset F1**, and **`Seq Sim (N-W)`** KPI cards, plus double-clickable disagreement rows that jump the video canvas to the frame needing adjudication.
 
-### From the CLI
+### From the CLI (`annolid-run behavior-irr`)
 
 ```bash
 annolid-run behavior-irr rater1.csv rater2.csv \
@@ -422,4 +422,4 @@ print("  Excel workbook:", (work / "cohort_workbook.xlsx").resolve())
 | Modifier-Aware IRR + Needleman–Wunsch | Analysis Studio → **IRR** tab (`Include modifiers`, `Seq Sim (N-W)`) | `behavior-irr --include-modifiers` |
 | Binary Table / Sequences / TextGrid / SRT / SDIS | Behavior Export / Analysis Studio → `Export BORIS / SRT / TextGrid…` | `boris-export --binary-table-csv --sequences-out --textgrid-out --srt-out --sdis-out` |
 | Synthetic Time Budget & Excel Workbook | Analysis Studio → `Export Synthetic Budget CSV…` / `Export Excel (.xlsx)…` | `boris-export --synthetic-budget-csv`, `behavior-cohort --synthetic-csv --xlsx-out` |
-| Self-Contained HTML5 / Markdown Reports | Analysis Studio → **Unified Report** & **Cohort** tabs | `report <events.csv|video> --xlsx`, `behavior-cohort --html-report --markdown-report` |
+| Self-Contained HTML5 / Markdown Reports | Analysis Studio → **Unified Report** & **Cohort** tabs | `report <events.csv or video> --xlsx`, `behavior-cohort --html-report --markdown-report` |
