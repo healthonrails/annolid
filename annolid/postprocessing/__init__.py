@@ -65,6 +65,34 @@ _EXPORTS = {
         "annolid.postprocessing.temporal_identity_repair",
         "run_temporal_identity_repair",
     ),
+    "BidirectionalVerificationError": (
+        "annolid.postprocessing.bidirectional_verification",
+        "BidirectionalVerificationError",
+    ),
+    "BidirectionalVerificationResult": (
+        "annolid.postprocessing.bidirectional_verification",
+        "BidirectionalVerificationResult",
+    ),
+    "DisagreementSpan": (
+        "annolid.postprocessing.bidirectional_verification",
+        "DisagreementSpan",
+    ),
+    "FrameBidirectionalCheck": (
+        "annolid.postprocessing.bidirectional_verification",
+        "FrameBidirectionalCheck",
+    ),
+    "compare_bidirectional_tracks": (
+        "annolid.postprocessing.bidirectional_verification",
+        "compare_bidirectional_tracks",
+    ),
+    "format_bidirectional_summary": (
+        "annolid.postprocessing.bidirectional_verification",
+        "format_bidirectional_summary",
+    ),
+    "resolve_disagreement_span": (
+        "annolid.postprocessing.bidirectional_verification",
+        "resolve_disagreement_span",
+    ),
     "InstanceTrackSummary": (
         "annolid.postprocessing.track_qc",
         "InstanceTrackSummary",
