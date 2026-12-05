@@ -29,6 +29,9 @@ class BehaviorEventLogWidget(QtWidgets.QWidget):
     clearRequested = QtCore.Signal()
     timeBudgetRequested = QtCore.Signal()
     analysisStudioRequested = QtCore.Signal()
+    fixUnpairedRequested = QtCore.Signal()
+    shiftTimeRequested = QtCore.Signal()
+    findReplaceRequested = QtCore.Signal()
 
     def __init__(
         self,
@@ -130,6 +133,24 @@ class BehaviorEventLogWidget(QtWidgets.QWidget):
         self._review_button.setToolTip("Confirm selected behavior interval")
         self._review_button.clicked.connect(self._review_selected)
 
+        self._tools_button = QtWidgets.QToolButton()
+        self._tools_button.setText("Tools ▾")
+        self._tools_button.setToolTip(
+            "BORIS batch event tools: Fix Unpaired States, Shift Timestamps, Find & Replace"
+        )
+        self._tools_button.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self._tools_menu = QtWidgets.QMenu(self._tools_button)
+        self._fix_unpaired_action = self._tools_menu.addAction(
+            "Fix Unpaired State Events", self.fixUnpairedRequested.emit
+        )
+        self._shift_time_action = self._tools_menu.addAction(
+            "Shift Event Timestamps…", self.shiftTimeRequested.emit
+        )
+        self._find_replace_action = self._tools_menu.addAction(
+            "Find && Replace Events…", self.findReplaceRequested.emit
+        )
+        self._tools_button.setMenu(self._tools_menu)
+
         for btn in (
             self._jump_button,
             self._edit_button,
@@ -144,6 +165,7 @@ class BehaviorEventLogWidget(QtWidgets.QWidget):
         action_layout.setSpacing(4)
         for button in (self._jump_button, self._edit_button, self._review_button):
             action_layout.addWidget(button, 1)
+        action_layout.addWidget(self._tools_button, 0)
 
         button_layout = QtWidgets.QHBoxLayout()
         button_layout.setContentsMargins(0, 0, 0, 0)
@@ -333,6 +355,7 @@ class BehaviorEventLogWidget(QtWidgets.QWidget):
 
         self._undo_button.setEnabled(bool(self._events))
         self._clear_button.setEnabled(bool(self._events))
+        self._tools_button.setEnabled(bool(self._events))
         unconfirmed = sum(not event.confirmed for event in self._events)
         self._summary.setText(
             f"{len(display_events)} of {len(self._events)} events · "

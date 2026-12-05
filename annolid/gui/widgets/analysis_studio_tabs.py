@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from qtpy import QtCore, QtWidgets
+from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.gui.widgets._qc_ui_helpers import populate_sortable_table
 
@@ -108,6 +108,31 @@ class AnalysisStudioTabsMixin:
         top_bar.addWidget(self.open_md_btn)
         top_bar.addWidget(self.open_report_dir_btn)
         lay.addLayout(top_bar)
+
+        eco_bar = QtWidgets.QHBoxLayout()
+        self.export_movement_btn = QtWidgets.QPushButton(
+            "Export movement (.nc / .npz)…", page
+        )
+        self.export_movement_btn.setToolTip(
+            "Export calibrated pose dataset with physical units and hardware timestamps to movement format"
+        )
+        self.export_movement_btn.clicked.connect(self._export_movement_from_studio)
+        self.export_nwb_btn = QtWidgets.QPushButton("Export NWB (ndx-pose)…", page)
+        self.export_nwb_btn.setToolTip(
+            "Export DANDI-ready NWB file with PoseEstimation and optional TimeIntervals"
+        )
+        self.export_nwb_btn.clicked.connect(self._export_nwb_from_studio)
+        self.export_peth_btn = QtWidgets.QPushButton("Export PETH SVG…", page)
+        self.export_peth_btn.setToolTip(
+            "Compute peri-event time histogram (baseline z-score + permutation CI) from an external trace CSV and events CSV"
+        )
+        self.export_peth_btn.clicked.connect(self._export_peth_from_studio)
+        eco_bar.addWidget(QtWidgets.QLabel("Ecosystem & Multimodal:"))
+        eco_bar.addWidget(self.export_movement_btn)
+        eco_bar.addWidget(self.export_nwb_btn)
+        eco_bar.addWidget(self.export_peth_btn)
+        eco_bar.addStretch(1)
+        lay.addLayout(eco_bar)
 
         kpi_row = QtWidgets.QHBoxLayout()
         self.rep_status_val = self._make_kpi_card("Quality Gate")
@@ -502,6 +527,16 @@ class AnalysisStudioTabsMixin:
         )
         self.export_ethogram_svg_btn.setEnabled(False)
         self.export_ethogram_svg_btn.clicked.connect(self._export_behavior_ethogram_svg)
+        self.export_time_budget_svg_btn = QtWidgets.QPushButton(
+            "Export Time Budget SVG…", page
+        )
+        self.export_time_budget_svg_btn.setToolTip(
+            "Export BORIS-style dual-panel Duration & Occurrences Time Budget SVG chart"
+        )
+        self.export_time_budget_svg_btn.setEnabled(False)
+        self.export_time_budget_svg_btn.clicked.connect(
+            self._export_behavior_time_budget_svg
+        )
         self.export_transitions_btn = QtWidgets.QPushButton(
             "Export Transitions SVG / DOT…", page
         )
@@ -516,6 +551,7 @@ class AnalysisStudioTabsMixin:
         ctrl.addWidget(self.beh_exclude_edit, 1)
         ctrl.addWidget(self.run_behavior_btn)
         ctrl.addWidget(self.export_ethogram_svg_btn)
+        ctrl.addWidget(self.export_time_budget_svg_btn)
         ctrl.addWidget(self.export_transitions_btn)
         lay.addLayout(ctrl)
 
@@ -554,6 +590,43 @@ class AnalysisStudioTabsMixin:
         qc_ctrl.addStretch(1)
         qc_ctrl.addWidget(self.export_beh_qc_btn)
         lay.addLayout(qc_ctrl)
+
+        boris_ctrl = QtWidgets.QHBoxLayout()
+        self.beh_include_modifiers_cb = QtWidgets.QCheckBox("Include modifiers", page)
+        self.beh_include_modifiers_cb.setChecked(False)
+        self.beh_include_modifiers_cb.setToolTip(
+            "Stratify time-budget and binned rows by BORIS modifier combination"
+        )
+        self.beh_latency_ref_edit = QtWidgets.QLineEdit(page)
+        self.beh_latency_ref_edit.setPlaceholderText(
+            "Cue ref(s) for latency (e.g. tone_cue, door_open)"
+        )
+        self.beh_latency_ref_edit.setToolTip(
+            "Compute BORIS-style cue-to-target latency from comma-separated reference behavior(s)"
+        )
+        self.export_boris_formats_btn = QtWidgets.QPushButton(
+            "Export BORIS / SRT / TextGrid…", page
+        )
+        self.export_boris_formats_btn.setToolTip(
+            "Export events as BORIS Binary Table CSV, Behatrix Sequences TXT, Praat TextGrid, SubRip SRT, or SDIS"
+        )
+        self.export_boris_formats_btn.setEnabled(False)
+        self.export_boris_formats_btn.clicked.connect(
+            self._export_behavior_ecosystem_formats
+        )
+        self.export_beh_xlsx_btn = QtWidgets.QPushButton("Export Excel (.xlsx)…", page)
+        self.export_beh_xlsx_btn.setToolTip(
+            "Export multi-sheet Excel workbook (Time Budget, Binned, Latency, Co-occurrence, Transitions, Events)"
+        )
+        self.export_beh_xlsx_btn.setEnabled(False)
+        self.export_beh_xlsx_btn.clicked.connect(self._export_behavior_xlsx_workbook)
+        boris_ctrl.addWidget(self.beh_include_modifiers_cb)
+        boris_ctrl.addSpacing(10)
+        boris_ctrl.addWidget(QtWidgets.QLabel("Latency Cue Ref(s):"))
+        boris_ctrl.addWidget(self.beh_latency_ref_edit, 1)
+        boris_ctrl.addWidget(self.export_boris_formats_btn)
+        boris_ctrl.addWidget(self.export_beh_xlsx_btn)
+        lay.addLayout(boris_ctrl)
 
         self.beh_qc_summary_label = QtWidgets.QLabel(
             "Run Time Budget & Ethogram QC to inspect intervals, binned budgets, and schema/ethogram consistency alerts.",
@@ -615,9 +688,27 @@ class AnalysisStudioTabsMixin:
             lambda r, _c: self._emit_row_frame(self.beh_qc_table, r, fallback_col=0)
         )
 
+        self.beh_latency_table = _configure_table(
+            QtWidgets.QTableWidget(self.beh_subtabs),
+            [
+                "Subject",
+                "Reference",
+                "Target",
+                "Cues",
+                "Paired",
+                "Censored",
+                "First (s)",
+                "Mean (s)",
+                "Median (s)",
+                "Min–Max (s)",
+            ],
+        )
+        self.beh_latency_table.setSortingEnabled(True)
+
         self.beh_subtabs.addTab(self.beh_summary_table, "Time Budget (0)")
         self.beh_subtabs.addTab(self.beh_binned_table, "Binned (0)")
         self.beh_subtabs.addTab(self.beh_qc_table, "Ethogram QC (0)")
+        self.beh_subtabs.addTab(self.beh_latency_table, "Latency (0)")
         lay.addWidget(self.beh_subtabs, 1)
         return page
 
@@ -649,6 +740,10 @@ class AnalysisStudioTabsMixin:
         self.irr_tol_spin.setDecimals(2)
         self.irr_tol_spin.setValue(0.50)
         self.irr_pool_chk = QtWidgets.QCheckBox("Pool subjects", page)
+        self.irr_include_modifiers_cb = QtWidgets.QCheckBox("Include modifiers", page)
+        self.irr_include_modifiers_cb.setToolTip(
+            "Compare behavior + modifier combinations (BORIS v9.6+ modifier-aware IRR)"
+        )
         self.run_irr_btn = QtWidgets.QPushButton("Compute IRR & Disagreements", page)
         self.export_irr_dis_btn = QtWidgets.QPushButton(
             "Export Disagreements CSV…", page
@@ -664,6 +759,7 @@ class AnalysisStudioTabsMixin:
         ctrl.addWidget(QtWidgets.QLabel("Onset Tol (s):"))
         ctrl.addWidget(self.irr_tol_spin)
         ctrl.addWidget(self.irr_pool_chk)
+        ctrl.addWidget(self.irr_include_modifiers_cb)
         ctrl.addWidget(self.run_irr_btn)
         ctrl.addWidget(self.export_irr_dis_btn)
         ctrl.addStretch(1)
@@ -674,11 +770,13 @@ class AnalysisStudioTabsMixin:
         self.irr_fleiss_val = self._make_kpi_card("Macro Fleiss κ")
         self.irr_alpha_val = self._make_kpi_card("Krippendorff α")
         self.irr_f1_val = self._make_kpi_card("Bout Onset F1")
+        self.irr_nw_val = self._make_kpi_card("Seq Sim (N-W)")
         for v in (
             self.irr_kappa_val,
             self.irr_fleiss_val,
             self.irr_alpha_val,
             self.irr_f1_val,
+            self.irr_nw_val,
         ):
             kpi_row.addWidget(v._card_frame)  # type: ignore[attr-defined]
         lay.addLayout(kpi_row)
@@ -763,17 +861,46 @@ class AnalysisStudioTabsMixin:
             "Export Comparisons CSV…", page
         )
         self.export_cohort_cmp_btn.setEnabled(False)
+        self.export_cohort_synthetic_btn = QtWidgets.QPushButton(
+            "Export Synthetic Budget CSV…", page
+        )
+        self.export_cohort_synthetic_btn.setToolTip(
+            "Export BORIS-style wide Synthetic Time Budget CSV across all cohort observations"
+        )
+        self.export_cohort_synthetic_btn.setEnabled(False)
+        self.export_cohort_report_btn = QtWidgets.QPushButton(
+            "Export HTML / MD Report…", page
+        )
+        self.export_cohort_report_btn.setToolTip(
+            "Export self-contained Cohort HTML5 + Markdown report bundle with group bar charts & transition diagram SVGs"
+        )
+        self.export_cohort_report_btn.setEnabled(False)
+        self.export_cohort_xlsx_btn = QtWidgets.QPushButton(
+            "Export Excel (.xlsx)…", page
+        )
+        self.export_cohort_xlsx_btn.setToolTip(
+            "Export multi-sheet Cohort Excel workbook (Group Summary, Comparisons, Synthetic Budget, Transitions)"
+        )
+        self.export_cohort_xlsx_btn.setEnabled(False)
         self.run_cohort_btn.clicked.connect(
             lambda: self._dispatch_task(
                 "cohort", self._prepare_cohort_job, is_preparer=True
             )
         )
         self.export_cohort_cmp_btn.clicked.connect(self._export_cohort_comparisons_csv)
+        self.export_cohort_synthetic_btn.clicked.connect(
+            self._export_cohort_synthetic_budget_csv
+        )
+        self.export_cohort_report_btn.clicked.connect(self._export_cohort_report_bundle)
+        self.export_cohort_xlsx_btn.clicked.connect(self._export_cohort_xlsx_workbook)
 
         ctrl.addWidget(QtWidgets.QLabel("Analysis Unit:"))
         ctrl.addWidget(self.cohort_unit_combo)
         ctrl.addWidget(self.run_cohort_btn)
         ctrl.addWidget(self.export_cohort_cmp_btn)
+        ctrl.addWidget(self.export_cohort_synthetic_btn)
+        ctrl.addWidget(self.export_cohort_report_btn)
+        ctrl.addWidget(self.export_cohort_xlsx_btn)
         ctrl.addStretch(1)
         lay.addLayout(ctrl)
 
@@ -812,7 +939,16 @@ class AnalysisStudioTabsMixin:
 
         self.cohort_transitions_table = _configure_table(
             QtWidgets.QTableWidget(splitter),
-            ["Group", "From Behavior", "To Behavior", "Count", "Probability", "Lift"],
+            [
+                "Group",
+                "From Behavior",
+                "To Behavior",
+                "Count",
+                "Probability",
+                "Lift",
+                "Perm p",
+                "Direction",
+            ],
         )
         self.cohort_transitions_table.setSortingEnabled(True)
 
@@ -874,6 +1010,88 @@ class AnalysisStudioTabsMixin:
         if chosen:
             self.calibration_edit.setText(chosen)
 
+    def _open_spatial_calibrator(self) -> None:
+        from annolid.gui.widgets.spatial_calibration_dialog import (
+            SpatialCalibrationDialog,
+        )
+
+        owner = getattr(self, "_owner_window", None)
+        owner_img = getattr(owner, "image", None) if owner is not None else None
+        qimg = (
+            owner_img
+            if isinstance(owner_img, QtGui.QImage) and not owner_img.isNull()
+            else None
+        )
+        src_hint = self.source_edit.text().strip() or (
+            getattr(owner, "video_file", None) if owner is not None else None
+        )
+        dlg = SpatialCalibrationDialog(
+            image=qimg,
+            source_path=src_hint,
+            parent=self,
+        )
+        if dlg.exec() == QtWidgets.QDialog.Accepted and dlg.calibration is not None:
+            cal = dlg.calibration
+            self.px_per_cm_spin.setValue(float(cal.px_per_cm_nominal))
+            if dlg.saved_path is not None:
+                self.calibration_edit.setText(str(dlg.saved_path))
+            self.status_label.setText(f"Applied calibration: {cal.summary_label()}")
+
+    def _browse_timestamps_csv(self) -> None:
+        chosen, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Select Hardware Frame Timestamps CSV",
+            self.timestamps_csv_edit.text().strip() or str(Path.cwd()),
+            "CSV/TSV Files (*.csv *.tsv);;All Files (*)",
+        )
+        if chosen:
+            self.timestamps_csv_edit.setText(chosen)
+
+    def _browse_blinding_manifest(self) -> None:
+        chosen, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Select Blinding Manifest JSON",
+            self.blinding_manifest_edit.text().strip() or str(Path.cwd()),
+            "JSON Files (*.json)",
+        )
+        if chosen:
+            self.blinding_manifest_edit.setText(chosen)
+
+    def _check_source_timing(self) -> None:
+        raw = self.source_edit.text().strip()
+        if not raw:
+            self.status_label.setText("Select a video source first to check timing.")
+            return
+        src = Path(raw).expanduser().resolve()
+        if not src.is_file() or src.suffix.lower() not in {
+            ".mp4",
+            ".avi",
+            ".mov",
+            ".mkv",
+            ".webm",
+            ".m4v",
+        }:
+            self.status_label.setText(
+                "Timing check applies to video files (.mp4, .avi, .mov, .mkv, .webm, .m4v)."
+            )
+            return
+        try:
+            from annolid.core.media.timing import inspect_video_timing
+
+            rep = inspect_video_timing(src)
+            if rep.is_vfr:
+                self.status_label.setText(
+                    f"VFR / timing warning: eff={rep.effective_fps} Hz, "
+                    f"gaps={len(rep.dropped_frame_gaps)}. {rep.recommendation}"
+                )
+            else:
+                self.status_label.setText(
+                    f"Timing OK (CFR): nominal={rep.nominal_fps} Hz, "
+                    f"effective={rep.effective_fps} Hz ({rep.probed_frames} packets checked)."
+                )
+        except Exception as exc:
+            self.status_label.setText(f"Timing check failed: {exc}")
+
     def _add_irr_csvs(self) -> None:
         files, _ = QtWidgets.QFileDialog.getOpenFileNames(
             self,
@@ -917,3 +1135,117 @@ class AnalysisStudioTabsMixin:
         )
         if chosen:
             self.cohort_meta_edit.setText(chosen)
+
+    def _export_movement_from_studio(self) -> None:
+        src = self.source_edit.text().strip()
+        if not src:
+            self.status_label.setText(
+                "Specify a source tracking CSV or annotation dir first."
+            )
+            return
+        dst, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export movement Dataset",
+            "pose_movement.npz",
+            "movement NPZ/NetCDF (*.npz *.nc)",
+        )
+        if not dst:
+            return
+        try:
+            from annolid.annotation.pose_interop import read_pose_dataset
+            from annolid.annotation.pose_interop.nwb_movement import (
+                export_pose_to_movement,
+            )
+
+            ds = read_pose_dataset(src)
+            ppc = float(self.px_per_cm_spin.value())
+            out = export_pose_to_movement(
+                ds,
+                dst,
+                fps=float(self.fps_spin.value() or 30.0),
+                px_per_cm=ppc if ppc > 0.0 else None,
+                calibration=self.calibration_edit.text().strip() or None,
+                timestamps=self.timestamps_csv_edit.text().strip() or None,
+            )
+            self.status_label.setText(
+                f"Exported movement ({out['format']}, shape={out['shape']}) -> {Path(out['output_path']).name}"
+            )
+        except Exception as exc:
+            self.status_label.setText(f"movement export failed: {exc}")
+
+    def _export_nwb_from_studio(self) -> None:
+        src = self.source_edit.text().strip()
+        if not src:
+            self.status_label.setText(
+                "Specify a source tracking CSV or annotation dir first."
+            )
+            return
+        dst, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export NWB (ndx-pose)", "session.nwb", "NWB Files (*.nwb)"
+        )
+        if not dst:
+            return
+        try:
+            from annolid.annotation.pose_interop import read_pose_dataset
+            from annolid.annotation.pose_interop.nwb_movement import export_pose_to_nwb
+
+            ds = read_pose_dataset(src)
+            ppc = float(self.px_per_cm_spin.value())
+            out = export_pose_to_nwb(
+                ds,
+                dst,
+                fps=float(self.fps_spin.value() or 30.0),
+                px_per_cm=ppc if ppc > 0.0 else None,
+                calibration=self.calibration_edit.text().strip() or None,
+                timestamps=self.timestamps_csv_edit.text().strip() or None,
+                behavior_events_csv=self.events_csv_edit.text().strip() or None,
+            )
+            self.status_label.setText(
+                f"Exported NWB -> {Path(out['output_path']).name}"
+            )
+        except Exception as exc:
+            self.status_label.setText(f"NWB export failed: {exc}")
+
+    def _export_peth_from_studio(self) -> None:
+        ev_csv = self.events_csv_edit.text().strip()
+        if not ev_csv:
+            self.status_label.setText(
+                "Specify a Behavior Events CSV first for PETH export."
+            )
+            return
+        ext_csv, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Select External Physiology / Signal CSV",
+            str(Path.cwd()),
+            "CSV/TSV Files (*.csv *.tsv)",
+        )
+        if not ext_csv:
+            return
+        svg_dst, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save PETH SVG", "peth.svg", "SVG Files (*.svg)"
+        )
+        if not svg_dst:
+            return
+        try:
+            from annolid.behavior.event_utils import read_parsed_event_rows
+            from annolid.behavior.external_data import (
+                ExternalDataStreamSpec,
+                compute_peri_event_histogram,
+                load_external_data_stream,
+                write_peth_svg,
+            )
+            from annolid.behavior.time_budget import extract_behavior_intervals
+
+            stream = load_external_data_stream(
+                ExternalDataStreamSpec(file_path=ext_csv, title=Path(ext_csv).stem)
+            )
+            intervals, _ = extract_behavior_intervals(
+                read_parsed_event_rows(Path(ev_csv))
+            )
+            peth = compute_peri_event_histogram(stream, intervals)
+            write_peth_svg(peth, svg_dst)
+            self.status_label.setText(
+                f"Exported PETH SVG (n={peth.n_trials}, peak={peth.peak_value:.2f}) -> {Path(svg_dst).name}"
+            )
+        except Exception as exc:
+            self.status_label.setText(f"PETH export failed: {exc}")

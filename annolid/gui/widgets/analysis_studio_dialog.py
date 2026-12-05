@@ -169,9 +169,43 @@ class AnalysisStudioWidget(
         )
         self.calibration_browse_btn = QtWidgets.QPushButton("Calibration…", self)
         self.calibration_browse_btn.clicked.connect(self._browse_calibration_file)
+        self.calibrate_interactive_btn = QtWidgets.QPushButton("Calibrate…", self)
+        self.calibrate_interactive_btn.setToolTip(
+            "Launch interactive 2-point ruler or 4-corner perspective homography calibrator on a video frame"
+        )
+        self.calibrate_interactive_btn.clicked.connect(self._open_spatial_calibrator)
         calib_row.addWidget(self.calibration_edit, 1)
         calib_row.addWidget(self.calibration_browse_btn)
+        calib_row.addWidget(self.calibrate_interactive_btn)
         ctx_grid.addLayout(calib_row, 2, 1, 1, 6)
+
+        rigor_row = QtWidgets.QHBoxLayout()
+        rigor_row.addWidget(QtWidgets.QLabel("Timestamps CSV:"))
+        self.timestamps_csv_edit = QtWidgets.QLineEdit(self)
+        self.timestamps_csv_edit.setPlaceholderText(
+            "Optional hardware frame timestamps CSV (Miniscope, Bonsai, FLIR)"
+        )
+        self.timestamps_browse_btn = QtWidgets.QPushButton("Timestamps…", self)
+        self.timestamps_browse_btn.clicked.connect(self._browse_timestamps_csv)
+        self.check_timing_btn = QtWidgets.QPushButton("Check Timing", self)
+        self.check_timing_btn.setToolTip(
+            "Inspect source video for Variable Frame Rate (VFR) drift or dropped frames"
+        )
+        self.check_timing_btn.clicked.connect(self._check_source_timing)
+        rigor_row.addWidget(self.timestamps_csv_edit, 1)
+        rigor_row.addWidget(self.timestamps_browse_btn)
+        rigor_row.addWidget(self.check_timing_btn)
+        rigor_row.addSpacing(8)
+        rigor_row.addWidget(QtWidgets.QLabel("Blinding:"))
+        self.blinding_manifest_edit = QtWidgets.QLineEdit(self)
+        self.blinding_manifest_edit.setPlaceholderText(
+            "Optional blinding_manifest.json for ARRIVE 2.0 report card"
+        )
+        self.blinding_browse_btn = QtWidgets.QPushButton("Manifest…", self)
+        self.blinding_browse_btn.clicked.connect(self._browse_blinding_manifest)
+        rigor_row.addWidget(self.blinding_manifest_edit, 1)
+        rigor_row.addWidget(self.blinding_browse_btn)
+        ctx_grid.addLayout(rigor_row, 3, 1, 1, 6)
         root.addWidget(ctx_group)
 
         # Main 6-Tab Workbench
@@ -480,17 +514,27 @@ class AnalysisStudioWidget(
             self._last_behavior_result = result
             has_intervals = bool(result.get("intervals"))
             self.export_ethogram_svg_btn.setEnabled(has_intervals)
+            self.export_time_budget_svg_btn.setEnabled(bool(result.get("summary")))
             self.export_transitions_btn.setEnabled(bool(result.get("transitions")))
             self.export_beh_qc_btn.setEnabled(result.get("qc") is not None)
+            self.export_boris_formats_btn.setEnabled(bool(result.get("raw_rows")))
+            self.export_beh_xlsx_btn.setEnabled(
+                bool(result.get("summary") or result.get("raw_rows"))
+            )
             summary = result["summary"]
             binned = result["binned"]
+            latencies = result.get("latencies") or []
             qc = result["qc"]
             _fill_table_rows(
                 self.beh_summary_table,
                 [
                     [
                         r.subject,
-                        r.behavior,
+                        (
+                            f"{r.behavior} ({'|'.join(r.modifiers)})"
+                            if getattr(r, "modifiers", ())
+                            else r.behavior
+                        ),
                         r.occurrences,
                         _fmt_num(r.total_duration, 3),
                         _fmt_num(r.mean_duration, 3),
@@ -511,7 +555,11 @@ class AnalysisStudioWidget(
                         idx,
                         f"{b.bin_start:.1f}–{b.bin_end:.1f}",
                         b.subject,
-                        b.behavior,
+                        (
+                            f"{b.behavior} ({'|'.join(b.modifiers)})"
+                            if getattr(b, "modifiers", ())
+                            else b.behavior
+                        ),
                         int(getattr(b, "occurrences", 0)),
                         _fmt_num(b.duration, 3),
                         _fmt_num(
@@ -526,6 +574,31 @@ class AnalysisStudioWidget(
                 ],
             )
             self.beh_subtabs.setTabText(1, f"Binned ({len(binned)})")
+
+            _fill_table_rows(
+                self.beh_latency_table,
+                [
+                    [
+                        row.subject,
+                        row.reference_behavior,
+                        row.target_behavior,
+                        row.reference_count,
+                        row.paired_count,
+                        row.censored_count,
+                        _fmt_num(row.first_latency, 3),
+                        _fmt_num(row.mean_latency, 3),
+                        _fmt_num(row.median_latency, 3),
+                        (
+                            f"{row.min_latency:.3f}–{row.max_latency:.3f}"
+                            if row.min_latency is not None
+                            and row.max_latency is not None
+                            else "—"
+                        ),
+                    ]
+                    for row in latencies
+                ],
+            )
+            self.beh_subtabs.setTabText(3, f"Latency ({len(latencies)})")
 
             qc_status = (
                 "FAILED"
@@ -556,6 +629,9 @@ class AnalysisStudioWidget(
             self.irr_fleiss_val.setText(_fmt_num(d.get("macro_fleiss_kappa"), 3))
             self.irr_alpha_val.setText(_fmt_num(d.get("macro_krippendorff_alpha"), 3))
             self.irr_f1_val.setText(_fmt_num(d.get("macro_onset_f1"), 3))
+            self.irr_nw_val.setText(
+                _fmt_num(d.get("macro_sequence_similarity"), 1, "%")
+            )
             _fill_table_rows(
                 self.irr_rows_table,
                 [
@@ -606,6 +682,11 @@ class AnalysisStudioWidget(
         if task_name == "cohort":
             self._last_cohort_report = result
             self.export_cohort_cmp_btn.setEnabled(bool(result.comparisons))
+            self.export_cohort_synthetic_btn.setEnabled(
+                bool(getattr(result, "subject_rows", None))
+            )
+            self.export_cohort_report_btn.setEnabled(True)
+            self.export_cohort_xlsx_btn.setEnabled(True)
             d = result.to_dict()
             _fill_table_rows(
                 self.cohort_cmp_table,
@@ -646,6 +727,10 @@ class AnalysisStudioWidget(
                     for g in (d.get("group_summaries") or [])
                 ],
             )
+            sig_lookup = {
+                (s.get("group"), s.get("from_behavior"), s.get("to_behavior")): s
+                for s in (d.get("transition_significance") or [])
+            }
             _fill_table_rows(
                 self.cohort_transitions_table,
                 [
@@ -656,6 +741,29 @@ class AnalysisStudioWidget(
                         t.get("count", 0),
                         _fmt_num(t.get("probability"), 3),
                         _fmt_num(t.get("lift"), 3),
+                        _fmt_num(
+                            (
+                                sig_lookup.get(
+                                    (
+                                        t.get("group"),
+                                        t.get("from_behavior"),
+                                        t.get("to_behavior"),
+                                    )
+                                )
+                                or {}
+                            ).get("p_value_two_sided"),
+                            4,
+                        ),
+                        (
+                            sig_lookup.get(
+                                (
+                                    t.get("group"),
+                                    t.get("from_behavior"),
+                                    t.get("to_behavior"),
+                                )
+                            )
+                            or {}
+                        ).get("direction", "—"),
                     ]
                     for t in (d.get("transitions") or [])
                 ],

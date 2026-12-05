@@ -12,16 +12,23 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.behavior.cohort import (
+    compute_observation_transition_permutations,
     compute_observation_transitions,
     write_cohort_comparisons_csv,
     write_transitions_graphviz_dot,
     write_transitions_svg,
 )
-from annolid.behavior.ethogram import write_ethogram_svg
+from annolid.behavior.cohort_reporting import (
+    write_behavior_excel_workbook,
+    write_cohort_report_bundle,
+)
+from annolid.behavior.ethogram import write_ethogram_svg, write_time_budget_svg
 from annolid.behavior.irr import write_irr_disagreements_csv
 from annolid.behavior.qc import write_qc_issues_csv, write_qc_report_json
 from annolid.behavior.time_budget import (
     _read_event_rows,
+    compute_behavior_cooccurrence,
+    compute_behavior_latency,
     compute_binned_time_budget,
     extract_behavior_intervals,
     summarize_intervals,
@@ -31,6 +38,7 @@ from annolid.services.behavior_analytics import (
     run_behavior_irr,
     run_behavior_qc,
 )
+from annolid.utils.atomic_io import atomic_write_text
 from annolid.utils.logger import logger
 
 if TYPE_CHECKING:
@@ -107,6 +115,16 @@ class AnalysisStudioRunnersMixin:
 
     def _effective_calibration_path(self) -> Optional[Path]:
         txt = self.calibration_edit.text().strip()
+        return Path(txt).expanduser().resolve() if txt else None
+
+    def _effective_timestamps_path(self) -> Optional[Path]:
+        edit = getattr(self, "timestamps_csv_edit", None)
+        txt = edit.text().strip() if edit is not None else ""
+        return Path(txt).expanduser().resolve() if txt else None
+
+    def _effective_blinding_manifest_path(self) -> Optional[Path]:
+        edit = getattr(self, "blinding_manifest_edit", None)
+        txt = edit.text().strip() if edit is not None else ""
         return Path(txt).expanduser().resolve() if txt else None
 
     def _resolve_tracking_input(self) -> Path:
@@ -224,28 +242,47 @@ class AnalysisStudioRunnersMixin:
         z_text = self.zone_file_edit.text().strip()
         zone_path = Path(z_text).expanduser().resolve() if z_text else None
         cal_path = self._effective_calibration_path()
+        ts_path = self._effective_timestamps_path()
+        blind_path = self._effective_blinding_manifest_path()
         fps_val = self._effective_fps()
         ppc_val = self._effective_px_per_cm()
         title = self.report_title_edit.text().strip() or None
+        excl_raw = self.beh_exclude_edit.text().strip()
+        exclude_behaviors = [
+            x.strip() for x in excl_raw.split(",") if x.strip()
+        ] or None
+        include_mods = bool(self.beh_include_modifiers_cb.isChecked())
+        lat_raw = self.beh_latency_ref_edit.text().strip()
+        latency_refs = [x.strip() for x in lat_raw.split(",") if x.strip()] or None
+        bin_w = float(self.beh_bin_spin.value())
 
         def _job() -> UnifiedReportArtifacts:
-            require_pandas = _resolve_studio_symbol(
-                "_require_pandas_analytics", _require_pandas_analytics
-            )
-            require_pandas("Unified Report generation")
             from annolid.services.unified_reporting import (
                 build_unified_analysis_report,
+                is_behavior_events_file,
             )
+
+            if not is_behavior_events_file(src_path):
+                require_pandas = _resolve_studio_symbol(
+                    "_require_pandas_analytics", _require_pandas_analytics
+                )
+                require_pandas("Unified Report generation")
 
             return build_unified_analysis_report(
                 src_path,
                 events_csv=ev_path,
                 zone_file=zone_path,
                 calibration_path=cal_path,
+                timestamps_csv=ts_path,
+                blinding_manifest=blind_path,
                 fps=fps_val,
                 px_per_cm=ppc_val,
                 title=title,
                 include_plots=True,
+                exclude_behaviors=exclude_behaviors,
+                include_modifiers=include_mods,
+                behavior_bin_size=bin_w if bin_w > 0 else None,
+                latency_references=latency_refs,
             )
 
         return _job
@@ -371,6 +408,7 @@ class AnalysisStudioRunnersMixin:
         fps_val = self._effective_fps()
         ppc_val = self._effective_px_per_cm()
         cal_path = self._effective_calibration_path()
+        ts_path = self._effective_timestamps_path()
         freeze_thr = float(self.freeze_thresh_spin.value())
         min_freeze_s = float(self.min_freeze_dur_spin.value())
 
@@ -386,6 +424,7 @@ class AnalysisStudioRunnersMixin:
                 fps=fps_val,
                 px_per_cm=ppc_val,
                 calibration=cal_path,
+                timestamps=ts_path,
                 freeze_speed_threshold=freeze_thr if freeze_thr > 0 else None,
                 min_freeze_duration_s=min_freeze_s,
             )
@@ -402,6 +441,9 @@ class AnalysisStudioRunnersMixin:
         ] or None
         use_schema = bool(self.beh_use_project_schema_cb.isChecked())
         strict_schema = bool(self.beh_strict_schema_cb.isChecked())
+        include_mods = bool(self.beh_include_modifiers_cb.isChecked())
+        latency_raw = self.beh_latency_ref_edit.text().strip()
+        latency_refs = [x.strip() for x in latency_raw.split(",") if x.strip()]
         owner_schema = (
             getattr(self._owner_window, "project_schema", None)
             if (use_schema and self._owner_window is not None)
@@ -416,22 +458,51 @@ class AnalysisStudioRunnersMixin:
                     intervals,
                     session_duration=sess_dur if sess_dur > 0 else None,
                     exclude_behaviors=exclude_behaviors,
+                    include_modifiers=include_mods,
                 )
                 binned = (
-                    compute_binned_time_budget(intervals, bin_w) if bin_w > 0 else []
+                    compute_binned_time_budget(
+                        intervals,
+                        bin_w,
+                        include_modifiers=include_mods,
+                    )
+                    if bin_w > 0
+                    else []
                 )
+                latencies = (
+                    compute_behavior_latency(intervals, latency_refs)
+                    if latency_refs
+                    else []
+                )
+                if latency_refs and not latencies:
+                    latencies = compute_behavior_latency(
+                        intervals, latency_refs, within_subject=False
+                    )
                 transitions = compute_observation_transitions(intervals)
+                transition_sig = (
+                    compute_observation_transition_permutations(
+                        intervals, n_permutations=200
+                    )
+                    if transitions
+                    else ()
+                )
+                cooccurrence = compute_behavior_cooccurrence(intervals)
                 qc_report = run_behavior_qc(
                     ev_path,
                     schema=owner_schema,
                     strict_schema=strict_schema,
                 )
                 return {
+                    "raw_rows": rows,
                     "intervals": intervals,
                     "transitions": transitions,
+                    "transition_significance": transition_sig,
+                    "cooccurrence": cooccurrence,
                     "exclude_behaviors": exclude_behaviors,
+                    "include_modifiers": include_mods,
                     "summary": summary,
                     "binned": binned,
+                    "latencies": latencies,
                     "warnings": warnings,
                     "qc": qc_report,
                     "used_schema": owner_schema is not None,
@@ -452,6 +523,7 @@ class AnalysisStudioRunnersMixin:
         bin_s = float(self.irr_bin_spin.value())
         tol_s = float(self.irr_tol_spin.value())
         pool_subjs = bool(self.irr_pool_chk.isChecked())
+        include_mods = bool(self.irr_include_modifiers_cb.isChecked())
 
         def _job() -> Any:
             return run_behavior_irr(
@@ -459,6 +531,7 @@ class AnalysisStudioRunnersMixin:
                 bin_seconds=bin_s,
                 onset_tolerance_seconds=tol_s,
                 pool_subjects=pool_subjs,
+                include_modifiers=include_mods,
             )
 
         return _job
@@ -480,11 +553,13 @@ class AnalysisStudioRunnersMixin:
                     events_csvs=[target],
                     metadata_csv=meta_p,
                     analysis_unit=unit,
+                    transition_permutations=200,
                 )
             return run_behavior_cohort(
                 manifest_path=target,
                 metadata_csv=meta_p,
                 analysis_unit=unit,
+                transition_permutations=200,
             )
 
         return _job
@@ -788,6 +863,159 @@ class AnalysisStudioRunnersMixin:
             )
             self.status_label.setText(f"Exported cohort comparisons to {chosen}")
 
+    def _export_cohort_synthetic_budget_csv(
+        self, output_path: Optional[Path | str] = None
+    ) -> Optional[Path]:
+        """Export a BORIS-style wide Synthetic Time Budget CSV from the cohort report."""
+        report = self._last_cohort_report
+        if report is None or not getattr(report, "subject_rows", None):
+            return None
+        if output_path is None:
+            chosen, _ = QtWidgets.QFileDialog.getSaveFileName(
+                self,
+                "Export BORIS Synthetic Time Budget CSV",
+                "cohort_synthetic_time_budget.csv",
+                "CSV Files (*.csv);;TSV Files (*.tsv)",
+            )
+            if not chosen:
+                return None
+            out = Path(chosen)
+        else:
+            out = Path(output_path)
+
+        behaviors = sorted({r.behavior for r in report.subject_rows if r.behavior})
+        meta_keys: List[str] = []
+        for r in report.subject_rows:
+            for k in (r.metadata or {}).keys():
+                if k != "group" and k not in meta_keys:
+                    meta_keys.append(k)
+
+        grouped: Dict[tuple[str, str], Dict[str, Any]] = {}
+        for r in report.subject_rows:
+            key = (r.recording_id, r.subject)
+            entry = grouped.setdefault(
+                key,
+                {
+                    "group": r.group,
+                    "metadata": dict(r.metadata or {}),
+                    "metrics": {},
+                },
+            )
+            entry["metrics"][r.behavior] = (
+                int(r.occurrences),
+                float(r.total_duration_s),
+                float(r.percent_of_session),
+            )
+
+        headers = ["Observation id", "Subject", "group", *meta_keys]
+        for b in behaviors:
+            headers.extend(
+                [f"{b}: occurrences", f"{b}: total duration (s)", f"{b}: % of session"]
+            )
+
+        delim = "\t" if out.suffix.lower() == ".tsv" else ","
+        buf = io.StringIO()
+        writer = csv.writer(buf, delimiter=delim)
+        writer.writerow(headers)
+        for (obs_id, subj), info in sorted(grouped.items()):
+            rec: List[Any] = [
+                obs_id,
+                subj,
+                info["group"],
+                *[info["metadata"].get(k, "") for k in meta_keys],
+            ]
+            for b in behaviors:
+                occ, dur, pct = info["metrics"].get(b, (0, 0.0, 0.0))
+                rec.extend([occ, round(dur, 6), round(pct, 4)])
+            writer.writerow(rec)
+
+        atomic_write_text(out, buf.getvalue(), encoding="utf-8")
+        self.status_label.setText(f"Exported synthetic time budget to {out}")
+        return out
+
+    def _export_behavior_ecosystem_formats(
+        self,
+        output_path: Optional[Path | str] = None,
+        *,
+        selected_filter: str = "",
+    ) -> Optional[Path]:
+        """Export behavior events in BORIS ecosystem formats (Binary, Sequences, TextGrid, SRT, SDIS)."""
+        if not self._last_behavior_result:
+            return None
+        raw_rows = self._last_behavior_result.get("raw_rows") or []
+        if not raw_rows:
+            return None
+
+        sel_filter = selected_filter
+        if output_path is None:
+            chosen, sel_filter = QtWidgets.QFileDialog.getSaveFileName(
+                self,
+                "Export Behavior Events (BORIS Ecosystem Format)",
+                "behavior_binary_table.csv",
+                (
+                    "BORIS Binary Table CSV (*.csv);;"
+                    "Behavioral Sequences TXT (*.txt);;"
+                    "Praat TextGrid (*.TextGrid);;"
+                    "SubRip Subtitles (*.srt);;"
+                    "SDIS Timed (*.sds)"
+                ),
+            )
+            if not chosen:
+                return None
+            out = Path(chosen)
+        else:
+            out = Path(output_path)
+
+        from annolid.behavior.boris_io import (
+            write_behavioral_sequences,
+            write_boris_binary_table_csv,
+            write_events_srt,
+            write_praat_textgrid,
+            write_sdis,
+        )
+
+        include_mods = bool(self._last_behavior_result.get("include_modifiers", False))
+        schema = (
+            getattr(self._owner_window, "project_schema", None)
+            if self._owner_window is not None
+            else None
+        )
+        ext = out.suffix.lower()
+        if ext == ".textgrid" or "TextGrid" in sel_filter:
+            if ext != ".textgrid":
+                out = out.with_suffix(".TextGrid")
+            write_praat_textgrid(raw_rows, out, include_modifiers=include_mods)
+        elif ext == ".srt" or "SubRip" in sel_filter:
+            if ext != ".srt":
+                out = out.with_suffix(".srt")
+            write_events_srt(raw_rows, out)
+        elif ext == ".sds" or "SDIS" in sel_filter:
+            if ext != ".sds":
+                out = out.with_suffix(".sds")
+            write_sdis(raw_rows, out)
+        elif ext == ".txt" or "Sequences" in sel_filter:
+            if ext != ".txt":
+                out = out.with_suffix(".txt")
+            write_behavioral_sequences(raw_rows, out, include_modifiers=include_mods)
+        else:
+            if ext not in {".csv", ".tsv"}:
+                out = out.with_suffix(".csv")
+            bin_w = float(self.beh_bin_spin.value())
+            schema_behaviors = (
+                [b.code for b in schema.behaviors if b.code]
+                if (schema is not None and not include_mods)
+                else None
+            )
+            write_boris_binary_table_csv(
+                raw_rows,
+                out,
+                time_bin_s=bin_w if bin_w > 0 else 1.0,
+                behaviors=schema_behaviors,
+                include_modifiers=include_mods,
+            )
+        self.status_label.setText(f"Exported behavior events to {out}")
+        return out
+
     def _export_behavior_ethogram_svg(self) -> None:
         if not self._last_behavior_result:
             return
@@ -815,6 +1043,119 @@ class AnalysisStudioRunnersMixin:
         )
         self.status_label.setText(f"Exported ethogram SVG to {chosen}")
 
+    def _export_behavior_time_budget_svg(
+        self, output_path: Optional[Path | str] = None
+    ) -> Optional[Path]:
+        if not self._last_behavior_result:
+            return None
+        summary = self._last_behavior_result.get("summary") or []
+        if not summary:
+            return None
+        if output_path is None:
+            chosen, _ = QtWidgets.QFileDialog.getSaveFileName(
+                self,
+                "Export Time Budget Plot SVG",
+                "time_budget.svg",
+                "SVG Vector Graphics (*.svg)",
+            )
+            if not chosen:
+                return None
+            out = Path(chosen)
+        else:
+            out = Path(output_path)
+        schema = (
+            getattr(self._owner_window, "project_schema", None)
+            if self._owner_window is not None
+            else None
+        )
+        write_time_budget_svg(summary, out, schema=schema)
+        self.status_label.setText(f"Exported time-budget SVG to {out}")
+        return out
+
+    def _export_behavior_xlsx_workbook(
+        self, output_path: Optional[Path | str] = None
+    ) -> Optional[Path]:
+        if not self._last_behavior_result:
+            return None
+        if output_path is None:
+            chosen, _ = QtWidgets.QFileDialog.getSaveFileName(
+                self,
+                "Export Behavior Analysis Excel Workbook",
+                "behavior_analysis.xlsx",
+                "Excel Workbook (*.xlsx)",
+            )
+            if not chosen:
+                return None
+            out = Path(chosen)
+        else:
+            out = Path(output_path)
+        if out.suffix.lower() != ".xlsx":
+            out = out.with_suffix(".xlsx")
+        res = self._last_behavior_result
+        write_behavior_excel_workbook(
+            out,
+            time_budget_rows=res.get("summary") or None,
+            binned_rows=res.get("binned") or None,
+            latency_rows=res.get("latencies") or None,
+            cooccurrence_rows=res.get("cooccurrence") or None,
+            transition_edges=res.get("transitions") or None,
+            transition_significance=res.get("transition_significance") or None,
+            events_rows=res.get("raw_rows") or None,
+        )
+        self.status_label.setText(f"Exported Excel workbook to {out}")
+        return out
+
+    def _export_cohort_report_bundle(
+        self, output_dir: Optional[Path | str] = None
+    ) -> Optional[Dict[str, Path]]:
+        report = self._last_cohort_report
+        if report is None:
+            return None
+        if output_dir is None:
+            chosen = QtWidgets.QFileDialog.getExistingDirectory(
+                self,
+                "Select Output Folder for Cohort HTML / Markdown Report",
+                str(
+                    Path(self.cohort_manifest_edit.text().strip() or Path.cwd()).parent
+                ),
+            )
+            if not chosen:
+                return None
+            out_dir = Path(chosen)
+        else:
+            out_dir = Path(output_dir)
+        artifacts = write_cohort_report_bundle(
+            report,
+            out_dir,
+            write_xlsx=True,
+        )
+        self.status_label.setText(f"Exported cohort report bundle to {out_dir}")
+        return artifacts
+
+    def _export_cohort_xlsx_workbook(
+        self, output_path: Optional[Path | str] = None
+    ) -> Optional[Path]:
+        report = self._last_cohort_report
+        if report is None:
+            return None
+        if output_path is None:
+            chosen, _ = QtWidgets.QFileDialog.getSaveFileName(
+                self,
+                "Export Cohort Excel Workbook",
+                "cohort_analysis.xlsx",
+                "Excel Workbook (*.xlsx)",
+            )
+            if not chosen:
+                return None
+            out = Path(chosen)
+        else:
+            out = Path(output_path)
+        if out.suffix.lower() != ".xlsx":
+            out = out.with_suffix(".xlsx")
+        write_behavior_excel_workbook(out, cohort_report=report)
+        self.status_label.setText(f"Exported cohort Excel workbook to {out}")
+        return out
+
     def _export_behavior_transitions(self) -> None:
         if not self._last_behavior_result:
             return
@@ -830,12 +1171,13 @@ class AnalysisStudioRunnersMixin:
         if not chosen:
             return
         out = Path(chosen)
+        sig_rows = self._last_behavior_result.get("transition_significance") or None
         if out.suffix.lower() == ".dot" or "DOT" in sel_filter:
             if out.suffix.lower() != ".dot":
                 out = out.with_suffix(".dot")
-            write_transitions_graphviz_dot(edges, out)
+            write_transitions_graphviz_dot(edges, out, significance_rows=sig_rows)
         else:
             if out.suffix.lower() != ".svg":
                 out = out.with_suffix(".svg")
-            write_transitions_svg(edges, out)
+            write_transitions_svg(edges, out, significance_rows=sig_rows)
         self.status_label.setText(f"Exported behavioral transitions to {out}")

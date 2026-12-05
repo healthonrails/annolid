@@ -77,6 +77,11 @@ def register_tracking_pose_subparsers(
         help="Optional planar perspective homography / arena corner calibration JSON file.",
     )
     kinematics_p.add_argument(
+        "--timestamps-csv",
+        default=None,
+        help="Optional per-frame hardware timestamps CSV (Miniscope, Bonsai, FLIR, or generic).",
+    )
+    kinematics_p.add_argument(
         "--out-json",
         default=None,
         help="Optional path to write the structured kinematics JSON report.",
@@ -97,6 +102,182 @@ def register_tracking_pose_subparsers(
         help="Print structured JSON kinematics report to stdout.",
     )
     kinematics_p.set_defaults(_handler=resolve("_cmd_kinematics"))
+
+    bidir_p = sub.add_parser(
+        "verify-bidirectional",
+        help="Compare forward and reverse VOS tracking passes to isolate identity swaps and quantify review burden.",
+    )
+    bidir_p.add_argument(
+        "forward_dir",
+        help="Annotation directory from the forward tracking pass.",
+    )
+    bidir_p.add_argument(
+        "backward_dir",
+        help="Annotation directory from the reverse tracking pass.",
+    )
+    bidir_p.add_argument(
+        "--iou-threshold",
+        type=float,
+        default=0.5,
+        help="Minimum same-identity polygon IoU to treat a frame as verified (default: 0.5).",
+    )
+    bidir_p.add_argument(
+        "--merge-gap-frames",
+        type=int,
+        default=2,
+        help="Maximum gap in frames when merging nearby disagreements into a single review span (default: 2).",
+    )
+    bidir_p.add_argument(
+        "--start-frame",
+        type=int,
+        default=None,
+        help="Optional inclusive start frame bound.",
+    )
+    bidir_p.add_argument(
+        "--end-frame",
+        type=int,
+        default=None,
+        help="Optional inclusive end frame bound.",
+    )
+    bidir_p.add_argument(
+        "--merged-out",
+        default=None,
+        help="Optional output directory for merged annotations stamped with bidirectional_verified flags.",
+    )
+    bidir_p.add_argument(
+        "--out",
+        default=None,
+        help="Optional JSON path to write the bidirectional verification report.",
+    )
+    bidir_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON report to stdout.",
+    )
+    bidir_p.set_defaults(_handler=resolve("_cmd_verify_bidirectional"))
+
+    split_p = sub.add_parser(
+        "split-arenas",
+        help="Split a multi-arena tracking CSV or annotation folder into per-arena local-coordinate outputs.",
+    )
+    split_p.add_argument(
+        "source_path",
+        help="Tracking CSV (*_tracking.csv) or LabelMe/AnnotationStore folder.",
+    )
+    split_p.add_argument(
+        "-o",
+        "--output-dir",
+        required=True,
+        help="Output directory for per-arena files and multi_arena_manifest.json.",
+    )
+    split_p.add_argument(
+        "--zones-json",
+        default=None,
+        help="Annolid *_zones.json or arenas JSON defining arena bounding ROIs.",
+    )
+    split_p.add_argument(
+        "--grid",
+        default=None,
+        help="Uniform grid specification ROWSxCOLS (e.g. 2x2) when --zones-json is omitted.",
+    )
+    split_p.add_argument(
+        "--image-width",
+        type=int,
+        default=1920,
+        help="Source video width in pixels (used with --grid, default: 1920).",
+    )
+    split_p.add_argument(
+        "--image-height",
+        type=int,
+        default=1080,
+        help="Source video height in pixels (used with --grid, default: 1080).",
+    )
+    split_p.add_argument(
+        "--keep-global-coords",
+        action="store_true",
+        help="Keep original full-frame pixel coordinates instead of re-zeroing to each arena origin.",
+    )
+    split_p.add_argument("--json", action="store_true", help="Print JSON summary.")
+    split_p.set_defaults(_handler=resolve("_cmd_split_arenas"))
+
+    mov_p = sub.add_parser(
+        "export-movement",
+        help="Export pose tracks to Neuroinformatics Unit `movement` NetCDF (.nc) or lean .npz bundle.",
+    )
+    mov_p.add_argument(
+        "source_path",
+        help="Pose annotation folder, tracking CSV, DLC, SLEAP, or COCO file.",
+    )
+    mov_p.add_argument("-o", "--output", required=True, help="Output .nc or .npz path.")
+    mov_p.add_argument(
+        "--fps", type=float, default=30.0, help="Frame rate in Hz (default: 30.0)."
+    )
+    mov_p.add_argument(
+        "--px-per-cm",
+        type=float,
+        default=None,
+        help="Uniform spatial calibration (px/cm).",
+    )
+    mov_p.add_argument(
+        "--calibration", default=None, help="Planar homography calibration JSON."
+    )
+    mov_p.add_argument(
+        "--timestamps-csv", default=None, help="Optional hardware frame timestamps CSV."
+    )
+    mov_p.add_argument(
+        "--shape-mode",
+        default="auto",
+        help="Pose shape mode (auto|points|centroids|all|body-parts).",
+    )
+    mov_p.add_argument(
+        "--fill-missing-frames",
+        action="store_true",
+        help="Pad unobserved frames with NaN.",
+    )
+    mov_p.add_argument("--json", action="store_true", help="Print JSON summary.")
+    mov_p.set_defaults(_handler=resolve("_cmd_export_movement"))
+
+    nwb_p = sub.add_parser(
+        "export-nwb",
+        help="Export pose tracks and optional behavior ethogram to DANDI-ready NWB (ndx-pose) format.",
+    )
+    nwb_p.add_argument(
+        "source_path",
+        help="Pose annotation folder, tracking CSV, DLC, SLEAP, or COCO file.",
+    )
+    nwb_p.add_argument("-o", "--output", required=True, help="Output .nwb file path.")
+    nwb_p.add_argument(
+        "--events-csv",
+        default=None,
+        help="Optional behavior events CSV stored as NWB TimeIntervals.",
+    )
+    nwb_p.add_argument(
+        "--description",
+        default="Annolid behavioral tracking session",
+        help="NWB session_description.",
+    )
+    nwb_p.add_argument(
+        "--fps", type=float, default=30.0, help="Frame rate in Hz (default: 30.0)."
+    )
+    nwb_p.add_argument(
+        "--px-per-cm",
+        type=float,
+        default=None,
+        help="Uniform spatial calibration (px/cm).",
+    )
+    nwb_p.add_argument(
+        "--calibration", default=None, help="Planar homography calibration JSON."
+    )
+    nwb_p.add_argument(
+        "--timestamps-csv", default=None, help="Optional hardware frame timestamps CSV."
+    )
+    nwb_p.add_argument(
+        "--shape-mode",
+        default="auto",
+        help="Pose shape mode (auto|points|centroids|all|body-parts).",
+    )
+    nwb_p.add_argument("--json", action="store_true", help="Print JSON summary.")
+    nwb_p.set_defaults(_handler=resolve("_cmd_export_nwb"))
 
     zone_p = sub.add_parser(
         "zone-analysis",
@@ -1277,3 +1458,43 @@ def register_tracking_pose_subparsers(
         help="Emit machine-readable JSON summary.",
     )
     bench_pose_p.set_defaults(_handler=resolve("_cmd_benchmark_pose"))
+
+    tri3d_p = sub.add_parser(
+        "triangulate-3d",
+        help="Triangulate synchronized multi-camera 2D keypoints into 3D poses and 3D kinematics using Anipose calibration.toml.",
+    )
+    tri3d_p.add_argument(
+        "calibration_toml", help="Path to Anipose calibration.toml file."
+    )
+    tri3d_p.add_argument(
+        "observations_json",
+        help="JSON mapping frame -> keypoint -> camera_name -> [x, y].",
+    )
+    tri3d_p.add_argument(
+        "--fps", type=float, default=30.0, help="Synchronized frame rate (Hz)."
+    )
+    tri3d_p.add_argument(
+        "--reproj-threshold-px",
+        type=float,
+        default=8.0,
+        help="RANSAC per-view reprojection outlier threshold in pixels (default: 8.0).",
+    )
+    tri3d_p.add_argument(
+        "--smooth-window",
+        type=int,
+        default=1,
+        help="Optional odd temporal smoothing window (>=3, gap-aware).",
+    )
+    tri3d_p.add_argument(
+        "--rearing-z-threshold",
+        type=float,
+        default=5.0,
+        help="Nose height Z threshold for 3D rearing classification (default: 5.0).",
+    )
+    tri3d_p.add_argument(
+        "--output-dir",
+        default=None,
+        help="Optional directory to write triangulated_3d_poses.json and kinematics_3d.json.",
+    )
+    tri3d_p.add_argument("--json", action="store_true", help="Print JSON output.")
+    tri3d_p.set_defaults(_handler=resolve("_cmd_triangulate_3d"))

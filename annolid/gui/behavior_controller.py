@@ -1856,6 +1856,302 @@ class BehaviorController:
         self._persist_frames({start_frame, end_frame})
         self._notify_listeners()
 
+    # ------------------------------------------------------------------ #
+    # BORIS-style Batch Event Repair, Time Shift & Find/Replace
+    # ------------------------------------------------------------------ #
+    def fix_unpaired_state_events(
+        self,
+        *,
+        close_unclosed_at_frame: Optional[int] = None,
+        fps: Optional[float] = None,
+        drop_orphan_ends: bool = True,
+        close_duplicate_starts: bool = True,
+    ) -> int:
+        """Close unclosed state bouts, resolve duplicate starts, and drop orphan stops."""
+        from annolid.behavior.qc import repair_unpaired_state_events
+
+        snapshot = list(self.timeline.iter_events())
+        if not snapshot:
+            return 0
+        eff_fps = float(fps) if (fps is not None and float(fps) > 0.0) else 30.0
+        meta_by_line: Dict[int, BehaviorEvent] = {}
+        parsed_rows: List[ParsedEventRow] = []
+        for idx, evt in enumerate(snapshot, start=1):
+            ts = (
+                float(evt.timestamp)
+                if evt.timestamp is not None
+                else float(evt.frame) / eff_fps
+            )
+            meta_by_line[idx] = evt
+            parsed_rows.append(
+                ParsedEventRow(
+                    line_number=idx,
+                    recording_time=ts,
+                    raw_recording_time=f"{ts:.6f}",
+                    trial_time=(
+                        float(evt.trial_time) if evt.trial_time is not None else ts
+                    ),
+                    subject=(evt.subject or "").strip() or "Subject 1",
+                    has_explicit_subject=bool((evt.subject or "").strip()),
+                    behavior=evt.behavior,
+                    raw_event=evt.raw_event or evt.event,
+                    event_kind=evt.event,
+                    modifiers=evt.modifiers,
+                    comment=evt.comment or "",
+                )
+            )
+
+        close_ts = (
+            float(close_unclosed_at_frame) / eff_fps
+            if close_unclosed_at_frame is not None
+            else None
+        )
+        result = repair_unpaired_state_events(
+            parsed_rows,
+            close_unclosed_at=close_ts,
+            drop_orphan_ends=drop_orphan_ends,
+            close_duplicate_starts=close_duplicate_starts,
+        )
+        if result.modified_count == 0:
+            return 0
+
+        dirty_frames: Set[int] = {evt.frame for evt in snapshot}
+        self.timeline.clear()
+        for row in result.events:
+            orig = meta_by_line.get(row.line_number)
+            ts = float(row.recording_time or 0.0)
+            frame_val = (
+                orig.frame if orig is not None else max(0, int(round(ts * eff_fps)))
+            )
+            dirty_frames.add(frame_val)
+            subj_out = (
+                orig.subject
+                if orig is not None
+                else (row.subject if row.has_explicit_subject else None)
+            )
+            self.timeline.record_event(
+                row.behavior,
+                row.event_kind or row.raw_event,
+                frame_val,
+                timestamp=ts,
+                trial_time=row.trial_time if row.trial_time is not None else ts,
+                subject=subj_out,
+                raw_event=row.raw_event,
+                rebuild=False,
+                modifiers=row.modifiers,
+                category=orig.category if orig is not None else None,
+                confirmed=orig.confirmed if orig is not None else True,
+                comment=row.comment or None,
+            )
+
+        self.timeline.flush_pending()
+        self.sync_marks()
+        self._persist_frames(dirty_frames)
+        self._notify_listeners()
+        return int(result.modified_count)
+
+    def shift_events(
+        self,
+        delta_seconds: float,
+        *,
+        fps: Optional[float] = None,
+        max_frame: Optional[int] = None,
+        clamp_zero: bool = True,
+        subject: Optional[str] = None,
+        behavior: Optional[str] = None,
+    ) -> int:
+        """Shift matching event timestamps and frames by ``delta_seconds`` (BORIS parity)."""
+        import math
+
+        delta = float(delta_seconds)
+        if not math.isfinite(delta) or abs(delta) <= 1e-12:
+            return 0
+        snapshot = list(self.timeline.iter_events())
+        if not snapshot:
+            return 0
+        eff_fps = float(fps) if (fps is not None and float(fps) > 0.0) else 30.0
+        subj_filter = str(subject).strip() if subject and str(subject).strip() else None
+        beh_filter = (
+            str(behavior).strip() if behavior and str(behavior).strip() else None
+        )
+
+        dirty_frames: Set[int] = set()
+        new_events: List[
+            Tuple[BehaviorEvent, int, Optional[float], Optional[float]]
+        ] = []
+        changed = 0
+        for evt in snapshot:
+            evt_subj = (evt.subject or "").strip()
+            matches = (subj_filter is None or evt_subj == subj_filter) and (
+                beh_filter is None or evt.behavior == beh_filter
+            )
+            if not matches:
+                new_events.append((evt, evt.frame, evt.timestamp, evt.trial_time))
+                continue
+            base_ts = (
+                float(evt.timestamp)
+                if evt.timestamp is not None
+                else float(evt.frame) / eff_fps
+            )
+            shifted_ts = base_ts + delta
+            if clamp_zero and shifted_ts < 0.0:
+                shifted_ts = 0.0
+            new_frame = int(round(shifted_ts * eff_fps))
+            if clamp_zero and new_frame < 0:
+                new_frame = 0
+            if max_frame is not None:
+                new_frame = min(int(max_frame), new_frame)
+                shifted_ts = min(shifted_ts, float(max_frame) / eff_fps)
+            new_trial = (
+                max(0.0, float(evt.trial_time) + delta)
+                if (evt.trial_time is not None and clamp_zero)
+                else (
+                    float(evt.trial_time) + delta
+                    if evt.trial_time is not None
+                    else shifted_ts
+                )
+            )
+            dirty_frames.add(evt.frame)
+            dirty_frames.add(new_frame)
+            new_events.append((evt, new_frame, shifted_ts, new_trial))
+            changed += 1
+
+        if changed == 0:
+            return 0
+
+        self.timeline.clear()
+        for evt, nf, nts, ntrial in new_events:
+            self.timeline.record_event(
+                evt.behavior,
+                evt.event,
+                nf,
+                timestamp=nts,
+                trial_time=ntrial,
+                subject=evt.subject,
+                raw_event=evt.raw_event,
+                rebuild=False,
+                modifiers=evt.modifiers,
+                category=evt.category,
+                confirmed=evt.confirmed,
+                comment=evt.comment,
+            )
+        self.timeline.flush_pending()
+        self.sync_marks()
+        self._persist_frames(dirty_frames)
+        self._notify_listeners()
+        return changed
+
+    def find_replace_events(
+        self,
+        *,
+        field: str,
+        find_value: str,
+        replace_value: str,
+        case_sensitive: bool = True,
+        exact_match: bool = True,
+    ) -> int:
+        """BORIS-style batch Find & Replace on behavior, subject, modifier, or comment."""
+        import re as _re
+
+        norm_field = str(field or "").strip().lower()
+        if norm_field not in {"behavior", "subject", "modifier", "comment"}:
+            raise ValueError(
+                "field must be one of 'behavior', 'subject', 'modifier', or 'comment'."
+            )
+        needle = str(find_value or "")
+        if not needle:
+            return 0
+        repl = str(replace_value or "")
+        snapshot = list(self.timeline.iter_events())
+        if not snapshot:
+            return 0
+
+        def _replace_str(src: str) -> Tuple[str, bool]:
+            if exact_match:
+                ok = (
+                    (src == needle)
+                    if case_sensitive
+                    else (src.lower() == needle.lower())
+                )
+                return (repl, True) if ok else (src, False)
+            if case_sensitive:
+                return (
+                    (src.replace(needle, repl), True) if needle in src else (src, False)
+                )
+            out, cnt = _re.subn(
+                _re.escape(needle), lambda _m: repl, src, flags=_re.IGNORECASE
+            )
+            return out, cnt > 0
+
+        dirty_frames: Set[int] = set()
+        rebuilt: List[
+            Tuple[BehaviorEvent, str, Optional[str], Tuple[str, ...], Optional[str]]
+        ] = []
+        changed = 0
+        for evt in snapshot:
+            beh = evt.behavior
+            subj = evt.subject
+            mods = evt.modifiers
+            comment = evt.comment
+            did_change = False
+
+            if norm_field == "behavior":
+                cand, ok = _replace_str(beh)
+                if ok and cand.strip():
+                    beh = cand.strip()
+                    did_change = True
+            elif norm_field == "subject":
+                cand, ok = _replace_str(subj or "")
+                if ok and cand.strip():
+                    subj = cand.strip()
+                    did_change = True
+            elif norm_field == "comment":
+                cand, ok = _replace_str(comment or "")
+                if ok:
+                    comment = cand.strip() or None
+                    did_change = True
+            elif norm_field == "modifier":
+                new_mods: List[str] = []
+                for m in mods:
+                    cand, ok = _replace_str(m)
+                    if ok:
+                        did_change = True
+                        if cand.strip() and cand.strip() not in new_mods:
+                            new_mods.append(cand.strip())
+                    elif m not in new_mods:
+                        new_mods.append(m)
+                mods = tuple(new_mods)
+
+            if did_change:
+                changed += 1
+                dirty_frames.add(evt.frame)
+            rebuilt.append((evt, beh, subj, mods, comment))
+
+        if changed == 0:
+            return 0
+
+        self.timeline.clear()
+        for evt, beh, subj, mods, comment in rebuilt:
+            self.timeline.record_event(
+                beh,
+                evt.event,
+                evt.frame,
+                timestamp=evt.timestamp,
+                trial_time=evt.trial_time,
+                subject=subj,
+                raw_event=evt.raw_event,
+                rebuild=False,
+                modifiers=mods,
+                category=evt.category,
+                confirmed=evt.confirmed,
+                comment=comment,
+            )
+        self.timeline.flush_pending()
+        self.sync_marks()
+        self._persist_frames(dirty_frames)
+        self._notify_listeners()
+        return changed
+
 
 def _safe_float(value: Any) -> Optional[float]:
     try:

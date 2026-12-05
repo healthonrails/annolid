@@ -333,10 +333,14 @@ class BehaviorInteractionMixin:
     def _selected_modifiers_for_behavior(self, behavior: Optional[str]) -> List[str]:
         if not behavior:
             return []
-        selected = self._behavior_modifier_state.get(behavior)
-        if selected:
-            return sorted(selected)
-        return []
+        selected = sorted(self._behavior_modifier_state.get(behavior) or ())
+        controls = getattr(self, "behavior_controls_widget", None)
+        if controls is not None and hasattr(controls, "formatted_input_modifiers"):
+            allowed = self._allowed_modifiers_for_behavior(behavior)
+            for tok in controls.formatted_input_modifiers(allowed=allowed):
+                if tok not in selected:
+                    selected.append(tok)
+        return selected
 
     def set_playback_speed(self, speed: float) -> None:
         from annolid.core.media.video import compute_playback_interval_ms
@@ -864,7 +868,12 @@ class BehaviorInteractionMixin:
             "Annolid Behavior CSV (*.csv);;"
             "BORIS Project (*.boris);;"
             "BORIS Tabular Events CSV (*.tabular.csv);;"
-            "BORIS Aggregated Events CSV (*.aggregated.csv)"
+            "BORIS Aggregated Events CSV (*.aggregated.csv);;"
+            "BORIS Binary Table CSV (*.binary.csv);;"
+            "Behavioral Sequences — Behatrix (*.sequences.txt);;"
+            "Praat TextGrid (*.TextGrid);;"
+            "SubRip Subtitles (*.srt);;"
+            "SDIS Sequential Data — GSEQ (*.sds)"
         )
         file_path, selected_filter = QtWidgets.QFileDialog.getSaveFileName(
             self,
@@ -882,9 +891,14 @@ class BehaviorInteractionMixin:
         from annolid.behavior.boris_io import (
             BorisObservation,
             write_annolid_events_csv,
+            write_behavioral_sequences,
             write_boris_aggregated_csv,
+            write_boris_binary_table_csv,
             write_boris_project,
             write_boris_tabular_csv,
+            write_events_srt,
+            write_praat_textgrid,
+            write_sdis,
         )
         from annolid.behavior.event_utils import parse_event_mapping_rows
         from annolid.domain import default_behavior_spec
@@ -943,6 +957,42 @@ class BehaviorInteractionMixin:
                 media_file=media_str,
                 schema=schema,
             )
+        elif (
+            str(out_path).lower().endswith(".binary.csv")
+            or "Binary Table" in selected_filter
+        ):
+            bin_s, ok = QtWidgets.QInputDialog.getDouble(
+                self,
+                self.tr("BORIS Binary Table"),
+                self.tr("Time bin width (seconds):"),
+                1.0,
+                0.01,
+                3600.0,
+                2,
+            )
+            if not ok:
+                return
+            write_boris_binary_table_csv(parsed_rows, out_path, time_bin_s=bin_s)
+        elif (
+            str(out_path).lower().endswith(".sequences.txt")
+            or "Behavioral Sequences" in selected_filter
+        ):
+            write_behavioral_sequences(parsed_rows, out_path, observation_id=obs_id)
+        elif (
+            out_path.suffix.lower() == ".textgrid"
+            or "Praat TextGrid" in selected_filter
+        ):
+            if out_path.suffix.lower() != ".textgrid":
+                out_path = out_path.with_suffix(".TextGrid")
+            write_praat_textgrid(parsed_rows, out_path)
+        elif out_path.suffix.lower() == ".srt" or "SubRip Subtitles" in selected_filter:
+            if out_path.suffix.lower() != ".srt":
+                out_path = out_path.with_suffix(".srt")
+            write_events_srt(parsed_rows, out_path)
+        elif out_path.suffix.lower() == ".sds" or "SDIS" in selected_filter:
+            if out_path.suffix.lower() != ".sds":
+                out_path = out_path.with_suffix(".sds")
+            write_sdis(parsed_rows, out_path, observation_id=obs_id)
         else:
             write_annolid_events_csv(parsed_rows, out_path)
 
@@ -959,13 +1009,13 @@ class BehaviorInteractionMixin:
             if getattr(self, "video_file", None)
             else "",
             self.tr(
-                "BORIS Files (*.boris *.csv *.tsv *.json);;BORIS Project (*.boris);;CSV / TSV (*.csv *.tsv)"
+                "BORIS & Event Files (*.boris *.csv *.tsv *.TextGrid *.json);;BORIS Project (*.boris);;CSV / TSV (*.csv *.tsv);;Praat TextGrid (*.TextGrid)"
             ),
         )
         if not path_str:
             return
         resolved = Path(path_str)
-        if resolved.suffix.lower() in {".csv", ".tsv"}:
+        if resolved.suffix.lower() in {".csv", ".tsv", ".textgrid"}:
             self._load_behavior(str(resolved))
             self.statusBar().showMessage(
                 self.tr("Loaded behavior events from %s") % resolved.name, 4000
@@ -1083,10 +1133,47 @@ class BehaviorInteractionMixin:
             self.boris_sync_dock = dock
             self.boris_sync_widget = sync_widget
 
+            canvas = getattr(self, "canvas", None)
+            if canvas is not None:
+                if hasattr(canvas, "selectionChanged"):
+                    canvas.selectionChanged.connect(
+                        self._update_epipolar_guides_from_canvas
+                    )
+                if hasattr(canvas, "newShape"):
+                    canvas.newShape.connect(self._update_epipolar_guides_from_canvas)
+
         dock.show()
         dock.raise_()
         self._sync_boris_media_and_streams()
         return dock
+
+    def _update_epipolar_guides_from_canvas(self, *_args: object) -> None:
+        """Project active canvas keypoint/shape centroid onto synced multi-camera epipolar lines."""
+        sync_widget = getattr(self, "boris_sync_widget", None)
+        if sync_widget is None or getattr(sync_widget, "_multicam_calib", None) is None:
+            return
+        canvas = getattr(self, "canvas", None)
+        if canvas is None:
+            return
+        selected = list(getattr(canvas, "selectedShapes", None) or ())
+        if not selected:
+            shapes = list(getattr(canvas, "shapes", None) or ())
+            if shapes:
+                selected = [shapes[-1]]
+        if not selected:
+            sync_widget.clear_epipolar_overlays()
+            return
+        shape = selected[-1]
+        pts = list(getattr(shape, "points", None) or ())
+        if not pts:
+            sync_widget.clear_epipolar_overlays()
+            return
+        xs = [float(p.x()) for p in pts]
+        ys = [float(p.y()) for p in pts]
+        cx = sum(xs) / float(len(xs))
+        cy = sum(ys) / float(len(ys))
+        lbl = str(getattr(shape, "label", "") or "")
+        sync_widget.project_epipolar_from_primary((cx, cy), label=lbl)
 
     def _on_boris_audio_mix_changed(self) -> None:
         if bool(getattr(self, "isPlaying", False)):

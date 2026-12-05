@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Dict, Iterable, List, Optional, Sequence, Set
 
-from qtpy import QtCore, QtWidgets
+from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.domain import BehaviorDefinition, CategoryDefinition
 from annolid.domain import ModifierDefinition, SubjectDefinition
@@ -14,6 +14,7 @@ class BehaviorControlsWidget(QtWidgets.QWidget):
 
     subjectChanged = QtCore.Signal(str)
     modifierToggled = QtCore.Signal(str, bool)
+    modifierValueChanged = QtCore.Signal(str, str)
     behaviorTriggerRequested = QtCore.Signal(str)
     codingModeChanged = QtCore.Signal(bool)
     autoExcludeChanged = QtCore.Signal(bool)
@@ -25,6 +26,7 @@ class BehaviorControlsWidget(QtWidgets.QWidget):
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent)
         self._modifier_buttons: Dict[str, QtWidgets.QToolButton] = {}
+        self._modifier_inputs: Dict[str, QtWidgets.QLineEdit] = {}
         self._modifier_defs: Dict[str, ModifierDefinition] = {}
         self._behavior_buttons: Dict[str, QtWidgets.QPushButton] = {}
         self._behavior_defs: List[BehaviorDefinition] = []
@@ -418,10 +420,13 @@ class BehaviorControlsWidget(QtWidgets.QWidget):
     # Modifiers (Single-select & Multi-select sets)
     # ------------------------------------------------------------------ #
     def set_modifiers(self, modifiers: Sequence[ModifierDefinition]) -> None:
-        """Create grouped toggle buttons for each modifier definition."""
+        """Create grouped toggle buttons and numeric/text inputs for each modifier definition."""
         for button in self._modifier_buttons.values():
             button.deleteLater()
         self._modifier_buttons.clear()
+        for inp in self._modifier_inputs.values():
+            inp.deleteLater()
+        self._modifier_inputs.clear()
         self._modifier_defs = {m.id: m for m in modifiers if m.id}
 
         while self._modifier_layout.count():
@@ -447,39 +452,91 @@ class BehaviorControlsWidget(QtWidgets.QWidget):
             box_lay = QtWidgets.QVBoxLayout(box)
             box_lay.setContentsMargins(0, 0, 0, 0)
             box_lay.setSpacing(3)
-            mode = grp_mods[0].selection_mode if grp_mods else "multi"
+            mode = (
+                str(grp_mods[0].selection_mode or "multi").strip().lower()
+                if grp_mods
+                else "multi"
+            )
             if show_group_headers:
-                mode_badge = "single" if mode == "single" else "multi"
+                mode_badge = (
+                    mode if mode in {"single", "multi", "numeric", "text"} else "multi"
+                )
                 hdr = QtWidgets.QLabel(f"{grp_name} ({mode_badge}):")
                 hdr.setStyleSheet("font-size: 11px; font-weight: 600; color: #475569;")
                 box_lay.addWidget(hdr)
 
-            grid_w = QtWidgets.QWidget()
-            grid = QtWidgets.QGridLayout(grid_w)
-            grid.setContentsMargins(0, 0, 0, 0)
-            grid.setHorizontalSpacing(5)
-            grid.setVerticalSpacing(4)
+            toggle_mods = [
+                m
+                for m in grp_mods
+                if str(m.selection_mode or "multi").strip().lower()
+                not in {"numeric", "text"}
+            ]
+            input_mods = [
+                m
+                for m in grp_mods
+                if str(m.selection_mode or "multi").strip().lower()
+                in {"numeric", "text"}
+            ]
 
-            for index, modifier in enumerate(grp_mods):
-                button = QtWidgets.QToolButton()
-                key_lbl = f"[{modifier.key_binding}] " if modifier.key_binding else ""
-                button.setText(f"{key_lbl}{modifier.name or modifier.id}")
-                button.setCheckable(True)
-                button.setSizePolicy(
-                    QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
-                )
-                base_tooltip = modifier.description or modifier.name or modifier.id
-                button.setToolTip(base_tooltip)
-                button.setProperty("base_tooltip", base_tooltip)
-                button.toggled.connect(
-                    lambda state, mid=modifier.id: self._handle_modifier_button_toggled(
-                        mid, state
+            if toggle_mods:
+                grid_w = QtWidgets.QWidget()
+                grid = QtWidgets.QGridLayout(grid_w)
+                grid.setContentsMargins(0, 0, 0, 0)
+                grid.setHorizontalSpacing(5)
+                grid.setVerticalSpacing(4)
+
+                for index, modifier in enumerate(toggle_mods):
+                    button = QtWidgets.QToolButton()
+                    key_lbl = (
+                        f"[{modifier.key_binding}] " if modifier.key_binding else ""
                     )
-                )
-                grid.addWidget(button, index // 2, index % 2)
-                self._modifier_buttons[modifier.id] = button
+                    button.setText(f"{key_lbl}{modifier.name or modifier.id}")
+                    button.setCheckable(True)
+                    button.setSizePolicy(
+                        QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
+                    )
+                    base_tooltip = modifier.description or modifier.name or modifier.id
+                    button.setToolTip(base_tooltip)
+                    button.setProperty("base_tooltip", base_tooltip)
+                    button.toggled.connect(
+                        lambda state,
+                        mid=modifier.id: self._handle_modifier_button_toggled(
+                            mid, state
+                        )
+                    )
+                    grid.addWidget(button, index // 2, index % 2)
+                    self._modifier_buttons[modifier.id] = button
 
-            box_lay.addWidget(grid_w)
+                box_lay.addWidget(grid_w)
+
+            if input_mods:
+                form_w = QtWidgets.QWidget()
+                form = QtWidgets.QFormLayout(form_w)
+                form.setContentsMargins(0, 0, 0, 0)
+                form.setSpacing(4)
+                for modifier in input_mods:
+                    m_mode = str(modifier.selection_mode or "text").strip().lower()
+                    line = QtWidgets.QLineEdit()
+                    line.setClearButtonEnabled(True)
+                    if m_mode == "numeric":
+                        validator = QtGui.QDoubleValidator(line)
+                        validator.setNotation(QtGui.QDoubleValidator.StandardNotation)
+                        line.setValidator(validator)
+                        line.setPlaceholderText("Numeric value…")
+                    else:
+                        line.setPlaceholderText("Text modifier…")
+                    base_tooltip = modifier.description or modifier.name or modifier.id
+                    line.setToolTip(base_tooltip)
+                    line.setProperty("base_tooltip", base_tooltip)
+                    line.textChanged.connect(
+                        lambda text, mid=modifier.id: self.modifierValueChanged.emit(
+                            mid, text.strip()
+                        )
+                    )
+                    form.addRow(f"{modifier.name or modifier.id}:", line)
+                    self._modifier_inputs[modifier.id] = line
+                box_lay.addWidget(form_w)
+
             self._modifier_layout.addWidget(box)
 
     def _handle_modifier_button_toggled(self, modifier_id: str, state: bool) -> None:
@@ -503,6 +560,11 @@ class BehaviorControlsWidget(QtWidgets.QWidget):
                 with QtCore.QSignalBlocker(btn):
                     btn.setChecked(False)
                 self.modifierToggled.emit(mid, False)
+        for mid, inp in self._modifier_inputs.items():
+            if inp.text():
+                with QtCore.QSignalBlocker(inp):
+                    inp.clear()
+                self.modifierValueChanged.emit(mid, "")
 
     def set_modifier_states(
         self,
@@ -510,11 +572,10 @@ class BehaviorControlsWidget(QtWidgets.QWidget):
         *,
         allowed: Optional[Set[str]] = None,
     ) -> None:
-        """Update modifier toggles, optionally restricting enabled buttons."""
+        """Update modifier toggles and numeric/text fields, restricting enabled items."""
         selected_set = set(selected or [])
-        allowed_set = (
-            set(self._modifier_buttons.keys()) if allowed is None else set(allowed)
-        )
+        all_ids = set(self._modifier_buttons.keys()) | set(self._modifier_inputs.keys())
+        allowed_set = all_ids if allowed is None else set(allowed)
         for modifier_id, button in self._modifier_buttons.items():
             with QtCore.QSignalBlocker(button):
                 button.setChecked(modifier_id in selected_set)
@@ -524,6 +585,13 @@ class BehaviorControlsWidget(QtWidgets.QWidget):
                 button.setToolTip(base_tooltip)
             else:
                 button.setToolTip(f"{base_tooltip} (not applicable for this behavior)")
+        for modifier_id, inp in self._modifier_inputs.items():
+            inp.setEnabled(modifier_id in allowed_set)
+            base_tooltip = inp.property("base_tooltip") or modifier_id
+            if modifier_id in allowed_set:
+                inp.setToolTip(base_tooltip)
+            else:
+                inp.setToolTip(f"{base_tooltip} (not applicable for this behavior)")
 
     def checked_modifiers(self) -> Set[str]:
         return {
@@ -532,11 +600,47 @@ class BehaviorControlsWidget(QtWidgets.QWidget):
             if button.isEnabled() and button.isChecked()
         }
 
+    def modifier_input_values(
+        self, *, allowed: Optional[Set[str]] = None
+    ) -> Dict[str, str]:
+        """Return non-empty numeric/text modifier values keyed by modifier ID."""
+        values: Dict[str, str] = {}
+        for mid, inp in self._modifier_inputs.items():
+            if not inp.isEnabled():
+                continue
+            if allowed is not None and mid not in allowed:
+                continue
+            txt = inp.text().strip()
+            if txt:
+                values[mid] = txt
+        return values
+
+    def set_modifier_input_value(self, modifier_id: str, value: str) -> bool:
+        inp = self._modifier_inputs.get(modifier_id)
+        if inp is None:
+            return False
+        inp.setText(str(value or ""))
+        return True
+
+    def formatted_input_modifiers(
+        self, *, allowed: Optional[Set[str]] = None
+    ) -> List[str]:
+        """Return BORIS-friendly ``name=value`` tokens for enabled numeric/text modifiers."""
+        tokens: List[str] = []
+        for mid, txt in self.modifier_input_values(allowed=allowed).items():
+            mdef = self._modifier_defs.get(mid)
+            label = (mdef.name or mdef.id) if mdef is not None else mid
+            tokens.append(f"{label}={txt}")
+        return tokens
+
     def set_modifiers_enabled(self, modifier_ids: Set[str], enabled: bool) -> None:
         for modifier_id in modifier_ids:
             button = self._modifier_buttons.get(modifier_id)
             if button is not None:
                 button.setEnabled(enabled)
+            inp = self._modifier_inputs.get(modifier_id)
+            if inp is not None:
+                inp.setEnabled(enabled)
 
     # ------------------------------------------------------------------ #
     # Category badge & warnings
@@ -590,6 +694,9 @@ class BehaviorControlsWidget(QtWidgets.QWidget):
         for button in self._modifier_buttons.values():
             button.deleteLater()
         self._modifier_buttons.clear()
+        for inp in self._modifier_inputs.values():
+            inp.deleteLater()
+        self._modifier_inputs.clear()
         self._modifier_defs.clear()
         while self._modifier_layout.count():
             item = self._modifier_layout.takeAt(0)

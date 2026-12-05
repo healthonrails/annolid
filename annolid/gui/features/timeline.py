@@ -59,6 +59,18 @@ def setup_timeline_feature(deps: GuiFeatureDeps) -> TimelineFeatureState:
         window.behavior_log_widget.analysisStudioRequested.connect(
             lambda: window.open_analysis_studio(initial_tab="behavior")
         )
+    if hasattr(window, "_fix_unpaired_behavior_events_from_log"):
+        window.behavior_log_widget.fixUnpairedRequested.connect(
+            window._fix_unpaired_behavior_events_from_log
+        )
+    if hasattr(window, "_shift_behavior_events_from_log"):
+        window.behavior_log_widget.shiftTimeRequested.connect(
+            window._shift_behavior_events_from_log
+        )
+    if hasattr(window, "_find_replace_behavior_events_from_log"):
+        window.behavior_log_widget.findReplaceRequested.connect(
+            window._find_replace_behavior_events_from_log
+        )
 
     window.behavior_log_dock = QtWidgets.QDockWidget("Behavior Log", window)
     window.behavior_log_dock.setObjectName("behaviorLogDock")

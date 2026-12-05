@@ -464,6 +464,310 @@ class ToolingDialogsMixin:
         except Exception as exc:
             logger.debug("Could not open Analysis & Reporting Studio: %s", exc)
 
+    def open_spatial_calibration_dialog(self) -> None:
+        """Open interactive 2-point ruler & 4-corner planar homography calibration dialog."""
+        try:
+            from annolid.gui.widgets.spatial_calibration_dialog import (
+                SpatialCalibrationDialog,
+            )
+
+            cur_img = getattr(self, "image", None)
+            qimg = (
+                cur_img
+                if isinstance(cur_img, QtGui.QImage) and not cur_img.isNull()
+                else None
+            )
+            src_hint = getattr(self, "video_file", None) or getattr(
+                self, "filename", None
+            )
+            dlg = SpatialCalibrationDialog(
+                image=qimg,
+                source_path=src_hint,
+                parent=self,
+            )
+            if dlg.exec() == QtWidgets.QDialog.Accepted and dlg.calibration is not None:
+                self._last_spatial_calibration = dlg.calibration
+                if dlg.saved_path is not None:
+                    self._last_spatial_calibration_path = str(dlg.saved_path)
+                studio_dlg = getattr(self, "_analysis_studio_dialog", None)
+                if studio_dlg is not None and hasattr(studio_dlg, "studio"):
+                    studio_dlg.studio.px_per_cm_spin.setValue(
+                        float(dlg.calibration.px_per_cm_nominal)
+                    )
+                    if dlg.saved_path is not None:
+                        studio_dlg.studio.calibration_edit.setText(str(dlg.saved_path))
+                if hasattr(self, "status"):
+                    self.status(
+                        f"Spatial calibration ready: {dlg.calibration.summary_label()}"
+                    )
+        except Exception as exc:
+            logger.debug("Could not open Spatial Calibration dialog: %s", exc)
+
+    def open_blinding_dialog(self) -> None:
+        """Open the Zero-Copy Blinded Scoring Manager dialog."""
+        try:
+            from annolid.gui.widgets.blinding_dialog import BlindingManagerDialog
+
+            dlg = BlindingManagerDialog(parent=self)
+
+            def _open_blinded(media_path: str, alias: str) -> None:
+                self._active_blind_alias = alias
+                loader = getattr(self, "loadVideo", None) or getattr(
+                    self, "openVideoFile", None
+                )
+                if callable(loader):
+                    loader(media_path)
+                self.setWindowTitle(f"Annolid — [BLINDED] {alias}")
+                self._mask_file_dock_for_blinding(alias)
+                if hasattr(self, "status"):
+                    self.status(f"Blinded scoring active: {alias} (filename masked)")
+
+            dlg.openBlindedVideoRequested.connect(_open_blinded)
+            dlg.exec()
+        except Exception as exc:
+            logger.debug("Could not open Blinded Scoring Manager dialog: %s", exc)
+
+    def _mask_file_dock_for_blinding(self, alias: str) -> int:
+        """Mask visible filenames and tooltips in ``fileListWidget`` while blinded scoring is active."""
+        flw = getattr(self, "fileListWidget", None)
+        if flw is None or not hasattr(flw, "count"):
+            return 0
+        masked = 0
+        for i in range(int(flw.count())):
+            item = flw.item(i)
+            if item is None:
+                continue
+            orig_text = item.data(QtCore.Qt.UserRole + 31)
+            if orig_text is None:
+                item.setData(QtCore.Qt.UserRole + 31, item.text())
+            masked_text = f"[BLINDED] {alias} — item {i + 1:04d}"
+            item.setText(masked_text)
+            item.setToolTip(f"Blinded session: {alias}")
+            masked += 1
+        return masked
+
+    def open_bidirectional_verify_dialog(self) -> None:
+        """Open the Bidirectional VOS Disagreement Verification & Swap Triage dialog."""
+        try:
+            from annolid.gui.widgets.bidirectional_verify_dialog import (
+                BidirectionalVerifyDialog,
+            )
+
+            dlg = BidirectionalVerifyDialog(parent=self)
+            jump_fn = getattr(self, "_jump_to_frame_from_log", None)
+            if callable(jump_fn):
+                dlg.jumpToFrameRequested.connect(jump_fn)
+            dlg.exec()
+        except Exception as exc:
+            logger.debug("Could not open Bidirectional Verification dialog: %s", exc)
+
+    def open_active_motif_dialog(self) -> None:
+        """Open the Active Behavior Classifier & Unsupervised Motif Explorer dialog."""
+        try:
+            from annolid.gui.widgets.active_motif_dialog import (
+                ActiveBehaviorMotifDialog,
+            )
+
+            vpath = getattr(self, "video_file", None)
+            trk_csv = None
+            if vpath:
+                vp = Path(str(vpath))
+                for suf in ("_tracking.csv", "_tracked.csv"):
+                    cand = vp.parent / f"{vp.stem}{suf}"
+                    if cand.is_file():
+                        trk_csv = str(cand)
+                        break
+            dlg = ActiveBehaviorMotifDialog(
+                tracking_csv=trk_csv,
+                video_path=vpath,
+                fps=float(getattr(self, "fps", 30.0) or 30.0),
+                parent=self,
+            )
+            jump_fn = getattr(self, "_jump_to_frame_from_log", None)
+            if callable(jump_fn):
+                dlg.jumpToFrameRequested.connect(jump_fn)
+                dlg.replayBoutRequested.connect(self._replay_frame_range)
+            dlg.exec()
+        except Exception as exc:
+            logger.debug("Could not open Active Motif Explorer dialog: %s", exc)
+
+    def _replay_frame_range(self, start_frame: int, end_frame: int) -> None:
+        """Step through ``[start_frame, end_frame]`` on the canvas via a widget-owned QTimer."""
+        jump_fn = getattr(self, "_jump_to_frame_from_log", None)
+        if not callable(jump_fn):
+            return
+        start_f = int(min(start_frame, end_frame))
+        end_f = int(max(start_frame, end_frame))
+        old_timer = getattr(self, "_bout_replay_timer", None)
+        if old_timer is not None:
+            try:
+                old_timer.stop()
+                old_timer.deleteLater()
+            except RuntimeError:
+                pass
+            self._bout_replay_timer = None
+        jump_fn(start_f)
+        if end_f <= start_f:
+            return
+        fps_val = float(getattr(self, "fps", 30.0) or 30.0)
+        interval_ms = max(15, int(round(1000.0 / max(1.0, fps_val))))
+        state = {"cur": start_f}
+        timer = QtCore.QTimer(self if isinstance(self, QtCore.QObject) else None)
+        timer.setInterval(interval_ms)
+
+        def _tick() -> None:
+            state["cur"] += 1
+            if state["cur"] > end_f or bool(getattr(self, "_cleanup_done", False)):
+                timer.stop()
+                timer.deleteLater()
+                if getattr(self, "_bout_replay_timer", None) is timer:
+                    self._bout_replay_timer = None
+                return
+            jump_fn(state["cur"])
+
+        timer.timeout.connect(_tick)
+        self._bout_replay_timer = timer
+        timer.start()
+
+    def open_video_timing_dialog(self) -> None:
+        """Open the non-blocking Video Timing Integrity Guard & CFR conversion dialog."""
+        try:
+            from annolid.gui.widgets.video_timing_dialog import (
+                VideoTimingGuardDialog,
+            )
+
+            dlg = VideoTimingGuardDialog(
+                video_path=getattr(self, "video_file", None),
+                parent=self,
+            )
+            dlg.timestampsCsvSelected.connect(
+                lambda path: setattr(self, "_active_timestamps_csv", path)
+            )
+            dlg.exec()
+        except Exception as exc:
+            logger.debug("Could not open Video Timing Guard dialog: %s", exc)
+
+    def show_vfr_timing_banner(self, report) -> QtWidgets.QFrame:
+        """Show a non-blocking dismissible VFR/dropped-frame warning banner with 1-click CFR action."""
+        status_bar_fn = getattr(self, "statusBar", None)
+        status_bar = status_bar_fn() if callable(status_bar_fn) else None
+
+        existing = getattr(self, "_vfr_timing_banner", None)
+        if existing is not None:
+            try:
+                if status_bar is not None:
+                    status_bar.removeWidget(existing)
+                existing.deleteLater()
+            except RuntimeError:
+                pass
+        banner = QtWidgets.QFrame(self if isinstance(self, QtWidgets.QWidget) else None)
+        banner.setFrameShape(QtWidgets.QFrame.StyledPanel)
+        banner.setStyleSheet(
+            "QFrame { background-color: #fef3c7; border: 1px solid #f59e0b; border-radius: 4px; }"
+        )
+        lay = QtWidgets.QHBoxLayout(banner)
+        lay.setContentsMargins(8, 4, 8, 4)
+        gaps = len(getattr(report, "dropped_frame_gaps", ()) or ())
+        eff = getattr(report, "effective_fps", None)
+        msg = QtWidgets.QLabel(
+            f"Video Timing Warning: VFR={bool(getattr(report, 'is_vfr', False))}, "
+            f"dropped gaps={gaps}, effective FPS={eff or 'n/a'}. "
+            "Kinematics & sync may drift without CFR conversion or hardware timestamps.",
+            banner,
+        )
+        msg.setStyleSheet("color: #92400e; font-weight: 600;")
+        msg.setWordWrap(True)
+        lay.addWidget(msg, 1)
+
+        fix_btn = QtWidgets.QPushButton("Convert to CFR / Attach Timestamps…", banner)
+        fix_btn.clicked.connect(self.open_video_timing_dialog)
+        lay.addWidget(fix_btn)
+
+        def _dismiss() -> None:
+            if status_bar is not None:
+                try:
+                    status_bar.removeWidget(banner)
+                except RuntimeError:
+                    pass
+            banner.hide()
+
+        dismiss_btn = QtWidgets.QPushButton("Dismiss", banner)
+        dismiss_btn.clicked.connect(_dismiss)
+        lay.addWidget(dismiss_btn)
+
+        self._vfr_timing_banner = banner
+        if status_bar is not None:
+            try:
+                status_bar.addWidget(banner, 1)
+                banner.show()
+                status_bar.showMessage(msg.text(), 10000)
+            except RuntimeError:
+                pass
+        return banner
+
+    def audit_opened_video_timing_async(self, video_path: str | Path) -> None:
+        """Probe video timing off the UI thread and surface a non-blocking VFR banner if needed."""
+        import os
+        import threading
+        import weakref
+
+        if os.environ.get("ANNOLID_DISABLE_AUTO_TIMING_CHECK", "") == "1":
+            return
+        vpath = Path(str(video_path)).expanduser()
+        if not vpath.is_file() or vpath.suffix.lower() not in {
+            ".mp4",
+            ".avi",
+            ".mov",
+            ".mkv",
+            ".webm",
+            ".m4v",
+        }:
+            return
+
+        seq = int(getattr(self, "_vfr_timing_probe_seq", 0)) + 1
+        self._vfr_timing_probe_seq = seq
+        weak_self = weakref.ref(self)
+
+        def _probe() -> None:
+            try:
+                from annolid.core.media.timing import inspect_video_timing
+
+                rep = inspect_video_timing(vpath, max_packets=300)
+            except Exception:
+                return
+            if not (rep.is_vfr or len(rep.dropped_frame_gaps) > 0):
+                return
+
+            win_now = weak_self()
+            if win_now is None or bool(getattr(win_now, "_cleanup_done", False)):
+                return
+            if int(getattr(win_now, "_vfr_timing_probe_seq", 0)) != seq:
+                return
+
+            def _notify() -> None:
+                win = weak_self()
+                if win is None or bool(getattr(win, "_cleanup_done", False)):
+                    return
+                if int(getattr(win, "_vfr_timing_probe_seq", 0)) != seq:
+                    return
+                try:
+                    win.show_vfr_timing_banner(rep)
+                except RuntimeError:
+                    pass
+
+            try:
+                if isinstance(win_now, QtCore.QObject):
+                    QtCore.QTimer.singleShot(0, win_now, _notify)
+                else:
+                    QtCore.QTimer.singleShot(0, _notify)
+            except RuntimeError:
+                pass
+
+        t = threading.Thread(
+            target=_probe, name="annolid-vfr-timing-probe", daemon=True
+        )
+        t.start()
+
     def open_pose_workbench(self, *, initial_tab: str = "eval") -> None:
         """Open the non-modal Pose Estimation Workbench (Eval, Filter, Outliers, Kinematics, Video/Swap)."""
         try:

@@ -241,3 +241,146 @@ class BehaviorLogMixin:
             list(self.behavior_controller.iter_events()),
             fps=fps_for_log,
         )
+
+    def _fix_unpaired_behavior_events_from_log(self) -> int:
+        """BORIS-style one-click repair for unclosed starts, duplicate starts, and orphan stops."""
+        fps = self.fps if getattr(self, "fps", None) and self.fps > 0 else 29.97
+        num_frames = int(getattr(self, "num_frames", 0) or 0)
+        close_frame = (num_frames - 1) if num_frames > 0 else None
+        fixed = self.behavior_controller.fix_unpaired_state_events(
+            close_unclosed_at_frame=close_frame,
+            fps=fps,
+        )
+        self._refresh_behavior_log()
+        refresh_badges = getattr(self, "_refresh_ethogram_active_badges", None)
+        if callable(refresh_badges):
+            refresh_badges()
+        refresh_overlay = getattr(self, "_refresh_behavior_overlay", None)
+        if callable(refresh_overlay):
+            refresh_overlay()
+        msg = (
+            self.tr("Repaired %d unpaired state event issue(s).") % fixed
+            if fixed > 0
+            else self.tr("No unpaired state events found.")
+        )
+        if hasattr(self, "statusBar") and callable(self.statusBar):
+            self.statusBar().showMessage(msg, 4000)
+        return fixed
+
+    def _shift_behavior_events_from_log(self) -> int:
+        """BORIS-style batch time-shift dialog for synchronizing behavior events."""
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle(self.tr("Shift Behavior Event Timestamps"))
+        form = QtWidgets.QFormLayout(dlg)
+
+        delta_spin = QtWidgets.QDoubleSpinBox(dlg)
+        delta_spin.setRange(-86400.0, 86400.0)
+        delta_spin.setDecimals(3)
+        delta_spin.setSingleStep(0.1)
+        delta_spin.setValue(0.0)
+        delta_spin.setSuffix(" s")
+        form.addRow(self.tr("Time offset (+ forward / - backward):"), delta_spin)
+
+        subj_edit = QtWidgets.QLineEdit(dlg)
+        subj_edit.setPlaceholderText(self.tr("All subjects (leave empty)"))
+        beh_edit = QtWidgets.QLineEdit(dlg)
+        beh_edit.setPlaceholderText(self.tr("All behaviors (leave empty)"))
+        form.addRow(self.tr("Filter Subject:"), subj_edit)
+        form.addRow(self.tr("Filter Behavior:"), beh_edit)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel, dlg
+        )
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+
+        if dlg.exec_() != QtWidgets.QDialog.Accepted:
+            return 0
+        delta_s = float(delta_spin.value())
+        if abs(delta_s) <= 1e-12:
+            return 0
+        fps = self.fps if getattr(self, "fps", None) and self.fps > 0 else 29.97
+        num_frames = int(getattr(self, "num_frames", 0) or 0)
+        max_frame = (num_frames - 1) if num_frames > 0 else None
+        changed = self.behavior_controller.shift_events(
+            delta_s,
+            fps=fps,
+            max_frame=max_frame,
+            subject=subj_edit.text().strip() or None,
+            behavior=beh_edit.text().strip() or None,
+        )
+        self._refresh_behavior_log()
+        refresh_badges = getattr(self, "_refresh_ethogram_active_badges", None)
+        if callable(refresh_badges):
+            refresh_badges()
+        refresh_overlay = getattr(self, "_refresh_behavior_overlay", None)
+        if callable(refresh_overlay):
+            refresh_overlay()
+        if hasattr(self, "statusBar") and callable(self.statusBar):
+            self.statusBar().showMessage(
+                self.tr("Shifted %d behavior event(s) by %+.3fs.") % (changed, delta_s),
+                4000,
+            )
+        return changed
+
+    def _find_replace_behavior_events_from_log(self) -> int:
+        """BORIS-style batch Find & Replace across behavior, subject, modifier, or comment."""
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle(self.tr("Find & Replace in Behavior Events"))
+        form = QtWidgets.QFormLayout(dlg)
+
+        field_combo = QtWidgets.QComboBox(dlg)
+        for lbl, key in (
+            ("Behavior", "behavior"),
+            ("Subject", "subject"),
+            ("Modifier", "modifier"),
+            ("Comment", "comment"),
+        ):
+            field_combo.addItem(lbl, key)
+        find_edit = QtWidgets.QLineEdit(dlg)
+        replace_edit = QtWidgets.QLineEdit(dlg)
+        case_chk = QtWidgets.QCheckBox(self.tr("Case sensitive"), dlg)
+        case_chk.setChecked(True)
+        exact_chk = QtWidgets.QCheckBox(self.tr("Exact match"), dlg)
+        exact_chk.setChecked(True)
+
+        form.addRow(self.tr("Field:"), field_combo)
+        form.addRow(self.tr("Find:"), find_edit)
+        form.addRow(self.tr("Replace with:"), replace_edit)
+        form.addRow("", case_chk)
+        form.addRow("", exact_chk)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel, dlg
+        )
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+
+        if dlg.exec_() != QtWidgets.QDialog.Accepted:
+            return 0
+        needle = find_edit.text().strip()
+        if not needle:
+            return 0
+        field_key = str(field_combo.currentData() or "behavior")
+        changed = self.behavior_controller.find_replace_events(
+            field=field_key,
+            find_value=needle,
+            replace_value=replace_edit.text().strip(),
+            case_sensitive=bool(case_chk.isChecked()),
+            exact_match=bool(exact_chk.isChecked()),
+        )
+        self._refresh_behavior_log()
+        refresh_badges = getattr(self, "_refresh_ethogram_active_badges", None)
+        if callable(refresh_badges):
+            refresh_badges()
+        refresh_overlay = getattr(self, "_refresh_behavior_overlay", None)
+        if callable(refresh_overlay):
+            refresh_overlay()
+        if hasattr(self, "statusBar") and callable(self.statusBar):
+            self.statusBar().showMessage(
+                self.tr("Updated %d behavior event(s) via Find & Replace.") % changed,
+                4000,
+            )
+        return changed

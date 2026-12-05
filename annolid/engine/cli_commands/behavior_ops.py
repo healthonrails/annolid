@@ -14,10 +14,14 @@ __all__ = [
     "_cmd_behavior_qc",
     "_cmd_behavior_search",
     "_cmd_benchmark_pose",
+    "_cmd_blind",
     "_cmd_body_part_ethogram",
     "_cmd_boris_export",
     "_cmd_boris_import",
+    "_cmd_check_timing",
     "_cmd_eval_pose",
+    "_cmd_export_movement",
+    "_cmd_export_nwb",
     "_cmd_filter_pose",
     "_cmd_gap_report",
     "_cmd_glitter2_export",
@@ -27,11 +31,14 @@ __all__ = [
     "_cmd_render_pose_video",
     "_cmd_repair_tracks",
     "_cmd_segment_body_parts",
+    "_cmd_social_hierarchy",
+    "_cmd_split_arenas",
     "_cmd_swap_pose",
     "_cmd_time_budget",
     "_cmd_track_qc",
     "_cmd_tracking_stats",
     "_cmd_unified_report",
+    "_cmd_verify_bidirectional",
     "_cmd_zone_analysis",
     "_parse_float_csv",
     "_parse_input_size_arg",
@@ -60,6 +67,15 @@ def _cmd_time_budget(
             start_time=getattr(args, "start_time", None),
             end_time=getattr(args, "end_time", None),
             exclude_behaviors=getattr(args, "exclude_behaviors", None),
+            include_modifiers=bool(getattr(args, "include_modifiers", False)),
+            latency_reference=getattr(args, "latency_reference", None),
+            latency_targets=getattr(args, "latency_targets", None),
+            latency_edge=str(getattr(args, "latency_edge", "start") or "start"),
+            latency_max_s=getattr(args, "latency_max", None),
+            latency_within_subject=not bool(
+                getattr(args, "latency_cross_subject", False)
+            ),
+            latency_csv=getattr(args, "latency_csv", None),
             schema_path=getattr(args, "schema", None),
             bout_profile=getattr(args, "bout_profile", None),
             bout_name=str(getattr(args, "bout_name", "custom_bout") or "custom_bout"),
@@ -68,11 +84,25 @@ def _cmd_time_budget(
             bout_gap_seconds=getattr(args, "bout_gap_seconds", None),
             cooccurrence_csv=getattr(args, "cooccurrence_csv", None),
             ethogram_svg=getattr(args, "ethogram_svg", None),
+            time_budget_svg=getattr(args, "time_budget_svg", None),
             transitions_dot=getattr(args, "transitions_dot", None),
             transitions_svg=getattr(args, "transitions_svg", None),
+            transition_permutations=int(
+                getattr(args, "transition_permutations", 0) or 0
+            ),
+            transitions_sig_csv=getattr(args, "transitions_sig_csv", None),
+            xlsx_out=getattr(args, "xlsx_out", None),
             external_data_csvs=getattr(args, "external_data", None),
             external_offset_s=float(getattr(args, "external_offset", 0.0) or 0.0),
             external_data_svg=getattr(args, "external_data_svg", None),
+            peth_behavior=getattr(args, "peth_behavior", None),
+            peth_align=str(getattr(args, "peth_align", "onset") or "onset"),
+            peth_pre_s=float(getattr(args, "peth_pre", 5.0)),
+            peth_post_s=float(getattr(args, "peth_post", 10.0)),
+            peth_bin_s=float(getattr(args, "peth_bin", 0.1)),
+            peth_svg=getattr(args, "peth_svg", None),
+            peth_csv=getattr(args, "peth_csv", None),
+            peth_permutations=int(getattr(args, "peth_permutations", 200)),
         )
     )
 
@@ -94,6 +124,12 @@ def _cmd_behavior_qc(
             json_stdout=bool(getattr(args, "json", False)),
             out_json=getattr(args, "out", None),
             csv_out=getattr(args, "csv_out", None),
+            fix_out=getattr(args, "fix_out", None),
+            close_unclosed_at=getattr(args, "close_unclosed_at", None),
+            shift_seconds=getattr(args, "shift_seconds", None),
+            find_field=getattr(args, "find_field", None),
+            find_value=getattr(args, "find_value", None),
+            replace_value=getattr(args, "replace_value", None),
         )
     )
 
@@ -127,6 +163,7 @@ def _cmd_behavior_irr(
             include_empty_schema_behaviors=bool(
                 getattr(args, "include_empty_schema_behaviors", False)
             ),
+            include_modifiers=bool(getattr(args, "include_modifiers", False)),
             min_kappa=getattr(args, "min_kappa", None),
             json_stdout=bool(getattr(args, "json", False)),
             out_json=getattr(args, "out", None),
@@ -145,6 +182,13 @@ def _cmd_behavior_cohort(
         from annolid.services.behavior_analytics import (
             run_behavior_cohort_cli as runner,
         )
+
+    raw_two_way = getattr(args, "two_way", None)
+    two_way_tuple: Optional[tuple[str, str]] = None
+    if raw_two_way:
+        parts = [p.strip() for p in str(raw_two_way).split(",") if p.strip()]
+        if len(parts) == 2:
+            two_way_tuple = (parts[0], parts[1])
 
     return int(
         runner(
@@ -170,6 +214,20 @@ def _cmd_behavior_cohort(
             comparisons_csv=getattr(args, "comparisons_csv", None),
             transitions_dot=getattr(args, "transitions_dot", None),
             transitions_svg=getattr(args, "transitions_svg", None),
+            transition_permutations=int(
+                getattr(args, "transition_permutations", 0) or 0
+            ),
+            transitions_sig_csv=getattr(args, "transitions_sig_csv", None),
+            synthetic_csv=getattr(args, "synthetic_csv", None),
+            html_report=getattr(args, "html_report", None),
+            markdown_report=getattr(args, "markdown_report", None),
+            group_bars_svg=getattr(args, "group_bars_svg", None),
+            xlsx_out=getattr(args, "xlsx_out", None),
+            repeated_measures_column=getattr(args, "repeated_measures", None),
+            two_way_factors=two_way_tuple,
+            stats_metric=str(
+                getattr(args, "stats_metric", "total_duration_s") or "total_duration_s"
+            ),
         )
     )
 
@@ -281,12 +339,37 @@ def _cmd_boris_export(args: argparse.Namespace) -> int:
     out_boris = out_arg
     tab_csv = getattr(args, "tabular_csv", None)
     agg_csv = getattr(args, "aggregated_csv", None)
-    if out_arg and fmt == "tabular-csv":
-        tab_csv = tab_csv or out_arg
-        out_boris = None
-    elif out_arg and fmt == "aggregated-csv":
-        agg_csv = agg_csv or out_arg
-        out_boris = None
+    bin_csv = getattr(args, "binary_table_csv", None)
+    seq_out = getattr(args, "sequences_out", None)
+    tg_out = getattr(args, "textgrid_out", None)
+    srt_out = getattr(args, "srt_out", None)
+    sdis_out = getattr(args, "sdis_out", None)
+    syn_csv = getattr(args, "synthetic_budget_csv", None)
+    if out_arg:
+        if fmt == "tabular-csv":
+            tab_csv = tab_csv or out_arg
+            out_boris = None
+        elif fmt == "aggregated-csv":
+            agg_csv = agg_csv or out_arg
+            out_boris = None
+        elif fmt == "binary-table":
+            bin_csv = bin_csv or out_arg
+            out_boris = None
+        elif fmt == "sequences":
+            seq_out = seq_out or out_arg
+            out_boris = None
+        elif fmt == "textgrid":
+            tg_out = tg_out or out_arg
+            out_boris = None
+        elif fmt == "srt":
+            srt_out = srt_out or out_arg
+            out_boris = None
+        elif fmt == "sdis":
+            sdis_out = sdis_out or out_arg
+            out_boris = None
+        elif fmt == "synthetic-budget":
+            syn_csv = syn_csv or out_arg
+            out_boris = None
 
     return int(
         run_boris_export_cli(
@@ -295,6 +378,16 @@ def _cmd_boris_export(args: argparse.Namespace) -> int:
             output_boris=out_boris,
             tabular_csv=tab_csv,
             aggregated_csv=agg_csv,
+            binary_table_csv=bin_csv,
+            binary_bin_size=float(getattr(args, "binary_bin_size", 1.0) or 1.0),
+            sequences_out=seq_out,
+            textgrid_out=tg_out,
+            srt_out=srt_out,
+            srt_point_duration=float(getattr(args, "srt_point_duration", 1.0) or 1.0),
+            sdis_out=sdis_out,
+            synthetic_budget_csv=syn_csv,
+            synthetic_bin_size=getattr(args, "synthetic_bin_size", None),
+            include_modifiers=bool(getattr(args, "include_modifiers", False)),
             project_name=str(
                 getattr(args, "project_name", "Annolid Behavioral Project")
                 or "Annolid Behavioral Project"
@@ -338,6 +431,7 @@ def _cmd_kinematics(args: argparse.Namespace) -> int:
             fps=getattr(args, "fps", None),
             px_per_cm=getattr(args, "px_per_cm", None),
             calibration_path=getattr(args, "calibration", None),
+            timestamps_csv=getattr(args, "timestamps_csv", None),
             smooth_window=int(getattr(args, "smooth_window", 5)),
             freeze_speed_threshold=getattr(args, "freeze_speed_threshold", None),
             min_freeze_duration_s=float(getattr(args, "min_freeze_duration", 0.5)),
@@ -422,6 +516,22 @@ def _cmd_tracking_stats(args: argparse.Namespace) -> int:
 def _cmd_unified_report(args: argparse.Namespace) -> int:
     from annolid.services.unified_reporting import run_unified_report_cli
 
+    raw_excl = getattr(args, "exclude_behaviors", None)
+    excl_list = (
+        [x.strip() for x in str(raw_excl).split(",") if x.strip()] if raw_excl else None
+    )
+    raw_lat_ref = getattr(args, "latency_reference", None)
+    lat_refs = (
+        [x.strip() for x in str(raw_lat_ref).split(",") if x.strip()]
+        if raw_lat_ref
+        else None
+    )
+    raw_lat_tgt = getattr(args, "latency_targets", None)
+    lat_tgts = (
+        [x.strip() for x in str(raw_lat_tgt).split(",") if x.strip()]
+        if raw_lat_tgt
+        else None
+    )
     return int(
         run_unified_report_cli(
             source_path=args.source_path,
@@ -429,12 +539,21 @@ def _cmd_unified_report(args: argparse.Namespace) -> int:
             events_csv=getattr(args, "events_csv", None),
             zone_file=getattr(args, "zone_file", None),
             calibration_path=getattr(args, "calibration", None),
+            timestamps_csv=getattr(args, "timestamps_csv", None),
+            blinding_manifest=getattr(args, "blinding_manifest", None),
             schema_path=getattr(args, "schema", None),
             pose_schema_path=getattr(args, "pose_schema", None),
             fps=getattr(args, "fps", None),
             px_per_cm=getattr(args, "px_per_cm", None),
             title=getattr(args, "title", None),
             include_plots=not bool(getattr(args, "no_plots", False)),
+            exclude_behaviors=excl_list,
+            include_modifiers=bool(getattr(args, "include_modifiers", False)),
+            behavior_bin_size=getattr(args, "behavior_bin_size", None),
+            latency_references=lat_refs,
+            latency_targets=lat_tgts,
+            transition_permutations=int(getattr(args, "transition_permutations", 200)),
+            export_xlsx=bool(getattr(args, "xlsx", False)),
             json_stdout=bool(getattr(args, "json", False)),
         )
     )
@@ -883,4 +1002,589 @@ def _cmd_benchmark_pose(args: argparse.Namespace) -> int:
     else:
         print(format_benchmark_markdown(report))
         print(f"Benchmark artifacts written to: {report.output_dir}")
+    return 0
+
+
+def _cmd_check_timing(args: argparse.Namespace) -> int:
+    from annolid.core.media.timing import (
+        VideoTimingError,
+        convert_video_to_cfr,
+        inspect_video_timing,
+    )
+
+    try:
+        report = inspect_video_timing(
+            args.video_path,
+            max_packets=int(getattr(args, "max_packets", 3000) or 3000),
+        )
+        converted_path: Optional[str] = None
+        to_cfr = getattr(args, "to_cfr", None)
+        if to_cfr:
+            dst = convert_video_to_cfr(
+                args.video_path,
+                to_cfr,
+                target_fps=getattr(args, "target_fps", None),
+            )
+            converted_path = str(dst)
+    except (FileNotFoundError, RuntimeError, VideoTimingError, OSError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    payload = report.to_dict()
+    if converted_path is not None:
+        payload["cfr_output_path"] = converted_path
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        status = "VFR / TIMING WARNING" if report.is_vfr else "OK (CFR)"
+        print(f"Timing Check [{status}]: {report.video_path}")
+        print(
+            f"  Nominal FPS: {report.nominal_fps} | Avg FPS: {report.average_fps} | "
+            f"Effective FPS: {report.effective_fps} | Gaps: {len(report.dropped_frame_gaps)}"
+        )
+        for w in report.warnings:
+            print(f"  Warning: {w}")
+        print(f"  Recommendation: {report.recommendation}")
+        if converted_path:
+            print(f"  Converted CFR video: {converted_path}")
+    if bool(getattr(args, "strict", False)) and report.is_vfr:
+        return 2
+    return 0
+
+
+def _cmd_blind(args: argparse.Namespace) -> int:
+    from annolid.services.blinding import (
+        BlindingError,
+        create_blinding_session,
+        summarize_blinding_status,
+        unblind_to_cohort_metadata_csv,
+    )
+
+    action = str(getattr(args, "blind_action", "") or "").strip().lower()
+    try:
+        if action == "create":
+            bundle = create_blinding_session(
+                list(args.media_paths),
+                output_dir=args.output_dir,
+                metadata_csv=getattr(args, "metadata_csv", None),
+                seed=getattr(args, "seed", None),
+                prefix=str(getattr(args, "prefix", "blind") or "blind"),
+                key_path=getattr(args, "key_out", None),
+                study_name=str(getattr(args, "study_name", "") or ""),
+            )
+            if bool(getattr(args, "json", False)):
+                print(json.dumps(bundle.to_dict(), indent=2, ensure_ascii=False))
+            else:
+                print(
+                    f"Created zero-copy blinded study ({bundle.session_count} sessions, seed={bundle.seed})"
+                )
+                print(f"  Manifest (annotator): {bundle.manifest_path}")
+                print(f"  Key (PI private):     {bundle.key_path}")
+            return 0
+        if action == "status":
+            summary = summarize_blinding_status(args.manifest_path)
+            if bool(getattr(args, "json", False)):
+                print(json.dumps(summary, indent=2, ensure_ascii=False))
+            else:
+                counts = summary["status_counts"]
+                print(
+                    f"Blinded Study '{summary['study_name']}': {summary['total_sessions']} session(s) "
+                    f"(completed={counts.get('completed', 0)}, in_progress={counts.get('in_progress', 0)}, "
+                    f"pending={counts.get('pending', 0)}, audit_events={summary['audit_events']})"
+                )
+            return 0
+        if action == "unblind":
+            dst = unblind_to_cohort_metadata_csv(
+                args.key_path, output_csv=args.output_csv
+            )
+            if bool(getattr(args, "json", False)):
+                print(json.dumps({"unblinded_metadata_csv": str(dst)}, indent=2))
+            else:
+                print(f"Exported unblinded cohort metadata CSV: {dst}")
+            return 0
+        print(
+            "[annolid-run] blind expects subcommand: create, status, or unblind.",
+            file=sys.stderr,
+        )
+        return 2
+    except (BlindingError, FileNotFoundError, KeyError, OSError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_verify_bidirectional(args: argparse.Namespace) -> int:
+    from annolid.postprocessing.bidirectional_verification import (
+        BidirectionalVerificationError,
+        compare_bidirectional_tracks,
+        format_bidirectional_summary,
+    )
+
+    try:
+        result = compare_bidirectional_tracks(
+            args.forward_dir,
+            args.backward_dir,
+            iou_threshold=float(getattr(args, "iou_threshold", 0.5)),
+            merge_gap_frames=int(getattr(args, "merge_gap_frames", 2)),
+            start_frame=getattr(args, "start_frame", None),
+            end_frame=getattr(args, "end_frame", None),
+            merged_output_dir=getattr(args, "merged_out", None),
+            report_path=getattr(args, "out", None),
+        )
+    except (
+        BidirectionalVerificationError,
+        FileNotFoundError,
+        ValueError,
+        OSError,
+    ) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(format_bidirectional_summary(result))
+    return 0
+
+
+def _cmd_social_hierarchy(args: argparse.Namespace) -> int:
+    from annolid.behavior.social_hierarchy import (
+        SocialHierarchyError,
+        analyze_social_hierarchy,
+        load_interactions_csv,
+        write_social_hierarchy_report,
+    )
+
+    raw_beh = getattr(args, "behaviors", None)
+    beh_list = (
+        [b.strip() for b in str(raw_beh).split(",") if b.strip()] if raw_beh else None
+    )
+    try:
+        interactions = load_interactions_csv(args.interactions_csv, behaviors=beh_list)
+        report = analyze_social_hierarchy(
+            interactions,
+            initial_elo=float(getattr(args, "initial_elo", 1000.0)),
+            k_factor=float(getattr(args, "k_factor", 100.0)),
+        )
+        artifacts: dict[str, str] = {}
+        if getattr(args, "output_dir", None):
+            artifacts = write_social_hierarchy_report(report, args.output_dir)
+    except (SocialHierarchyError, FileNotFoundError, ValueError, OSError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    payload = report.to_dict()
+    if artifacts:
+        payload["artifacts"] = artifacts
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Social Hierarchy ({report.interaction_count} interactions, {len(report.subjects)} subjects): "
+            f"Landau h'={report.landau_h_prime:.3f}, reciprocity={report.reciprocity:.3f}"
+        )
+        for row in report.individuals:
+            print(
+                f"  #{row.rank} {row.subject}: NormDS={row.norm_davids_score:.3f}, "
+                f"Elo={row.elo_rating:.1f}, W/L={row.wins}/{row.losses}"
+            )
+    return 0
+
+
+def _cmd_split_arenas(args: argparse.Namespace) -> int:
+    from annolid.postprocessing.multi_arena import (
+        MultiArenaError,
+        grid_arena_rois,
+        load_arena_rois_from_zone_json,
+        split_labelme_dir_by_arenas,
+        split_tracking_csv_by_arenas,
+    )
+
+    src = Path(args.source_path).expanduser().resolve()
+    try:
+        if getattr(args, "zones_json", None):
+            arenas = load_arena_rois_from_zone_json(args.zones_json)
+        elif getattr(args, "grid", None):
+            parts = str(args.grid).lower().split("x")
+            if len(parts) != 2:
+                raise MultiArenaError("--grid must have format ROWSxCOLS (e.g. 2x2).")
+            arenas = grid_arena_rois(
+                int(args.image_width),
+                int(args.image_height),
+                rows=int(parts[0]),
+                cols=int(parts[1]),
+            )
+        else:
+            raise MultiArenaError("Provide either --zones-json or --grid ROWSxCOLS.")
+
+        rezero = not bool(getattr(args, "keep_global_coords", False))
+        if src.is_dir():
+            result = split_labelme_dir_by_arenas(
+                src, arenas, args.output_dir, rezero_origin=rezero
+            )
+        else:
+            result = split_tracking_csv_by_arenas(
+                src, arenas, args.output_dir, rezero_origin=rezero
+            )
+    except (MultiArenaError, FileNotFoundError, ValueError, OSError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Split {src.name} into {len(result.arena_outputs)} arena(s) at {result.output_dir} "
+            f"(unassigned={result.unassigned_count})"
+        )
+    return 0
+
+
+def _cmd_export_movement(args: argparse.Namespace) -> int:
+    from annolid.annotation.pose_interop import read_pose_dataset
+    from annolid.annotation.pose_interop.nwb_movement import (
+        MovementNWBExportError,
+        export_pose_to_movement,
+    )
+
+    try:
+        ds = read_pose_dataset(
+            args.source_path,
+            shape_mode=str(getattr(args, "shape_mode", "auto") or "auto"),
+        )
+        out = export_pose_to_movement(
+            ds,
+            args.output,
+            fps=float(getattr(args, "fps", 30.0) or 30.0),
+            px_per_cm=getattr(args, "px_per_cm", None),
+            calibration=getattr(args, "calibration", None),
+            timestamps=getattr(args, "timestamps_csv", None),
+            fill_missing_frames=bool(getattr(args, "fill_missing_frames", False)),
+        )
+    except (
+        MovementNWBExportError,
+        ImportError,
+        FileNotFoundError,
+        ValueError,
+        OSError,
+    ) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Exported movement dataset ({out['format']}, shape={out['shape']}): {out['output_path']}"
+        )
+    return 0
+
+
+def _cmd_export_nwb(args: argparse.Namespace) -> int:
+    from annolid.annotation.pose_interop import read_pose_dataset
+    from annolid.annotation.pose_interop.nwb_movement import (
+        MovementNWBExportError,
+        export_pose_to_nwb,
+    )
+
+    try:
+        ds = read_pose_dataset(
+            args.source_path,
+            shape_mode=str(getattr(args, "shape_mode", "auto") or "auto"),
+        )
+        out = export_pose_to_nwb(
+            ds,
+            args.output,
+            session_description=str(
+                getattr(args, "description", "Annolid behavioral tracking session")
+                or "Annolid behavioral tracking session"
+            ),
+            fps=float(getattr(args, "fps", 30.0) or 30.0),
+            px_per_cm=getattr(args, "px_per_cm", None),
+            calibration=getattr(args, "calibration", None),
+            timestamps=getattr(args, "timestamps_csv", None),
+            behavior_events_csv=getattr(args, "events_csv", None),
+        )
+    except (
+        MovementNWBExportError,
+        ImportError,
+        FileNotFoundError,
+        ValueError,
+        OSError,
+    ) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+    else:
+        print(f"Exported NWB (ndx-pose) archive: {out['output_path']}")
+    return 0
+
+
+def _cmd_study(args: argparse.Namespace) -> int:
+    from annolid.services.study_manager import (
+        discover_study_sessions,
+        filter_study_sessions,
+        load_study_manifest,
+        refresh_study_status,
+        save_study_manifest,
+    )
+
+    action = str(getattr(args, "study_action", "") or "").strip().lower()
+    try:
+        if action == "init":
+            arenas = (
+                [a.strip() for a in str(args.arenas).split(",") if a.strip()]
+                if getattr(args, "arenas", None)
+                else None
+            )
+            manifest = discover_study_sessions(
+                args.root_dir,
+                study_name=getattr(args, "study_name", None),
+                workspace_profile=str(
+                    getattr(args, "profile", "behavioral_assay") or "behavioral_assay"
+                ),
+                recipe_key=str(
+                    getattr(args, "recipe", "open_field_maze") or "open_field_maze"
+                ),
+                arena_ids=arenas,
+                recursive=not bool(getattr(args, "no_recursive", False)),
+            )
+            out_path = save_study_manifest(manifest, args.output)
+            payload = manifest.to_dict()
+            payload["manifest_path"] = str(out_path)
+            if bool(getattr(args, "json", False)):
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
+            else:
+                print(
+                    f"Initialized study '{manifest.study_name}' with "
+                    f"{len(manifest.sessions)} session(s) -> {out_path}"
+                )
+            return 0
+        if action == "status":
+            manifest = load_study_manifest(args.manifest_path)
+            if bool(getattr(args, "refresh", False)):
+                refresh_study_status(
+                    manifest, probe_timing=bool(getattr(args, "probe_timing", False))
+                )
+                save_study_manifest(manifest, args.manifest_path)
+            rows = filter_study_sessions(
+                manifest,
+                qc_alerts_only=bool(getattr(args, "qc_alerts_only", False)),
+                group=getattr(args, "group", None),
+                status=getattr(args, "status_filter", None),
+            )
+            payload = {
+                "study_name": manifest.study_name,
+                "workspace_profile": manifest.workspace_profile,
+                "summary": manifest.summary_counts(),
+                "filtered_count": len(rows),
+                "sessions": [r.to_dict() for r in rows],
+            }
+            if bool(getattr(args, "json", False)):
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
+            else:
+                s = manifest.summary_counts()
+                print(
+                    f"Study '{manifest.study_name}' ({manifest.workspace_profile}): "
+                    f"{s['completed']}/{s['total']} completed, "
+                    f"{s['tracked']} tracked, {s['qc_alert_sessions']} QC alert(s)"
+                )
+            return 0
+        print("Specify a study subcommand: init | status", file=sys.stderr)
+        return 2
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_discover_motifs(args: argparse.Namespace) -> int:
+    from annolid.behavior.active_motif_workbench import (
+        discover_behavioral_motifs,
+        extract_spatiotemporal_features,
+        write_motif_discovery_report,
+    )
+
+    try:
+        table = extract_spatiotemporal_features(
+            args.tracking_csv,
+            subject=getattr(args, "subject", None),
+            fps=float(getattr(args, "fps", 30.0) or 30.0),
+            px_per_cm=getattr(args, "px_per_cm", None),
+            timestamps=getattr(args, "timestamps_csv", None),
+        )
+        report = discover_behavioral_motifs(
+            table,
+            n_motifs=int(getattr(args, "n_motifs", 6) or 6),
+            min_bout_frames=int(getattr(args, "min_bout_frames", 2) or 2),
+            seed=int(getattr(args, "seed", 42) or 42),
+        )
+        artifacts = (
+            write_motif_discovery_report(report, args.output_dir)
+            if getattr(args, "output_dir", None)
+            else {}
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    payload = report.to_dict()
+    if artifacts:
+        payload["artifacts"] = artifacts
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Discovered {report.n_motifs} behavioral motifs for '{report.subject}' "
+            f"({len(report.bouts)} bouts, transition entropy={report.transition_entropy_bits:.3f} bits)"
+        )
+    return 0
+
+
+def _cmd_sync_led(args: argparse.Namespace) -> int:
+    from annolid.behavior.external_data import (
+        ExternalDataError,
+        extract_sync_led_pulses_from_video,
+    )
+
+    try:
+        parts = [int(v.strip()) for v in str(args.roi).split(",")]
+        if len(parts) != 4:
+            raise ValueError("--roi must be x,y,w,h (four comma-separated integers).")
+        ext_ttls: Optional[list[float]] = None
+        if getattr(args, "ttl_times", None):
+            ext_ttls = [
+                float(v.strip()) for v in str(args.ttl_times).split(",") if v.strip()
+            ]
+        report = extract_sync_led_pulses_from_video(
+            args.video_path,
+            (parts[0], parts[1], parts[2], parts[3]),
+            threshold=getattr(args, "threshold", None),
+            min_refractory_frames=int(getattr(args, "min_gap_frames", 2) or 2),
+            fps_override=getattr(args, "fps", None),
+            max_frames=getattr(args, "max_frames", None),
+            external_ttl_times_s=ext_ttls,
+        )
+    except (ExternalDataError, FileNotFoundError, ValueError, OSError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Detected {len(report.pulse_times_s)} Sync LED pulse(s) "
+            f"(threshold={report.threshold_luminance:.1f})"
+        )
+        if report.clock_fit is not None:
+            print(
+                f"Clock fit: offset={report.clock_fit.offset_s:.4f}s, "
+                f"drift={report.clock_fit.drift_ppm:.1f} ppm, "
+                f"RMSE={report.clock_fit.rmse_ms:.2f} ms"
+            )
+    return 0
+
+
+def _cmd_usv_coupling(args: argparse.Namespace) -> int:
+    from annolid.behavior.usv_coupling import (
+        analyze_usv_behavior_coupling,
+        export_calls_to_timeline_csv,
+        load_usv_calls_auto,
+        write_usv_coupling_report,
+    )
+
+    try:
+        calls = load_usv_calls_auto(args.calls_path)
+        report = analyze_usv_behavior_coupling(
+            calls,
+            args.events_csv,
+            session_duration_s=getattr(args, "session_duration", None),
+            subject=getattr(args, "subject", None),
+        )
+        artifacts: dict[str, str] = {}
+        if getattr(args, "output_dir", None):
+            artifacts = write_usv_coupling_report(report, args.output_dir)
+            timeline_csv = export_calls_to_timeline_csv(
+                calls, Path(args.output_dir) / "usv_timeline_events.csv"
+            )
+            artifacts["timeline_csv"] = str(timeline_csv)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    payload = report.to_dict()
+    if artifacts:
+        payload["artifacts"] = artifacts
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"USV–Behavior Coupling: {report.total_calls} call(s), "
+            f"overall rate={report.overall_call_rate_hz:.3f} Hz across {len(report.rows)} behavior(s)"
+        )
+    return 0
+
+
+def _cmd_triangulate_3d(args: argparse.Namespace) -> int:
+    from annolid.postprocessing.multicam_3d import (
+        MultiCamCalibrationError,
+        compute_3d_pose_kinematics,
+        load_anipose_calibration_toml,
+        triangulate_multiview_poses,
+        write_3d_triangulation_bundle,
+    )
+
+    try:
+        calib = load_anipose_calibration_toml(args.calibration_toml)
+        raw_obs = json.loads(
+            Path(args.observations_json)
+            .expanduser()
+            .resolve()
+            .read_text(encoding="utf-8")
+        )
+        tracks: dict[int, dict[str, dict[str, tuple[float, float]]]] = {}
+        for f_key, kp_map in (raw_obs.get("frames", raw_obs) or {}).items():
+            if not isinstance(kp_map, dict):
+                continue
+            f_int = int(f_key)
+            tracks[f_int] = {}
+            for kp_name, cam_map in kp_map.items():
+                if not isinstance(cam_map, dict):
+                    continue
+                tracks[f_int][str(kp_name)] = {
+                    str(cname): (float(xy[0]), float(xy[1]))
+                    for cname, xy in cam_map.items()
+                    if isinstance(xy, (list, tuple)) and len(xy) >= 2
+                }
+        tri = triangulate_multiview_poses(
+            tracks,
+            calib,
+            reproj_threshold_px=float(getattr(args, "reproj_threshold_px", 8.0) or 8.0),
+            smooth_window=int(getattr(args, "smooth_window", 1) or 1),
+        )
+        kin3d = compute_3d_pose_kinematics(
+            tri,
+            fps=float(getattr(args, "fps", 30.0) or 30.0),
+            rearing_z_threshold=float(getattr(args, "rearing_z_threshold", 5.0) or 5.0),
+        )
+        artifacts = (
+            write_3d_triangulation_bundle(tri, kin3d, args.output_dir)
+            if getattr(args, "output_dir", None)
+            else {}
+        )
+    except (MultiCamCalibrationError, FileNotFoundError, ValueError, OSError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    payload = {"triangulation": tri, "kinematics_3d": kin3d}
+    if artifacts:
+        payload["artifacts"] = artifacts
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Triangulated {tri['frames_triangulated']} frame(s) across "
+            f"{len(tri['cameras'])} camera(s) (mean reproj error="
+            f"{tri['mean_reprojection_error_px']} px, total 3D dist={kin3d['total_distance_3d']})"
+        )
     return 0

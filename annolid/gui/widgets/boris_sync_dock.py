@@ -60,6 +60,7 @@ class SecondaryVideoTile(QtWidgets.QFrame):
         video_path: Path | str,
         *,
         player_id: str = "2",
+        camera_name: Optional[str] = None,
         offset_s: float = 0.0,
         audio_buffer: Optional[AudioBuffer] = None,
         parent: Optional[QtWidgets.QWidget] = None,
@@ -68,6 +69,11 @@ class SecondaryVideoTile(QtWidgets.QFrame):
         self.setFrameShape(QtWidgets.QFrame.StyledPanel)
         self.video_path = Path(video_path).expanduser().resolve()
         self.player_id = str(player_id)
+        self.camera_name: str = str(camera_name or self.video_path.stem)
+        self._epipolar_segment: Optional[
+            Tuple[Tuple[float, float], Tuple[float, float]]
+        ] = None
+        self._epipolar_label: str = ""
         self._reader = _open_media_reader(self.video_path)
         raw_fps = float(self._reader.get_fps() or 0.0)
         self._fps: float = raw_fps if raw_fps > 0 else 29.97
@@ -317,6 +323,25 @@ class SecondaryVideoTile(QtWidgets.QFrame):
         self._current_qimage = qimg
         self._refresh_pixmap()
 
+    def set_epipolar_line(
+        self,
+        segment: Optional[Tuple[Tuple[float, float], Tuple[float, float]]],
+        *,
+        label: str = "",
+    ) -> None:
+        """Overlay a calibrated epipolar guide line (in native source-frame pixels)."""
+        self._epipolar_segment = segment
+        self._epipolar_label = str(label or "")
+        self._scaled_pixmap_cache_key = None
+        self._refresh_pixmap()
+
+    def clear_epipolar_line(self) -> None:
+        if self._epipolar_segment is not None:
+            self._epipolar_segment = None
+            self._epipolar_label = ""
+            self._scaled_pixmap_cache_key = None
+            self._refresh_pixmap()
+
     def _refresh_pixmap(self) -> None:
         if self._current_qimage is None:
             return
@@ -325,7 +350,8 @@ class SecondaryVideoTile(QtWidgets.QFrame):
         th = max(48, avail.height() - 4)
         cache_key = (self._displayed_frame, tw, th)
         if (
-            self._scaled_pixmap_cache_key == cache_key
+            self._epipolar_segment is None
+            and self._scaled_pixmap_cache_key == cache_key
             and self.viewport_label.pixmap() is not None
             and not self.viewport_label.pixmap().isNull()
         ):
@@ -336,7 +362,31 @@ class SecondaryVideoTile(QtWidgets.QFrame):
             QtCore.Qt.KeepAspectRatio,
             QtCore.Qt.SmoothTransformation,
         )
-        self._scaled_pixmap_cache_key = cache_key
+        if self._epipolar_segment is not None and not pix.isNull():
+            src_w = max(1.0, float(self._current_qimage.width()))
+            src_h = max(1.0, float(self._current_qimage.height()))
+            sx = float(pix.width()) / src_w
+            sy = float(pix.height()) / src_h
+            (x1, y1), (x2, y2) = self._epipolar_segment
+            painter = QtGui.QPainter(pix)
+            painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            pen = QtGui.QPen(QtGui.QColor("#22d3ee"), 2.0, QtCore.Qt.DashLine)
+            painter.setPen(pen)
+            painter.drawLine(
+                QtCore.QPointF(x1 * sx, y1 * sy),
+                QtCore.QPointF(x2 * sx, y2 * sy),
+            )
+            if self._epipolar_label:
+                mx = 0.5 * (x1 + x2) * sx
+                my = 0.5 * (y1 + y2) * sy
+                painter.setPen(QtGui.QColor("#fef08a"))
+                painter.drawText(
+                    QtCore.QPointF(mx + 4.0, max(12.0, my - 4.0)), self._epipolar_label
+                )
+            painter.end()
+        self._scaled_pixmap_cache_key = (
+            cache_key if self._epipolar_segment is None else None
+        )
         self.viewport_label.setPixmap(pix)
 
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
@@ -736,6 +786,8 @@ class BorisSyncWidget(QtWidgets.QWidget):
         self._intervals_provider: Optional[Callable[[], Sequence[BehaviorInterval]]] = (
             None
         )
+        self._multicam_calib = None
+        self._primary_camera_name: Optional[str] = None
 
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
@@ -754,6 +806,11 @@ class BorisSyncWidget(QtWidgets.QWidget):
         self.add_camera_btn.clicked.connect(self._browse_and_add_camera)
         self.clear_cameras_btn = QtWidgets.QPushButton("Clear Cameras", cam_group)
         self.clear_cameras_btn.clicked.connect(self.clear_secondary_videos)
+        self.load_calib_btn = QtWidgets.QPushButton("Load 3D Calib…", cam_group)
+        self.load_calib_btn.setToolTip(
+            "Load an Anipose calibration.toml to project epipolar annotation guides across synced cameras"
+        )
+        self.load_calib_btn.clicked.connect(self._browse_multicam_calibration)
 
         self.primary_audio_chk = QtWidgets.QCheckBox("Primary Audio", cam_group)
         self.primary_audio_chk.setChecked(True)
@@ -772,6 +829,7 @@ class BorisSyncWidget(QtWidgets.QWidget):
 
         cam_bar.addWidget(self.add_camera_btn)
         cam_bar.addWidget(self.clear_cameras_btn)
+        cam_bar.addWidget(self.load_calib_btn)
         cam_bar.addSpacing(8)
         cam_bar.addWidget(self.primary_audio_chk)
         cam_bar.addWidget(self.primary_gain_spin)
@@ -868,6 +926,7 @@ class BorisSyncWidget(QtWidgets.QWidget):
         video_path: Path | str,
         *,
         player_id: Optional[str] = None,
+        camera_name: Optional[str] = None,
         offset_s: float = 0.0,
         audio_buffer: Optional[AudioBuffer] = None,
     ) -> SecondaryVideoTile:
@@ -875,6 +934,7 @@ class BorisSyncWidget(QtWidgets.QWidget):
         tile = SecondaryVideoTile(
             video_path,
             player_id=pid,
+            camera_name=camera_name,
             offset_s=offset_s,
             audio_buffer=audio_buffer,
             parent=self._cam_container,
@@ -885,6 +945,83 @@ class BorisSyncWidget(QtWidgets.QWidget):
         self._tiles.append(tile)
         self._relayout_camera_tiles()
         return tile
+
+    def _browse_multicam_calibration(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Select Anipose calibration.toml", "", "TOML Files (*.toml)"
+        )
+        if path:
+            self.load_multicam_calibration(path)
+
+    def load_multicam_calibration(
+        self,
+        toml_path: Path | str,
+        *,
+        primary_camera: Optional[str] = None,
+    ) -> bool:
+        """Load an Anipose ``calibration.toml`` for live epipolar guide projection."""
+        from annolid.postprocessing.multicam_3d import load_anipose_calibration_toml
+
+        calib = load_anipose_calibration_toml(toml_path)
+        self.set_multicam_calibration(calib, primary_camera=primary_camera)
+        return True
+
+    def set_multicam_calibration(
+        self,
+        calib,
+        *,
+        primary_camera: Optional[str] = None,
+    ) -> None:
+        self._multicam_calib = calib
+        if primary_camera and primary_camera in calib.cameras:
+            self._primary_camera_name = primary_camera
+        elif calib.camera_names:
+            self._primary_camera_name = calib.camera_names[0]
+        else:
+            self._primary_camera_name = None
+
+    def project_epipolar_from_primary(
+        self,
+        point_xy: Sequence[float],
+        *,
+        label: str = "",
+        source_camera: Optional[str] = None,
+    ) -> Dict[str, Tuple[Tuple[float, float], Tuple[float, float]]]:
+        """Project a 2D keypoint from primary view onto epipolar guide lines on secondary tiles."""
+        if self._multicam_calib is None:
+            return {}
+        from annolid.postprocessing.multicam_3d import project_epipolar_line
+
+        src_name = source_camera or self._primary_camera_name
+        if not src_name or src_name not in self._multicam_calib.cameras:
+            return {}
+        cam_a = self._multicam_calib.cameras[src_name]
+        other_cams = [c for c in self._multicam_calib.camera_names if c != src_name]
+
+        projected: Dict[str, Tuple[Tuple[float, float], Tuple[float, float]]] = {}
+        for idx, tile in enumerate(self._tiles):
+            target_cam = None
+            if (
+                tile.camera_name in self._multicam_calib.cameras
+                and tile.camera_name != src_name
+            ):
+                target_cam = tile.camera_name
+            elif idx < len(other_cams):
+                target_cam = other_cams[idx]
+            if target_cam is None:
+                tile.clear_epipolar_line()
+                continue
+            seg = project_epipolar_line(
+                point_xy, cam_a, self._multicam_calib.cameras[target_cam]
+            )
+            tile.set_epipolar_line(seg, label=label or target_cam)
+            if seg is not None:
+                projected[target_cam] = seg
+        return projected
+
+    def clear_epipolar_overlays(self) -> None:
+        for tile in self._tiles:
+            tile.clear_epipolar_line()
 
     def custom_audio_mix_active(self) -> bool:
         """Return True when secondary camera audio is unmuted or primary gain/mute is customized."""

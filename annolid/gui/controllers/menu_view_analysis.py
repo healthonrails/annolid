@@ -237,6 +237,46 @@ class MenuViewAnalysisMixin:
                 "icon_name": "visualization",
             },
             {
+                "name": "spatial_calibration",
+                "text": w.tr("Spatial &Calibration (Ruler && Homography)…"),
+                "slot": w.open_spatial_calibration_dialog,
+                "tip": w.tr(
+                    "Calibrate physical arena scale (px/cm) or 4-corner planar perspective homography directly on a video frame"
+                ),
+            },
+            {
+                "name": "blinding_manager",
+                "text": w.tr("&Blinded Scoring Manager…"),
+                "slot": w.open_blinding_dialog,
+                "tip": w.tr(
+                    "Create zero-copy randomized blinding manifests, score videos with masked filenames, and export unblinded cohort metadata"
+                ),
+            },
+            {
+                "name": "bidirectional_verify",
+                "text": w.tr("Bidirectional &VOS Verification…"),
+                "slot": w.open_bidirectional_verify_dialog,
+                "tip": w.tr(
+                    "Compare forward and reverse tracking passes to isolate identity swaps and jump directly to disagreement spans"
+                ),
+            },
+            {
+                "name": "active_motif_explorer",
+                "text": w.tr("Active Behavior && &Motif Explorer…"),
+                "slot": w.open_active_motif_dialog,
+                "tip": w.tr(
+                    "Discover unsupervised behavioral motifs with 2D PCA scatter, NBO naming, and A-SOiD explainable active-learning triage"
+                ),
+            },
+            {
+                "name": "video_timing_guard",
+                "text": w.tr("Video &Timing && CFR Guard…"),
+                "slot": w.open_video_timing_dialog,
+                "tip": w.tr(
+                    "Inspect video files for VFR or dropped frames, convert to Constant Frame Rate (CFR), or attach hardware timestamps CSVs"
+                ),
+            },
+            {
                 "name": "track_qc",
                 "text": w.tr("Track &QC && Review Queue…"),
                 "slot": lambda: w.open_analysis_studio(initial_tab="track_qc"),
@@ -689,6 +729,9 @@ class MenuViewAnalysisMixin:
         analysis_sections = [
             (
                 actions["analysis_studio"],
+                actions["spatial_calibration"],
+                actions["video_timing_guard"],
+                actions["blinding_manager"],
                 actions["track_qc"],
                 actions["fastpose_studio"],
                 actions["pose_workbench"],
@@ -697,6 +740,8 @@ class MenuViewAnalysisMixin:
                 actions["tracking_stats_dashboard"],
                 actions["tracking_reports"],
                 actions["identity_governor"],
+                actions["bidirectional_verify"],
+                actions["active_motif_explorer"],
                 actions["behavior_time_budget"],
                 actions["run_agent"],
                 actions["place_preference"],

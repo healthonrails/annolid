@@ -115,6 +115,43 @@ def register_behavior_subparsers(
         help="Comma-separated behaviors (e.g. out_of_sight) subtracted from per-subject session duration.",
     )
     time_budget_p.add_argument(
+        "--include-modifiers",
+        action="store_true",
+        help="Stratify time-budget and binned rows by behavior modifiers (BORIS parity).",
+    )
+    time_budget_p.add_argument(
+        "--latency-reference",
+        default=None,
+        help="Comma-separated reference cue behavior(s) for BORIS cue-to-target latency analysis.",
+    )
+    time_budget_p.add_argument(
+        "--latency-targets",
+        default=None,
+        help="Optional comma-separated target behavior(s) for cue-to-target latency (defaults to all other behaviors).",
+    )
+    time_budget_p.add_argument(
+        "--latency-edge",
+        choices=("start", "end"),
+        default="start",
+        help="Measure cue-to-target latency from reference behavior 'start' or 'end' (default: start).",
+    )
+    time_budget_p.add_argument(
+        "--latency-max",
+        type=float,
+        default=None,
+        help="Optional maximum latency cutoff (seconds) beyond which a cue is counted as censored.",
+    )
+    time_budget_p.add_argument(
+        "--latency-cross-subject",
+        action="store_true",
+        help="Match global/cross-subject reference cues against each subject's target behaviors.",
+    )
+    time_budget_p.add_argument(
+        "--latency-csv",
+        default=None,
+        help="Optional CSV path to write cue-to-target latency summary statistics.",
+    )
+    time_budget_p.add_argument(
         "--cooccurrence-csv",
         default=None,
         help="Optional CSV path to write pairwise behavioral co-occurrence statistics.",
@@ -125,6 +162,11 @@ def register_behavior_subparsers(
         help="Optional SVG path to render a multi-subject State/Point ethogram.",
     )
     time_budget_p.add_argument(
+        "--time-budget-svg",
+        default=None,
+        help="Optional SVG path to render a BORIS-style dual-panel Time Budget duration & occurrences bar chart.",
+    )
+    time_budget_p.add_argument(
         "--transitions-dot",
         default=None,
         help="Optional Graphviz DOT path for sequential behavioral transitions.",
@@ -133,6 +175,22 @@ def register_behavior_subparsers(
         "--transitions-svg",
         default=None,
         help="Optional standalone SVG path for sequential behavioral transitions.",
+    )
+    time_budget_p.add_argument(
+        "--transition-permutations",
+        type=int,
+        default=0,
+        help="Number of Behatrix-style Monte Carlo sequence permutations for transition significance (default: 0 disables).",
+    )
+    time_budget_p.add_argument(
+        "--transitions-sig-csv",
+        default=None,
+        help="Optional CSV path to write transition permutation significance rows (p-values, z-scores, BH-FDR q).",
+    )
+    time_budget_p.add_argument(
+        "--xlsx-out",
+        default=None,
+        help="Optional multi-sheet Excel (.xlsx) workbook path containing time budget, latency, co-occurrence, transitions, and events.",
     )
     time_budget_p.add_argument(
         "--external-data",
@@ -150,6 +208,51 @@ def register_behavior_subparsers(
         "--external-data-svg",
         default=None,
         help="Optional SVG path to render synchronized external traces with shaded behavior bouts.",
+    )
+    time_budget_p.add_argument(
+        "--peth-behavior",
+        default=None,
+        help="Optional behavior name for event-locked Peri-Event Time Histogram (PETH) over --external-data.",
+    )
+    time_budget_p.add_argument(
+        "--peth-align",
+        choices=("onset", "offset"),
+        default="onset",
+        help="Align PETH to bout onset or offset (default: onset).",
+    )
+    time_budget_p.add_argument(
+        "--peth-pre",
+        type=float,
+        default=5.0,
+        help="Pre-event window in seconds for PETH baseline (default: 5.0).",
+    )
+    time_budget_p.add_argument(
+        "--peth-post",
+        type=float,
+        default=10.0,
+        help="Post-event window in seconds for PETH response (default: 10.0).",
+    )
+    time_budget_p.add_argument(
+        "--peth-bin",
+        type=float,
+        default=0.1,
+        help="PETH bin width in seconds (default: 0.1).",
+    )
+    time_budget_p.add_argument(
+        "--peth-permutations",
+        type=int,
+        default=200,
+        help="Number of circular-shift permutations for PETH 95%% null CI (default: 200; 0 disables).",
+    )
+    time_budget_p.add_argument(
+        "--peth-svg",
+        default=None,
+        help="Optional SVG path to render the dual-panel PETH heatmap and mean ± SEM trace.",
+    )
+    time_budget_p.add_argument(
+        "--peth-csv",
+        default=None,
+        help="Optional CSV path to export PETH bin traces and permutation confidence intervals.",
     )
     time_budget_p.set_defaults(_handler=resolve("_cmd_time_budget"))
 
@@ -190,6 +293,39 @@ def register_behavior_subparsers(
         "--csv-out",
         default=None,
         help="Optional CSV path to write detected QC issues.",
+    )
+    qc_p.add_argument(
+        "--fix-out",
+        default=None,
+        help="Optional CSV path to write repaired events (fixes unpaired state bouts and applies optional --shift-seconds / find-replace).",
+    )
+    qc_p.add_argument(
+        "--close-unclosed-at",
+        type=float,
+        default=None,
+        help="Optional timestamp (seconds) at which to close unclosed state starts when --fix-out is set.",
+    )
+    qc_p.add_argument(
+        "--shift-seconds",
+        type=float,
+        default=None,
+        help="Optional time offset (seconds, positive or negative) applied to event timestamps when --fix-out is set.",
+    )
+    qc_p.add_argument(
+        "--find-field",
+        choices=("behavior", "subject", "modifier", "comment"),
+        default=None,
+        help="Optional field for BORIS-style Find & Replace when --fix-out is set.",
+    )
+    qc_p.add_argument(
+        "--find-value",
+        default=None,
+        help="Value to search for with --find-field and --fix-out.",
+    )
+    qc_p.add_argument(
+        "--replace-value",
+        default="",
+        help="Replacement value for --find-field / --find-value.",
     )
     qc_p.set_defaults(_handler=resolve("_cmd_behavior_qc"))
 
@@ -256,6 +392,11 @@ def register_behavior_subparsers(
         "--include-empty-schema-behaviors",
         action="store_true",
         help="Include zero-occurrence behaviors from --schema in IRR rows.",
+    )
+    irr_p.add_argument(
+        "--include-modifiers",
+        action="store_true",
+        help="Evaluate IRR agreement on (behavior, modifier) combinations (BORIS v9 parity).",
     )
     irr_p.add_argument(
         "--min-kappa",
@@ -381,6 +522,57 @@ def register_behavior_subparsers(
         "--transitions-svg",
         default=None,
         help="Optional standalone SVG path to render behavioral transition pathways.",
+    )
+    cohort_p.add_argument(
+        "--transition-permutations",
+        type=int,
+        default=0,
+        help="Number of Behatrix-style Monte Carlo permutations for cohort transition significance (default: 0 disables).",
+    )
+    cohort_p.add_argument(
+        "--transitions-sig-csv",
+        default=None,
+        help="Optional CSV path to write transition permutation significance results.",
+    )
+    cohort_p.add_argument(
+        "--synthetic-csv",
+        default=None,
+        help="Optional CSV path to write a BORIS wide Synthetic Time Budget table across cohort recordings.",
+    )
+    cohort_p.add_argument(
+        "--html-report",
+        default=None,
+        help="Optional HTML5 path to write a self-contained cohort analysis report with inline SVGs.",
+    )
+    cohort_p.add_argument(
+        "--markdown-report",
+        default=None,
+        help="Optional Markdown path to write a structured cohort summary report.",
+    )
+    cohort_p.add_argument(
+        "--group-bars-svg",
+        default=None,
+        help="Optional SVG path to render cohort mean ± SEM group comparison bars.",
+    )
+    cohort_p.add_argument(
+        "--xlsx-out",
+        default=None,
+        help="Optional multi-sheet Excel (.xlsx) workbook path for cohort summaries, comparisons, synthetic budget, and transitions.",
+    )
+    cohort_p.add_argument(
+        "--repeated-measures",
+        default=None,
+        help="Optional metadata column for within-subject paired t / Wilcoxon (k=2) or Friedman (k>=3) analysis.",
+    )
+    cohort_p.add_argument(
+        "--two-way",
+        default=None,
+        help="Optional comma-separated two-factor columns (e.g. genotype,sex) for Type-III two-way ANOVA with BH-FDR post-hoc contrasts.",
+    )
+    cohort_p.add_argument(
+        "--stats-metric",
+        default="total_duration_s",
+        help="CohortSubjectRow metric field for --repeated-measures / --two-way (default: total_duration_s).",
     )
     cohort_p.set_defaults(_handler=resolve("_cmd_behavior_cohort"))
 
@@ -567,7 +759,17 @@ def register_behavior_subparsers(
     )
     boris_export_p.add_argument(
         "--format",
-        choices=("boris", "tabular-csv", "aggregated-csv"),
+        choices=(
+            "boris",
+            "tabular-csv",
+            "aggregated-csv",
+            "binary-table",
+            "sequences",
+            "textgrid",
+            "srt",
+            "sdis",
+            "synthetic-budget",
+        ),
         default="boris",
         help="Primary format written to -o/--output (default: boris).",
     )
@@ -580,6 +782,59 @@ def register_behavior_subparsers(
         "--aggregated-csv",
         default=None,
         help="Optional output path for BORIS Aggregated Events CSV/TSV (Start/Stop/Duration).",
+    )
+    boris_export_p.add_argument(
+        "--binary-table-csv",
+        default=None,
+        help="Optional output path for BORIS Behaviors Binary Table CSV/TSV (0/1 presence per time bin).",
+    )
+    boris_export_p.add_argument(
+        "--binary-bin-size",
+        type=float,
+        default=1.0,
+        help="Time bin width in seconds for --binary-table-csv (default: 1.0).",
+    )
+    boris_export_p.add_argument(
+        "--sequences-out",
+        default=None,
+        help="Optional output path (.txt or .csv) for Behatrix-compatible behavioral sequences.",
+    )
+    boris_export_p.add_argument(
+        "--textgrid-out",
+        default=None,
+        help="Optional output path (.TextGrid) for Praat IntervalTier/TextTier export.",
+    )
+    boris_export_p.add_argument(
+        "--srt-out",
+        default=None,
+        help="Optional output path (.srt) for SubRip video subtitles.",
+    )
+    boris_export_p.add_argument(
+        "--srt-point-duration",
+        type=float,
+        default=1.0,
+        help="Display duration in seconds for point events in --srt-out (default: 1.0).",
+    )
+    boris_export_p.add_argument(
+        "--sdis-out",
+        default=None,
+        help="Optional output path (.sds) for SDIS / GSEQ sequential analysis.",
+    )
+    boris_export_p.add_argument(
+        "--synthetic-budget-csv",
+        default=None,
+        help="Optional output path (.csv/.tsv) for BORIS wide Synthetic Time Budget across observations.",
+    )
+    boris_export_p.add_argument(
+        "--synthetic-bin-size",
+        type=float,
+        default=None,
+        help="Optional time bin width (seconds) for binned Synthetic Time Budget.",
+    )
+    boris_export_p.add_argument(
+        "--include-modifiers",
+        action="store_true",
+        help="Include behavior modifiers in binary table, sequences, SDIS, and synthetic budget exports.",
     )
     boris_export_p.add_argument(
         "--project-name",
@@ -734,6 +989,16 @@ def register_behavior_subparsers(
         help="Optional planar perspective homography / arena corner calibration JSON file.",
     )
     report_p.add_argument(
+        "--timestamps-csv",
+        default=None,
+        help="Optional per-frame hardware timestamps CSV (Miniscope, Bonsai, FLIR, or generic).",
+    )
+    report_p.add_argument(
+        "--blinding-manifest",
+        default=None,
+        help="Optional blinding_manifest.json included in the ARRIVE 2.0 Methods & Provenance Card.",
+    )
+    report_p.add_argument(
         "--title",
         default=None,
         help="Optional custom report title.",
@@ -744,8 +1009,339 @@ def register_behavior_subparsers(
         help="Skip optional matplotlib PNG plots (deterministic inline SVGs are always included).",
     )
     report_p.add_argument(
+        "--exclude-behaviors",
+        default=None,
+        help="Optional comma-separated behavior codes (e.g. out_of_sight) excluded from time-budget denominators.",
+    )
+    report_p.add_argument(
+        "--include-modifiers",
+        action="store_true",
+        help="Stratify Section 5 behavior time-budget rows by BORIS modifiers.",
+    )
+    report_p.add_argument(
+        "--behavior-bin-size",
+        type=float,
+        default=None,
+        help="Optional bin width (seconds) for binned time-budget sheets in behavior reports.",
+    )
+    report_p.add_argument(
+        "--latency-reference",
+        default=None,
+        help="Optional comma-separated cue/reference behavior(s) for Section 5 cue-to-target latency tables.",
+    )
+    report_p.add_argument(
+        "--latency-targets",
+        default=None,
+        help="Optional comma-separated target behavior(s) for cue-to-target latency.",
+    )
+    report_p.add_argument(
+        "--transition-permutations",
+        type=int,
+        default=200,
+        help="Monte Carlo permutations for Section 5 transition significance (default: 200; 0 disables).",
+    )
+    report_p.add_argument(
+        "--xlsx",
+        action="store_true",
+        help="Also write a multi-sheet analysis_workbook.xlsx in the report output directory.",
+    )
+    report_p.add_argument(
         "--json",
         action="store_true",
         help="Print structured JSON report manifest to stdout.",
     )
     report_p.set_defaults(_handler=resolve("_cmd_unified_report"))
+
+    timing_p = sub.add_parser(
+        "check-timing",
+        help="Audit a video for Variable Frame Rate (VFR) drift or dropped frames, with optional CFR export.",
+    )
+    timing_p.add_argument("video_path", help="Path to the input video file.")
+    timing_p.add_argument(
+        "--max-packets",
+        type=int,
+        default=3000,
+        help="Maximum video packets to inspect via ffprobe (default: 3000).",
+    )
+    timing_p.add_argument(
+        "--to-cfr",
+        default=None,
+        help="Optional output video path to transcode atomically to Constant Frame Rate (CFR).",
+    )
+    timing_p.add_argument(
+        "--target-fps",
+        type=float,
+        default=None,
+        help="Optional explicit target FPS when using --to-cfr.",
+    )
+    timing_p.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit with code 2 if VFR or dropped-frame timing gaps are detected.",
+    )
+    timing_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON timing report to stdout.",
+    )
+    timing_p.set_defaults(_handler=resolve("_cmd_check_timing"))
+
+    blind_p = sub.add_parser(
+        "blind",
+        help="Create zero-copy blinded scoring manifests, inspect status, and unblind to cohort metadata CSV.",
+    )
+    blind_sub = blind_p.add_subparsers(dest="blind_action")
+
+    blind_create = blind_sub.add_parser(
+        "create",
+        help="Create a randomized zero-copy blinding manifest and restricted 0o600 key.",
+    )
+    blind_create.add_argument(
+        "media_paths",
+        nargs="+",
+        help="Video or session paths to randomize and mask.",
+    )
+    blind_create.add_argument(
+        "-o",
+        "--output-dir",
+        required=True,
+        help="Output directory for blinding_manifest.json (and default blinding_key.json).",
+    )
+    blind_create.add_argument(
+        "--metadata-csv",
+        default=None,
+        help="Optional experimental group metadata CSV to store in the private unblinding key.",
+    )
+    blind_create.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional deterministic integer shuffle seed.",
+    )
+    blind_create.add_argument(
+        "--prefix",
+        default="blind",
+        help="Blinded alias prefix (default: blind).",
+    )
+    blind_create.add_argument(
+        "--key-out",
+        default=None,
+        help="Optional separate path to store the private blinding_key.json file.",
+    )
+    blind_create.add_argument(
+        "--study-name",
+        default="",
+        help="Optional study name recorded in the manifest.",
+    )
+    blind_create.add_argument("--json", action="store_true", help="Print JSON output.")
+    blind_create.set_defaults(_handler=resolve("_cmd_blind"))
+
+    blind_status = blind_sub.add_parser(
+        "status",
+        help="Summarize completion progress and audit events in a blinding_manifest.json file.",
+    )
+    blind_status.add_argument("manifest_path", help="Path to blinding_manifest.json.")
+    blind_status.add_argument("--json", action="store_true", help="Print JSON output.")
+    blind_status.set_defaults(_handler=resolve("_cmd_blind"))
+
+    blind_unblind = blind_sub.add_parser(
+        "unblind",
+        help="Export a cohort-compatible metadata CSV from a private blinding_key.json file.",
+    )
+    blind_unblind.add_argument("key_path", help="Path to blinding_key.json.")
+    blind_unblind.add_argument(
+        "-o",
+        "--output-csv",
+        required=True,
+        help="Destination CSV path for unblinded cohort metadata.",
+    )
+    blind_unblind.add_argument("--json", action="store_true", help="Print JSON output.")
+    blind_unblind.set_defaults(_handler=resolve("_cmd_blind"))
+    blind_p.set_defaults(_handler=resolve("_cmd_blind"))
+
+    hier_p = sub.add_parser(
+        "social-hierarchy",
+        help="Compute Elo ratings, Normalized David's Score, Landau's linearity h', sociomatrix, and dominance network SVGs.",
+    )
+    hier_p.add_argument(
+        "interactions_csv",
+        help="CSV with directed interactions (winner/loser or actor/recipient columns).",
+    )
+    hier_p.add_argument(
+        "--behaviors",
+        default=None,
+        help="Optional comma-separated behavior filter (e.g. chase,attack,displacement).",
+    )
+    hier_p.add_argument(
+        "--initial-elo",
+        type=float,
+        default=1000.0,
+        help="Starting Elo rating for all subjects (default: 1000.0).",
+    )
+    hier_p.add_argument(
+        "--k-factor",
+        type=float,
+        default=100.0,
+        help="Elo rating update K-factor (default: 100.0).",
+    )
+    hier_p.add_argument(
+        "--output-dir",
+        default=None,
+        help="Optional directory to write JSON, CSV, Elo SVG, and Dominance Network SVG.",
+    )
+    hier_p.add_argument("--json", action="store_true", help="Print JSON report.")
+    hier_p.set_defaults(_handler=resolve("_cmd_social_hierarchy"))
+
+    study_p = sub.add_parser(
+        "study",
+        help="Initialize or inspect a crash-safe resumable Batch Study Manifest with workspace profiles.",
+    )
+    study_sub = study_p.add_subparsers(dest="study_action")
+    study_init = study_sub.add_parser(
+        "init",
+        help="Scan a cohort video directory into a resumable study_manifest.json.",
+    )
+    study_init.add_argument("root_dir", help="Directory containing cohort videos.")
+    study_init.add_argument(
+        "-o",
+        "--output",
+        required=True,
+        help="Destination JSON path for study_manifest.json.",
+    )
+    study_init.add_argument("--study-name", default=None, help="Optional study title.")
+    study_init.add_argument(
+        "--profile",
+        default="behavioral_assay",
+        help="Workspace profile key (default: behavioral_assay).",
+    )
+    study_init.add_argument(
+        "--recipe",
+        default="open_field_maze",
+        help="Guided assay recipe key (default: open_field_maze).",
+    )
+    study_init.add_argument(
+        "--arenas",
+        default=None,
+        help="Optional comma-separated virtual arena IDs per video (e.g. arena_1,arena_2,arena_3,arena_4).",
+    )
+    study_init.add_argument(
+        "--no-recursive",
+        action="store_true",
+        help="Only scan top-level video files in root_dir.",
+    )
+    study_init.add_argument("--json", action="store_true", help="Print JSON output.")
+    study_init.set_defaults(_handler=resolve("_cmd_study"))
+
+    study_status = study_sub.add_parser(
+        "status",
+        help="Inspect or refresh progress and QC alert counts in a study_manifest.json.",
+    )
+    study_status.add_argument("manifest_path", help="Path to study_manifest.json.")
+    study_status.add_argument(
+        "--refresh", action="store_true", help="Rescan disk seeds/tracks/reports."
+    )
+    study_status.add_argument(
+        "--probe-timing",
+        action="store_true",
+        help="Probe video VFR/dropped-frame timing during --refresh.",
+    )
+    study_status.add_argument(
+        "--qc-alerts-only",
+        action="store_true",
+        help="Show only sessions with QC or timing warnings.",
+    )
+    study_status.add_argument("--group", default=None, help="Filter by group name.")
+    study_status.add_argument(
+        "--status-filter",
+        default=None,
+        help="Filter by execution status (pending|completed|failed).",
+    )
+    study_status.add_argument("--json", action="store_true", help="Print JSON output.")
+    study_status.set_defaults(_handler=resolve("_cmd_study"))
+    study_p.set_defaults(_handler=resolve("_cmd_study"))
+
+    motif_p = sub.add_parser(
+        "discover-motifs",
+        help="Discover unsupervised behavioral motifs (PCA + k-means++ + Markov transitions) from tracking CSV.",
+    )
+    motif_p.add_argument("tracking_csv", help="Annolid tracking CSV path.")
+    motif_p.add_argument("--subject", default=None, help="Target animal instance name.")
+    motif_p.add_argument(
+        "--fps", type=float, default=30.0, help="Recording FPS (default: 30)."
+    )
+    motif_p.add_argument(
+        "--px-per-cm", type=float, default=None, help="Optional scale (px/cm)."
+    )
+    motif_p.add_argument(
+        "--timestamps-csv", default=None, help="Optional hardware timestamps CSV."
+    )
+    motif_p.add_argument(
+        "--n-motifs", type=int, default=6, help="Number of motif clusters (default: 6)."
+    )
+    motif_p.add_argument(
+        "--min-bout-frames",
+        type=int,
+        default=2,
+        help="Minimum contiguous frames per motif bout.",
+    )
+    motif_p.add_argument(
+        "--seed", type=int, default=42, help="Deterministic clustering seed."
+    )
+    motif_p.add_argument(
+        "--output-dir", default=None, help="Optional output dir for JSON + events CSV."
+    )
+    motif_p.add_argument("--json", action="store_true", help="Print JSON output.")
+    motif_p.set_defaults(_handler=resolve("_cmd_discover_motifs"))
+
+    led_p = sub.add_parser(
+        "sync-led",
+        help="Detect optical Sync LED pulse onsets from a video ROI and optionally fit TTL clock drift.",
+    )
+    led_p.add_argument("video_path", help="Video file path.")
+    led_p.add_argument("--roi", required=True, help="LED ROI rectangle as x,y,w,h.")
+    led_p.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="Optional fixed luminance threshold.",
+    )
+    led_p.add_argument(
+        "--min-gap-frames",
+        type=int,
+        default=2,
+        help="Minimum refractory frames between pulses.",
+    )
+    led_p.add_argument("--fps", type=float, default=None, help="Optional FPS override.")
+    led_p.add_argument(
+        "--max-frames", type=int, default=None, help="Optional frame cap."
+    )
+    led_p.add_argument(
+        "--ttl-times",
+        default=None,
+        help="Optional comma-separated external TTL pulse times (seconds) to fit offset & clock drift.",
+    )
+    led_p.add_argument("--json", action="store_true", help="Print JSON output.")
+    led_p.set_defaults(_handler=resolve("_cmd_sync_led"))
+
+    usv_p = sub.add_parser(
+        "usv-coupling",
+        help="Coupled USV-behavior analysis from DeepSqueak/WhisperSeg call tables and behavior events CSV.",
+    )
+    usv_p.add_argument(
+        "calls_path", help="DeepSqueak CSV/TSV or WhisperSeg JSON/CSV call table."
+    )
+    usv_p.add_argument("events_csv", help="Annolid/BORIS behavior events CSV.")
+    usv_p.add_argument(
+        "--session-duration",
+        type=float,
+        default=None,
+        help="Optional session duration (s).",
+    )
+    usv_p.add_argument("--subject", default=None, help="Optional subject filter.")
+    usv_p.add_argument(
+        "--output-dir",
+        default=None,
+        help="Optional output directory for JSON, SVG chart, and timeline events CSV.",
+    )
+    usv_p.add_argument("--json", action="store_true", help="Print JSON output.")
+    usv_p.set_defaults(_handler=resolve("_cmd_usv_coupling"))
