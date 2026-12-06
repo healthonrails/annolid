@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import json
 import logging
 import sys
 from typing import Any, Callable, Optional
@@ -9,6 +10,64 @@ from typing import Any, Callable, Optional
 from qtpy import QtCore
 
 logger = logging.getLogger(__name__)
+
+_JS_JSON_ENVELOPE_PREFIX = "__annolid_json__:"
+
+
+def wrap_js_expression_as_json(expression: str) -> str:
+    """Wrap a JS expression so structured values cross ``runJavaScript`` as JSON.
+
+    In PySide6 6.10+, ``QWebEnginePage.runJavaScript`` drops JS objects and
+    arrays (``QVariantMap`` / ``QVariantList``) to ``""`` instead of Python
+    ``dict`` / ``list`` values. Serializing the expression result into a tagged
+    JSON string preserves structured data across PySide6 and PyQt.
+    """
+    expr = str(expression or "").strip().rstrip(";")
+    prefix_js = json.dumps(_JS_JSON_ENVELOPE_PREFIX)
+    return (
+        "(() => {\n"
+        "  try {\n"
+        "    const __annolidVal = (\n"
+        f"{expr}\n"
+        "    );\n"
+        f"    if (__annolidVal === undefined) return {prefix_js} + 'null';\n"
+        "    const __annolidJson = JSON.stringify(__annolidVal);\n"
+        f"    if (typeof __annolidJson !== 'string') return {prefix_js} + 'null';\n"
+        f"    return {prefix_js} + __annolidJson;\n"
+        "  } catch (_err) {\n"
+        "    return '';\n"
+        "  }\n"
+        "})()"
+    )
+
+
+def decode_js_json_result(value: object) -> object:
+    """Decode a tagged JSON result from :func:`wrap_js_expression_as_json`.
+
+    Unprefixed values (including already-parsed dicts/lists from test stubs or
+    other bindings) pass through unchanged.
+    """
+    if isinstance(value, str) and value.startswith(_JS_JSON_ENVELOPE_PREFIX):
+        raw = value[len(_JS_JSON_ENVELOPE_PREFIX) :]
+        try:
+            return json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    return value
+
+
+def run_javascript_json(
+    page: Any,
+    expression: str,
+    callback: Callable[[object], None],
+) -> None:
+    """Run ``expression`` on ``page`` and deliver the decoded Python value to ``callback``."""
+    wrapped = wrap_js_expression_as_json(expression)
+
+    def _on_result(raw: object) -> None:
+        callback(decode_js_json_result(raw))
+
+    page.runJavaScript(wrapped, _on_result)
 
 
 def try_load_qtwebengine_widgets() -> Optional[Any]:

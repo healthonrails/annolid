@@ -56,6 +56,7 @@ from annolid.gui.widgets.web_viewer_tasks import (
 from annolid.gui.widgets.webengine_lifecycle import (
     create_ephemeral_web_profile,
     release_webengine_view,
+    run_javascript_json,
     try_load_qtwebengine_widgets,
 )
 from annolid.infrastructure.agent_workspace import get_agent_workspace_path
@@ -1367,7 +1368,7 @@ class WebViewerWidget(QtWidgets.QWidget):
         timer.timeout.connect(lambda: _finish({"error": "JavaScript timed out."}))
         self._active_event_loops.add(loop)
         try:
-            page.runJavaScript(script, _finish)
+            run_javascript_json(page, script, _finish)
             timer.start(max(100, int(timeout_ms)))
             loop.exec_()
         finally:
@@ -1897,7 +1898,8 @@ class WebViewerWidget(QtWidgets.QWidget):
             menu.exec_(global_pos)
 
         try:
-            page.runJavaScript(
+            run_javascript_json(
+                page,
                 f"""(() => {{
   const x = {int(position.x())};
   const y = {int(position.y())};

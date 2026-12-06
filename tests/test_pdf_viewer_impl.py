@@ -179,6 +179,64 @@ def test_on_web_load_finished_pdfjs_success_sets_source_path(tmp_path: Path) -> 
     assert widget._web_loading_source_path is None
 
 
+def test_on_web_load_finished_pdfjs_decodes_json_envelope_for_pyside6(
+    tmp_path: Path,
+) -> None:
+    from annolid.gui.widgets.webengine_lifecycle import _JS_JSON_ENVELOPE_PREFIX
+
+    widget = PdfViewerWidget.__new__(PdfViewerWidget)
+    source = tmp_path / "paper.pdf"
+    source.write_bytes(b"%PDF-1.7\n%%EOF\n")
+
+    captured_scripts: list[str] = []
+
+    class _JsonEnvelopePage:
+        def runJavaScript(self, script: str, callback) -> None:  # noqa: N802
+            captured_scripts.append(script)
+            payload = {
+                "err": "",
+                "spans": 12,
+                "renderedPages": 1,
+                "pdfLoaded": True,
+                "ready": True,
+                "hasPdfjs": True,
+                "state": "complete",
+            }
+            callback(_JS_JSON_ENVELOPE_PREFIX + json.dumps(payload))
+
+    class _JsonEnvelopeWebView:
+        def __init__(self) -> None:
+            self._page = _JsonEnvelopePage()
+
+        def page(self) -> _JsonEnvelopePage:
+            return self._page
+
+    widget._web_loading_path = source
+    widget._web_loading_source_path = source
+    widget._pdfjs_active = True
+    widget._web_view = _JsonEnvelopeWebView()
+    widget._pdf_path = None
+    keyword_calls: list[bool] = []
+    fit_calls: list[bool] = []
+    widget._apply_reader_enabled_to_web = lambda: None
+    widget._apply_keyword_config_to_web = lambda: keyword_calls.append(True)
+    widget.fit_to_width = lambda: fit_calls.append(True)
+    widget._emit_reader_availability = lambda: None
+    widget._fallback_from_web = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AssertionError("fallback should not be called on valid JSON probe")
+    )
+
+    widget._on_web_load_finished(True)
+
+    assert len(captured_scripts) == 1
+    assert _JS_JSON_ENVELOPE_PREFIX in captured_scripts[0]
+    assert widget._pdf_path == source
+    assert widget._web_loading_path is None
+    assert widget._web_loading_source_path is None
+    assert keyword_calls == [True]
+    assert fit_calls == [True]
+
+
 def test_on_web_load_finished_pdfjs_inconclusive_keeps_web_view(
     monkeypatch, tmp_path: Path
 ) -> None:

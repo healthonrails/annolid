@@ -29,7 +29,10 @@ except Exception:
 
 from annolid.gui.widgets.pdf_user_state import serialize_pdf_state_for_js
 from annolid.gui.widgets.pdf_viewer_bridge import _PdfReaderBridge
-from annolid.gui.widgets.webengine_lifecycle import create_ephemeral_web_profile
+from annolid.gui.widgets.webengine_lifecycle import (
+    create_ephemeral_web_profile,
+    run_javascript_json,
+)
 from annolid.services.speech_highlighting import group_web_spans_into_sentences
 from annolid.utils.logger import logger
 
@@ -644,7 +647,10 @@ class PdfWebBridgeMixin:
                     self._emit_reader_availability()
 
                 try:
-                    self._web_view.page().runJavaScript(
+                    if self._web_view is None or not self._pdfjs_active:
+                        return
+                    run_javascript_json(
+                        self._web_view.page(),
                         """(() => {
   const err = document.body ? (document.body.getAttribute("data-pdfjs-error") || "") : "";
   const spans = (window.__annolidSpans || []).length;
@@ -694,7 +700,8 @@ class PdfWebBridgeMixin:
             self._emit_reader_availability()
 
         try:
-            self._web_view.page().runJavaScript(
+            run_javascript_json(
+                self._web_view.page(),
                 """(() => {
   const mt = (navigator.mimeTypes && navigator.mimeTypes['application/pdf']) ? true : false;
   const plugins = navigator.plugins ? Array.from(navigator.plugins).map(p => p.name).join('|') : '';
@@ -895,7 +902,8 @@ class PdfWebBridgeMixin:
             self._speak_from_clipboard()
 
         try:
-            self._web_view.page().runJavaScript(
+            run_javascript_json(
+                self._web_view.page(),
                 """(() => {
   const result = {texts: [], indices: []};
   const spans = window.__annolidSpans || [];

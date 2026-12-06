@@ -30,6 +30,7 @@ from annolid.gui.widgets.pdf_user_state import (
     toggle_page_bookmark,
 )
 from annolid.gui.widgets.pdf_web_bridge import _js_literal
+from annolid.gui.widgets.webengine_lifecycle import run_javascript_json
 from annolid.services.pdf_parsing import extract_pdf_outline
 from annolid.services.speech_highlighting import (
     active_schedule_index_at_ms,
@@ -408,7 +409,8 @@ class PdfAnnotationOverlayMixin:
                             )
                     callback(anchor)
 
-                self._web_view.page().runJavaScript(
+                run_javascript_json(
+                    self._web_view.page(),
                     """(() => {
   try {
     const st = (window.__annolidExportUserState && window.__annolidExportUserState()) || (window.__annolidUserState || {});
@@ -1443,8 +1445,9 @@ class PdfAnnotationOverlayMixin:
 
         if self._web_view is not None and self._pdfjs_active:
             try:
-                self._web_view.page().runJavaScript(
-                    "window.__annolidExportUserState && window.__annolidExportUserState();",
+                run_javascript_json(
+                    self._web_view.page(),
+                    "window.__annolidExportUserState && window.__annolidExportUserState()",
                     lambda payload: finalize(
                         float(
                             (
@@ -1500,8 +1503,9 @@ class PdfAnnotationOverlayMixin:
                 self._append_reading_log_event(event)
 
             try:
-                self._web_view.page().runJavaScript(
-                    "window.__annolidExportUserState && window.__annolidExportUserState();",
+                run_javascript_json(
+                    self._web_view.page(),
+                    "window.__annolidExportUserState && window.__annolidExportUserState()",
                     _after,
                 )
                 return
