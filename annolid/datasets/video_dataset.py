@@ -56,7 +56,7 @@ class VideoFrameDataset(IterableDataset):
 
     def transform_frame(self, frames, transform, device=None):
         target_device = torch.device(device) if device is not None else self.device
-        with torch.no_grad():
+        with torch.inference_mode():
             frames = [
                 torch.from_numpy(frame).to(target_device).float() for frame in frames
             ]
@@ -99,12 +99,23 @@ class VideoFrameDataset(IterableDataset):
                 old_frame = frame.copy()
                 yield x, y
 
+    def close(self) -> None:
+        cap = getattr(self, "cap", None)
+        self.cap = None
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
-        if self.cap is not None:
-            self.cap.release()
+        self.close()
+
+    def __del__(self):
+        self.close()
 
 
 def moving_fixed_frame_generator(video_file):

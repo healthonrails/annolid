@@ -20,7 +20,9 @@ from annolid.datasets.labelme_collection import (
     generate_labelme_spec_and_splits,
     index_labelme_dataset,
     infer_split_pairs_from_sources,
-    iter_labelme_pairs,
+    is_labeled_labelme_json,
+    iter_labelme_json_files,
+    resolve_image_path,
 )
 from annolid.services.export import (
     build_yolo_dataset_from_index,
@@ -167,12 +169,26 @@ def _recommend_models_from_summary(
                 "reason": "LabelMe pose spec is available for DinoKPSEG training.",
             }
         )
+        recommendations.append(
+            {
+                "model": "fast_pose",
+                "task": "pose",
+                "reason": "LabelMe pose spec can train Annolid FastPose directly with fused ONNX export.",
+            }
+        )
     if "coco_keypoints" in external_kinds or coco_task == "pose":
         recommendations.append(
             {
                 "model": "dino_kpseg",
                 "task": "keypoint_segmentation",
                 "reason": "COCO pose datasets can train DinoKPSEG through a COCO spec.",
+            }
+        )
+        recommendations.append(
+            {
+                "model": "fast_pose",
+                "task": "pose",
+                "reason": "COCO pose datasets can train Annolid FastPose directly for sub-pixel pose and ONNX export.",
             }
         )
         recommendations.append(
@@ -224,6 +240,13 @@ def _recommend_models_from_summary(
         if isinstance(kpt_shape, (list, tuple)) and len(kpt_shape) >= 2:
             recommendations.append(
                 {
+                    "model": "fast_pose",
+                    "task": "pose",
+                    "reason": "YOLO pose data.yaml with kpt_shape can train Annolid FastPose directly.",
+                }
+            )
+            recommendations.append(
+                {
                     "model": "yolo",
                     "task": "pose",
                     "reason": "YOLO pose data.yaml is available with kpt_shape.",
@@ -248,6 +271,13 @@ def _recommend_models_from_summary(
     elif "deeplabcut" in external_kinds:
         recommendations.append(
             {
+                "model": "fast_pose",
+                "task": "pose",
+                "reason": "DeepLabCut training data can train Annolid FastPose directly or after LabelMe import.",
+            }
+        )
+        recommendations.append(
+            {
                 "model": "dino_kpseg",
                 "task": "keypoint_segmentation",
                 "reason": "DeepLabCut training data can be imported into LabelMe pose annotations for DinoKPSEG training.",
@@ -263,6 +293,13 @@ def _recommend_models_from_summary(
     elif "sleap" in external_kinds:
         recommendations.append(
             {
+                "model": "fast_pose",
+                "task": "pose",
+                "reason": "SLEAP (.slp/.pkg.slp/.analysis.h5) pose files can train Annolid FastPose directly or after LabelMe import.",
+            }
+        )
+        recommendations.append(
+            {
                 "model": "dino_kpseg",
                 "task": "keypoint_segmentation",
                 "reason": "SLEAP (.slp/.pkg.slp/.analysis.h5) pose files can be imported into LabelMe annotations + PoseSchema for DinoKPSEG training.",
@@ -276,6 +313,13 @@ def _recommend_models_from_summary(
             }
         )
     elif has_points:
+        recommendations.append(
+            {
+                "model": "fast_pose",
+                "task": "pose",
+                "reason": "Raw LabelMe folder contains point annotations and can train Annolid FastPose directly.",
+            }
+        )
         recommendations.append(
             {
                 "model": "dino_kpseg",
@@ -345,15 +389,43 @@ def inspect_dataset_folder(dataset_root: Path) -> dict[str, object]:
     )
 
     external_kinds = _detect_external_dataset_kinds(root)
-    labelme_pairs = iter_labelme_pairs([root], recursive=True, include_empty=True)
+    labelme_pairs: list[tuple[Path, Path]] = []
+    labeled_pairs: list[tuple[Path, Path]] = []
+    shape_counts: dict[str, int] = {}
+    shape_sample_limit = 200
+    sampled_files = 0
+    for json_path in iter_labelme_json_files(root, recursive=True):
+        try:
+            payload = load_labelme_json(json_path)
+        except Exception:
+            payload = None
+        payload_dict = payload if isinstance(payload, dict) else None
+        image_path = resolve_image_path(json_path, payload=payload_dict)
+        if image_path is None or not Path(image_path).exists():
+            continue
+        pair = (Path(json_path), Path(image_path))
+        labelme_pairs.append(pair)
+        if is_labeled_labelme_json(json_path, payload=payload_dict):
+            labeled_pairs.append(pair)
+        if sampled_files < shape_sample_limit and payload_dict is not None:
+            sampled_files += 1
+            shapes = payload_dict.get("shapes")
+            if isinstance(shapes, list):
+                for shape in shapes:
+                    if not isinstance(shape, dict):
+                        continue
+                    shape_type = (
+                        str(shape.get("shape_type") or "polygon").strip().lower()
+                        or "polygon"
+                    )
+                    shape_counts[shape_type] = shape_counts.get(shape_type, 0) + 1
+
     labelme_jsons = [pair[0] for pair in labelme_pairs]
-    labeled_pairs = iter_labelme_pairs([root], recursive=True, include_empty=False)
     inferred_splits = (
         infer_split_pairs_from_sources(labelme_pairs, sources=[root])
         if labelme_pairs
         else {}
     )
-    shape_counts = _shape_counts_from_labelme(labelme_jsons)
 
     dataset_kinds: list[str] = []
     if labelme_jsons:

@@ -26,13 +26,46 @@ from annolid.utils.log_paths import (
 )
 
 
-IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg")
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff")
 DEFAULT_LABEL_INDEX_DIRNAME = f"{APP_LOGS_DIRNAME}/{APP_LABEL_INDEX_SUBDIR}"
 DEFAULT_LABEL_INDEX_NAME = "annolid_dataset.jsonl"
 _SPLIT_NAME_PATTERN = re.compile(
     r"^(train(?:ing)?|val|valid(?:ation)?|test)(?:[_-].+)?$",
     re.IGNORECASE,
 )
+_NON_LABELME_JSON_NAMES = frozenset(
+    {
+        "project.annolid.json",
+        "pose_schema.json",
+        "pose_label_qc.json",
+        "identity_governor_report.json",
+        "temporal_identity_repair_report.json",
+        "dataset_summary.json",
+        "train_config.json",
+        "train_summary.json",
+        "metrics.json",
+        "annotations.json",
+        "annotations_train.json",
+        "annotations_valid.json",
+        "person_keypoints.json",
+        "instances.json",
+    }
+)
+
+
+def is_non_labelme_json(path: Path) -> bool:
+    """Return True when *path* is a metadata/COCO/project JSON rather than a LabelMe frame."""
+    name = path.name
+    low = name.lower()
+    return bool(
+        name in _NON_LABELME_JSON_NAMES
+        or low.endswith(".subjects.json")
+        or low.endswith(".stats.json")
+        or low.endswith("_tracking_stats.json")
+        or low.endswith(".segments.json")
+        or low.endswith("_zones.json")
+        or low.startswith(("instances_", "person_keypoints_"))
+    )
 
 
 def default_annolid_logs_root(dataset_root: Optional[Path] = None) -> Path:
@@ -109,6 +142,9 @@ def _find_sidecar_image(json_path: Path) -> Optional[Path]:
         candidate = base.with_suffix(ext)
         if candidate.exists():
             return candidate
+        upper_cand = base.with_suffix(ext.upper())
+        if upper_cand != candidate and upper_cand.exists():
+            return upper_cand
     return None
 
 
@@ -154,6 +190,9 @@ def resolve_image_path(
         alt = base.with_suffix(ext)
         if alt.exists():
             return alt
+        upper_alt = base.with_suffix(ext.upper())
+        if upper_alt != alt and upper_alt.exists():
+            return upper_alt
     return None
 
 
@@ -361,7 +400,19 @@ def collect_labelme_pair(
         group_name = json_path.parent.name or "labels"
     else:
         group_name = str(group)
-    dest_dir = dataset_root if group_name.strip() == "" else (dataset_root / group_name)
+    if group_name.strip() == "":
+        dest_dir = dataset_root
+    else:
+        group_rel = Path(group_name)
+        if group_rel.is_absolute() or ".." in group_rel.parts:
+            raise ValueError(
+                f"Unsafe collection group escaping dataset_root: {group_name!r}"
+            )
+        dest_dir = (dataset_root / group_rel).resolve()
+        if dest_dir != dataset_root and dataset_root not in dest_dir.parents:
+            raise ValueError(
+                f"Unsafe collection group escaping dataset_root: {group_name!r}"
+            )
     dest_json = dest_dir / json_path.name
     dest_image = dest_dir / resolved_image.name
 
@@ -401,14 +452,14 @@ def collect_labelme_pair(
 def iter_labelme_json_files(source: Path, *, recursive: bool = True) -> Iterator[Path]:
     source = Path(source)
     if source.is_file() and source.suffix.lower() == ".json":
-        yield source
+        if not is_non_labelme_json(source):
+            yield source
         return
     if not source.exists():
         return
     globber = source.rglob if recursive else source.glob
     for path in globber("*.json"):
-        name = path.name.lower()
-        if name.endswith(".subjects.json"):
+        if is_non_labelme_json(path):
             continue
         yield path
 
@@ -422,9 +473,19 @@ def iter_labelme_pairs(
     pairs: List[Tuple[Path, Path]] = []
     for src in sources:
         for json_path in iter_labelme_json_files(Path(src), recursive=recursive):
-            if not include_empty and not is_labeled_labelme_json(json_path):
+            sidecar = _find_sidecar_image(json_path)
+            payload: Optional[Dict[str, object]] = None
+            if (not include_empty) or sidecar is None:
+                payload = _load_labelme_payload(json_path)
+            if not include_empty and not is_labeled_labelme_json(
+                json_path, payload=payload
+            ):
                 continue
-            image_path = resolve_image_path(json_path)
+            image_path = (
+                sidecar
+                if sidecar is not None
+                else resolve_image_path(json_path, payload=payload)
+            )
             if image_path is None or not Path(image_path).exists():
                 continue
             pairs.append((Path(json_path), Path(image_path)))
@@ -456,7 +517,8 @@ def _group_key_from_path(path: Path, *, group_by: str, regex: Optional[str]) -> 
     return path.parent.name or path.name
 
 
-def _normalize_split_name(name: str) -> Optional[str]:
+def normalize_split_name(name: str) -> Optional[str]:
+    """Normalize a split folder name (e.g. ``train_01``, ``valid``, ``test``) to ``train``/``val``/``test``."""
     token = str(name or "").strip().lower()
     match = _SPLIT_NAME_PATTERN.match(token)
     if not match:
@@ -469,6 +531,9 @@ def _normalize_split_name(name: str) -> Optional[str]:
     if base == "test":
         return "test"
     return None
+
+
+_normalize_split_name = normalize_split_name
 
 
 def _infer_split_from_relative_path(rel_path: Path) -> Optional[str]:
@@ -807,24 +872,35 @@ def build_labelme_spec(
     flip_idx: Optional[List[int]] = None,
     output_yaml: Path,
 ) -> Path:
+    resolved_root = Path(dataset_root).expanduser().resolve()
+
+    def _format_index_entry(index_path: Path) -> str:
+        resolved_idx = Path(index_path).expanduser().resolve()
+        try:
+            return resolved_idx.relative_to(resolved_root).as_posix()
+        except ValueError:
+            return str(resolved_idx)
+
     payload: Dict[str, object] = {
         "format": "labelme",
-        "path": str(Path(dataset_root).expanduser().resolve()),
+        "path": str(resolved_root),
         "kpt_shape": [int(len(keypoint_names)), int(kpt_dims)],
         "keypoint_names": list(keypoint_names),
     }
     if train_index:
-        payload["train"] = str(Path(train_index).name)
+        payload["train"] = _format_index_entry(train_index)
     if val_index:
-        payload["val"] = str(Path(val_index).name)
+        payload["val"] = _format_index_entry(val_index)
     if test_index:
-        payload["test"] = str(Path(test_index).name)
+        payload["test"] = _format_index_entry(test_index)
     if flip_idx:
         payload["flip_idx"] = list(flip_idx)
 
     output_yaml = Path(output_yaml).expanduser().resolve()
     _ensure_dir(output_yaml.parent)
-    output_yaml.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    atomic_write_text(
+        output_yaml, yaml.safe_dump(payload, sort_keys=False), encoding="utf-8"
+    )
     return output_yaml
 
 
@@ -927,81 +1003,92 @@ def index_labelme_dataset(
     )
     total_json = len(all_json_files)
 
-    for json_path in all_json_files:
-        if stop_event is not None and stop_event.is_set():
-            stopped = True
-            break
-        processed += 1
-        payload: Optional[Dict[str, object]] = None
-        sidecar_image = _find_sidecar_image(json_path)
-        if (not include_empty) or sidecar_image is None:
-            payload = _load_labelme_payload(json_path)
-        image_path = (
-            sidecar_image
-            if sidecar_image is not None
-            else resolve_image_path(json_path, payload=payload)
-        )
-        event: Dict[str, object] = {
-            "json_path": _safe_abs(Path(json_path)),
-            "status": "skipped",
-        }
-        if image_path is not None:
-            event["image_path"] = _safe_abs(Path(image_path))
-        else:
-            event["image_path"] = None
+    resolved_index = Path(index_file).expanduser().resolve()
+    index_fh = None
+    try:
+        for json_path in all_json_files:
+            if stop_event is not None and stop_event.is_set():
+                stopped = True
+                break
+            processed += 1
+            payload: Optional[Dict[str, object]] = None
+            sidecar_image = _find_sidecar_image(json_path)
+            if (not include_empty) or sidecar_image is None:
+                payload = _load_labelme_payload(json_path)
+            image_path = (
+                sidecar_image
+                if sidecar_image is not None
+                else resolve_image_path(json_path, payload=payload)
+            )
+            event: Dict[str, object] = {
+                "json_path": _safe_abs(Path(json_path)),
+                "status": "skipped",
+            }
+            if image_path is not None:
+                event["image_path"] = _safe_abs(Path(image_path))
+            else:
+                event["image_path"] = None
 
-        reason = ""
-        if image_path is None:
-            reason = "missing_image"
-            missing_image += 1
-            skipped += 1
-            skip_reasons[reason] += 1
-        else:
-            image_abs = str(Path(image_path).expanduser().resolve())
-            if dedupe and image_abs in indexed_images:
-                reason = "duplicate_image"
-                skipped += 1
-                skip_reasons[reason] += 1
-            elif (not include_empty) and payload is None:
-                reason = "invalid_json"
-                skipped += 1
-                skip_reasons[reason] += 1
-            elif (not include_empty) and (
-                not is_labeled_labelme_json(json_path, payload=payload)
-            ):
-                reason = "empty_labels"
+            reason = ""
+            if image_path is None:
+                reason = "missing_image"
+                missing_image += 1
                 skipped += 1
                 skip_reasons[reason] += 1
             else:
-                record = build_label_index_record(
-                    image_path=Path(image_path),
-                    json_path=Path(json_path),
-                    source=source,
-                    payload=payload,
-                )
-                append_label_index_record(Path(index_file), record)
-                appended += 1
-                event["status"] = "appended"
-                if dedupe:
-                    indexed_images.add(image_abs)
+                image_abs = str(Path(image_path).expanduser().resolve())
+                if dedupe and image_abs in indexed_images:
+                    reason = "duplicate_image"
+                    skipped += 1
+                    skip_reasons[reason] += 1
+                elif (not include_empty) and payload is None:
+                    reason = "invalid_json"
+                    skipped += 1
+                    skip_reasons[reason] += 1
+                elif (not include_empty) and (
+                    not is_labeled_labelme_json(json_path, payload=payload)
+                ):
+                    reason = "empty_labels"
+                    skipped += 1
+                    skip_reasons[reason] += 1
+                else:
+                    record = build_label_index_record(
+                        image_path=Path(image_path),
+                        json_path=Path(json_path),
+                        source=source,
+                        payload=payload,
+                    )
+                    if index_fh is None:
+                        _ensure_dir(resolved_index.parent)
+                        index_fh = resolved_index.open("a", encoding="utf-8")
+                    index_fh.write(json.dumps(record, separators=(",", ":")))
+                    index_fh.write("\n")
+                    appended += 1
+                    event["status"] = "appended"
+                    if dedupe:
+                        indexed_images.add(image_abs)
 
-        if reason:
-            event["reason"] = reason
+            if reason:
+                event["reason"] = reason
 
-        if len(events_sample) < limit:
-            events_sample.append(event)
+            if len(events_sample) < limit:
+                events_sample.append(event)
 
-        if progress_callback is not None and total_json > 0:
-            progress_payload = {
-                "total_json": total_json,
-                "processed": processed,
-                "appended": appended,
-                "skipped": skipped,
-                "missing_image": missing_image,
-                "skip_reasons": dict(skip_reasons),
-                "percent": int(round((processed / total_json) * 100)),
-            }
-            progress_callback(progress_payload)
+            if progress_callback is not None and total_json > 0:
+                progress_payload = {
+                    "total_json": total_json,
+                    "processed": processed,
+                    "appended": appended,
+                    "skipped": skipped,
+                    "missing_image": missing_image,
+                    "skip_reasons": dict(skip_reasons),
+                    "percent": int(round((processed / total_json) * 100)),
+                }
+                progress_callback(progress_payload)
+    finally:
+        if index_fh is not None:
+            index_fh.flush()
+            index_fh.close()
 
     summary: Dict[str, object] = {
         "appended": appended,

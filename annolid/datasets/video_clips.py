@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import bisect
 import itertools
 import json
 import logging
@@ -9,9 +10,10 @@ import random
 import re
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from annolid.domain.datasets import Config, FilePaths, ProcessingConfig
+from annolid.utils.atomic_io import atomic_write_text
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -37,6 +39,16 @@ __all__ = [
 ]
 
 _CLIP_TIMESTAMP_SUFFIX_RE = re.compile(r"_\d+(?:\.\d+)?-\d+(?:\.\d+)?$")
+_VIDEO_EXTENSIONS: Tuple[str, ...] = (
+    ".mpg",
+    ".mpeg",
+    ".mp4",
+    ".avi",
+    ".mov",
+    ".mkv",
+    ".webm",
+    ".m4v",
+)
 
 
 def register_hydra_config() -> None:
@@ -148,6 +160,33 @@ def parse_behavior_events(csv_path: str) -> pd.DataFrame:
 # --- Gap Finding ---
 
 
+def _build_stop_times_by_behavior(df: pd.DataFrame) -> Dict[Any, List[float]]:
+    """Group and sort ``state stop`` timestamps by behavior for O(log N) lookups."""
+    stops_by_behavior: Dict[Any, List[float]] = defaultdict(list)
+    stop_df = df[df["Event"] == "state stop"]
+    for behavior, rec_time in zip(stop_df["Behavior"], stop_df["Recording time"]):
+        try:
+            stops_by_behavior[behavior].append(float(rec_time))
+        except (TypeError, ValueError):
+            continue
+    for times in stops_by_behavior.values():
+        times.sort()
+    return stops_by_behavior
+
+
+def _find_earliest_stop(
+    stops_by_behavior: Dict[Any, List[float]], behavior: Any, start_time: float
+) -> Optional[float]:
+    """Return the earliest stop timestamp strictly greater than ``start_time``."""
+    stop_times = stops_by_behavior.get(behavior)
+    if not stop_times:
+        return None
+    idx = bisect.bisect_right(stop_times, start_time)
+    if idx < len(stop_times):
+        return stop_times[idx]
+    return None
+
+
 def find_gaps(
     df: pd.DataFrame, video_duration: float, gap_duration: float
 ) -> List[Tuple[float, float]]:
@@ -155,28 +194,17 @@ def find_gaps(
     gaps: List[Tuple[float, float]] = []
     last_end_time = 0.0
 
-    stop_events = df[df["Event"] == "state stop"].sort_values(by="Recording time")
+    stops_by_behavior = _build_stop_times_by_behavior(df)
+    start_df = df[df["Event"] == "state start"].sort_values(by="Recording time")
 
-    for _, start_row in (
-        df[df["Event"] == "state start"].sort_values(by="Recording time").iterrows()
-    ):
-        start_time = float(start_row["Recording time"])
+    for rec_time, behavior in zip(start_df["Recording time"], start_df["Behavior"]):
+        start_time = float(rec_time)
 
         if start_time - last_end_time >= gap_duration:
             gaps.append((last_end_time, start_time))
 
-        # Find the corresponding stop event
-        corresponding_stop = (
-            stop_events[
-                (stop_events["Behavior"] == start_row["Behavior"])
-                & (stop_events["Recording time"] > start_time)
-            ]
-            .sort_values(by="Recording time")
-            .iloc[:1]
-        )
-
-        if not corresponding_stop.empty:
-            stop_time = float(corresponding_stop["Recording time"].iloc[0])
+        stop_time = _find_earliest_stop(stops_by_behavior, behavior, start_time)
+        if stop_time is not None:
             last_end_time = max(last_end_time, stop_time)
         else:
             last_end_time = max(last_end_time, start_time)
@@ -292,49 +320,40 @@ def process_video_file(
         labeled_entries: List[AnnotationEntry] = []
         behavior_counts: Dict[str, int] = defaultdict(int)
 
-        stop_events = df_events[df_events["Event"] == "state stop"].set_index(
-            ["Behavior", "Recording time"]
-        )
+        stops_by_behavior = _build_stop_times_by_behavior(df_events)
+        start_df = df_events[df_events["Event"] == "state start"]
 
-        for _, start_row in df_events[df_events["Event"] == "state start"].iterrows():
-            start_time = start_row["Recording time"]
-            behavior = start_row["Behavior"]
-            try:
-                relevant_stops = stop_events.loc[behavior]
-                earliest_stop = (
-                    relevant_stops[relevant_stops.index > start_time]
-                    .sort_index()
-                    .iloc[:1]
-                )
-
-                if not earliest_stop.empty:
-                    end_time = earliest_stop.index.item()
-                    segment_path = os.path.join(
-                        output_video_folder,
-                        f"{video_name}_{behavior.replace(' ', '_')}_{start_time:.2f}-{end_time:.2f}.mp4",
-                    )
-                    extract_video_segment(
-                        video_file_path, start_time, end_time, segment_path
-                    )
-                    labeled_entries.append(
-                        create_annotation_entry(
-                            behavior,
-                            segment_path,
-                            source_video=video_name,
-                        )
-                    )
-                    behavior_counts[behavior] += 1
-                else:
-                    logger.warning(
-                        "No matching stop event found for behavior '%s' at %s in %s",
-                        behavior,
-                        start_time,
-                        csv_path,
-                    )
-            except KeyError:
+        for rec_time, behavior in zip(start_df["Recording time"], start_df["Behavior"]):
+            start_time = float(rec_time)
+            if behavior not in stops_by_behavior:
                 logger.warning(
                     "No stop events found for behavior '%s' in %s",
                     behavior,
+                    csv_path,
+                )
+                continue
+            end_time = _find_earliest_stop(stops_by_behavior, behavior, start_time)
+            if end_time is not None:
+                segment_path = os.path.join(
+                    output_video_folder,
+                    f"{video_name}_{str(behavior).replace(' ', '_')}_{start_time:.2f}-{end_time:.2f}.mp4",
+                )
+                extract_video_segment(
+                    video_file_path, start_time, end_time, segment_path
+                )
+                labeled_entries.append(
+                    create_annotation_entry(
+                        behavior,
+                        segment_path,
+                        source_video=video_name,
+                    )
+                )
+                behavior_counts[behavior] += 1
+            else:
+                logger.warning(
+                    "No matching stop event found for behavior '%s' at %s in %s",
+                    behavior,
+                    start_time,
                     csv_path,
                 )
 
@@ -436,18 +455,43 @@ def stratified_interleaved_split_and_save_annotations(
     test_entries = _interleave_by_behavior(test_raw, rng)
 
     def write_jsonl(records: List[AnnotationEntry], path: str) -> None:
-        with open(path, "w", encoding="utf-8") as f:
-            for entry in records:
-                payload = {
+        lines = [
+            json.dumps(
+                {
                     "query": entry.query,
                     "response": entry.response,
                     "videos": entry.videos,
                 }
-                json.dump(payload, f)
-                f.write("\n")
+            )
+            for entry in records
+        ]
+        payload = ("\n".join(lines) + "\n") if lines else ""
+        atomic_write_text(Path(path), payload, encoding="utf-8")
 
     write_jsonl(train_entries, train_path)
     write_jsonl(test_entries, test_path)
+
+
+def _find_matching_video_file(csv_path: Path) -> Optional[Path]:
+    """Locate a sibling video matching ``csv_path`` across common video extensions."""
+    for ext in _VIDEO_EXTENSIONS:
+        candidate = csv_path.with_suffix(ext)
+        if candidate.is_file():
+            return candidate
+    stem_lower = csv_path.stem.lower()
+    ext_rank = {ext: idx for idx, ext in enumerate(_VIDEO_EXTENSIONS)}
+    best: Optional[Tuple[int, Path]] = None
+    try:
+        for child in sorted(csv_path.parent.iterdir()):
+            if not child.is_file():
+                continue
+            rank = ext_rank.get(child.suffix.lower())
+            if rank is not None and child.stem.lower() == stem_lower:
+                if best is None or rank < best[0]:
+                    best = (rank, child)
+    except OSError:
+        return None
+    return best[1] if best is not None else None
 
 
 # --- Main Execution ---
@@ -460,16 +504,16 @@ def process_dataset(*, config: Optional[Config] = None) -> None:
     base_folder = cfg.file_paths.base_folder
     train_split_ratio = cfg.processing.train_split_ratio
 
-    for subdir in os.listdir(base_folder):
+    for subdir in sorted(os.listdir(base_folder)):
         subdir_path = os.path.join(base_folder, subdir)
         if os.path.isdir(subdir_path):
-            for file in os.listdir(subdir_path):
-                if file.endswith(".csv"):
+            for file in sorted(os.listdir(subdir_path)):
+                if file.lower().endswith(".csv"):
                     csv_path = os.path.join(subdir_path, file)
-                    video_file_path = str(Path(csv_path).with_suffix(".mpg"))
-                    if os.path.exists(video_file_path):
+                    video_match = _find_matching_video_file(Path(csv_path))
+                    if video_match is not None:
                         entries = process_video_file(
-                            csv_path, video_file_path, config=cfg
+                            csv_path, str(video_match), config=cfg
                         )
                         all_entries.extend(entries)
 

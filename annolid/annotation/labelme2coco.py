@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import datetime as _dt
+import hashlib
 import logging
 import math
 import os
 from pathlib import Path
 import random
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+import re
+from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -21,8 +24,12 @@ from annolid.annotation.keypoint_visibility import (
 from annolid.annotation.negative_frames import is_labeled_frame_payload
 from annolid.annotation.pose_schema import PoseSchema, find_pose_schema_in_dir
 from annolid.annotation.shape_identity import resolve_keypoint_identity
-from annolid.datasets.labelme_collection import resolve_image_path
-from annolid.utils.annotation_store import load_labelme_json
+from annolid.datasets.labelme_collection import (
+    is_non_labelme_json,
+    resolve_image_path,
+)
+from annolid.utils.annotation_compat import img_b64_to_arr
+from annolid.utils.annotation_store import AnnotationStore, load_labelme_json
 from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
 from annolid.utils.body_part_shapes import (
     extract_body_part_label,
@@ -67,11 +74,73 @@ def _normalize_train_count(total: int, train_valid_split: float) -> int:
     return max(0, min(total, int(round(value))))
 
 
-def _list_labelme_pairs(input_dir: Path) -> List[Tuple[Path, Path]]:
-    out: List[Tuple[Path, Path]] = []
-    for json_path in sorted(input_dir.glob("*.json")):
-        image_path = resolve_image_path(json_path)
-        if image_path is None or not image_path.exists():
+_FRAME_SUFFIX_RE = re.compile(r"(\d+)$")
+_IGNORED_RECURSIVE_DIRS = frozenset(
+    {"annolid_logs", "logs", "YOLO_dataset", "YOLO_pose_vis"}
+)
+
+
+@dataclass(frozen=True)
+class _LabelmeRecord:
+    source_path: Path
+    image_path: Optional[Path]
+    output_stem: str
+    payload: Dict[str, object] = field(compare=False, repr=False)
+
+
+def _should_ignore_recursive_path(path: Path, root: Path) -> bool:
+    try:
+        rel_parts = set(path.relative_to(root).parts[:-1])
+    except Exception:
+        rel_parts = set(path.parts[:-1])
+    if rel_parts & _IGNORED_RECURSIVE_DIRS:
+        return True
+    return any(part.startswith("YOLO_") for part in rel_parts)
+
+
+def _safe_coco_output_stem(source_path: Path, root: Path, used_stems: Set[str]) -> str:
+    try:
+        rel = source_path.relative_to(root)
+    except Exception:
+        rel = Path(source_path.name)
+    if len(rel.parts) == 1:
+        base = source_path.stem
+    else:
+        raw = rel.with_suffix("").as_posix().strip("/")
+        base = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw.replace("/", "__"))
+        if len(base) > 180:
+            digest = hashlib.sha1(
+                raw.encode("utf-8"), usedforsecurity=False
+            ).hexdigest()[:10]
+            base = f"{base[:165]}_{digest}"
+    candidate = base or "frame"
+    suffix = 1
+    while candidate in used_stems:
+        candidate = f"{base}_{suffix}"
+        suffix += 1
+    used_stems.add(candidate)
+    return candidate
+
+
+def _list_labelme_records(
+    input_dir: Path, *, recursive: bool = False
+) -> List[_LabelmeRecord]:
+    records: List[_LabelmeRecord] = []
+    used_stems: Set[str] = set()
+    disk_frames_by_dir: Dict[Path, Set[int]] = {}
+    disk_image_paths: Set[Path] = set()
+
+    json_iter = (
+        sorted(input_dir.rglob("*.json"))
+        if recursive
+        else sorted(input_dir.glob("*.json"))
+    )
+    for json_path in json_iter:
+        if not json_path.is_file():
+            continue
+        if recursive and _should_ignore_recursive_path(json_path, input_dir):
+            continue
+        if is_non_labelme_json(json_path):
             continue
         try:
             payload = load_labelme_json(json_path)
@@ -79,10 +148,110 @@ def _list_labelme_pairs(input_dir: Path) -> List[Tuple[Path, Path]]:
             continue
         if not isinstance(payload, dict):
             continue
+        image_path = resolve_image_path(json_path, payload=payload)
+        has_image = (image_path is not None and image_path.exists()) or bool(
+            payload.get("imageData")
+        )
+        if not has_image:
+            continue
         if not is_labeled_frame_payload(payload, include_negative=True):
             continue
-        out.append((json_path, image_path))
+        resolved_img = image_path.resolve() if image_path is not None else None
+        if resolved_img is not None:
+            disk_image_paths.add(resolved_img)
+        m_frame = _FRAME_SUFFIX_RE.search(json_path.stem)
+        if m_frame:
+            disk_frames_by_dir.setdefault(json_path.parent.resolve(), set()).add(
+                int(m_frame.group(1))
+            )
+        stem = _safe_coco_output_stem(json_path, input_dir, used_stems)
+        records.append(
+            _LabelmeRecord(
+                source_path=json_path,
+                image_path=image_path,
+                output_stem=stem,
+                payload=payload,
+            )
+        )
+
+    # Also include AnnotationStore (*_annotations.ndjson) records not overridden by disk JSON seeds.
+    store_iter = (
+        sorted(input_dir.rglob("*_annotations.ndjson"))
+        if recursive
+        else sorted(input_dir.glob("*_annotations.ndjson"))
+    )
+    suffix_len = len(AnnotationStore.STORE_SUFFIX)
+    for store_path in store_iter:
+        if not store_path.is_file():
+            continue
+        if recursive and _should_ignore_recursive_path(store_path, input_dir):
+            continue
+        store_dir = store_path.parent.resolve()
+        disk_frames = disk_frames_by_dir.get(store_dir, set())
+        prefix = store_path.name[:-suffix_len] or store_dir.name
+        try:
+            store_records = AnnotationStore(store_path).iter_records()
+        except Exception as exc:
+            logger.warning(
+                "Skipping unreadable AnnotationStore %s during COCO export: %s",
+                store_path,
+                exc,
+            )
+            continue
+        for fno in sorted(store_records.keys()):
+            try:
+                frame_num = int(fno)
+            except (TypeError, ValueError):
+                continue
+            if frame_num in disk_frames:
+                continue
+            rec = store_records[fno]
+            if not isinstance(rec, dict):
+                continue
+            if not is_labeled_frame_payload(rec, include_negative=True):
+                continue
+            synthetic_json = store_dir / f"{prefix}_{frame_num:09d}.json"
+            image_path = resolve_image_path(synthetic_json, payload=rec)
+            has_image = (image_path is not None and image_path.exists()) or bool(
+                rec.get("imageData")
+            )
+            if not has_image:
+                continue
+            resolved_img = image_path.resolve() if image_path is not None else None
+            if resolved_img is not None and resolved_img in disk_image_paths:
+                continue
+            if resolved_img is not None:
+                disk_image_paths.add(resolved_img)
+            disk_frames_by_dir.setdefault(store_dir, set()).add(frame_num)
+            stem = _safe_coco_output_stem(synthetic_json, input_dir, used_stems)
+            records.append(
+                _LabelmeRecord(
+                    source_path=synthetic_json,
+                    image_path=image_path,
+                    output_stem=stem,
+                    payload=rec,
+                )
+            )
+    return records
+
+
+def _list_labelme_pairs(input_dir: Path) -> List[Tuple[Path, Path]]:
+    out: List[Tuple[Path, Path]] = []
+    for rec in _list_labelme_records(input_dir, recursive=False):
+        if rec.image_path is not None and rec.image_path.exists():
+            out.append((rec.source_path, rec.image_path))
     return out
+
+
+def _open_record_image_rgb(record: _LabelmeRecord) -> Image.Image:
+    if record.image_path is not None and record.image_path.exists():
+        with Image.open(record.image_path) as pil:
+            return ImageOps.exif_transpose(pil.convert("RGB"))
+    image_data = record.payload.get("imageData")
+    if isinstance(image_data, str) and image_data.strip():
+        arr = img_b64_to_arr(image_data)
+        return Image.fromarray(arr).convert("RGB")
+    raise FileNotFoundError(f"Image not found for annotation: {record.source_path}")
 
 
 _VALID_EXPORT_LEVELS = {"instances", "parts", "both"}
@@ -159,7 +328,7 @@ def _shape_export_category_name(
 
 def _read_label_names(
     labels_file: Optional[str],
-    pairs: Sequence[Tuple[Path, Path]],
+    pairs: Sequence[Tuple[Path, Path] | _LabelmeRecord],
     *,
     export_level: str = "instances",
 ) -> List[str]:
@@ -176,11 +345,15 @@ def _read_label_names(
         return labels
 
     names: Dict[str, None] = {}
-    for json_path, _ in pairs:
-        try:
-            payload = load_labelme_json(json_path)
-        except Exception:
-            continue
+    for item in pairs:
+        if isinstance(item, _LabelmeRecord):
+            payload: object = item.payload
+        else:
+            json_path = item[0]
+            try:
+                payload = load_labelme_json(json_path)
+            except Exception:
+                continue
         raw_shapes = payload.get("shapes", []) if isinstance(payload, dict) else []
         areal_gids = _collect_areal_group_ids(raw_shapes)
         for shape in raw_shapes:
@@ -396,6 +569,7 @@ def convert(
     output_mode: str = "segmentation",
     export_level: str = "instances",
     pose_schema_path: Optional[str | Path] = None,
+    recursive: bool = False,
 ) -> Iterator[Tuple[int, str]]:
     """Convert LabelMe directory to train/valid COCO JSON files.
 
@@ -435,10 +609,12 @@ def convert(
     if not input_dir.exists():
         raise FileNotFoundError(f"Input directory not found: {input_dir}")
 
-    pairs = _list_labelme_pairs(input_dir)
-    total = len(pairs)
+    records = _list_labelme_records(input_dir, recursive=bool(recursive))
+    total = len(records)
     if total == 0:
-        raise ValueError(f"No valid LabelMe json/image pairs found in {input_dir}")
+        raise ValueError(
+            f"No valid LabelMe json/image pairs or AnnotationStore frames found in {input_dir}"
+        )
 
     last_progress = -1
     progress_step = max(1, total // 20)
@@ -466,7 +642,7 @@ def convert(
                     pose_schema = None
 
     if mode == "segmentation":
-        category_names = _read_label_names(labels_file, pairs, export_level=level)
+        category_names = _read_label_names(labels_file, records, export_level=level)
         if not category_names:
             raise ValueError(
                 "No categories found. Provide labels_file or valid shape labels."
@@ -477,8 +653,9 @@ def convert(
         # users don't see a frozen progress window on large datasets.
         keypoint_names_map: Dict[str, None] = {}
         instance_names_map: Dict[str, None] = {}
-        for pidx, (json_path, _image_path) in enumerate(pairs, start=1):
-            payload = load_labelme_json(json_path)
+        for pidx, record in enumerate(records, start=1):
+            json_path = record.source_path
+            payload = record.payload
             if isinstance(payload, dict):
                 for shape in payload.get("shapes", []):
                     if not isinstance(shape, dict):
@@ -525,7 +702,7 @@ def convert(
         else:
             category_names = ["animal"]
             if labels_file:
-                inferred = _read_label_names(labels_file, pairs)
+                inferred = _read_label_names(labels_file, records)
                 if inferred:
                     category_names = [inferred[0]]
 
@@ -542,10 +719,10 @@ def convert(
 
     name_to_id = {str(cat["name"]): int(cat["id"]) for cat in categories}
 
-    shuffled = list(pairs)
+    shuffled = list(records)
     random.Random(0).shuffle(shuffled)
     train_n = _normalize_train_count(total, train_valid_split)
-    train_set = set(shuffled[:train_n])
+    train_keys = {(rec.source_path, rec.output_stem) for rec in shuffled[:train_n]}
 
     train_img_dir = out_dir / "train" / "JPEGImages"
     valid_img_dir = out_dir / "valid" / "JPEGImages"
@@ -565,7 +742,8 @@ def convert(
     if mode == "keypoints":
         keypoint_index = {name: idx for idx, name in enumerate(keypoint_names)}
 
-    for idx, (json_path, image_path) in enumerate(shuffled, start=1):
+    for idx, record in enumerate(shuffled, start=1):
+        json_path = record.source_path
         if mode == "keypoints":
             progress = min(100, int(round(20 + (idx / total) * 80)))
         else:
@@ -574,29 +752,31 @@ def convert(
             last_progress = progress
             yield progress, str(json_path)
 
-        payload = load_labelme_json(json_path)
+        payload = record.payload
         if not isinstance(payload, dict):
             continue
 
-        with Image.open(image_path) as pil:
-            pil = ImageOps.exif_transpose(pil.convert("RGB"))
+        pil = _open_record_image_rgb(record)
+        try:
             w, h = pil.size
 
-            is_train = (json_path, image_path) in train_set
+            is_train = (record.source_path, record.output_stem) in train_keys
             if is_train:
-                dst_img = train_img_dir / f"{json_path.stem}.jpg"
+                dst_img = train_img_dir / f"{record.output_stem}.jpg"
                 pil.save(dst_img, format="JPEG", quality=95)
                 image_id = train_img_id
                 train_img_id += 1
                 target = train_data
                 ann_id_ref = "train"
             else:
-                dst_img = valid_img_dir / f"{json_path.stem}.jpg"
+                dst_img = valid_img_dir / f"{record.output_stem}.jpg"
                 pil.save(dst_img, format="JPEG", quality=95)
                 image_id = valid_img_id
                 valid_img_id += 1
                 target = valid_data
                 ann_id_ref = "valid"
+        finally:
+            pil.close()
 
         ann_rel = os.path.relpath(
             dst_img,

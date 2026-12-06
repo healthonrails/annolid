@@ -11,7 +11,7 @@ import numpy as np
 import PIL.Image
 import shutil
 import yaml
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 from random import Random
 from collections import OrderedDict, defaultdict
@@ -37,6 +37,11 @@ from annolid.tracking.overlap_assignment import (
     build_local_polygon_raster,
     resolve_overlapping_point_instances,
 )
+from annolid.datasets.labelme_collection import (
+    is_non_labelme_json,
+    normalize_split_name,
+)
+from annolid.utils.atomic_io import atomic_write_text
 from annolid.utils.body_part_shapes import (
     extract_body_part_label,
     is_body_part_shape_payload,
@@ -45,25 +50,7 @@ from annolid.utils.zone_shapes import is_zone_shape_payload
 
 logger = logging.getLogger(__name__)
 
-_SPLIT_NAME_PATTERN = re.compile(
-    r"^(train(?:ing)?|val|valid(?:ation)?|test)(?:[_-].+)?$",
-    re.IGNORECASE,
-)
-
-
-def _normalize_split_name(name: str) -> Optional[str]:
-    token = str(name or "").strip().lower()
-    match = _SPLIT_NAME_PATTERN.match(token)
-    if not match:
-        return None
-    base = match.group(1).lower()
-    if base.startswith("train"):
-        return "train"
-    if base.startswith("val") or base.startswith("valid"):
-        return "val"
-    if base == "test":
-        return "test"
-    return None
+_normalize_split_name = normalize_split_name
 
 
 def point_list_to_numpy_array(point_list: List[str]) -> np.ndarray:
@@ -166,6 +153,7 @@ class Labelme2YOLO:
         pose_schema_path: Optional[str] = None,
         recursive: bool = True,
         export_level: str = "instances",
+        output_dir: Optional[Union[str, Path]] = None,
         **_ignored_kwargs,
     ):
         level = str(export_level or "instances").strip().lower()
@@ -176,6 +164,9 @@ class Labelme2YOLO:
             )
         self.export_level = level
         self.json_file_dir = json_dir
+        self.output_dir: Optional[Path] = (
+            Path(output_dir).expanduser().resolve() if output_dir else None
+        )
         self.recursive = bool(recursive)
         labels, keypoints = self._scan_labels_and_keypoints(
             self.json_file_dir, export_level=self.export_level
@@ -253,6 +244,11 @@ class Labelme2YOLO:
             dims = 3 if self.include_visibility else 2
             self.kpt_shape = [len(self.keypoint_labels_order), dims]
 
+    def _dataset_output_dir(self) -> Path:
+        if self.output_dir is not None:
+            return self.output_dir
+        return Path(self.json_file_dir) / self.yolo_dataset_name
+
     def create_yolo_dataset_dirs(self):
         """
         Create necessary directories for YOLO dataset and delete
@@ -265,13 +261,11 @@ class Labelme2YOLO:
             None
         """
 
+        dataset_root = self._dataset_output_dir()
+        dataset_root.mkdir(parents=True, exist_ok=True)
         # Define label and image directory paths
-        self.label_folder = os.path.join(
-            self.json_file_dir, f"{self.yolo_dataset_name}/labels/"
-        )
-        self.image_folder = os.path.join(
-            self.json_file_dir, f"{self.yolo_dataset_name}/images/"
-        )
+        self.label_folder = os.path.join(str(dataset_root), "labels/")
+        self.image_folder = os.path.join(str(dataset_root), "images/")
 
         # Define YOLO paths for train, validation, and test directories for both images and labels
         yolo_paths = [
@@ -418,6 +412,9 @@ class Labelme2YOLO:
         image_path: Optional[Path]
         output_stem: str
         preset_split: Optional[str] = None  # train/val/test or None
+        payload: Optional[Dict[str, object]] = field(
+            default=None, compare=False, repr=False
+        )
 
     @staticmethod
     def _safe_output_stem(relative_path: Path) -> str:
@@ -441,7 +438,7 @@ class Labelme2YOLO:
     ) -> Optional[Path]:
         from annolid.datasets.labelme_collection import resolve_image_path
 
-        return resolve_image_path(json_path)
+        return resolve_image_path(json_path, payload=json_data)
 
     def _iter_labelme_json_paths(self) -> Iterable[Path]:
         root = Path(self.json_file_dir).expanduser()
@@ -466,7 +463,40 @@ class Labelme2YOLO:
             return False
 
         paths = root.rglob("*.json") if self.recursive else root.glob("*.json")
-        return (p for p in paths if p.is_file() and not should_ignore(p))
+        return (
+            p
+            for p in paths
+            if p.is_file() and not should_ignore(p) and not is_non_labelme_json(p)
+        )
+
+    def _iter_annotation_store_paths(self) -> Iterable[Path]:
+        root = Path(self.json_file_dir).expanduser()
+        if not root.exists():
+            return []
+        ignore_prefixes = {
+            self.yolo_dataset_name,
+            "YOLO_dataset",
+            "YOLO_pose_vis",
+            "annolid_logs",
+            "logs",
+        }
+
+        def should_ignore(path: Path) -> bool:
+            try:
+                rel_parts = set(path.relative_to(root).parts)
+            except Exception:
+                rel_parts = set(path.parts)
+            for name in ignore_prefixes:
+                if name and name in rel_parts:
+                    return True
+            return False
+
+        paths = (
+            root.rglob("*_annotations.ndjson")
+            if self.recursive
+            else root.glob("*_annotations.ndjson")
+        )
+        return (p for p in sorted(paths) if p.is_file() and not should_ignore(p))
 
     def _discover_items(self, *, require_image: bool = True) -> List["_LabelmeItem"]:
         root = Path(self.json_file_dir).expanduser().resolve()
@@ -503,6 +533,7 @@ class Labelme2YOLO:
                     image_path=image_path,
                     output_stem=output_stem,
                     preset_split=preset_split,
+                    payload=data,
                 )
             )
         return items
@@ -546,7 +577,11 @@ class Labelme2YOLO:
         disk_frames_by_dir: Dict[Path, Set[int]] = {}
 
         for json_path in candidates:
-            if not json_path.is_file() or should_ignore(json_path):
+            if (
+                not json_path.is_file()
+                or should_ignore(json_path)
+                or is_non_labelme_json(json_path)
+            ):
                 continue
             try:
                 data = load_labelme_json(str(json_path))
@@ -1419,22 +1454,66 @@ class Labelme2YOLO:
             test_size (float): The percentage of data to set aside for the test set.
         """
         items = self._discover_items(require_image=True)
-        folder = Path(self.json_file_dir)
-        store = AnnotationStore.for_frame_path(folder / f"{folder.name}_000000000.json")
-        if store.store_path.exists():
-            existing_stems = {item.output_stem for item in items}
-            existing_names = {item.json_path.name for item in items}
-            for frame in sorted(store.iter_frames()):
-                name = f"{folder.name}_{frame:09d}.json"
-                stem = Path(name).stem
-                if name in existing_names or stem in existing_stems:
+        root = Path(self.json_file_dir).expanduser().resolve()
+        existing_stems = {item.output_stem for item in items}
+        disk_frames_by_dir: Dict[Path, Set[int]] = {}
+        for item in items:
+            m_f = re.search(r"(\d+)$", item.json_path.stem)
+            if m_f:
+                disk_frames_by_dir.setdefault(
+                    item.json_path.parent.resolve(), set()
+                ).add(int(m_f.group(1)))
+
+        suffix_len = len(AnnotationStore.STORE_SUFFIX)
+        for store_path in self._iter_annotation_store_paths():
+            store_dir = store_path.parent.resolve()
+            disk_frames = disk_frames_by_dir.get(store_dir, set())
+            prefix = store_path.name[:-suffix_len] or store_dir.name
+            try:
+                store_records = AnnotationStore(store_path).iter_records()
+            except Exception as exc:
+                logger.warning(
+                    "Skipping unreadable AnnotationStore %s during YOLO conversion: %s",
+                    store_path,
+                    exc,
+                )
+                continue
+            for fno in sorted(store_records.keys()):
+                try:
+                    frame_num = int(fno)
+                except (TypeError, ValueError):
                     continue
+                if frame_num in disk_frames:
+                    continue
+                rec = store_records[fno]
+                if not isinstance(rec, dict) or "shapes" not in rec:
+                    continue
+                synthetic_json = store_dir / f"{prefix}_{frame_num:09d}.json"
+                image_path = self._resolve_image_path(rec, json_path=synthetic_json)
+                if not image_path and not rec.get("imageData"):
+                    continue
+                try:
+                    rel = synthetic_json.relative_to(root)
+                except Exception:
+                    rel = Path(synthetic_json.name)
+                stem = self._safe_output_stem(rel)
+                if stem in existing_stems:
+                    continue
+                preset_split = None
+                for part in reversed(rel.parts[:-1]):
+                    split_name = _normalize_split_name(part)
+                    if split_name:
+                        preset_split = split_name
+                        break
+                existing_stems.add(stem)
+                disk_frames_by_dir.setdefault(store_dir, set()).add(frame_num)
                 items.append(
                     Labelme2YOLO._LabelmeItem(
-                        json_path=(folder / name),
-                        image_path=None,
+                        json_path=synthetic_json,
+                        image_path=image_path,
                         output_stem=stem,
-                        preset_split=None,
+                        preset_split=preset_split,
+                        payload=rec,
                     )
                 )
 
@@ -1609,7 +1688,11 @@ class Labelme2YOLO:
         if isinstance(json_name, Labelme2YOLO._LabelmeItem):
             item = json_name
             json_path = str(item.json_path)
-            json_data = load_labelme_json(json_path)
+            json_data = (
+                item.payload
+                if isinstance(item.payload, dict)
+                else load_labelme_json(json_path)
+            )
             output_stem = item.output_stem
             img_src = item.image_path or self._resolve_image_path(
                 json_data, json_path=item.json_path
@@ -1763,7 +1846,15 @@ class Labelme2YOLO:
         if source_image_path:
             try:
                 src_ext = Path(source_image_path).suffix.lower()
-                if src_ext in (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"):
+                if src_ext in (
+                    ".png",
+                    ".jpg",
+                    ".jpeg",
+                    ".bmp",
+                    ".webp",
+                    ".tif",
+                    ".tiff",
+                ):
                     ext = src_ext
             except (TypeError, ValueError, OSError):
                 logger.debug(
@@ -1776,7 +1867,15 @@ class Labelme2YOLO:
             if isinstance(image_path_field, str) and image_path_field.strip():
                 try:
                     field_ext = Path(image_path_field).suffix.lower()
-                    if field_ext in (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"):
+                    if field_ext in (
+                        ".png",
+                        ".jpg",
+                        ".jpeg",
+                        ".bmp",
+                        ".webp",
+                        ".tif",
+                        ".tiff",
+                    ):
                         ext = field_ext
                 except (TypeError, ValueError, OSError):
                     logger.debug(
@@ -1815,63 +1914,57 @@ class Labelme2YOLO:
 
     def save_data_yaml(self):
         """Save the dataset information as a YAML file in the new format."""
-        # Set the path for the YAML file
-        yaml_path = os.path.join(
-            self.json_file_dir, f"{self.yolo_dataset_name}/", "data.yaml"
-        )
+        dataset_root = self._dataset_output_dir()
+        dataset_root.mkdir(parents=True, exist_ok=True)
+        yaml_path = dataset_root / "data.yaml"
 
         # Construct the names section
         names_section = "names:\n"
         for label, label_id in self.label_to_id_dict.items():
             names_section += f"  {label_id}: {self._yaml_scalar(label)}\n"
 
-        # Write the YAML file content
-        with open(yaml_path, "w+") as yaml_file:
-            # Relative path to the dataset
-            yaml_file.write(
-                f"path: {self._yaml_scalar(f'../{self.yolo_dataset_name}')}\n"
-            )
-            yaml_file.write("train: images/train\n")
-            yaml_file.write("val: images/val\n")
-            # Include test set in the YAML
-            yaml_file.write("test: images/test\n")
-            yaml_file.write("\n")  # Add an empty line for better readability
-            if self.annotation_type == "pose" and self.kpt_shape:
-                # Keypoints
-                # kpt_shape: [17, 2] # number of keypoints, number of dims (2 for x,y or 3 for x,y,visible)
-                dims = 3 if self.include_visibility else 2
-                yaml_file.write(f"kpt_shape: [{self.kpt_shape[0]}, {dims}]\n")
-                if self.keypoint_labels_order:
-                    # Annolid internal mapping (kept for backwards compatibility)
-                    yaml_file.write("kpt_labels:\n")
-                    for idx, name in enumerate(self.keypoint_labels_order):
-                        yaml_file.write(f"  {idx}: {self._yaml_scalar(name)}\n")
+        # Write the YAML file content atomically
+        path_value = (
+            "." if self.output_dir is not None else f"../{self.yolo_dataset_name}"
+        )
+        lines = [
+            f"path: {self._yaml_scalar(path_value)}\n",
+            "train: images/train\n",
+            "val: images/val\n",
+            "test: images/test\n",
+            "\n",
+        ]
+        if self.annotation_type == "pose" and self.kpt_shape:
+            dims = 3 if self.include_visibility else 2
+            lines.append(f"kpt_shape: [{self.kpt_shape[0]}, {dims}]\n")
+            if self.keypoint_labels_order:
+                lines.append("kpt_labels:\n")
+                for idx, name in enumerate(self.keypoint_labels_order):
+                    lines.append(f"  {idx}: {self._yaml_scalar(name)}\n")
 
-                    # Ultralytics canonical mapping (per-class)
-                    yaml_file.write("\n")
-                    yaml_file.write("kpt_names:\n")
-                    for class_id in sorted(self.label_to_id_dict.values()):
-                        yaml_file.write(f"  {class_id}:\n")
-                        for name in self.keypoint_labels_order:
-                            yaml_file.write(f"    - {self._yaml_scalar(name)}\n")
+                lines.append("\n")
+                lines.append("kpt_names:\n")
+                for class_id in sorted(self.label_to_id_dict.values()):
+                    lines.append(f"  {class_id}:\n")
+                    for name in self.keypoint_labels_order:
+                        lines.append(f"    - {self._yaml_scalar(name)}\n")
 
-                flip_idx = None
-                if self.pose_schema:
-                    flip_idx = self.pose_schema.compute_flip_idx(
-                        self.keypoint_labels_order
-                    )
-                if flip_idx:
-                    yaml_file.write("\n")
-                    yaml_file.write(f"flip_idx: {flip_idx}\n")
-                else:
-                    yaml_file.write(
-                        "#(Optional) if the points are symmetric then need flip_idx, like left-right side of human or face. For example if we assume five keypoints of facial landmark: [left eye, right eye, nose, left mouth, right mouth], and the original index is [0, 1, 2, 3, 4], then flip_idx is [1, 0, 2, 4, 3] (just exchange the left-right index, i.e. 0-1 and 3-4, and do not modify others like nose in this example.)\n"
-                    )
-                    yaml_file.write(
-                        "#flip_idx: [0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15]\n"
-                    )
+            flip_idx = None
+            if self.pose_schema:
+                flip_idx = self.pose_schema.compute_flip_idx(self.keypoint_labels_order)
+            if flip_idx:
+                lines.append("\n")
+                lines.append(f"flip_idx: {flip_idx}\n")
+            else:
+                lines.append(
+                    "#(Optional) if the points are symmetric then need flip_idx, like left-right side of human or face. For example if we assume five keypoints of facial landmark: [left eye, right eye, nose, left mouth, right mouth], and the original index is [0, 1, 2, 3, 4], then flip_idx is [1, 0, 2, 4, 3] (just exchange the left-right index, i.e. 0-1 and 3-4, and do not modify others like nose in this example.)\n"
+                )
+                lines.append(
+                    "#flip_idx: [0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15]\n"
+                )
 
-            yaml_file.write(names_section)
+        lines.append(names_section)
+        atomic_write_text(yaml_path, "".join(lines), encoding="utf-8")
 
     @staticmethod
     def save_yolo_txt_label_file(

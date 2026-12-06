@@ -10,7 +10,10 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import yaml
 from PIL import Image
 
-from annolid.utils.atomic_io import install_file
+import logging
+from annolid.utils.atomic_io import atomic_write_text, install_file
+
+logger = logging.getLogger(__name__)
 
 
 _COCO_SPLIT_FILENAMES = {
@@ -216,20 +219,40 @@ def _annotation_has_segmentation(ann: Dict[str, Any]) -> bool:
     return False
 
 
-def _coco_has_segmentation(*, config_path: Path, payload: Dict[str, Any]) -> bool:
+def _coco_payload_has_segmentation(ann_payload: Dict[str, Any]) -> bool:
+    annotations = ann_payload.get("annotations")
+    for ann in annotations if isinstance(annotations, list) else []:
+        if isinstance(ann, dict) and _annotation_has_segmentation(ann):
+            return True
+    return False
+
+
+def _coco_has_segmentation(
+    *,
+    config_path: Path,
+    payload: Dict[str, Any],
+    loaded_anns: Optional[Dict[Path, Dict[str, Any]]] = None,
+) -> bool:
     ann_paths = resolve_coco_annotation_paths(config_path=config_path, payload=payload)
     for ann_path in ann_paths.values():
         if ann_path is None or not ann_path.exists():
             continue
-        ann_payload = _load_json_dict(ann_path)
-        annotations = ann_payload.get("annotations")
-        for ann in annotations if isinstance(annotations, list) else []:
-            if isinstance(ann, dict) and _annotation_has_segmentation(ann):
-                return True
+        ann_payload = (
+            loaded_anns[ann_path]
+            if loaded_anns is not None and ann_path in loaded_anns
+            else _load_json_dict(ann_path)
+        )
+        if _coco_payload_has_segmentation(ann_payload):
+            return True
     return False
 
 
-def infer_coco_task(*, config_path: Path, payload: Dict[str, Any]) -> str:
+def infer_coco_task_from_payloads(
+    *,
+    payload: Dict[str, Any],
+    ann_payloads: Iterable[Dict[str, Any]],
+) -> str:
+    """Infer COCO task ('pose', 'seg', or 'detect') from already-loaded JSON dicts."""
     if (
         payload.get("kpt_shape")
         or payload.get("keypoint_names")
@@ -238,11 +261,9 @@ def infer_coco_task(*, config_path: Path, payload: Dict[str, Any]) -> str:
         return "pose"
 
     has_seg = False
-    ann_paths = resolve_coco_annotation_paths(config_path=config_path, payload=payload)
-    for ann_path in ann_paths.values():
-        if ann_path is None or not ann_path.exists():
+    for ann_payload in ann_payloads:
+        if not isinstance(ann_payload, dict):
             continue
-        ann_payload = _load_json_dict(ann_path)
         categories = ann_payload.get("categories")
         for category in categories if isinstance(categories, list) else []:
             kpts = category.get("keypoints") if isinstance(category, dict) else None
@@ -258,6 +279,34 @@ def infer_coco_task(*, config_path: Path, payload: Dict[str, Any]) -> str:
             if not has_seg and _annotation_has_segmentation(ann):
                 has_seg = True
     return "seg" if has_seg else "detect"
+
+
+def infer_coco_task(
+    *,
+    config_path: Path,
+    payload: Dict[str, Any],
+    loaded_anns: Optional[Dict[Path, Dict[str, Any]]] = None,
+) -> str:
+    if (
+        payload.get("kpt_shape")
+        or payload.get("keypoint_names")
+        or payload.get("flip_idx")
+    ):
+        return "pose"
+
+    ann_paths = resolve_coco_annotation_paths(config_path=config_path, payload=payload)
+    ann_payloads: List[Dict[str, Any]] = []
+    for ann_path in ann_paths.values():
+        if ann_path is None or not ann_path.exists():
+            continue
+        if loaded_anns is not None and ann_path in loaded_anns:
+            ann_payloads.append(loaded_anns[ann_path])
+        else:
+            parsed = _load_json_dict(ann_path)
+            if loaded_anns is not None:
+                loaded_anns[ann_path] = parsed
+            ann_payloads.append(parsed)
+    return infer_coco_task_from_payloads(payload=payload, ann_payloads=ann_payloads)
 
 
 def _normalize_coco_expected_task(expected_task: Optional[str]) -> Optional[str]:
@@ -281,7 +330,10 @@ def materialize_coco_spec_as_yolo(
     expected_task: Optional[str] = None,
 ) -> Path:
     payload = read_yaml_dict(config_path)
-    inferred_task = infer_coco_task(config_path=config_path, payload=payload)
+    loaded_anns: Dict[Path, Dict[str, Any]] = {}
+    inferred_task = infer_coco_task(
+        config_path=config_path, payload=payload, loaded_anns=loaded_anns
+    )
     norm_expected = _normalize_coco_expected_task(expected_task)
 
     if norm_expected is None:
@@ -294,7 +346,7 @@ def materialize_coco_spec_as_yolo(
         target_task = "pose"
     elif norm_expected == "seg":
         if inferred_task != "seg" and not _coco_has_segmentation(
-            config_path=config_path, payload=payload
+            config_path=config_path, payload=payload, loaded_anns=loaded_anns
         ):
             raise ValueError(
                 f"Expected a COCO seg dataset, but inferred {inferred_task} from {config_path}"
@@ -329,15 +381,19 @@ def materialize_coco_spec_as_yolo(
             link_mode=link_mode,
         )
     if target_task == "seg":
-        return materialize_coco_segmentation_as_yolo(
+        return _materialize_coco_boxes_or_segments_as_yolo(
             config_path=config_path,
             output_dir=target_dir,
             link_mode=link_mode,
+            segmentation=True,
+            loaded_anns=loaded_anns,
         )
-    return materialize_coco_detection_as_yolo(
+    return _materialize_coco_boxes_or_segments_as_yolo(
         config_path=config_path,
         output_dir=target_dir,
         link_mode=link_mode,
+        segmentation=False,
+        loaded_anns=loaded_anns,
     )
 
 
@@ -375,6 +431,7 @@ def _materialize_coco_boxes_or_segments_as_yolo(
     output_dir: Path,
     link_mode: str = "hardlink",
     segmentation: bool = False,
+    loaded_anns: Optional[Dict[Path, Dict[str, Any]]] = None,
 ) -> Path:
     payload = read_yaml_dict(config_path)
     root_path = resolve_coco_root_path(config_path=config_path, payload=payload)
@@ -390,9 +447,24 @@ def _materialize_coco_boxes_or_segments_as_yolo(
     if output_dir.exists():
         shutil.rmtree(output_dir)
 
+    ann_cache: Dict[Path, Dict[str, Any]] = (
+        loaded_anns if loaded_anns is not None else {}
+    )
+
+    def _get_ann_payload(path: Path) -> Dict[str, Any]:
+        cached = ann_cache.get(path)
+        if cached is None:
+            cached = _load_json_dict(path)
+            ann_cache[path] = cached
+        return cached
+
     first_existing_ann = next(iter_existing_paths(ann_paths.values()), None)
     names, category_id_to_index = _load_categories(
-        first_existing_ann, default_name="object"
+        first_existing_ann,
+        default_name="object",
+        payload=_get_ann_payload(first_existing_ann)
+        if first_existing_ann is not None
+        else None,
     )
 
     raw_val_split = payload.get("val_split")
@@ -414,14 +486,18 @@ def _materialize_coco_boxes_or_segments_as_yolo(
         and auto_val_split
         and val_split > 0.0
     ):
+        train_ann_path = ann_paths["train"]
+        assert train_ann_path is not None
+        train_ann_payload = _get_ann_payload(train_ann_path)
         train_ids, val_ids = _split_image_ids_for_val(
-            ann_paths["train"],
+            train_ann_path,
             val_split=val_split,
             seed=int(val_seed),
+            payload=train_ann_payload,
         )
         counts["train"] = _convert_coco_split(
             split_name="train",
-            ann_path=ann_paths["train"],
+            ann_path=train_ann_path,
             image_root=image_root_path,
             root_path=root_path,
             output_dir=output_dir,
@@ -429,10 +505,11 @@ def _materialize_coco_boxes_or_segments_as_yolo(
             include_image_ids=train_ids,
             link_mode=link_mode,
             segmentation=segmentation,
+            payload=train_ann_payload,
         )
         counts["val"] = _convert_coco_split(
             split_name="val",
-            ann_path=ann_paths["train"],
+            ann_path=train_ann_path,
             image_root=image_root_path,
             root_path=root_path,
             output_dir=output_dir,
@@ -440,6 +517,7 @@ def _materialize_coco_boxes_or_segments_as_yolo(
             include_image_ids=val_ids,
             link_mode=link_mode,
             segmentation=segmentation,
+            payload=train_ann_payload,
         )
         auto_val_split_used = counts["val"] > 0
     else:
@@ -457,12 +535,21 @@ def _materialize_coco_boxes_or_segments_as_yolo(
                 include_image_ids=None,
                 link_mode=link_mode,
                 segmentation=segmentation,
+                payload=_get_ann_payload(ann_path),
             )
+
+    val_entry = "images/val"
+    if counts["val"] == 0 and ann_paths.get("val") is None and counts["train"] > 0:
+        # Single-image COCO train sets have no split-off val images; point val to train
+        # so Ultralytics validation does not crash on an empty/missing val directory.
+        val_entry = "images/train"
+    elif not (output_dir / "images" / "val").exists():
+        (output_dir / "images" / "val").mkdir(parents=True, exist_ok=True)
 
     yolo_payload: Dict[str, Any] = {
         "path": str(output_dir),
         "train": "images/train",
-        "val": "images/val",
+        "val": val_entry,
         "nc": int(max(1, len(names))),
         "names": list(names),
         "images_train_count": int(counts["train"]),
@@ -478,7 +565,8 @@ def _materialize_coco_boxes_or_segments_as_yolo(
         yolo_payload["source_val_missing"] = True
 
     yolo_yaml = output_dir / "data.yaml"
-    yolo_yaml.write_text(
+    atomic_write_text(
+        yolo_yaml,
         yaml.safe_dump(yolo_payload, sort_keys=False),
         encoding="utf-8",
     )
@@ -534,8 +622,7 @@ def load_coco_json(path: str | Path) -> Dict[str, Any]:
     return payload
 
 
-def load_coco_categories(path: str | Path) -> List[Dict[str, Any]]:
-    payload = load_coco_json(path)
+def extract_coco_categories(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     categories = payload.get("categories", [])
     categories = categories if isinstance(categories, list) else []
     parsed: List[Dict[str, Any]] = []
@@ -545,17 +632,26 @@ def load_coco_categories(path: str | Path) -> List[Dict[str, Any]]:
     return sorted(parsed, key=lambda category: int(category.get("id", 0)))
 
 
-def load_coco_class_names(path: str | Path) -> List[str]:
-    return [str(category.get("name") or "") for category in load_coco_categories(path)]
+def extract_coco_class_names(payload: Dict[str, Any]) -> List[str]:
+    return [
+        str(category.get("name") or "") for category in extract_coco_categories(payload)
+    ]
 
 
-def load_coco_keypoint_meta(path: str | Path) -> Dict[str, Any]:
-    categories = load_coco_categories(path)
+def extract_coco_keypoint_meta(payload: Dict[str, Any]) -> Dict[str, Any]:
+    categories = extract_coco_categories(payload)
     if not categories:
         return {"num_keypoints": 0, "keypoint_names": [], "skeleton": []}
-    category = categories[0]
-    keypoint_names = category.get("keypoints", [])
-    skeleton = category.get("skeleton", [])
+    chosen = next(
+        (
+            cat
+            for cat in categories
+            if isinstance(cat.get("keypoints"), list) and len(cat["keypoints"]) > 0
+        ),
+        categories[0],
+    )
+    keypoint_names = chosen.get("keypoints", [])
+    skeleton = chosen.get("skeleton", [])
     keypoint_names = keypoint_names if isinstance(keypoint_names, list) else []
     skeleton = skeleton if isinstance(skeleton, list) else []
     return {
@@ -563,6 +659,18 @@ def load_coco_keypoint_meta(path: str | Path) -> Dict[str, Any]:
         "keypoint_names": [str(name) for name in keypoint_names],
         "skeleton": skeleton,
     }
+
+
+def load_coco_categories(path: str | Path) -> List[Dict[str, Any]]:
+    return extract_coco_categories(load_coco_json(path))
+
+
+def load_coco_class_names(path: str | Path) -> List[str]:
+    return extract_coco_class_names(load_coco_json(path))
+
+
+def load_coco_keypoint_meta(path: str | Path) -> Dict[str, Any]:
+    return extract_coco_keypoint_meta(load_coco_json(path))
 
 
 def load_coco_category_id_map(path: str | Path) -> Dict[int, int]:
@@ -586,21 +694,54 @@ def _merge_multi_segment(
     if not segments:
         return []
     merged = list(segments[0])
+    if len(segments) == 1:
+        return merged
+
+    try:
+        import numpy as np
+    except ImportError:
+        np = None  # type: ignore[assignment]
+
     for seg in segments[1:]:
         if len(seg) < 3:
             continue
-        best_dist = float("inf")
         best_i = 0
         best_j = 0
-        for i, (mx, my) in enumerate(merged):
-            for j, (sx, sy) in enumerate(seg):
-                dx = mx - sx
-                dy = my - sy
-                dist_sq = dx * dx + dy * dy
-                if dist_sq < best_dist:
-                    best_dist = dist_sq
-                    best_i = i
-                    best_j = j
+        if np is not None and len(merged) * len(seg) <= 2_000_000:
+            a = np.asarray(merged, dtype=np.float64)
+            b = np.asarray(seg, dtype=np.float64)
+            diff = a[:, None, :] - b[None, :, :]
+            dist_sq = np.einsum("ijk,ijk->ij", diff, diff)
+            flat_idx = int(np.argmin(dist_sq))
+            best_i, best_j = divmod(flat_idx, len(seg))
+        elif np is not None:
+            # Chunked vectorized search keeps memory bounded on very dense masks.
+            a = np.asarray(merged, dtype=np.float64)
+            b = np.asarray(seg, dtype=np.float64)
+            best_dist = float("inf")
+            chunk = 256
+            for start in range(0, len(merged), chunk):
+                sub = a[start : start + chunk]
+                diff = sub[:, None, :] - b[None, :, :]
+                dist_sq = np.einsum("ijk,ijk->ij", diff, diff)
+                local_flat = int(np.argmin(dist_sq))
+                li, lj = divmod(local_flat, len(seg))
+                dval = float(dist_sq[li, lj])
+                if dval < best_dist:
+                    best_dist = dval
+                    best_i = start + li
+                    best_j = lj
+        else:
+            best_dist = float("inf")
+            for i, (mx, my) in enumerate(merged):
+                for j, (sx, sy) in enumerate(seg):
+                    dx = mx - sx
+                    dy = my - sy
+                    dist_sq_val = dx * dx + dy * dy
+                    if dist_sq_val < best_dist:
+                        best_dist = dist_sq_val
+                        best_i = i
+                        best_j = j
         rotated = seg[best_j:] + seg[:best_j] + [seg[best_j]]
         merged = (
             merged[: best_i + 1] + rotated + [merged[best_i]] + merged[best_i + 1 :]
@@ -721,8 +862,9 @@ def _convert_coco_split(
     include_image_ids: Optional[set[int]],
     link_mode: str,
     segmentation: bool = False,
+    payload: Optional[Dict[str, Any]] = None,
 ) -> int:
-    payload = _load_json_dict(ann_path)
+    payload = payload if isinstance(payload, dict) else _load_json_dict(ann_path)
     images = payload.get("images")
     annotations = payload.get("annotations")
     images_list = images if isinstance(images, list) else []
@@ -791,7 +933,14 @@ def _convert_coco_split(
             category_id = _safe_int(ann.get("category_id"))
             if category_id is None:
                 continue
-            cls_idx = int(category_id_to_index.get(category_id, 0))
+            if category_id not in category_id_to_index:
+                logger.debug(
+                    "Skipping COCO annotation with unmapped category_id=%s in %s",
+                    category_id,
+                    ann_path,
+                )
+                continue
+            cls_idx = int(category_id_to_index[category_id])
 
             if segmentation:
                 poly_pts = _extract_coco_segmentation_polygon(ann)
@@ -856,8 +1005,9 @@ def _split_image_ids_for_val(
     *,
     val_split: float,
     seed: int,
+    payload: Optional[Dict[str, Any]] = None,
 ) -> Tuple[set[int], set[int]]:
-    payload = _load_json_dict(ann_path)
+    payload = payload if isinstance(payload, dict) else _load_json_dict(ann_path)
     images = payload.get("images")
     image_ids = sorted(
         {
@@ -928,17 +1078,19 @@ def _resolve_coco_image_path(
 
 
 def _load_categories(
-    ann_path: Optional[Path], *, default_name: str
+    ann_path: Optional[Path],
+    *,
+    default_name: str,
+    payload: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[str], Dict[int, int]]:
-    if ann_path is None or not ann_path.exists():
-        return [default_name], {1: 0}
-    payload = _load_json_dict(ann_path)
-    categories = payload.get("categories")
+    if payload is None:
+        if ann_path is None or not ann_path.exists():
+            return [default_name], {1: 0}
+        payload = _load_json_dict(ann_path)
+    sorted_categories = extract_coco_categories(payload)
     names: List[str] = []
     category_id_to_index: Dict[int, int] = {}
-    for category in categories if isinstance(categories, list) else []:
-        if not isinstance(category, dict):
-            continue
+    for category in sorted_categories:
         category_id = _safe_int(category.get("id"))
         if category_id is None or category_id in category_id_to_index:
             continue

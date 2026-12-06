@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -14,6 +13,7 @@ from annolid.annotation.labelme2yolo import Labelme2YOLO
 from annolid.datasets.labelme_collection import (
     iter_label_index_records,
     is_labeled_labelme_json,
+    normalize_split_name,
     resolve_image_path,
 )
 from annolid.utils.annotation_store import load_labelme_json
@@ -25,12 +25,6 @@ from annolid.utils.logger import logger
 class IndexedPair:
     json_path: Path
     image_path: Path
-
-
-_SPLIT_NAME_PATTERN = re.compile(
-    r"^(train(?:ing)?|val|valid(?:ation)?|test)(?:[_-].+)?$",
-    re.IGNORECASE,
-)
 
 
 def _infer_split_from_path(
@@ -46,17 +40,9 @@ def _infer_split_from_path(
             pass
     parts = target.parts[:-1]
     for part in reversed(parts):
-        token = str(part).strip().lower()
-        match = _SPLIT_NAME_PATTERN.match(token)
-        if not match:
-            continue
-        base = match.group(1).lower()
-        if base.startswith("train"):
-            return "train"
-        if base.startswith("val") or base.startswith("valid"):
-            return "val"
-        if base == "test":
-            return "test"
+        split = normalize_split_name(str(part))
+        if split:
+            return split
     return None
 
 
@@ -70,18 +56,18 @@ def _install_file(src: Path, dst: Path, *, mode: str) -> None:
     install_file(src, dst, mode=mode, overwrite=True)
 
 
-def iter_indexed_pairs(
+def _iter_indexed_pairs_with_payload(
     index_file: Path,
     *,
     include_empty: bool = False,
-) -> Iterator[Tuple[Optional[IndexedPair], str]]:
-    """Yield (pair, reason) from a label index file, skipping missing entries robustly."""
+) -> Iterator[Tuple[Optional[IndexedPair], Optional[Dict[str, object]], str]]:
+    """Yield (pair, payload, reason) loading each JSON at most once."""
     index_file = Path(index_file).expanduser().resolve()
     for rec in iter_label_index_records(index_file):
         image_path_raw = rec.get("image_path")
         json_path_raw = rec.get("json_path")
         if not isinstance(image_path_raw, str) or not image_path_raw:
-            yield None, "missing_image_path"
+            yield None, None, "missing_image_path"
             continue
         image_path = Path(image_path_raw).expanduser()
 
@@ -95,23 +81,48 @@ def iter_indexed_pairs(
                 json_path = inferred
 
         if json_path is None or not json_path.exists():
-            yield None, "missing_json"
+            yield None, None, "missing_json"
             continue
-        if not include_empty and not is_labeled_labelme_json(json_path):
-            yield None, "empty_shapes"
+
+        payload: Optional[Dict[str, object]] = None
+        try:
+            raw_payload = load_labelme_json(json_path)
+            if isinstance(raw_payload, dict):
+                payload = raw_payload
+        except Exception as exc:
+            logger.warning("Skipping unreadable JSON %s: %s", json_path, exc)
+            payload = None
+
+        if not include_empty and not is_labeled_labelme_json(
+            json_path, payload=payload
+        ):
+            yield None, None, "empty_shapes"
             continue
 
         if not image_path.exists():
-            resolved = resolve_image_path(json_path)
+            resolved = resolve_image_path(json_path, payload=payload)
             if resolved is None or not resolved.exists():
-                yield None, "missing_image"
+                yield None, None, "missing_image"
                 continue
             image_path = resolved
 
         yield (
             IndexedPair(json_path=json_path.resolve(), image_path=image_path.resolve()),
+            payload,
             "ok",
         )
+
+
+def iter_indexed_pairs(
+    index_file: Path,
+    *,
+    include_empty: bool = False,
+) -> Iterator[Tuple[Optional[IndexedPair], str]]:
+    """Yield (pair, reason) from a label index file, skipping missing entries robustly."""
+    for pair, _payload, reason in _iter_indexed_pairs_with_payload(
+        index_file, include_empty=include_empty
+    ):
+        yield pair, reason
 
 
 def build_yolo_from_label_index(
@@ -138,7 +149,7 @@ def build_yolo_from_label_index(
     output_dir = Path(output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    pairs = []
+    pairs_with_payload: list[Tuple[IndexedPair, Optional[Dict[str, object]]]] = []
     stats = {
         "records_total": 0,
         "pairs_ok": 0,
@@ -149,7 +160,9 @@ def build_yolo_from_label_index(
         "skipped_other": 0,
     }
 
-    for pair, reason in iter_indexed_pairs(index_file, include_empty=include_empty):
+    for pair, payload, reason in _iter_indexed_pairs_with_payload(
+        index_file, include_empty=include_empty
+    ):
         stats["records_total"] += 1
         if pair is None:
             if reason == "missing_json":
@@ -163,8 +176,9 @@ def build_yolo_from_label_index(
             else:
                 stats["skipped_other"] += 1
             continue
-        pairs.append(pair)
+        pairs_with_payload.append((pair, payload))
 
+    pairs = [pair for pair, _ in pairs_with_payload]
     stats["pairs_ok"] = len(pairs)
     if not pairs:
         return {
@@ -181,11 +195,7 @@ def build_yolo_from_label_index(
     effective_task = requested_task
     if requested_task == "auto":
         dataset_has_points = False
-        for pair in pairs:
-            try:
-                payload = load_labelme_json(pair.json_path)
-            except Exception:
-                continue
+        for _pair, payload in pairs_with_payload:
             if not isinstance(payload, dict):
                 continue
             shapes = payload.get("shapes") or []
@@ -235,7 +245,7 @@ def build_yolo_from_label_index(
                     common_pairs_root = shared
             except ValueError:
                 pass
-        for i, pair in enumerate(pairs, start=1):
+        for i, (pair, cached_payload) in enumerate(pairs_with_payload, start=1):
             if stop_event is not None and stop_event.is_set():
                 return {
                     "status": "cancelled",
@@ -256,17 +266,11 @@ def build_yolo_from_label_index(
             staged_json = split_dir / f"{stem}.json"
             staged_png = split_dir / f"{stem}.png"
 
-            # Load and validate the JSON payload before staging the image so
-            # unreadable or malformed records never leave orphan PNGs in staging.
-            try:
-                payload = load_labelme_json(pair.json_path)
-            except Exception as exc:
-                logger.warning("Skipping unreadable JSON %s: %s", pair.json_path, exc)
-                continue
-            if not isinstance(payload, dict):
+            # Validate payload before staging image so malformed records never leave orphan PNGs.
+            if not isinstance(cached_payload, dict):
                 logger.warning("Skipping non-dict JSON payload: %s", pair.json_path)
                 continue
-            payload = dict(payload)
+            payload = dict(cached_payload)
 
             # Ensure the staged image uses .png to satisfy existing Labelme2YOLO filtering,
             # baking EXIF orientation so pixel dimensions match LabelMe annotation space.
@@ -318,13 +322,14 @@ def build_yolo_from_label_index(
                 **stats,
             }
 
+        staged_dataset_dir = staging_dir / dataset_name
         converter = Labelme2YOLO(
             str(staging_dir),
             yolo_dataset_name=dataset_name,
+            output_dir=staged_dataset_dir,
         )
         converter.convert(val_size=val_size, test_size=test_size)
 
-        staged_dataset_dir = staging_dir / dataset_name
         if not staged_dataset_dir.exists():
             raise RuntimeError(f"YOLO dataset folder not created: {staged_dataset_dir}")
 

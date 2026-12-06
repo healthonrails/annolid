@@ -12,7 +12,10 @@ import yaml
 from annolid.datasets.coco import (
     build_coco_spec_from_annotations_dir,
     build_coco_spec_from_dataset_path,
+    extract_coco_class_names,
+    extract_coco_keypoint_meta,
     infer_coco_task,
+    infer_coco_task_from_payloads,
     iter_existing_paths,
     load_coco_class_names,
     load_coco_json,
@@ -661,8 +664,8 @@ def _inspect_coco_payload(
     train_images = 0
     val_images = 0
     test_images = 0
-    has_seg = False
     kpt_shape: Optional[Tuple[int, ...]] = None
+    loaded_payloads: List[Dict[str, Any]] = []
 
     for split_name, ann_path in (
         ("train", train_ann),
@@ -676,6 +679,7 @@ def _inspect_coco_payload(
         except Exception as exc:
             issues.append(f"Invalid COCO {split_name} JSON: {exc}")
             continue
+        loaded_payloads.append(coco_data)
         img_count = len(coco_data.get("images") or [])
         if split_name == "train":
             train_images = img_count
@@ -684,25 +688,14 @@ def _inspect_coco_payload(
         else:
             test_images = img_count
         if not names:
-            names = [n for n in load_coco_class_names(ann_path) if n]
+            names = [n for n in extract_coco_class_names(coco_data) if n]
         if kpt_shape is None:
-            meta = load_coco_keypoint_meta(ann_path)
+            meta = extract_coco_keypoint_meta(coco_data)
             nkpt = int(meta.get("num_keypoints") or 0)
             if nkpt > 0:
                 kpt_shape = (nkpt, 3)
-        if not has_seg:
-            for ann in (coco_data.get("annotations") or [])[:50]:
-                if isinstance(ann, dict) and ann.get("segmentation"):
-                    has_seg = True
-                    break
 
-    inferred = infer_coco_task(config_path=config_path, payload=payload)
-    if inferred == "pose":
-        task = "pose"
-    elif has_seg:
-        task = "seg"
-    else:
-        task = "detect"
+    task = infer_coco_task_from_payloads(payload=payload, ann_payloads=loaded_payloads)
 
     if train_images and val_images == 0:
         warnings.append(

@@ -8,7 +8,6 @@ annotations to a YOLO-compatible dataset with minimal manual steps.
 from __future__ import annotations
 
 import json
-import shutil
 from collections import Counter, OrderedDict, defaultdict
 from pathlib import Path
 from typing import Dict, Iterable, Optional, Tuple
@@ -20,6 +19,7 @@ from annolid.core.behavior.spec import (
     ProjectSchema,
     load_behavior_spec,
 )
+from annolid.utils.atomic_io import atomic_write_json
 from annolid.utils.logger import logger
 
 
@@ -38,9 +38,17 @@ def build_pose_behavior_dataset(
     include_visibility: bool = False,
 ) -> Dict[str, object]:
     """Create a YOLO dataset from LabelMe annotations with schema integration."""
-    source_dir = Path(source_dir).resolve()
+    source_dir = Path(source_dir).expanduser().resolve()
     if not source_dir.exists():
         raise FileNotFoundError(f"Annotation directory not found: {source_dir}")
+
+    target_output_dir: Optional[Path] = None
+    if output_dir is not None:
+        target_output_dir = Path(output_dir).expanduser().resolve()
+        if target_output_dir == source_dir or target_output_dir in source_dir.parents:
+            raise ValueError(
+                f"output_dir ({target_output_dir}) must not equal or contain source_dir ({source_dir})."
+            )
 
     resolved_schema, schema_location = _resolve_schema(schema_path, source_dir)
     class_map = _load_class_map(class_map_path) if class_map_path else None
@@ -57,6 +65,7 @@ def build_pose_behavior_dataset(
         yolo_dataset_name=dataset_name,
         include_visibility=include_visibility,
         pose_schema_path=pose_schema_file,
+        output_dir=target_output_dir,
     )
     if resolved_schema is not None and converter.pose_schema is None:
         embedded = getattr(resolved_schema, "pose_schema", None)
@@ -91,18 +100,15 @@ def build_pose_behavior_dataset(
     )
     converter.convert(val_size=val_size, test_size=test_size)
 
-    dataset_root = source_dir / dataset_name
-    if output_dir:
-        output_dir = Path(output_dir).resolve()
-        if output_dir != dataset_root:
-            if output_dir.exists():
-                shutil.rmtree(output_dir)
-            shutil.copytree(dataset_root, output_dir, dirs_exist_ok=False)
-            dataset_root = output_dir
+    dataset_root = (
+        target_output_dir
+        if target_output_dir is not None
+        else source_dir / dataset_name
+    )
 
     summary = _summarize_dataset(dataset_root, schema=resolved_schema)
     summary_path = dataset_root / SUMMARY_FILENAME
-    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    atomic_write_json(summary_path, summary, indent=2)
     logger.info("Dataset summary written to %s", summary_path)
     return summary
 
