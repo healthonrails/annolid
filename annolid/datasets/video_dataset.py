@@ -1,8 +1,13 @@
 from __future__ import print_function, division
+
+import logging
+
 import cv2
 import torch
 
 from torch.utils.data import DataLoader, IterableDataset
+
+logger = logging.getLogger(__name__)
 
 
 class VideoFrameDataset(IterableDataset):
@@ -105,8 +110,8 @@ class VideoFrameDataset(IterableDataset):
         if cap is not None:
             try:
                 cap.release()
-            except Exception:
-                pass
+            except (cv2.error, OSError, RuntimeError, AttributeError):
+                logger.debug("Failed releasing VideoCapture handle", exc_info=True)
 
     def __enter__(self):
         return self
