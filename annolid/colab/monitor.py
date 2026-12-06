@@ -430,7 +430,12 @@ def load_metrics_from_results_csv(csv_path: str | Path) -> list[ColabMetricPoint
 
     total = len(rows) or None
     for idx, row in enumerate(rows, start=1):
-        ep = int(float(row["epoch"])) if row.get("epoch") else idx
+        step_val = (
+            _safe_float(row.get("epoch"))
+            or _safe_float(row.get("iteration"))
+            or _safe_float(row.get("step"))
+        )
+        ep = int(step_val) if step_val is not None else idx
         box_l = _safe_float(row.get("train/box_loss"))
         seg_l = _safe_float(row.get("train/seg_loss"))
         cls_l = _safe_float(row.get("train/cls_loss"))

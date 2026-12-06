@@ -952,13 +952,20 @@ class ColabStudioTabsMixin:
             self.predict_weights_combo.setCurrentText(str(weights_path))
 
     def prefill_training_config(self, config: dict[str, Any]) -> None:
+        import shlex
+
         backend = str(config.get("backend") or "yolo").strip().lower()
         model_map = {
             "yolo": "yolo",
+            "fast_pose": "fast_pose",
+            "fastpose": "fast_pose",
             "dino_kpseg": "dino_kpseg",
             "maskrcnn": "maskrcnn_detectron2",
             "maskrcnn_detectron2": "maskrcnn_detectron2",
             "keypoint_rcnn": "keypoint_rcnn",
+            "tcn_behavior": "tcn_behavior",
+            "behavior_classifier": "behavior_classifier",
+            "polygon_classifier": "polygon_classifier",
         }
         model_name = model_map.get(backend, backend)
         idx = self.train_model_combo.findData(model_name)
@@ -968,6 +975,15 @@ class ColabStudioTabsMixin:
             self.train_dataset_edit.setText(str(config["dataset_path"]))
         if config.get("model"):
             self.train_weights_combo.setCurrentText(str(config["model"]))
+        elif config.get("weights"):
+            self.train_weights_combo.setCurrentText(str(config["weights"]))
+        elif model_name in {
+            "fast_pose",
+            "tcn_behavior",
+            "behavior_classifier",
+            "polygon_classifier",
+        }:
+            self.train_weights_combo.setCurrentText("")
         if config.get("epochs"):
             self.train_epochs_spin.setValue(max(1, int(config["epochs"])))
         elif config.get("max_iterations"):
@@ -978,16 +994,78 @@ class ColabStudioTabsMixin:
             self.train_imgsz_spin.setValue(max(64, int(config["imgsz"])))
         if config.get("output_dir"):
             self.train_output_edit.setText(str(config["output_dir"]))
+
+        extra_tokens: list[str] = []
+        if model_name == "fast_pose":
+            if config.get("backbone"):
+                extra_tokens.extend(["--backbone", str(config["backbone"])])
+            if config.get("variant"):
+                extra_tokens.extend(["--variant", str(config["variant"])])
+            if config.get("mode"):
+                extra_tokens.extend(["--mode", str(config["mode"])])
+            if config.get("input_size"):
+                in_sz = str(config["input_size"]).strip()
+                if in_sz and in_sz.lower() != "auto":
+                    if in_sz.isdigit():
+                        self.train_imgsz_spin.setValue(max(64, int(in_sz)))
+                    else:
+                        extra_tokens.extend(["--input-size", in_sz])
+            if config.get("pretrained"):
+                extra_tokens.append("--pretrained")
+            if config.get("export_onnx") is False:
+                extra_tokens.append("--no-onnx")
+            if config.get("lr"):
+                extra_tokens.extend(["--lr", str(config["lr"])])
+        elif model_name == "behavior_classifier":
+            if config.get("feature_backbone"):
+                extra_tokens.extend(
+                    ["--feature-backbone", str(config["feature_backbone"])]
+                )
+            if config.get("learning_rate"):
+                extra_tokens.extend(["--learning-rate", str(config["learning_rate"])])
+            if config.get("validation_split") is not None:
+                extra_tokens.extend(
+                    ["--validation-split", str(config["validation_split"])]
+                )
+            if config.get("unfreeze_dinov3"):
+                extra_tokens.append("--unfreeze-dinov3")
+        elif model_name == "polygon_classifier":
+            if config.get("model_type"):
+                extra_tokens.extend(["--model-type", str(config["model_type"])])
+            if config.get("test_csv"):
+                extra_tokens.extend(["--test-csv", str(config["test_csv"])])
+            if config.get("learning_rate"):
+                extra_tokens.extend(["--learning-rate", str(config["learning_rate"])])
+            if config.get("window_size"):
+                extra_tokens.extend(["--window-size", str(config["window_size"])])
+            if config.get("hidden_dim"):
+                extra_tokens.extend(["--hidden-dim", str(config["hidden_dim"])])
+            if config.get("num_residual_blocks"):
+                extra_tokens.extend(
+                    ["--num-residual-blocks", str(config["num_residual_blocks"])]
+                )
+            if config.get("kernel_size"):
+                extra_tokens.extend(["--kernel-size", str(config["kernel_size"])])
+            if config.get("dropout") is not None:
+                extra_tokens.extend(["--dropout", str(config["dropout"])])
+        self.train_extra_args_edit.setText(
+            shlex.join(extra_tokens) if extra_tokens else ""
+        )
         self.select_tab("train")
 
     def prefill_inference_config(self, config: dict[str, Any]) -> None:
         model_type = str(config.get("model_type") or "yolo").strip().lower()
         model_map = {
             "yolo": "yolo_labelme",
+            "fast_pose": "fast_pose",
+            "fastpose": "fast_pose",
             "dino_kpseg": "dino_kpseg",
             "detectron2": "maskrcnn_detectron2",
             "maskrcnn_detectron2": "maskrcnn_detectron2",
             "keypoint_rcnn": "keypoint_rcnn",
+            "tcn_behavior": "tcn_behavior",
+            "behavior_classifier": "behavior_classifier",
+            "polygon_classifier": "polygon_classifier",
         }
         model_name = model_map.get(model_type, "yolo_labelme")
         idx = self.predict_model_combo.findData(model_name)
@@ -1119,15 +1197,20 @@ class ColabStudioTabsMixin:
         self.monitor_open_output_btn.setEnabled(True)
         self.monitor_open_dashboard_btn.setEnabled(True)
 
-        # Replay full results.csv into live chart if available
-        for csv_cand in sorted(root.rglob("results.csv")):
-            pts = load_metrics_from_results_csv(csv_cand)
-            if pts:
-                self._monitor_parser.state.history = pts
-                self._monitor_parser.state.latest_metrics = pts[-1]
-                self._monitor_parser.state.current_step = pts[-1].step
-                self._monitor_parser.state.total_steps = pts[-1].total_steps
-                self._render_monitor_state()
+        # Replay full results.csv / training_log.csv / metrics.csv into live chart if available
+        replayed = False
+        for csv_name in ("results.csv", "training_log.csv", "metrics.csv"):
+            for csv_cand in sorted(root.rglob(csv_name)):
+                pts = load_metrics_from_results_csv(csv_cand)
+                if pts:
+                    self._monitor_parser.state.history = pts
+                    self._monitor_parser.state.latest_metrics = pts[-1]
+                    self._monitor_parser.state.current_step = pts[-1].step
+                    self._monitor_parser.state.total_steps = pts[-1].total_steps
+                    self._render_monitor_state()
+                    replayed = True
+                    break
+            if replayed:
                 break
 
         imgs = collect_monitor_plot_paths(root)

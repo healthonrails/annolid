@@ -772,27 +772,63 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
                 ),
             )
             return
-        extra_tokens = tuple(
-            shlex.split(self.train_extra_args_edit.text().strip())
-            if self.train_extra_args_edit.text().strip()
-            else ()
-        )
+        raw_extra = self.train_extra_args_edit.text().strip()
+        try:
+            extra_tokens = tuple(shlex.split(raw_extra)) if raw_extra else ()
+        except ValueError as exc:
+            QtWidgets.QMessageBox.warning(
+                self,
+                self.tr("Invalid Extra CLI Args"),
+                self.tr("Could not parse Extra CLI Args:\n%s") % exc,
+            )
+            return
         model_name = str(self.train_model_combo.currentData() or "yolo")
         epochs_val = int(self.train_epochs_spin.value())
+        has_extra_input_size = any(
+            tok == "--input-size" or tok.startswith("--input-size=")
+            for tok in extra_tokens
+        )
+        no_weights_models = {
+            "fast_pose",
+            "tcn_behavior",
+            "behavior_classifier",
+            "polygon_classifier",
+        }
         req = ColabTrainRequest(
             model=model_name,
             dataset_path=dataset_path,
-            weights=self.train_weights_combo.currentText().strip() or None,
+            weights=(
+                None
+                if model_name in no_weights_models
+                else (self.train_weights_combo.currentText().strip() or None)
+            ),
             epochs=epochs_val
             if model_name not in {"maskrcnn_detectron2", "keypoint_rcnn"}
             else None,
             max_iterations=epochs_val
             if model_name in {"maskrcnn_detectron2", "keypoint_rcnn"}
             else None,
-            batch=int(self.train_batch_spin.value()),
-            imgsz=int(self.train_imgsz_spin.value()),
-            preset=str(self.train_preset_combo.currentData() or "") or None,
-            plots=bool(self.train_plots_check.isChecked()),
+            batch=(
+                None
+                if model_name == "tcn_behavior"
+                else int(self.train_batch_spin.value())
+            ),
+            imgsz=(
+                int(self.train_imgsz_spin.value())
+                if (
+                    model_name == "yolo"
+                    or (model_name == "fast_pose" and not has_extra_input_size)
+                )
+                else None
+            ),
+            preset=(
+                (str(self.train_preset_combo.currentData() or "") or None)
+                if model_name == "yolo"
+                else None
+            ),
+            plots=bool(self.train_plots_check.isChecked())
+            if model_name == "yolo"
+            else False,
             extra_args=extra_tokens,
             accelerator=str(self.train_gpu_combo.currentData() or "T4"),
             high_mem=bool(self.train_high_mem_check.isChecked()),
@@ -870,11 +906,16 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
                 self.tr("Please select a video file, image file, or image folder."),
             )
             return
-        extra_tokens = tuple(
-            shlex.split(self.predict_extra_args_edit.text().strip())
-            if self.predict_extra_args_edit.text().strip()
-            else ()
-        )
+        raw_extra = self.predict_extra_args_edit.text().strip()
+        try:
+            extra_tokens = tuple(shlex.split(raw_extra)) if raw_extra else ()
+        except ValueError as exc:
+            QtWidgets.QMessageBox.warning(
+                self,
+                self.tr("Invalid Extra CLI Args"),
+                self.tr("Could not parse Extra CLI Args:\n%s") % exc,
+            )
+            return
         imgsz_val = int(self.predict_imgsz_spin.value())
         req = ColabPredictRequest(
             model=str(self.predict_model_combo.currentData() or "yolo_labelme"),
@@ -1053,9 +1094,9 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
     def _browse_train_dataset_file(self) -> None:
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self,
-            self.tr("Select Dataset Config or Archive"),
+            self.tr("Select Dataset Config, Pose File, or Archive"),
             "",
-            "Datasets (*.yaml *.yml *.zip);;All Files (*)",
+            "Datasets (*.yaml *.yml *.json *.slp *.h5 *.csv *.zip *.mp4 *.avi *.mov);;All Files (*)",
         )
         if path:
             self.train_dataset_edit.setText(path)

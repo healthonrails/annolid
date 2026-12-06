@@ -35,6 +35,7 @@ SUPPORTED_ACCELERATORS: tuple[str, ...] = (
 
 TRAIN_MODEL_CHOICES: tuple[str, ...] = (
     "yolo",
+    "fast_pose",
     "dino_kpseg",
     "maskrcnn_detectron2",
     "keypoint_rcnn",
@@ -46,6 +47,7 @@ TRAIN_MODEL_CHOICES: tuple[str, ...] = (
 PREDICT_MODEL_CHOICES: tuple[str, ...] = (
     "yolo_labelme",
     "yolo",
+    "fast_pose",
     "dino_kpseg",
     "maskrcnn_detectron2",
     "keypoint_rcnn",

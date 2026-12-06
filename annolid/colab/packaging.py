@@ -33,6 +33,7 @@ IMAGE_EXTENSIONS = {
 _MODEL_EXTRAS: dict[str, tuple[str, ...]] = {
     "yolo": ("yolo",),
     "yolo_labelme": ("yolo",),
+    "fast_pose": ("ml", "training"),
     "dino_kpseg": ("ml", "training"),
     "maskrcnn_detectron2": ("ml", "training"),
     "keypoint_rcnn": ("ml", "training"),
@@ -360,6 +361,9 @@ def _package_generic_yaml_spec(
             "test_ann",
             "images_dir",
             "annotations",
+            "train_csv",
+            "test_csv",
+            "pose_schema",
         ):
             val = raw_cfg.get(key)
             if not val or not isinstance(val, (str, Path)):
@@ -389,6 +393,104 @@ def _package_generic_yaml_spec(
                 zf.write(resolved, arc_file)
                 file_count += 1
                 portable_cfg[key] = arc_file
+
+        raw_sessions = raw_cfg.get("sessions")
+        if isinstance(raw_sessions, list):
+            portable_sessions: list[Any] = []
+            for s_idx, sess in enumerate(raw_sessions):
+                if not isinstance(sess, dict):
+                    portable_sessions.append(sess)
+                    continue
+                sess_copy = dict(sess)
+                for skey in ("features", "labels", "tracking_csv", "boris_csv"):
+                    sval = sess.get(skey)
+                    if not sval or not isinstance(sval, (str, Path)):
+                        continue
+                    scand = Path(str(sval)).expanduser()
+                    if scand.is_absolute():
+                        sresolved = scand.resolve()
+                    else:
+                        cand_b = (base_root / scand).resolve()
+                        cand_y = (yaml_dir / scand).resolve()
+                        sresolved = cand_b if cand_b.exists() else cand_y
+                    sresolved = _validate_allowed_read(sresolved, allowed_read_roots)
+                    if not sresolved.is_file():
+                        notes.append(
+                            f"Skipped missing session path sessions[{s_idx}].{skey}={sval}"
+                        )
+                        continue
+                    arc_file = f"data/sessions/s{s_idx}_{skey}_{sresolved.name}"
+                    zf.write(sresolved, arc_file)
+                    file_count += 1
+                    sess_copy[skey] = arc_file
+                portable_sessions.append(sess_copy)
+            portable_cfg["sessions"] = portable_sessions
+
+        for vid_key in ("train_video", "train_videos", "test_video", "test_videos"):
+            raw_pairs = raw_cfg.get(vid_key)
+            if not isinstance(raw_pairs, list):
+                continue
+            portable_pairs: list[Any] = []
+            for p_idx, pair in enumerate(raw_pairs):
+                is_dict_pair = isinstance(pair, dict)
+                if is_dict_pair:
+                    ann_key = next(
+                        (
+                            k
+                            for k in ("annotation_dir", "video_dir", "dir")
+                            if pair.get(k)
+                        ),
+                        None,
+                    )
+                    lbl_key = next(
+                        (k for k in ("label_csv", "labels", "csv") if pair.get(k)),
+                        None,
+                    )
+                    if not ann_key or not lbl_key:
+                        portable_pairs.append(pair)
+                        continue
+                    elems = [pair[ann_key], pair[lbl_key]]
+                elif isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    ann_key = lbl_key = None
+                    elems = [pair[0], pair[1]]
+                else:
+                    portable_pairs.append(pair)
+                    continue
+                new_pair: list[str] = []
+                for elem_idx, raw_elem in enumerate(elems):
+                    ecand = Path(str(raw_elem)).expanduser()
+                    if ecand.is_absolute():
+                        eres = ecand.resolve()
+                    else:
+                        cand_b = (base_root / ecand).resolve()
+                        cand_y = (yaml_dir / ecand).resolve()
+                        eres = cand_b if cand_b.exists() else cand_y
+                    eres = _validate_allowed_read(eres, allowed_read_roots)
+                    if not eres.exists():
+                        notes.append(
+                            f"Skipped missing path {vid_key}[{p_idx}][{elem_idx}]={raw_elem}"
+                        )
+                        new_pair.append(str(raw_elem))
+                        continue
+                    if eres.is_dir():
+                        arc_d = f"data/{vid_key}/p{p_idx}_{elem_idx}"
+                        file_count += _write_dir_to_zip(
+                            zf, eres, arc_d, allowed_read_roots=allowed_read_roots
+                        )
+                        new_pair.append(arc_d)
+                    else:
+                        arc_f = f"data/{vid_key}/p{p_idx}_{elem_idx}_{eres.name}"
+                        zf.write(eres, arc_f)
+                        file_count += 1
+                        new_pair.append(arc_f)
+                if is_dict_pair and ann_key and lbl_key:
+                    updated = dict(pair)
+                    updated[ann_key] = new_pair[0]
+                    updated[lbl_key] = new_pair[1]
+                    portable_pairs.append(updated)
+                else:
+                    portable_pairs.append(new_pair)
+            portable_cfg[vid_key] = portable_pairs
 
         zf.writestr(
             yaml_resolved.name,
@@ -435,12 +537,49 @@ def _validate_zip_members(zip_path: Path) -> list[str]:
     return names
 
 
+def _extract_local_flag_file(
+    extra_args: Sequence[str], flag_name: str
+) -> Optional[Path]:
+    tokens = [str(tok).strip() for tok in extra_args if str(tok).strip()]
+    prefix = f"{flag_name}="
+    for idx, tok in enumerate(tokens):
+        raw_val: Optional[str] = None
+        if tok == flag_name and idx + 1 < len(tokens):
+            raw_val = tokens[idx + 1]
+        elif tok.startswith(prefix):
+            raw_val = tok[len(prefix) :].strip()
+        if raw_val:
+            cand = Path(raw_val).expanduser()
+            if cand.is_file():
+                return cand.resolve()
+    return None
+
+
+def _strip_flag_from_args(extra_args: Sequence[str], flag_name: str) -> list[str]:
+    tokens = [str(tok).strip() for tok in extra_args if str(tok).strip()]
+    prefix = f"{flag_name}="
+    out: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == flag_name:
+            idx += 2
+            continue
+        if tok.startswith(prefix):
+            idx += 1
+            continue
+        out.append(tok)
+        idx += 1
+    return out
+
+
 def package_training_dataset(
     dataset_path: str | Path,
     *,
     model: str,
     staging_dir: Path,
     weights: Optional[str] = None,
+    extra_args: Sequence[str] = (),
     allowed_read_roots: Optional[Sequence[Path]] = None,
 ) -> StagedInputBundle:
     """Package a local dataset (and optional local weights) into a portable Colab zip."""
@@ -505,33 +644,122 @@ def package_training_dataset(
                     zf, src, "dataset", allowed_read_roots=allowed_read_roots
                 )
             entry = "dataset"
-            if (src / "data.yaml").is_file():
-                entry = "dataset/data.yaml"
-            elif (src / "labelme_spec.yaml").is_file():
-                entry = "dataset/labelme_spec.yaml"
-            elif (src / "coco_spec.yaml").is_file():
-                entry = "dataset/coco_spec.yaml"
+            dir_only_models = {
+                "behavior_classifier",
+                "maskrcnn_detectron2",
+                "keypoint_rcnn",
+            }
+            if model_key in dir_only_models:
+                entry = "dataset"
+            elif model_key == "fast_pose":
+                has_pose_dir_signals = (
+                    (src / "train" / "annotations.json").is_file()
+                    or (src / "labeled-data").is_dir()
+                    or any(src.glob("*.json"))
+                    or any(src.glob("*_annotations.ndjson"))
+                )
+                if not has_pose_dir_signals and (src / "labelme_spec.yaml").is_file():
+                    entry = "dataset/labelme_spec.yaml"
+            else:
+                if (src / "data.yaml").is_file():
+                    entry = "dataset/data.yaml"
+                elif (src / "labelme_spec.yaml").is_file():
+                    entry = "dataset/labelme_spec.yaml"
+                elif (src / "coco_spec.yaml").is_file():
+                    entry = "dataset/coco_spec.yaml"
             bundle = StagedInputBundle(
                 archive_path=archive_path,
                 dataset_entry=entry,
                 file_count=count,
                 archive_bytes=int(archive_path.stat().st_size),
             )
+    elif src.is_file() and src.suffix.lower() in {
+        ".json",
+        ".slp",
+        ".h5",
+        ".csv",
+        ".mp4",
+        ".avi",
+        ".mov",
+        ".mkv",
+        ".webm",
+        ".m4v",
+    }:
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            if src.suffix.lower() == ".json" or (
+                model_key == "fast_pose"
+                and src.suffix.lower() in {".csv", ".h5"}
+                and src.name.startswith("CollectedData_")
+            ):
+                # Bundle sibling images + annotations so COCO JSON / DLC CollectedData references resolve remotely.
+                parent_dir = _validate_allowed_read(src.parent, allowed_read_roots)
+                count = _write_dir_to_zip(
+                    zf, parent_dir, "dataset", allowed_read_roots=allowed_read_roots
+                )
+                entry = f"dataset/{src.name}"
+            else:
+                entry = f"dataset/{src.name}"
+                zf.write(src, entry)
+                count = 1
+                if src.suffix.lower() in {
+                    ".mp4",
+                    ".avi",
+                    ".mov",
+                    ".mkv",
+                    ".webm",
+                    ".m4v",
+                }:
+                    sib_ndjson = src.parent / f"{src.stem}_annotations.ndjson"
+                    if sib_ndjson.is_file():
+                        _validate_allowed_read(sib_ndjson, allowed_read_roots)
+                        zf.write(sib_ndjson, f"dataset/{sib_ndjson.name}")
+                        count += 1
+                    sib_dir = src.with_suffix("")
+                    if sib_dir.is_dir():
+                        count += _write_dir_to_zip(
+                            zf,
+                            sib_dir,
+                            f"dataset/{sib_dir.name}",
+                            allowed_read_roots=allowed_read_roots,
+                        )
+        bundle = StagedInputBundle(
+            archive_path=archive_path,
+            dataset_entry=entry,
+            file_count=count,
+            archive_bytes=int(archive_path.stat().st_size),
+        )
     else:
         raise ValueError(
             f"Unsupported dataset input {src}. Provide a YOLO data.yaml, "
-            "LabelMe/COCO spec.yaml, dataset folder, or .zip archive."
+            "LabelMe/COCO/TCN spec.yaml, pose file (.slp/.h5/.csv/.json), dataset folder, or .zip archive."
         )
+
+    extra_dataset_entry: Optional[str] = bundle.extra_dataset_entry
+    extra_added = 0
+    if model_key == "polygon_classifier":
+        local_test_csv = _extract_local_flag_file(extra_args, "--test-csv")
+        if local_test_csv is not None:
+            local_test_csv = _validate_allowed_read(local_test_csv, allowed_read_roots)
+            extra_dataset_entry = f"dataset/test_{local_test_csv.name}"
+            with zipfile.ZipFile(
+                archive_path, "a", compression=zipfile.ZIP_DEFLATED
+            ) as zf:
+                zf.write(local_test_csv, extra_dataset_entry)
+            extra_added += 1
 
     if local_weights is not None:
         weights_entry = f"weights/{local_weights.name}"
         with zipfile.ZipFile(archive_path, "a", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.write(local_weights, weights_entry)
+        extra_added += 1
+
+    if extra_added > 0:
         return StagedInputBundle(
             archive_path=bundle.archive_path,
             dataset_entry=bundle.dataset_entry,
             weights_entry=weights_entry,
-            file_count=bundle.file_count + 1,
+            extra_dataset_entry=extra_dataset_entry,
+            file_count=bundle.file_count + extra_added,
             archive_bytes=int(archive_path.stat().st_size),
             notes=bundle.notes,
         )
@@ -705,6 +933,7 @@ def build_remote_train_command(
     remote_output_root: str,
     dataset_entry: str,
     weights_entry: Optional[str] = None,
+    extra_dataset_entry: Optional[str] = None,
 ) -> list[str]:
     """Construct the exact remote `annolid-run train <model> ...` command."""
     model = str(request.model or "yolo").strip()
@@ -739,6 +968,19 @@ def build_remote_train_command(
             cmd.append("--plots")
         if request.resume:
             cmd.append("--resume")
+    elif model == "fast_pose":
+        cmd.extend(["--data", remote_data, "--output", remote_output_root])
+        if request.epochs is not None:
+            cmd.extend(["--epochs", str(int(request.epochs))])
+        if request.batch is not None:
+            cmd.extend(["--batch", str(int(request.batch))])
+        has_extra_input_size = any(
+            str(tok).strip() == "--input-size"
+            or str(tok).strip().startswith("--input-size=")
+            for tok in request.extra_args
+        )
+        if request.imgsz is not None and not has_extra_input_size:
+            cmd.extend(["--input-size", str(int(request.imgsz))])
     elif model == "dino_kpseg":
         cmd.extend(["--data", remote_data, "--output", remote_output_root])
         if request.data_format:
@@ -759,6 +1001,42 @@ def build_remote_train_command(
             cmd.extend(["--max-iterations", str(int(request.epochs))])
         if request.batch is not None:
             cmd.extend(["--batch-size", str(int(request.batch))])
+    elif model == "tcn_behavior":
+        cmd.extend(["--config", remote_data, "--output-dir", remote_output_root])
+        if request.epochs is not None:
+            cmd.extend(["--epochs", str(int(request.epochs))])
+    elif model == "behavior_classifier":
+        cmd.extend(
+            [
+                "--video-folder",
+                remote_data,
+                "--checkpoint-dir",
+                remote_output_root,
+                "--tensorboard-log-dir",
+                f"{remote_output_root}/tensorboard",
+            ]
+        )
+        if request.epochs is not None:
+            cmd.extend(["--epochs", str(int(request.epochs))])
+        if request.batch is not None:
+            cmd.extend(["--batch-size", str(int(request.batch))])
+    elif model == "polygon_classifier":
+        if remote_data.lower().endswith((".yaml", ".yml")):
+            cmd.extend(["--run-config", remote_data])
+        else:
+            cmd.extend(["--train-csv", remote_data])
+            if extra_dataset_entry:
+                cmd.extend(
+                    [
+                        "--test-csv",
+                        f"{remote_input_root.rstrip('/')}/{extra_dataset_entry.lstrip('/')}",
+                    ]
+                )
+        cmd.extend(["--output-dir", remote_output_root, "--no-run-subdir"])
+        if request.epochs is not None:
+            cmd.extend(["--num-epochs", str(int(request.epochs))])
+        if request.batch is not None:
+            cmd.extend(["--batch-size", str(int(request.batch))])
     else:
         cmd.extend(["--data", remote_data, "--output", remote_output_root])
         if remote_weights:
@@ -768,7 +1046,12 @@ def build_remote_train_command(
         if request.batch is not None:
             cmd.extend(["--batch", str(int(request.batch))])
 
-    for extra in request.extra_args:
+    extra_tokens = (
+        _strip_flag_from_args(request.extra_args, "--test-csv")
+        if (model == "polygon_classifier" and extra_dataset_entry)
+        else list(request.extra_args)
+    )
+    for extra in extra_tokens:
         token = str(extra).strip()
         if token:
             cmd.append(token)
@@ -846,6 +1129,23 @@ def build_remote_predict_command(
             cmd.append("--track")
         if request.classes:
             cmd.extend(["--classes", str(request.classes)])
+    elif model == "fast_pose":
+        cmd.extend(
+            [
+                "--input",
+                remote_source,
+                "--out",
+                f"{remote_output_root}/predictions",
+            ]
+        )
+        if remote_weights:
+            cmd.extend(["--weights", remote_weights])
+        if request.conf is not None:
+            cmd.extend(["--score-threshold", str(float(request.conf))])
+        if request.batch is not None:
+            cmd.extend(["--batch", str(int(request.batch))])
+        if not request.no_tracking:
+            cmd.append("--temporal-smooth")
     elif model == "dino_kpseg":
         cmd.extend(
             [
@@ -859,6 +1159,34 @@ def build_remote_predict_command(
             cmd.extend(["--weights", remote_weights])
         if request.conf is not None:
             cmd.extend(["--threshold", str(float(request.conf))])
+    elif model == "tcn_behavior":
+        cmd.extend(
+            [
+                "--config",
+                remote_source,
+                "--output-csv",
+                f"{remote_output_root}/tcn_behavior_predictions.csv",
+            ]
+        )
+        if remote_weights:
+            cmd.extend(["--checkpoint-path", remote_weights])
+    elif model == "polygon_classifier":
+        cmd.extend(
+            [
+                "--input",
+                remote_source,
+                "--output-csv",
+                f"{remote_output_root}/polygon_classifier_predictions.csv",
+            ]
+        )
+        if remote_weights:
+            cmd.extend(["--checkpoint-path", remote_weights])
+    elif model == "behavior_classifier":
+        cmd.extend(["--video-folder", remote_source])
+        if remote_weights:
+            cmd.extend(["--checkpoint-path", remote_weights])
+        if request.batch is not None:
+            cmd.extend(["--batch-size", str(int(request.batch))])
     elif model == "keypoint_rcnn":
         cmd.extend(
             [

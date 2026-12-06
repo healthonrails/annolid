@@ -43,8 +43,8 @@ COLAB_NOTEBOOK_TEMPLATES: tuple[ColabNotebookTemplate, ...] = (
         key="unified_train_inference",
         title="Annolid Train & Inference (Unified CLI)",
         description=(
-            "Modern Annolid notebook supporting YOLO, DINO KPSEG, Mask R-CNN, "
-            "and Keypoint R-CNN training & inference via `annolid-run` + Google Drive."
+            "Modern Annolid notebook supporting YOLO, Annolid FastPose, DINO KPSEG, "
+            "Mask R-CNN, Keypoint R-CNN, and behavior classifiers via `annolid-run` + Google Drive."
         ),
         repo_path="docs/tutorials/Annolid_Colab_Train_and_Inference.ipynb",
         category="unified",

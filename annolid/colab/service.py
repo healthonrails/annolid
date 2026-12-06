@@ -518,6 +518,7 @@ class ColabWorkflowService:
                 model=request.model,
                 staging_dir=staging_dir,
                 weights=request.weights,
+                extra_args=request.extra_args,
                 allowed_read_roots=self._allowed_read_roots,
             )
             remote_cmd = build_remote_train_command(
@@ -526,6 +527,7 @@ class ColabWorkflowService:
                 remote_output_root=remote_output_root,
                 dataset_entry=bundle.dataset_entry,
                 weights_entry=bundle.weights_entry,
+                extra_dataset_entry=bundle.extra_dataset_entry,
             )
             drive_job_rel = f"{request.drive_folder.strip('/')}/{job_id}"
             nb_payload = generate_train_notebook(
