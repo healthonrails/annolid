@@ -504,12 +504,18 @@ def test_dataset_wizard_export_worker_signal_ndjson_and_open_url(
 
     class _FakeLabelme2YOLO:
         def __init__(self, json_dir, **kwargs):
+            self._output_dir = (
+                Path(kwargs["output_dir"])
+                if kwargs.get("output_dir") is not None
+                else Path(json_dir) / "YOLO_dataset"
+            )
             converted_calls.append({"json_dir": json_dir, **kwargs})
 
         def convert(self, **_kwargs):
-            yolo_ds = Path(src_dir) / "YOLO_dataset"
-            yolo_ds.mkdir(exist_ok=True)
-            (yolo_ds / "data.yaml").write_text("path: /old\nnames:\n  0: mouse\n")
+            self._output_dir.mkdir(parents=True, exist_ok=True)
+            (self._output_dir / "data.yaml").write_text(
+                f"path: {self._output_dir}\nnames:\n  0: mouse\n"
+            )
 
     import annolid.annotation.labelme2yolo as l2y_mod
 
@@ -528,7 +534,12 @@ def test_dataset_wizard_export_worker_signal_ndjson_and_open_url(
     )
     worker._export_yolo(src_dir, out_dir, worker.config)
     assert len(converted_calls) == 1
+    assert (
+        Path(converted_calls[0]["output_dir"]).resolve()
+        == (out_dir / "YOLO_dataset").resolve()
+    )
     assert (out_dir / "YOLO_dataset" / "data.yaml").exists()
+    assert not (src_dir / "YOLO_dataset").exists()
 
     # _open_output_folder uses QDesktopServices.openUrl rather than subprocess.run.
     opened_urls: list[QtCore.QUrl] = []
