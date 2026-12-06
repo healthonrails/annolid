@@ -13,6 +13,7 @@ __all__ = [
     "_cmd_behavior_irr",
     "_cmd_behavior_qc",
     "_cmd_behavior_search",
+    "_cmd_benchmark_body_parts",
     "_cmd_benchmark_pose",
     "_cmd_blind",
     "_cmd_body_part_ethogram",
@@ -752,6 +753,35 @@ def _cmd_train_mouse_part_net(args: argparse.Namespace) -> int:
             export_onnx=getattr(args, "export_onnx", None),
             json_stdout=bool(getattr(args, "json", False)),
             out_json=getattr(args, "out_json", None),
+        )
+    )
+
+
+def _cmd_benchmark_body_parts(args: argparse.Namespace) -> int:
+    from annolid.services.mouse_body_part_registration import (
+        run_benchmark_body_parts_cli,
+    )
+
+    raw_budgets = getattr(args, "budgets", None)
+    parsed_budgets: Optional[tuple[int, ...]] = None
+    if raw_budgets:
+        parsed_budgets = tuple(
+            int(tok.strip()) for tok in str(raw_budgets).split(",") if tok.strip()
+        )
+    return int(
+        run_benchmark_body_parts_cli(
+            threejs_dir=getattr(args, "threejs_dir", None),
+            train_dataset_dir=getattr(args, "train_dataset_dir", None),
+            output_dir=str(
+                getattr(args, "output_dir", "output/mouse_3d_body_part_paper_benchmark")
+                or "output/mouse_3d_body_part_paper_benchmark"
+            ),
+            device=str(getattr(args, "device", "cpu") or "cpu"),
+            seed=int(getattr(args, "seed", 42)),
+            quick=bool(getattr(args, "quick", False)),
+            budgets=parsed_budgets,
+            no_figures=bool(getattr(args, "no_figures", False)),
+            json_stdout=bool(getattr(args, "json", False)),
         )
     )
 

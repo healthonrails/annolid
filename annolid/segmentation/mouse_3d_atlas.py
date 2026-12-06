@@ -103,6 +103,9 @@ class Mouse3DPose:
     )
     azimuth_deg: float = 0.0  # Optional oblique turntable azimuth around dorsal +Y
     roll_deg: float = 0.0  # Optional mouse body roll around anterior +Z
+    body_pitch_deg: float = (
+        0.0  # Upright rearing pitch in degrees (0=horizontal, +55=bipedal rearing)
+    )
     spine_bend: float = (
         0.0  # Lateral spine curvature in radians (+ bends left, - bends right)
     )
@@ -259,19 +262,20 @@ class Mouse3DAtlas:
 
     # Normalized body proportions derived from two_mice_model.js PROP ratios.
     BASE_TORSO_LENGTH: float = 1.00
-    BASE_TORSO_HALF_W: float = 0.245
-    BASE_TORSO_HALF_H: float = 0.235
-    BASE_NECK_LENGTH: float = 0.16
-    BASE_HEAD_LENGTH: float = 0.42
-    BASE_TAIL_LENGTH: float = 1.12
+    BASE_TORSO_HALF_W: float = 0.250
+    BASE_TORSO_HALF_H: float = 0.238
+    BASE_NECK_LENGTH: float = 0.14
+    BASE_HEAD_LENGTH: float = 0.44
+    BASE_TAIL_LENGTH: float = 0.96
 
     def build_primitives(
         self,
         pose: Mouse3DPose,
     ) -> Tuple[List[_EllipsoidPrimitive], Dict[str, np.ndarray]]:
         """Generate articulated 3D anatomical ellipsoid primitives and 3D landmarks."""
-        elong = float(np.clip(pose.body_elongation, 0.55, 1.55))
+        elong = float(np.clip(pose.body_elongation, 0.45, 1.55))
         width_s = float(np.clip(pose.body_width_scale, 0.65, 1.55))
+        body_pitch_rad = math.radians(float(np.clip(pose.body_pitch_deg, -20.0, 75.0)))
         spine_bend = float(np.clip(pose.spine_bend, -1.75, 1.75))
         spine_arch = float(np.clip(pose.spine_arch, -0.50, 1.15))
         head_yaw = float(np.clip(pose.head_yaw, -1.35, 1.35))
@@ -296,8 +300,12 @@ class Mouse3DAtlas:
         cur_p = np.zeros(3, dtype=np.float64)
         for idx, s in enumerate(s_vals):
             yaw_s = spine_bend * (s - 0.5)
-            # Dorsal kyphotic arch: rises over lumbar hump and pitches up when rearing.
-            pitch_s = spine_arch * (s - 0.35) + 0.12 * math.sin(math.pi * (s - 0.5))
+            # Dorsal kyphotic arch + upright bipedal rearing pitch around pelvic base.
+            pitch_s = (
+                body_pitch_rad * (0.25 + 0.75 * s)
+                + spine_arch * (s - 0.35)
+                + 0.12 * math.sin(math.pi * (s - 0.5))
+            )
             frame = _rot_y(yaw_s) @ _rot_x(-pitch_s)
             spine_frames.append(frame)
             if idx == 0:
@@ -397,12 +405,12 @@ class Mouse3DAtlas:
         head_len = self.BASE_HEAD_LENGTH
         head_segs = (
             # (z_frac along head, y_off, rx, ry, rz, fine_id, prio)
-            (0.14, 0.020, 0.172, 0.142, 0.125, 1, 0.03),  # occiput / posterior cranium
-            (0.36, 0.025, 0.165, 0.138, 0.120, 1, 0.04),  # mid cranium / cheeks
-            (0.58, 0.005, 0.135, 0.112, 0.105, 1, 0.05),  # orbital / anterior skull
-            (0.76, -0.016, 0.100, 0.084, 0.085, 2, 0.07),  # proximal muzzle / snout
-            (0.92, -0.026, 0.068, 0.058, 0.064, 2, 0.08),  # distal snout / whisker pad
-            (1.03, -0.030, 0.042, 0.038, 0.042, 2, 0.09),  # rhinarium tip
+            (0.12, 0.022, 0.182, 0.148, 0.132, 1, 0.03),  # occiput / posterior cranium
+            (0.36, 0.026, 0.175, 0.142, 0.126, 1, 0.04),  # mid cranium / cheeks
+            (0.60, 0.008, 0.142, 0.118, 0.110, 1, 0.05),  # orbital / anterior skull
+            (0.78, -0.012, 0.104, 0.086, 0.082, 1, 0.06),  # nasal bridge (head)
+            (0.93, -0.024, 0.060, 0.052, 0.052, 2, 0.08),  # anterior muzzle / snout
+            (1.03, -0.028, 0.036, 0.032, 0.036, 2, 0.09),  # rhinarium tip
         )
         for zf, yo, rx_h, ry_h, rz_h, fid, prio in head_segs:
             c_h = head_root + head_frame[:, 2] * (zf * head_len) + head_frame[:, 1] * yo
@@ -427,21 +435,21 @@ class Mouse3DAtlas:
             (-1.0, 4, "right_ear"),
         ):
             ear_local_offset = np.array(
-                [side_sign * 0.145 * (0.85 + 0.15 * width_s), 0.118, 0.10 * head_len],
+                [side_sign * 0.158 * (0.85 + 0.15 * width_s), 0.118, 0.18 * head_len],
                 dtype=np.float64,
             )
             ear_center = head_root + head_frame @ ear_local_offset
             ear_rot = (
                 head_frame
-                @ _rot_y(side_sign * 0.52)
-                @ _rot_z(side_sign * -0.45)
+                @ _rot_y(side_sign * 0.50)
+                @ _rot_z(side_sign * -0.42)
                 @ _rot_x(-0.18)
             )
             primitives.append(
                 _EllipsoidPrimitive(
                     center=ear_center,
                     axes=ear_rot,
-                    radii=np.array([0.076, 0.090, 0.026], dtype=np.float64),
+                    radii=np.array([0.066, 0.082, 0.024], dtype=np.float64),
                     fine_id=ear_fid,
                     priority=0.14,
                 )
@@ -534,8 +542,8 @@ class Mouse3DAtlas:
                 step_vec = -tf[:, 2] * dt
                 next_tp = cur_tp + step_vec
                 seg_center = 0.5 * (cur_tp + next_tp)
-                # Natural murine tail taper: muscular root (0.056) -> fine tip (0.018)
-                rad_t = 0.056 * ((1.0 - frac) ** 0.72) + 0.017
+                # Natural murine tail taper: slender muscular root (0.038) -> fine tip (0.011)
+                rad_t = 0.038 * ((1.0 - frac) ** 0.72) + 0.011
                 primitives.append(
                     _EllipsoidPrimitive(
                         center=seg_center,
@@ -613,8 +621,17 @@ class Mouse3DAtlas:
         # Optional turntable azimuth around mouse dorsal +Y axis
         if abs(az) > 1e-6:
             r_base = r_base @ _rot_y(az)
+
+        # In oblique/side views (|el| < 70 deg), gravity keeps dorsal +Y pointing upward
+        # in the image: turning a mouse from facing right (+x) to facing left (-x) is a
+        # 180-deg turntable azimuth around vertical +Y, NOT an upside-down 2D camera roll.
+        in_plane_yaw = yaw
+        if abs(float(elevation_deg)) < 70.0 and math.cos(yaw) < 0.0:
+            r_base = r_base @ _rot_y(math.pi)
+            in_plane_yaw = ((yaw - math.pi + math.pi) % (2.0 * math.pi)) - math.pi
+
         # In-plane 2D image rotation so mouse heading aligns to yaw_deg
-        cy, sy = math.cos(yaw), math.sin(yaw)
+        cy, sy = math.cos(in_plane_yaw), math.sin(in_plane_yaw)
         r_2d = np.array(
             [
                 [cy, -sy, 0.0],
@@ -793,11 +810,11 @@ class Mouse3DAtlas:
         if view == "auto":
             # Weighted toward top-down / oblique lab assays while covering side & bottom.
             choice = float(rng.random())
-            if choice < 0.62:
+            if choice < 0.54:
                 elev = float(rng.uniform(72.0, 90.0))
             elif choice < 0.84:
-                elev = float(rng.uniform(28.0, 68.0))
-            elif choice < 0.94:
+                elev = float(rng.uniform(24.0, 68.0))
+            elif choice < 0.92:
                 elev = float(rng.uniform(-12.0, 18.0))
             else:
                 elev = float(rng.uniform(-90.0, -70.0))
@@ -805,18 +822,20 @@ class Mouse3DAtlas:
             base_el = CAMERA_VIEW_ELEVATION_DEG.get(view, 90.0)
             elev = float(np.clip(base_el + rng.uniform(-14.0, 14.0), -90.0, 90.0))
 
-        is_rearing_or_huddled = bool(rng.random() < 0.16)
+        is_rearing_or_huddled = bool(rng.random() < 0.26)
         if is_rearing_or_huddled:
-            has_tail = bool(rng.random() < 0.35)
-            body_elong = float(rng.uniform(0.50, 0.76))
-            body_width = float(rng.uniform(1.02, 1.32))
-            spine_arch = float(rng.uniform(0.32, 0.85))
-            head_pitch = float(rng.uniform(0.10, 0.68))
+            has_tail = bool(rng.random() < 0.18)
+            body_elong = float(rng.uniform(0.48, 0.88))
+            body_width = float(rng.uniform(0.96, 1.32))
+            body_pitch = float(rng.uniform(20.0, 72.0))
+            spine_arch = float(rng.uniform(0.18, 0.78))
+            head_pitch = float(rng.uniform(-0.15, 0.62))
             tail_len = float(rng.uniform(0.15, 0.55)) if has_tail else 0.0
         else:
             has_tail = bool(rng.random() < float(include_tail_prob))
             body_elong = float(rng.uniform(0.72, 1.28))
             body_width = float(rng.uniform(0.80, 1.24))
+            body_pitch = float(rng.uniform(-5.0, 14.0))
             spine_arch = float(rng.uniform(-0.20, 0.65))
             head_pitch = float(rng.uniform(-0.45, 0.55))
             tail_len = float(rng.uniform(0.25, 1.15)) if has_tail else 0.0
@@ -826,6 +845,7 @@ class Mouse3DAtlas:
             elevation_deg=elev,
             azimuth_deg=float(rng.uniform(-22.0, 22.0)) if abs(elev) < 75.0 else 0.0,
             roll_deg=float(rng.uniform(-12.0, 12.0)),
+            body_pitch_deg=body_pitch,
             spine_bend=float(rng.uniform(-1.35, 1.35)),
             spine_arch=spine_arch,
             head_yaw=float(rng.uniform(-0.85, 0.85)),

@@ -79,6 +79,7 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "segment-body-parts",
             "register-mouse-parts",
             "train-mouse-part-net",
+            "benchmark-body-parts",
             "body-part-ethogram",
             "pose-qc",
             "filter-pose",

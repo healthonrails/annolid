@@ -35,6 +35,7 @@ from annolid.segmentation.body_parts_geometry import (
     _InstanceCrop,
     _prepare_instance_crop,
     _scale_keypoints_to_work,
+    bridge_disconnected_mask_islands,
 )
 from annolid.segmentation.body_parts_pose import BodyFramePose, estimate_body_frame_pose
 from annolid.segmentation.mouse_3d_atlas import (
@@ -71,6 +72,10 @@ class ANTsRegistrationConfig:
     polarity_override: str = "auto"  # auto | keep | flip
     refine_stage1: bool = True
     enable_syn: bool = True
+    bridge_occluded_islands: bool = True
+    enable_rgb_syn: bool = True
+    rgb_syn_weight: float = 0.22
+    refine_anatomy_topology: bool = True
     temporal_heading_weight: float = 0.16
     keypoint_prior_weight: float = 0.35
     velocity_heading_weight: float = 0.24
@@ -243,6 +248,76 @@ def _crop_to_square(
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=border_value,
     )
+
+
+def _crop_mask_to_square_area_preserving(
+    mask: np.ndarray,
+    mapping: _SquareCanvasMapping,
+    *,
+    threshold: float = 0.15,
+) -> np.ndarray:
+    """Downsample binary mask with zero body-edge bloat while preserving thin appendages (tails)."""
+    mask_b = np.asarray(mask, dtype=bool)
+    src = mask_b.astype(np.float32)
+    scale = float(mapping.src_span) / float(max(1, int(mapping.square_size) - 1))
+    # Zero-bloat body silhouette at exact 0.50 iso-contour
+    body_sq = (
+        _crop_to_square(src, mapping, interpolation=cv2.INTER_LINEAR, border_value=0.0)
+        >= 0.50
+    )
+    if scale <= 2.05 or not np.any(mask_b):
+        return body_sq
+    # Preserve narrow sub-resolution appendages (e.g. 2-3px tails) without bloating thick torso edges
+    dt = cv2.distanceTransform(mask_b.astype(np.uint8), cv2.DIST_L2, 5)
+    thin_only = mask_b & (dt <= max(2.2, 1.10 * scale))
+    if not np.any(thin_only):
+        return body_sq
+    # Exclude thin rim directly hugging thick trunk core so body perimeter never dilates
+    thick_core = mask_b & (dt > max(2.5, 1.35 * scale))
+    if np.any(thick_core):
+        dil_r = max(2, int(math.ceil(1.35 * scale)))
+        k_d = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (2 * dil_r + 1, 2 * dil_r + 1)
+        )
+        near_thick = cv2.dilate(thick_core.astype(np.uint8), k_d) > 0
+        thin_only = thin_only & (~near_thick)
+    if not np.any(thin_only):
+        return body_sq
+    sigma = max(0.55, 0.42 * scale)
+    thin_blur = cv2.GaussianBlur(
+        thin_only.astype(np.float32), (0, 0), sigmaX=sigma, sigmaY=sigma
+    )
+    thin_sq = _crop_to_square(
+        thin_blur, mapping, interpolation=cv2.INTER_LINEAR, border_value=0.0
+    ) > float(threshold)
+    return body_sq | thin_sq
+
+
+def _fill_uncovered_work_probs(
+    work_probs: np.ndarray,
+    work_mask: np.ndarray,
+) -> np.ndarray:
+    """Clamp to ``work_mask`` and Voronoi-fill zero-sum foreground pixels (zero silent class-0 argmax)."""
+    m = np.asarray(work_mask, dtype=bool)
+    out = np.asarray(work_probs, dtype=np.float32).copy()
+    out[:, ~m] = 0.0
+    if out.shape[0] == 0 or not np.any(m):
+        return out
+    w_sum = np.sum(out, axis=0)
+    valid = m & (w_sum > 1e-5)
+    missing = m & (~valid)
+    if np.any(missing) and np.any(valid):
+        inv = (~valid).astype(np.uint8)
+        _d, labels = cv2.distanceTransformWithLabels(
+            inv, cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL
+        )
+        vy, vx = np.nonzero(valid)
+        if vy.size > 0:
+            idx_m = np.clip(labels[missing] - 1, 0, vy.size - 1)
+            out[:, missing] = out[:, vy[idx_m], vx[idx_m]]
+            w_sum = np.sum(out, axis=0)
+    denom = w_sum[None, :, :]
+    return np.where(denom > 1e-6, out / np.maximum(denom, 1e-6), 0.0).astype(np.float32)
 
 
 def _square_to_crop(
@@ -549,68 +624,7 @@ def _estimate_tail_and_polarity_cues(
     S = mask_bool.shape[0]
     fg_u = pose_frame.u_map[mask_bool]
 
-    # Measure thin-appendage (tail) presence directly in 2D spatial coordinates so
-    # curled C/U-shaped mice never confuse geodesic u_map with linear PCA orientation.
-    has_thin_tail = False
-    tail_to_core_vec: Optional[Tuple[float, float]] = None
-    if fg_u.size >= 24:
-        dt_px = cv2.distanceTransform(
-            mask_bool.astype(np.uint8), cv2.DIST_L2, 5
-        ).astype(np.float32)
-        max_dt_px = float(dt_px[mask_bool].max()) if np.any(mask_bool) else 0.0
-        thin_mask = mask_bool & (pose_frame.thickness_map < 0.26)
-        core_mask = mask_bool & (pose_frame.thickness_map >= 0.45)
-        # Scale core dilation by actual trunk half-width (0.62 * max_dt_px) so the outer
-        # rim of a fat/huddled/rearing trunk never forms a false donut ring in protruding_thin.
-        if np.any(core_mask):
-            dil_r = max(2, int(math.ceil(0.64 * max_dt_px)) + 1)
-            k_core = cv2.getStructuringElement(
-                cv2.MORPH_ELLIPSE, (2 * dil_r + 1, 2 * dil_r + 1)
-            )
-            near_core = cv2.dilate(core_mask.astype(np.uint8), k_core) > 0
-            protruding_thin = thin_mask & (~near_core)
-        else:
-            protruding_thin = thin_mask
-
-        n_prot = int(np.count_nonzero(protruding_thin))
-        n_fg = int(np.count_nonzero(mask_bool))
-        if n_prot >= max(6, int(0.020 * n_fg)) and np.any(core_mask):
-            # Take largest protruding thin component and verify it is tail-like (elongated,
-            # not a stubby snout or perimeter rim).
-            n_cc, cc_lbl, cc_stats, _ = cv2.connectedComponentsWithStats(
-                protruding_thin.astype(np.uint8), connectivity=8
-            )
-            if n_cc > 1:
-                best_cc = 1 + int(np.argmax(cc_stats[1:, cv2.CC_STAT_AREA]))
-                cc_area = int(cc_stats[best_cc, cv2.CC_STAT_AREA])
-                if cc_area >= max(5, int(0.018 * n_fg)):
-                    ty_s, tx_s = np.nonzero(cc_lbl == best_cc)
-                    pts_c = np.stack([tx_s, ty_s], axis=1).astype(np.float32)
-                    cc_elong = 1.0
-                    if pts_c.shape[0] >= 4:
-                        cov_c = np.cov(pts_c.T)
-                        evals_c = np.sort(np.maximum(np.linalg.eigvalsh(cov_c), 1e-4))
-                        cc_elong = float(math.sqrt(evals_c[1] / evals_c[0]))
-                    if cc_elong >= 2.0:
-                        has_thin_tail = True
-                        cy_s, cx_s = np.nonzero(core_mask)
-                        vx = float(cx_s.mean() - tx_s.mean())
-                        vy = float(cy_s.mean() - ty_s.mean())
-                        nrm = math.hypot(vx, vy)
-                        if nrm > 2.0:
-                            tail_to_core_vec = (vx / nrm, vy / nrm)
-
-    # Estimate whether body is curved (C/U shape) and which way it bends laterally.
-    bend_hint = 0.0
-    if fg_u.size >= 24:
-        fg_v = pose_frame.v_map[mask_bool]
-        ends = np.abs(fg_u) >= float(np.percentile(np.abs(fg_u), 70))
-        mid = np.abs(fg_u) <= float(np.percentile(np.abs(fg_u), 35))
-        if np.any(ends) and np.any(mid):
-            bend_v = float(fg_v[ends].mean() - fg_v[mid].mean())
-            bend_hint = float(np.clip(-bend_v * 1.6, -1.2, 1.2))
-
-    # Mask solidity & foreshortened/rearing/huddled detector
+    # Precompute mask solidity early so compact huddled/rearing rims do not fire spurious tails
     ys, xs = np.nonzero(mask_bool)
     area_px = float(xs.size)
     area_frac = area_px / float(max(1, S * S))
@@ -628,6 +642,74 @@ def _estimate_tail_and_polarity_cues(
             hull_area = float(cv2.contourArea(hull))
             if hull_area > 1.0:
                 solidity = float(np.clip(area_px / hull_area, 0.0, 1.0))
+
+    # Measure thin-appendage (tail) presence directly in 2D spatial coordinates so
+    # curled C/U-shaped mice never confuse geodesic u_map with linear PCA orientation.
+    has_thin_tail = False
+    tail_to_core_vec: Optional[Tuple[float, float]] = None
+    if fg_u.size >= 24:
+        dt_px = cv2.distanceTransform(
+            mask_bool.astype(np.uint8), cv2.DIST_L2, 5
+        ).astype(np.float32)
+        max_dt_px = float(dt_px[mask_bool].max()) if np.any(mask_bool) else 0.0
+        thin_mask = mask_bool & (pose_frame.thickness_map < 0.26)
+        core_mask = mask_bool & (pose_frame.thickness_map >= 0.45)
+        # Scale core dilation by actual trunk half-width (0.64 * max_dt_px) so the outer
+        # rim of a fat/huddled/rearing trunk never forms a false donut ring in protruding_thin.
+        if np.any(core_mask):
+            dil_r = max(2, int(math.ceil(0.64 * max_dt_px)) + 1)
+            k_core = cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (2 * dil_r + 1, 2 * dil_r + 1)
+            )
+            near_core = cv2.dilate(core_mask.astype(np.uint8), k_core) > 0
+            protruding_thin = thin_mask & (~near_core)
+        else:
+            protruding_thin = thin_mask
+
+        n_prot = int(np.count_nonzero(protruding_thin))
+        n_fg = int(np.count_nonzero(mask_bool))
+        min_tail_frac = 0.026 if solidity >= 0.84 else 0.018
+        min_tail_elong = 2.45 if solidity >= 0.84 else 2.0
+        if n_prot >= max(6, int(min_tail_frac * n_fg)) and np.any(core_mask):
+            # Take largest protruding thin component and verify it is tail-like (elongated,
+            # not a stubby snout, protruding ear/paw, or perimeter rim).
+            n_cc, cc_lbl, cc_stats, _ = cv2.connectedComponentsWithStats(
+                protruding_thin.astype(np.uint8), connectivity=8
+            )
+            if n_cc > 1:
+                best_cc = 1 + int(np.argmax(cc_stats[1:, cv2.CC_STAT_AREA]))
+                cc_area = int(cc_stats[best_cc, cv2.CC_STAT_AREA])
+                if cc_area >= max(5, int(min_tail_frac * n_fg)):
+                    ty_s, tx_s = np.nonzero(cc_lbl == best_cc)
+                    pts_c = np.stack([tx_s, ty_s], axis=1).astype(np.float32)
+                    cc_elong = 1.0
+                    if pts_c.shape[0] >= 4:
+                        cov_c = np.cov(pts_c.T)
+                        evals_c = np.sort(np.maximum(np.linalg.eigvalsh(cov_c), 1e-4))
+                        cc_elong = float(math.sqrt(evals_c[1] / evals_c[0]))
+                    if cc_elong >= min_tail_elong:
+                        cc_span = math.hypot(
+                            float(tx_s.max() - tx_s.min()),
+                            float(ty_s.max() - ty_s.min()),
+                        )
+                        if cc_span >= 0.20 * max(12.0, body_span_sq):
+                            has_thin_tail = True
+                            cy_s, cx_s = np.nonzero(core_mask)
+                            vx = float(cx_s.mean() - tx_s.mean())
+                            vy = float(cy_s.mean() - ty_s.mean())
+                            nrm = math.hypot(vx, vy)
+                            if nrm > 2.0:
+                                tail_to_core_vec = (vx / nrm, vy / nrm)
+
+    # Estimate whether body is curved (C/U shape) and which way it bends laterally.
+    bend_hint = 0.0
+    if fg_u.size >= 24:
+        fg_v = pose_frame.v_map[mask_bool]
+        ends = np.abs(fg_u) >= float(np.percentile(np.abs(fg_u), 70))
+        mid = np.abs(fg_u) <= float(np.percentile(np.abs(fg_u), 35))
+        if np.any(ends) and np.any(mid):
+            bend_v = float(fg_v[ends].mean() - fg_v[mid].mean())
+            bend_hint = float(np.clip(-bend_v * 1.6, -1.2, 1.2))
 
     is_foreshortened_or_huddled = bool(
         (not has_thin_tail)
@@ -782,12 +864,222 @@ def _estimate_tail_and_polarity_cues(
     }
 
 
+def _compute_rgb_dermal_saliency(
+    square_rgb: Optional[np.ndarray],
+    square_mask: np.ndarray,
+) -> Optional[np.ndarray]:
+    """Compute an illumination-invariant interior dermal saliency map in ``[0, 1]``.
+
+    Highlights high-contrast anterior anatomical structures (ears, snout, eyes) relative
+    to uniform dorsal fur, returning ``None`` on flat/synthetic constant-color images.
+    """
+    if square_rgb is None or square_rgb.shape[:2] != square_mask.shape[:2]:
+        return None
+    mask_bool = np.asarray(square_mask, dtype=bool)
+    if int(np.count_nonzero(mask_bool)) < 36:
+        return None
+    fg_rgb = square_rgb[mask_bool].astype(np.float32)
+    if float(fg_rgb.std()) < 6.5:
+        return None
+
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    inner = cv2.erode(mask_bool.astype(np.uint8), k3, iterations=1) > 0
+    if int(np.count_nonzero(inner)) < 24:
+        return None
+
+    lab = cv2.cvtColor(square_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    med_ab = np.median(lab[inner, 1:], axis=0)
+    chroma = np.sqrt(np.sum((lab[..., 1:] - med_ab[None, None, :]) ** 2, axis=-1))
+    l_sm = cv2.GaussianBlur(lab[..., 0], (0, 0), sigmaX=0.9)
+    gx = cv2.Sobel(l_sm, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(l_sm, cv2.CV_32F, 0, 1, ksize=3)
+    grad = np.sqrt(gx * gx + gy * gy)
+
+    c_scale = float(np.percentile(chroma[inner], 92)) + 1.5
+    g_scale = float(np.percentile(grad[inner], 92)) + 1.5
+    sal = np.clip(0.60 * (chroma / c_scale) + 0.40 * (grad / g_scale), 0.0, 1.5)
+    sal = np.where(inner, sal, 0.0).astype(np.float32)
+    sal = cv2.GaussianBlur(sal, (0, 0), sigmaX=1.2, sigmaY=1.2)
+    s_max = float(sal.max())
+    if s_max < 1e-4:
+        return None
+    return np.clip(sal / max(0.5, s_max), 0.0, 1.0).astype(np.float32)
+
+
+def _compute_atlas_dermal_saliency(rendered: RenderedMouseAtlas) -> np.ndarray:
+    """Compute canonical 3D atlas dermal saliency map (ears + snout peaks) in ``[0, 1]``."""
+    fine = rendered.fine_part_map
+    sal = np.zeros(fine.shape, dtype=np.float32)
+    sal[(fine == 3) | (fine == 4)] = 1.0  # pinnae / ears
+    sal[fine == 2] = 0.85  # anterior snout / muzzle
+    sal[fine == 1] = 0.25  # subtle head feature contrast
+    sal = cv2.GaussianBlur(sal, (0, 0), sigmaX=1.3, sigmaY=1.3)
+    sal[~rendered.binary_mask] = 0.0
+    s_max = float(sal.max())
+    if s_max > 1e-4:
+        sal /= s_max
+    return sal.astype(np.float32)
+
+
+def _refine_pulled_back_anatomy_topology(
+    warped_probs: np.ndarray,
+    part_names: Sequence[str],
+    square_mask: np.ndarray,
+    pose_frame: BodyFramePose,
+    rigid_atlas: RenderedMouseAtlas,
+    phi_inv: np.ndarray,
+    *,
+    tail_mode: str = "auto",
+) -> np.ndarray:
+    """Apply topology-preserving geodesic tail-branch and anterior snout-cap refinement."""
+    K, S, _ = warped_probs.shape
+    mask_bool = np.asarray(square_mask, dtype=bool)
+    if K == 0 or not np.any(mask_bool):
+        return warped_probs
+
+    probs = warped_probs.copy()
+    name_to_idx = {str(n): i for i, n in enumerate(part_names)}
+
+    # Push nose & tail_base landmarks forward to identify true posterior/anterior ends
+    def _push_pt(name: str) -> Optional[Tuple[float, float]]:
+        pt = rigid_atlas.keypoints_2d.get(name)
+        if pt is None:
+            return None
+        qx, qy = float(pt[0]), float(pt[1])
+        ix = int(np.clip(round(qx), 0, S - 1))
+        iy = int(np.clip(round(qy), 0, S - 1))
+        return (qx + float(phi_inv[0, iy, ix]), qy + float(phi_inv[1, iy, ix]))
+
+    nose_pt = _push_pt("nose")
+    tail_base_pt = _push_pt("tail_base")
+    neck_pt = _push_pt("neck")
+
+    # 1. Geodesic posterior thin-tail branch locking + core-trunk bleed suppression
+    if "tail" in name_to_idx and tail_mode != "exclude":
+        tail_idx = name_to_idx["tail"]
+        torso_idx = name_to_idx.get("torso")
+        dt_px = cv2.distanceTransform(
+            mask_bool.astype(np.uint8), cv2.DIST_L2, 5
+        ).astype(np.float32)
+        max_dt_px = float(dt_px[mask_bool].max()) if np.any(mask_bool) else 0.0
+        core_mask = mask_bool & (pose_frame.thickness_map >= 0.45)
+        thin_mask = mask_bool & (pose_frame.thickness_map < 0.28)
+
+        # Suppress spurious tail probability inside the thick central trunk core
+        if np.any(core_mask) and torso_idx is not None:
+            bleed = probs[tail_idx, core_mask]
+            excess = np.maximum(0.0, bleed - 0.04)
+            probs[tail_idx, core_mask] = np.minimum(bleed, 0.04)
+            probs[torso_idx, core_mask] += excess
+
+        # Identify posterior protruding thin tail components
+        found_protruding_tail = False
+        if np.any(core_mask) and max_dt_px >= 2.0:
+            dil_r = max(2, int(math.ceil(0.62 * max_dt_px)) + 1)
+            k_core = cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (2 * dil_r + 1, 2 * dil_r + 1)
+            )
+            near_core = cv2.dilate(core_mask.astype(np.uint8), k_core) > 0
+            prot_thin = thin_mask & (~near_core)
+            n_cc, cc_lbl, cc_stats, _ = cv2.connectedComponentsWithStats(
+                prot_thin.astype(np.uint8), connectivity=8
+            )
+            n_fg = int(np.count_nonzero(mask_bool))
+            ys_fg, xs_fg = np.nonzero(mask_bool)
+            body_span_sq = (
+                math.hypot(
+                    float(xs_fg.max() - xs_fg.min()),
+                    float(ys_fg.max() - ys_fg.min()),
+                )
+                if xs_fg.size > 0
+                else 0.0
+            )
+            for cid in range(1, n_cc):
+                c_area = int(cc_stats[cid, cv2.CC_STAT_AREA])
+                if c_area < max(4, int(0.012 * n_fg)):
+                    continue
+                cm = cc_lbl == cid
+                cy_s, cx_s = np.nonzero(cm)
+                cc_span = math.hypot(
+                    float(cx_s.max() - cx_s.min()),
+                    float(cy_s.max() - cy_s.min()),
+                )
+                if cc_span < 0.20 * max(12.0, body_span_sq):
+                    continue
+                pts_c = np.stack([cx_s, cy_s], axis=1).astype(np.float32)
+                cc_elong = 1.0
+                if pts_c.shape[0] >= 4:
+                    cov_c = np.cov(pts_c.T)
+                    evals_c = np.sort(np.maximum(np.linalg.eigvalsh(cov_c), 1e-4))
+                    cc_elong = float(math.sqrt(evals_c[1] / evals_c[0]))
+                if cc_elong < 1.9:
+                    continue
+                c_cx, c_cy = float(cx_s.mean()), float(cy_s.mean())
+                # Verify this protruding thin component is closer to tail_base than nose!
+                is_posterior = True
+                if nose_pt is not None and tail_base_pt is not None:
+                    d_nose = math.hypot(c_cx - nose_pt[0], c_cy - nose_pt[1])
+                    d_tail = math.hypot(c_cx - tail_base_pt[0], c_cy - tail_base_pt[1])
+                    is_posterior = d_tail < d_nose
+                if is_posterior:
+                    found_protruding_tail = True
+                    probs[:, cm] *= 0.12
+                    probs[tail_idx, cm] = np.maximum(probs[tail_idx, cm], 0.88)
+
+        # On tailless atlas fits with no protruding thin tail, remove residual phantom tail bleed
+        if (
+            not found_protruding_tail
+            and float(rigid_atlas.pose.tail_length_ratio) <= 0.05
+            and torso_idx is not None
+        ):
+            probs[torso_idx, mask_bool] += probs[tail_idx, mask_bool]
+            probs[tail_idx, mask_bool] = 0.0
+
+    # 2. Anterior snout-muzzle alignment inside predicted head+snout cap
+    if "snout" in name_to_idx and "head" in name_to_idx:
+        snout_idx = name_to_idx["snout"]
+        head_idx = name_to_idx["head"]
+        winners = np.argmax(probs, axis=0)
+        head_region = mask_bool & ((winners == head_idx) | (winners == snout_idx))
+        n_hr = int(np.count_nonzero(head_region))
+        if n_hr >= 12 and nose_pt is not None:
+            hy_s, hx_s = np.nonzero(head_region)
+            if neck_pt is not None:
+                fx = nose_pt[0] - neck_pt[0]
+                fy = nose_pt[1] - neck_pt[1]
+            else:
+                fx = nose_pt[0] - float(hx_s.mean())
+                fy = nose_pt[1] - float(hy_s.mean())
+            fnrm = math.hypot(fx, fy)
+            if fnrm > 2.0:
+                ux, uy = fx / fnrm, fy / fnrm
+                proj = hx_s.astype(np.float32) * ux + hy_s.astype(np.float32) * uy
+                p_snout = float(np.percentile(proj, 85.0))
+                tip_sel = proj >= p_snout
+                if np.any(tip_sel):
+                    ty_tip, tx_tip = hy_s[tip_sel], hx_s[tip_sel]
+                    # Gently align anterior muzzle cap probability with anatomic tip
+                    probs[snout_idx, ty_tip, tx_tip] = (
+                        0.55 * probs[snout_idx, ty_tip, tx_tip] + 0.45 * 0.82
+                    )
+                    probs[head_idx, ty_tip, tx_tip] *= 0.55
+
+    probs[:, ~mask_bool] = 0.0
+    denom = np.sum(probs, axis=0, keepdims=True)
+    return np.where(denom > 1e-6, probs / np.maximum(denom, 1e-6), 0.0).astype(
+        np.float32
+    )
+
+
 def _run_syn_2d(
     moving_mask: np.ndarray,
     moving_sdf: np.ndarray,
     fixed_mask: np.ndarray,
     fixed_sdf: np.ndarray,
     config: ANTsRegistrationConfig,
+    *,
+    moving_saliency: Optional[np.ndarray] = None,
+    fixed_saliency: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Multi-resolution ANTs-inspired Symmetric Diffeomorphic Registration (SyN-2D).
 
@@ -801,6 +1093,12 @@ def _run_syn_2d(
     )
     f_mask_full = cv2.GaussianBlur(
         fixed_mask.astype(np.float32), (0, 0), sigmaX=0.8, sigmaY=0.8
+    )
+    use_rgb_sal = (
+        bool(config.enable_rgb_syn)
+        and moving_saliency is not None
+        and fixed_saliency is not None
+        and float(config.rgb_syn_weight) > 1e-4
     )
 
     u1: Optional[np.ndarray] = None
@@ -818,11 +1116,23 @@ def _run_syn_2d(
             f_m = f_mask_full
             m_s = moving_sdf
             f_s = fixed_sdf
+            m_sal = moving_saliency if use_rgb_sal else None
+            f_sal = fixed_saliency if use_rgb_sal else None
         else:
             m_m = cv2.resize(m_mask_full, (sz, sz), interpolation=cv2.INTER_AREA)
             f_m = cv2.resize(f_mask_full, (sz, sz), interpolation=cv2.INTER_AREA)
             m_s = cv2.resize(moving_sdf, (sz, sz), interpolation=cv2.INTER_AREA)
             f_s = cv2.resize(fixed_sdf, (sz, sz), interpolation=cv2.INTER_AREA)
+            m_sal = (
+                cv2.resize(moving_saliency, (sz, sz), interpolation=cv2.INTER_AREA)
+                if use_rgb_sal and moving_saliency is not None
+                else None
+            )
+            f_sal = (
+                cv2.resize(fixed_saliency, (sz, sz), interpolation=cv2.INTER_AREA)
+                if use_rgb_sal and fixed_saliency is not None
+                else None
+            )
 
         if u1 is None:
             u1 = np.zeros((2, sz, sz), dtype=np.float32)
@@ -871,19 +1181,26 @@ def _run_syn_2d(
                 stagnant = 0
                 prev_loss = cur_loss
 
-            # Multi-channel symmetric forces: LNCC on SDF + Active Demons on Mask & SDF
+            # Multi-channel symmetric forces: LNCC on SDF + Active Demons on Mask, SDF & RGB Saliency
             f1_lncc, f2_lncc = _symmetric_lncc_force(i1_s, i2_s, radius=cc_rad)
             f1_dm_m, f2_dm_m = _symmetric_demons_force(i1_m, i2_m, alpha=1.2)
             f1_dm_s, f2_dm_s = _symmetric_demons_force(i1_s, i2_s, alpha=1.4)
 
             w_cc = float(config.lncc_weight)
             w_dm = float(config.demons_weight)
-            force1 = (
-                w_cc * f1_lncc + w_dm * (0.65 * f1_dm_m + 0.35 * f1_dm_s)
-            ) * active_band[None, :, :]
-            force2 = (
-                w_cc * f2_lncc + w_dm * (0.65 * f2_dm_m + 0.35 * f2_dm_s)
-            ) * active_band[None, :, :]
+            f1_total = w_cc * f1_lncc + w_dm * (0.65 * f1_dm_m + 0.35 * f1_dm_s)
+            f2_total = w_cc * f2_lncc + w_dm * (0.65 * f2_dm_m + 0.35 * f2_dm_s)
+
+            if m_sal is not None and f_sal is not None:
+                i1_sal = warp_image_with_displacement(m_sal, u1)
+                i2_sal = warp_image_with_displacement(f_sal, u2)
+                f1_sal, f2_sal = _symmetric_demons_force(i1_sal, i2_sal, alpha=1.5)
+                w_rgb = float(config.rgb_syn_weight)
+                f1_total = f1_total + w_rgb * f1_sal
+                f2_total = f2_total + w_rgb * f2_sal
+
+            force1 = f1_total * active_band[None, :, :]
+            force2 = f2_total * active_band[None, :, :]
 
             # Fluid smoothing + step-norm clamping for diffeomorphic stability
             v1 = smooth_displacement_field(force1 * step_lr, grad_sig)
@@ -978,9 +1295,22 @@ class ANTsMouseAtlasRegistrar:
             0.50 * dice + 0.24 * max(-0.5, ncc) + 0.16 * core_dice + 0.10 * thin_dice
         )
 
-        # Weak anatomical / keypoint / temporal heading priors to break 180-deg symmetry.
-        yaw_rad = math.radians(float(pose.yaw_deg))
-        hx, hy = math.cos(yaw_rad), math.sin(yaw_rad)
+        # Use true 3D-projected anterior heading (nose - spine_mid) so upright rearing poses
+        # (yaw=0, pitch=60, az!=0) align accurately with 2D motion, gravity, RGB, and tail cues.
+        nose_2d = rendered.keypoints_2d.get("nose")
+        mid_2d = rendered.keypoints_2d.get("spine_mid")
+        if nose_2d is not None and mid_2d is not None:
+            dx_h = float(nose_2d[0] - mid_2d[0])
+            dy_h = float(nose_2d[1] - mid_2d[1])
+            hn = math.hypot(dx_h, dy_h)
+            if hn > 1.5:
+                hx, hy = dx_h / hn, dy_h / hn
+            else:
+                yaw_rad = math.radians(float(pose.yaw_deg))
+                hx, hy = math.cos(yaw_rad), math.sin(yaw_rad)
+        else:
+            yaw_rad = math.radians(float(pose.yaw_deg))
+            hx, hy = math.cos(yaw_rad), math.sin(yaw_rad)
 
         kp_vec = cues.get("kp_vec")
         if kp_vec is not None:
@@ -1016,6 +1346,13 @@ class ANTsMouseAtlasRegistrar:
             score += float(self.config.rgb_polarity_weight) * (
                 hx * rgb_vec[0] + hy * rgb_vec[1]
             )
+
+        # Physical upright gravity prior for rearing / vertical silhouettes in oblique/side views
+        if abs(float(pose.elevation_deg)) < 68.0 and (
+            float(pose.body_pitch_deg) >= 18.0
+            or (abs(hy) > 0.50 and not cues.get("has_thin_tail"))
+        ):
+            score += 0.08 * (-hy)
 
         # Mild regularization against extreme unrealistic deformations
         elong_reg = 0.008 if cues.get("is_foreshortened_or_huddled") else 0.015
@@ -1114,7 +1451,12 @@ class ANTsMouseAtlasRegistrar:
                 CAMERA_VIEW_ELEVATION_DEG.get(self.config.camera_view, 90.0)
             ]
 
-        if self.config.tail_mode == "exclude":
+        is_compact_tailless = (
+            (not cues["has_thin_tail"])
+            and float(cues.get("solidity", 0.0)) >= 0.80
+            and self.config.tail_mode == "auto"
+        )
+        if self.config.tail_mode == "exclude" or is_compact_tailless:
             tail_candidates = [0.0]
         elif self.config.tail_mode == "include":
             tail_candidates = [0.85]
@@ -1205,7 +1547,7 @@ class ANTsMouseAtlasRegistrar:
                                 eval_size=s_coarse,
                             )
                         )
-                # Explicit foreshortened rearing/huddled posture hypotheses when compact
+                # Explicit foreshortened huddled posture hypotheses when compact
                 if is_huddled and self.config.tail_mode != "include":
                     huddled_cand = Mouse3DPose(
                         yaw_deg=((yaw_c + 180.0) % 360.0) - 180.0,
@@ -1223,6 +1565,39 @@ class ANTsMouseAtlasRegistrar:
                     scored.append(
                         self._score_pose_hypothesis(
                             huddled_cand,
+                            fixed_mask=f_mask_c,
+                            fixed_sdf=f_sdf_c,
+                            eval_band=band_c,
+                            cues=cues,
+                            eval_size=s_coarse,
+                        )
+                    )
+
+        # True 3D upright bipedal rearing hypotheses (yaw=0, high body_pitch, varied turntable azimuth,
+        # NO 2D camera roll!) for oblique/side cameras.
+        if self.config.tail_mode != "include":
+            for elev_c in elev_candidates:
+                if abs(float(elev_c)) >= 68.0:
+                    continue
+                for az_c in (-55.0, -15.0, 15.0, 55.0):
+                    rear_cand = Mouse3DPose(
+                        yaw_deg=0.0,
+                        elevation_deg=elev_c,
+                        azimuth_deg=az_c,
+                        body_pitch_deg=60.0,
+                        spine_bend=0.0,
+                        spine_arch=0.35,
+                        head_pitch=0.20,
+                        tail_length_ratio=0.0,
+                        body_elongation=0.82,
+                        body_width_scale=1.12,
+                        scale=min(1.85, init_scale * 1.10),
+                        tx=init_tx,
+                        ty=init_ty,
+                    )
+                    scored.append(
+                        self._score_pose_hypothesis(
+                            rear_cand,
                             fixed_mask=f_mask_c,
                             fixed_sdf=f_sdf_c,
                             eval_band=band_c,
@@ -1290,7 +1665,9 @@ class ANTsMouseAtlasRegistrar:
         ]
         if is_huddled or self.config.camera_view in {"auto", "oblique", "side"}:
             param_specs.append(("spine_arch", 0.28, -0.25, 0.90))
-        if self.config.tail_mode != "exclude":
+            param_specs.append(("body_pitch_deg", 16.0, -10.0, 72.0))
+            param_specs.append(("azimuth_deg", 22.0, -75.0, 75.0))
+        if self.config.tail_mode != "exclude" and not is_compact_tailless:
             param_specs.extend(
                 [
                     ("tail_length_ratio", 0.28, 0.0, 1.25),
@@ -1396,15 +1773,17 @@ class ANTsMouseAtlasRegistrar:
         work_mask = np.asarray(crop.work_mask, dtype=bool)
         wh, ww = work_mask.shape
 
-        mapping = _build_square_mapping(work_mask, square_size=S, pad_ratio=0.24)
-        square_mask = (
-            _crop_to_square(
-                work_mask.astype(np.uint8),
-                mapping,
-                interpolation=cv2.INTER_NEAREST,
-                border_value=0.0,
-            )
-            > 0
+        # Bridge disconnected occlusion islands (e.g. wire cage bars / bedding) for
+        # registration geometry while keeping final probabilities strictly inside work_mask!
+        reg_work_mask = (
+            bridge_disconnected_mask_islands(work_mask, max_gap_px=26, min_island_px=6)
+            if self.config.bridge_occluded_islands
+            else work_mask
+        )
+
+        mapping = _build_square_mapping(reg_work_mask, square_size=S, pad_ratio=0.24)
+        square_mask = _crop_mask_to_square_area_preserving(
+            reg_work_mask, mapping, threshold=0.15
         )
         square_rgb = (
             _crop_to_square(
@@ -1464,12 +1843,24 @@ class ANTsMouseAtlasRegistrar:
 
         # Stage 2: Multi-Resolution Symmetric Diffeomorphic SyN-2D
         if self.config.enable_syn and any(it > 0 for it in self.config.syn_iterations):
+            fixed_sal = (
+                _compute_rgb_dermal_saliency(square_rgb, square_mask)
+                if self.config.enable_rgb_syn
+                else None
+            )
+            moving_sal = (
+                _compute_atlas_dermal_saliency(rigid_atlas)
+                if fixed_sal is not None
+                else None
+            )
             phi_fwd, phi_inv = _run_syn_2d(
                 rigid_atlas.binary_mask,
                 rigid_atlas.sdf_map,
                 square_mask,
                 square_sdf,
                 self.config,
+                moving_saliency=moving_sal,
+                fixed_saliency=fixed_sal,
             )
         else:
             phi_fwd = np.zeros((2, S, S), dtype=np.float32)
@@ -1527,6 +1918,17 @@ class ANTsMouseAtlasRegistrar:
                 0.0,
             ).astype(np.float32)
 
+        if self.config.refine_anatomy_topology and K > 0 and np.any(square_mask):
+            warped_probs = _refine_pulled_back_anatomy_topology(
+                warped_probs,
+                rigid_atlas.part_names,
+                square_mask,
+                pose_frame,
+                rigid_atlas,
+                phi_inv,
+                tail_mode=self.config.tail_mode,
+            )
+
         # Map square part probabilities back to crop.work_mask coordinates (K, wh, ww)
         work_probs = np.zeros((K, wh, ww), dtype=np.float32)
         for k_idx in range(K):
@@ -1536,13 +1938,7 @@ class ANTsMouseAtlasRegistrar:
                 interpolation=cv2.INTER_LINEAR,
                 border_value=0.0,
             )
-        work_probs[:, ~work_mask] = 0.0
-        w_denom = np.sum(work_probs, axis=0, keepdims=True)
-        work_probs = np.where(
-            w_denom > 1e-6,
-            work_probs / np.maximum(w_denom, 1e-6),
-            0.0,
-        ).astype(np.float32)
+        work_probs = _fill_uncovered_work_probs(work_probs, work_mask)
 
         # Push 3D atlas keypoints forward into target crop coordinates via Phi^{-1}
         keypoints_out: Dict[str, Tuple[float, float]] = {}

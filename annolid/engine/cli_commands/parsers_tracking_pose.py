@@ -1064,6 +1064,50 @@ def register_tracking_pose_subparsers(
     train_morph_p.add_argument("--json", action="store_true")
     train_morph_p.set_defaults(_handler=resolve("_cmd_train_mouse_part_net"))
 
+    bench_bp_p = sub.add_parser(
+        "benchmark-body-parts",
+        help="Benchmark 3D Mouse Atlas ANTs SyN+ and MousePartMorphNet v2 against supervised body-part segmentation training.",
+    )
+    bench_bp_p.add_argument(
+        "--threejs-dir",
+        default=None,
+        help="Path to independent 9-scenario Three.js eval suite (falls back to synthetic cross-view suite if omitted).",
+    )
+    bench_bp_p.add_argument(
+        "--train-dataset-dir",
+        default=None,
+        help="Path to clip-disjoint dataset_v3_bodyparts train/val split for supervised baselines & fine-tuning.",
+    )
+    bench_bp_p.add_argument(
+        "-o",
+        "--output-dir",
+        default="output/mouse_3d_body_part_paper_benchmark",
+        help="Output directory for JSON/CSV/Markdown/LaTeX tables and PDF/PNG figures.",
+    )
+    bench_bp_p.add_argument(
+        "--device",
+        default="cpu",
+        help="Device for neural benchmarks ('cpu', 'mps', 'cuda', or 'auto'; default: cpu).",
+    )
+    bench_bp_p.add_argument("--seed", type=int, default=42)
+    bench_bp_p.add_argument(
+        "--budgets",
+        default=None,
+        help="Optional comma-separated labeled training instance counts (e.g. '5,10,25,50,200').",
+    )
+    bench_bp_p.add_argument(
+        "--quick",
+        action="store_true",
+        help="Run a fast reduced-epoch smoke pass.",
+    )
+    bench_bp_p.add_argument(
+        "--no-figures",
+        action="store_true",
+        help="Skip matplotlib PDF/PNG figure generation.",
+    )
+    bench_bp_p.add_argument("--json", action="store_true")
+    bench_bp_p.set_defaults(_handler=resolve("_cmd_benchmark_body_parts"))
+
     eval_pose_p = sub.add_parser(
         "eval-pose",
         help="Evaluate pose predictions vs ground truth (DLC RMSE/p-cutoff, SLEAP percentiles, PCK, OKS mAP, L/R swaps).",

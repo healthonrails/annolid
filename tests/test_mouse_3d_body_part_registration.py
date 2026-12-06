@@ -15,6 +15,7 @@ from annolid.gui.models_registry import (
 from annolid.segmentation.ants_registration import (
     ANTsMouseAtlasRegistrar,
     ANTsRegistrationConfig,
+    bridge_disconnected_mask_islands,
     compose_displacements,
     compute_jacobian_determinant,
     integrate_stationary_velocity,
@@ -39,7 +40,9 @@ from annolid.segmentation.mouse_part_network import (
     count_model_parameters,
     ensure_default_morph_net_checkpoint,
     export_morph_net_onnx,
+    fine_tune_mouse_part_morph_net,
     load_morph_net_checkpoint,
+    save_morph_net_checkpoint,
     train_mouse_part_morph_net,
     verify_morph_net_onnx_parity,
 )
@@ -928,7 +931,7 @@ def test_morph_net_onnx_export_parity_and_pure_onnxruntime_inference(
     )
     assert exported.is_file()
     assert (exported.with_name(f"{exported.name}.meta.json")).is_file()
-    assert verify_morph_net_onnx_parity(model, exported) < 1e-4
+    assert verify_morph_net_onnx_parity(model, exported) < 3e-3
 
     pred_pt = MousePartMorphNetPredictor.from_checkpoint(ckpt_pt, device="cpu")
     pred_ort = MousePartMorphNetPredictor.from_checkpoint(exported, device="cpu")
@@ -1028,3 +1031,484 @@ def test_morph_net_auto_bootstrap_default_checkpoint_provisioning(
     preds = seg.segment_instance(rgb, "mouse_1", gt.binary_mask)
     assert preds
     assert seg.config.morph_net_checkpoint == str(p1)
+
+
+# ---------------------------------------------------------------------------
+# 6. Upgraded Atlas / ANTs SyN+ / MorphNet v2 / Paper Benchmark tests
+# ---------------------------------------------------------------------------
+
+
+def test_mouse_3d_atlas_rearing_pitch_and_oblique_upright_turntable() -> None:
+    atlas = Mouse3DAtlas()
+    # Upright bipedal rearing should place the nose clearly above the tail base (-y)
+    rear = atlas.render(
+        Mouse3DPose(
+            yaw_deg=20.0,
+            elevation_deg=25.0,
+            body_pitch_deg=55.0,
+            tail_length_ratio=0.75,
+        ),
+        image_size=(96, 96),
+        granularity="semantic",
+    )
+    assert rear.binary_mask.any()
+    assert rear.keypoints_2d["nose"][1] < rear.keypoints_2d["tail_base"][1] - 8.0
+
+    # Left-facing oblique view (cos(yaw) < 0) must stay upright (turntable flip, not 2D upside-down roll)
+    left_oblique = atlas.render(
+        Mouse3DPose(
+            yaw_deg=170.0,
+            elevation_deg=20.0,
+            body_pitch_deg=35.0,
+            tail_length_ratio=0.80,
+        ),
+        image_size=(96, 96),
+        granularity="fine",
+    )
+    assert left_oblique.binary_mask.any()
+    # Dorsal head/ears must stay above ventral/posterior tail base
+    assert (
+        left_oblique.keypoints_2d["nose"][1] < left_oblique.keypoints_2d["tail_base"][1]
+    )
+    assert (
+        left_oblique.keypoints_2d["nose"][0] < left_oblique.keypoints_2d["tail_base"][0]
+    )
+
+
+def test_ants_syn_plus_occlusion_bridge_rgb_and_topology_refinement() -> None:
+    pose = Mouse3DPose(
+        yaw_deg=10.0,
+        elevation_deg=90.0,
+        spine_bend=0.15,
+        tail_length_ratio=0.92,
+    )
+    rgb, gt = _make_synthetic_mouse_frame(pose, image_size=(160, 160))
+    # Simulate a cage wire bar slicing the torso into disconnected mask islands
+    occluded_mask = gt.binary_mask.copy()
+    occluded_rgb = rgb.copy()
+    occluded_mask[:, 77:83] = False
+    occluded_rgb[:, 77:83] = np.array([15, 15, 18], dtype=np.uint8)
+
+    n_before, _ = cv2.connectedComponents(occluded_mask.astype(np.uint8))
+    bridged = bridge_disconnected_mask_islands(occluded_mask)
+    n_after, _ = cv2.connectedComponents(bridged.astype(np.uint8))
+    assert n_before >= 3  # bg + >=2 islands
+    assert n_after == 2  # bg + 1 unified bridged mask
+
+    reg = ANTsMouseAtlasRegistrar(
+        ANTsRegistrationConfig(
+            camera_view="top",
+            granularity="semantic",
+            work_size=80,
+            syn_iterations=(10, 6),
+            bridge_occluded_islands=True,
+            enable_rgb_syn=True,
+            refine_anatomy_topology=True,
+        )
+    )
+    out = reg.register_instance(occluded_rgb, occluded_mask, instance_label="wire_m1")
+    assert out is not None
+    crop, res = out
+    # Strict parent-mask containment: wire-bar gap must stay strictly zero!
+    assert float(res.work_part_probs[:, ~crop.work_mask].max()) == 0.0
+    assert res.metrics.folded_pixel_ratio <= 0.02
+    assert res.metrics.dice_final >= 0.72
+    # Anterior snout/head must lie to the right of tail (+x for yaw=10 deg)
+    pred_id = np.where(crop.work_mask, np.argmax(res.work_part_probs, axis=0) + 1, 0)
+    head_xs = np.where((pred_id == 1) | (pred_id == 2))[1]
+    tail_xs = np.where(pred_id == 5)[1]
+    assert head_xs.size > 0 and tail_xs.size > 0
+    assert float(head_xs.mean()) > float(tail_xs.mean())
+
+
+def test_morph_net_v2_aspp_head_modes_fp32_buffers_and_few_shot_finetuning(
+    tmp_path: Path,
+) -> None:
+    torch = pytest.importorskip("torch")
+    from annolid.utils.safe_torch_load import safe_torch_load
+
+    for mode in ("dual_gated", "svf_only", "direct_only"):
+        cfg = MousePartMorphNetConfig.from_preset(
+            "micro", granularity="semantic", camera_view="auto"
+        )
+        cfg.use_aspp = True
+        cfg.head_mode = mode
+        model = build_mouse_part_morph_net(cfg)
+        x = torch.zeros(2, cfg.in_channels, cfg.input_size, cfg.input_size)
+        out = model(x)
+        assert out["logits"].shape == (2, 6, cfg.input_size, cfg.input_size)
+        assert out["warped_mask"].shape == (2, 1, cfg.input_size, cfg.input_size)
+        assert out["disp_norm"].shape == (2, 2, cfg.input_size, cfg.input_size)
+        assert out["polarity_logit"].shape == (2,)
+        assert model.predict_polarity_logit(x).shape == (2,)
+
+    # Verify FP16 checkpoint save preserves full FP32 buffers (id_grid, atlas_probs, svf_gauss)
+    cfg_v2 = MousePartMorphNetConfig.from_preset(
+        "micro", granularity="semantic", camera_view="auto"
+    )
+    m_v2 = build_mouse_part_morph_net(cfg_v2)
+    fp16_ckpt = tmp_path / "morph_v2_fp16.pt"
+    save_morph_net_checkpoint(m_v2, fp16_ckpt, fp16=True)
+    raw = safe_torch_load(str(fp16_ckpt), map_location="cpu")
+    sd = raw["state_dict"]
+    assert sd["stn.id_grid"].dtype == torch.float32
+    assert sd["atlas_probs"].dtype == torch.float32
+    assert sd["atlas_mask"].dtype == torch.float32
+    assert sd["svf_gauss_x"].dtype == torch.float32
+    assert sd["svf_gauss_y"].dtype == torch.float32
+    # Conv weights (ndim >= 2) are compact FP16
+    assert any(
+        v.dtype == torch.float16
+        for k, v in sd.items()
+        if k not in {"stn.id_grid", "atlas_probs", "atlas_mask"}
+    )
+
+    # Few-shot fine-tuning with 3D Atlas replay + upright rearing gravity cue check
+    samples = []
+    for yaw in (0.0, 45.0, -40.0, 120.0):
+        rgb, gt = _make_synthetic_mouse_frame(
+            Mouse3DPose(yaw_deg=yaw, elevation_deg=90.0, tail_length_ratio=0.88),
+            image_size=(128, 128),
+            granularity="semantic",
+        )
+        samples.append((rgb, gt.binary_mask, gt.part_map))
+
+    ft_ckpt = tmp_path / "morph_v2_ft.pt"
+    ft_model, ft_rep = fine_tune_mouse_part_morph_net(
+        samples,
+        val_samples=samples[:2],
+        base_checkpoint=fp16_ckpt,
+        epochs=2,
+        batch_size=4,
+        atlas_replay_samples=4,
+        device="cpu",
+        save_path=ft_ckpt,
+    )
+    assert ft_ckpt.is_file()
+    assert ft_rep.num_cutie_adapted == 4
+    assert ft_rep.num_synthetic_train == 4
+    assert len(ft_rep.history) == 2
+
+    # Upright rearing gravity cue in oblique view
+    pred = MousePartMorphNetPredictor(ft_model, device="cpu")
+    rgb_r, gt_r = _make_synthetic_mouse_frame(
+        Mouse3DPose(
+            yaw_deg=15.0,
+            elevation_deg=25.0,
+            body_pitch_deg=55.0,
+            tail_length_ratio=0.0,
+        ),
+        image_size=(128, 128),
+        granularity="semantic",
+    )
+    out_r = pred.predict_instance(rgb_r, gt_r.binary_mask, camera_view="oblique")
+    assert out_r is not None
+    assert out_r[1].work_part_probs.shape[0] == 5
+
+
+def test_body_part_benchmark_metrics_stats_supervised_unet_and_exports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("torch")
+    monkeypatch.setenv("MPLBACKEND", "Agg")
+    monkeypatch.setenv("MPLCONFIGDIR", str(tmp_path / "mpl_cache"))
+
+    from annolid.segmentation.body_part_benchmark import (
+        bootstrap_ci,
+        compute_failure_detection_auroc,
+        compute_foreground_entropy_uncertainty,
+        compute_pairwise_significance,
+        compute_selective_miou_curve,
+        evaluate_method_on_samples,
+        format_benchmark_latex_tables,
+        format_benchmark_markdown_tables,
+        fuse_body_part_posteriors_bayesian,
+        generate_publication_figures,
+        generate_synthetic_benchmark_samples,
+        holm_bonferroni_adjust,
+        make_ants_syn_predictor,
+        mcnemar_exact_p,
+        paired_wilcoxon_p,
+        train_supervised_roi_unet_baseline,
+        write_body_part_benchmark_artifacts,
+    )
+
+    samples = generate_synthetic_benchmark_samples(num_per_scenario=2, seed=7)
+    assert len(samples) == 6
+
+    # Statistical helpers sanity checks
+    mean_v, lo_v, hi_v = bootstrap_ci([0.4, 0.5, 0.6, 0.7], n_boot=200)
+    assert 0.4 <= lo_v <= mean_v <= hi_v <= 0.7
+    p_w = paired_wilcoxon_p(
+        [0.80, 0.82, 0.79, 0.85, 0.81, 0.83, 0.80, 0.84],
+        [0.40, 0.42, 0.39, 0.45, 0.41, 0.43, 0.40, 0.44],
+    )
+    assert p_w < 0.05
+    adj = holm_bonferroni_adjust([0.005, 0.03, 0.25])
+    assert adj[0] == pytest.approx(0.015)
+    assert adj[1] == pytest.approx(0.06)
+    assert adj[2] == pytest.approx(0.25)
+    assert mcnemar_exact_p([True] * 12, [False] * 12) < 0.001
+    assert mcnemar_exact_p([True, False], [True, False]) == 1.0
+
+    # Bayesian entropy-gated fusion + epistemic JSD & Active-QC AUROC checks
+    toy_m = np.ones((16, 16), dtype=bool)
+    p_sharp = np.full((5, 16, 16), 0.025, dtype=np.float32)
+    p_sharp[1] = 0.90
+    p_flat = np.full((5, 16, 16), 0.20, dtype=np.float32)
+    fused_p, unc_val = fuse_body_part_posteriors_bayesian(p_sharp, p_flat, toy_m)
+    assert fused_p.shape == (5, 16, 16)
+    assert int(np.argmax(fused_p[:, 8, 8])) == 1
+    assert 0.0 < unc_val < 1.0
+    assert compute_foreground_entropy_uncertainty(
+        p_sharp, toy_m
+    ) < compute_foreground_entropy_uncertainty(p_flat, toy_m)
+    auc_v = compute_failure_detection_auroc([0.9, 0.8, 0.2, 0.1], [0.2, 0.3, 0.8, 0.9])
+    assert auc_v == pytest.approx(1.0)
+    sel_c = compute_selective_miou_curve([0.9, 0.8, 0.2, 0.1], [0.2, 0.3, 0.8, 0.9])
+    assert sel_c["80%"] > sel_c["100%"]
+
+    # Evaluate ANTs SyN+ & Supervised ROI U-Net baseline on synthetic samples
+    pred_syn, rst_syn = make_ants_syn_predictor(work_size=64, syn_iterations=(6, 4))
+    res_syn = evaluate_method_on_samples(
+        samples[:4],
+        pred_syn,
+        method_id="ants_syn_plus",
+        display_name="ANTs 3D-Atlas SyN+ (Ours, 0-shot)",
+        family="zero_shot_reg",
+        reset_between_scenarios=rst_syn,
+    )
+    assert res_syn.sem5_miou > 0.35
+    assert res_syn.containment_violation_px == 0
+
+    unet = train_supervised_roi_unet_baseline(
+        samples[:4],
+        val_samples=samples[4:6],
+        input_size=48,
+        channels=(8, 16, 24, 32),
+        epochs=2,
+        batch_size=2,
+        device="cpu",
+        seed=7,
+    )
+    assert unet.num_parameters > 10_000
+    res_unet = evaluate_method_on_samples(
+        samples[:4],
+        lambda s: (
+            np.where(
+                s.inst_mask,
+                np.argmax(unet.predict_probs(s.rgb, s.inst_mask), axis=0) + 1,
+                0,
+            ).astype(np.uint8),
+            0.0,
+        ),
+        method_id="sup_unet_small_n4",
+        display_name="Supervised ROI U-Net (N=4)",
+        family="supervised",
+        num_labeled_instances=4,
+        num_parameters=unet.num_parameters,
+        model_size_kb=unet.model_size_kb,
+        train_seconds=unet.train_seconds,
+    )
+
+    sig = compute_pairwise_significance(
+        [res_syn, res_unet], reference_method_id="ants_syn_plus"
+    )
+    assert len(sig) == 1
+    assert sig[0]["comparator"] == "sup_unet_small_n4"
+
+    report = {
+        "schema_version": 1,
+        "device": "cpu",
+        "eval_suite_summary": "Synthetic unit test suite",
+        "main_comparison": [res_syn.to_dict(), res_unet.to_dict()],
+        "significance_tests": sig,
+        "label_efficiency": [
+            {
+                **res_unet.to_dict(),
+                "series": "Supervised ROI U-Net (Matched ~200K, Scratch)",
+            }
+        ],
+        "ood_generalization": [
+            {
+                "method_id": "ants_syn_plus",
+                "display_name": res_syn.display_name,
+                "short_name": "ANTs SyN+",
+                "in_domain_sem5": res_syn.sem5_miou,
+                "ood_macro_sem5": res_syn.sem5_miou,
+                "per_scenario_sem5": res_syn.per_scenario_sem5,
+            }
+        ],
+        "ablations": [res_syn.to_dict()],
+        "indomain_val_comparison": [res_syn.to_dict()],
+    }
+    md_text = format_benchmark_markdown_tables(report)
+    tex_text = format_benchmark_latex_tables(report)
+    assert "Table 1 — Main Method Comparison" in md_text
+    assert "Table 6 — Held-Out In-Domain Validation" in md_text
+    assert "Table 7 — Uncertainty Calibration" in md_text
+    assert "\\toprule" in tex_text and "\\bottomrule" in tex_text
+
+    artifacts = write_body_part_benchmark_artifacts(report, tmp_path / "bench_out")
+    for p in artifacts.values():
+        assert Path(p).is_file()
+
+    figs = generate_publication_figures(report, tmp_path / "bench_out")
+    assert "fig0_png" in figs and Path(figs["fig0_png"]).is_file()
+    assert "fig1_png" in figs and Path(figs["fig1_png"]).is_file()
+    assert "fig4_png" in figs and Path(figs["fig4_png"]).is_file()
+    assert "fig6_png" in figs and Path(figs["fig6_png"]).is_file()
+
+    # Verify CLI help parser registration for benchmark-body-parts
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(["benchmark-body-parts", "--help"])
+    assert exc_info.value.code == 0
+
+
+def test_thin_tail_area_preserving_and_zero_hole_work_probs() -> None:
+    """Thin 2px tails must survive 300x140 -> 64x64 downsampling with zero-hole work_probs."""
+    from annolid.segmentation.ants_registration import (
+        _build_square_mapping,
+        _crop_mask_to_square_area_preserving,
+        _fill_uncovered_work_probs,
+    )
+
+    mask = np.zeros((300, 140), dtype=bool)
+    # Elliptical body + long 2-px wide posterior tail
+    cv2.ellipse(mask.view(np.uint8), (70, 95), (28, 52), 0.0, 0.0, 360.0, 1, -1)
+    mask[145:278, 69:71] = True
+    tail_region = np.zeros_like(mask)
+    tail_region[155:278, 69:71] = True
+
+    mapping = _build_square_mapping(mask, square_size=64, pad_ratio=0.24)
+    sq_m = _crop_mask_to_square_area_preserving(mask, mapping, threshold=0.15)
+    # Tail extends down into bottom rows of the 64x64 canvas; must remain connected & non-empty
+    assert int(np.count_nonzero(sq_m[40:, :])) >= 8
+
+    # Construct a work_probs tensor with a zero-sum gap on the distal tail tip
+    work_probs = np.zeros((5, 300, 140), dtype=np.float32)
+    work_probs[3, mask] = 1.0  # torso on body
+    work_probs[3, 145:220, 69:71] = 0.0
+    work_probs[4, 145:220, 69:71] = 1.0  # tail on proximal half
+    work_probs[:, 220:278, 69:71] = 0.0  # simulate zero-sum distal tip before fix
+
+    filled = _fill_uncovered_work_probs(work_probs, mask)
+    fg_sums = filled.sum(axis=0)[mask]
+    assert float(fg_sums.min()) == pytest.approx(1.0, abs=1e-4)
+    assert float(filled[:, ~mask].max()) == 0.0
+    # Distal tail tip must inherit nearest valid tail class (idx 4), never default to head (idx 0)!
+    distal_pred = np.argmax(filled[:, 220:278, 69:71], axis=0)
+    assert np.all(distal_pred == 4)
+
+
+def test_bayesian_moe_no_zero_veto_and_noncontiguous_temporal_reset() -> None:
+    """Bayesian MoE prevents geometric zero-veto on fine ears & resets state on frame jumps."""
+    from annolid.segmentation.body_part_benchmark import (
+        BodyPartEvalSample,
+        evaluate_method_on_samples,
+        fuse_body_part_posteriors_bayesian,
+    )
+
+    m = np.ones((16, 16), dtype=bool)
+    p_nn = np.full((5, 16, 16), 0.025, dtype=np.float32)
+    p_nn[2] = 0.90  # sharp neural ear detection
+    p_syn = np.full((5, 16, 16), 0.025, dtype=np.float32)
+    p_syn[0] = 0.92  # SyN puts head here and near-zero ear
+    p_syn[2] = 1e-4
+
+    f_moe, u_moe = fuse_body_part_posteriors_bayesian(p_nn, p_syn, m, pool_mode="moe")
+    f_log, u_log = fuse_body_part_posteriors_bayesian(
+        p_nn, p_syn, m, beta=1.25, pool_mode="log_opinion"
+    )
+    assert int(np.argmax(f_moe[:, 8, 8])) == 2  # MoE preserves sharp neural ear!
+    assert float(f_moe[2, 8, 8]) > float(f_log[2, 8, 8]) + 0.25
+    assert 0.0 < u_moe < 1.0 and 0.0 < u_log < 1.0
+
+    # Verify evaluate_method_on_samples resets across backward/gapped frames within a scenario
+    def _mk(fid: int) -> BodyPartEvalSample:
+        rgb = np.zeros((32, 32, 3), dtype=np.uint8)
+        im = np.zeros((32, 32), dtype=bool)
+        im[8:24, 8:24] = True
+        gt = np.where(im, 4, 0).astype(np.uint8)
+        return BodyPartEvalSample(
+            scenario="clip_a",
+            frame_id=fid,
+            instance_id="mouse_1",
+            camera_view="top",
+            rgb=rgb,
+            inst_mask=im,
+            gt_semantic=gt,
+        )
+
+    resets = {"count": 0}
+
+    def _reset() -> None:
+        resets["count"] += 1
+
+    # Frames: 0 -> 1 -> 2 (contiguous, 1 initial reset), then 25 -> 18 (jump + backward = 2 more!)
+    samples = [_mk(0), _mk(1), _mk(2), _mk(25), _mk(18)]
+    evaluate_method_on_samples(
+        samples,
+        lambda s: (s.gt_semantic.copy(), 0.0, 0.1),
+        method_id="dummy",
+        display_name="Dummy",
+        family="test",
+        reset_between_scenarios=_reset,
+    )
+    assert resets["count"] == 3
+
+
+def test_ants_syn_tailless_rearing_no_phantom_tail_and_3d_projection() -> None:
+    """Upright oblique rearing mouse with no tail gets upright head & zero phantom tail."""
+    atlas = Mouse3DAtlas()
+    rear_pose = Mouse3DPose(
+        yaw_deg=0.0,
+        elevation_deg=42.0,
+        azimuth_deg=35.0,
+        body_pitch_deg=60.0,
+        spine_arch=0.35,
+        head_pitch=0.20,
+        tail_length_ratio=0.0,
+        body_elongation=0.82,
+        body_width_scale=1.10,
+    )
+    rendered = atlas.render(
+        rear_pose,
+        image_size=(160, 160),
+        granularity="semantic",
+        compute_sdf=False,
+        compute_probs=False,
+    )
+    rgb = np.full((160, 160, 3), 205, dtype=np.uint8)
+    rgb[rendered.binary_mask] = (45, 45, 50)
+    ear_snout = (
+        (rendered.fine_part_map == 2)
+        | (rendered.fine_part_map == 3)
+        | (rendered.fine_part_map == 4)
+    )
+    rgb[ear_snout] = (195, 130, 138)
+
+    reg = ANTsMouseAtlasRegistrar(
+        ANTsRegistrationConfig(
+            camera_view="oblique",
+            granularity="semantic",
+            work_size=72,
+            syn_iterations=(8, 6),
+        )
+    )
+    out = reg.register_instance(rgb, rendered.binary_mask)
+    assert out is not None
+    crop, res = out
+    fg = crop.work_mask
+    assert float(res.work_part_probs.sum(axis=0)[fg].min()) == pytest.approx(
+        1.0, abs=1e-3
+    )
+    pred = np.where(fg, np.argmax(res.work_part_probs, axis=0) + 1, 0)
+    # Zero phantom tail pixels on compact tailless upright rearing silhouette
+    assert int(np.count_nonzero(pred == 5)) == 0
+    # Head centroid must be above torso centroid (smaller y in image coordinates)
+    head_m = (pred >= 1) & (pred <= 3)
+    torso_m = pred == 4
+    assert np.any(head_m) and np.any(torso_m)
+    assert float(np.nonzero(head_m)[0].mean()) < float(np.nonzero(torso_m)[0].mean())

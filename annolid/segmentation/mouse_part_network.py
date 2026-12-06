@@ -39,13 +39,13 @@ import cv2
 import numpy as np
 
 from annolid.segmentation.ants_registration import (
-    ANTsMouseAtlasRegistrar,
-    ANTsRegistrationConfig,
     AtlasRegistrationResult,
     RegistrationMetrics,
     _binary_dice_and_iou,
     _build_square_mapping,
+    _crop_mask_to_square_area_preserving,
     _crop_to_square,
+    _fill_uncovered_work_probs,
     _global_ncc,
     _square_to_crop,
     compute_jacobian_determinant,
@@ -65,6 +65,13 @@ from annolid.segmentation.mouse_3d_atlas import (
     compute_normalized_sdf,
 )
 from annolid.utils.atomic_io import atomic_write_json
+
+from annolid.segmentation.mouse_part_network_training import (
+    _augment_photometric_domain as _augment_photometric_domain,
+    fine_tune_mouse_part_morph_net,
+    generate_synthetic_morph_dataset,
+    train_mouse_part_morph_net,
+)
 
 # Model architecture presets: (channels, input_size)
 MORPH_NET_PRESETS: Dict[str, Dict[str, Any]] = {
@@ -99,6 +106,12 @@ class MousePartMorphNetConfig:
     canonical_align: bool = True
     svf_steps: int = 5
     max_flow_norm: float = 0.38  # Max normalized grid displacement ([-1, 1] coords)
+    use_aspp: bool = True  # Multi-dilation ASPP bottleneck context
+    head_mode: str = "dual_gated"  # dual_gated | svf_only | direct_only
+    smooth_svf: bool = True  # Separable Gaussian fluid velocity smoothing (ANTs analog)
+    use_polarity_head: bool = (
+        True  # Anti-symmetric Canonical Orientation Verification head
+    )
     part_names: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -130,6 +143,15 @@ class MousePartMorphNetConfig:
                 str(p).strip() for p in self.part_names if str(p).strip()
             )
         self.svf_steps = max(0, min(7, int(self.svf_steps)))
+        self.use_aspp = bool(self.use_aspp)
+        self.smooth_svf = bool(self.smooth_svf)
+        self.use_polarity_head = bool(self.use_polarity_head)
+        self.head_mode = str(self.head_mode or "dual_gated").strip().lower()
+        if self.head_mode not in {"dual_gated", "svf_only", "direct_only"}:
+            raise ValueError(
+                f"Unsupported head_mode '{self.head_mode}'. "
+                "Expected 'dual_gated', 'svf_only', or 'direct_only'."
+            )
 
     @property
     def num_classes(self) -> int:
@@ -179,13 +201,16 @@ class MorphNetTrainConfig:
     rgb_dropout_prob: float = 0.40
     silhouette_loss_weight: float = 0.55
     smoothness_loss_weight: float = 0.08
+    jacobian_loss_weight: float = 1.5
+    polarity_loss_weight: float = 0.18
     seed: int = 42
     device: Optional[str] = None
-    include_tail_prob: float = 0.80
+    include_tail_prob: float = 0.68
     # Optional real Cutie mask adaptation / SyN distillation
     cutie_adaptation_crops: Optional[Sequence[Tuple[np.ndarray, np.ndarray]]] = None
     cutie_pseudo_weight: float = 0.85
     cutie_min_syn_dice: float = 0.72
+    precomputed_synthetic_data: Optional[Mapping[str, Any]] = None
     save_path: Optional[Path | str] = None
     export_onnx_path: Optional[Path | str] = None
 
@@ -206,6 +231,7 @@ class MorphNetTrainingReport:
     num_synthetic_train: int
     num_cutie_adapted: int
     elapsed_sec: float
+    onnx_max_abs_diff: Optional[float] = None
     history: List[Dict[str, float]] = field(default_factory=list)
     model_config: Dict[str, Any] = field(default_factory=dict)
 
@@ -490,6 +516,48 @@ def build_mouse_part_morph_net(cfg: MousePartMorphNetConfig) -> Any:
             y = self.se(self.norm2(self.pw(y)))
             return F.silu(h + y)
 
+    class _MicroASPP(nn.Module):
+        """Lightweight depthwise multi-dilation context pyramid for global posture context."""
+
+        def __init__(self, c: int) -> None:
+            super().__init__()
+            mid = max(16, c // 2)
+            self.b1 = nn.Sequential(
+                nn.Conv2d(c, mid, kernel_size=1, bias=False),
+                _gn(mid),
+                nn.SiLU(inplace=True),
+            )
+            self.b2 = nn.Sequential(
+                nn.Conv2d(
+                    c, c, kernel_size=3, padding=2, dilation=2, groups=c, bias=False
+                ),
+                nn.Conv2d(c, mid, kernel_size=1, bias=False),
+                _gn(mid),
+                nn.SiLU(inplace=True),
+            )
+            self.b4 = nn.Sequential(
+                nn.Conv2d(
+                    c, c, kernel_size=3, padding=4, dilation=4, groups=c, bias=False
+                ),
+                nn.Conv2d(c, mid, kernel_size=1, bias=False),
+                _gn(mid),
+                nn.SiLU(inplace=True),
+            )
+            self.gap = nn.Sequential(
+                nn.Conv2d(c, mid, kernel_size=1, bias=False),
+                nn.SiLU(inplace=True),
+            )
+            self.fuse = nn.Sequential(
+                nn.Conv2d(mid * 4, c, kernel_size=1, bias=False),
+                _gn(c),
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            gp = self.gap(F.adaptive_avg_pool2d(x, 1))
+            gp = F.interpolate(gp, size=x.shape[-2:], mode="nearest")
+            cat = torch.cat([self.b1(x), self.b2(x), self.b4(x), gp], dim=1)
+            return F.silu(x + self.fuse(cat))
+
     class _SpatialTransformer2D(nn.Module):
         """Differentiable 2D warping & scaling-and-squaring SVF diffeomorphic integrator."""
 
@@ -548,13 +616,16 @@ def build_mouse_part_morph_net(cfg: MousePartMorphNetConfig) -> Any:
                 nn.SiLU(inplace=True),
                 _MicroResBlock(c3, c3, dilation=2),
             )
-            self.bottleneck = nn.Sequential(
+            bottleneck_layers: List[nn.Module] = [
                 nn.Conv2d(c3, c4, kernel_size=3, stride=2, padding=1, bias=False),
                 _gn(c4),
                 nn.SiLU(inplace=True),
                 _MicroResBlock(c4, c4, dilation=2),
                 _MicroResBlock(c4, c4, dilation=1),
-            )
+            ]
+            if config.use_aspp:
+                bottleneck_layers.append(_MicroASPP(c4))
+            self.bottleneck = nn.Sequential(*bottleneck_layers)
 
             # Decoder
             self.dec3 = _MicroResBlock(c4 + c3, c3, dilation=1)
@@ -593,12 +664,67 @@ def build_mouse_part_morph_net(cfg: MousePartMorphNetConfig) -> Any:
                 nn.Conv2d(max(8, c1 // 2), 1, kernel_size=1),
             )
 
+            # Fixed separable 7x7 Gaussian fluid regularizer for fold-free neural SVF
+            if config.smooth_svf:
+                rad = 3
+                sigma = 2.0
+                xs = torch.arange(-rad, rad + 1, dtype=torch.float32)
+                g1d = torch.exp(-0.5 * (xs / sigma).pow(2))
+                g1d = g1d / g1d.sum()
+                self.register_buffer(
+                    "svf_gauss_x", g1d.view(1, 1, 1, -1).repeat(2, 1, 1, 1)
+                )
+                self.register_buffer(
+                    "svf_gauss_y", g1d.view(1, 1, -1, 1).repeat(2, 1, 1, 1)
+                )
+
+            # Head 3: Anti-symmetric Canonical Orientation Verification (COV) head
+            if config.use_polarity_head:
+                pol_mid = min(24, max(16, c4 // 4))
+                self.polarity_head = nn.Sequential(
+                    nn.Linear(c4 * 2, pol_mid),
+                    nn.SiLU(inplace=True),
+                    nn.Linear(pol_mid, 1),
+                )
+
+        def _polarity_from_bottleneck(self, b: torch.Tensor) -> torch.Tensor:
+            if not self.cfg.use_polarity_head:
+                return b.new_zeros((b.shape[0],))
+            # Scale gradient into shared encoder so COV never dominates dense segmentation
+            b_pol = 0.35 * b + 0.65 * b.detach()
+            mid_w = max(1, int(b_pol.shape[-1]) // 2)
+            f_post = b_pol[:, :, :, :mid_w].mean(dim=(2, 3))
+            f_ant = b_pol[:, :, :, mid_w:].mean(dim=(2, 3))
+            # Anti-symmetric difference swaps sign under 180-deg rotation!
+            feat = torch.cat([f_ant - f_post, f_ant + f_post], dim=1)
+            return self.polarity_head(feat).squeeze(-1)
+
+        def predict_polarity_logit(self, x: torch.Tensor) -> torch.Tensor:
+            """Fast encoder-only forward pass for 180-deg inverted COV hard negatives."""
+            e1 = self.stem(x)
+            e2 = self.enc2(e1)
+            e3 = self.enc3(e2)
+            b = self.bottleneck(e3)
+            return self._polarity_from_bottleneck(b)
+
+        def _smooth_velocity(self, vel_raw: torch.Tensor) -> torch.Tensor:
+            if self.cfg.smooth_svf:
+                v = vel_raw
+                # Two separable 7x7 Gaussian passes (sigma_eff ~= 2.83 px, ONNX-native)
+                for _ in range(2):
+                    v = F.conv2d(v, self.svf_gauss_x, padding=(0, 3), groups=2)
+                    v = F.conv2d(v, self.svf_gauss_y, padding=(3, 0), groups=2)
+                return v
+            v = F.avg_pool2d(vel_raw, kernel_size=3, stride=1, padding=1)
+            return F.avg_pool2d(v, kernel_size=3, stride=1, padding=1)
+
         def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
             bsz = x.shape[0]
             e1 = self.stem(x)
             e2 = self.enc2(e1)
             e3 = self.enc3(e2)
             b = self.bottleneck(e3)
+            polarity_logit = self._polarity_from_bottleneck(b)
 
             d3 = self.dec3(
                 torch.cat(
@@ -635,9 +761,7 @@ def build_mouse_part_morph_net(cfg: MousePartMorphNetConfig) -> Any:
             )
 
             vel_raw = torch.tanh(self.svf_head(d1)) * float(self.cfg.max_flow_norm)
-            # Differentiable fluid smoothing (2x 3x3 average pool) guarantees fold-free warps
-            vel_norm = F.avg_pool2d(vel_raw, kernel_size=3, stride=1, padding=1)
-            vel_norm = F.avg_pool2d(vel_norm, kernel_size=3, stride=1, padding=1)
+            vel_norm = self._smooth_velocity(vel_raw)
             disp_norm = self.stn.integrate_svf(vel_norm)
 
             atlas_m = self.atlas_mask.expand(bsz, -1, -1, -1)
@@ -648,7 +772,14 @@ def build_mouse_part_morph_net(cfg: MousePartMorphNetConfig) -> Any:
 
             direct_logits = self.direct_head(d1)
             gate = torch.sigmoid(self.fusion_gate(torch.cat([d1, warped_probs], dim=1)))
-            fused_logits = direct_logits + gate * warped_logp
+            if self.cfg.head_mode == "svf_only":
+                # Pure diffeomorphic 3D atlas warp (keeps graph connected cleanly)
+                fused_logits = warped_logp + 0.0 * direct_logits
+            elif self.cfg.head_mode == "direct_only":
+                # Pure direct U-Net segmentation without atlas warp prior
+                fused_logits = direct_logits + 0.0 * warped_logp
+            else:
+                fused_logits = direct_logits + gate * warped_logp
             return {
                 "logits": fused_logits,
                 "direct_logits": direct_logits,
@@ -656,6 +787,7 @@ def build_mouse_part_morph_net(cfg: MousePartMorphNetConfig) -> Any:
                 "warped_probs": warped_probs,
                 "velocity": vel_norm,
                 "disp_norm": disp_norm,
+                "polarity_logit": polarity_logit,
             }
 
     return MousePartMorphNet(cfg)
@@ -663,6 +795,15 @@ def build_mouse_part_morph_net(cfg: MousePartMorphNetConfig) -> Any:
 
 def count_model_parameters(model: Any) -> int:
     return int(sum(p.numel() for p in model.parameters()))
+
+
+def _flip_input_180_torch(xb: Any) -> Any:
+    """Rotate a canonical ``(B, C_in, S, S)`` input tensor by 180 deg keeping static coords."""
+    torch = _require_torch()
+    xf = torch.flip(xb, dims=(-2, -1)).clone()
+    if xf.shape[1] >= 5:
+        xf[:, 3:5] = xb[:, 3:5]
+    return xf
 
 
 def compute_morph_net_loss(
@@ -673,20 +814,26 @@ def compute_morph_net_loss(
     has_part_label: Optional[Any] = None,
     silhouette_weight: float = 0.55,
     smoothness_weight: float = 0.08,
+    jacobian_weight: float = 1.5,
+    boundary_weight: float = 0.65,
+    tversky_weight: float = 0.55,
+    polarity_neg_logit: Optional[Any] = None,
+    polarity_weight: float = 0.18,
 ) -> Tuple[Any, Dict[str, float]]:
-    """Composite supervised + VoxelMorph diffeomorphic registration loss."""
+    """Composite supervised + boundary/Tversky + diffeomorphic Jacobian + COV loss."""
     torch = _require_torch()
     import torch.nn.functional as F
 
     logits = outputs["logits"]
     warped_mask = outputs["warped_mask"]
     vel = outputs["velocity"]
+    disp_norm = outputs["disp_norm"]
     n_cls = int(logits.shape[1])
 
     # Upweight minority anatomical regions (snout, ears, limbs, tail) over large torso/bg.
     if n_cls == 6:  # semantic: bg, head, snout, ear, torso, tail
         w = torch.tensor(
-            [0.35, 1.35, 2.40, 2.60, 1.00, 2.20],
+            [0.35, 1.35, 2.80, 2.90, 1.00, 2.30],
             device=logits.device,
             dtype=torch.float32,
         )
@@ -713,24 +860,38 @@ def compute_morph_net_loss(
         sup_logits = logits[sup_mask]
         sup_targets = target_part_ids[sup_mask].long()
         sup_fg = tgt_m[sup_mask]
-        loss_ce = F.cross_entropy(sup_logits, sup_targets, weight=w)
+        ce_map = F.cross_entropy(sup_logits, sup_targets, weight=w, reduction="none")
+        # Emphasize 3x3 anatomical part-transition boundaries inside foreground
+        if float(boundary_weight) > 0.0:
+            y_f = sup_targets.unsqueeze(1).float()
+            y_max = F.max_pool2d(y_f, kernel_size=3, stride=1, padding=1)
+            y_min = -F.max_pool2d(-y_f, kernel_size=3, stride=1, padding=1)
+            bnd = ((y_max != y_min).float() * sup_fg).squeeze(1)
+            loss_ce = (ce_map * (1.0 + float(boundary_weight) * bnd)).mean()
+        else:
+            loss_ce = ce_map.mean()
+
         probs = F.softmax(sup_logits, dim=1)
         tgt_oh = (
             F.one_hot(sup_targets.clamp(0, n_cls - 1), num_classes=n_cls)
             .permute(0, 3, 1, 2)
             .float()
         )
-        # Mask foreground Soft Dice inside the known Cutie mask for sharper part boundaries
+        # Foreground-masked Soft Dice + Recall-weighted Tversky for tiny parts (snout/ear/tail)
         fg_probs = probs[:, 1:] * sup_fg
         fg_tgt = tgt_oh[:, 1:] * sup_fg
-        inter = (fg_probs * fg_tgt).sum(dim=(0, 2, 3))
-        denom = fg_probs.sum(dim=(0, 2, 3)) + fg_tgt.sum(dim=(0, 2, 3))
-        dice_per_c = (2.0 * inter + 1.0) / (denom + 1.0)
+        tp = (fg_probs * fg_tgt).sum(dim=(0, 2, 3))
+        fp = (fg_probs * (1.0 - fg_tgt)).sum(dim=(0, 2, 3))
+        fn = ((1.0 - fg_probs) * fg_tgt).sum(dim=(0, 2, 3))
+        dice_per_c = (2.0 * tp + 1.0) / (2.0 * tp + fp + fn + 1.0)
         loss_dice = (1.0 - dice_per_c).mean()
+        tversky_per_c = (tp + 1.0) / (tp + 0.35 * fp + 0.65 * fn + 1.0)
+        loss_tversky = (1.0 - tversky_per_c).mean()
         fg_dice_val = float(dice_per_c.mean().detach().item())
     else:
         loss_ce = torch.zeros((), device=logits.device)
         loss_dice = torch.zeros((), device=logits.device)
+        loss_tversky = torch.zeros((), device=logits.device)
         fg_dice_val = 0.0
 
     # VoxelMorph silhouette registration loss (works even on unlabeled Cutie masks!)
@@ -739,16 +900,52 @@ def compute_morph_net_loss(
     sil_dice = (2.0 * sil_inter + 1.0) / (sil_denom + 1.0)
     loss_sil = (1.0 - sil_dice).mean() + 0.35 * F.l1_loss(warped_mask, tgt_m)
 
-    # Spatial diffusion regularizer on stationary velocity field ||grad v||^2
-    dv_dx = vel[:, :, :, 1:] - vel[:, :, :, :-1]
-    dv_dy = vel[:, :, 1:, :] - vel[:, :, :-1, :]
+    # Pixel-scaled spatial diffusion regularizer on stationary velocity field ||grad v_px||^2
+    H_v, W_v = int(vel.shape[-2]), int(vel.shape[-1])
+    px_scale = 0.5 * float(max(H_v, W_v) - 1)
+    dv_dx = (vel[:, :, :, 1:] - vel[:, :, :, :-1]) * px_scale
+    dv_dy = (vel[:, :, 1:, :] - vel[:, :, :-1, :]) * px_scale
     loss_smooth = (dv_dx * dv_dx).mean() + (dv_dy * dv_dy).mean()
+
+    # Explicit Diffeomorphic Jacobian Positivity Barrier on integrated warp phi = Id + u
+    ux_px = disp_norm[:, 0] * (0.5 * float(W_v - 1))
+    uy_px = disp_norm[:, 1] * (0.5 * float(H_v - 1))
+    dux_dx = ux_px[:, :-1, 1:] - ux_px[:, :-1, :-1]
+    dux_dy = ux_px[:, 1:, :-1] - ux_px[:, :-1, :-1]
+    duy_dx = uy_px[:, :-1, 1:] - uy_px[:, :-1, :-1]
+    duy_dy = uy_px[:, 1:, :-1] - uy_px[:, :-1, :-1]
+    det_j = (1.0 + dux_dx) * (1.0 + duy_dy) - dux_dy * duy_dx
+    loss_jac = F.relu(0.20 - det_j).pow(2).mean() + 0.01 * (det_j - 1.0).pow(2).mean()
+    folded_ratio = float((det_j <= 0.0).float().mean().detach().item())
+
+    # Canonical Orientation Verification (COV) contrastive BCE + margin loss
+    pol_pos = outputs.get("polarity_logit")
+    if (
+        pol_pos is not None
+        and polarity_neg_logit is not None
+        and float(polarity_weight) > 0.0
+    ):
+        ones = torch.ones_like(pol_pos)
+        zeros = torch.zeros_like(polarity_neg_logit)
+        loss_pol = (
+            0.5
+            * (
+                F.binary_cross_entropy_with_logits(pol_pos, ones)
+                + F.binary_cross_entropy_with_logits(polarity_neg_logit, zeros)
+            )
+            + 0.5 * F.softplus(-(pol_pos - polarity_neg_logit)).mean()
+        )
+    else:
+        loss_pol = torch.zeros((), device=logits.device)
 
     total = (
         loss_ce
-        + 1.15 * loss_dice
+        + 1.05 * loss_dice
+        + float(tversky_weight) * loss_tversky
         + float(silhouette_weight) * loss_sil
         + float(smoothness_weight) * loss_smooth
+        + float(jacobian_weight) * loss_jac
+        + float(polarity_weight) * loss_pol
     )
     return total, {
         "total": float(total.detach().item()),
@@ -757,6 +954,9 @@ def compute_morph_net_loss(
         "fg_dice": fg_dice_val,
         "sil_dice": float(sil_dice.mean().detach().item()),
         "smooth": float(loss_smooth.detach().item()),
+        "jac_loss": float(loss_jac.detach().item()),
+        "folded_ratio": folded_ratio,
+        "pol_loss": float(loss_pol.detach().item()),
     }
 
 
@@ -776,10 +976,17 @@ def save_morph_net_checkpoint(
     torch = _require_torch()
     out_path = Path(path).expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    # Preserve full FP32 precision for spatial grid & atlas probability buffers
+    fp32_buffer_names = {name for name, _buf in model.named_buffers()}
     state: Dict[str, Any] = {}
     for k, v in model.state_dict().items():
         t = v.detach().cpu()
-        if fp16 and t.is_floating_point() and t.ndim >= 2:
+        if (
+            fp16
+            and t.is_floating_point()
+            and t.ndim >= 2
+            and k not in fp32_buffer_names
+        ):
             t = t.half()
         state[k] = t
 
@@ -826,6 +1033,10 @@ def load_morph_net_checkpoint(
         cfg_dict["channels"] = tuple(int(c) for c in cfg_dict["channels"])
     if "part_names" in cfg_dict:
         cfg_dict["part_names"] = tuple(str(p) for p in cfg_dict["part_names"])
+    cfg_dict.setdefault("use_aspp", False)
+    cfg_dict.setdefault("head_mode", "dual_gated")
+    cfg_dict.setdefault("smooth_svf", False)
+    cfg_dict.setdefault("use_polarity_head", False)
     cfg = MousePartMorphNetConfig(**cfg_dict)
 
     model = build_mouse_part_morph_net(cfg)
@@ -872,9 +1083,14 @@ def export_morph_net_onnx(
 
         def forward(
             self, x: torch.Tensor
-        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             out = self.inner(x)
-            return out["logits"], out["warped_mask"], out["disp_norm"]
+            return (
+                out["logits"],
+                out["warped_mask"],
+                out["disp_norm"],
+                out["polarity_logit"],
+            )
 
     out_path = Path(output_path).expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -903,7 +1119,12 @@ def export_morph_net_onnx(
                     (dummy,),
                     tmp_name,
                     input_names=["input"],
-                    output_names=["logits", "warped_mask", "disp_norm"],
+                    output_names=[
+                        "logits",
+                        "warped_mask",
+                        "disp_norm",
+                        "polarity_logit",
+                    ],
                     dynamic_shapes={"x": {0: batch_dim}},
                     opset_version=18,
                     dynamo=True,
@@ -916,12 +1137,18 @@ def export_morph_net_onnx(
             if not exported_modern:
                 export_kwargs: Dict[str, Any] = {
                     "input_names": ["input"],
-                    "output_names": ["logits", "warped_mask", "disp_norm"],
+                    "output_names": [
+                        "logits",
+                        "warped_mask",
+                        "disp_norm",
+                        "polarity_logit",
+                    ],
                     "dynamic_axes": {
                         "input": {0: "batch"},
                         "logits": {0: "batch"},
                         "warped_mask": {0: "batch"},
                         "disp_norm": {0: "batch"},
+                        "polarity_logit": {0: "batch"},
                     },
                     "opset_version": 16,
                 }
@@ -989,6 +1216,7 @@ def verify_morph_net_onnx_parity(
             pt["logits"].numpy(),
             pt["warped_mask"].numpy(),
             pt["disp_norm"].numpy(),
+            pt["polarity_logit"].numpy(),
         )
 
     sess = ort.InferenceSession(
@@ -1034,6 +1262,10 @@ def load_morph_net_onnx_session(
         cfg_dict["channels"] = tuple(int(c) for c in cfg_dict["channels"])
     if "part_names" in cfg_dict:
         cfg_dict["part_names"] = tuple(str(p) for p in cfg_dict["part_names"])
+    cfg_dict.setdefault("use_aspp", False)
+    cfg_dict.setdefault("head_mode", "dual_gated")
+    cfg_dict.setdefault("smooth_svf", False)
+    cfg_dict.setdefault("use_polarity_head", False)
     cfg = MousePartMorphNetConfig(**cfg_dict)
 
     avail = list(ort.get_available_providers())
@@ -1057,477 +1289,6 @@ def load_morph_net_onnx_session(
 
     sess = ort.InferenceSession(str(resolved), providers=providers)
     return sess, cfg, dict(raw_meta.get("metadata") or {})
-
-
-# ---------------------------------------------------------------------------
-# Synthetic 3D Atlas + Cutie Mask Adaptation Dataset & Training Loop
-# ---------------------------------------------------------------------------
-
-
-def _augment_cutie_mask_edges(
-    mask: np.ndarray,
-    part_map: np.ndarray,
-    rng: np.random.Generator,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Apply realistic Cutie-style boundary roughness / slight morphological jitter."""
-    m_u8 = mask.astype(np.uint8)
-    op = float(rng.random())
-    if op < 0.25:
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        m_u8 = cv2.dilate(m_u8, k, iterations=1)
-    elif op < 0.45:
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        eroded = cv2.erode(m_u8, k, iterations=1)
-        if int(np.count_nonzero(eroded)) >= 20:
-            m_u8 = eroded
-    new_mask = m_u8 > 0
-    new_parts = part_map.copy()
-    new_parts[~new_mask] = 0
-    added = new_mask & (new_parts == 0)
-    if np.any(added) and np.any(new_parts > 0):
-        inv = (new_parts == 0).astype(np.uint8)
-        _d, nearest = cv2.distanceTransformWithLabels(
-            inv, cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL
-        )
-        ys, xs = np.nonzero(inv == 0)
-        if ys.size > 0:
-            idx_m = np.clip(nearest[added] - 1, 0, ys.size - 1)
-            new_parts[added] = new_parts[ys[idx_m], xs[idx_m]]
-    return new_mask, new_parts
-
-
-def _prepare_training_sample(
-    mask_sq: np.ndarray,
-    part_map_sq: np.ndarray,
-    rgb_sq: Optional[np.ndarray],
-    cfg: MousePartMorphNetConfig,
-    rng: np.random.Generator,
-    *,
-    is_train: bool = True,
-    rgb_dropout_prob: float = 0.40,
-    true_yaw_deg: Optional[float] = None,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Tight-crop normalize, canonically orient (+x anterior), and assemble input tensor."""
-    S = int(cfg.input_size)
-    raw_m = np.asarray(mask_sq, dtype=bool)
-    raw_p = np.asarray(part_map_sq, dtype=np.uint8)
-
-    # Match inference framing 1:1 via tight isotropic square crop mapping!
-    mapping = _build_square_mapping(raw_m, square_size=S, pad_ratio=0.24)
-    m = (
-        _crop_to_square(
-            raw_m.astype(np.uint8),
-            mapping,
-            interpolation=cv2.INTER_NEAREST,
-            border_value=0.0,
-        )
-        > 0
-    )
-    p = _crop_to_square(
-        raw_p,
-        mapping,
-        interpolation=cv2.INTER_NEAREST,
-        border_value=0.0,
-    ).astype(np.uint8)
-    rgb = (
-        _crop_to_square(
-            rgb_sq,
-            mapping,
-            interpolation=cv2.INTER_LINEAR,
-            border_value=0,
-        ).astype(np.uint8)
-        if rgb_sq is not None
-        else None
-    )
-
-    if cfg.canonical_align and np.any(m):
-        if true_yaw_deg is not None:
-            base_yaw = float(true_yaw_deg)
-        else:
-            pose = estimate_body_frame_pose(m)
-            base_yaw = math.degrees(math.atan2(pose.axial_vec[1], pose.axial_vec[0]))
-        jitter = float(rng.uniform(-22.0, 22.0)) if is_train else 0.0
-        rot_deg = base_yaw + jitter
-        m = (
-            _rotate_square_array(
-                m.astype(np.uint8),
-                rot_deg,
-                interpolation=cv2.INTER_NEAREST,
-                border_value=0,
-            )
-            > 0
-        )
-        p = _rotate_square_array(
-            p,
-            rot_deg,
-            interpolation=cv2.INTER_NEAREST,
-            border_value=0,
-        )
-        if rgb is not None:
-            rgb = _rotate_square_array(
-                rgb,
-                rot_deg,
-                interpolation=cv2.INTER_LINEAR,
-                border_value=(0, 0, 0),
-            )
-
-    if is_train:
-        m, p = _augment_cutie_mask_edges(m, p, rng)
-        if cfg.use_rgb and float(rng.random()) < float(rgb_dropout_prob):
-            rgb = None
-
-    x_feat = build_morph_input_tensor(m, square_rgb=rgb, use_rgb=cfg.use_rgb)
-    return x_feat, p.astype(np.int64), m.astype(np.float32)
-
-
-def train_mouse_part_morph_net(
-    train_config: MorphNetTrainConfig,
-    *,
-    log_callback: Optional[Callable[[str], None]] = None,
-    progress_callback: Optional[Callable[[int, str], None]] = None,
-    cancel_event: Optional[threading.Event] = None,
-) -> MorphNetTrainingReport:
-    """Train/optimize :class:`MousePartMorphNet` on 3D Mouse Atlas + optional Cutie masks."""
-    torch = _require_torch()
-    t0 = time.perf_counter()
-
-    def _log(msg: str) -> None:
-        if log_callback is not None:
-            log_callback(str(msg))
-
-    def _prog(pct: int, msg: str) -> None:
-        if progress_callback is not None:
-            progress_callback(int(max(0, min(100, pct))), str(msg))
-
-    cfg = train_config.model_config
-    device = resolve_morph_device(train_config.device)
-    rng_train = np.random.default_rng(int(train_config.seed))
-    rng_val = np.random.default_rng(int(train_config.seed) + 9973)
-    torch.manual_seed(int(train_config.seed))
-
-    atlas = Mouse3DAtlas()
-    S = int(cfg.input_size)
-
-    _log(
-        f"Synthesizing {train_config.num_train_samples} train + "
-        f"{train_config.num_val_samples} val 3D mouse atlas crops "
-        f"({S}x{S}, granularity={cfg.granularity}, view={cfg.camera_view})..."
-    )
-    _prog(4, "Generating synthetic 3D mouse training samples...")
-
-    train_x: List[np.ndarray] = []
-    train_y: List[np.ndarray] = []
-    train_m: List[np.ndarray] = []
-    train_has_lbl: List[bool] = []
-
-    for idx in range(int(train_config.num_train_samples)):
-        if cancel_event is not None and cancel_event.is_set():
-            raise InterruptedError("Training cancelled by user.")
-        rendered, syn_rgb = atlas.sample_random_training_example(
-            rng_train,
-            image_size=(S, S),
-            granularity=cfg.granularity,
-            camera_view=cfg.camera_view,
-            include_tail_prob=train_config.include_tail_prob,
-        )
-        xf, yf, mf = _prepare_training_sample(
-            rendered.binary_mask,
-            rendered.part_map,
-            syn_rgb,
-            cfg,
-            rng_train,
-            is_train=True,
-            rgb_dropout_prob=train_config.rgb_dropout_prob,
-            true_yaw_deg=rendered.pose.yaw_deg,
-        )
-        train_x.append(xf)
-        train_y.append(yf)
-        train_m.append(mf)
-        train_has_lbl.append(True)
-
-    # Optional adaptation/distillation from real Cutie instance masks via ANTs 3D SyN
-    num_cutie_adapted = 0
-    raw_cutie_crops = list(train_config.cutie_adaptation_crops or ())
-    if raw_cutie_crops:
-        _log(
-            f"Distilling ANTs 3D Atlas SyN pseudo-labels on {len(raw_cutie_crops)} "
-            "real Cutie instance mask(s)..."
-        )
-        _prog(14, "Running ANTs 3D Atlas SyN distillation on Cutie masks...")
-        syn_reg = ANTsMouseAtlasRegistrar(
-            ANTsRegistrationConfig(
-                camera_view=cfg.camera_view,
-                granularity=cfg.granularity,
-                work_size=S,
-                pyramid_sizes=(max(32, S // 2), S),
-                syn_iterations=(12, 8),
-            ),
-            atlas=atlas,
-        )
-        for c_idx, (c_rgb, c_mask) in enumerate(raw_cutie_crops):
-            if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("Training cancelled by user.")
-            res_pair = syn_reg.register_instance(
-                c_rgb,
-                c_mask,
-                instance_label=f"adapt_{c_idx}",
-                crop_size=max(S, 128),
-            )
-            if res_pair is None:
-                continue
-            crop_obj, reg_res = res_pair
-            sq_m = reg_res.square_fixed_mask
-            if not np.any(sq_m):
-                continue
-            mapping = _build_square_mapping(
-                crop_obj.work_mask, square_size=S, pad_ratio=0.24
-            )
-            sq_rgb = _crop_to_square(
-                crop_obj.work_rgb,
-                mapping,
-                interpolation=cv2.INTER_LINEAR,
-                border_value=0,
-            ).astype(np.uint8)
-            high_conf = float(reg_res.metrics.dice_final) >= float(
-                train_config.cutie_min_syn_dice
-            )
-            if high_conf:
-                pseudo_p = np.where(
-                    sq_m,
-                    np.argmax(reg_res.square_part_probs, axis=0) + 1,
-                    0,
-                ).astype(np.uint8)
-            else:
-                pseudo_p = np.zeros((S, S), dtype=np.uint8)
-            xf, yf, mf = _prepare_training_sample(
-                sq_m,
-                pseudo_p,
-                sq_rgb,
-                cfg,
-                rng_train,
-                is_train=True,
-                rgb_dropout_prob=train_config.rgb_dropout_prob * 0.5,
-                true_yaw_deg=reg_res.fitted_pose.yaw_deg,
-            )
-            train_x.append(xf)
-            train_y.append(yf)
-            train_m.append(mf)
-            train_has_lbl.append(high_conf)
-            num_cutie_adapted += 1
-
-    val_x: List[np.ndarray] = []
-    val_y: List[np.ndarray] = []
-    val_m: List[np.ndarray] = []
-    for _ in range(int(train_config.num_val_samples)):
-        rendered, syn_rgb = atlas.sample_random_training_example(
-            rng_val,
-            image_size=(S, S),
-            granularity=cfg.granularity,
-            camera_view=cfg.camera_view,
-            include_tail_prob=train_config.include_tail_prob,
-        )
-        xf, yf, mf = _prepare_training_sample(
-            rendered.binary_mask,
-            rendered.part_map,
-            syn_rgb,
-            cfg,
-            rng_val,
-            is_train=False,
-            rgb_dropout_prob=0.0,
-            true_yaw_deg=rendered.pose.yaw_deg,
-        )
-        val_x.append(xf)
-        val_y.append(yf)
-        val_m.append(mf)
-
-    tx_t = torch.from_numpy(np.stack(train_x, axis=0))
-    ty_t = torch.from_numpy(np.stack(train_y, axis=0))
-    tm_t = torch.from_numpy(np.stack(train_m, axis=0))
-    th_t = torch.tensor(train_has_lbl, dtype=torch.bool)
-
-    vx_t = torch.from_numpy(np.stack(val_x, axis=0))
-    vy_t = torch.from_numpy(np.stack(val_y, axis=0))
-    vm_t = torch.from_numpy(np.stack(val_m, axis=0))
-
-    model = build_mouse_part_morph_net(cfg).to(device)
-    param_count = count_model_parameters(model)
-    _log(
-        f"Built MousePartMorphNet ({cfg.preset}, {param_count:,} params) on {device}. "
-        f"Training {train_config.epochs} epoch(s)..."
-    )
-
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=float(train_config.learning_rate),
-        weight_decay=float(train_config.weight_decay),
-    )
-    epochs = max(1, int(train_config.epochs))
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=epochs, eta_min=float(train_config.learning_rate) * 0.05
-    )
-
-    n_train = tx_t.shape[0]
-    bs = max(2, min(int(train_config.batch_size), n_train))
-    best_val_dice = -1.0
-    best_val_loss = float("inf")
-    best_epoch = 1
-    best_state: Optional[Dict[str, Any]] = None
-    history: List[Dict[str, float]] = []
-
-    for ep in range(1, epochs + 1):
-        if cancel_event is not None and cancel_event.is_set():
-            raise InterruptedError("Training cancelled by user.")
-        model.train()
-        perm = torch.randperm(n_train)
-        tr_loss_acc = 0.0
-        tr_dice_acc = 0.0
-        n_batches = 0
-
-        for start in range(0, n_train, bs):
-            idx_b = perm[start : start + bs]
-            xb = tx_t[idx_b].to(device)
-            yb = ty_t[idx_b].to(device)
-            mb = tm_t[idx_b].to(device)
-            hb = th_t[idx_b].to(device)
-
-            optimizer.zero_grad(set_to_none=True)
-            out = model(xb)
-            loss, stats = compute_morph_net_loss(
-                out,
-                yb,
-                mb,
-                has_part_label=hb,
-                silhouette_weight=train_config.silhouette_loss_weight,
-                smoothness_weight=train_config.smoothness_loss_weight,
-            )
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=3.0)
-            optimizer.step()
-
-            tr_loss_acc += stats["total"]
-            tr_dice_acc += stats["fg_dice"]
-            n_batches += 1
-
-        scheduler.step()
-        train_loss = tr_loss_acc / max(1, n_batches)
-        train_dice = tr_dice_acc / max(1, n_batches)
-
-        # Validation evaluation under torch.inference_mode()
-        model.eval()
-        val_loss_acc = 0.0
-        val_dice_acc = 0.0
-        val_sil_acc = 0.0
-        n_val_b = 0
-        with torch.inference_mode():
-            for start in range(0, vx_t.shape[0], bs):
-                xb = vx_t[start : start + bs].to(device)
-                yb = vy_t[start : start + bs].to(device)
-                mb = vm_t[start : start + bs].to(device)
-                out = model(xb)
-                _vl, vstats = compute_morph_net_loss(
-                    out,
-                    yb,
-                    mb,
-                    silhouette_weight=train_config.silhouette_loss_weight,
-                    smoothness_weight=train_config.smoothness_loss_weight,
-                )
-                val_loss_acc += vstats["total"]
-                val_dice_acc += vstats["fg_dice"]
-                val_sil_acc += vstats["sil_dice"]
-                n_val_b += 1
-
-        val_loss = val_loss_acc / max(1, n_val_b)
-        val_dice = val_dice_acc / max(1, n_val_b)
-        val_sil = val_sil_acc / max(1, n_val_b)
-
-        row = {
-            "epoch": float(ep),
-            "train_loss": round(train_loss, 4),
-            "train_dice": round(train_dice, 4),
-            "val_loss": round(val_loss, 4),
-            "val_dice": round(val_dice, 4),
-            "val_sil_dice": round(val_sil, 4),
-        }
-        history.append(row)
-
-        if val_dice > best_val_dice:
-            best_val_dice = val_dice
-            best_val_loss = val_loss
-            best_epoch = ep
-            best_state = {
-                k: v.detach().cpu().clone() for k, v in model.state_dict().items()
-            }
-
-        pct = 20 + int(round(75.0 * float(ep) / float(epochs)))
-        _prog(
-            pct, f"Epoch {ep}/{epochs} — val_dice={val_dice:.3f}, loss={val_loss:.3f}"
-        )
-        _log(
-            f"Epoch {ep:02d}/{epochs:02d} | train_loss={train_loss:.4f} "
-            f"train_dice={train_dice:.3f} | val_loss={val_loss:.4f} "
-            f"val_dice={val_dice:.3f} | warp_sil_dice={val_sil:.3f}"
-        )
-
-    if best_state is not None:
-        model.load_state_dict(best_state, strict=True)
-
-    ckpt_path_str: Optional[str] = None
-    ckpt_size_kb = 0.0
-    if train_config.save_path is not None:
-        saved = save_morph_net_checkpoint(
-            model,
-            train_config.save_path,
-            metadata={
-                "param_count": param_count,
-                "best_epoch": best_epoch,
-                "best_val_dice": round(best_val_dice, 4),
-                "best_val_loss": round(best_val_loss, 4),
-                "num_synthetic_train": int(train_config.num_train_samples),
-                "num_cutie_adapted": int(num_cutie_adapted),
-            },
-            fp16=True,
-        )
-        ckpt_path_str = str(saved)
-        ckpt_size_kb = round(saved.stat().st_size / 1024.0, 2)
-        _log(f"Saved compact FP16 checkpoint ({ckpt_size_kb:.1f} KB) to {saved}")
-
-    onnx_path_str: Optional[str] = None
-    if train_config.export_onnx_path is not None:
-        try:
-            exported = export_morph_net_onnx(
-                model,
-                train_config.export_onnx_path,
-                metadata={
-                    "param_count": param_count,
-                    "best_epoch": best_epoch,
-                    "best_val_dice": round(best_val_dice, 4),
-                    "best_val_loss": round(best_val_loss, 4),
-                },
-            )
-            onnx_path_str = str(exported)
-            _log(f"Exported ONNX model to {exported}")
-        except Exception as exc:
-            _log(f"[WARN] ONNX export skipped/failed: {exc}")
-
-    elapsed = time.perf_counter() - t0
-    _prog(100, f"Training complete (best val Dice {best_val_dice:.3f})")
-
-    return MorphNetTrainingReport(
-        checkpoint_path=ckpt_path_str,
-        onnx_path=onnx_path_str,
-        device_used=device,
-        param_count=param_count,
-        checkpoint_size_kb=ckpt_size_kb,
-        best_epoch=best_epoch,
-        best_val_dice=round(best_val_dice, 4),
-        best_val_loss=round(best_val_loss, 4),
-        final_train_loss=round(history[-1]["train_loss"], 4) if history else 0.0,
-        num_synthetic_train=int(train_config.num_train_samples),
-        num_cutie_adapted=int(num_cutie_adapted),
-        elapsed_sec=round(elapsed, 2),
-        history=history,
-        model_config=asdict(cfg),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1594,8 +1355,8 @@ class MousePartMorphNetPredictor:
 
     def _run_raw_forward(
         self, x_np: np.ndarray
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Run backend forward pass returning ``(probs_full, warped_mask, disp_norm)``."""
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        """Run backend forward pass returning ``(probs_full, warped_mask, disp_norm, pol_prob)``."""
         if self.backend == "onnxruntime":
             out_list = self.onnx_session.run(
                 None, {"input": x_np[None, ...].astype(np.float32)}
@@ -1608,7 +1369,12 @@ class MousePartMorphNetPredictor:
             else:
                 warped_m = (1.0 - probs_full[0]).astype(np.float32)
                 disp_n = np.asarray(out_list[1][0], dtype=np.float32)
-            return probs_full, warped_m, disp_n
+            if len(out_list) >= 4 and self.cfg.use_polarity_head:
+                pl = float(np.asarray(out_list[3]).reshape(-1)[0])
+                pol_prob = float(1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, pl)))))
+            else:
+                pol_prob = 0.5
+            return probs_full, warped_m, disp_n, pol_prob
 
         torch = _require_torch()
         import torch.nn.functional as F
@@ -1619,7 +1385,12 @@ class MousePartMorphNetPredictor:
             probs_full = F.softmax(out["logits"], dim=1)[0].detach().cpu().numpy()
             warped_m = out["warped_mask"][0, 0].detach().cpu().numpy()
             disp_n = out["disp_norm"][0].detach().cpu().numpy()
-        return probs_full, warped_m, disp_n
+            if self.cfg.use_polarity_head and "polarity_logit" in out:
+                pl = float(out["polarity_logit"][0].detach().cpu().item())
+                pol_prob = float(1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, pl)))))
+            else:
+                pol_prob = 0.5
+        return probs_full, warped_m, disp_n, pol_prob
 
     def predict_crop(
         self,
@@ -1628,6 +1399,7 @@ class MousePartMorphNetPredictor:
         instance_label: str = "mouse",
         polarity_override: str = "auto",
         velocity_xy: Optional[Tuple[float, float]] = None,
+        camera_view: Optional[str] = None,
     ) -> AtlasRegistrationResult:
         """Predict dense body-part probabilities & diffeomorphic warp field on ``crop``."""
         t0 = time.perf_counter()
@@ -1636,14 +1408,8 @@ class MousePartMorphNetPredictor:
         wh, ww = work_mask.shape
 
         mapping = _build_square_mapping(work_mask, square_size=S, pad_ratio=0.24)
-        square_mask = (
-            _crop_to_square(
-                work_mask.astype(np.uint8),
-                mapping,
-                interpolation=cv2.INTER_NEAREST,
-                border_value=0.0,
-            )
-            > 0
+        square_mask = _crop_mask_to_square_area_preserving(
+            work_mask, mapping, threshold=0.15
         )
         square_rgb = (
             _crop_to_square(
@@ -1676,16 +1442,16 @@ class MousePartMorphNetPredictor:
 
         def _forward_at_angle(
             angle: float,
-        ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
             if abs(angle) > 1e-3:
                 m_rot = (
                     _rotate_square_array(
-                        square_mask.astype(np.uint8),
+                        square_mask.astype(np.float32),
                         angle,
-                        interpolation=cv2.INTER_NEAREST,
-                        border_value=0,
+                        interpolation=cv2.INTER_LINEAR,
+                        border_value=0.0,
                     )
-                    > 0
+                    > 0.35
                 )
                 rgb_rot = (
                     _rotate_square_array(
@@ -1704,14 +1470,14 @@ class MousePartMorphNetPredictor:
             x_np = build_morph_input_tensor(
                 m_rot, square_rgb=rgb_rot, use_rgb=self.cfg.use_rgb
             )
-            probs_full, warped_m, disp_n = self._run_raw_forward(x_np)
+            probs_full, warped_m, disp_n, pol_prob = self._run_raw_forward(x_np)
             fg_p = probs_full[1:]
             if np.any(m_rot):
                 peak = float(np.max(fg_p, axis=0)[m_rot].mean())
             else:
                 peak = 0.0
             sil_d, _ = _binary_dice_and_iou(warped_m >= 0.45, m_rot)
-            return fg_p, warped_m, disp_n, 0.55 * peak + 0.45 * sil_d
+            return fg_p, warped_m, disp_n, 0.55 * peak + 0.45 * sil_d, pol_prob
 
         pol_mode = str(polarity_override).strip().lower()
         polarity_margin = 1.0
@@ -1742,55 +1508,111 @@ class MousePartMorphNetPredictor:
             else:
                 polarity_cue = "geometry"
 
-            need_dual_eval = (
+            eff_view = (
+                str(camera_view or self.cfg.camera_view or "auto").strip().lower()
+            )
+            is_oblique_or_side = eff_view in {"oblique", "side"}
+            is_upright_oblique = is_oblique_or_side and (
+                abs(math.sin(math.radians(rot_deg))) > 0.45
+            )
+            is_degenerate_pca = bool(
+                cues.get("is_foreshortened_or_huddled")
+                or float(pose_frame.aspect_ratio) < 1.38
+            )
+
+            def _score_orientation(
+                ang: float,
+                base_sc: float,
+                pol_p: float,
+            ) -> float:
+                rad_a = math.radians(ang)
+                hx, hy = math.cos(rad_a), math.sin(rad_a)
+                sc = float(base_sc)
+                if self.cfg.use_polarity_head:
+                    sc += 0.52 * float(pol_p)
+                if tail_vec is not None:
+                    sc += 0.35 * (hx * tail_vec[0] + hy * tail_vec[1])
+                if vel_vec is not None:
+                    v_str = float(cues.get("velocity_strength", 1.0))
+                    sc += 0.28 * v_str * (hx * vel_vec[0] + hy * vel_vec[1])
+                if is_oblique_or_side and (abs(hy) > 0.45 or is_degenerate_pca):
+                    # In oblique/side views, upright/rearing rodents elevate the head (-y).
+                    sc += 0.30 * (-hy)
+                if prev_h is not None:
+                    sc += 0.18 * (hx * prev_h[0] + hy * prev_h[1])
+                if tail_vec is None and taper_vec is not None:
+                    sc += 0.10 * (hx * taper_vec[0] + hy * taper_vec[1])
+                if tail_vec is None and rgb_vec is not None:
+                    sc += 0.09 * (hx * rgb_vec[0] + hy * rgb_vec[1])
+                return sc
+
+            # Evaluate primary orientation first; trigger 2-way or 4-way COV verification when needed.
+            p0, wm0, d0, raw_sc0, pol0 = _forward_at_angle(rot_deg)
+            cov_uncertain = bool(self.cfg.use_polarity_head and pol0 < 0.72)
+            need_multi_eval = (
                 prev_h is None
                 or tail_vec is not None
                 or vel_vec is not None
-                or bool(cues.get("is_foreshortened_or_huddled"))
+                or is_upright_oblique
+                or is_degenerate_pca
+                or cov_uncertain
             )
-            if need_dual_eval:
-                p0, wm0, d0, sc0 = _forward_at_angle(rot_deg)
-                p1, wm1, d1, sc1 = _forward_at_angle(rot_deg + 180.0)
-                r0 = math.radians(rot_deg)
-                r1 = math.radians(rot_deg + 180.0)
-                h0 = (math.cos(r0), math.sin(r0))
-                h1 = (math.cos(r1), math.sin(r1))
-                if tail_vec is not None:
-                    sc0 += 0.35 * (h0[0] * tail_vec[0] + h0[1] * tail_vec[1])
-                    sc1 += 0.35 * (h1[0] * tail_vec[0] + h1[1] * tail_vec[1])
-                if vel_vec is not None:
-                    v_str = float(cues.get("velocity_strength", 1.0))
-                    sc0 += 0.28 * v_str * (h0[0] * vel_vec[0] + h0[1] * vel_vec[1])
-                    sc1 += 0.28 * v_str * (h1[0] * vel_vec[0] + h1[1] * vel_vec[1])
-                if prev_h is not None:
-                    sc0 += 0.20 * (h0[0] * prev_h[0] + h0[1] * prev_h[1])
-                    sc1 += 0.20 * (h1[0] * prev_h[0] + h1[1] * prev_h[1])
-                if tail_vec is None and taper_vec is not None:
-                    sc0 += 0.10 * (h0[0] * taper_vec[0] + h0[1] * taper_vec[1])
-                    sc1 += 0.10 * (h1[0] * taper_vec[0] + h1[1] * taper_vec[1])
-                if tail_vec is None and rgb_vec is not None:
-                    sc0 += 0.09 * (h0[0] * rgb_vec[0] + h0[1] * rgb_vec[1])
-                    sc1 += 0.09 * (h1[0] * rgb_vec[0] + h1[1] * rgb_vec[1])
+            if need_multi_eval:
+                cand_angles = [rot_deg, rot_deg + 180.0]
+                if is_degenerate_pca:
+                    # Near-circular/rearing silhouettes have degenerate PCA axes: test +/-90 deg too!
+                    cand_angles.extend([rot_deg + 90.0, rot_deg - 90.0])
 
-                polarity_margin = float(abs(sc0 - sc1))
-                if sc1 > sc0 + 0.015:
-                    rot_deg += 180.0
-                    fg_probs_rot, warped_m_rot, disp_norm_rot = p1, wm1, d1
-                else:
-                    fg_probs_rot, warped_m_rot, disp_norm_rot = p0, wm0, d0
-            else:
-                fg_probs_rot, warped_m_rot, disp_norm_rot, _ = _forward_at_angle(
-                    rot_deg
+                cand_results = [
+                    (
+                        _score_orientation(rot_deg, raw_sc0, pol0),
+                        rot_deg,
+                        p0,
+                        wm0,
+                        d0,
+                    )
+                ]
+                for ang_c in cand_angles[1:]:
+                    pc, wmc, dc, raw_scc, polc = _forward_at_angle(ang_c)
+                    cand_results.append(
+                        (_score_orientation(ang_c, raw_scc, polc), ang_c, pc, wmc, dc)
+                    )
+
+                # Slight hysteresis (+0.015) favoring primary orientation on exact ties
+                best_idx = 0
+                best_sc = cand_results[0][0]
+                for idx_c in range(1, len(cand_results)):
+                    if cand_results[idx_c][0] > best_sc + 0.015:
+                        best_sc = cand_results[idx_c][0]
+                        best_idx = idx_c
+                second_sc = max(
+                    (
+                        cand_results[i][0]
+                        for i in range(len(cand_results))
+                        if i != best_idx
+                    ),
+                    default=best_sc - 1.0,
                 )
+                polarity_margin = float(max(0.0, best_sc - second_sc))
+                _, rot_deg, fg_probs_rot, warped_m_rot, disp_norm_rot = cand_results[
+                    best_idx
+                ]
+                if self.cfg.use_polarity_head and tail_vec is None and vel_vec is None:
+                    if is_oblique_or_side and -math.sin(math.radians(rot_deg)) > 0.45:
+                        polarity_cue = "gravity_rearing"
+                    else:
+                        polarity_cue = "cov_head"
+            else:
+                fg_probs_rot, warped_m_rot, disp_norm_rot = p0, wm0, d0
         else:
-            fg_probs_rot, warped_m_rot, disp_norm_rot, _ = _forward_at_angle(rot_deg)
+            fg_probs_rot, warped_m_rot, disp_norm_rot, _, _ = _forward_at_angle(rot_deg)
 
-        # Rotate predictions back to square crop frame
+        # Rotate predictions back to square crop frame (keep continuous before upsampling!)
         K = fg_probs_rot.shape[0]
         if abs(rot_deg) > 1e-3:
-            sq_probs = np.zeros((K, S, S), dtype=np.float32)
+            sq_probs_cont = np.zeros((K, S, S), dtype=np.float32)
             for k in range(K):
-                sq_probs[k] = _rotate_square_array(
+                sq_probs_cont[k] = _rotate_square_array(
                     fg_probs_rot[k],
                     -rot_deg,
                     interpolation=cv2.INTER_LINEAR,
@@ -1818,26 +1640,27 @@ class MousePartMorphNetPredictor:
             )
             disp_px = np.stack([dx_r, dy_r], axis=0).astype(np.float32)
         else:
-            sq_probs = fg_probs_rot.astype(np.float32, copy=False)
+            sq_probs_cont = fg_probs_rot.astype(np.float32, copy=False)
             warped_m_sq = warped_m_rot.astype(np.float32, copy=False)
             disp_px = (disp_norm_rot * (0.5 * (S - 1))).astype(np.float32)
 
+        # Remap continuous probabilities to native work_crop resolution BEFORE masking
+        # and Voronoi-fill any thin foreground tips so argmax never defaults to class 0!
+        work_probs = np.zeros((K, wh, ww), dtype=np.float32)
+        for k in range(K):
+            work_probs[k] = _square_to_crop(
+                sq_probs_cont[k],
+                mapping,
+                interpolation=cv2.INTER_LINEAR,
+                border_value=0.0,
+            )
+        work_probs = _fill_uncovered_work_probs(work_probs, work_mask)
+
+        sq_probs = sq_probs_cont.copy()
         sq_probs[:, ~square_mask] = 0.0
         denom = np.sum(sq_probs, axis=0, keepdims=True)
         sq_probs = np.where(
             denom > 1e-6, sq_probs / np.maximum(denom, 1e-6), 0.0
-        ).astype(np.float32)
-
-        # Remap back to native work_crop resolution
-        work_probs = np.zeros((K, wh, ww), dtype=np.float32)
-        for k in range(K):
-            work_probs[k] = _square_to_crop(
-                sq_probs[k], mapping, interpolation=cv2.INTER_LINEAR, border_value=0.0
-            )
-        work_probs[:, ~work_mask] = 0.0
-        w_denom = np.sum(work_probs, axis=0, keepdims=True)
-        work_probs = np.where(
-            w_denom > 1e-6, work_probs / np.maximum(w_denom, 1e-6), 0.0
         ).astype(np.float32)
 
         # Estimate heading vector for temporal continuity
@@ -1957,6 +1780,7 @@ class MousePartMorphNetPredictor:
         crop_padding_ratio: float = 0.12,
         polarity_override: str = "auto",
         velocity_xy: Optional[Tuple[float, float]] = None,
+        camera_view: Optional[str] = None,
     ) -> Optional[Tuple[_InstanceCrop, AtlasRegistrationResult]]:
         crop = _prepare_instance_crop(
             frame_rgb,
@@ -1979,6 +1803,7 @@ class MousePartMorphNetPredictor:
             instance_label=instance_label,
             polarity_override=polarity_override,
             velocity_xy=vel_work,
+            camera_view=camera_view,
         )
 
 
@@ -1996,6 +1821,8 @@ __all__ = [
     "default_morph_net_checkpoint_path",
     "ensure_default_morph_net_checkpoint",
     "export_morph_net_onnx",
+    "fine_tune_mouse_part_morph_net",
+    "generate_synthetic_morph_dataset",
     "load_morph_net_checkpoint",
     "load_morph_net_onnx_session",
     "resolve_morph_device",

@@ -39,6 +39,7 @@ from annolid.engine.cli_commands.agent_ops import (
 )
 from annolid.engine.cli_commands.behavior_ops import (
     _cmd_behavior_search,
+    _cmd_benchmark_body_parts,
     _cmd_benchmark_pose,
     _cmd_blind,
     _cmd_body_part_ethogram,
@@ -151,6 +152,7 @@ __all__ = [
     "_cmd_behavior_irr",
     "_cmd_behavior_qc",
     "_cmd_behavior_search",
+    "_cmd_benchmark_body_parts",
     "_cmd_benchmark_pose",
     "_cmd_blind",
     "_cmd_body_part_ethogram",

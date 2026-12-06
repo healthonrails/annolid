@@ -864,6 +864,50 @@ def run_train_mouse_part_net_cli(
     return 0
 
 
+def run_benchmark_body_parts_cli(
+    *,
+    threejs_dir: Optional[str | Path] = None,
+    train_dataset_dir: Optional[str | Path] = None,
+    output_dir: str | Path = "output/mouse_3d_body_part_paper_benchmark",
+    device: str = "cpu",
+    seed: int = 42,
+    quick: bool = False,
+    budgets: Optional[Sequence[int]] = None,
+    no_figures: bool = False,
+    json_stdout: bool = False,
+) -> int:
+    """Execute ``annolid-run benchmark-body-parts`` and return process exit code."""
+    from annolid.segmentation.body_part_benchmark import (
+        run_body_part_paper_benchmark,
+    )
+
+    try:
+        report = run_body_part_paper_benchmark(
+            threejs_dir=threejs_dir,
+            train_dataset_dir=train_dataset_dir,
+            output_dir=output_dir,
+            device=device,
+            seed=int(seed),
+            quick=bool(quick),
+            budgets=budgets,
+            render_figures=not bool(no_figures),
+            verbose=not bool(json_stdout),
+        )
+    except (
+        FileNotFoundError,
+        ValueError,
+        OSError,
+        RuntimeError,
+        ImportError,
+    ) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    if json_stdout:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0
+
+
 __all__ = [
     "ATLAS_GRANULARITY_SPECS",
     "FramePartEstimationResult",
@@ -874,6 +918,7 @@ __all__ = [
     "VALID_MOUSE_PART_METHODS",
     "estimate_mouse_body_parts_on_frame",
     "extract_cutie_instance_crops_from_video",
+    "run_benchmark_body_parts_cli",
     "run_mouse_body_part_video_registration",
     "run_register_mouse_parts_cli",
     "run_train_mouse_part_net_cli",
