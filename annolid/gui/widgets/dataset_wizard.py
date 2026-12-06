@@ -36,7 +36,9 @@ def _apply_label_tone(
     label.setProperty("_annolid_tone_extra", extra)
     color = semantic_color(tone, widget=label)
     suffix = f" {extra.strip()}" if extra and extra.strip() else ""
-    label.setStyleSheet(f"color: {color};{suffix}")
+    qss = f"color: {color};{suffix}"
+    if label.styleSheet() != qss:
+        label.setStyleSheet(qss)
 
 
 def _refresh_toned_labels(root: QtWidgets.QWidget) -> None:
@@ -116,6 +118,7 @@ class _FormatCard(QtWidgets.QFrame):
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent)
         self._selected = False
+        self._refreshing_style = False
         self.setFrameStyle(QtWidgets.QFrame.StyledPanel)
         self.setCursor(QtGui.QCursor(Qt.PointingHandCursor))
         self.refresh_style()
@@ -131,32 +134,52 @@ class _FormatCard(QtWidgets.QFrame):
             self.refresh_style()
 
     def refresh_style(self) -> None:
-        dark = is_dark_theme(self)
-        accent = semantic_color("accent", widget=self)
-        border = accent if self._selected else ("#374151" if dark else "#D1D5DB")
-        border_width = "2px" if self._selected else "1px"
-        bg = (
-            ("#172334" if dark else "#EFF6FF")
-            if self._selected
-            else ("#151B23" if dark else "#FFFFFF")
-        )
-        self.setStyleSheet(
-            f"_FormatCard {{"
-            f" border: {border_width} solid {border};"
-            f" border-radius: 8px;"
-            f" background-color: {bg};"
-            f" padding: 4px;"
-            f"}}"
-            f"_FormatCard:hover {{"
-            f" border-color: {accent};"
-            f"}}"
-        )
+        if getattr(self, "_refreshing_style", False):
+            return
+        self._refreshing_style = True
+        try:
+            theme_widget = self.parentWidget() or self
+            selected = bool(getattr(self, "_selected", False))
+            dark = is_dark_theme(theme_widget)
+            accent = semantic_color("accent", widget=theme_widget)
+            border = accent if selected else ("#374151" if dark else "#D1D5DB")
+            border_width = "2px" if selected else "1px"
+            bg = (
+                ("#172334" if dark else "#EFF6FF")
+                if selected
+                else ("#151B23" if dark else "#FFFFFF")
+            )
+            qss = (
+                f"_FormatCard {{"
+                f" border: {border_width} solid {border};"
+                f" border-radius: 8px;"
+                f" background-color: {bg};"
+                f" padding: 4px;"
+                f"}}"
+                f"_FormatCard:hover {{"
+                f" border-color: {accent};"
+                f"}}"
+            )
+            if self.styleSheet() != qss:
+                self.setStyleSheet(qss)
+        finally:
+            self._refreshing_style = False
 
     def changeEvent(self, event: QtCore.QEvent) -> None:
         super().changeEvent(event)
-        if event.type() in (QtCore.QEvent.PaletteChange, QtCore.QEvent.StyleChange):
+        if getattr(self, "_refreshing_style", False):
+            return
+        if event is not None and event.type() in (
+            QtCore.QEvent.PaletteChange,
+            QtCore.QEvent.ApplicationPaletteChange,
+            QtCore.QEvent.StyleChange,
+        ):
             self.refresh_style()
-            _refresh_toned_labels(self)
+            self._refreshing_style = True
+            try:
+                _refresh_toned_labels(self)
+            finally:
+                self._refreshing_style = False
 
 
 class SelectAnnotationsPage(QtWidgets.QWizardPage):
@@ -233,8 +256,18 @@ class SelectAnnotationsPage(QtWidgets.QWizardPage):
 
     def changeEvent(self, event: QtCore.QEvent) -> None:
         super().changeEvent(event)
-        if event.type() in (QtCore.QEvent.PaletteChange, QtCore.QEvent.StyleChange):
-            _refresh_toned_labels(self)
+        if getattr(self, "_refreshing_theme_styles", False):
+            return
+        if event is not None and event.type() in (
+            QtCore.QEvent.PaletteChange,
+            QtCore.QEvent.ApplicationPaletteChange,
+            QtCore.QEvent.StyleChange,
+        ):
+            self._refreshing_theme_styles = True
+            try:
+                _refresh_toned_labels(self)
+            finally:
+                self._refreshing_theme_styles = False
 
     def _browse_dir(self, line_edit: QtWidgets.QLineEdit, caption: str) -> None:
         """Helper to browse for a directory."""
@@ -599,10 +632,20 @@ class SelectFormatPage(QtWidgets.QWizardPage):
 
     def changeEvent(self, event: QtCore.QEvent) -> None:
         super().changeEvent(event)
-        if event.type() in (QtCore.QEvent.PaletteChange, QtCore.QEvent.StyleChange):
-            _refresh_toned_labels(self)
-            for card, _radio in self._format_cards:
-                card.refresh_style()
+        if getattr(self, "_refreshing_theme_styles", False):
+            return
+        if event is not None and event.type() in (
+            QtCore.QEvent.PaletteChange,
+            QtCore.QEvent.ApplicationPaletteChange,
+            QtCore.QEvent.StyleChange,
+        ):
+            self._refreshing_theme_styles = True
+            try:
+                for card, _radio in getattr(self, "_format_cards", ()):
+                    card.refresh_style()
+                _refresh_toned_labels(self)
+            finally:
+                self._refreshing_theme_styles = False
 
     def get_format(self) -> str:
         checked = self.format_group.checkedButton()
@@ -769,8 +812,18 @@ class ConfigureSplitPage(QtWidgets.QWizardPage):
 
     def changeEvent(self, event: QtCore.QEvent) -> None:
         super().changeEvent(event)
-        if event.type() in (QtCore.QEvent.PaletteChange, QtCore.QEvent.StyleChange):
-            _refresh_toned_labels(self)
+        if getattr(self, "_refreshing_theme_styles", False):
+            return
+        if event is not None and event.type() in (
+            QtCore.QEvent.PaletteChange,
+            QtCore.QEvent.ApplicationPaletteChange,
+            QtCore.QEvent.StyleChange,
+        ):
+            self._refreshing_theme_styles = True
+            try:
+                _refresh_toned_labels(self)
+            finally:
+                self._refreshing_theme_styles = False
 
     def _default_dataset_subfolder_name(self) -> str:
         wizard = self.wizard()
@@ -1017,8 +1070,18 @@ class ExportProgressPage(QtWidgets.QWizardPage):
 
     def changeEvent(self, event: QtCore.QEvent) -> None:
         super().changeEvent(event)
-        if event.type() in (QtCore.QEvent.PaletteChange, QtCore.QEvent.StyleChange):
-            _refresh_toned_labels(self)
+        if getattr(self, "_refreshing_theme_styles", False):
+            return
+        if event is not None and event.type() in (
+            QtCore.QEvent.PaletteChange,
+            QtCore.QEvent.ApplicationPaletteChange,
+            QtCore.QEvent.StyleChange,
+        ):
+            self._refreshing_theme_styles = True
+            try:
+                _refresh_toned_labels(self)
+            finally:
+                self._refreshing_theme_styles = False
 
     def initializePage(self) -> None:
         self._export_complete = False

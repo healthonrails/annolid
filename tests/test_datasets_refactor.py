@@ -1256,3 +1256,72 @@ def test_convert_coco_dialog_and_wizard_dual_storage_deduplication(
         )
     finally:
         wiz_missing.close()
+
+
+def test_dataset_export_wizard_theme_switches_and_card_style_reentrancy() -> None:
+    app = _ensure_qapp()
+    from qtpy import QtCore, QtGui
+
+    from annolid.gui.theme import active_theme_name, apply_theme
+    from annolid.gui.widgets.dataset_wizard import DatasetExportWizard
+
+    previous_theme = active_theme_name()
+    wizard = None
+    try:
+        # Constructing DatasetExportWizard under an active app stylesheet previously
+        # recursed infinitely between _FormatCard.refresh_style() and changeEvent().
+        apply_theme(app, "dark", refresh=False)
+        wizard = DatasetExportWizard()
+        wizard.show()
+        app.processEvents()
+
+        cards = [card for card, _radio in wizard.select_format_page._format_cards]
+        assert "#172334" in cards[0].styleSheet()
+        assert "#151B23" in cards[1].styleSheet()
+
+        # Re-sending StyleChange/PaletteChange must not recurse or crash.
+        QtCore.QCoreApplication.sendEvent(
+            cards[0], QtCore.QEvent(QtCore.QEvent.StyleChange)
+        )
+        QtCore.QCoreApplication.sendEvent(
+            cards[0], QtCore.QEvent(QtCore.QEvent.PaletteChange)
+        )
+
+        # Clicking another format card updates selection styling cleanly under dark theme.
+        cards[1].clicked.emit()
+        app.processEvents()
+        assert "#151B23" in cards[0].styleSheet()
+        assert "#172334" in cards[1].styleSheet()
+
+        # Live theme transitions while open must update card styling without crashing
+        # when QApplication switches style/stylesheet underneath QWizard + QTableWidget.
+        apply_theme(app, "light", refresh=True)
+        app.processEvents()
+        assert "#FFFFFF" in cards[0].styleSheet()
+        assert "#EFF6FF" in cards[1].styleSheet()
+
+        apply_theme(app, "modern", refresh=True)
+        app.processEvents()
+        assert "#151B23" in cards[0].styleSheet()
+        assert "#172334" in cards[1].styleSheet()
+
+        # In system theme, switching page palette dark -> light must not get stuck on
+        # the card's previously applied dark stylesheet background.
+        apply_theme(app, "", refresh=True)
+        dark_pal = QtGui.QPalette()
+        dark_pal.setColor(QtGui.QPalette.Window, QtGui.QColor("#121418"))
+        wizard.select_format_page.setPalette(dark_pal)
+        app.processEvents()
+        assert "#151B23" in cards[0].styleSheet()
+        assert "#172334" in cards[1].styleSheet()
+
+        light_pal = QtGui.QPalette()
+        light_pal.setColor(QtGui.QPalette.Window, QtGui.QColor("#ffffff"))
+        wizard.select_format_page.setPalette(light_pal)
+        app.processEvents()
+        assert "#FFFFFF" in cards[0].styleSheet()
+        assert "#EFF6FF" in cards[1].styleSheet()
+    finally:
+        if wizard is not None:
+            wizard.close()
+        apply_theme(app, previous_theme, refresh=False)

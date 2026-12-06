@@ -108,6 +108,22 @@ def apply_system_theme(app: Optional[QtWidgets.QApplication]) -> None:
             logger.debug("Failed restoring system font", exc_info=True)
 
 
+def _set_app_style_safely(app: QtWidgets.QApplication, style_name: str) -> None:
+    """Switch QApplication style safely without tearing down a style under active QSS."""
+    try:
+        if app.styleSheet():
+            app.setStyleSheet("")
+    except (RuntimeError, TypeError, AttributeError):
+        logger.debug(
+            "Failed clearing application stylesheet before style switch",
+            exc_info=True,
+        )
+    try:
+        app.setStyle(style_name)
+    except (RuntimeError, TypeError, AttributeError):
+        logger.debug("Failed setting application style %r", style_name, exc_info=True)
+
+
 def apply_modern_theme(app: QtWidgets.QApplication) -> None:
     """Apply the 'modern' app-wide dark theme with accent color.
 
@@ -117,7 +133,7 @@ def apply_modern_theme(app: QtWidgets.QApplication) -> None:
     global _ACTIVE_THEME
     _capture_system_baseline(app)
     _ACTIVE_THEME = "modern"
-    app.setStyle("Fusion")
+    _set_app_style_safely(app, "Fusion")
 
     # Slightly nicer default font
     f = app.font()
@@ -258,10 +274,7 @@ def apply_dark_theme(app: QtWidgets.QApplication) -> None:
     global _ACTIVE_THEME
     _capture_system_baseline(app)
     _ACTIVE_THEME = "dark"
-    try:
-        app.setStyle("Fusion")
-    except (RuntimeError, TypeError, AttributeError):
-        logger.debug("Failed setting Fusion style for dark theme", exc_info=True)
+    _set_app_style_safely(app, "Fusion")
     f = app.font()
     if f.pointSize() < 11:
         f.setPointSize(11)
@@ -297,10 +310,7 @@ def apply_light_theme(app: QtWidgets.QApplication) -> None:
     global _ACTIVE_THEME
     _capture_system_baseline(app)
     _ACTIVE_THEME = "light"
-    try:
-        app.setStyle("Fusion")
-    except (RuntimeError, TypeError, AttributeError):
-        logger.debug("Failed setting Fusion style for light theme", exc_info=True)
+    _set_app_style_safely(app, "Fusion")
 
     # Slightly nicer default font
     f = app.font()
