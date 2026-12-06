@@ -7,18 +7,88 @@ split configuration, and preview capabilities.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 from pathlib import Path
+import re
 import threading
-from typing import List, Optional, Dict, Any
-from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import Qt, Signal
+
+from annolid.gui.theme import is_dark_theme, semantic_color
 from annolid.gui.widgets.file_audit_widget import FileAuditWidget
 from annolid.services.project_workspace import is_non_annotation_json
 
 logger = logging.getLogger(__name__)
+_FRAME_SUFFIX_RE = re.compile(r"(\d+)$")
+
+
+def _apply_label_tone(
+    label: QtWidgets.QLabel,
+    tone: str,
+    *,
+    extra: str = "",
+) -> None:
+    """Apply a contrast-safe semantic color and remember metadata for theme refreshes."""
+    label.setProperty("_annolid_tone", tone)
+    label.setProperty("_annolid_tone_extra", extra)
+    color = semantic_color(tone, widget=label)
+    suffix = f" {extra.strip()}" if extra and extra.strip() else ""
+    label.setStyleSheet(f"color: {color};{suffix}")
+
+
+def _refresh_toned_labels(root: QtWidgets.QWidget) -> None:
+    """Re-apply semantic tone styles to descendant labels after palette/theme changes."""
+    for label in root.findChildren(QtWidgets.QLabel):
+        tone = label.property("_annolid_tone")
+        if tone:
+            extra = label.property("_annolid_tone_extra") or ""
+            _apply_label_tone(label, str(tone), extra=str(extra))
+
+
+def _resolve_path_safe(raw: str | Path) -> Optional[Path]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        return Path(text).expanduser().resolve()
+    except OSError:
+        return Path(text).expanduser()
+
+
+def _validate_output_against_source(
+    output_raw: str | Path,
+    source_raw: str | Path,
+) -> Tuple[bool, str, str]:
+    """Validate an export output path against the source directory.
+
+    Returns ``(is_blocking_error, tone, message)``.
+    """
+    out_res = _resolve_path_safe(output_raw)
+    src_res = _resolve_path_safe(source_raw)
+    if out_res is None or src_res is None:
+        return False, "", ""
+    if out_res == src_res:
+        return (
+            True,
+            "error",
+            "⚠ Output directory cannot be the same as source directory",
+        )
+    if out_res in src_res.parents:
+        return (
+            True,
+            "error",
+            "⚠ Output directory cannot be a parent of the source directory",
+        )
+    if src_res in out_res.parents:
+        return (
+            False,
+            "warning",
+            "⚠ Output directory is inside the source directory; a sibling folder is recommended.",
+        )
+    return False, "", ""
 
 
 @dataclass
@@ -38,6 +108,57 @@ class DatasetExportConfig:
     include_empty: bool = False
 
 
+class _FormatCard(QtWidgets.QFrame):
+    """Clickable, theme-aware format card wrapping a radio button."""
+
+    clicked = Signal()
+
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
+        super().__init__(parent)
+        self._selected = False
+        self.setFrameStyle(QtWidgets.QFrame.StyledPanel)
+        self.setCursor(QtGui.QCursor(Qt.PointingHandCursor))
+        self.refresh_style()
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+    def set_selected(self, selected: bool) -> None:
+        if self._selected != bool(selected):
+            self._selected = bool(selected)
+            self.refresh_style()
+
+    def refresh_style(self) -> None:
+        dark = is_dark_theme(self)
+        accent = semantic_color("accent", widget=self)
+        border = accent if self._selected else ("#374151" if dark else "#D1D5DB")
+        border_width = "2px" if self._selected else "1px"
+        bg = (
+            ("#172334" if dark else "#EFF6FF")
+            if self._selected
+            else ("#151B23" if dark else "#FFFFFF")
+        )
+        self.setStyleSheet(
+            f"_FormatCard {{"
+            f" border: {border_width} solid {border};"
+            f" border-radius: 8px;"
+            f" background-color: {bg};"
+            f" padding: 4px;"
+            f"}}"
+            f"_FormatCard:hover {{"
+            f" border-color: {accent};"
+            f"}}"
+        )
+
+    def changeEvent(self, event: QtCore.QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() in (QtCore.QEvent.PaletteChange, QtCore.QEvent.StyleChange):
+            self.refresh_style()
+            _refresh_toned_labels(self)
+
+
 class SelectAnnotationsPage(QtWidgets.QWizardPage):
     """Page 1: Select annotation source directory."""
 
@@ -46,7 +167,7 @@ class SelectAnnotationsPage(QtWidgets.QWizardPage):
         self.setTitle("Select Annotations")
         self.setSubTitle(
             "Choose the directory containing your LabelMe annotations. "
-            "The wizard will scan for JSON annotation files."
+            "The wizard will scan for JSON and AnnotationStore NDJSON annotation files."
         )
 
         layout = QtWidgets.QVBoxLayout(self)
@@ -60,7 +181,7 @@ class SelectAnnotationsPage(QtWidgets.QWizardPage):
         self.source_edit = QtWidgets.QLineEdit()
         self.source_edit.setPlaceholderText("Select folder with LabelMe annotations")
         self.source_edit.setToolTip(
-            "Path to the directory containing LabelMe JSON files"
+            "Path to the directory containing LabelMe JSON or AnnotationStore NDJSON files"
         )
         self.source_edit.textChanged.connect(self._on_source_changed)
         dir_layout.addWidget(self.source_edit)
@@ -73,8 +194,8 @@ class SelectAnnotationsPage(QtWidgets.QWizardPage):
 
         self.recursive_check = QtWidgets.QCheckBox("Search subdirectories recursively")
         self.recursive_check.setChecked(True)
-        self.recursive_check.setToolTip("Include JSON files in subdirectories")
-        self.recursive_check.stateChanged.connect(self._on_source_changed)
+        self.recursive_check.setToolTip("Include annotation files in subdirectories")
+        self.recursive_check.toggled.connect(self._on_source_changed)
         source_layout.addWidget(self.recursive_check)
 
         layout.addWidget(source_group)
@@ -84,7 +205,7 @@ class SelectAnnotationsPage(QtWidgets.QWizardPage):
         results_layout = QtWidgets.QVBoxLayout(results_group)
 
         self.scan_status = QtWidgets.QLabel("No folder selected")
-        self.scan_status.setStyleSheet("color: gray;")
+        _apply_label_tone(self.scan_status, "muted")
         results_layout.addWidget(self.scan_status)
 
         self.annotations_count = QtWidgets.QLabel("")
@@ -106,13 +227,19 @@ class SelectAnnotationsPage(QtWidgets.QWizardPage):
         self.registerField("sourceDir*", self.source_edit)
 
         self._annotation_files: List[Path] = []
-        self._detected_labels: set = set()
+        self._store_files: List[Path] = []
+        self._store_frame_count: int = 0
+        self._detected_labels: set[str] = set()
+
+    def changeEvent(self, event: QtCore.QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() in (QtCore.QEvent.PaletteChange, QtCore.QEvent.StyleChange):
+            _refresh_toned_labels(self)
 
     def _browse_dir(self, line_edit: QtWidgets.QLineEdit, caption: str) -> None:
         """Helper to browse for a directory."""
-        folder = QtWidgets.QFileDialog.getExistingDirectory(
-            self, caption, str(Path.home())
-        )
+        start = line_edit.text().strip() or str(Path.home())
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, caption, start)
         if folder:
             line_edit.setText(folder)
 
@@ -123,96 +250,116 @@ class SelectAnnotationsPage(QtWidgets.QWizardPage):
         filter: str = "All Files (*)",
     ) -> None:
         """Helper to browse for a file."""
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, caption, "", filter)
+        start = line_edit.text().strip() or str(Path.home())
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, caption, start, filter)
         if path:
             line_edit.setText(path)
 
     def _browse_source(self) -> None:
         self._browse_dir(self.source_edit, "Select Annotation Directory")
 
-    def _on_source_changed(self) -> None:
+    def _on_source_changed(self, *_args: object) -> None:
         self._scan_annotations()
         self.completeChanged.emit()
 
     def _scan_annotations(self) -> None:
         source = self.source_edit.text().strip()
-        if not source or not Path(source).is_dir():
+        if not source or not Path(source).expanduser().is_dir():
             self.scan_status.setText("No valid folder selected")
-            self.scan_status.setStyleSheet("color: gray;")
+            _apply_label_tone(self.scan_status, "muted")
             self.annotations_count.setText("")
             self.labels_preview.clear()
+            self.audit_widget.set_items([])
             self._annotation_files = []
+            self._store_files = []
+            self._store_frame_count = 0
             self._detected_labels = set()
             return
 
-        self.scan_status.setText("Scanning...")
-        self.scan_status.setStyleSheet("color: blue;")
-        QtWidgets.QApplication.processEvents()
-
         try:
-            source_path = Path(source)
+            from annolid.annotation.negative_frames import is_negative_frame_payload
+            from annolid.datasets.labelme_collection import (
+                is_non_labelme_json,
+                resolve_image_path,
+            )
+            from annolid.utils.annotation_store import (
+                AnnotationStore,
+                load_labelme_json,
+            )
+
+            source_path = Path(source).expanduser()
             recursive = self.recursive_check.isChecked()
 
-            # Scan for JSON files (skip Annolid project/schema/tracking metadata JSONs)
-            if recursive:
-                json_files = [
-                    jf
-                    for jf in source_path.rglob("*.json")
-                    if not is_non_annotation_json(jf)
-                ]
-            else:
-                json_files = [
-                    jf
-                    for jf in source_path.glob("*.json")
-                    if not is_non_annotation_json(jf)
-                ]
+            raw_json_iter = (
+                source_path.rglob("*.json") if recursive else source_path.glob("*.json")
+            )
+            json_files = sorted(
+                jf
+                for jf in raw_json_iter
+                if not is_non_annotation_json(jf) and not is_non_labelme_json(jf)
+            )
+            raw_ndjson_iter = (
+                source_path.rglob("*_annotations.ndjson")
+                if recursive
+                else source_path.glob("*_annotations.ndjson")
+            )
+            ndjson_files = sorted(raw_ndjson_iter)
 
-            # Filter out non-labelme files and detect labels
             self._annotation_files = []
+            self._store_files = []
+            self._store_frame_count = 0
             self._detected_labels = set()
 
             valid_count = 0
             missing_image_count = 0
             empty_count = 0
-            audit_items = []
-
-            from annolid.datasets.labelme_collection import resolve_image_path
-
-            import json
+            audit_items: List[Dict[str, Any]] = []
+            disk_frames_by_dir: Dict[Path, Set[int]] = {}
+            disk_image_paths: Set[Path] = set()
 
             for jf in json_files:
                 status = "valid"
                 shapes_len = 0
-                image_abs_path = None
+                image_abs_path: Optional[Path] = None
+                is_negative = False
 
                 try:
-                    # Check for corresponding image
-                    image_path = resolve_image_path(jf)
+                    data = load_labelme_json(jf)
+                    if not isinstance(data, dict):
+                        raise ValueError("Expected JSON object")
+
+                    image_path = resolve_image_path(jf, payload=data)
                     image_abs_path = image_path
-                    if image_path is None:
+                    if image_path is None and not data.get("imageData"):
                         missing_image_count += 1
                         status = "missing_image"
 
-                    with open(jf, "r") as f:
-                        data = json.load(f)
-
-                    shapes = data.get("shapes", [])
+                    shapes = data.get("shapes")
+                    if not isinstance(shapes, list):
+                        shapes = []
                     shapes_len = len(shapes)
-                    if not shapes:
+                    is_negative = is_negative_frame_payload(data)
+                    if not shapes and not is_negative:
                         empty_count += 1
                         if status == "valid":
                             status = "empty"
 
-                    # Store valid files for export
                     if status != "missing_image":
                         self._annotation_files.append(jf)
                         valid_count += 1
+                        if image_path is not None:
+                            disk_image_paths.add(image_path.resolve())
+                        m_f = _FRAME_SUFFIX_RE.search(jf.stem)
+                        if m_f:
+                            disk_frames_by_dir.setdefault(
+                                jf.parent.resolve(), set()
+                            ).add(int(m_f.group(1)))
 
                     for shape in shapes:
-                        label = shape.get("label", "")
-                        if label:
-                            self._detected_labels.add(label)
-
+                        if isinstance(shape, dict):
+                            label = str(shape.get("label") or "").strip()
+                            if label:
+                                self._detected_labels.add(label)
                 except Exception:
                     status = "error"
 
@@ -222,29 +369,108 @@ class SelectAnnotationsPage(QtWidgets.QWizardPage):
                         "image_path": image_abs_path,
                         "status": status,
                         "shape_count": shapes_len,
+                        "is_negative": is_negative,
                     }
                 )
 
-            # Update audit widget
+            # Scan AnnotationStore NDJSON files (dual-storage deduplicated against disk JSON seeds)
+            suffix_len = len(AnnotationStore.STORE_SUFFIX)
+            for ndjson_path in ndjson_files:
+                store_status = "valid"
+                store_frames = 0
+                store_missing_imgs = 0
+                store_shapes = 0
+                store_image_ref: Optional[Path] = None
+                try:
+                    store_dir = ndjson_path.parent.resolve()
+                    disk_frames = disk_frames_by_dir.get(store_dir, set())
+                    prefix = ndjson_path.name[:-suffix_len] or store_dir.name
+                    store = AnnotationStore(ndjson_path)
+                    records = store.iter_records()
+                    for fno in sorted(records.keys()):
+                        try:
+                            frame_num = int(fno)
+                        except (TypeError, ValueError):
+                            continue
+                        if frame_num in disk_frames:
+                            continue
+                        rec = records[fno]
+                        if not isinstance(rec, dict):
+                            continue
+                        synthetic_json = store_dir / f"{prefix}_{frame_num:09d}.json"
+                        resolved_img = resolve_image_path(synthetic_json, payload=rec)
+                        has_image = (
+                            resolved_img is not None and resolved_img.exists()
+                        ) or bool(rec.get("imageData"))
+                        if not has_image:
+                            store_missing_imgs += 1
+                            missing_image_count += 1
+                            continue
+                        if resolved_img is not None:
+                            res_abs = resolved_img.resolve()
+                            if res_abs in disk_image_paths:
+                                continue
+                            disk_image_paths.add(res_abs)
+                            if store_image_ref is None:
+                                store_image_ref = res_abs
+                        disk_frames_by_dir.setdefault(store_dir, set()).add(frame_num)
+                        store_frames += 1
+                        shapes = rec.get("shapes")
+                        if isinstance(shapes, list):
+                            store_shapes += len(shapes)
+                            for shape in shapes:
+                                if isinstance(shape, dict):
+                                    label = str(shape.get("label") or "").strip()
+                                    if label:
+                                        self._detected_labels.add(label)
+                    if store_frames > 0:
+                        self._store_files.append(ndjson_path)
+                        self._store_frame_count += store_frames
+                        if store_image_ref is None:
+                            store_image_ref = ndjson_path
+                    elif store_missing_imgs > 0:
+                        store_status = "missing_image"
+                    else:
+                        store_status = "empty"
+                except Exception:
+                    store_status = "error"
+
+                audit_items.append(
+                    {
+                        "json_path": ndjson_path,
+                        "image_path": store_image_ref,
+                        "status": store_status,
+                        "shape_count": store_shapes,
+                    }
+                )
+
             self.audit_widget.set_items(audit_items)
 
-            status_parts = [f"Found {valid_count} valid pairs"]
+            status_parts: List[str] = []
+            if valid_count > 0 or self._store_frame_count == 0:
+                status_parts.append(f"Found {valid_count} valid JSON pairs")
+            if self._store_frame_count > 0:
+                status_parts.append(
+                    f"{self._store_frame_count} AnnotationStore frames "
+                    f"({len(self._store_files)} NDJSON store(s))"
+                )
             if missing_image_count > 0:
                 status_parts.append(f"({missing_image_count} missing images)")
             if empty_count > 0:
                 status_parts.append(f"({empty_count} empty)")
 
-            self.annotations_count.setText(" ".join(status_parts))
+            self.annotations_count.setText(" · ".join(status_parts))
 
-            if valid_count > 0:
+            total_usable = valid_count + self._store_frame_count
+            if total_usable > 0:
                 self.scan_status.setText("✓ Scan complete")
-                self.scan_status.setStyleSheet("color: green;")
+                _apply_label_tone(self.scan_status, "success")
             elif missing_image_count > 0:
                 self.scan_status.setText("⚠ Missing images found")
-                self.scan_status.setStyleSheet("color: orange;")
+                _apply_label_tone(self.scan_status, "warning")
             else:
                 self.scan_status.setText("No annotations found")
-                self.scan_status.setStyleSheet("color: gray;")
+                _apply_label_tone(self.scan_status, "muted")
 
             if self._detected_labels:
                 labels_text = ", ".join(sorted(self._detected_labels)[:20])
@@ -256,22 +482,27 @@ class SelectAnnotationsPage(QtWidgets.QWizardPage):
 
         except Exception as e:
             self.scan_status.setText(f"Error: {e}")
-            self.scan_status.setStyleSheet("color: red;")
+            _apply_label_tone(self.scan_status, "error")
             self._annotation_files = []
+            self._store_files = []
+            self._store_frame_count = 0
 
     def isComplete(self) -> bool:
-        return len(self._annotation_files) > 0
+        return len(self._annotation_files) > 0 or self._store_frame_count > 0
 
     def get_source_path(self) -> Path:
-        return Path(self.source_edit.text().strip())
+        return Path(self.source_edit.text().strip()).expanduser()
 
     def is_recursive(self) -> bool:
         return self.recursive_check.isChecked()
 
     def get_annotation_count(self) -> int:
-        return len(self._annotation_files)
+        return len(self._annotation_files) + self._store_frame_count
 
-    def get_detected_labels(self) -> set:
+    def has_ndjson_stores(self) -> bool:
+        return self._store_frame_count > 0
+
+    def get_detected_labels(self) -> set[str]:
         return self._detected_labels
 
 
@@ -289,69 +520,60 @@ class SelectFormatPage(QtWidgets.QWizardPage):
         layout = QtWidgets.QVBoxLayout(self)
         layout.setSpacing(16)
 
-        # Format selection
         self.format_group = QtWidgets.QButtonGroup(self)
+        self._format_cards: List[Tuple[_FormatCard, QtWidgets.QRadioButton]] = []
 
         formats = [
             (
                 "yolo",
                 "YOLO Format",
                 "For Ultralytics YOLO training. Creates data.yaml, images/, and labels/ folders.",
-                "✓ Detection, Segmentation, Pose\n✓ Fast training\n✓ Real-time inference",
+                "✓ Detection, Segmentation, Pose\n✓ Fast training\n✓ Supports NDJSON stores",
             ),
             (
                 "coco",
                 "COCO Format",
-                "Standard COCO JSON format. Compatible with Detectron2, MMDetection, etc.",
-                "✓ Detection, Segmentation, Keypoints\n✓ Industry standard\n✓ Rich metadata",
+                "Standard COCO JSON format. Compatible with Detectron2, FastPose, R-CNN, etc.",
+                "✓ Detection, Segmentation, Keypoints\n✓ Industry standard\n✓ Supports NDJSON stores",
             ),
             (
                 "jsonl",
                 "JSONL Index",
                 "Create a dataset index without copying files. Points to original annotations.",
-                "✓ No file duplication\n✓ Flexible pipeline\n✓ Incremental updates",
+                "✓ No file duplication\n✓ Flexible pipeline\n✓ Atomic index export",
             ),
         ]
 
         for i, (fmt_id, title, description, features) in enumerate(formats):
-            card = self._create_format_card(fmt_id, title, description, features)
-            radio = card.findChild(QtWidgets.QRadioButton)
+            card, radio = self._create_format_card(fmt_id, title, description, features)
             self.format_group.addButton(radio, i)
+            self._format_cards.append((card, radio))
             layout.addWidget(card)
 
-        # Select first by default
+        self.format_group.buttonToggled.connect(self._sync_card_styles)
+
         first_radio = self.format_group.button(0)
         if first_radio:
             first_radio.setChecked(True)
+        self._sync_card_styles()
 
         layout.addStretch()
 
     def _create_format_card(
         self, fmt_id: str, title: str, description: str, features: str
-    ) -> QtWidgets.QFrame:
-        card = QtWidgets.QFrame()
-        card.setFrameStyle(QtWidgets.QFrame.StyledPanel)
-        card.setStyleSheet("""
-            QFrame {
-                border: 1px solid #e0e0e0;
-                border-radius: 8px;
-                padding: 4px;
-            }
-            QFrame:hover {
-                border-color: #2196F3;
-            }
-        """)
+    ) -> Tuple[_FormatCard, QtWidgets.QRadioButton]:
+        card = _FormatCard()
 
         layout = QtWidgets.QHBoxLayout(card)
         layout.setContentsMargins(16, 12, 16, 12)
 
-        # Radio button
         radio = QtWidgets.QRadioButton()
         radio.setObjectName(fmt_id)
         radio.setToolTip(f"Export dataset in {title} format")
         layout.addWidget(radio)
 
-        # Text content
+        card.clicked.connect(radio.click)
+
         text_layout = QtWidgets.QVBoxLayout()
         text_layout.setSpacing(4)
 
@@ -359,18 +581,28 @@ class SelectFormatPage(QtWidgets.QWizardPage):
         text_layout.addWidget(title_label)
 
         desc_label = QtWidgets.QLabel(description)
-        desc_label.setStyleSheet("color: #666;")
+        _apply_label_tone(desc_label, "muted")
         desc_label.setWordWrap(True)
         text_layout.addWidget(desc_label)
 
         layout.addLayout(text_layout, 1)
 
-        # Features
         features_label = QtWidgets.QLabel(features)
-        features_label.setStyleSheet("color: green; font-size: 11px;")
+        _apply_label_tone(features_label, "success", extra="font-size: 11px;")
         layout.addWidget(features_label)
 
-        return card
+        return card, radio
+
+    def _sync_card_styles(self, *_args: object) -> None:
+        for card, radio in self._format_cards:
+            card.set_selected(radio.isChecked())
+
+    def changeEvent(self, event: QtCore.QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() in (QtCore.QEvent.PaletteChange, QtCore.QEvent.StyleChange):
+            _refresh_toned_labels(self)
+            for card, _radio in self._format_cards:
+                card.refresh_style()
 
     def get_format(self) -> str:
         checked = self.format_group.checkedButton()
@@ -443,7 +675,7 @@ class ConfigureSplitPage(QtWidgets.QWizardPage):
 
         # Split warning
         self.split_warning = QtWidgets.QLabel("")
-        self.split_warning.setStyleSheet("color: red;")
+        _apply_label_tone(self.split_warning, "error")
         split_layout.addWidget(self.split_warning, 4, 0, 1, 3)
 
         layout.addWidget(split_group)
@@ -456,7 +688,7 @@ class ConfigureSplitPage(QtWidgets.QWizardPage):
         self.output_edit = QtWidgets.QLineEdit()
         self.output_edit.setPlaceholderText("Select output directory")
         self.output_edit.setToolTip("Directory where the dataset will be exported")
-        self.output_edit.textChanged.connect(self.completeChanged)
+        self.output_edit.textChanged.connect(self._update_split_preview)
         dir_layout.addWidget(self.output_edit)
 
         browse_btn = QtWidgets.QPushButton("Browse…")
@@ -466,7 +698,8 @@ class ConfigureSplitPage(QtWidgets.QWizardPage):
         output_layout.addLayout(dir_layout)
 
         self.output_warning = QtWidgets.QLabel("")
-        self.output_warning.setStyleSheet("color: red; font-size: 11px;")
+        self.output_warning.setWordWrap(True)
+        _apply_label_tone(self.output_warning, "error", extra="font-size: 11px;")
         output_layout.addWidget(self.output_warning)
 
         self.auto_output_check = QtWidgets.QCheckBox(
@@ -474,8 +707,9 @@ class ConfigureSplitPage(QtWidgets.QWizardPage):
         )
         self.auto_output_check.setChecked(True)
         self.auto_output_check.setToolTip(
-            "Automatically create a subfolder based on the source directory name"
+            "Automatically append a '<source>_dataset' subfolder when choosing an output folder"
         )
+        self.auto_output_check.toggled.connect(self._on_auto_output_toggled)
         output_layout.addWidget(self.auto_output_check)
 
         layout.addWidget(output_group)
@@ -497,7 +731,7 @@ class ConfigureSplitPage(QtWidgets.QWizardPage):
         labels_layout.addWidget(labels_browse)
         advanced_layout.addLayout(labels_layout)
 
-        # Pose schema (for YOLO pose)
+        # Pose schema (for YOLO pose / COCO keypoints)
         pose_layout = QtWidgets.QHBoxLayout()
         pose_layout.addWidget(QtWidgets.QLabel("Pose schema (optional):"))
         self.pose_schema_edit = QtWidgets.QLineEdit()
@@ -515,20 +749,48 @@ class ConfigureSplitPage(QtWidgets.QWizardPage):
         self.visibility_check.setChecked(True)
         advanced_layout.addWidget(self.visibility_check)
 
+        # Include empty / negative frames
+        self.include_empty_check = QtWidgets.QCheckBox(
+            "Include empty / negative frames"
+        )
+        self.include_empty_check.setChecked(False)
+        self.include_empty_check.setToolTip(
+            "Include unlabeled or background-only frames when exporting"
+        )
+        advanced_layout.addWidget(self.include_empty_check)
+
         layout.addWidget(advanced_group)
 
         layout.addStretch()
 
         self.registerField("outputDir*", self.output_edit)
         self._total_count = 0
+        self._last_source_dir: Optional[Path] = None
+
+    def changeEvent(self, event: QtCore.QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() in (QtCore.QEvent.PaletteChange, QtCore.QEvent.StyleChange):
+            _refresh_toned_labels(self)
+
+    def _default_dataset_subfolder_name(self) -> str:
+        wizard = self.wizard()
+        if isinstance(wizard, DatasetExportWizard):
+            source = wizard.select_annotations_page.get_source_path()
+            if source.name:
+                return f"{source.name}_dataset"
+        return "annolid_dataset"
 
     def _browse_dir(self, line_edit: QtWidgets.QLineEdit, caption: str) -> None:
         """Helper to browse for a directory."""
-        folder = QtWidgets.QFileDialog.getExistingDirectory(
-            self, caption, str(Path.home())
-        )
+        start = line_edit.text().strip() or str(Path.home())
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, caption, start)
         if folder:
-            line_edit.setText(folder)
+            chosen = Path(folder)
+            if line_edit is self.output_edit and self.auto_output_check.isChecked():
+                subfolder = self._default_dataset_subfolder_name()
+                if chosen.name != subfolder:
+                    chosen = chosen / subfolder
+            line_edit.setText(str(chosen))
 
     def _browse_file(
         self,
@@ -537,52 +799,72 @@ class ConfigureSplitPage(QtWidgets.QWizardPage):
         filter: str = "All Files (*)",
     ) -> None:
         """Helper to browse for a file."""
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, caption, "", filter)
+        start = line_edit.text().strip() or str(Path.home())
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, caption, start, filter)
         if path:
             line_edit.setText(path)
+
+    def _on_auto_output_toggled(self, checked: bool) -> None:
+        current = self.output_edit.text().strip()
+        if not current:
+            return
+        subfolder = self._default_dataset_subfolder_name()
+        current_path = Path(current).expanduser()
+        if checked:
+            if current_path.name != subfolder:
+                self.output_edit.setText(str(current_path / subfolder))
+        elif current_path.name == subfolder and current_path.parent != current_path:
+            self.output_edit.setText(str(current_path.parent))
 
     def initializePage(self) -> None:
         wizard = self.wizard()
         if isinstance(wizard, DatasetExportWizard):
             self._total_count = wizard.select_annotations_page.get_annotation_count()
-            # Set default output directory
             source = wizard.select_annotations_page.get_source_path()
+            resolved_source = _resolve_path_safe(source)
+            source_changed = resolved_source != self._last_source_dir
+            self._last_source_dir = resolved_source
             if source.exists():
-                default_out = source.parent / f"{source.name}_dataset"
-                self.output_edit.setText(str(default_out))
+                if not self.output_edit.text().strip() or source_changed:
+                    if self.auto_output_check.isChecked():
+                        default_out = source.parent / f"{source.name}_dataset"
+                    else:
+                        default_out = source.parent / f"{source.name}_export"
+                    self.output_edit.setText(str(default_out))
 
-                # Try to find pose schema and labels files in source directory
+                if source_changed:
+                    self.pose_schema_edit.clear()
+                    self.labels_edit.clear()
                 self._auto_detect_config_files(source)
         self._update_split_preview()
 
     def _auto_detect_config_files(self, source_path: Path) -> None:
         """Automatically detect and set pose schema and labels files from source directory."""
-        # Common pose schema filenames
-        schema_names = [
-            "pose_schema.json",
-            "pose_schema.yaml",
-            "pose_schema.yml",
-            "keypoints.json",
-            "keypoints.yaml",
-            "keypoints.yml",
-        ]
+        if not self.pose_schema_edit.text().strip():
+            from annolid.annotation.pose_schema import find_pose_schema_in_dir
 
-        for schema_name in schema_names:
-            schema_path = source_path / schema_name
-            if schema_path.exists() and schema_path.is_file():
-                self.pose_schema_edit.setText(str(schema_path))
-                break  # Use the first one found
+            found_schema = find_pose_schema_in_dir(source_path)
+            if found_schema is not None:
+                self.pose_schema_edit.setText(str(found_schema))
+            else:
+                for schema_name in (
+                    "keypoints.json",
+                    "keypoints.yaml",
+                    "keypoints.yml",
+                ):
+                    schema_path = source_path / schema_name
+                    if schema_path.is_file():
+                        self.pose_schema_edit.setText(str(schema_path))
+                        break
 
-        # Common labels filenames
-        labels_names = ["labels.txt", "classes.txt", "obj.names", "coco.names"]
+        if not self.labels_edit.text().strip():
+            for labels_name in ("labels.txt", "classes.txt", "obj.names", "coco.names"):
+                labels_path = source_path / labels_name
+                if labels_path.is_file():
+                    self.labels_edit.setText(str(labels_path))
+                    break
 
-        for labels_name in labels_names:
-            labels_path = source_path / labels_name
-            if labels_path.exists() and labels_path.is_file():
-                self.labels_edit.setText(str(labels_path))
-                break  # Use the first one found
-
-    def _update_split_preview(self) -> None:
+    def _update_split_preview(self, *_args: object) -> None:
         total = self._total_count
         train_pct = self.train_spin.value()
         val_pct = self.val_spin.value()
@@ -601,20 +883,20 @@ class ConfigureSplitPage(QtWidgets.QWizardPage):
             self.split_warning.setText(
                 f"⚠ Split ratios sum to {total_pct:.0%} (should be 100%)"
             )
+            _apply_label_tone(self.split_warning, "error")
         else:
             self.split_warning.setText("")
 
-        # Check output directory
         output = self.output_edit.text().strip()
         wizard = self.wizard()
         if isinstance(wizard, DatasetExportWizard) and output:
-            source = str(wizard.select_annotations_page.get_source_path())
-            if Path(output) == Path(source):
-                self.output_warning.setText(
-                    "⚠ Output directory cannot be the same as source directory"
-                )
-            else:
-                self.output_warning.setText("")
+            source = wizard.select_annotations_page.get_source_path()
+            _is_err, tone, msg = _validate_output_against_source(output, source)
+            self.output_warning.setText(msg)
+            if msg and tone:
+                _apply_label_tone(self.output_warning, tone, extra="font-size: 11px;")
+        else:
+            self.output_warning.setText("")
 
         self.completeChanged.emit()
 
@@ -647,14 +929,15 @@ class ConfigureSplitPage(QtWidgets.QWizardPage):
         if not output:
             return False
 
-        # Check that output is not the same as source
         wizard = self.wizard()
         if isinstance(wizard, DatasetExportWizard):
-            source = str(wizard.select_annotations_page.get_source_path())
-            if Path(output) == Path(source):
+            source = wizard.select_annotations_page.get_source_path()
+            is_blocking_error, _tone, _msg = _validate_output_against_source(
+                output, source
+            )
+            if is_blocking_error:
                 return False
 
-        # Check split ratios
         total_pct = (
             self.train_spin.value() + self.val_spin.value() + self.test_spin.value()
         )
@@ -669,6 +952,7 @@ class ConfigureSplitPage(QtWidgets.QWizardPage):
             "labels_file": self.labels_edit.text().strip() or None,
             "pose_schema": self.pose_schema_edit.text().strip() or None,
             "include_visibility": self.visibility_check.isChecked(),
+            "include_empty": self.include_empty_check.isChecked(),
         }
 
 
@@ -731,8 +1015,14 @@ class ExportProgressPage(QtWidgets.QWizardPage):
         self._output_path: Optional[Path] = None
         self._worker: Optional[ExportWorker] = None
 
+    def changeEvent(self, event: QtCore.QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() in (QtCore.QEvent.PaletteChange, QtCore.QEvent.StyleChange):
+            _refresh_toned_labels(self)
+
     def initializePage(self) -> None:
         self._export_complete = False
+        self.completeChanged.emit()
         self._start_export()
 
     def _start_export(self) -> None:
@@ -743,10 +1033,11 @@ class ExportProgressPage(QtWidgets.QWizardPage):
         self.log_text.clear()
         self.progress_bar.setValue(0)
         self.status_label.setText("Starting export...")
+        self.status_label.setProperty("_annolid_tone", None)
+        self.status_label.setStyleSheet("font-size: 13px;")
         self.results_group.setVisible(False)
         self.open_folder_btn.setVisible(False)
 
-        # Get configuration
         source = wizard.select_annotations_page.get_source_path()
         recursive = wizard.select_annotations_page.is_recursive()
         fmt = wizard.select_format_page.get_format()
@@ -754,7 +1045,6 @@ class ExportProgressPage(QtWidgets.QWizardPage):
 
         self._output_path = Path(config["output_dir"]).expanduser().resolve()
 
-        # Log the configuration
         self._log(f"Source: {source}")
         self._log(f"Format: {fmt.upper()}")
         self._log(f"Output: {self._output_path}")
@@ -763,7 +1053,6 @@ class ExportProgressPage(QtWidgets.QWizardPage):
         )
         self._log("")
 
-        # Start worker thread
         from annolid.gui.qt_threads import anchor_thread, configure_worker_thread_stack
 
         self.cancel_export(wait_ms=200)
@@ -815,14 +1104,19 @@ class ExportProgressPage(QtWidgets.QWizardPage):
         if success:
             self._on_export_complete()
         else:
+            self._export_complete = False
             self._log(f"\n❌ {message}")
-            self.status_label.setText(f"Export failed: {message}")
-            self.status_label.setStyleSheet("color: red;")
+            summary_line = str(message).splitlines()[0] if message else "Unknown error"
+            self.status_label.setText(f"Export failed: {summary_line}")
+            _apply_label_tone(self.status_label, "error", extra="font-size: 13px;")
+            self.completeChanged.emit()
 
     def _on_export_complete(self) -> None:
         self._export_complete = True
         self.status_label.setText("✓ Export completed successfully!")
-        self.status_label.setStyleSheet("color: green; font-weight: bold;")
+        _apply_label_tone(
+            self.status_label, "success", extra="font-size: 13px; font-weight: bold;"
+        )
 
         wizard = self.wizard()
         if isinstance(wizard, DatasetExportWizard):
@@ -835,13 +1129,10 @@ class ExportProgressPage(QtWidgets.QWizardPage):
             self.result_test.setText(f"{config['test_split']:.0%}")
             self.result_output.setText(str(self._output_path))
 
-            # Verify files were created
             if self._output_path and self._output_path.exists():
-                files = list(self._output_path.rglob("*"))
+                files = [f for f in self._output_path.rglob("*") if f.is_file()]
                 if files:
-                    self._log(
-                        f"✓ Created {len(files)} files/folders in output directory"
-                    )
+                    self._log(f"✓ Created {len(files)} files in output directory")
                 else:
                     self._log("⚠ Warning: Output directory is empty")
             else:
@@ -876,10 +1167,10 @@ class ExportWorker(QtCore.QThread):
 
     def __init__(self, source: Path, recursive: bool, fmt: str, config: Dict[str, Any]):
         super().__init__()
-        self.source = source
-        self.recursive = recursive
-        self.fmt = fmt
-        self.config = config
+        self.source = Path(source).expanduser()
+        self.recursive = bool(recursive)
+        self.fmt = str(fmt).strip().lower()
+        self.config = dict(config)
         self._stop_event = threading.Event()
 
     def request_stop(self) -> None:
@@ -893,16 +1184,25 @@ class ExportWorker(QtCore.QThread):
         try:
             if self.is_stop_requested():
                 return
+            source_dir = self.source.resolve()
             output_dir = Path(self.config["output_dir"]).expanduser().resolve()
+            is_blocking_error, _tone, err_msg = _validate_output_against_source(
+                output_dir, source_dir
+            )
+            if is_blocking_error:
+                raise ValueError(err_msg)
+
             output_dir.mkdir(parents=True, exist_ok=True)
             self.log_message.emit(f"Created output directory: {output_dir}")
 
             if self.fmt == "yolo":
-                self._export_yolo(self.source, output_dir, self.config)
+                self._export_yolo(source_dir, output_dir, self.config)
             elif self.fmt == "coco":
-                self._export_coco(self.source, output_dir, self.config)
+                self._export_coco(source_dir, output_dir, self.config)
             elif self.fmt == "jsonl":
-                self._export_jsonl(self.source, output_dir, self.config, self.recursive)
+                self._export_jsonl(source_dir, output_dir, self.config, self.recursive)
+            else:
+                raise ValueError(f"Unsupported export format: {self.fmt!r}")
 
             if not self.is_stop_requested():
                 self.export_finished.emit(True, "Export completed successfully")
@@ -919,193 +1219,138 @@ class ExportWorker(QtCore.QThread):
         self.log_message.emit("Converting to YOLO format...")
         self.progress.emit(20)
 
-        try:
-            from annolid.annotation.labelme2yolo import Labelme2YOLO
+        from annolid.annotation.labelme2yolo import Labelme2YOLO
+        from annolid.datasets.labelme_collection import is_non_labelme_json
 
-            # Check for JSON files and/or AnnotationStore NDJSON files before conversion.
-            json_files = (
-                list(source.rglob("*.json"))
-                if self.recursive
-                else list(source.glob("*.json"))
-            )
-            ndjson_files = (
-                list(source.rglob("*_annotations.ndjson"))
-                if self.recursive
-                else list(source.glob("*_annotations.ndjson"))
-            )
-            if not json_files and not ndjson_files:
-                self.log_message.emit(
-                    f"No JSON or *_annotations.ndjson files found in {source}"
-                )
-                self.progress.emit(100)
-                return
-
-            if ndjson_files and not json_files:
-                self.log_message.emit(
-                    f"Found {len(ndjson_files)} AnnotationStore NDJSON file(s) to convert"
-                )
-            elif ndjson_files:
-                self.log_message.emit(
-                    f"Found {len(json_files)} JSON file(s) and "
-                    f"{len(ndjson_files)} AnnotationStore NDJSON file(s) to convert"
-                )
-            else:
-                self.log_message.emit(f"Found {len(json_files)} JSON files to convert")
-
-            if self.is_stop_requested():
-                return
-
-            converter = Labelme2YOLO(
-                str(source),
-                pose_schema_path=config.get("pose_schema"),
-                include_visibility=config.get("include_visibility", True),
-                recursive=self.recursive,
+        raw_json = source.rglob("*.json") if self.recursive else source.glob("*.json")
+        json_files = [
+            jf
+            for jf in raw_json
+            if not is_non_annotation_json(jf) and not is_non_labelme_json(jf)
+        ]
+        ndjson_files = (
+            list(source.rglob("*_annotations.ndjson"))
+            if self.recursive
+            else list(source.glob("*_annotations.ndjson"))
+        )
+        if not json_files and not ndjson_files:
+            raise RuntimeError(
+                f"No LabelMe JSON or *_annotations.ndjson files found in {source}"
             )
 
-            self.progress.emit(50)
-            self.log_message.emit("Converting annotations...")
-
-            # Convert in source directory first
-            converter.convert(
-                val_size=config["val_split"],
-                test_size=config["test_split"],
-            )
-
-            # Check what was created in the source directory
-            source_files = list(source.glob("*"))
+        if ndjson_files and not json_files:
             self.log_message.emit(
-                f"Files created in source: {[f.name for f in source_files]}"
+                f"Found {len(ndjson_files)} AnnotationStore NDJSON file(s) to convert"
+            )
+        elif ndjson_files:
+            self.log_message.emit(
+                f"Found {len(json_files)} JSON file(s) and "
+                f"{len(ndjson_files)} AnnotationStore NDJSON file(s) to convert"
+            )
+        else:
+            self.log_message.emit(f"Found {len(json_files)} JSON files to convert")
+
+        if self.is_stop_requested():
+            return
+
+        yolo_output = (output / "YOLO_dataset").resolve()
+        is_blocking_error, _tone, err_msg = _validate_output_against_source(
+            yolo_output, source
+        )
+        if is_blocking_error:
+            raise ValueError(err_msg)
+
+        converter = Labelme2YOLO(
+            str(source),
+            pose_schema_path=config.get("pose_schema"),
+            include_visibility=bool(config.get("include_visibility", True)),
+            recursive=self.recursive,
+            output_dir=yolo_output,
+        )
+
+        self.progress.emit(50)
+        self.log_message.emit(f"Converting annotations directly into {yolo_output}...")
+
+        converter.convert(
+            val_size=float(config["val_split"]),
+            test_size=float(config["test_split"]),
+        )
+
+        if self.is_stop_requested():
+            return
+
+        data_yaml_path = yolo_output / "data.yaml"
+        if not yolo_output.is_dir() or not data_yaml_path.is_file():
+            raise RuntimeError(
+                "YOLO conversion did not produce a valid dataset (missing data.yaml). "
+                "Verify that the source directory contains valid LabelMe JSON/image pairs "
+                "or populated AnnotationStore NDJSON files with shape annotations."
             )
 
-            # Copy generated YOLO dataset to output directory
-            # Labelme2YOLO creates a 'YOLO_dataset' folder in the source directory
-            yolo_source = source / "YOLO_dataset"
-            if yolo_source.exists() and yolo_source.is_dir():
-                import shutil
-
-                yolo_output = output / "YOLO_dataset"
-                if yolo_output.exists():
-                    shutil.rmtree(yolo_output)
-                shutil.copytree(str(yolo_source), str(yolo_output))
-                self.log_message.emit(f"Copied YOLO dataset to: {yolo_output}")
-
-                # Fix the data.yaml path since we moved the dataset
-                data_yaml_path = yolo_output / "data.yaml"
-                if data_yaml_path.exists():
-                    # Update the path to be relative to the YOLO_dataset folder
-                    with open(data_yaml_path, "r") as f:
-                        content = f.read()
-                    # Replace the path line
-                    import re
-
-                    content = re.sub(
-                        r"^path:.*$", "path: .", content, flags=re.MULTILINE
-                    )
-                    with open(data_yaml_path, "w") as f:
-                        f.write(content)
-                    self.log_message.emit("Updated data.yaml path to current directory")
-
-                # Count files copied
-                files = list(yolo_output.rglob("*"))
-                self.log_message.emit(
-                    f"Copied {len([f for f in files if f.is_file()])} files"
-                )
-
-                # Clean up the YOLO_dataset folder from source directory
-                try:
-                    shutil.rmtree(str(yolo_source))
-                    self.log_message.emit(
-                        "Cleaned up temporary files from source directory"
-                    )
-                except Exception as e:
-                    self.log_message.emit(
-                        f"Warning: Could not clean up source directory: {e}"
-                    )
-            else:
-                self.log_message.emit(
-                    f"Warning: YOLO_dataset folder not found in source directory {source}"
-                )
-                # Try to find any YOLO-related folders
-                yolo_folders = [
-                    f
-                    for f in source_files
-                    if "yolo" in f.name.lower() or "dataset" in f.name.lower()
-                ]
-                if yolo_folders:
-                    self.log_message.emit(
-                        f"Found potential YOLO folders: {[f.name for f in yolo_folders]}"
-                    )
-                else:
-                    self.log_message.emit(
-                        "No YOLO dataset folders found. The conversion may have failed due to:"
-                    )
-                    self.log_message.emit(
-                        "  - No valid LabelMe JSON files with image references"
-                    )
-                    self.log_message.emit("  - JSON files without shape annotations")
-                    self.log_message.emit("  - Missing or invalid image files")
-                    self.progress.emit(100)
-
-            self.progress.emit(100)
-            self.log_message.emit("✓ YOLO dataset created successfully")
-
-        except ImportError:
-            self.log_message.emit("Using fallback YOLO export...")
-            self.progress.emit(100)
-            self.log_message.emit("✓ Export complete (fallback mode)")
+        created_files = [f for f in yolo_output.rglob("*") if f.is_file()]
+        self.log_message.emit(
+            f"Generated {len(created_files)} files in {yolo_output} (data.yaml ready)"
+        )
+        self.progress.emit(100)
+        self.log_message.emit("✓ YOLO dataset created successfully")
 
     def _export_coco(self, source: Path, output: Path, config: Dict[str, Any]) -> None:
         self.log_message.emit("Converting to COCO format...")
         self.progress.emit(20)
 
-        try:
-            from annolid.annotation import labelme2coco
+        from annolid.annotation import labelme2coco
 
-            labels_file = config.get("labels_file")
-            pose_schema = config.get("pose_schema")
-            output_mode = (
-                "keypoints"
-                if config.get("output_mode") == "keypoints" or pose_schema
-                else "segmentation"
+        labels_file = config.get("labels_file")
+        pose_schema = config.get("pose_schema")
+        output_mode = (
+            "keypoints"
+            if config.get("output_mode") == "keypoints" or pose_schema
+            else "segmentation"
+        )
+        train_split = float(config.get("train_split", 0.0))
+        val_split = float(config.get("val_split", 0.0))
+        denom = train_split + val_split
+        if denom > 0.0:
+            train_valid_split = train_split / denom
+        else:
+            train_valid_split = 0.8
+            self.log_message.emit(
+                "⚠ Train and validation splits are both 0%; defaulting COCO train/valid split to 80%/20%."
             )
-            self.progress.emit(50)
-            self.log_message.emit(f"Creating COCO annotations (mode={output_mode})...")
 
-            for pct, current_json in labelme2coco.convert(
-                str(source),
-                str(output),
-                labels_file=labels_file,
-                # Convert to train/total ratio
-                train_valid_split=config["train_split"]
-                / (config["train_split"] + config["val_split"]),
-                output_mode=output_mode,
-                pose_schema_path=pose_schema,
-            ):
-                if self.is_stop_requested():
-                    return
-                self.progress.emit(max(50, min(99, int(round(50 + pct * 0.5)))))
-                if pct % 20 == 0:
-                    self.log_message.emit(
-                        f"Converted {pct}% (latest: {Path(current_json).name})"
-                    )
+        self.progress.emit(50)
+        self.log_message.emit(f"Creating COCO annotations (mode={output_mode})...")
 
-            # Check if files were created
-            coco_files = list(output.rglob("*.json"))
-            if coco_files:
+        for pct, current_json in labelme2coco.convert(
+            str(source),
+            str(output),
+            labels_file=labels_file,
+            train_valid_split=train_valid_split,
+            output_mode=output_mode,
+            pose_schema_path=pose_schema,
+            recursive=self.recursive,
+        ):
+            if self.is_stop_requested():
+                return
+            self.progress.emit(max(50, min(99, int(round(50 + pct * 0.5)))))
+            if pct % 20 == 0:
                 self.log_message.emit(
-                    f"Created COCO files: {[f.name for f in coco_files]}"
-                )
-            else:
-                self.log_message.emit(
-                    "Warning: No COCO files found in output directory"
+                    f"Converted {pct}% (latest: {Path(current_json).name})"
                 )
 
-            self.progress.emit(100)
-            self.log_message.emit("✓ COCO dataset created successfully")
+        if self.is_stop_requested():
+            return
 
-        except Exception as e:
-            self.log_message.emit(f"COCO export error: {e}")
-            self.progress.emit(100)
+        coco_files = sorted(output.rglob("*.json"))
+        if not coco_files:
+            raise RuntimeError(
+                "COCO export produced no annotation JSON files. "
+                "Verify that the source directory contains valid LabelMe JSON/image pairs."
+            )
+
+        self.log_message.emit(f"Created COCO files: {[f.name for f in coco_files]}")
+        self.progress.emit(100)
+        self.log_message.emit("✓ COCO dataset created successfully")
 
     def _export_jsonl(
         self, source: Path, output: Path, config: Dict[str, Any], recursive: bool
@@ -1113,69 +1358,89 @@ class ExportWorker(QtCore.QThread):
         self.log_message.emit("Creating JSONL dataset index...")
         self.progress.emit(20)
 
-        try:
-            from annolid.datasets.labelme_collection import (
-                index_labelme_pair,
-                resolve_image_path,
-            )
+        from annolid.datasets.labelme_collection import (
+            is_labeled_labelme_json,
+            iter_labelme_json_files,
+            resolve_image_path,
+            write_labelme_index,
+        )
+        from annolid.utils.annotation_store import load_labelme_json
 
-            index_file = output / "dataset_index.jsonl"
+        index_file = output / "dataset_index.jsonl"
+        include_empty = bool(config.get("include_empty", False))
 
-            if recursive:
-                json_files = list(source.rglob("*.json"))
-            else:
-                json_files = list(source.glob("*.json"))
+        json_files = [
+            jf
+            for jf in iter_labelme_json_files(source, recursive=recursive)
+            if not is_non_annotation_json(jf)
+        ]
 
-            total = len(json_files)
-            indexed = 0
+        total = len(json_files)
+        pairs: List[Tuple[Path, Path]] = []
+        seen_keys: set[str] = set()
 
-            for i, jf in enumerate(json_files):
-                if self.is_stop_requested():
-                    return
-                try:
-                    image_path = resolve_image_path(jf)
-                    if image_path:
-                        index_labelme_pair(
-                            json_path=jf,
-                            index_file=index_file,
-                            image_path=image_path,
-                            include_empty=False,
-                            source="dataset_wizard",
-                        )
-                        indexed += 1
-                except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-                    logger.debug(
-                        "Skipping annotation file %s during dataset indexing",
-                        jf,
-                        exc_info=True,
-                    )
-
-                if total > 0:
-                    pct = int((i + 1) / total * 80) + 20
-                    self.progress.emit(pct)
-                    if i % 50 == 0:
-                        self.log_message.emit(f"Indexed {i + 1}/{total} files...")
-
-            self.progress.emit(100)
-            self.log_message.emit(
-                f"✓ Indexed {indexed} annotations to {index_file.name}"
-            )
-            if index_file.exists():
-                self.log_message.emit(
-                    f"Index file size: {index_file.stat().st_size} bytes"
+        for i, jf in enumerate(json_files):
+            if self.is_stop_requested():
+                return
+            try:
+                payload = load_labelme_json(jf)
+                if not isinstance(payload, dict):
+                    continue
+                if not include_empty and not is_labeled_labelme_json(
+                    jf, payload=payload
+                ):
+                    continue
+                image_path = resolve_image_path(jf, payload=payload)
+                if image_path is not None:
+                    key = str(jf.resolve())
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        pairs.append((jf, image_path))
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                logger.debug(
+                    "Skipping annotation file %s during dataset indexing",
+                    jf,
+                    exc_info=True,
                 )
-            else:
-                self.log_message.emit("Warning: Index file was not created")
 
-        except Exception as e:
-            self.log_message.emit(f"JSONL export: {e}")
-            self.progress.emit(100)
+            if total > 0:
+                pct = int((i + 1) / total * 75) + 20
+                self.progress.emit(pct)
+                if (i + 1) % 50 == 0 or (i + 1) == total:
+                    self.log_message.emit(f"Scanned {i + 1}/{total} files...")
+
+        if self.is_stop_requested():
+            return
+
+        if not pairs:
+            ndjson_found = (
+                list(source.rglob("*_annotations.ndjson"))
+                if recursive
+                else list(source.glob("*_annotations.ndjson"))
+            )
+            if ndjson_found:
+                raise RuntimeError(
+                    "JSONL Index requires per-frame LabelMe .json files, but this folder "
+                    "only contains AnnotationStore (*_annotations.ndjson) stores. "
+                    "Use YOLO or COCO export to export AnnotationStore frames directly."
+                )
+            raise RuntimeError(
+                "No valid LabelMe JSON/image pairs found to write to dataset_index.jsonl."
+            )
+
+        write_labelme_index(pairs, index_file=index_file, source="dataset_wizard")
+
+        self.progress.emit(100)
+        self.log_message.emit(
+            f"✓ Indexed {len(pairs)} annotations to {index_file.name}"
+        )
+        if index_file.exists():
+            self.log_message.emit(f"Index file size: {index_file.stat().st_size} bytes")
 
 
 class DatasetExportWizard(QtWidgets.QWizard):
     """Main dataset export wizard combining all pages."""
 
-    # Signal emitted when export is complete
     export_complete = Signal(Path, str)  # output_path, format
     file_open_requested = Signal(str)  # path emitted from embedded FileAuditWidget
 
@@ -1188,9 +1453,13 @@ class DatasetExportWizard(QtWidgets.QWizard):
 
         self.setWindowTitle("Export Dataset")
         self.setWizardStyle(QtWidgets.QWizard.ModernStyle)
+        # Prevent Qt6 on macOS from probing CoreTypes.bundle via NSBundle when
+        # BackgroundPixmap is unset (avoids NSInvalidArgumentException in headless/sandboxed runs).
+        transparent_bg = QtGui.QPixmap(1, 1)
+        transparent_bg.fill(QtCore.Qt.transparent)
+        self.setPixmap(QtWidgets.QWizard.BackgroundPixmap, transparent_bg)
         self.setMinimumSize(700, 550)
 
-        # Set up pages
         self.select_annotations_page = SelectAnnotationsPage()
         self.select_annotations_page.audit_widget.fileOpenRequested.connect(
             self.file_open_requested.emit
@@ -1204,19 +1473,19 @@ class DatasetExportWizard(QtWidgets.QWizard):
         self.addPage(self.configure_split_page)
         self.addPage(self.export_progress_page)
 
-        # Pre-fill source directory if provided
         if source_dir:
             self.select_annotations_page.source_edit.setText(source_dir)
 
-        # Customize button text
         self.setButtonText(QtWidgets.QWizard.FinishButton, "Done")
         self.setButtonText(QtWidgets.QWizard.NextButton, "Next →")
         self.setButtonText(QtWidgets.QWizard.BackButton, "← Back")
         self.setButtonText(QtWidgets.QWizard.CommitButton, "Export")
 
     def accept(self) -> None:
-        # Emit signal with results
-        if self.export_progress_page._output_path:
+        if (
+            self.export_progress_page._export_complete
+            and self.export_progress_page._output_path
+        ):
             fmt = self.select_format_page.get_format()
             self.export_complete.emit(self.export_progress_page._output_path, fmt)
         super().accept()

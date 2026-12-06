@@ -1,12 +1,29 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+import re
+from typing import Optional, Set, Tuple
 
 from qtpy import QtCore, QtWidgets
 
 from annolid.annotation.pose_schema import find_pose_schema_in_dir
-from annolid.datasets.labelme_collection import resolve_image_path
+from annolid.datasets.labelme_collection import (
+    is_non_labelme_json,
+    resolve_image_path,
+)
+from annolid.gui.theme import semantic_color
+from annolid.services.project_workspace import is_non_annotation_json
+from annolid.utils.annotation_store import AnnotationStore, load_labelme_json
+
+_FRAME_SUFFIX_RE = re.compile(r"(\d+)$")
+
+
+def _resolve_dir_safe(raw: str | Path) -> Path:
+    path = Path(raw).expanduser()
+    try:
+        return path.resolve()
+    except OSError:
+        return path
 
 
 class ConvertCOODialog(QtWidgets.QDialog):
@@ -25,6 +42,11 @@ class ConvertCOODialog(QtWidgets.QDialog):
         self.num_train_frames: float = 0.7  # ratio for labelme2coco.convert(...)
         self.output_mode: str = "segmentation"
         self.pose_schema_path: Optional[str] = None
+
+        self._cached_scan: Optional[Tuple[Path, int, int, int, int]] = None
+        self._last_disk_frames: Set[int] = set()
+        self._last_disk_images: Set[Path] = set()
+        self._summary_tone: str = "muted"
 
         self._build_ui()
         self._connect_signals()
@@ -129,7 +151,7 @@ class ConvertCOODialog(QtWidgets.QDialog):
 
         self.summary_label = QtWidgets.QLabel(self)
         self.summary_label.setWordWrap(True)
-        self.summary_label.setStyleSheet("color: #555;")
+        self._apply_summary_tone("muted")
         main.addWidget(self.summary_label)
 
         buttons = QtWidgets.QDialogButtonBox(
@@ -140,6 +162,15 @@ class ConvertCOODialog(QtWidgets.QDialog):
         main.addWidget(buttons)
 
         self._button_box = buttons
+
+    def _apply_summary_tone(self, tone: str) -> None:
+        self._summary_tone = tone
+        self.summary_label.setStyleSheet(f"color: {semantic_color(tone, widget=self)};")
+
+    def changeEvent(self, event: QtCore.QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() in (QtCore.QEvent.PaletteChange, QtCore.QEvent.StyleChange):
+            self._apply_summary_tone(self._summary_tone)
 
     def _connect_signals(self) -> None:
         self.anno_dir_edit.textChanged.connect(self._on_annotation_dir_changed)
@@ -200,6 +231,7 @@ class ConvertCOODialog(QtWidgets.QDialog):
             self.pose_schema_edit.setText(path)
 
     def _on_annotation_dir_changed(self) -> None:
+        self._cached_scan = None
         self._auto_fill_output_dir()
         self._auto_fill_pose_schema()
         self._update_summary()
@@ -228,16 +260,121 @@ class ConvertCOODialog(QtWidgets.QDialog):
     def _count_valid_pairs(self, annotation_dir: Path) -> tuple[int, int]:
         total_json = 0
         valid_pairs = 0
-        for jf in annotation_dir.glob("*.json"):
+        disk_frames: Set[int] = set()
+        disk_images: Set[Path] = set()
+        for jf in sorted(annotation_dir.glob("*.json")):
+            if is_non_annotation_json(jf) or is_non_labelme_json(jf):
+                continue
             total_json += 1
-            image_path = resolve_image_path(jf)
-            if image_path is not None and image_path.exists():
+            try:
+                payload = load_labelme_json(jf)
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            image_path = resolve_image_path(jf, payload=payload)
+            if (image_path is not None and image_path.exists()) or bool(
+                payload.get("imageData")
+            ):
                 valid_pairs += 1
+                m_f = _FRAME_SUFFIX_RE.search(jf.stem)
+                if m_f:
+                    disk_frames.add(int(m_f.group(1)))
+                if image_path is not None and image_path.exists():
+                    disk_images.add(image_path.resolve())
+        self._last_disk_frames = disk_frames
+        self._last_disk_images = disk_images
         return total_json, valid_pairs
+
+    def _count_valid_store_frames(
+        self,
+        annotation_dir: Path,
+        *,
+        disk_frames: Set[int],
+        disk_image_paths: Set[Path],
+    ) -> tuple[int, int]:
+        ndjson_files = sorted(annotation_dir.glob("*_annotations.ndjson"))
+        valid_store_frames = 0
+        suffix_len = len(AnnotationStore.STORE_SUFFIX)
+        seen_frames = set(disk_frames)
+        seen_images = set(disk_image_paths)
+        for store_path in ndjson_files:
+            prefix = store_path.name[:-suffix_len] or annotation_dir.name
+            try:
+                records = AnnotationStore(store_path).iter_records()
+            except Exception:
+                continue
+            for fno in sorted(records.keys()):
+                try:
+                    frame_num = int(fno)
+                except (TypeError, ValueError):
+                    continue
+                if frame_num in seen_frames:
+                    continue
+                rec = records[fno]
+                if not isinstance(rec, dict):
+                    continue
+                synthetic_json = annotation_dir / f"{prefix}_{frame_num:09d}.json"
+                image_path = resolve_image_path(synthetic_json, payload=rec)
+                has_image = (image_path is not None and image_path.exists()) or bool(
+                    rec.get("imageData")
+                )
+                if not has_image:
+                    continue
+                resolved_img = image_path.resolve() if image_path is not None else None
+                if resolved_img is not None and resolved_img in seen_images:
+                    continue
+                if resolved_img is not None:
+                    seen_images.add(resolved_img)
+                seen_frames.add(frame_num)
+                valid_store_frames += 1
+        return valid_store_frames, len(ndjson_files)
+
+    def _get_cached_counts(
+        self, annotation_dir: Path, *, force_refresh: bool = False
+    ) -> tuple[int, int, int, int]:
+        resolved = _resolve_dir_safe(annotation_dir)
+        if (
+            not force_refresh
+            and self._cached_scan is not None
+            and self._cached_scan[0] == resolved
+        ):
+            _, total_json, valid_pairs, valid_store_frames, ndjson_count = (
+                self._cached_scan
+            )
+            return total_json, valid_pairs, valid_store_frames, ndjson_count
+
+        total_json, valid_pairs = self._count_valid_pairs(annotation_dir)
+        valid_store_frames, ndjson_count = self._count_valid_store_frames(
+            annotation_dir,
+            disk_frames=self._last_disk_frames,
+            disk_image_paths=self._last_disk_images,
+        )
+
+        self._cached_scan = (
+            resolved,
+            total_json,
+            valid_pairs,
+            valid_store_frames,
+            ndjson_count,
+        )
+        return total_json, valid_pairs, valid_store_frames, ndjson_count
+
+    def _has_output_conflict(self, src_path: Path, out_raw: str) -> Optional[str]:
+        if not out_raw:
+            return None
+        src_res = _resolve_dir_safe(src_path)
+        out_res = _resolve_dir_safe(out_raw)
+        if out_res == src_res:
+            return "Output directory cannot be the same as the annotation directory."
+        if out_res in src_res.parents:
+            return "Output directory cannot be a parent of the annotation directory."
+        return None
 
     def _update_summary(self) -> None:
         src = self.anno_dir_edit.text().strip()
         if not src:
+            self._apply_summary_tone("muted")
             self.summary_label.setText(
                 "Select an annotation directory to preview split."
             )
@@ -245,23 +382,43 @@ class ConvertCOODialog(QtWidgets.QDialog):
 
         src_path = Path(src).expanduser()
         if not src_path.is_dir():
+            self._apply_summary_tone("error")
             self.summary_label.setText("Annotation directory does not exist.")
             return
 
-        total_json, valid_pairs = self._count_valid_pairs(src_path)
+        conflict = self._has_output_conflict(src_path, self.out_dir_edit.text().strip())
+        if conflict:
+            self._apply_summary_tone("error")
+            self.summary_label.setText(f"⚠ {conflict}")
+            return
+
+        total_json, valid_pairs, valid_store_frames, ndjson_count = (
+            self._get_cached_counts(src_path)
+        )
+        total_usable = valid_pairs + valid_store_frames
         train_ratio = float(self.train_percent_spin.value()) / 100.0
-        train_n = int(round(valid_pairs * train_ratio))
-        valid_n = max(0, valid_pairs - train_n)
+        train_n = int(round(total_usable * train_ratio))
+        valid_n = max(0, total_usable - train_n)
         mode = str(self.mode_combo.currentData() or "segmentation")
         mode_text = (
             "strict COCO keypoints"
             if mode == "keypoints"
             else "COCO instance segmentation"
         )
-        self.summary_label.setText(
-            f"Detected {total_json} JSON files, {valid_pairs} valid JSON+image pairs. "
+        source_summary = f"Detected {total_json} LabelMe JSON files, {valid_pairs} valid JSON+image pairs"
+        if valid_store_frames > 0:
+            source_summary += (
+                f" + {valid_store_frames} AnnotationStore frame(s) "
+                f"({ndjson_count} NDJSON store(s))"
+            )
+        elif ndjson_count > 0:
+            source_summary += f" ({ndjson_count} AnnotationStore NDJSON file(s) with no additional images)"
+        msg = (
+            f"{source_summary}. "
             f"Estimated split: train={train_n}, valid={valid_n}. Export mode: {mode_text}."
         )
+        self._apply_summary_tone("warning" if total_usable == 0 else "muted")
+        self.summary_label.setText(msg)
 
     def accept(self) -> None:
         annotation_dir = self.anno_dir_edit.text().strip()
@@ -284,12 +441,23 @@ class ConvertCOODialog(QtWidgets.QDialog):
             )
             return
 
-        total_json, valid_pairs = self._count_valid_pairs(src_path)
-        if total_json == 0 or valid_pairs == 0:
+        conflict = self._has_output_conflict(src_path, output_dir)
+        if conflict:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Invalid output directory",
+                conflict,
+            )
+            return
+
+        _total_json, valid_pairs, valid_store_frames, _ndjson_count = (
+            self._get_cached_counts(src_path, force_refresh=True)
+        )
+        if (valid_pairs + valid_store_frames) == 0:
             QtWidgets.QMessageBox.warning(
                 self,
                 "No valid annotations",
-                "No valid LabelMe JSON/image pairs found in the selected directory.",
+                "No valid LabelMe JSON/image pairs or exportable AnnotationStore frames found in the selected directory.",
             )
             return
 
