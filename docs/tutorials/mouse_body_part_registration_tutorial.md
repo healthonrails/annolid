@@ -197,7 +197,7 @@ On **Tab 1: 1. Register & Preview (Current Frame)**:
 | **3. ANTs SyN Warp Grid & Jacobian `det(J)`** | Regular lattice deformed by the SyN pullback field, shaded by local Jacobian determinant (`det(J) > 0` preserves topology). | Smooth grid lines without self-crossings; `folded=0.00%` (`min_jacobian > 0.25`). If folds appear, increase **Fluid Smoothness σ** (e.g., `2.6 → 3.4`). |
 | **4. Registration QC Metrics & Fitted 3D Pose** | Before/after `Mask Dice`, `SDF NCC`, `Jacobian det(J)`, displacement, runtime, `Polarity Margin / Cue`, fitted 3D angles (`yaw`, `elev`, `spine_bend`, `head_yaw`, `tail_curl`), and per-part areas. | If polarity reads `[AMBIGUOUS — check Flip 180°]` (for example on a perfectly symmetric tailless huddled blob), click **Flip 180° & Re-run**. |
 
-5. When the preview looks right, click **Apply Body Parts to Canvas** to write the predicted body-part polygons (and optional keypoints) onto the current frame in an **Undo-safe** (`Ctrl+Z`) edit.
+When the preview looks right, click **Apply Body Parts to Canvas** to write the predicted body-part polygons (and optional keypoints) onto the current frame in an **Undo-safe** (`Ctrl+Z`) edit.
 
 ---
 
