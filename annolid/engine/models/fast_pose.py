@@ -241,15 +241,19 @@ class FastPosePlugin(ModelPluginBase):
 
         if args.output:
             out_dir = Path(args.output).expanduser().resolve()
+            out_dir.mkdir(parents=True, exist_ok=True)
         else:
             runs_root = (
                 Path(args.runs_root).expanduser().resolve()
                 if args.runs_root
                 else shared_runs_root()
             )
+            backbone = str(getattr(args, "backbone", "repres") or "repres")
             out_dir = allocate_run_dir(
-                runs_root,
-                prefix=args.run_name or f"fast_pose_{args.variant}",
+                task="fast_pose",
+                model=f"{backbone}_{args.variant}",
+                runs_root=runs_root,
+                run_name=args.run_name,
             )
 
         raw_sz = str(args.input_size or "256").strip().lower()
@@ -275,12 +279,65 @@ class FastPosePlugin(ModelPluginBase):
             seed=int(args.seed),
             export_onnx=not bool(args.no_onnx),
         )
-        res = train_fastpose(
-            args.data,
-            out_dir,
-            config=cfg,
-            pose_schema=args.pose_schema,
-        )
+
+        data_path = Path(str(args.data)).expanduser().resolve()
+        video_exts = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v", ".mpg", ".mpeg"}
+        if data_path.is_file() and data_path.suffix.lower() in video_exts:
+            from annolid.pose.dataset import (
+                load_video_pose_samples,
+                split_pose_samples_temporal,
+            )
+
+            all_samples, schema, _gt = load_video_pose_samples(
+                data_path,
+                pose_schema=args.pose_schema,
+            )
+            if not all_samples:
+                raise ValueError(f"No valid pose samples found in video: {data_path}")
+            tr_samples, va_samples = split_pose_samples_temporal(
+                all_samples, val_fraction=float(cfg.val_fraction)
+            )
+            res = train_fastpose(
+                None,
+                out_dir,
+                config=cfg,
+                pose_schema=schema,
+                train_samples=tr_samples,
+                val_samples=va_samples,
+            )
+        else:
+            resolved_data: Path = data_path
+            if data_path.is_dir():
+                coco_train = data_path / "train" / "annotations.json"
+                if (
+                    coco_train.is_file()
+                    and not any(data_path.glob("*.json"))
+                    and not any(data_path.glob("*_annotations.ndjson"))
+                ):
+                    resolved_data = coco_train
+            elif data_path.is_file() and data_path.suffix.lower() in {".yaml", ".yml"}:
+                try:
+                    import yaml
+
+                    spec = yaml.safe_load(data_path.read_text(encoding="utf-8")) or {}
+                    if isinstance(spec, dict) and spec.get("train"):
+                        train_entry = spec["train"]
+                        if isinstance(train_entry, list) and train_entry:
+                            train_entry = train_entry[0]
+                        cand = Path(str(train_entry)).expanduser()
+                        if not cand.is_absolute():
+                            cand = (data_path.parent / cand).resolve()
+                        if cand.exists():
+                            resolved_data = cand
+                except Exception:
+                    resolved_data = data_path
+
+            res = train_fastpose(
+                resolved_data,
+                out_dir,
+                config=cfg,
+                pose_schema=args.pose_schema,
+            )
         if bool(getattr(args, "json", False)):
             print(json.dumps(res.to_dict(), indent=2))
         else:

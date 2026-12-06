@@ -97,7 +97,9 @@ def main():
 
     try:
         # Dataset and DataLoader for inference
-        dataset = BehaviorDataset(args.video_folder, transform=transform)
+        dataset = BehaviorDataset(
+            args.video_folder, transform=transform, split="all", val_ratio=0.0
+        )
         num_of_classes = dataset.get_num_classes()
 
         data_loader = DataLoader(

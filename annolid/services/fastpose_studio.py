@@ -935,8 +935,13 @@ def run_fastpose_studio_training(
         out_dir = Path(request.output_dir).expanduser().resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
     else:
-        prefix = request.run_name or f"fastpose_{request.backbone}_{src.stem}"
-        out_dir = allocate_run_dir(shared_runs_root(), prefix=prefix)
+        run_label = request.run_name or src.stem
+        out_dir = allocate_run_dir(
+            task="fast_pose",
+            model=f"{request.backbone}_{request.variant}",
+            runs_root=shared_runs_root(),
+            run_name=run_label,
+        )
 
     warnings_list: List[str] = []
     if _is_video_file(src):

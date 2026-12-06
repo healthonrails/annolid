@@ -38,13 +38,33 @@ def _get_device() -> str:
     return "cpu"
 
 
-def _build_model(num_classes: int, weights_path: str, device: str):
+def _build_model(
+    num_classes: int,
+    weights_path: str,
+    device: str,
+    model_arch: Optional[str] = None,
+):
     """Load a trained torchvision Mask R-CNN model for inference."""
-    from torchvision.models.detection import maskrcnn_resnet50_fpn_v2
+    from torchvision.models.detection import (
+        maskrcnn_resnet50_fpn,
+        maskrcnn_resnet50_fpn_v2,
+    )
     from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
     from torchvision.models.detection.mask_rcnn import MaskRCNNPredictor
 
-    model = maskrcnn_resnet50_fpn_v2(weights=None)
+    from annolid.utils.safe_torch_load import safe_torch_load
+
+    raw_state = safe_torch_load(weights_path, map_location="cpu")
+    ckpt_arch = (
+        raw_state.get("model_arch")
+        if isinstance(raw_state, dict) and raw_state.get("model_arch")
+        else None
+    )
+    resolved_arch = str(model_arch or ckpt_arch or "resnet50_fpn_v2").strip().lower()
+    if resolved_arch in {"resnet50_fpn", "maskrcnn_resnet50_fpn"}:
+        model = maskrcnn_resnet50_fpn(weights=None)
+    else:
+        model = maskrcnn_resnet50_fpn_v2(weights=None)
 
     in_features = model.roi_heads.box_predictor.cls_score.in_features
     model.roi_heads.box_predictor = FastRCNNPredictor(in_features, num_classes)
@@ -54,11 +74,11 @@ def _build_model(num_classes: int, weights_path: str, device: str):
         in_features_mask, 256, num_classes
     )
 
-    from annolid.utils.safe_torch_load import safe_torch_load
-
-    state = safe_torch_load(weights_path, map_location="cpu")
-    if "model" in state:
-        state = state["model"]
+    state = (
+        raw_state["model"]
+        if isinstance(raw_state, dict) and "model" in raw_state
+        else raw_state
+    )
     model.load_state_dict(state, strict=False)
     model.to(device)
     model.eval()
@@ -91,6 +111,7 @@ class Segmentor:
         overlap_threshold=0.95,
         model_config=None,
         num_instances_per_class=1,
+        model_arch: Optional[str] = None,
     ) -> None:
         self.dataset_dir = dataset_dir
         self.score_threshold = score_threshold
@@ -115,7 +136,12 @@ class Segmentor:
         self.custom_activation: dict = {}
 
         self.device = _get_device()
-        self.model = _build_model(self.num_classes, model_pth_path, self.device)
+        self.model = _build_model(
+            self.num_classes,
+            model_pth_path,
+            self.device,
+            model_arch=model_arch,
+        )
 
     def _predict(self, image_bgr: np.ndarray) -> SimpleInstances:
         """Run inference on a single BGR image and return SimpleInstances."""

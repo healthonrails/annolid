@@ -1022,17 +1022,75 @@ def _train_polygon_tcn_classifier(
         normalization=normalization,
     )
     background_index = labels.index("background") if "background" in labels else -100
+    from annolid.utils.atomic_io import atomic_write_json
+
+    atomic_write_json(
+        run_dir / "train_config.json",
+        {
+            "task": "polygon_classifier",
+            "model": "polygon_tcn",
+            "model_type": "tcn",
+            "epochs": int(training_config.epochs),
+            "batch_size": int(training_config.batch_size),
+            "learning_rate": float(training_config.learning_rate),
+            "window_size": int(training_config.sequence_length),
+            "hidden_dim": int(model_config.hidden_dim),
+            "device": str(training_config.device),
+            "labels": list(labels),
+        },
+        indent=2,
+    )
+
+    import csv
+
+    csv_path = run_dir / "training_log.csv"
+    csv_fh = None
+    csv_writer = None
+    try:
+        csv_fh = csv_path.open("w", newline="", encoding="utf-8")
+        csv_writer = csv.DictWriter(
+            csv_fh, fieldnames=["epoch", "train_loss", "skipped_batches"]
+        )
+        csv_writer.writeheader()
+        csv_fh.flush()
+    except OSError:
+        csv_fh = None
+        csv_writer = None
+
+    def _on_epoch(row: dict[str, float]) -> None:
+        if csv_writer is not None and csv_fh is not None:
+            try:
+                csv_writer.writerow(
+                    {
+                        "epoch": int(row["epoch"]),
+                        "train_loss": round(float(row["loss"]), 6),
+                        "skipped_batches": int(row.get("skipped_batches", 0)),
+                    }
+                )
+                csv_fh.flush()
+            except OSError:
+                pass
+
     model = BehaviorTCN(
         input_dim=train_dataset.input_dim,
         num_classes=len(labels),
         config=model_config,
     )
-    history = train_tcn(
-        model,
-        train_dataset,
-        config=training_config,
-        ignore_index=background_index,
-    )
+    try:
+        history = train_tcn(
+            model,
+            train_dataset,
+            config=training_config,
+            ignore_index=background_index,
+            epoch_callback=_on_epoch,
+        )
+    finally:
+        if csv_fh is not None:
+            try:
+                csv_fh.flush()
+                csv_fh.close()
+            except OSError:
+                pass
     checkpoint_path = run_dir / "polygon_tcn_classifier_best.pt"
     save_tcn_checkpoint(
         checkpoint_path,
@@ -1089,7 +1147,7 @@ def _train_polygon_tcn_classifier(
         },
     }
     metrics_path = run_dir / "metrics.json"
-    metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
+    atomic_write_json(metrics_path, metrics_payload, indent=2)
     report_path = _write_polygon_training_report(
         run_dir=run_dir,
         model_type="tcn",
@@ -1247,8 +1305,11 @@ def train_polygon_classifier(
     kernel_size: int | None = None,
     dropout: float = 0.3,
     device: str | None = None,
+    use_output_dir_directly: bool = False,
 ) -> PolygonTrainingOutcome:
     """Train a polygon classifier and save checkpoint plus test metrics."""
+    from annolid.utils.atomic_io import atomic_write_json
+
     train_path = Path(train_csv).expanduser().resolve()
     test_path = Path(test_csv).expanduser().resolve()
     if not train_path.exists():
@@ -1263,9 +1324,17 @@ def train_polygon_classifier(
 
     root = Path(output_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_dir = root / f"{run_name or 'exp'}_{timestamp}"
-    run_dir.mkdir(parents=True, exist_ok=False)
+    if use_output_dir_directly:
+        run_dir = root
+    else:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        base_name = f"{run_name or 'exp'}_{timestamp}"
+        run_dir = root / base_name
+        suffix = 1
+        while run_dir.exists():
+            run_dir = root / f"{base_name}_{suffix}"
+            suffix += 1
+        run_dir.mkdir(parents=True, exist_ok=False)
 
     if model_kind == "tcn":
         if int(num_epochs) == 30:
@@ -1315,6 +1384,22 @@ def train_polygon_classifier(
     feature_config.normalize_features = True
     torch_device = _select_device(device)
 
+    atomic_write_json(
+        run_dir / "train_config.json",
+        {
+            "task": "polygon_classifier",
+            "model": "polygon_convnet",
+            "model_type": "convnet",
+            "epochs": int(training_config.num_epochs),
+            "batch_size": int(training_config.batch_size),
+            "learning_rate": float(training_config.learning_rate),
+            "window_size": int(model_config.window_size),
+            "hidden_dim": int(model_config.hidden_dim),
+            "device": str(torch_device),
+        },
+        indent=2,
+    )
+
     best_state = train_polygon_frame_classifier(
         train_path,
         feature_config=feature_config,
@@ -1358,7 +1443,7 @@ def train_polygon_classifier(
         metrics_payload["macro_f1"] = classification_summary["macro_f1"]
 
     metrics_path = run_dir / "metrics.json"
-    metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
+    atomic_write_json(metrics_path, metrics_payload, indent=2)
     report_path = _write_polygon_training_report(
         run_dir=run_dir,
         model_type="convnet",

@@ -35,6 +35,7 @@ _CONFIG_CANDIDATE_NAMES = (
     "config.yaml",
     "hparams.yaml",
     "train_config.json",
+    "train_summary.json",
 )
 _LOG_CANDIDATE_NAMES = ("train.log", "training.log")
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
@@ -86,7 +87,10 @@ _PRIMARY_METRIC_CANDIDATES: Tuple[str, ...] = (
     "val_acc",
     "accuracy",
     "val_f1",
+    "macro_f1",
     "f1",
+    "val_rmse_px",
+    "metrics/val_rmse_px",
 )
 
 _TIMELINE_KEYS: Tuple[Tuple[str, str], ...] = (
@@ -121,6 +125,10 @@ _TIMELINE_KEYS: Tuple[Tuple[str, str], ...] = (
     ("metrics/pck@8px", "pck8"),
     ("metrics/pck@16px", "pck16"),
     ("metrics/swap_rate", "swap"),
+    ("val_rmse_px", "rmse_px"),
+    ("macro_f1", "macro_f1"),
+    ("val_f1", "val_f1"),
+    ("val_acc", "val_acc"),
     ("metrics/precision(M)", "prec_M"),
     ("metrics/recall(M)", "recall_M"),
     ("lr", "lr"),
@@ -405,8 +413,12 @@ def find_checkpoints(run_dir: Path) -> Tuple[Path, ...]:
         root / "weights" / "last.pt",
         root / "best.pt",
         root / "last.pt",
+        root / "best.onnx",
         root / "model_final.pth",
         root / "best_model.pth",
+        root / "best_model.pt",
+        root / "polygon_tcn_classifier_best.pt",
+        root / "polygon_frame_classifier_best.pt",
     )
     for cand in preferred:
         if cand.is_file():
@@ -896,14 +908,32 @@ def infer_task_and_model(
             cmd_txt = command_path.read_text(encoding="utf-8", errors="replace").lower()
         except OSError:
             cmd_txt = ""
-        if "dino_kpseg" in cmd_txt:
+        if "fast_pose" in cmd_txt or "fastpose" in cmd_txt:
+            task = "fast_pose"
+        elif "dino_kpseg" in cmd_txt:
             task = "dino_kpseg"
         elif "keypoint_rcnn" in cmd_txt:
             task = "keypoint_rcnn"
         elif "maskrcnn" in cmd_txt:
             task = "maskrcnn"
+        elif "tcn_behavior" in cmd_txt:
+            task = "tcn_behavior"
+        elif "polygon_classifier" in cmd_txt:
+            task = "polygon_classifier"
+        elif "behavior_classifier" in cmd_txt:
+            task = "behavior_classifier"
         elif "yolo" in cmd_txt:
             task = "yolo"
+
+    if task == "train" and (resolved / "train_summary.json").is_file():
+        if (resolved / "pose_schema.json").is_file():
+            task = "fast_pose"
+
+    if task == "train" and (
+        (resolved / "polygon_tcn_classifier_best.pt").is_file()
+        or (resolved / "polygon_frame_classifier_best.pt").is_file()
+    ):
+        task = "polygon_classifier"
 
     if task == "train" and results_csv is not None:
         if results_csv.name == "training_log.csv":
@@ -1063,6 +1093,8 @@ def discover_training_runs(
             or any(name in files for name in _LOG_CANDIDATE_NAMES)
             or any(f.startswith("events.out.tfevents.") for f in files)
             or "projector_config.pbtxt" in files
+            or "train_summary.json" in files
+            or "metrics.json" in files
         )
         if has_signal:
             candidate_dirs.add(canonicalize_run_dir(cur, runs_root=root))
@@ -1284,7 +1316,12 @@ def summarize_run_best_metrics(
     if primary_metric_name and primary_metric_name in metrics:
         p_series = metrics[primary_metric_name]
         if p_series.values:
-            best_idx = max(
+            lower_is_better = any(
+                tok in primary_metric_name.lower()
+                for tok in ("rmse", "mae", "err", "loss")
+            )
+            selector = min if lower_is_better else max
+            best_idx = selector(
                 range(len(p_series.values)), key=lambda i: p_series.values[i]
             )
             best_val = float(p_series.values[best_idx])

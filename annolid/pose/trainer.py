@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import csv
 from dataclasses import asdict, dataclass, field
 import math
 import os
@@ -397,6 +398,25 @@ def train_fastpose(
 
     schema_path = out_dir / "pose_schema.json"
     schema.save(schema_path)
+    atomic_write_json(
+        out_dir / "train_config.json",
+        {
+            "task": "fast_pose",
+            "model": f"fastpose_{model_cfg.backbone}_{model_cfg.variant}",
+            "backbone": model_cfg.backbone,
+            "variant": model_cfg.variant,
+            "mode": model_cfg.mode,
+            "input_size": list(model_cfg.input_size),
+            "epochs": int(cfg.epochs),
+            "batch_size": int(cfg.batch_size),
+            "lr": float(cfg.lr),
+            "pretrained": bool(cfg.pretrained),
+            "device": str(cfg.device),
+            "seed": int(cfg.seed),
+            "keypoints": list(kp_names),
+        },
+        indent=2,
+    )
 
     device = resolve_torch_device(cfg.device)
     model = FastPoseNet(model_cfg).to(device)
@@ -497,111 +517,149 @@ def train_fastpose(
         else (1 if total_epochs <= 10 else max(1, total_epochs // 8))
     )
 
+    csv_path = out_dir / "training_log.csv"
+    csv_fields = ["epoch", "lr", "train_loss", "val_loss", "val_rmse_px"]
+    csv_fh = None
+    csv_writer = None
+    try:
+        csv_fh = csv_path.open("w", newline="", encoding="utf-8")
+        csv_writer = csv.DictWriter(csv_fh, fieldnames=csv_fields)
+        csv_writer.writeheader()
+        csv_fh.flush()
+    except OSError:
+        csv_fh = None
+        csv_writer = None
+
     global_step = 0
     ema_every = max(1, int(cfg.ema_every))
     was_cancelled = False
-    for epoch in range(1, total_epochs + 1):
-        if cancel_event is not None and cancel_event.is_set():
-            was_cancelled = True
-            break
-        train_ds.set_epoch(epoch)
-        model.train()
-        running_loss = 0.0
-        n_steps = 0
-
-        for batch in train_loader:
+    try:
+        for epoch in range(1, total_epochs + 1):
             if cancel_event is not None and cancel_event.is_set():
                 was_cancelled = True
                 break
-            imgs = batch["image"].to(device, non_blocking=False)
-            targets = {
-                k: v.to(device, non_blocking=False) for k, v in batch["targets"].items()
-            }
-            optimizer.zero_grad(set_to_none=True)
-            if use_amp and scaler is not None:
-                with torch.amp.autocast("cuda"):
+            train_ds.set_epoch(epoch)
+            model.train()
+            running_loss = 0.0
+            n_steps = 0
+
+            for batch in train_loader:
+                if cancel_event is not None and cancel_event.is_set():
+                    was_cancelled = True
+                    break
+                imgs = batch["image"].to(device, non_blocking=False)
+                targets = {
+                    k: v.to(device, non_blocking=False)
+                    for k, v in batch["targets"].items()
+                }
+                optimizer.zero_grad(set_to_none=True)
+                if use_amp and scaler is not None:
+                    with torch.amp.autocast("cuda"):
+                        outputs = model(imgs)
+                        loss, _m = criterion(outputs, targets)
+                    scaler.scale(loss).backward()
+                    if cfg.grad_clip > 0:
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(
+                            model.parameters(), float(cfg.grad_clip)
+                        )
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
                     outputs = model(imgs)
                     loss, _m = criterion(outputs, targets)
-                scaler.scale(loss).backward()
-                if cfg.grad_clip > 0:
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(
-                        model.parameters(), float(cfg.grad_clip)
+                    loss.backward()
+                    if cfg.grad_clip > 0:
+                        torch.nn.utils.clip_grad_norm_(
+                            model.parameters(), float(cfg.grad_clip)
+                        )
+                    optimizer.step()
+
+                global_step += 1
+                if ema is not None and (
+                    global_step % ema_every == 0 or epoch == total_epochs
+                ):
+                    ema.update(model)
+                running_loss += float(loss.detach().item())
+                n_steps += 1
+
+            if was_cancelled:
+                break
+
+            scheduler.step()
+            train_loss = running_loss / max(1, n_steps)
+
+            should_validate = (
+                epoch == total_epochs
+                or epoch == 1
+                or (epoch % val_every == 0)
+                or cfg.early_stop_patience > 0
+            )
+            row: Dict[str, float] = {
+                "epoch": float(epoch),
+                "lr": float(optimizer.param_groups[0]["lr"]),
+                "train_loss": round(train_loss, 6),
+            }
+            if should_validate:
+                eval_model = (
+                    ema.ema
+                    if (
+                        ema is not None
+                        and ema.updates > 0
+                        and epoch >= max(3, warmup_ep + 1)
                     )
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                outputs = model(imgs)
-                loss, _m = criterion(outputs, targets)
-                loss.backward()
-                if cfg.grad_clip > 0:
-                    torch.nn.utils.clip_grad_norm_(
-                        model.parameters(), float(cfg.grad_clip)
-                    )
-                optimizer.step()
-
-            global_step += 1
-            if ema is not None and (
-                global_step % ema_every == 0 or epoch == total_epochs
-            ):
-                ema.update(model)
-            running_loss += float(loss.detach().item())
-            n_steps += 1
-
-        if was_cancelled:
-            break
-
-        scheduler.step()
-        train_loss = running_loss / max(1, n_steps)
-
-        should_validate = (
-            epoch == total_epochs
-            or epoch == 1
-            or (epoch % val_every == 0)
-            or cfg.early_stop_patience > 0
-        )
-        row: Dict[str, float] = {
-            "epoch": float(epoch),
-            "lr": float(optimizer.param_groups[0]["lr"]),
-            "train_loss": round(train_loss, 6),
-        }
-        if should_validate:
-            eval_model = (
-                ema.ema
-                if (
-                    ema is not None
-                    and ema.updates > 0
-                    and epoch >= max(3, warmup_ep + 1)
+                    else model
                 )
-                else model
-            )
-            val_loss, val_rmse = _quick_val_rmse(
-                eval_model, val_loader, criterion, device
-            )
-            if math.isfinite(val_loss):
-                row["val_loss"] = round(val_loss, 6)
-            if val_rmse is not None:
-                row["val_rmse_px"] = round(val_rmse, 4)
+                val_loss, val_rmse = _quick_val_rmse(
+                    eval_model, val_loader, criterion, device
+                )
+                if math.isfinite(val_loss):
+                    row["val_loss"] = round(val_loss, 6)
+                if val_rmse is not None:
+                    row["val_rmse_px"] = round(val_rmse, 4)
 
-            selection_loss = val_loss if math.isfinite(val_loss) else train_loss
-            if selection_loss < best_val_loss:
-                best_val_loss = selection_loss
-                best_val_rmse = val_rmse
-                best_epoch = epoch
-                best_state = {
-                    k: v.detach().cpu().clone()
-                    for k, v in eval_model.state_dict().items()
-                }
-                no_improve = 0
-            else:
-                no_improve += 1
-        history.append(row)
+                selection_loss = val_loss if math.isfinite(val_loss) else train_loss
+                if selection_loss < best_val_loss:
+                    best_val_loss = selection_loss
+                    best_val_rmse = val_rmse
+                    best_epoch = epoch
+                    best_state = {
+                        k: v.detach().cpu().clone()
+                        for k, v in eval_model.state_dict().items()
+                    }
+                    no_improve = 0
+                else:
+                    no_improve += 1
+            history.append(row)
+            if csv_writer is not None and csv_fh is not None:
+                try:
+                    csv_writer.writerow(
+                        {
+                            "epoch": int(epoch),
+                            "lr": row["lr"],
+                            "train_loss": row["train_loss"],
+                            "val_loss": row.get("val_loss", ""),
+                            "val_rmse_px": row.get("val_rmse_px", ""),
+                        }
+                    )
+                    csv_fh.flush()
+                except OSError:
+                    pass
 
-        if progress_callback is not None:
-            progress_callback(epoch, total_epochs, row)
+            if progress_callback is not None:
+                progress_callback(epoch, total_epochs, row)
 
-        if cfg.early_stop_patience > 0 and no_improve >= int(cfg.early_stop_patience):
-            break
+            if cfg.early_stop_patience > 0 and no_improve >= int(
+                cfg.early_stop_patience
+            ):
+                break
+    finally:
+        if csv_fh is not None:
+            try:
+                csv_fh.flush()
+                csv_fh.close()
+            except OSError:
+                pass
 
     final_model = ema.ema if (ema is not None and ema.updates > 0) else model
     last_state = {

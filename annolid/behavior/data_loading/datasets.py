@@ -17,6 +17,9 @@ CLIP_LEN = 1  # in seconds
 FPS = 30
 
 
+_VIDEO_EXTENSIONS = (".mpg", ".mpeg", ".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v")
+
+
 class BehaviorDataset(Dataset):
     def __init__(
         self,
@@ -25,7 +28,7 @@ class BehaviorDataset(Dataset):
         clip_len: float = CLIP_LEN,
         fps: int = FPS,
         transform: Optional[Callable] = None,
-        video_ext: str = ".mpg",
+        video_ext: Optional[str] = None,
         split: str = "train",
         val_ratio: float = 0.2,
         random_seed: int = 42,
@@ -33,13 +36,18 @@ class BehaviorDataset(Dataset):
         """
         Initializes the dataset with optional training/validation split.
 
+        Supports both paired ``<video>.<ext>`` + ``<video>.csv`` annotations
+        (with ``Behavior`` and ``Trial time`` columns) and class-subfolder
+        clip folders (``<video_folder>/<behavior_class>/*.mp4``).
+
         :param video_folder: Path to the folder containing video files.
         :param num_frames: Number of frames to extract per video.
         :param clip_len: Length of video clips in seconds.
         :param fps: Frames per second of the video.
         :param transform: Callable transformation to apply to frames.
-        :param video_ext: Video file extension (e.g., ".mpg").
-        :param split: Either 'train' or 'val' to specify the dataset split.
+        :param video_ext: Optional video file extension filter (e.g., ".mpg");
+            ``None`` matches all supported video extensions.
+        :param split: ``'train'``, ``'val'``, or ``'all'``.
         :param val_ratio: Ratio of data for validation.
         :param random_seed: Random seed for reproducibility.
         """
@@ -69,23 +77,38 @@ class BehaviorDataset(Dataset):
         """
         Splits dataset indices for training and validation using stratified sampling.
         """
-        np.random.seed(random_seed)
         all_indices = np.arange(
             sum(len(annotations) for annotations in self.all_annotations.values())
         )
+        split_norm = str(split or "train").strip().lower()
+        if split_norm == "all" or float(val_ratio) <= 0.0:
+            return all_indices.tolist()
+        if len(all_indices) < 2:
+            return all_indices.tolist() if split_norm == "train" else []
+
         labels = []
-        for video_file, annotations in self.all_annotations.items():
+        for _video_file, annotations in self.all_annotations.items():
             for _, row in annotations.iterrows():
                 behavior = row.get("Behavior", "unlabeled")
                 labels.append(
                     self.label_mapping.get(behavior, self.label_mapping["unlabeled"])
                 )
 
-        train_indices, val_indices = train_test_split(
-            all_indices, test_size=val_ratio, stratify=labels, random_state=random_seed
-        )
+        try:
+            train_indices, val_indices = train_test_split(
+                all_indices,
+                test_size=val_ratio,
+                stratify=labels,
+                random_state=random_seed,
+            )
+        except ValueError:
+            train_indices, val_indices = train_test_split(
+                all_indices,
+                test_size=val_ratio,
+                random_state=random_seed,
+            )
 
-        return train_indices if split == "train" else val_indices
+        return train_indices.tolist() if split_norm == "train" else val_indices.tolist()
 
     def get_num_classes(self) -> int:
         return len(self.label_mapping)
@@ -155,23 +178,57 @@ class BehaviorDataset(Dataset):
             logger.error(f"Error fetching item at index {index}: {e}")
             return None
 
+    def _matches_video_ext(self, filename: str) -> bool:
+        low = str(filename or "").lower()
+        if self.video_ext:
+            return low.endswith(str(self.video_ext).lower())
+        return low.endswith(_VIDEO_EXTENSIONS)
+
     def load_annotations(self) -> Tuple[List[str], Dict[str, pd.DataFrame]]:
-        video_files = []
-        all_annotations = {}
+        video_files: List[str] = []
+        all_annotations: Dict[str, pd.DataFrame] = {}
 
-        for root, _, files in os.walk(self.video_folder):
-            for file in files:
-                if file.endswith(self.video_ext):
-                    video_path = os.path.join(root, file)
-                    csv_path = os.path.splitext(video_path)[0] + ".csv"
+        # 1. Prefer paired <video>.<ext> + <video>.csv annotations when present.
+        for root, dirs, files in os.walk(self.video_folder):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for file in sorted(files):
+                if not self._matches_video_ext(file):
+                    continue
+                video_path = os.path.join(root, file)
+                csv_path = os.path.splitext(video_path)[0] + ".csv"
+                if not os.path.isfile(csv_path):
+                    continue
+                try:
+                    df = pd.read_csv(csv_path)
+                except (FileNotFoundError, pd.errors.ParserError, OSError):
+                    logger.warning(f"Error parsing CSV for {video_path}. Skipping.")
+                    continue
+                if len(df) > 0:
                     video_files.append(video_path)
+                    all_annotations[video_path] = df
 
-                    try:
-                        all_annotations[video_path] = pd.read_csv(csv_path)
-                    except FileNotFoundError:
-                        logger.warning(f"CSV not found for {video_path}. Skipping.")
-                    except pd.errors.ParserError:
-                        logger.warning(f"Error parsing CSV for {video_path}. Skipping.")
+        if all_annotations:
+            return video_files, all_annotations
+
+        # 2. Fallback: class-subfolder clip layout (<video_folder>/<class_name>/*.<ext>).
+        if not os.path.isdir(self.video_folder):
+            return video_files, all_annotations
+        for entry in sorted(os.listdir(self.video_folder)):
+            if entry.startswith("."):
+                continue
+            class_dir = os.path.join(self.video_folder, entry)
+            if not os.path.isdir(class_dir):
+                continue
+            for root, dirs, files in os.walk(class_dir):
+                dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                for file in sorted(files):
+                    if not self._matches_video_ext(file):
+                        continue
+                    video_path = os.path.join(root, file)
+                    video_files.append(video_path)
+                    all_annotations[video_path] = pd.DataFrame(
+                        [{"Behavior": entry, "Trial time": None}]
+                    )
 
         return video_files, all_annotations
 
@@ -200,17 +257,20 @@ class BehaviorDataset(Dataset):
                 logger.error(f"Video has no readable frames: {video_path}")
                 return None
 
-            try:
-                start_frame = int(annotations.iloc[row_index]["Trial time"] * self.fps)
-            except KeyError as e:
-                logger.error(
-                    f"Missing 'Trial time' column in CSV for {video_path}: {e}"
+            row = annotations.iloc[row_index]
+            trial_time = (
+                row.get("Trial time") if "Trial time" in annotations.columns else None
+            )
+            if trial_time is None or pd.isna(trial_time):
+                start_frame = 0
+                end_frame = total_frames
+            else:
+                start_frame = int(float(trial_time) * self.fps)
+                clip_frames = max(1, int(self.clip_len * self.fps))
+                start_frame = max(
+                    0, min(start_frame, max(0, total_frames - clip_frames))
                 )
-                return None
-
-            clip_frames = max(1, int(self.clip_len * self.fps))
-            start_frame = max(0, min(start_frame, max(0, total_frames - clip_frames)))
-            end_frame = min(total_frames, start_frame + clip_frames)
+                end_frame = min(total_frames, start_frame + clip_frames)
 
             frames = []
             frame_indices = torch.linspace(

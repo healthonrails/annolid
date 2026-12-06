@@ -78,7 +78,11 @@ def _resolve_train_settings(args: argparse.Namespace) -> Detectron2TrainSettings
     output_dir = args.output_dir if args.output_dir is not None else output_dir_cfg
 
     # Resolve model_arch (torchvision backbone name)
-    model_arch = str(getattr(args, "model_arch", None) or "resnet50_fpn_v2")
+    model_arch = str(
+        getattr(args, "model_arch", None)
+        or get_cfg_value(payload, "model_arch", "train.model_arch", "model.arch")
+        or "resnet50_fpn_v2"
+    )
     # model_config is kept for backward compat but no longer drives model selection
     model_config = getattr(args, "model_config", None) or get_cfg_value(
         payload, "model_config", "train.model_config", "model.config"
@@ -282,6 +286,7 @@ class MaskRCNNDetectron2Plugin(ModelPluginBase):
             roi_batch_size_per_image=settings.roi_batch_size_per_image,
             sampler_train=settings.sampler_train,
             repeat_threshold=settings.repeat_threshold,
+            model_arch=settings.model_arch,
         )
         seg.train()
         print(str(seg.out_put_dir))
@@ -325,6 +330,7 @@ class MaskRCNNDetectron2Plugin(ModelPluginBase):
             model_pth_path=str(Path(args.weights).expanduser().resolve()),
             score_threshold=float(args.score_threshold),
             overlap_threshold=float(args.overlap_threshold),
+            model_arch=getattr(args, "model_arch", None),
         )
         seg.on_image(
             str(Path(args.image).expanduser().resolve()),

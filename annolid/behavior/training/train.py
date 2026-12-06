@@ -1,10 +1,13 @@
+import csv
 import logging
+import os
+import tempfile
+from pathlib import Path
+import argparse
 
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, random_split
-import os
-import argparse
 from annolid.behavior.data_loading.datasets import BehaviorDataset
 from annolid.behavior.pipeline import (
     BACKBONE_CHOICES,
@@ -13,7 +16,6 @@ from annolid.behavior.pipeline import (
     build_transform,
 )
 from annolid.utils.safe_torch_load import safe_torch_load
-from torch.utils.tensorboard import SummaryWriter  # Import TensorBoard
 
 # Configuration (Best practice: Move these to a separate configuration file or use command-line arguments)
 BATCH_SIZE = 1
@@ -45,51 +47,116 @@ def train_model(
     best_val_loss = float("inf")
     global_step = 0  # Track training steps for TensorBoard
 
-    for epoch in range(num_epochs):
-        model.train()
-        for i, batch in enumerate(train_loader):
-            try:
-                inputs, labels, _ = batch
-                inputs, labels = inputs.to(device), labels.to(device)
-            except Exception as e:
-                logger.error(f"Error processing batch: {e}. Skipping batch.")
-                continue
-
-            optimizer.zero_grad()
-            outputs = model(inputs)
-            loss = criterion(outputs, labels)
-            loss.backward()
-            optimizer.step()
-
-            progress_info = f"Epoch [{epoch + 1}/{num_epochs}], Step [{i + 1}/{len(train_loader)}], Loss: {loss.item():.4f}"
-            print(progress_info)
-
-            # Log training loss to TensorBoard
-            writer.add_scalar("Loss/train", loss.item(), global_step)
-
-            if (i + 1) % 10 == 0:  # Log every 10 steps
-                logger.info(progress_info)
-
-            global_step += 1
-
-        # Validation after each epoch
-        val_loss, val_accuracy = validate_model(model, val_loader, criterion, device)
-        logger.info(
-            f"Epoch [{epoch + 1}/{num_epochs}], Validation Loss: {val_loss:.4f}, Validation Accuracy: {val_accuracy:.2f}%"
+    csv_path = Path(checkpoint_dir) / "training_log.csv"
+    csv_fh = None
+    csv_writer = None
+    try:
+        csv_fh = csv_path.open("w", newline="", encoding="utf-8")
+        csv_writer = csv.DictWriter(
+            csv_fh, fieldnames=["epoch", "train_loss", "val_loss", "val_acc"]
         )
+        csv_writer.writeheader()
+        csv_fh.flush()
+    except OSError:
+        csv_fh = None
+        csv_writer = None
 
-        # Log validation loss and accuracy to TensorBoard
-        writer.add_scalar("Loss/validation", val_loss, epoch)
-        writer.add_scalar(
-            "Accuracy/validation", val_accuracy / 100.0, epoch
-        )  # Scale to 0-1
+    try:
+        for epoch in range(num_epochs):
+            model.train()
+            epoch_loss_sum = 0.0
+            epoch_steps = 0
+            for i, batch in enumerate(train_loader):
+                try:
+                    inputs, labels, _ = batch
+                    inputs, labels = inputs.to(device), labels.to(device)
+                except Exception as e:
+                    logger.error(f"Error processing batch: {e}. Skipping batch.")
+                    continue
 
-        # Save checkpoint if validation loss improves
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            checkpoint_path = os.path.join(checkpoint_dir, "best_model.pth")
-            torch.save(model.state_dict(), checkpoint_path)
-            logger.info(f"New best model saved at {checkpoint_path}")
+                optimizer.zero_grad()
+                outputs = model(inputs)
+                loss = criterion(outputs, labels)
+                loss.backward()
+                optimizer.step()
+
+                loss_val = float(loss.item())
+                epoch_loss_sum += loss_val
+                epoch_steps += 1
+                progress_info = f"Epoch [{epoch + 1}/{num_epochs}], Step [{i + 1}/{len(train_loader)}], Loss: {loss_val:.4f}"
+                print(progress_info)
+
+                # Log training loss to TensorBoard when available
+                if writer is not None:
+                    writer.add_scalar("Loss/train", loss_val, global_step)
+
+                if (i + 1) % 10 == 0:  # Log every 10 steps
+                    logger.info(progress_info)
+
+                global_step += 1
+
+            avg_train_loss = epoch_loss_sum / max(1, epoch_steps)
+
+            # Validation after each epoch
+            has_val = len(val_loader) > 0
+            val_loss, val_accuracy = validate_model(
+                model, val_loader, criterion, device
+            )
+            logger.info(
+                f"Epoch [{epoch + 1}/{num_epochs}], Train Loss: {avg_train_loss:.4f}, "
+                f"Validation Loss: {val_loss:.4f}, Validation Accuracy: {val_accuracy:.2f}%"
+            )
+
+            # Log validation loss and accuracy to TensorBoard when available
+            if writer is not None:
+                writer.add_scalar("Loss/validation", val_loss, epoch)
+                writer.add_scalar(
+                    "Accuracy/validation", val_accuracy / 100.0, epoch
+                )  # Scale to 0-1
+                writer.flush()
+
+            if csv_writer is not None and csv_fh is not None:
+                try:
+                    csv_writer.writerow(
+                        {
+                            "epoch": epoch + 1,
+                            "train_loss": round(avg_train_loss, 6),
+                            "val_loss": round(val_loss, 6) if has_val else "",
+                            "val_acc": round(val_accuracy / 100.0, 6)
+                            if has_val
+                            else "",
+                        }
+                    )
+                    csv_fh.flush()
+                except OSError:
+                    pass
+
+            # Save checkpoint atomically if selection loss improves
+            selection_loss = val_loss if has_val else avg_train_loss
+            if selection_loss < best_val_loss:
+                best_val_loss = selection_loss
+                checkpoint_path = os.path.join(checkpoint_dir, "best_model.pth")
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=checkpoint_dir, prefix=".best_model.", suffix=".tmp"
+                )
+                os.close(fd)
+                try:
+                    torch.save(model.state_dict(), tmp_name)
+                    os.replace(tmp_name, checkpoint_path)
+                finally:
+                    if os.path.exists(tmp_name):
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                logger.info(f"New best model saved at {checkpoint_path}")
+    finally:
+        if csv_fh is not None:
+            try:
+                csv_fh.flush()
+                csv_fh.close()
+            except OSError:
+                pass
 
     logger.info("Training finished.")
 
@@ -100,7 +167,7 @@ def validate_model(model, val_loader, criterion, device):
     val_loss = 0
     correct = 0
     total = 0
-    with torch.no_grad():
+    with torch.inference_mode():
         for inputs, labels, _ in val_loader:
             inputs, labels = inputs.to(device), labels.to(device)
             outputs = model(inputs)
@@ -195,7 +262,9 @@ def main():
     transform = build_transform(args.feature_backbone)
 
     try:
-        dataset = BehaviorDataset(args.video_folder, transform=transform)
+        dataset = BehaviorDataset(
+            args.video_folder, transform=transform, split="all", val_ratio=0.0
+        )
     except Exception as e:
         logger.error(f"Error creating dataset: {e}")
         exit(1)
@@ -234,17 +303,26 @@ def main():
     optimizer = torch.optim.Adam(model.parameters(), lr=args.learning_rate)
     criterion = nn.CrossEntropyLoss()
 
-    # Initialize TensorBoard SummaryWriter
-    writer = SummaryWriter(args.tensorboard_log_dir)
-    # Add graph to TensorBoard
+    # Initialize optional TensorBoard SummaryWriter
+    writer = None
     try:
-        # Get a sample input from the DataLoader to determine the correct shape
-        sample_batch = next(iter(train_loader))
-        # Get the first item from the batch and add a batch dimension
-        dummy_input = sample_batch[0][0].unsqueeze(0).to(device)
-        writer.add_graph(model, dummy_input)
-    except Exception as e:
-        logger.warning(f"Failed to add graph to TensorBoard: {e}")
+        from torch.utils.tensorboard import SummaryWriter
+
+        writer = SummaryWriter(args.tensorboard_log_dir)
+    except ImportError:
+        logger.warning(
+            "TensorBoard is not installed; continuing without TensorBoard logging."
+        )
+    if writer is not None:
+        # Add graph to TensorBoard
+        try:
+            # Get a sample input from the DataLoader to determine the correct shape
+            sample_batch = next(iter(train_loader))
+            # Get the first item from the batch and add a batch dimension
+            dummy_input = sample_batch[0][0].unsqueeze(0).to(device)
+            writer.add_graph(model, dummy_input)
+        except Exception as e:
+            logger.warning(f"Failed to add graph to TensorBoard: {e}")
 
     train_model(
         model,
@@ -270,7 +348,9 @@ def main():
     )
 
     logger.info("Training and validation completed.")
-    writer.close()  # Close the TensorBoard writer
+    if writer is not None:
+        writer.flush()
+        writer.close()
 
 
 if __name__ == "__main__":

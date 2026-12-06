@@ -480,6 +480,7 @@ def train_tcn(
     *,
     config: TCNTrainingConfig,
     ignore_index: int = 0,
+    epoch_callback: Any | None = None,
 ) -> list[dict[str, float]]:
     device = resolve_device(config.device)
     model.to(device)
@@ -537,13 +538,14 @@ def train_tcn(
                 loss.backward()
                 optimizer.step()
                 losses.append(float(loss.item()))
-            history.append(
-                {
-                    "epoch": float(epoch),
-                    "loss": float(np.mean(losses)) if losses else 0.0,
-                    "skipped_batches": float(skipped),
-                }
-            )
+            row = {
+                "epoch": float(epoch),
+                "loss": float(np.mean(losses)) if losses else 0.0,
+                "skipped_batches": float(skipped),
+            }
+            history.append(row)
+            if callable(epoch_callback):
+                epoch_callback(row)
             if not losses:
                 raise ValueError(
                     "No finite TCN training batches were available. Check for "

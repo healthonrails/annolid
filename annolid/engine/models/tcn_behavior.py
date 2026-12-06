@@ -12,11 +12,35 @@ from annolid.engine.registry import ModelPluginBase, register_model
 def _read_config(path: str | Path):
     import yaml
 
-    from annolid.behavior.tcn import TCNRunConfig
+    from annolid.behavior.tcn import TCNRunConfig, TCNSession
 
-    with Path(path).expanduser().open("r", encoding="utf-8") as f:
+    cfg_path = Path(path).expanduser().resolve()
+    with cfg_path.open("r", encoding="utf-8") as f:
         payload = yaml.safe_load(f) or {}
-    return TCNRunConfig.from_mapping(payload)
+    config = TCNRunConfig.from_mapping(payload)
+    base_dir = cfg_path.parent
+    resolved_sessions = []
+    for sess in config.sessions:
+        feat = sess.features
+        if not feat.is_absolute():
+            cand = (base_dir / feat).resolve()
+            if cand.exists():
+                feat = cand
+        lbl = sess.labels
+        if lbl is not None and not lbl.is_absolute():
+            cand = (base_dir / lbl).resolve()
+            if cand.exists():
+                lbl = cand
+        resolved_sessions.append(
+            TCNSession(
+                session_id=sess.session_id,
+                features=feat,
+                labels=lbl,
+                split=sess.split,
+            )
+        )
+    config.sessions = resolved_sessions
+    return config
 
 
 def _split_sessions(config: Any, split: str):
@@ -158,20 +182,75 @@ class TCNBehaviorPlugin(ModelPluginBase):
             getattr(config.feature, "background_label", 0),
             list(train_dataset.label_names),
         )
+        output_dir = Path(args.output_dir).expanduser().resolve()
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        from annolid.utils.atomic_io import atomic_write_json
+
+        atomic_write_json(
+            output_dir / "train_config.json",
+            {
+                "task": "tcn_behavior",
+                "model": "tcn_behavior",
+                "epochs": int(config.training.epochs),
+                "batch_size": int(config.training.batch_size),
+                "learning_rate": float(config.training.learning_rate),
+                "sequence_length": int(config.training.sequence_length),
+                "device": str(config.training.device),
+                "labels": list(train_dataset.label_names),
+            },
+            indent=2,
+        )
+
+        csv_path = output_dir / "training_log.csv"
+        csv_fh = None
+        csv_writer = None
+        try:
+            csv_fh = csv_path.open("w", newline="", encoding="utf-8")
+            csv_writer = csv.DictWriter(
+                csv_fh, fieldnames=["epoch", "train_loss", "skipped_batches"]
+            )
+            csv_writer.writeheader()
+            csv_fh.flush()
+        except OSError:
+            csv_fh = None
+            csv_writer = None
+
+        def _on_epoch(row: dict[str, float]) -> None:
+            if csv_writer is not None and csv_fh is not None:
+                try:
+                    csv_writer.writerow(
+                        {
+                            "epoch": int(row["epoch"]),
+                            "train_loss": round(float(row["loss"]), 6),
+                            "skipped_batches": int(row.get("skipped_batches", 0)),
+                        }
+                    )
+                    csv_fh.flush()
+                except OSError:
+                    pass
+
         model = BehaviorTCN(
             input_dim=train_dataset.input_dim,
             num_classes=len(train_dataset.label_names),
             config=config.model,
         )
-        history = train_tcn(
-            model,
-            train_dataset,
-            config=config.training,
-            ignore_index=bg_idx,
-        )
+        try:
+            history = train_tcn(
+                model,
+                train_dataset,
+                config=config.training,
+                ignore_index=bg_idx,
+                epoch_callback=_on_epoch,
+            )
+        finally:
+            if csv_fh is not None:
+                try:
+                    csv_fh.flush()
+                    csv_fh.close()
+                except OSError:
+                    pass
 
-        output_dir = Path(args.output_dir).expanduser().resolve()
-        output_dir.mkdir(parents=True, exist_ok=True)
         checkpoint_path = output_dir / str(args.checkpoint_name)
         save_tcn_checkpoint(
             checkpoint_path,
@@ -202,7 +281,7 @@ class TCNBehaviorPlugin(ModelPluginBase):
                 background_index=bg_idx,
             )
         metrics_path = output_dir / "metrics.json"
-        metrics_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        atomic_write_json(metrics_path, payload, indent=2)
         print(str(checkpoint_path))
         return 0
 

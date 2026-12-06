@@ -658,10 +658,50 @@ def _plot_training_curves(
 def _save_training_history(
     history: Dict[str, List[float]], output_dir: Path, prefix: str
 ) -> None:
+    import csv
+
+    from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
+
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / f"{prefix}_history.json"
-    with path.open("w", encoding="utf-8") as fh:
-        json.dump(history, fh, indent=2)
+    atomic_write_json(path, history, indent=2)
+
+    epochs = history.get("epoch") or []
+    if epochs:
+        import io
+
+        buf = io.StringIO()
+        writer = csv.DictWriter(
+            buf,
+            fieldnames=["epoch", "train_loss", "val_loss", "val_map", "val_f1"],
+        )
+        writer.writeheader()
+        train_losses = history.get("train_loss") or []
+        val_losses = history.get("val_loss") or []
+        val_maps = history.get("val_map") or []
+        val_f1s = history.get("val_macro_f1") or []
+        for idx, ep in enumerate(epochs):
+            writer.writerow(
+                {
+                    "epoch": int(ep),
+                    "train_loss": round(float(train_losses[idx]), 6)
+                    if idx < len(train_losses)
+                    else "",
+                    "val_loss": round(float(val_losses[idx]), 6)
+                    if idx < len(val_losses)
+                    else "",
+                    "val_map": round(float(val_maps[idx]), 6)
+                    if idx < len(val_maps)
+                    else "",
+                    "val_f1": round(float(val_f1s[idx]), 6)
+                    if idx < len(val_f1s)
+                    else "",
+                }
+            )
+        try:
+            atomic_write_text(output_dir / "training_log.csv", buf.getvalue())
+        except OSError:
+            pass
     try:
         _plot_training_curves(history, output_dir, prefix)
     except Exception as exc:  # pragma: no cover - plotting is optional

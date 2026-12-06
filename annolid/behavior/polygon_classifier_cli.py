@@ -91,19 +91,28 @@ def add_train_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model-type",
         choices=("tcn", "convnet"),
-        default="tcn",
-        help="Classifier architecture. Defaults to TCN.",
+        default=None,
+        help="Classifier architecture. Defaults to TCN (or run-config value).",
     )
-    parser.add_argument("--run-name", default="exp", help="Run directory prefix.")
+    parser.add_argument(
+        "--run-name", default=None, help="Run directory prefix (default: exp)."
+    )
+    parser.add_argument(
+        "--no-run-subdir",
+        action="store_true",
+        default=False,
+        help="Write run artifacts directly into --output-dir without creating a nested timestamped folder.",
+    )
     parser.add_argument(
         "--num-points",
         type=int,
-        default=50,
-        help="Number of resampled points per polygon when generating CSVs.",
+        default=None,
+        help="Number of resampled points per polygon when generating CSVs (default: 50).",
     )
     parser.add_argument(
         "--include-unlabeled",
         action="store_true",
+        default=None,
         help="Include polygon frames without manual labels when generating CSVs.",
     )
     parser.add_argument(
@@ -204,7 +213,130 @@ def _resolve_training_csvs(args: argparse.Namespace) -> tuple[str, str, dict[str
     return dataset.train.csv, dataset.test.csv, {"dataset": asdict(dataset)}
 
 
+def _resolve_yaml_path(raw: Any, base_dir: Path) -> str:
+    p = Path(str(raw).strip()).expanduser()
+    if p.is_absolute():
+        return str(p)
+    cand = (base_dir / p).resolve()
+    if cand.exists():
+        return str(cand)
+    if p.exists():
+        return str(p.resolve())
+    return str(cand)
+
+
+def _parse_video_pair(entry: Any, base_dir: Path) -> list[str] | None:
+    if isinstance(entry, (list, tuple)) and len(entry) == 2:
+        return [
+            _resolve_yaml_path(entry[0], base_dir),
+            _resolve_yaml_path(entry[1], base_dir),
+        ]
+    if isinstance(entry, dict):
+        ann = entry.get("annotation_dir") or entry.get("video_dir") or entry.get("dir")
+        lbl = entry.get("label_csv") or entry.get("labels") or entry.get("csv")
+        if ann and lbl:
+            return [
+                _resolve_yaml_path(ann, base_dir),
+                _resolve_yaml_path(lbl, base_dir),
+            ]
+    return None
+
+
+def _apply_run_config(args: argparse.Namespace) -> argparse.Namespace:
+    """Merge optional ``--run-config`` YAML values into ``args`` (CLI flags take precedence)."""
+    run_cfg_raw = getattr(args, "run_config", None)
+    if not run_cfg_raw:
+        return args
+    from annolid.engine.run_config import get_cfg_value, load_run_config
+
+    cfg_path = Path(str(run_cfg_raw)).expanduser().resolve()
+    payload = load_run_config(str(cfg_path))
+    base_dir = cfg_path.parent
+
+    if not getattr(args, "train_csv", None):
+        val = get_cfg_value(payload, "train_csv", "data.train_csv")
+        if val:
+            args.train_csv = _resolve_yaml_path(val, base_dir)
+    if not getattr(args, "test_csv", None):
+        val = get_cfg_value(payload, "test_csv", "data.test_csv")
+        if val:
+            args.test_csv = _resolve_yaml_path(val, base_dir)
+
+    if not getattr(args, "train_video", None):
+        raw_tv = get_cfg_value(
+            payload, "train_video", "train_videos", "data.train_videos"
+        )
+        if isinstance(raw_tv, list):
+            parsed = [
+                pair
+                for item in raw_tv
+                if (pair := _parse_video_pair(item, base_dir)) is not None
+            ]
+            if parsed:
+                args.train_video = parsed
+    if not getattr(args, "test_video", None):
+        raw_ev = get_cfg_value(payload, "test_video", "test_videos", "data.test_videos")
+        if isinstance(raw_ev, list):
+            parsed = [
+                pair
+                for item in raw_ev
+                if (pair := _parse_video_pair(item, base_dir)) is not None
+            ]
+            if parsed:
+                args.test_video = parsed
+
+    if not getattr(args, "csv_output_dir", None):
+        val = get_cfg_value(payload, "csv_output_dir", "output.csv_output_dir")
+        if val:
+            args.csv_output_dir = _resolve_yaml_path(val, base_dir)
+    if getattr(args, "model_type", None) is None:
+        val = get_cfg_value(payload, "model_type", "model.type")
+        if val:
+            args.model_type = str(val).strip().lower()
+    if getattr(args, "run_name", None) is None:
+        val = get_cfg_value(payload, "run_name", "output.run_name")
+        if val:
+            args.run_name = str(val).strip()
+    if getattr(args, "num_points", None) is None:
+        val = get_cfg_value(payload, "num_points", "data.num_points")
+        if val is not None:
+            args.num_points = int(val)
+    if getattr(args, "include_unlabeled", None) is None:
+        val = get_cfg_value(payload, "include_unlabeled", "data.include_unlabeled")
+        if val is not None:
+            args.include_unlabeled = bool(val)
+    if getattr(args, "device", None) is None:
+        val = get_cfg_value(payload, "device", "train.device")
+        if val:
+            args.device = str(val).strip()
+
+    for key in (
+        "num_epochs",
+        "batch_size",
+        "learning_rate",
+        "window_size",
+        "hidden_dim",
+        "num_residual_blocks",
+        "kernel_size",
+        "dropout",
+    ):
+        if getattr(args, key, None) is None:
+            val = get_cfg_value(payload, key, f"train.{key}", f"model.{key}")
+            if val is not None:
+                setattr(args, key, val)
+    return args
+
+
 def run_train_command(args: argparse.Namespace) -> int:
+    args = _apply_run_config(args)
+    if not getattr(args, "model_type", None):
+        args.model_type = "tcn"
+    if not getattr(args, "run_name", None):
+        args.run_name = "exp"
+    if getattr(args, "num_points", None) is None:
+        args.num_points = 50
+    if getattr(args, "include_unlabeled", None) is None:
+        args.include_unlabeled = False
     defaults = _model_defaults(args.model_type)
     params = {
         name: getattr(args, name) if getattr(args, name) is not None else value
@@ -216,22 +348,25 @@ def run_train_command(args: argparse.Namespace) -> int:
         from annolid.behavior.polygon_classifier_workflow import (
             train_polygon_classifier as trainer,
         )
-    outcome = trainer(
-        train_csv=train_csv,
-        test_csv=test_csv,
-        output_dir=args.output_dir,
-        model_type=args.model_type,
-        run_name=args.run_name,
-        num_epochs=int(params["num_epochs"]),
-        batch_size=int(params["batch_size"]),
-        learning_rate=float(params["learning_rate"]),
-        window_size=int(params["window_size"]),
-        hidden_dim=int(params["hidden_dim"]),
-        num_residual_blocks=int(params["num_residual_blocks"]),
-        kernel_size=int(params["kernel_size"]),
-        dropout=float(params["dropout"]),
-        device=args.device,
-    )
+    trainer_kwargs: dict[str, Any] = {
+        "train_csv": train_csv,
+        "test_csv": test_csv,
+        "output_dir": args.output_dir,
+        "model_type": args.model_type,
+        "run_name": args.run_name,
+        "num_epochs": int(params["num_epochs"]),
+        "batch_size": int(params["batch_size"]),
+        "learning_rate": float(params["learning_rate"]),
+        "window_size": int(params["window_size"]),
+        "hidden_dim": int(params["hidden_dim"]),
+        "num_residual_blocks": int(params["num_residual_blocks"]),
+        "kernel_size": int(params["kernel_size"]),
+        "dropout": float(params["dropout"]),
+        "device": args.device,
+    }
+    if bool(getattr(args, "no_run_subdir", False)):
+        trainer_kwargs["use_output_dir_directly"] = True
+    outcome = trainer(**trainer_kwargs)
     payload.update(
         {
             "training": asdict(outcome),

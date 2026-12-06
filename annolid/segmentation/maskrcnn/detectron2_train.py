@@ -50,26 +50,63 @@ def _pin_memory_for_device(device: str) -> bool:
     return device == "cuda"
 
 
-def _build_model(num_classes: int, weights: Optional[str] = None) -> torch.nn.Module:
+def _normalize_maskrcnn_arch(model_arch: Optional[str]) -> str:
+    norm = str(model_arch or "resnet50_fpn_v2").strip().lower()
+    if norm in {"resnet50_fpn", "maskrcnn_resnet50_fpn"}:
+        return "resnet50_fpn"
+    return "resnet50_fpn_v2"
+
+
+def _build_model(
+    num_classes: int,
+    weights: Optional[str] = None,
+    model_arch: Optional[str] = None,
+) -> torch.nn.Module:
     """Construct a Mask R-CNN model with the correct number of output classes.
 
     Args:
         num_classes: Number of foreground classes **+ 1** for background.
         weights: Path to a ``.pth`` checkpoint to load, or ``None`` to use
             COCO-pretrained weights from torchvision.
+        model_arch: Torchvision backbone architecture (``resnet50_fpn_v2`` or
+            ``resnet50_fpn``).
     """
-    from torchvision.models.detection import maskrcnn_resnet50_fpn_v2
+    from torchvision.models.detection import (
+        maskrcnn_resnet50_fpn,
+        maskrcnn_resnet50_fpn_v2,
+    )
     from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
     from torchvision.models.detection.mask_rcnn import MaskRCNNPredictor
 
-    if weights is None:
-        from torchvision.models.detection import MaskRCNN_ResNet50_FPN_V2_Weights
+    loaded_state = None
+    resolved_arch = _normalize_maskrcnn_arch(model_arch)
+    if weights is not None:
+        from annolid.utils.safe_torch_load import safe_torch_load
 
-        model = maskrcnn_resnet50_fpn_v2(
-            weights=MaskRCNN_ResNet50_FPN_V2_Weights.COCO_V1
-        )
+        loaded_state = safe_torch_load(weights, map_location="cpu")
+        if (
+            isinstance(loaded_state, dict)
+            and loaded_state.get("model_arch")
+            and not model_arch
+        ):
+            resolved_arch = _normalize_maskrcnn_arch(str(loaded_state["model_arch"]))
+
+    if resolved_arch == "resnet50_fpn":
+        if weights is None:
+            from torchvision.models.detection import MaskRCNN_ResNet50_FPN_Weights
+
+            model = maskrcnn_resnet50_fpn(weights=MaskRCNN_ResNet50_FPN_Weights.COCO_V1)
+        else:
+            model = maskrcnn_resnet50_fpn(weights=None)
     else:
-        model = maskrcnn_resnet50_fpn_v2(weights=None)
+        if weights is None:
+            from torchvision.models.detection import MaskRCNN_ResNet50_FPN_V2_Weights
+
+            model = maskrcnn_resnet50_fpn_v2(
+                weights=MaskRCNN_ResNet50_FPN_V2_Weights.COCO_V1
+            )
+        else:
+            model = maskrcnn_resnet50_fpn_v2(weights=None)
 
     # Replace the box predictor head
     in_features = model.roi_heads.box_predictor.cls_score.in_features
@@ -82,12 +119,10 @@ def _build_model(num_classes: int, weights: Optional[str] = None) -> torch.nn.Mo
         in_features_mask, hidden_layer, num_classes
     )
 
-    if weights is not None:
-        from annolid.utils.safe_torch_load import safe_torch_load
-
-        state = safe_torch_load(weights, map_location="cpu")
+    if loaded_state is not None:
+        state = loaded_state
         # Handle both raw state_dict and {"model": state_dict} wrappers
-        if "model" in state:
+        if isinstance(state, dict) and "model" in state:
             state = state["model"]
         model.load_state_dict(state, strict=False)
 
@@ -412,6 +447,7 @@ class Segmentor:
         roi_batch_size_per_image=128,
         sampler_train="RepeatFactorTrainingSampler",
         repeat_threshold=0.3,
+        model_arch="resnet50_fpn_v2",
     ) -> None:
         self.dataset_dir = dataset_dir
         self.batch_size = batch_size
@@ -421,6 +457,7 @@ class Segmentor:
         self.overlap_threshold = overlap_threshold
         self.base_lr = base_lr
         self.num_workers = num_workers
+        self.model_arch = _normalize_maskrcnn_arch(model_arch)
 
         self.logger = logging.getLogger(__name__)
 
@@ -450,7 +487,11 @@ class Segmentor:
         self.logger.info(f"Output dir: {self.out_put_dir}")
 
         self.device = _get_device()
-        self.model = _build_model(self.num_classes, weights=model_pth_path)
+        self.model = _build_model(
+            self.num_classes,
+            weights=model_pth_path,
+            model_arch=self.model_arch,
+        )
         self.model.to(self.device)
 
         # TensorBoard logger — writes to {out_put_dir}/tensorboard/
@@ -579,7 +620,12 @@ class Segmentor:
         suffix = "final" if final else f"{iteration:07d}"
         path = Path(self.out_put_dir) / f"model_{suffix}.pth"
         torch.save(
-            {"model": self.model.state_dict(), "iteration": iteration}, str(path)
+            {
+                "model": self.model.state_dict(),
+                "iteration": iteration,
+                "model_arch": self.model_arch,
+            },
+            str(path),
         )
         self.logger.info(f"Checkpoint saved: {path}")
         return str(path)
