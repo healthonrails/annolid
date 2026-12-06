@@ -11,6 +11,7 @@ This page summarizes the main workflows supported by Annolid today. Start with t
 | Reuse pretrained weights by behavioral paradigm or fine-tune with fewer frames | [Pretrained Model Zoo](model_zoo.md) |
 | Label and track animals in a video | [Standard GUI Video Workflow](#1-standard-gui-video-workflow) |
 | Track sparse body-part points without training a pose model | [Sparse Keypoint Tracking Workflow](#sparse-keypoint-tracking-workflow) |
+| Register or segment mouse body parts inside tracked masks (ANTs 3D Atlas SyN, MorphNet, Cutie Body Parts & Ethograms) | [3D Mouse Registration Tutorial](tutorials/mouse_body_part_registration_tutorial.md), [Body-Part Segmentation Tutorial](tutorials/mouse_body_part_segmentation_tutorial.md), and [Reference](body_part_segmentation.md) |
 | Import or export DeepLabCut, SLEAP, Lightning Pose, or SimBA pose data | [DeepLabCut, SLEAP & Pose Interoperability](pose_interoperability.md) |
 | Discover unsupervised behavioral syllables from tracked keypoints | [Keypoint-MoSeq Studio](keypoint_moseq.md) and [Keypoint-MoSeq Studio Tutorial](tutorials/keypoint_moseq_studio_tutorial.md) |
 | Fine-tune and run inference with YOLO / YOLOE models | [YOLO & YOLOE Workflow](yolo_workflow.md) |

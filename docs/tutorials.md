@@ -16,6 +16,8 @@ This page points to practical tutorial material that exists in the repository to
 | Downsample or preprocess videos | [GUI video downsample workflow](tutorials/video_downsample_workflow.md) and [Video Processing with FFmpeg](tutorials/video_ffmpeg_processing.md) |
 | Speed up CUTIE tracking | [Segment-based batch tracking](tutorials/segment-based-batch-tracking.md#11-reduce-cutie-analysis-time) and [GUI video downsample workflow](tutorials/video_downsample_workflow.md#practical-presets) |
 | Track sparse body-part keypoints without training a pose model | [DINOv3 Keypoint Tracking](dinov3_keypoint_tracking.md), [TAPNext ONNX point tracking](tapnext.md), or [CoWTracker point tracking](cowtracker.md) |
+| Register 3D Mouse Atlas body parts inside tracked Cutie/SAM/YOLO masks (ANTs SyN & `MousePartMorphNet` Studio, CLI & ONNX) | [3D Mouse Body-Part Registration Tutorial (ANTs SyN & MorphNet)](tutorials/mouse_body_part_registration_tutorial.md) |
+| Segment mouse body parts (`seeded`, `keypoint_guided`, `unsupervised`, `Cutie (SAM3 Body Parts)`), decode 7-KP pose & run ethograms | [Mouse Body-Part Segmentation, Pose & Ethograms Tutorial](tutorials/mouse_body_part_segmentation_tutorial.md) and [Reference Guide](body_part_segmentation.md) |
 | Score behavior events | [Behavior labeling with Timeline, Flags, and Annolid Bot](tutorials/behavior_timeline_flags_bot.md) |
 | Run BORIS/Behatrix coding, transition permutations, modifier IRR, Praat/SRT/SDIS exports & HTML/Excel reports | [BORIS Ethogram Coding, Sequence Analysis & Reporting Tutorial](tutorials/boris_ethogram_analysis_reporting.md) |
 | Define zones and export zone metrics | [Draw zones quickstart](tutorials/draw_zones_quickstart.md) and [Zone analysis workflow](tutorials/zone_analysis_workflow.md) |
@@ -39,6 +41,8 @@ This page points to practical tutorial material that exists in the repository to
 - [Keypoint-MoSeq Studio Tutorial: Unsupervised Behavioral Syllable Discovery (GUI & CLI)](tutorials/keypoint_moseq_studio_tutorial.md)
 - [OCR Tutorial: Video Overlays, Multi-Page PDFs & Images with OCRia-nano-1](tutorials/ocr_video_pdf_tutorial.md)
 - [Step-by-Step Tutorial: Creating 3D Animal Digital Twins in Annolid](tutorials/create_3d_animal_digital_twins.md)
+- [Step-by-Step Tutorial: 3D Mouse Body-Part Registration (ANTs SyN) & Compact `MousePartMorphNet`](tutorials/mouse_body_part_registration_tutorial.md)
+- [Step-by-Step Tutorial: Mouse Instance Body-Part Segmentation, Part-to-Pose Decoding & Ethograms](tutorials/mouse_body_part_segmentation_tutorial.md)
 - [GUI video downsample workflow (single video + batch overrides)](tutorials/video_downsample_workflow.md)
 - [Behavior labeling with Timeline, Flags, and Annolid Bot](tutorials/behavior_timeline_flags_bot.md)
 - [BORIS Ethogram Coding, Sequence Analysis & Reporting](tutorials/boris_ethogram_analysis_reporting.md)

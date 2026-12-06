@@ -127,6 +127,8 @@ nav:
       - Tracking Correction with SAM3 Bot: tutorials/tracking_correction_with_sam3_bot.md
       - DINOv3 Keypoint Tracking: dinov3_keypoint_tracking.md
       - Instance Body Part Segmentation: body_part_segmentation.md
+      - 3D Mouse Body-Part Registration Tutorial (ANTs SyN & MorphNet): tutorials/mouse_body_part_registration_tutorial.md
+      - Mouse Body-Part Segmentation, Pose & Ethograms Tutorial: tutorials/mouse_body_part_segmentation_tutorial.md
       - TAPNext ONNX Point Tracking: tapnext.md
       - CoWTracker Point Tracking: cowtracker.md
       - Behavior Agent User Guide: behavior_agent_user_guide.md

@@ -105,6 +105,14 @@ print(summary)
 
 ::::
 
+## 3D Mouse Atlas ANTs SyN Registration, Compact `MousePartMorphNet` & Ethograms
+
+For tracked mouse silhouettes (`Cutie`, `SAM3`, or `YOLO`), Annolid also includes a dedicated **3D Mouse Body-Part Studio** (**AI & Models → 3D Mouse Body-Part Studio (ANTs SyN / MorphNet)…** or right-click any canvas mouse polygon → **Estimate Mouse Body Parts (3D Atlas / MorphNet)…**):
+
+- **Zero-shot `atlas_3d_syn` (`annolid-run register-mouse-parts`)**: pure NumPy + OpenCV rigid → articulated 3D mouse pose → multi-resolution Symmetric Diffeomorphic (`SyN-2D`) registration across 4 camera views (`top`, `oblique`, `side`, `bottom`) and 4 granularities (`coarse`, `coarse_limbs`, `semantic`, `fine`) with Jacobian `det(J)` QC, bidirectional polarity anchoring, and optional 2D anatomical keypoints.
+- **Compact `MousePartMorphNet` (`annolid-run train-mouse-part-net`)**: locally trainable VoxelMorph SVF + dense segmentation U-Net (`micro` / `balanced` / `high_detail`) with optional ANTs SyN distillation on real Cutie masks and zero-PyTorch `.onnx` Runtime deployment.
+- **Downstream Pose & Ethograms (`annolid-run body-part-ethogram`)**: decodes chirality-free semantic masks into CalMS21 7-keypoint skeletons and computes posture states (`locomotion`, `stationary_crouch`, `curled_grooming`, `rearing`), directed social-contact bouts (`nose_to_nose`, `anogenital_sniff`, `side_by_side_huddle`), BORIS/Annolid event CSVs, and active-learning uncertain frames.
+
 ## Bonus: Compact `Cutie (SAM3 Body Parts)` Distilled Tracker
 
 Prefer direct VOS propagation of both whole animals and body parts in a single Cutie pass? Select **`Cutie (SAM3 Body Parts)`** in the model dropdown:
@@ -114,5 +122,8 @@ Prefer direct VOS propagation of both whole animals and body parts in a single C
 - Original **`Cutie`** remains untouched as the default for strict backward compatibility.
 
 ```{tip}
-Want deeper parameter tuning (`--partial-parts`, `--num-parts`, `--no-split-merged-parents`)? See the full [Instance Body Part Segmentation Guide](https://annolid.com/portal/body_part_segmentation/) on the Docs Portal.
+Follow the full illustrated walkthroughs on the Docs Portal:
+- [3D Mouse Body-Part Registration Tutorial (ANTs SyN & MorphNet)](https://annolid.com/portal/tutorials/mouse_body_part_registration_tutorial/)
+- [Mouse Body-Part Segmentation, Part-to-Pose & Ethograms Tutorial](https://annolid.com/portal/tutorials/mouse_body_part_segmentation_tutorial/)
+- [Instance Body Part Segmentation Reference](https://annolid.com/portal/body_part_segmentation/)
 ```
