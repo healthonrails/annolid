@@ -979,9 +979,11 @@ class ShapeEditingMixin:
             group_id = None
             description = ""
             zone_defaults = getattr(self, "_zone_authoring_defaults", None)
+            zone_default_flags: dict = {}
             if isinstance(zone_defaults, dict):
                 text = zone_defaults.get("text") or text
-                flags = dict(zone_defaults.get("flags") or {})
+                zone_default_flags = dict(zone_defaults.get("flags") or {})
+                flags = dict(zone_default_flags)
                 group_id = zone_defaults.get("group_id", None)
                 description = str(zone_defaults.get("description") or "")
             if str(text or "").strip().lower() == "chamber_1":
@@ -991,15 +993,39 @@ class ShapeEditingMixin:
             )
             if show_popup:
                 previous_text = self.labelDialog.edit.text()
+                popup_flags = (
+                    {**flags, "zone": True}
+                    if isinstance(zone_defaults, dict)
+                    else flags
+                )
                 text, flags, group_id, description = self.labelDialog.popUp(
                     text,
-                    flags=flags,
+                    flags=popup_flags,
                     group_id=group_id,
                     description=description,
                     show_flags=not bool(zone_defaults),
                 )
                 if not text:
                     self.labelDialog.edit.setText(previous_text)
+                elif isinstance(zone_defaults, dict) and zone_default_flags:
+                    # Preserve rich Zone Studio default semantics when the user
+                    # accepts the shape as a zone (while respecting unchecking
+                    # "Zone type" in the label dialog).
+                    is_accepted_zone = bool(
+                        flags.get("zone")
+                        or str(flags.get("semantic_type") or "").strip().lower()
+                        == "zone"
+                    )
+                    if is_accepted_zone:
+                        merged_flags = dict(zone_default_flags)
+                        merged_flags.update(flags)
+                        if zone_default_flags.get("zone_kind") and (
+                            not flags.get("zone_kind")
+                            or flags.get("zone_kind") == "custom"
+                        ):
+                            merged_flags["zone_kind"] = zone_default_flags["zone_kind"]
+                        merged_flags["zone_label"] = str(text).strip()
+                        flags = merged_flags
             if text and not self.validateLabel(text):
                 self.errorMessage(
                     self.tr("Invalid label"),

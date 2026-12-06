@@ -326,6 +326,12 @@ def register_tracking_pose_subparsers(
         help="Optional anatomical keypoint anchor (e.g. 'nose') for zone occupancy.",
     )
     zone_p.add_argument(
+        "--min-body-overlap",
+        type=float,
+        default=None,
+        help="Optional minimum body bounding-box overlap fraction in (0, 1] required for zone entry (e.g. 0.5 for EPM).",
+    )
+    zone_p.add_argument(
         "--latency-reference-frame",
         type=int,
         default=None,

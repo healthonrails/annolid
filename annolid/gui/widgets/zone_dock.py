@@ -45,6 +45,9 @@ class ZoneDockWidget(QtWidgets.QDockWidget):
         clear_defaults = getattr(self._zone_panel, "_clear_zone_defaults", None)
         if callable(clear_defaults):
             clear_defaults()
+        set_active = getattr(self._zone_panel, "set_dock_active", None)
+        if callable(set_active):
+            set_active(False)
         self.visibilityChanged.connect(self._on_visibility_changed)
 
     @property
@@ -55,6 +58,9 @@ class ZoneDockWidget(QtWidgets.QDockWidget):
         self._zone_panel.refresh_from_current_canvas()
 
     def _on_visibility_changed(self, visible: bool) -> None:
+        set_active = getattr(self._zone_panel, "set_dock_active", None)
+        if callable(set_active):
+            set_active(bool(visible))
         if visible:
             self._zone_panel.refresh_from_current_canvas()
         else:

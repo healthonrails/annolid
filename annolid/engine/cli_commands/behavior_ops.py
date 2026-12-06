@@ -458,6 +458,7 @@ def _cmd_zone_analysis(args: argparse.Namespace) -> int:
             assay_profile=str(getattr(args, "profile", "generic") or "generic"),
             mode=str(getattr(args, "mode", "zone_metrics") or "zone_metrics"),
             anchor_part=getattr(args, "anchor_part", None),
+            min_body_overlap_fraction=getattr(args, "min_body_overlap", None),
             latency_reference_frame=getattr(args, "latency_reference_frame", None),
             output_dir=getattr(args, "output_dir", None),
             out_json=getattr(args, "out_json", None),

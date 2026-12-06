@@ -154,6 +154,7 @@ def run_zone_analysis(
     assay_profile: str = "generic",
     mode: str = "zone_metrics",
     anchor_part: Optional[str] = None,
+    min_body_overlap_fraction: Optional[float] = None,
     latency_reference_frame: Optional[int] = None,
     output_dir: Optional[Path | str] = None,
     events_csv: Optional[Path | str] = None,
@@ -180,6 +181,7 @@ def run_zone_analysis(
             Path(zone_policy_file).expanduser().resolve() if zone_policy_file else None
         ),
         anchor_part=anchor_part,
+        min_body_overlap_fraction=min_body_overlap_fraction,
     )
     analyzer.read_csv_files()
 
@@ -209,20 +211,33 @@ def run_zone_analysis(
     if mode_norm == "legacy_csv":
         csv_out = out_root / f"{resolved_video.stem}_place_preference.csv"
         saved = analyzer.save_all_instances_zone_time_to_csv(str(csv_out))
+        if not saved or not Path(saved).is_file():
+            raise ValueError(
+                "Legacy place-preference export produced no output. "
+                "Verify that a valid zone JSON and tracking CSV exist."
+            )
         artifacts["primary_output"] = str(saved)
-        if Path(saved).is_file():
-            summary_df = pd.read_csv(saved)
+        summary_df = pd.read_csv(saved)
     elif mode_norm == "zone_metrics":
         csv_out = (
             out_root
             / f"{resolved_video.stem}_{analyzer.assay_profile.name}_zone_metrics.csv"
         )
         saved = analyzer.save_zone_metrics_to_csv(str(csv_out))
+        if not saved or not Path(saved).is_file():
+            raise ValueError(
+                "Zone metrics export produced no output. "
+                "Verify that a valid zone JSON and tracking CSV exist."
+            )
         artifacts["primary_output"] = str(saved)
-        if Path(saved).is_file():
-            summary_df = pd.read_csv(saved)
+        summary_df = pd.read_csv(saved)
     elif mode_norm == "assay_summary":
         md_out = analyzer.save_assay_summary_report(str(out_root))
+        if not md_out or not Path(md_out).is_file():
+            raise ValueError(
+                "Assay summary export produced no output. "
+                "Verify that zones match the selected assay profile and tracking data is present."
+            )
         artifacts["primary_output"] = str(md_out)
         artifacts["markdown_report"] = str(md_out)
         csv_cand = (
@@ -238,6 +253,11 @@ def run_zone_analysis(
             assay_profile=analyzer.assay_profile.name,
             latency_reference_frame=latency_reference_frame,
         )
+        if not md_out or not Path(md_out).is_file():
+            raise ValueError(
+                "Social summary export produced no output. "
+                "Verify that the zone JSON defines social/interaction zones and tracking data is present."
+            )
         artifacts["primary_output"] = str(md_out)
         artifacts["markdown_report"] = str(md_out)
         csv_cand = (
@@ -253,6 +273,11 @@ def run_zone_analysis(
         artifacts["primary_output"] = str(saved)
         if Path(saved).is_file():
             summary_df = pd.read_csv(saved).head(50)
+        audit_cand = Path(saved).with_name(
+            f"{Path(saved).stem}_audit{Path(saved).suffix}"
+        )
+        if audit_cand.is_file():
+            artifacts["audit_csv"] = str(audit_cand)
 
     if events_csv is not None:
         ev_saved = export_zone_visits_to_behavior_events_csv(analyzer, events_csv)
@@ -266,6 +291,7 @@ def run_zone_analysis(
             "assay_profile": analyzer.assay_profile.name,
             "mode": mode_norm,
             "anchor_part": anchor_part,
+            "min_body_overlap_fraction": min_body_overlap_fraction,
             "latency_reference_frame": latency_reference_frame,
             "zone_policy_file": str(zone_policy_file) if zone_policy_file else None,
         },
@@ -293,6 +319,7 @@ def run_zone_analysis_cli(
     assay_profile: str = "generic",
     mode: str = "zone_metrics",
     anchor_part: Optional[str] = None,
+    min_body_overlap_fraction: Optional[float] = None,
     latency_reference_frame: Optional[int] = None,
     output_dir: Optional[Path | str] = None,
     out_json: Optional[Path | str] = None,
@@ -309,6 +336,7 @@ def run_zone_analysis_cli(
             assay_profile=assay_profile,
             mode=mode,
             anchor_part=anchor_part,
+            min_body_overlap_fraction=min_body_overlap_fraction,
             latency_reference_frame=latency_reference_frame,
             output_dir=output_dir,
             events_csv=events_csv,

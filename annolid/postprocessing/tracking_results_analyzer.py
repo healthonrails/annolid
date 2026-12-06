@@ -13,7 +13,10 @@ except Exception:  # pragma: no cover - optional dependency
 from annolid.data.videos import CV2Video
 from annolid.utils.atomic_io import atomic_write_dataframe_csv, atomic_write_text
 from annolid.utils.logger import logger
-from annolid.postprocessing.zone_analysis_engine import GenericZoneEngine
+from annolid.postprocessing.zone_analysis_engine import (
+    GenericZoneEngine,
+    _is_neutral_transit_zone,
+)
 from annolid.postprocessing.social_zone_metrics import (
     build_anchor_dataframe,
     compute_pairwise_centroid_summary,
@@ -64,6 +67,7 @@ class TrackingResultsAnalyzer:
         assay_profile=None,
         zone_policy_file=None,
         anchor_part=None,
+        min_body_overlap_fraction=None,
     ):
         """
         Initialize the TrackingResultsAnalyzer.
@@ -82,6 +86,11 @@ class TrackingResultsAnalyzer:
         self.zone_file = Path(zone_file) if zone_file else None
         self.zone_policy_file = Path(zone_policy_file) if zone_policy_file else None
         self.anchor_part = str(anchor_part).strip() if anchor_part else None
+        self.min_body_overlap_fraction = (
+            float(min_body_overlap_fraction)
+            if min_body_overlap_fraction is not None
+            else None
+        )
         self.fps = fps
         self.assay_profile: ZoneAssayProfile = resolve_assay_profile(assay_profile)
         if fps is None:
@@ -381,19 +390,26 @@ class TrackingResultsAnalyzer:
                 seen_roots.add(resolved_root)
                 search_roots.append(root)
 
+            exact_zone_name = f"{self.video_path.stem}_zones.json".lower()
             for root in search_roots:
                 all_jsons = sorted(root.glob("*.json"))
+                exact = [
+                    candidate
+                    for candidate in all_jsons
+                    if candidate.name.lower() == exact_zone_name
+                ]
                 preferred = [
                     candidate
                     for candidate in all_jsons
-                    if candidate.name.lower().endswith("_zones.json")
+                    if candidate.name.lower() != exact_zone_name
+                    and candidate.name.lower().endswith("_zones.json")
                 ]
                 others = [
                     candidate
                     for candidate in all_jsons
                     if not candidate.name.lower().endswith("_zones.json")
                 ]
-                for candidate in (*preferred, *others):
+                for candidate in (*exact, *preferred, *others):
                     try:
                         data = json.loads(candidate.read_text(encoding="utf-8"))
                     except Exception:
@@ -426,6 +442,7 @@ class TrackingResultsAnalyzer:
             self.zone_specs,
             fps=self.fps,
             anchor_part=self.anchor_part,
+            min_body_overlap_fraction=self.min_body_overlap_fraction,
         )
         self.zone_time_dict = {spec.display_label: 0 for spec in self.zone_specs}
 
@@ -497,6 +514,7 @@ class TrackingResultsAnalyzer:
             fps=self.fps,
             anchor_part=self.anchor_part,
             assay_profile=resolved.name,
+            min_body_overlap_fraction=self.min_body_overlap_fraction,
         )
 
     def _zone_metrics_dataframe(
@@ -638,23 +656,7 @@ class TrackingResultsAnalyzer:
 
     @staticmethod
     def _is_neutral_zone_spec(spec: ZoneShapeSpec) -> bool:
-        kind = str(spec.zone_kind or "").strip().lower()
-        role = str(spec.occupant_role or "").strip().lower()
-        flags = dict(spec.flags or {})
-        tags = TrackingResultsAnalyzer._zone_tag_tokens(spec)
-        neutral_flag = str(flags.get("neutral_zone") or "").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
-        if neutral_flag:
-            return True
-        if role == "neutral":
-            return True
-        if kind in {"connector_tube", "tube", "tunnel", "passage"}:
-            return True
-        return bool({"neutral", "tube", "connector_tube", "transit"} & tags)
+        return _is_neutral_transit_zone(spec)
 
     def _load_pose_keypoint_dataframe(self) -> pd.DataFrame:
         try:
@@ -940,7 +942,7 @@ class TrackingResultsAnalyzer:
                 "Allowed access states",
                 ", ".join(sorted(resolved_profile.allowed_access_states))
                 if resolved_profile.allowed_access_states
-                else "All non-blocked",
+                else "All (no access-state filter)",
             ],
             [
                 "Included zone kinds",

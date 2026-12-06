@@ -403,6 +403,10 @@ class AnnolidZoneAnalysisTool(_SandboxedAnalyticsTool):
                     "type": "string",
                     "description": "Optional *_zones.json file defining polygon/rectangle/circle zones.",
                 },
+                "zone_policy_file": {
+                    "type": "string",
+                    "description": "Optional *_zones_policy.json occupancy correction policy file.",
+                },
                 "assay_profile": {"type": "string", "default": "generic"},
                 "mode": {
                     "type": "string",
@@ -416,6 +420,12 @@ class AnnolidZoneAnalysisTool(_SandboxedAnalyticsTool):
                     "default": "zone_metrics",
                 },
                 "anchor_part": {"type": "string"},
+                "min_body_overlap_fraction": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 1,
+                },
+                "latency_reference_frame": {"type": "integer", "minimum": 0},
                 "fps": {"type": "number", "exclusiveMinimum": 0},
                 "output_dir": {"type": "string"},
                 "events_csv": {"type": "string"},
@@ -426,6 +436,7 @@ class AnnolidZoneAnalysisTool(_SandboxedAnalyticsTool):
     async def execute(self, **kwargs: Any) -> str:
         vid = self._read_path(kwargs.get("video_path"))
         z_file = self._opt_read_path(kwargs.get("zone_file"))
+        policy_file = self._opt_read_path(kwargs.get("zone_policy_file"))
         out_dir = self._opt_write_path(
             kwargs.get("output_dir")
         ) or self._default_output_dir(vid, f"{vid.stem}_zones")
@@ -435,18 +446,42 @@ class AnnolidZoneAnalysisTool(_SandboxedAnalyticsTool):
         anchor = (
             str(kwargs["anchor_part"]).strip() if kwargs.get("anchor_part") else None
         )
+        min_overlap = (
+            float(kwargs["min_body_overlap_fraction"])
+            if kwargs.get("min_body_overlap_fraction") is not None
+            else None
+        )
+        latency_ref = (
+            int(kwargs["latency_reference_frame"])
+            if kwargs.get("latency_reference_frame") is not None
+            else None
+        )
         fps = float(kwargs["fps"]) if kwargs.get("fps") is not None else None
         return await asyncio.to_thread(
-            self._run, vid, z_file, profile, mode, anchor, fps, out_dir, ev_csv
+            self._run,
+            vid,
+            z_file,
+            policy_file,
+            profile,
+            mode,
+            anchor,
+            min_overlap,
+            latency_ref,
+            fps,
+            out_dir,
+            ev_csv,
         )
 
     @staticmethod
     def _run(
         vid: Path,
         z_file: Optional[Path],
+        policy_file: Optional[Path],
         profile: str,
         mode: str,
         anchor: Optional[str],
+        min_overlap: Optional[float],
+        latency_ref: Optional[int],
         fps: Optional[float],
         out_dir: Path,
         ev_csv: Optional[Path],
@@ -457,10 +492,13 @@ class AnnolidZoneAnalysisTool(_SandboxedAnalyticsTool):
             bundle = run_zone_analysis(
                 vid,
                 zone_file=z_file,
+                zone_policy_file=policy_file,
                 fps=fps,
                 assay_profile=profile,
                 mode=mode,
                 anchor_part=anchor,
+                min_body_overlap_fraction=min_overlap,
+                latency_reference_frame=latency_ref,
                 output_dir=out_dir,
                 events_csv=ev_csv,
             )

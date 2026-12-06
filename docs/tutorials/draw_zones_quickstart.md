@@ -65,15 +65,18 @@ In **Zone Inventory**:
 Useful actions for the selected zone:
 
 - **Use as Zone**: convert an existing non-zone annotation into a zone.
-- **Apply Zone Details**: save label/metadata edits on an already classified zone.
+- **Apply Zone Details**: save label/metadata edits (including `neutral_zone` and `include_in_social` flags) on an already classified zone.
+- **Unmark Zone**: revert an accidentally classified or keyword-matched shape back to a regular annotation without deleting it.
 - **Use Selected as Defaults**: copy current zone semantics for future drawings.
 - **Duplicate**: clone zone + semantics (offset slightly for immediate editing).
-- **Recolor**: visual differentiation only.
+- **Recolor** / **Reset Color**: assign a persistent custom color (saved in `flags.zone_color`) or restore the default zone-kind palette.
 - **Delete Selected**: remove zone from current canvas.
+
+In **Define Zones**, you can also use **Promote Keyword Zones** to upgrade all legacy keyword-detected shapes to explicit zone metadata in one click, and **Toggle Zones Visibility** to temporarily hide or show all zone overlays on the current canvas.
 
 ## Save Zone JSON
 
-Use **Save Zone JSON** (top row in the panel).
+Use **Save** (or `Ctrl+S` inside Zone Studio) to save directly to the active target path, or **Save Zone JSON…** to choose a new file name.
 
 Recommended naming:
 
@@ -97,8 +100,8 @@ walls make its centroid overlap another chamber boundary.
    - `prefer`: if multiple group zones are active, keep the first listed active zone.
    - `force_all`: set listed zones active.
    - `deny`: set listed zones inactive.
-4. Enter one or more zone labels.
-5. Click **Add Rule**, then **Save Policy JSON**.
+4. Enter one or more zone labels (or use the **Pick zone → + Add** selector to insert canvas zone labels without typos).
+5. Click **Add Rule** (or select an existing table row to edit and click **Update Selected**), then click **Save Policy** or **Save Policy As…**.
 
 The saved policy JSON can be selected in **Video Tools → Zone Analysis** for
 **Zone-Corrected Tracked CSV** or other policy-aware zone exports. The correction

@@ -55,8 +55,8 @@ Zone authoring uses the current Annolid canvas. You draw directly on the loaded 
 
 You can either:
 
-- draw zones manually with the polygon, rectangle, or line tools, or
-- click **Generate Preset** and choose either **3x3 Chamber Layout** or **3x3 Social Door Layout**.
+- draw zones manually with the polygon, rectangle, or circle tools, or
+- pick a paradigm in **Quick Start** (**3x3 Chamber Layout**, **3x3 Social Door Layout**, **Open Field (OFT)**, **Elevated Plus Maze (EPM)**, **Three-Chamber Social**, **Novel Object Recognition (NOR)**, **Y-Maze**, **Morris Water Maze**, or **Light-Dark Box**) and click **Generate Preset**.
 
 The chamber preset is a fast starting point for common chamber arenas. It creates nine editable chamber shapes on the current frame. The social-door preset creates eight rover-side approach zones around the mesh doors. After generation, you can still drag, resize, rename, recolor, or delete individual zones.
 
@@ -112,18 +112,18 @@ Recommended naming:
 
 Annolid keeps the zone file in LabelMe-compatible JSON so it can be reloaded later and edited on the live canvas.
 
-The zone dock now separates authoring into three views:
+The Zone Studio dock organizes authoring into four tabs:
 
 - **Define Zones**
-  - review the current frame, target JSON path, and every zone already on the canvas
+  - review the current frame, target JSON path, live zone health checks, and every zone on the canvas
+  - upgrade legacy keyword-detected zones with **Promote Keyword Zones** or toggle canvas zone visibility
 - **Zone Details**
-  - edit the selected zone label, description, kind, group, phase, occupant role, access state, tags, and barrier-adjacent flag
-  - reuse a tuned zone as the default template for the next zones you draw
+  - edit the selected zone label, description, kind, group, phase, occupant role, access state, tags, and barrier-adjacent / neutral-transit / social flags
+  - reuse a tuned zone as the default template for the next zones you draw, persist custom colors, or **Unmark Zone** without deleting the shape
 - **Zone Policies**
-  - define instance-specific zone occupancy rules such as force, allow, prefer, or deny
-  - save a policy JSON that can be selected during zone analysis
+  - define, pick canvas zones for, edit in place, and save instance-specific zone occupancy rules (`force_one`, `preserve_if_inside`, `allow_only`, `prefer`, `force_all`, `deny`)
 - **Metrics**
-  - preview zone area and see which downstream metrics the selected zone will affect before you run analysis
+  - preview zone area, perimeter, centroid, assay profile compatibility, and downstream metrics before launching Zone Analysis Studio
 
 ## Step 5: Run Zone Analysis
 
@@ -141,9 +141,10 @@ Pick the assay profile:
 Then choose one of the outputs:
 
 - use **Output Mode** plus **Run Selected Export** for a guided single-action workflow.
+- use **Scoring & Export Options** to choose an anatomical **Anchor body part** (such as `nose`), set a **Min body overlap** threshold (for example `0.50` in EPM assays), or check **Also export Behavior Events CSV**.
 - use **Set Mode** to jump quickly between export types.
-- use **Use Open Video** or **Auto** (next to Zone JSON) when you want to re-sync paths from the current session.
-- watch the status line and busy progress indicator for run state (`preparing`, `running`, `saved`, or `failed`).
+- use **Use Open Video**, **Auto** (next to Zone JSON and Zone policy), or **Edit Zones…** to stay synchronized with the open session.
+- watch the status line and busy progress indicator for run state (`running`, `saved`, or `failed`), then inspect both the **Table Preview** and **Report Preview** tabs.
 
 - **Export Legacy CSV**
   - Historical format, one column per zone.
