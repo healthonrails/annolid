@@ -174,6 +174,19 @@ MODEL_REGISTRY: List[ModelConfig] = [
         category="Tracking and video segmentation",
     ),
     ModelConfig(
+        "3D Mouse Atlas Body Parts (ANTs SyN)",
+        "body_part_mouse_3d_atlas",
+        "MOUSE_3D_ATLAS_BODY_PARTS",
+        family="body_part_seg",
+        category="Tracking and video segmentation",
+        description=(
+            "Zero-shot ANTs-inspired 3D Mouse Atlas Rigid -> Articulated -> "
+            "Symmetric Diffeomorphic (SyN) registration inside tracked Cutie/SAM/YOLO "
+            "instance masks to estimate semantic mouse body parts (head, snout, ear, "
+            "torso, tail) without manual part seeds."
+        ),
+    ),
+    ModelConfig(
         "sam2_hiera_s",
         "sam2_hiera_s",
         "sam2_hiera_s.pt",

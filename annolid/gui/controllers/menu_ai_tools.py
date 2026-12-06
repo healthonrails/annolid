@@ -546,6 +546,15 @@ class MenuAiToolsMixin:
                 "icon_path": here / "icons/colab.png",
             },
             {
+                "name": "mouse_body_part_studio",
+                "text": w.tr("3D Mouse &Body-Part Studio (ANTs SyN / MorphNet)…"),
+                "slot": w.open_mouse_body_part_studio,
+                "tip": w.tr(
+                    "Estimate anatomical mouse body parts inside Cutie/SAM/YOLO instance masks via ANTs-inspired 3D Mouse Atlas SyN registration or a compact trainable MorphNet"
+                ),
+                "icon_path": here / "icons/reconstruct_3d.svg",
+            },
+            {
                 "name": "add_stamps_action",
                 "text": w.tr("Add Real-Time Stamps…"),
                 "slot": w._add_real_time_stamps,
@@ -881,6 +890,7 @@ class MenuAiToolsMixin:
                 actions["models"],
                 actions["colab"],
                 actions["sim2real_studio"],
+                actions["mouse_body_part_studio"],
             ),
             # AI-assisted annotation tools
             (

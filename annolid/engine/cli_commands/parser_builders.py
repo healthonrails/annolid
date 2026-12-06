@@ -77,6 +77,8 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "kinematics",
             "zone-analysis",
             "segment-body-parts",
+            "register-mouse-parts",
+            "train-mouse-part-net",
             "body-part-ethogram",
             "pose-qc",
             "filter-pose",
@@ -196,7 +198,7 @@ def _root_help_epilog() -> str:
         "  annolid-run help train\n\n"
         "Common areas:\n"
         "  Models: train, predict, list-models, dinov3-models\n"
-        "  Tracking: track-qc, repair-tracks, gap-report, tracking-stats, kinematics, zone-analysis, segment-body-parts, body-part-ethogram\n"
+        "  Tracking: track-qc, repair-tracks, gap-report, tracking-stats, kinematics, zone-analysis, segment-body-parts, register-mouse-parts, train-mouse-part-net, body-part-ethogram\n"
         "  Behavior: time-budget, behavior-qc, behavior-irr, behavior-cohort, behavior-search, boris-import, boris-export, glitter2-export, report\n"
         "  Agent: agent, agent-behavior, agent-status, agent-capabilities, agent-security-*, agent-cron-*\n"
         "  Data: collect-labels, index-to-yolo, import-deeplabcut-training-data, import-pose, export-pose\n"

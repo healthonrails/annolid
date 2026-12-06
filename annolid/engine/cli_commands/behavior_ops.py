@@ -672,6 +672,12 @@ def _cmd_segment_body_parts(args: argparse.Namespace) -> int:
             qualify_label_with_instance=bool(getattr(args, "qualify_labels", False)),
             persist_json=bool(getattr(args, "persist_json", False)),
             device=getattr(args, "device", None),
+            atlas_granularity=str(
+                getattr(args, "atlas_granularity", "semantic") or "semantic"
+            ),
+            atlas_tail_mode=str(getattr(args, "atlas_tail_mode", "auto") or "auto"),
+            morph_net_checkpoint=getattr(args, "morph_checkpoint", None),
+            emit_estimated_keypoints=bool(getattr(args, "emit_keypoints", False)),
             pose_schema_path=getattr(args, "pose_schema", None),
             start_frame=int(getattr(args, "start_frame", 0)),
             end_frame=getattr(args, "end_frame", None),
@@ -681,6 +687,71 @@ def _cmd_segment_body_parts(args: argparse.Namespace) -> int:
             camera_view=str(getattr(args, "camera_view", "auto") or "auto"),
             json_stdout=bool(getattr(args, "json", False)),
             out_json=getattr(args, "out", None),
+        )
+    )
+
+
+def _cmd_register_mouse_parts(args: argparse.Namespace) -> int:
+    from annolid.services.mouse_body_part_registration import (
+        run_register_mouse_parts_cli,
+    )
+
+    return int(
+        run_register_mouse_parts_cli(
+            video_path=args.video_path,
+            annotation_dir=getattr(args, "annotation_dir", None),
+            method=str(getattr(args, "method", "atlas_3d_syn") or "atlas_3d_syn"),
+            camera_view=str(getattr(args, "camera_view", "auto") or "auto"),
+            granularity=str(getattr(args, "granularity", "semantic") or "semantic"),
+            tail_mode=str(getattr(args, "tail_mode", "auto") or "auto"),
+            polarity_override=str(getattr(args, "polarity", "auto") or "auto"),
+            work_size=int(getattr(args, "work_size", 96)),
+            syn_iters_coarse=int(getattr(args, "syn_iters_coarse", 18)),
+            syn_iters_fine=int(getattr(args, "syn_iters_fine", 12)),
+            syn_grad_sigma=float(getattr(args, "syn_sigma", 2.6)),
+            morph_checkpoint=getattr(args, "morph_checkpoint", None),
+            morph_preset=str(getattr(args, "morph_preset", "micro") or "micro"),
+            auto_bootstrap=not bool(getattr(args, "no_auto_bootstrap", False)),
+            emit_keypoints=bool(getattr(args, "emit_keypoints", False)),
+            qualify_labels=bool(getattr(args, "qualify_labels", False)),
+            persist_json=bool(getattr(args, "persist_json", False)),
+            device=getattr(args, "device", None),
+            start_frame=int(getattr(args, "start_frame", 0)),
+            end_frame=getattr(args, "end_frame", None),
+            step=int(getattr(args, "step", 1)),
+            export_csv=bool(getattr(args, "export_csv", False)),
+            export_ethogram=bool(getattr(args, "export_ethogram", False)),
+            json_stdout=bool(getattr(args, "json", False)),
+            out_json=getattr(args, "out", None),
+        )
+    )
+
+
+def _cmd_train_mouse_part_net(args: argparse.Namespace) -> int:
+    from annolid.services.mouse_body_part_registration import (
+        run_train_mouse_part_net_cli,
+    )
+
+    return int(
+        run_train_mouse_part_net_cli(
+            preset=str(getattr(args, "preset", "balanced") or "balanced"),
+            granularity=str(getattr(args, "granularity", "semantic") or "semantic"),
+            camera_view=str(getattr(args, "camera_view", "top") or "top"),
+            no_rgb=bool(getattr(args, "no_rgb", False)),
+            num_train_samples=int(getattr(args, "train_samples", 320)),
+            num_val_samples=int(getattr(args, "val_samples", 64)),
+            epochs=int(getattr(args, "epochs", 18)),
+            batch_size=int(getattr(args, "batch_size", 16)),
+            learning_rate=float(getattr(args, "lr", 2.5e-3)),
+            device=getattr(args, "device", None),
+            seed=int(getattr(args, "seed", 42)),
+            adapt_video=getattr(args, "adapt_video", None),
+            adapt_annotations=getattr(args, "adapt_annotations", None),
+            max_adapt_crops=int(getattr(args, "max_adapt_crops", 40)),
+            output_checkpoint=getattr(args, "output_checkpoint", None),
+            export_onnx=getattr(args, "export_onnx", None),
+            json_stdout=bool(getattr(args, "json", False)),
+            out_json=getattr(args, "out_json", None),
         )
     )
 

@@ -486,6 +486,36 @@ def build_canvas_context_menu(canvas, main_window) -> QtWidgets.QMenu:
                     icon_filename="delete_polygons.svg",
                 )
 
+        if selected_shapes and hasattr(main_window, "open_mouse_body_part_studio"):
+            first_poly = next(
+                (
+                    s
+                    for s in selected_shapes
+                    if str(getattr(s, "shape_type", "")).lower()
+                    in {"polygon", "mask", "rectangle"}
+                ),
+                None,
+            )
+            if first_poly is not None:
+                mouse_bp_action = QtWidgets.QAction(
+                    canvas._icon("reconstruct_3d.svg"),
+                    "Estimate Mouse Body Parts (3D Atlas / MorphNet)…",
+                    menu,
+                )
+                if mouse_bp_action.icon().isNull():
+                    mouse_bp_action.setIcon(
+                        canvas.style().standardIcon(QtWidgets.QStyle.SP_ComputerIcon)
+                    )
+                inst_label = str(getattr(first_poly, "label", "") or "").strip() or None
+                mouse_bp_action.triggered.connect(
+                    lambda _checked=False,
+                    lbl=inst_label: main_window.open_mouse_body_part_studio(
+                        selected_instance=lbl,
+                        auto_preview=True,
+                    )
+                )
+                menu.addAction(mouse_bp_action)
+
         if selected_shapes and hasattr(main_window, "run_sam3d_reconstruction"):
             sam3d_action = QtWidgets.QAction(
                 canvas._icon("reconstruct_3d.svg"),

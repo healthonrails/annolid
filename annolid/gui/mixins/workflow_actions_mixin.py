@@ -516,6 +516,125 @@ class WorkflowActionsMixin:
         dialog.activateWindow()
         return dialog
 
+    def open_mouse_body_part_studio(
+        self,
+        *,
+        selected_instance: str | None = None,
+        auto_preview: bool = False,
+    ):
+        """Open the 3D Mouse Body-Part Registration (ANTs SyN) & Small MorphNet Studio."""
+        from annolid.gui.widgets.mouse_body_part_studio_dialog import (
+            MouseBodyPartStudioDialog,
+        )
+
+        dialog = getattr(self, "_mouse_body_part_studio_dialog", None)
+        if dialog is None:
+            video_file = str(getattr(self, "video_file", "") or "").strip() or None
+            ann_dir = (
+                str(getattr(self, "video_results_folder", "") or "").strip() or None
+            )
+            dialog = MouseBodyPartStudioDialog(
+                main_window=self,
+                initial_video_path=video_file,
+                initial_annotation_dir=ann_dir,
+                initial_instance_label=selected_instance,
+                parent=self,
+            )
+            dialog.applyToCanvasRequested.connect(
+                self.apply_estimated_mouse_body_parts_to_canvas
+            )
+            if hasattr(self, "_show_frame_on_canvas"):
+                dialog.jumpToFrameRequested.connect(self._show_frame_on_canvas)
+            dialog.finished.connect(
+                lambda *_: setattr(self, "_mouse_body_part_studio_dialog", None)
+            )
+            dialog.destroyed.connect(
+                lambda *_: setattr(self, "_mouse_body_part_studio_dialog", None)
+            )
+            self._mouse_body_part_studio_dialog = dialog
+        else:
+            dialog.refresh_instances_from_canvas(preferred_label=selected_instance)
+
+        dialog.show()
+        dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
+        dialog.raise_()
+        dialog.activateWindow()
+        if auto_preview:
+            QtCore.QTimer.singleShot(0, dialog._on_run_preview_clicked)
+        return dialog
+
+    def apply_estimated_mouse_body_parts_to_canvas(
+        self,
+        part_shapes: list[dict],
+        keypoint_shapes: list[dict] | None = None,
+        *,
+        replace_existing_parts: bool = True,
+    ) -> int:
+        """Apply estimated mouse body-part polygons (and optional keypoints) to the canvas."""
+        from annolid.annotation.shape_io import deserialize_shape_record
+        from annolid.utils.body_part_shapes import (
+            extract_body_part_parent_instance,
+            is_body_part_shape_payload,
+        )
+
+        canvas = getattr(self, "canvas", None)
+        if canvas is None:
+            return 0
+        incoming_dicts = [dict(s) for s in (part_shapes or ())] + [
+            dict(s) for s in (keypoint_shapes or ())
+        ]
+        if not incoming_dicts:
+            return 0
+
+        target_parents = {
+            str(s.get("parent_instance") or s.get("instance_label") or "").strip()
+            for s in incoming_dicts
+            if str(s.get("parent_instance") or s.get("instance_label") or "").strip()
+        }
+        has_incoming_kps = bool(keypoint_shapes)
+
+        # Ensure an Undo baseline exists before mutating canvas shapes.
+        if not getattr(canvas, "shapesBackups", None) and hasattr(
+            canvas, "storeShapes"
+        ):
+            canvas.storeShapes()
+
+        existing_shapes = list(getattr(canvas, "shapes", ()) or ())
+        kept: list = []
+        for sh in existing_shapes:
+            if replace_existing_parts and is_body_part_shape_payload(sh):
+                parent_lbl = extract_body_part_parent_instance(sh)
+                if not target_parents or parent_lbl in target_parents:
+                    continue
+            if (
+                replace_existing_parts
+                and has_incoming_kps
+                and str(getattr(sh, "description", "") or "") == "Mouse3DAtlasKeypoint"
+            ):
+                other = getattr(sh, "other_data", None) or {}
+                kp_parent = str(
+                    other.get("parent_instance") or other.get("instance_label") or ""
+                ).strip()
+                if not target_parents or kp_parent in target_parents:
+                    continue
+            kept.append(sh)
+
+        normalized_dicts = [deserialize_shape_record(d) for d in incoming_dicts]
+        new_shapes = self._materialize_label_shapes(normalized_dicts)
+        merged = kept + new_shapes
+        self.loadShapes(merged, replace=True)
+        if hasattr(self, "setDirty"):
+            self.setDirty()
+        bar = self.statusBar() if hasattr(self, "statusBar") else None
+        if bar is not None:
+            bar.showMessage(
+                self.tr(
+                    "Added {n} estimated mouse body-part shape(s) to current frame."
+                ).format(n=len(new_shapes)),
+                5000,
+            )
+        return len(new_shapes)
+
     def quality_control(self, *, async_export: bool = True):
         from annolid.gui.widgets.quality_control_dialog import QualityControlDialog
         from annolid.postprocessing.quality_control import TracksResults

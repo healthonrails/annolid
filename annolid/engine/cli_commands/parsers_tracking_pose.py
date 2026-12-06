@@ -690,9 +690,17 @@ def register_tracking_pose_subparsers(
     )
     seg_parts_p.add_argument(
         "--mode",
-        choices=("auto", "seeded", "keypoint_guided", "unsupervised"),
+        choices=(
+            "auto",
+            "seeded",
+            "keypoint_guided",
+            "unsupervised",
+            "atlas_3d_syn",
+            "morph_net",
+            "atlas_hybrid",
+        ),
         default="auto",
-        help="Segmentation strategy: manual part seeds, tracked keypoints, unsupervised K-parts, or auto.",
+        help="Segmentation strategy: manual seeds, keypoints, unsupervised, 3D mouse atlas SyN, MorphNet, or hybrid.",
     )
     seg_parts_p.add_argument(
         "--backbone",
@@ -848,6 +856,28 @@ def register_tracking_pose_subparsers(
         help="Camera viewpoint hint for ethogram posture disentanglement (default: auto).",
     )
     seg_parts_p.add_argument(
+        "--atlas-granularity",
+        choices=("coarse", "coarse_limbs", "semantic", "fine"),
+        default="semantic",
+        help="Body-part granularity when using 3D Mouse Atlas SyN / MorphNet modes (default: semantic).",
+    )
+    seg_parts_p.add_argument(
+        "--atlas-tail-mode",
+        choices=("auto", "include", "exclude"),
+        default="auto",
+        help="Tail visibility mode for 3D Mouse Atlas registration (default: auto).",
+    )
+    seg_parts_p.add_argument(
+        "--morph-checkpoint",
+        default=None,
+        help="Trained MousePartMorphNet .pt checkpoint for --mode morph_net or atlas_hybrid.",
+    )
+    seg_parts_p.add_argument(
+        "--emit-keypoints",
+        action="store_true",
+        help="Also emit estimated anatomical 2D keypoints derived from the registered 3D mouse atlas / parts.",
+    )
+    seg_parts_p.add_argument(
         "--out",
         default=None,
         help="Optional JSON path to write the segmentation summary report.",
@@ -858,6 +888,181 @@ def register_tracking_pose_subparsers(
         help="Print structured JSON summary report to stdout.",
     )
     seg_parts_p.set_defaults(_handler=resolve("_cmd_segment_body_parts"))
+
+    reg_mouse_p = sub.add_parser(
+        "register-mouse-parts",
+        help="Estimate mouse body parts inside tracked Cutie instance masks via 3D Mouse Atlas ANTs SyN or MousePartMorphNet.",
+    )
+    reg_mouse_p.add_argument(
+        "video_path",
+        help="Path to the source video file.",
+    )
+    reg_mouse_p.add_argument(
+        "--annotations",
+        "--result-dir",
+        dest="annotation_dir",
+        default=None,
+        help="Tracked LabelMe JSON / AnnotationStore folder (defaults to <video_stem>/).",
+    )
+    reg_mouse_p.add_argument(
+        "--method",
+        choices=("atlas_3d_syn", "morph_net", "atlas_hybrid"),
+        default="atlas_3d_syn",
+        help="Estimation method: zero-shot 3D Atlas ANTs SyN, trained small MorphNet, or hybrid (default: atlas_3d_syn).",
+    )
+    reg_mouse_p.add_argument(
+        "--camera-view",
+        choices=("auto", "top", "oblique", "side", "bottom"),
+        default="auto",
+        help="Camera viewpoint preset for the 3D mouse model (default: auto).",
+    )
+    reg_mouse_p.add_argument(
+        "--granularity",
+        choices=("coarse", "coarse_limbs", "semantic", "fine"),
+        default="semantic",
+        help="Anatomical part schema (default: semantic -> head, snout, ear, torso, tail).",
+    )
+    reg_mouse_p.add_argument(
+        "--tail-mode",
+        choices=("auto", "include", "exclude"),
+        default="auto",
+        help="How to treat tail visibility in Cutie masks (default: auto).",
+    )
+    reg_mouse_p.add_argument(
+        "--polarity",
+        choices=("auto", "keep", "flip"),
+        default="auto",
+        help="Optional head/tail polarity override (default: auto).",
+    )
+    reg_mouse_p.add_argument(
+        "--work-size",
+        type=int,
+        default=96,
+        help="Square registration grid side in pixels (default: 96).",
+    )
+    reg_mouse_p.add_argument(
+        "--syn-iters-coarse",
+        type=int,
+        default=18,
+        help="ANTs SyN iterations on coarse pyramid level (default: 18).",
+    )
+    reg_mouse_p.add_argument(
+        "--syn-iters-fine",
+        type=int,
+        default=12,
+        help="ANTs SyN iterations on fine pyramid level (default: 12).",
+    )
+    reg_mouse_p.add_argument(
+        "--syn-sigma",
+        type=float,
+        default=2.6,
+        help="Gaussian fluid regularization sigma (px) for SyN updates (default: 2.6).",
+    )
+    reg_mouse_p.add_argument(
+        "--morph-checkpoint",
+        default=None,
+        help="Path to a trained MousePartMorphNet .pt or .onnx checkpoint (for morph_net or atlas_hybrid).",
+    )
+    reg_mouse_p.add_argument(
+        "--morph-preset",
+        choices=("micro", "balanced", "high_detail"),
+        default="micro",
+        help="Preset used when auto-bootstrapping a default MorphNet checkpoint (default: micro).",
+    )
+    reg_mouse_p.add_argument(
+        "--no-auto-bootstrap",
+        action="store_true",
+        help="Disable automatic default MorphNet training/caching when --morph-checkpoint is omitted.",
+    )
+    reg_mouse_p.add_argument(
+        "--emit-keypoints",
+        action="store_true",
+        help="Also emit estimated 2D anatomical mouse keypoints.",
+    )
+    reg_mouse_p.add_argument(
+        "--qualify-labels",
+        action="store_true",
+        help="Write shape labels as '<instance>:<part>'.",
+    )
+    reg_mouse_p.add_argument(
+        "--persist-json",
+        action="store_true",
+        help="Write per-frame LabelMe JSON files alongside AnnotationStore.",
+    )
+    reg_mouse_p.add_argument(
+        "--device",
+        default=None,
+        help="Optional Torch device override ('cpu', 'mps', 'cuda').",
+    )
+    reg_mouse_p.add_argument("--start-frame", type=int, default=0)
+    reg_mouse_p.add_argument("--end-frame", type=int, default=None)
+    reg_mouse_p.add_argument("--step", type=int, default=1)
+    reg_mouse_p.add_argument("--export-csv", action="store_true")
+    reg_mouse_p.add_argument("--export-ethogram", action="store_true")
+    reg_mouse_p.add_argument("--out", default=None)
+    reg_mouse_p.add_argument("--json", action="store_true")
+    reg_mouse_p.set_defaults(_handler=resolve("_cmd_register_mouse_parts"))
+
+    train_morph_p = sub.add_parser(
+        "train-mouse-part-net",
+        help="Train/optimize a compact MousePartMorphNet (SVF + body-part segmentation) from 3D Mouse Atlas + optional Cutie masks.",
+    )
+    train_morph_p.add_argument(
+        "--preset",
+        choices=("micro", "balanced", "high_detail"),
+        default="balanced",
+        help="Compact architecture preset (default: balanced ~190K params).",
+    )
+    train_morph_p.add_argument(
+        "--granularity",
+        choices=("coarse", "coarse_limbs", "semantic", "fine"),
+        default="semantic",
+        help="Anatomical part schema to predict (default: semantic).",
+    )
+    train_morph_p.add_argument(
+        "--camera-view",
+        choices=("auto", "top", "oblique", "side", "bottom"),
+        default="top",
+        help="Camera viewpoint distribution for 3D atlas synthetic training (default: top).",
+    )
+    train_morph_p.add_argument(
+        "--no-rgb",
+        action="store_true",
+        help="Train mask-only geometry model (5 input channels: mask, SDF, thickness, coords).",
+    )
+    train_morph_p.add_argument("--train-samples", type=int, default=320)
+    train_morph_p.add_argument("--val-samples", type=int, default=64)
+    train_morph_p.add_argument("--epochs", type=int, default=18)
+    train_morph_p.add_argument("--batch-size", type=int, default=16)
+    train_morph_p.add_argument("--lr", type=float, default=2.5e-3)
+    train_morph_p.add_argument("--seed", type=int, default=42)
+    train_morph_p.add_argument("--device", default=None)
+    train_morph_p.add_argument(
+        "--adapt-video",
+        default=None,
+        help="Optional video with Cutie tracked masks for ANTs SyN self-supervised distillation.",
+    )
+    train_morph_p.add_argument(
+        "--adapt-annotations",
+        default=None,
+        help="Optional annotation directory for --adapt-video.",
+    )
+    train_morph_p.add_argument("--max-adapt-crops", type=int, default=40)
+    train_morph_p.add_argument(
+        "-o",
+        "--output",
+        dest="output_checkpoint",
+        default=None,
+        help="Destination .pt checkpoint path (defaults to ~/.annolid/models/mouse_part_morph/...).",
+    )
+    train_morph_p.add_argument(
+        "--export-onnx",
+        default=None,
+        help="Optional path to also export an ONNX runtime model.",
+    )
+    train_morph_p.add_argument("--out-json", default=None)
+    train_morph_p.add_argument("--json", action="store_true")
+    train_morph_p.set_defaults(_handler=resolve("_cmd_train_mouse_part_net"))
 
     eval_pose_p = sub.add_parser(
         "eval-pose",

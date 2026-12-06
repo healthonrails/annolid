@@ -1233,6 +1233,11 @@ class PredictionExecutionMixin:
                         processor_kwargs["skeleton_edges"] = tuple(
                             (str(a), str(b)) for a, b in raw_edges
                         )
+                    if "mouse_3d_atlas" in str(model_name or "").lower() or (
+                        "mouse_3d_atlas" in str(model_weight or "").lower()
+                    ):
+                        processor_kwargs["body_part_mode"] = "atlas_3d_syn"
+                        processor_kwargs["atlas_granularity"] = "semantic"
                 dino_model_kwargs = self._dino_model_kwargs_for_tracking_processor(
                     model_name,
                     model_weight,

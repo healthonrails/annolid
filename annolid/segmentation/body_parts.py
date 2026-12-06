@@ -89,7 +89,15 @@ from annolid.utils.zone_shapes import is_zone_shape_payload
 
 logger = logging.getLogger(__name__)
 
-VALID_MODES = ("auto", "seeded", "keypoint_guided", "unsupervised")
+VALID_MODES = (
+    "auto",
+    "seeded",
+    "keypoint_guided",
+    "unsupervised",
+    "atlas_3d_syn",
+    "morph_net",
+    "atlas_hybrid",
+)
 VALID_FEATURE_BACKENDS = ("fast", "dino", "hybrid")
 VALID_GRANULARITIES = ("coarse", "fine", "per_keypoint")
 
@@ -155,6 +163,18 @@ class BodyPartSegmentationConfig:
     qualify_label_with_instance: bool = False
     persist_json: bool = False
     device: Optional[str] = None
+    # 3D Mouse Atlas ANTs SyN & MousePartMorphNet options (additive, backward-compatible)
+    atlas_camera_view: str = "auto"
+    atlas_granularity: str = "semantic"
+    atlas_tail_mode: str = "auto"
+    atlas_polarity_override: str = "auto"
+    atlas_work_size: int = 96
+    atlas_syn_iterations: Tuple[int, ...] = (18, 12)
+    atlas_syn_grad_sigma: float = 2.6
+    morph_net_checkpoint: Optional[str] = None
+    morph_net_preset: str = "micro"
+    auto_bootstrap_morph_net: bool = True
+    emit_estimated_keypoints: bool = False
 
     def __post_init__(self) -> None:
         self.mode = str(self.mode or "auto").strip().lower()
@@ -238,6 +258,9 @@ class InstanceBodyPartSegmenter:
         self.config = config or BodyPartSegmentationConfig()
         self._extractor = extractor
         self._crf_refiner: Optional[Any] = None
+        self._atlas_registrar: Optional[Any] = None
+        self._morph_predictor: Optional[Any] = None
+        self._last_registration_by_instance: Dict[str, Any] = {}
         self._instance_prototypes: Dict[str, List[BodyPartPrototype]] = {}
         self._shared_prototypes: List[BodyPartPrototype] = []
         self._unsupervised_prototypes: Dict[str, List[BodyPartPrototype]] = {}
@@ -292,7 +315,157 @@ class InstanceBodyPartSegmenter:
         """Clear frame-to-frame temporal priors while retaining fitted seed prototypes."""
         self._temporal_states.clear()
         self._full_frame_tracks.clear()
+        self._last_registration_by_instance.clear()
+        if self._atlas_registrar is not None and hasattr(
+            self._atlas_registrar, "reset_temporal_state"
+        ):
+            self._atlas_registrar.reset_temporal_state()
+        if self._morph_predictor is not None and hasattr(
+            self._morph_predictor, "reset_temporal_state"
+        ):
+            self._morph_predictor.reset_temporal_state()
         self.last_frame_diagnostics = {}
+
+    @property
+    def atlas_registrar(self) -> Any:
+        if self._atlas_registrar is None:
+            from annolid.segmentation.ants_registration import (
+                ANTsMouseAtlasRegistrar,
+                ANTsRegistrationConfig,
+            )
+
+            syn_iters = tuple(
+                int(v) for v in (self.config.atlas_syn_iterations or (18, 12))
+            )
+            work_sz = max(32, int(self.config.atlas_work_size))
+            pyr = (
+                (max(32, work_sz // 2), work_sz) if len(syn_iters) >= 2 else (work_sz,)
+            )
+            self._atlas_registrar = ANTsMouseAtlasRegistrar(
+                ANTsRegistrationConfig(
+                    camera_view=self.config.atlas_camera_view,
+                    granularity=self.config.atlas_granularity,
+                    work_size=work_sz,
+                    pyramid_sizes=pyr,
+                    syn_iterations=syn_iters[: len(pyr)],
+                    syn_grad_sigma=float(self.config.atlas_syn_grad_sigma),
+                    tail_mode=self.config.atlas_tail_mode,
+                    polarity_override=self.config.atlas_polarity_override,
+                )
+            )
+        return self._atlas_registrar
+
+    @property
+    def morph_predictor(self) -> Optional[Any]:
+        if self._morph_predictor is None:
+            ckpt = self.config.morph_net_checkpoint
+            if (
+                not ckpt
+                and self.config.auto_bootstrap_morph_net
+                and self.config.mode
+                in {
+                    "morph_net",
+                    "atlas_hybrid",
+                }
+            ):
+                from annolid.segmentation.mouse_part_network import (
+                    ensure_default_morph_net_checkpoint,
+                )
+
+                ckpt_path = ensure_default_morph_net_checkpoint(
+                    preset=self.config.morph_net_preset,
+                    granularity=self.config.atlas_granularity,
+                    camera_view=self.config.atlas_camera_view,
+                    device=self.config.device,
+                )
+                ckpt = str(ckpt_path)
+                self.config.morph_net_checkpoint = ckpt
+            if ckpt:
+                from annolid.segmentation.mouse_part_network import (
+                    MousePartMorphNetPredictor,
+                )
+
+                self._morph_predictor = MousePartMorphNetPredictor.from_checkpoint(
+                    ckpt,
+                    device=self.config.device,
+                )
+        return self._morph_predictor
+
+    def _score_atlas_or_morph_parts(
+        self,
+        active_mode: str,
+        inst_label: str,
+        crop: _InstanceCrop,
+        kps_work: Mapping[str, Tuple[float, float]],
+        *,
+        velocity_xy: Optional[Tuple[float, float]] = None,
+    ) -> Tuple[List[str], np.ndarray]:
+        """Score intra-instance parts via 3D Mouse Atlas SyN, MorphNet, or Hybrid."""
+        vel_work: Optional[Tuple[float, float]] = (
+            (
+                float(velocity_xy[0]) * crop.scale_x,
+                float(velocity_xy[1]) * crop.scale_y,
+            )
+            if velocity_xy is not None
+            else None
+        )
+        if active_mode == "morph_net":
+            pred = self.morph_predictor
+            if pred is None:
+                raise ValueError(
+                    "mode='morph_net' requires a trained checkpoint path in "
+                    "BodyPartSegmentationConfig.morph_net_checkpoint (or set "
+                    "auto_bootstrap_morph_net=True)."
+                )
+            res = pred.predict_crop(
+                crop,
+                instance_label=inst_label,
+                polarity_override=self.config.atlas_polarity_override,
+                velocity_xy=vel_work,
+            )
+            self._last_registration_by_instance[inst_label] = res
+            return list(res.part_names), res.work_part_probs
+
+        if active_mode == "atlas_hybrid":
+            pred = self.morph_predictor
+            syn_res = self.atlas_registrar.register_crop(
+                crop,
+                instance_label=inst_label,
+                keypoints_work=kps_work,
+                velocity_xy=vel_work,
+            )
+            if pred is not None and tuple(pred.cfg.part_names) == tuple(
+                syn_res.part_names
+            ):
+                nn_res = pred.predict_crop(
+                    crop,
+                    instance_label=inst_label,
+                    polarity_override=self.config.atlas_polarity_override,
+                    velocity_xy=vel_work,
+                )
+                fused = (
+                    0.55 * nn_res.work_part_probs + 0.45 * syn_res.work_part_probs
+                ).astype(np.float32)
+                fused[:, ~crop.work_mask] = 0.0
+                denom = np.sum(fused, axis=0, keepdims=True)
+                fused = np.where(
+                    denom > 1e-6,
+                    fused / np.maximum(denom, 1e-6),
+                    syn_res.work_part_probs,
+                ).astype(np.float32)
+                syn_res.work_part_probs = fused
+            self._last_registration_by_instance[inst_label] = syn_res
+            return list(syn_res.part_names), syn_res.work_part_probs
+
+        # Default: "atlas_3d_syn"
+        res = self.atlas_registrar.register_crop(
+            crop,
+            instance_label=inst_label,
+            keypoints_work=kps_work,
+            velocity_xy=vel_work,
+        )
+        self._last_registration_by_instance[inst_label] = res
+        return list(res.part_names), res.work_part_probs
 
     def _postprocess_dino_crop_tensor(
         self, raw_feats: Any, crop: _InstanceCrop
@@ -638,6 +811,8 @@ class InstanceBodyPartSegmenter:
             self.config.share_seed_across_instances and bool(self._shared_prototypes)
         )
         has_kps = bool(keypoints)
+        if self.config.mode in {"atlas_3d_syn", "morph_net", "atlas_hybrid"}:
+            return self.config.mode
         if self.config.mode == "seeded":
             return "seeded" if has_seed else "unsupervised"
         if self.config.mode == "keypoint_guided":
@@ -824,6 +999,7 @@ class InstanceBodyPartSegmenter:
         freeze_ema: bool = False,
         precomputed_crop: Optional[_InstanceCrop] = None,
         precomputed_features: Optional[np.ndarray] = None,
+        velocity_xy: Optional[Tuple[float, float]] = None,
     ) -> Dict[str, PartPrediction]:
         """Segment body parts strictly inside a single tracked ``instance_mask``."""
         crop = (
@@ -879,7 +1055,15 @@ class InstanceBodyPartSegmenter:
         )
 
         used_protos: Optional[List[BodyPartPrototype]] = None
-        if active_mode == "seeded":
+        if active_mode in {"atlas_3d_syn", "morph_net", "atlas_hybrid"}:
+            part_labels, work_probs = self._score_atlas_or_morph_parts(
+                active_mode,
+                instance_label,
+                crop,
+                kps_work,
+                velocity_xy=velocity_xy,
+            )
+        elif active_mode == "seeded":
             part_labels, work_probs, used_protos = self._score_seeded_parts(
                 instance_label, crop, feats, pose, kps_work
             )
@@ -996,6 +1180,7 @@ class InstanceBodyPartSegmenter:
         parent_polygons: Optional[Mapping[str, Sequence[Tuple[float, float]]]] = None,
         group_ids: Optional[Mapping[str, Optional[int | str]]] = None,
         allow_merge_split: bool = True,
+        velocities_by_instance: Optional[Mapping[str, Tuple[float, float]]] = None,
     ) -> Dict[str, Dict[str, PartPrediction]]:
         """Segment body parts inside every tracked instance on ``frame_rgb``."""
         self.last_frame_diagnostics = {
@@ -1200,6 +1385,22 @@ class InstanceBodyPartSegmenter:
                 if (n_cc_lbl > 2 and not has_single_explicit_parent)
                 else active_polys.get(lbl)
             )
+            eff_vel = (
+                velocities_by_instance.get(lbl)
+                if velocities_by_instance is not None
+                else None
+            )
+            if eff_vel is None and lbl in self._full_frame_tracks:
+                prev_trk_v = self._full_frame_tracks[lbl]
+                ys_v, xs_v = np.nonzero(excl_mask)
+                if xs_v.size > 0:
+                    dt_v = float(max(1, prev_trk_v.frames_missing + 1))
+                    ivx = (float(xs_v.mean()) - prev_trk_v.centroid_x) / dt_v
+                    ivy = (float(ys_v.mean()) - prev_trk_v.centroid_y) / dt_v
+                    eff_vel = (
+                        0.45 * prev_trk_v.vel_x + 0.55 * ivx,
+                        0.45 * prev_trk_v.vel_y + 0.55 * ivy,
+                    )
             preds_i = self.segment_instance(
                 frame_rgb,
                 lbl,
@@ -1211,6 +1412,7 @@ class InstanceBodyPartSegmenter:
                 freeze_ema=(lbl in ema_frozen),
                 precomputed_crop=frame_crops[lbl],
                 precomputed_features=frame_feats.get(lbl),
+                velocity_xy=eff_vel,
             )
             results[lbl] = preds_i
             for pr in preds_i.values():
@@ -1273,12 +1475,23 @@ class InstanceBodyPartSegmenter:
                     prev_trk.last_group_id = active_gids.get(lbl)
                 prev_trk.frames_missing = 0
 
+        polarity_ambiguous_instances: List[str] = []
+        polarity_margins: List[float] = []
+        for lbl in active_masks:
+            reg_i = self._last_registration_by_instance.get(lbl)
+            if reg_i is not None and hasattr(reg_i, "metrics"):
+                m_i = reg_i.metrics
+                polarity_margins.append(float(getattr(m_i, "polarity_margin", 1.0)))
+                if bool(getattr(m_i, "polarity_ambiguous", False)):
+                    polarity_ambiguous_instances.append(lbl)
+
         mean_conf = float(np.mean(all_part_confs)) if all_part_confs else 1.0
         min_conf = float(np.min(all_part_confs)) if all_part_confs else 1.0
         uncertainty = float(
             np.clip(
                 (1.0 - 0.55 * min_conf - 0.45 * mean_conf)
-                + (0.25 if anomalous_instances else 0.0),
+                + (0.25 if anomalous_instances else 0.0)
+                + (0.25 if polarity_ambiguous_instances else 0.0),
                 0.0,
                 1.0,
             )
@@ -1287,6 +1500,10 @@ class InstanceBodyPartSegmenter:
             "split_sources": split_sources,
             "recovered_parent_instances": recovered_instances,
             "anomalous_area_instances": anomalous_instances,
+            "polarity_ambiguous_instances": polarity_ambiguous_instances,
+            "min_polarity_margin": (
+                round(float(min(polarity_margins)), 4) if polarity_margins else 1.0
+            ),
             "resolved_parent_polygons": active_polys,
             "resolved_group_ids": active_gids,
             "mean_part_confidence": round(mean_conf, 4),
@@ -1448,6 +1665,26 @@ class InstanceBodyPartVideoProcessor:
                     "cpu"
                     if _runtime_bool(runtime.get("use_cpu_only", False))
                     else runtime.get("device")
+                ),
+                atlas_camera_view=str(
+                    runtime.get(
+                        "atlas_camera_view",
+                        runtime.get("camera_view", "auto"),
+                    )
+                ),
+                atlas_granularity=str(runtime.get("atlas_granularity", "semantic")),
+                atlas_tail_mode=str(runtime.get("atlas_tail_mode", "auto")),
+                atlas_polarity_override=str(
+                    runtime.get("atlas_polarity_override", "auto")
+                ),
+                atlas_work_size=int(runtime.get("atlas_work_size", 96)),
+                morph_net_checkpoint=(
+                    str(runtime["morph_net_checkpoint"]).strip()
+                    if runtime.get("morph_net_checkpoint")
+                    else None
+                ),
+                emit_estimated_keypoints=_runtime_bool(
+                    runtime.get("emit_estimated_keypoints", False)
                 ),
             )
         self.segmenter = InstanceBodyPartSegmenter(
@@ -1708,8 +1945,39 @@ class InstanceBodyPartVideoProcessor:
         if not target_frames:
             return "No tracked frames matched the requested frame range."
 
-        # Bidirectional outward propagation when the earliest seed frame occurs after start_frame:
-        # sweep forward from first_seed -> end_frame, then re-anchor at first_seed and sweep backward!
+        # Pre-scan Cutie trajectories for 3D atlas / MorphNet modes so forward-in-time
+        # locomotion velocities & the highest-confidence polarity anchor frame drive
+        # bidirectional outward propagation.
+        forward_velocities_by_frame: Dict[int, Dict[str, Tuple[float, float]]] = {}
+        polarity_anchor_frame: Optional[int] = None
+        atlas_anchor_poses: Dict[str, Any] = {}
+        morph_anchor_headings: Dict[str, Tuple[float, float]] = {}
+
+        if (
+            self.config.mode in {"atlas_3d_syn", "morph_net", "atlas_hybrid"}
+            and len(target_frames) >= 2
+            and self.config.atlas_polarity_override == "auto"
+        ):
+            from annolid.segmentation.ants_registration import (
+                prescan_atlas_polarity_anchor_and_velocities,
+            )
+
+            (
+                polarity_anchor_frame,
+                forward_velocities_by_frame,
+                prescan_stopped,
+            ) = prescan_atlas_polarity_anchor_and_velocities(
+                target_frames,
+                frame_paths,
+                video_height=self.video_height,
+                video_width=self.video_width,
+                should_stop=self._should_stop,
+            )
+            if prescan_stopped:
+                return "Body-part segmentation stopped by user."
+
+        # Bidirectional outward propagation when the earliest seed frame or polarity anchor
+        # frame occurs after start_frame: sweep forward from pivot -> end, then backward!
         in_range_seeds = sorted(f for f in seed_snapshots if f in set(target_frames))
         if in_range_seeds and in_range_seeds[0] > target_frames[0]:
             pivot_seed = in_range_seeds[0]
@@ -1718,6 +1986,18 @@ class InstanceBodyPartVideoProcessor:
             ordered_sweeps: List[Tuple[Optional[int], List[int]]] = [
                 (pivot_seed, forward_pass),
                 (pivot_seed, backward_pass),
+            ]
+        elif (
+            polarity_anchor_frame is not None
+            and polarity_anchor_frame > target_frames[0]
+        ):
+            forward_pass = [f for f in target_frames if f >= polarity_anchor_frame]
+            backward_pass = [
+                f for f in reversed(target_frames) if f < polarity_anchor_frame
+            ]
+            ordered_sweeps = [
+                (None, forward_pass),
+                (polarity_anchor_frame, backward_pass),
             ]
         else:
             ordered_sweeps = [(None, target_frames)]
@@ -1729,9 +2009,12 @@ class InstanceBodyPartVideoProcessor:
         merged_parent_splits = 0
         recovered_parent_instances = 0
         anomalous_parent_frames = 0
+        polarity_ambiguous_frames = 0
         part_counts: Dict[str, int] = defaultdict(int)
         modes_used: set[str] = set()
         frame_uncertainties: List[Tuple[float, int]] = []
+        reg_dice_values: List[float] = []
+        keypoints_emitted = 0
 
         total_targets = max(1, len(target_frames))
         done_count = 0
@@ -1748,6 +2031,24 @@ class InstanceBodyPartVideoProcessor:
                         u_grid=st_s.u_grid,
                         v_grid=st_s.v_grid,
                     )
+            elif (
+                anchor_seed is not None
+                and polarity_anchor_frame is not None
+                and anchor_seed == polarity_anchor_frame
+            ):
+                if self.segmenter._atlas_registrar is not None and atlas_anchor_poses:
+                    for k_a, p_a in atlas_anchor_poses.items():
+                        self.segmenter._atlas_registrar._last_pose_by_instance[k_a] = (
+                            p_a
+                        )
+                if (
+                    self.segmenter._morph_predictor is not None
+                    and morph_anchor_headings
+                ):
+                    for k_m, h_m in morph_anchor_headings.items():
+                        self.segmenter._morph_predictor._last_heading_by_instance[
+                            k_m
+                        ] = h_m
             for fnum in sweep_frames:
                 done_count += 1
                 idx = done_count
@@ -1760,6 +2061,23 @@ class InstanceBodyPartVideoProcessor:
                     continue
 
                 has_png = fpath.with_suffix(".png").exists()
+                parse_payload = payload
+                raw_shapes_for_parse = payload.get("shapes")
+                if isinstance(raw_shapes_for_parse, list) and any(
+                    isinstance(sh, Mapping)
+                    and str(sh.get("description") or "") == "Mouse3DAtlasKeypoint"
+                    for sh in raw_shapes_for_parse
+                ):
+                    parse_payload = dict(payload)
+                    parse_payload["shapes"] = [
+                        sh
+                        for sh in raw_shapes_for_parse
+                        if not (
+                            isinstance(sh, Mapping)
+                            and str(sh.get("description") or "")
+                            == "Mouse3DAtlasKeypoint"
+                        )
+                    ]
                 (
                     p_masks,
                     p_polys,
@@ -1767,7 +2085,7 @@ class InstanceBodyPartVideoProcessor:
                     s_parts,
                     kps_by_inst,
                 ) = parse_frame_instances_and_seed_parts(
-                    payload,
+                    parse_payload,
                     default_height=self.video_height,
                     default_width=self.video_width,
                     infer_nested_seeds=has_png,
@@ -1791,9 +2109,32 @@ class InstanceBodyPartVideoProcessor:
                         parent_polygons=p_polys,
                         group_ids=p_gids,
                         allow_merge_split=not has_png,
+                        velocities_by_instance=forward_velocities_by_frame.get(
+                            int(fnum)
+                        ),
                     )
                 if self._should_stop():
                     return "Body-part segmentation stopped by user."
+
+                # Snapshot anchor-frame 3D pose & MorphNet heading for the backward pass!
+                if (
+                    polarity_anchor_frame is not None
+                    and int(fnum) == polarity_anchor_frame
+                    and not atlas_anchor_poses
+                    and not morph_anchor_headings
+                ):
+                    if self.segmenter._atlas_registrar is not None:
+                        from annolid.segmentation.mouse_3d_atlas import Mouse3DPose
+
+                        for (
+                            k_a,
+                            p_a,
+                        ) in self.segmenter._atlas_registrar._last_pose_by_instance.items():
+                            atlas_anchor_poses[k_a] = Mouse3DPose(**p_a.to_dict())
+                    if self.segmenter._morph_predictor is not None:
+                        morph_anchor_headings.update(
+                            self.segmenter._morph_predictor._last_heading_by_instance
+                        )
 
                 diag = self.segmenter.last_frame_diagnostics
                 split_sources_set = set(diag.get("split_sources") or ())
@@ -1806,6 +2147,8 @@ class InstanceBodyPartVideoProcessor:
                     recovered_parent_instances += len(rec_parents_list)
                 if diag.get("anomalous_area_instances"):
                     anomalous_parent_frames += 1
+                if diag.get("polarity_ambiguous_instances"):
+                    polarity_ambiguous_frames += 1
                 unc_val = float(diag.get("uncertainty_score") or 0.0)
                 if unc_val >= 0.25 and not has_png:
                     frame_uncertainties.append((unc_val, int(fnum)))
@@ -1832,6 +2175,12 @@ class InstanceBodyPartVideoProcessor:
                             != "InstanceBodyPartSeg"
                         ):
                             kept_shapes.append(dict(shape))
+                        continue
+                    if (
+                        self.config.emit_estimated_keypoints
+                        and str(shape.get("description") or "")
+                        == "Mouse3DAtlasKeypoint"
+                    ):
                         continue
                     # If a shape on a manual frame was auto-inferred as a nested seed part, keep it
                     # promoted with proper body-part metadata so downstream tools treat it cleanly!
@@ -1966,6 +2315,61 @@ class InstanceBodyPartVideoProcessor:
                         parts_emitted += 1
                         part_counts[part_lbl] += 1
 
+                    reg_res = self.segmenter._last_registration_by_instance.get(
+                        inst_lbl
+                    )
+                    if reg_res is not None:
+                        reg_dice_values.append(float(reg_res.metrics.dice_final))
+                        if self.config.emit_estimated_keypoints and part_preds:
+                            sample_pred = next(iter(part_preds.values()))
+                            cx0, cy0, cx1, cy1 = sample_pred.crop_bbox
+                            ch_b = max(1, cy1 - cy0)
+                            cw_b = max(1, cx1 - cx0)
+                            wh_b, ww_b = reg_res.work_part_probs.shape[1:]
+                            inv_sx = float(cw_b) / float(max(1, ww_b))
+                            inv_sy = float(ch_b) / float(max(1, wh_b))
+                            kps_emit = dict(reg_res.keypoints_work)
+                            if not kps_emit:
+                                # Fallback: derive canonical 7 mouse keypoints from predicted part masks
+                                from annolid.postprocessing.body_part_to_pose import (
+                                    extract_pose_from_part_masks,
+                                )
+
+                                pm_dict = {
+                                    pl: pr.crop_mask for pl, pr in part_preds.items()
+                                }
+                                derived_kps, _ = extract_pose_from_part_masks(pm_dict)
+                                for kname, kpt in derived_kps.items():
+                                    kps_emit[kname] = (
+                                        float(kpt.x) / max(1e-6, inv_sx),
+                                        float(kpt.y) / max(1e-6, inv_sy),
+                                    )
+                            for kname, (kwx, kwy) in kps_emit.items():
+                                fx = float(cx0) + float(kwx) * inv_sx
+                                fy = float(cy0) + float(kwy) * inv_sy
+                                kp_label = (
+                                    f"{inst_lbl}:{kname}"
+                                    if self.config.qualify_label_with_instance
+                                    else kname
+                                )
+                                new_part_shapes.append(
+                                    {
+                                        "label": kp_label,
+                                        "points": [[round(fx, 2), round(fy, 2)]],
+                                        "group_id": sample_pred.group_id,
+                                        "shape_type": "point",
+                                        "flags": {},
+                                        "visible": True,
+                                        "description": "Mouse3DAtlasKeypoint",
+                                        "display_label": kname,
+                                        "instance_label": inst_lbl,
+                                        "score": round(
+                                            float(reg_res.metrics.confidence), 4
+                                        ),
+                                    }
+                                )
+                                keypoints_emitted += 1
+
                 # Re-anchor temporal state when passing through a subsequent manual seed frame!
                 if fnum in seed_snapshots:
                     for k_s, st_s in seed_snapshots[fnum].items():
@@ -1993,9 +2397,15 @@ class InstanceBodyPartVideoProcessor:
             "seed_frames_fitted": seed_frames_fitted,
             "instances_segmented": instances_segmented,
             "parts_emitted": parts_emitted,
+            "keypoints_emitted": keypoints_emitted,
+            "mean_registration_dice": (
+                round(float(np.mean(reg_dice_values)), 4) if reg_dice_values else None
+            ),
             "merged_parent_splits": merged_parent_splits,
             "recovered_parent_instances": recovered_parent_instances,
             "anomalous_parent_frames": anomalous_parent_frames,
+            "polarity_ambiguous_frames": polarity_ambiguous_frames,
+            "polarity_anchor_frame": polarity_anchor_frame,
             "uncertain_frames": top_uncertain_frames,
             "part_counts": dict(sorted(part_counts.items())),
             "modes_used": sorted(modes_used),

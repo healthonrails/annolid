@@ -23,6 +23,9 @@ Unlike full-frame segmentation trackers—which operate on the entire image and 
 | `seeded` | Manual body-part polygons drawn inside at least one instance on 1+ seed frames | Custom anatomical regions (`snout`, `ear`, `head`, `torso`, `tail`), partial-part labeling (e.g. `head` only), and multi-animal sharing from a single seeded animal. |
 | `keypoint_guided` | Tracked whole-instance polygons + keypoints (from DINO-KPSEG, YOLO-Pose, TAPNext, CoWTracker, or manual points) | Converting sparse landmarks and optional `PoseSchema` skeleton bones into dense anatomical part masks without manual part polygons. |
 | `unsupervised` | Tracked whole-instance polygons only | Fast axial/morphological decomposition (`anterior`/`posterior` for 2 parts; `head`/`torso`/`tail` for 3 parts) across elongated, circular, and curled postures with zero part or keypoint supervision. |
+| `atlas_3d_syn` | Tracked mouse instance polygons only (e.g. from Cutie, SAM, YOLO) | Zero-shot ANTs-inspired **3D Mouse Atlas Rigid → Articulated → Symmetric Diffeomorphic (SyN)** registration estimating `head`, `snout`, `ear`, `torso`, `limbs`, `tail`, and optional 2D anatomical keypoints with Jacobian fold diagnostics. |
+| `morph_net` | Tracked mouse instance polygons + trained `MousePartMorphNet` `.pt` checkpoint | Real-time (~5–10 ms/crop) compact neural estimation (~87K–334K params) combining VoxelMorph differentiable SVF atlas warping with dense part segmentation. |
+| `atlas_hybrid` | Tracked mouse instance polygons + `MousePartMorphNet` checkpoint | Combines fast neural probabilities from `MousePartMorphNet` with ANTs 3D Atlas SyN diffeomorphic refinement. |
 
 ### Feature Backends (`--backbone`)
 
@@ -226,3 +229,49 @@ Annolid also provides modular Python building blocks for training chirality-free
 - **Compact Temporal VOS Decoders (`annolid.segmentation.cutie_vos.model`)**:
   - `CutieBodyPartSegHead` (`cutie_body_part_seg.py`, ~284K params / 580 KB fp16) decodes dense per-object 6-class semantic body-part masks from frozen compressed Cutie decoder features (`CutieDecoderFeatureTap`) with warped previous-frame priors and weighted CE + Soft Dice loss.
   - `CutiePoseHead` (`cutie_pose.py`, ~285K params / 582 KB fp16) provides a matched-capacity temporal DSNT keypoint head on the same frozen Cutie backbone.
+
+---
+
+## 3D Mouse Atlas ANTs-Inspired SyN Registration & Compact `MousePartMorphNet`
+
+When users already have tracked per-instance Cutie (or SAM/YOLO) mouse masks and want zero-shot anatomical body-part estimation—or want to train a tiny, video-adapted neural estimator locally—Annolid provides two complementary engines and an interactive studio:
+
+1. **ANTs-Inspired 3D Mouse Atlas Registration (`annolid.segmentation.mouse_3d_atlas` + `ants_registration`)**:
+   - Projects an articulated 3D murine anatomical atlas (matching `two_mice_model.js` proportions across `top`, `oblique`, `side`, and `bottom` camera views) via fast analytical 3D ellipsoid covariance projection (pure NumPy + OpenCV, zero PyTorch/Playwright required).
+   - Performs **Stage 1** global rigid + articulated 3D pose optimization (`yaw`, `elevation`, `spine_bend`, `spine_arch`, `head_yaw`, `body_elongation`, `tail_length_ratio`, `tail_curl`), including dedicated foreshortened rearing/huddled pose hypotheses and multi-cue polarity disambiguation (trunk-radius-scaled tail detection, locomotion velocity heading, snout-taper geometry, and anterior RGB dermal/feature contrast) with explicit `polarity_margin` / `polarity_ambiguous` diagnostics.
+   - Performs **Stage 2** multi-resolution **Symmetric Normalization (SyN-2D)** using symmetric LNCC + Active Demons forces on `(mask, SDF)` channels with scaling-and-squaring diffeomorphic composition and Jacobian determinant (`det J`) folding diagnostics, and **Stage 3** diffeomorphic label & 2D keypoint pullback strictly inside each Cutie mask.
+   - In batch video runs, automatically pre-scans trajectories to select an unambiguous **bidirectional polarity anchor frame** (visible tail, keypoints, or brisk forward locomotion) and propagates outward forward and backward so initially huddled/tailless frames inherit accurate head/tail polarity.
+2. **Compact Trainable `MousePartMorphNet` (`annolid.segmentation.mouse_part_network`)**:
+   - Lightweight depthwise-separable U-Net (`micro` ~87K params / `balanced` ~190K params / `high_detail` ~334K params) with dual heads: a VoxelMorph-style differentiable Stationary Velocity Field (SVF) atlas warp head fused via a spatial gate with a direct dense part segmentation head.
+   - Trains directly from synthetic 3D Mouse Atlas projections (including rearing/huddled postures) plus optional **ANTs SyN self-supervised distillation** on real Cutie masks extracted from the user's own video, saves compact FP16 `.pt` checkpoints (`safe_torch_load`), and supports verified `.onnx` export + native **ONNX Runtime** inference (`MousePartMorphNetPredictor.from_checkpoint("...onnx")` with zero PyTorch dependency at inference time).
+   - Supports **on-demand auto-bootstrapping** (`auto_bootstrap_morph_net=True`): choosing `morph_net` or `atlas_hybrid` without a pre-existing checkpoint automatically trains and caches a compact default checkpoint under `~/.annolid/models/mouse_part_morph/` so first-time runs work out of the box without bundling binary weights in git.
+
+### GUI & CLI Entrypoints
+
+- **Interactive Studio**: Open **AI & Models → 3D Mouse Body-Part Studio (ANTs SyN / MorphNet)…** (or **Analysis → 3D Mouse Body-Part Studio…**, or right-click any Cutie polygon on the canvas → **Estimate Mouse Body Parts (3D Atlas / MorphNet)…**) for live 4-panel registration diagnostics (part overlay, rigid→SyN 3D atlas, warp grid & Jacobian heatmap, QC metrics), 1-click 180° polarity flip, Undo-safe canvas apply, batch video propagation, and in-app small-network training.
+- **Toolbar Model**: Select **`3D Mouse Atlas Body Parts (ANTs SyN)`** in the top AI model dropdown and click **Predict** to run zero-shot 3D atlas registration across tracked video frames.
+- **CLI**:
+
+```bash
+# Zero-shot ANTs-inspired 3D Mouse Atlas SyN across Cutie-tracked frames + keypoints + CSV
+annolid-run register-mouse-parts /path/to/session.mp4 \
+  --method atlas_3d_syn \
+  --camera-view top \
+  --granularity semantic \
+  --emit-keypoints \
+  --export-csv
+
+# Train/optimize a compact MousePartMorphNet (optionally distilled on real Cutie masks)
+annolid-run train-mouse-part-net \
+  --preset balanced \
+  --granularity semantic \
+  --camera-view top \
+  --adapt-video /path/to/session.mp4 \
+  -o ~/.annolid/models/mouse_part_morph/mouse_balanced_top.pt
+
+# Run fast neural or hybrid inference across a tracked video
+annolid-run register-mouse-parts /path/to/session.mp4 \
+  --method atlas_hybrid \
+  --morph-checkpoint ~/.annolid/models/mouse_part_morph/mouse_balanced_top.pt \
+  --export-csv
+```

@@ -224,6 +224,10 @@ def run_body_part_segmentation_cli(
     qualify_label_with_instance: bool = False,
     persist_json: bool = False,
     device: Optional[str] = None,
+    atlas_granularity: str = "semantic",
+    atlas_tail_mode: str = "auto",
+    morph_net_checkpoint: Optional[str] = None,
+    emit_estimated_keypoints: bool = False,
     pose_schema_path: Optional[Path | str] = None,
     start_frame: int = 0,
     end_frame: Optional[int] = None,
@@ -265,6 +269,11 @@ def run_body_part_segmentation_cli(
             qualify_label_with_instance=qualify_label_with_instance,
             persist_json=persist_json,
             device=device,
+            atlas_camera_view=camera_view,
+            atlas_granularity=atlas_granularity,
+            atlas_tail_mode=atlas_tail_mode,
+            morph_net_checkpoint=morph_net_checkpoint,
+            emit_estimated_keypoints=emit_estimated_keypoints,
         )
         report = run_body_part_segmentation(
             video_path,
