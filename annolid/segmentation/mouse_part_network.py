@@ -692,9 +692,9 @@ def build_mouse_part_morph_net(cfg: MousePartMorphNetConfig) -> Any:
                 return b.new_zeros((b.shape[0],))
             # Scale gradient into shared encoder so COV never dominates dense segmentation
             b_pol = 0.35 * b + 0.65 * b.detach()
-            mid_w = max(1, int(b_pol.shape[-1]) // 2)
-            f_post = b_pol[:, :, :, :mid_w].mean(dim=(2, 3))
-            f_ant = b_pol[:, :, :, mid_w:].mean(dim=(2, 3))
+            b_post, b_ant = torch.chunk(b_pol, 2, dim=-1)
+            f_post = b_post.mean(dim=(2, 3))
+            f_ant = b_ant.mean(dim=(2, 3))
             # Anti-symmetric difference swaps sign under 180-deg rotation!
             feat = torch.cat([f_ant - f_post, f_ant + f_post], dim=1)
             return self.polarity_head(feat).squeeze(-1)
