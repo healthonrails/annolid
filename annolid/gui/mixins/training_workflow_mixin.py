@@ -316,195 +316,84 @@ class TrainingWorkflowMixin:
 
         self.open_inference_wizard()
 
-    def models(self):
+    def models(
+        self,
+        *,
+        initial_algo: Optional[str] = None,
+        dataset_path: Optional[str] = None,
+        initial_weights: Optional[str] = None,
+    ):
         """Train a model with the provided dataset and selected params."""
+        from annolid.gui.training_launch import detect_project_training_dataset
         from annolid.gui.widgets.train_model_dialog import TrainModelDialog
 
-        from annolid.segmentation.dino_kpseg import defaults as dino_defaults
+        resolved_dataset = dataset_path or detect_project_training_dataset(self)
+        dlg = TrainModelDialog(
+            parent=self,
+            dataset_path=resolved_dataset,
+            initial_algo=initial_algo,
+            initial_weights=initial_weights,
+        )
 
-        dlg = TrainModelDialog()
-        config_file = None
-        out_dir = None
-        max_iterations = 2000
-        batch_size = 8
-        model_path = None
+        if hasattr(self, "open_colab_studio"):
+            dlg.colab_requested.connect(
+                lambda cfg: self.open_colab_studio(
+                    initial_tab="train", training_config=cfg
+                )
+            )
+        if hasattr(self, "open_training_wizard"):
+            dlg.open_wizard_requested.connect(
+                lambda cfg: self.open_training_wizard(
+                    initial_backend=cfg.get("backend"),
+                    initial_weights=cfg.get("weights") or cfg.get("model"),
+                    dataset_path=cfg.get("dataset_path") or None,
+                )
+            )
+        if hasattr(self, "open_training_dashboard"):
+            dlg.open_monitor_requested.connect(
+                lambda: self.open_training_dashboard(initial_tab="monitor")
+            )
+        if hasattr(self, "open_fastpose_studio"):
+            dlg.open_fastpose_studio_requested.connect(
+                lambda path="": self.open_fastpose_studio(
+                    initial_tab="train",
+                    initial_data_source=path or None,
+                )
+            )
+        if hasattr(self, "open_polygon_classifier_workbench"):
+            dlg.open_polygon_workbench_requested.connect(
+                self.open_polygon_classifier_workbench
+            )
 
-        if dlg.exec_():
-            config_file = dlg.config_file
-            batch_size = dlg.batch_size
-            algo = dlg.algo
-            out_dir = dlg.out_dir
-            max_iterations = dlg.max_iterations
-            model_path = dlg.trained_model
-            epochs = dlg.epochs
-            image_size = dlg.image_size
-            yolo_model_file = dlg.yolo_model_file
-            yolo_device = getattr(dlg, "yolo_device", None)
-            yolo_plots = getattr(dlg, "yolo_plots", False)
-            yolo_resume = bool(getattr(dlg, "yolo_resume", False))
-            yolo_train_overrides = (
-                dlg.get_yolo_train_overrides()
-                if hasattr(dlg, "get_yolo_train_overrides")
-                else {}
-            )
-            dino_model_name = getattr(dlg, "dino_model_name", None)
-            dino_short_side = getattr(dlg, "dino_short_side", dino_defaults.SHORT_SIDE)
-            dino_layers = getattr(dlg, "dino_layers", dino_defaults.LAYERS)
-            dino_radius_px = getattr(dlg, "dino_radius_px", dino_defaults.RADIUS_PX)
-            dino_hidden_dim = getattr(dlg, "dino_hidden_dim", dino_defaults.HIDDEN_DIM)
-            dino_head_type = getattr(dlg, "dino_head_type", dino_defaults.HEAD_TYPE)
-            dino_attn_heads = getattr(dlg, "dino_attn_heads", dino_defaults.ATTN_HEADS)
-            dino_attn_layers = getattr(
-                dlg, "dino_attn_layers", dino_defaults.ATTN_LAYERS
-            )
-            dino_lr_pair_loss_weight = getattr(
-                dlg, "dino_lr_pair_loss_weight", dino_defaults.LR_PAIR_LOSS_WEIGHT
-            )
-            dino_lr_pair_margin_px = getattr(
-                dlg, "dino_lr_pair_margin_px", dino_defaults.LR_PAIR_MARGIN_PX
-            )
-            dino_lr_side_loss_weight = getattr(
-                dlg, "dino_lr_side_loss_weight", dino_defaults.LR_SIDE_LOSS_WEIGHT
-            )
-            dino_lr_side_loss_margin = getattr(
-                dlg, "dino_lr_side_loss_margin", dino_defaults.LR_SIDE_LOSS_MARGIN
-            )
-            dino_obj_loss_weight = getattr(
-                dlg, "dino_obj_loss_weight", dino_defaults.OBJ_LOSS_WEIGHT
-            )
-            dino_box_loss_weight = getattr(
-                dlg, "dino_box_loss_weight", dino_defaults.BOX_LOSS_WEIGHT
-            )
-            dino_inst_loss_weight = getattr(
-                dlg, "dino_inst_loss_weight", dino_defaults.INST_LOSS_WEIGHT
-            )
-            dino_multitask_aux_warmup_epochs = getattr(
-                dlg,
-                "dino_multitask_aux_warmup_epochs",
-                dino_defaults.MULTITASK_AUX_WARMUP_EPOCHS,
-            )
-            dino_lr = getattr(dlg, "dino_lr", dino_defaults.LR)
-            dino_threshold = getattr(dlg, "dino_threshold", dino_defaults.THRESHOLD)
-            dino_bce_type = getattr(dlg, "dino_bce_type", dino_defaults.BCE_TYPE)
-            dino_focal_alpha = getattr(
-                dlg, "dino_focal_alpha", dino_defaults.FOCAL_ALPHA
-            )
-            dino_focal_gamma = getattr(
-                dlg, "dino_focal_gamma", dino_defaults.FOCAL_GAMMA
-            )
-            dino_coord_warmup_epochs = getattr(
-                dlg, "dino_coord_warmup_epochs", dino_defaults.COORD_WARMUP_EPOCHS
-            )
-            dino_radius_schedule = getattr(
-                dlg, "dino_radius_schedule", dino_defaults.RADIUS_SCHEDULE
-            )
-            dino_radius_start_px = getattr(
-                dlg, "dino_radius_start_px", dino_defaults.RADIUS_START_PX
-            )
-            dino_radius_end_px = getattr(
-                dlg, "dino_radius_end_px", dino_defaults.RADIUS_END_PX
-            )
-            dino_overfit_n = getattr(dlg, "dino_overfit_n", 0)
-            dino_cache_features = getattr(dlg, "dino_cache_features", True)
-            dino_patience = getattr(
-                dlg, "dino_patience", dino_defaults.EARLY_STOP_PATIENCE
-            )
-            dino_min_delta = getattr(
-                dlg, "dino_min_delta", dino_defaults.EARLY_STOP_MIN_DELTA
-            )
-            dino_min_epochs = getattr(
-                dlg, "dino_min_epochs", dino_defaults.EARLY_STOP_MIN_EPOCHS
-            )
-            dino_best_metric = getattr(
-                dlg, "dino_best_metric", dino_defaults.BEST_METRIC
-            )
-            dino_early_stop_metric = getattr(
-                dlg, "dino_early_stop_metric", dino_defaults.EARLY_STOP_METRIC
-            )
-            dino_pck_weighted_weights = getattr(
-                dlg, "dino_pck_weighted_weights", dino_defaults.PCK_WEIGHTED_WEIGHTS
-            )
-            dino_augment_enabled = getattr(
-                dlg, "dino_augment_enabled", dino_defaults.AUGMENT_ENABLED
-            )
-            dino_hflip_prob = getattr(dlg, "dino_hflip_prob", dino_defaults.HFLIP)
-            dino_degrees = getattr(dlg, "dino_degrees", dino_defaults.DEGREES)
-            dino_translate = getattr(dlg, "dino_translate", dino_defaults.TRANSLATE)
-            dino_scale = getattr(dlg, "dino_scale", dino_defaults.SCALE)
-            dino_brightness = getattr(dlg, "dino_brightness", dino_defaults.BRIGHTNESS)
-            dino_contrast = getattr(dlg, "dino_contrast", dino_defaults.CONTRAST)
-            dino_saturation = getattr(dlg, "dino_saturation", dino_defaults.SATURATION)
-            dino_seed = getattr(dlg, "dino_seed", -1)
-            dino_tb_add_graph = getattr(dlg, "dino_tb_add_graph", False)
-            dino_tb_projector = getattr(
-                dlg, "dino_tb_projector", dino_defaults.TB_PROJECTOR
-            )
-            dino_tb_projector_split = getattr(
-                dlg, "dino_tb_projector_split", dino_defaults.TB_PROJECTOR_SPLIT
-            )
-            dino_tb_projector_max_images = getattr(
-                dlg,
-                "dino_tb_projector_max_images",
-                dino_defaults.TB_PROJECTOR_MAX_IMAGES,
-            )
-            dino_tb_projector_max_patches = getattr(
-                dlg,
-                "dino_tb_projector_max_patches",
-                dino_defaults.TB_PROJECTOR_MAX_PATCHES,
-            )
-            dino_tb_projector_per_image_per_keypoint = getattr(
-                dlg,
-                "dino_tb_projector_per_image_per_keypoint",
-                dino_defaults.TB_PROJECTOR_PER_IMAGE_PER_KEYPOINT,
-            )
-            dino_tb_projector_pos_threshold = getattr(
-                dlg,
-                "dino_tb_projector_pos_threshold",
-                dino_defaults.TB_PROJECTOR_POS_THRESHOLD,
-            )
-            dino_tb_projector_crop_px = getattr(
-                dlg, "dino_tb_projector_crop_px", dino_defaults.TB_PROJECTOR_CROP_PX
-            )
-            dino_tb_projector_sprite_border_px = getattr(
-                dlg,
-                "dino_tb_projector_sprite_border_px",
-                dino_defaults.TB_PROJECTOR_SPRITE_BORDER_PX,
-            )
-            dino_tb_projector_add_negatives = getattr(
-                dlg,
-                "dino_tb_projector_add_negatives",
-                dino_defaults.TB_PROJECTOR_ADD_NEGATIVES,
-            )
-            dino_tb_projector_neg_threshold = getattr(
-                dlg,
-                "dino_tb_projector_neg_threshold",
-                dino_defaults.TB_PROJECTOR_NEG_THRESHOLD,
-            )
-            dino_tb_projector_negatives_per_image = getattr(
-                dlg,
-                "dino_tb_projector_negatives_per_image",
-                dino_defaults.TB_PROJECTOR_NEGATIVES_PER_IMAGE,
-            )
-            dino_auto_safe_mode = getattr(dlg, "dino_auto_safe_mode", True)
-            dino_workers = getattr(dlg, "dino_workers", 0)
-            dino_max_cpu_threads = getattr(dlg, "dino_max_cpu_threads", 8)
-            dino_max_interop_threads = getattr(dlg, "dino_max_interop_threads", 1)
-            dino_auto_report_enabled = getattr(dlg, "dino_auto_report_enabled", True)
-            dino_auto_report_split = getattr(dlg, "dino_auto_report_split", "test")
-            dino_auto_report_fallback_to_val = getattr(
-                dlg, "dino_auto_report_fallback_to_val", True
-            )
-            dino_auto_report_thresholds = getattr(
-                dlg, "dino_auto_report_thresholds", "4,8,16"
-            )
-            dino_auto_report_per_keypoint = getattr(
-                dlg, "dino_auto_report_per_keypoint", False
-            )
-            dino_auto_report_paper = getattr(dlg, "dino_auto_report_paper", True)
-            dino_freeze_bn = getattr(dlg, "dino_freeze_bn", None)
-
-        if config_file is None:
+        if not dlg.exec_():
             return
+
+        config_file = dlg.config_file
+        if not config_file:
+            return
+
+        algo = dlg.algo
+        batch_size = dlg.batch_size
+        out_dir = dlg.out_dir
+        max_iterations = dlg.max_iterations
+        model_path = dlg.trained_model
+        epochs = dlg.epochs
+        image_size = dlg.image_size
+        yolo_model_file = dlg.yolo_model_file
+        yolo_device = getattr(dlg, "yolo_device", None)
+        yolo_plots = getattr(dlg, "yolo_plots", False)
+        yolo_resume = bool(getattr(dlg, "yolo_resume", False))
+        yolo_train_overrides = (
+            dlg.get_yolo_train_overrides()
+            if hasattr(dlg, "get_yolo_train_overrides")
+            else {}
+        )
+        rcnn_opts = (
+            dlg.get_rcnn_train_options()
+            if hasattr(dlg, "get_rcnn_train_options")
+            else {}
+        )
+
         yolo_manager = (
             self.ensure_yolo_training_manager()
             if hasattr(self, "ensure_yolo_training_manager")
@@ -545,96 +434,16 @@ class TrainingWorkflowMixin:
         elif algo == "DINO KPSEG":
             if dino_manager is None:
                 return
-            dino_data_format = getattr(dlg, "dino_data_format", "auto")
+            dino_kwargs = dlg.get_dino_training_kwargs()
             data_config = dino_manager.prepare_data_config(
-                config_file, data_format=str(dino_data_format or "auto")
+                config_file,
+                data_format=str(dino_kwargs.get("data_format") or "auto"),
             )
             if data_config is None:
                 return
             dino_manager.start_training(
                 data_config_path=data_config,
-                data_format=str(dino_data_format or "auto"),
-                out_dir=out_dir,
-                model_name=str(dino_model_name or ""),
-                short_side=int(dino_short_side),
-                layers=str(dino_layers or dino_defaults.LAYERS),
-                radius_px=float(dino_radius_px),
-                hidden_dim=int(dino_hidden_dim),
-                lr=float(dino_lr),
-                epochs=int(epochs),
-                batch_size=int(batch_size),
-                threshold=float(dino_threshold),
-                bce_type=str(dino_bce_type or dino_defaults.BCE_TYPE),
-                focal_alpha=float(dino_focal_alpha),
-                focal_gamma=float(dino_focal_gamma),
-                coord_warmup_epochs=int(dino_coord_warmup_epochs),
-                radius_schedule=str(
-                    dino_radius_schedule or dino_defaults.RADIUS_SCHEDULE
-                ),
-                radius_start_px=float(dino_radius_start_px),
-                radius_end_px=float(dino_radius_end_px),
-                overfit_n=int(dino_overfit_n),
-                device=yolo_device,
-                cache_features=bool(dino_cache_features),
-                head_type=str(dino_head_type or dino_defaults.HEAD_TYPE),
-                attn_heads=int(dino_attn_heads),
-                attn_layers=int(dino_attn_layers),
-                lr_pair_loss_weight=float(dino_lr_pair_loss_weight),
-                lr_pair_margin_px=float(dino_lr_pair_margin_px),
-                lr_side_loss_weight=float(dino_lr_side_loss_weight),
-                lr_side_loss_margin=float(dino_lr_side_loss_margin),
-                obj_loss_weight=float(dino_obj_loss_weight),
-                box_loss_weight=float(dino_box_loss_weight),
-                inst_loss_weight=float(dino_inst_loss_weight),
-                multitask_aux_warmup_epochs=int(dino_multitask_aux_warmup_epochs),
-                early_stop_patience=int(dino_patience),
-                early_stop_min_delta=float(dino_min_delta),
-                early_stop_min_epochs=int(dino_min_epochs),
-                best_metric=str(dino_best_metric or dino_defaults.BEST_METRIC),
-                early_stop_metric=str(
-                    dino_early_stop_metric or dino_defaults.EARLY_STOP_METRIC
-                ),
-                pck_weighted_weights=str(
-                    dino_pck_weighted_weights or dino_defaults.PCK_WEIGHTED_WEIGHTS
-                ),
-                augment=bool(dino_augment_enabled),
-                hflip=float(dino_hflip_prob),
-                degrees=float(dino_degrees),
-                translate=float(dino_translate),
-                scale=float(dino_scale),
-                brightness=float(dino_brightness),
-                contrast=float(dino_contrast),
-                saturation=float(dino_saturation),
-                seed=(int(dino_seed) if int(dino_seed) >= 0 else None),
-                tb_add_graph=bool(dino_tb_add_graph),
-                tb_projector=bool(dino_tb_projector),
-                tb_projector_split=str(
-                    dino_tb_projector_split or dino_defaults.TB_PROJECTOR_SPLIT
-                ),
-                tb_projector_max_images=int(dino_tb_projector_max_images),
-                tb_projector_max_patches=int(dino_tb_projector_max_patches),
-                tb_projector_per_image_per_keypoint=int(
-                    dino_tb_projector_per_image_per_keypoint
-                ),
-                tb_projector_pos_threshold=float(dino_tb_projector_pos_threshold),
-                tb_projector_crop_px=int(dino_tb_projector_crop_px),
-                tb_projector_sprite_border_px=int(dino_tb_projector_sprite_border_px),
-                tb_projector_add_negatives=bool(dino_tb_projector_add_negatives),
-                tb_projector_neg_threshold=float(dino_tb_projector_neg_threshold),
-                tb_projector_negatives_per_image=int(
-                    dino_tb_projector_negatives_per_image
-                ),
-                auto_safe_mode=bool(dino_auto_safe_mode),
-                workers=int(dino_workers),
-                max_cpu_threads=int(dino_max_cpu_threads),
-                max_interop_threads=int(dino_max_interop_threads),
-                auto_report_enabled=bool(dino_auto_report_enabled),
-                auto_report_split=str(dino_auto_report_split or "test"),
-                auto_report_fallback_to_val=bool(dino_auto_report_fallback_to_val),
-                auto_report_thresholds=str(dino_auto_report_thresholds or "4,8,16"),
-                auto_report_per_keypoint=bool(dino_auto_report_per_keypoint),
-                auto_report_paper=bool(dino_auto_report_paper),
-                freeze_bn=dino_freeze_bn,
+                **dino_kwargs,
             )
 
         elif algo == "YOLACT":
@@ -670,98 +479,466 @@ class TrainingWorkflowMixin:
             QtWidgets.QMessageBox.about(
                 self,
                 "Started",
-                f"Results are in folder: \
-                                         {str(out_runs_dir)}",
+                f"Results are in folder: {str(out_runs_dir)}",
             )
 
-        elif algo == "MaskRCNN":
-            # Build the CLI command so MaskRCNN training runs in a subprocess,
-            # consistent with YOLO and YOLACT. Uses torchvision Mask R-CNN.
-            dataset_dir = str(Path(config_file).parent)
-            if out_dir is None:
-                run_dir = allocate_run_dir(
-                    task="maskrcnn",
-                    model="train",
-                    runs_root=shared_runs_root(),
-                )
-            else:
-                run_dir = Path(out_dir).expanduser().resolve()
-                run_dir.mkdir(exist_ok=True, parents=True)
-
-            cmd = [
-                "annolid-run",
-                "train",
-                "maskrcnn_detectron2",
-                f"--dataset-dir={dataset_dir}",
-                f"--max-iterations={max_iterations}",
-                f"--batch-size={batch_size}",
-                f"--output-dir={run_dir}",
-                "--num-workers=0",
-            ]
-            if model_path:
-                cmd.append(f"--weights={model_path}")
-
-            proc = self._launch_monitored_cli_training(
-                cmd=cmd,
-                task="maskrcnn",
-                model="maskrcnn_resnet50_fpn",
-                run_dir=run_dir,
-                total_steps=int(max_iterations),
-                step_unit="iteration",
-                missing_cli_title="annolid-run CLI not found",
-                missing_cli_hint="annolid-run train maskrcnn_detectron2",
+        elif algo == "Annolid FastPose":
+            fp_opts = (
+                dlg.get_fastpose_train_options()
+                if hasattr(dlg, "get_fastpose_train_options")
+                else {}
             )
-            if proc is None:
-                return
+            self._launch_fastpose_training(
+                data_path=config_file,
+                out_dir=out_dir,
+                **fp_opts,
+            )
+
+        elif algo == "Behavior Classifier":
+            beh_opts = (
+                dlg.get_behavior_train_options()
+                if hasattr(dlg, "get_behavior_train_options")
+                else {}
+            )
+            self._launch_behavior_classifier_training(
+                video_folder=config_file,
+                out_dir=out_dir,
+                **beh_opts,
+            )
+
+        elif algo == "TCN Behavior":
+            tcn_opts = (
+                dlg.get_tcn_train_options()
+                if hasattr(dlg, "get_tcn_train_options")
+                else {}
+            )
+            self._launch_tcn_behavior_training(
+                config_path=config_file,
+                out_dir=out_dir,
+                **tcn_opts,
+            )
+
+        elif algo == "Polygon Classifier":
+            poly_opts = (
+                dlg.get_polygon_train_options()
+                if hasattr(dlg, "get_polygon_train_options")
+                else {}
+            )
+            self._launch_polygon_classifier_training(
+                input_path=config_file,
+                out_dir=out_dir,
+                **poly_opts,
+            )
+
+        elif algo in {"MaskRCNN", "Keypoint RCNN"}:
+            backend = "keypoint_rcnn" if algo == "Keypoint RCNN" else "maskrcnn"
+            self._launch_rcnn_training(
+                backend=backend,
+                dataset_path=config_file,
+                out_dir=out_dir,
+                max_iterations=max_iterations,
+                batch_size=batch_size,
+                weights=model_path,
+                base_lr=rcnn_opts.get("base_lr"),
+                score_threshold=rcnn_opts.get("score_threshold"),
+                checkpoint_period=rcnn_opts.get("checkpoint_period"),
+                model_arch=rcnn_opts.get("model_arch"),
+            )
+
+    def _launch_rcnn_training(
+        self,
+        *,
+        backend: str,
+        dataset_path: str | Path,
+        out_dir: Optional[str | Path] = None,
+        max_iterations: int = 2000,
+        batch_size: int = 8,
+        weights: Optional[str] = None,
+        base_lr: Optional[float] = None,
+        score_threshold: Optional[float] = None,
+        checkpoint_period: Optional[int] = None,
+        model_arch: Optional[str] = None,
+    ) -> bool:
+        """Validate COCO layout and launch monitored Torchvision Mask/Keypoint R-CNN training."""
+        from annolid.gui.training_launch import (
+            build_keypoint_rcnn_train_command,
+            build_maskrcnn_train_command,
+            inspect_rcnn_dataset,
+            normalize_training_backend,
+            resolve_coco_training_dataset_dir,
+        )
+
+        norm_backend = normalize_training_backend(backend)
+        is_keypoint = norm_backend == "keypoint_rcnn"
+        dataset_dir = resolve_coco_training_dataset_dir(dataset_path)
+        inspection = inspect_rcnn_dataset(dataset_dir, require_keypoints=is_keypoint)
+        if not inspection.is_valid:
+            QtWidgets.QMessageBox.warning(
+                self,
+                self.tr("Invalid COCO Dataset"),
+                "\n".join(inspection.issues) + f"\n\nResolved folder:\n{dataset_dir}",
+            )
+            return False
+
+        if not out_dir:
+            run_dir = allocate_run_dir(
+                task="keypoint_rcnn" if is_keypoint else "maskrcnn",
+                model="train",
+                runs_root=shared_runs_root(),
+            )
+        else:
+            run_dir = Path(out_dir).expanduser().resolve()
+            run_dir.mkdir(exist_ok=True, parents=True)
+
+        if is_keypoint:
+            cmd = build_keypoint_rcnn_train_command(
+                dataset_dir=dataset_dir,
+                output_dir=run_dir,
+                max_iterations=int(max_iterations),
+                batch_size=int(batch_size),
+                weights=weights,
+                base_lr=base_lr,
+                score_threshold=score_threshold,
+                checkpoint_period=checkpoint_period,
+                num_workers=0,
+            )
+            task = "keypoint_rcnn"
+            model_name = "keypointrcnn_resnet50_fpn"
+            cli_hint = "annolid-run train keypoint_rcnn"
+            status_msg = self.tr(
+                "Keypoint R-CNN training started — monitoring in Training Dashboard."
+            )
+        else:
+            cmd = build_maskrcnn_train_command(
+                dataset_dir=dataset_dir,
+                output_dir=run_dir,
+                max_iterations=int(max_iterations),
+                batch_size=int(batch_size),
+                weights=weights,
+                base_lr=base_lr,
+                score_threshold=score_threshold,
+                checkpoint_period=checkpoint_period,
+                model_arch=model_arch,
+                num_workers=0,
+            )
+            task = "maskrcnn"
+            arch_suffix = str(model_arch or "resnet50_fpn_v2")
+            model_name = f"maskrcnn_{arch_suffix}"
+            cli_hint = "annolid-run train maskrcnn_detectron2"
+            status_msg = self.tr(
+                "Mask R-CNN training started — monitoring in Training Dashboard."
+            )
+
+        proc = self._launch_monitored_cli_training(
+            cmd=cmd,
+            task=task,
+            model=model_name,
+            run_dir=run_dir,
+            total_steps=int(max_iterations),
+            step_unit="iteration",
+            missing_cli_title="annolid-run CLI not found",
+            missing_cli_hint=cli_hint,
+        )
+        if proc is None:
+            return False
+        if hasattr(self, "statusBar") and self.statusBar() is not None:
+            self.statusBar().showMessage(status_msg)
+        return True
+
+    def _launch_fastpose_training(
+        self,
+        *,
+        data_path: str | Path,
+        out_dir: Optional[str | Path] = None,
+        backbone: str = "resnet18",
+        variant: str = "small",
+        mode: str = "auto",
+        input_size: str = "256",
+        epochs: int = 35,
+        batch_size: int = 16,
+        lr: float = 2.0e-3,
+        device: Optional[str] = "auto",
+        pretrained: bool = True,
+        export_onnx: bool = True,
+        seed: int = 42,
+        pose_schema: Optional[str] = None,
+    ) -> bool:
+        """Validate pose dataset and launch monitored Annolid FastPose CLI training."""
+        from annolid.gui.training_launch import (
+            build_fastpose_train_command,
+            inspect_fastpose_dataset,
+        )
+
+        inspection = inspect_fastpose_dataset(data_path)
+        if not inspection.is_valid:
+            QtWidgets.QMessageBox.warning(
+                self,
+                self.tr("Invalid FastPose Dataset"),
+                "\n".join(inspection.issues),
+            )
+            return False
+
+        if not out_dir:
+            run_dir = allocate_run_dir(
+                task="fast_pose",
+                model=f"{backbone}_{variant}",
+                runs_root=shared_runs_root(),
+            )
+        else:
+            run_dir = Path(out_dir).expanduser().resolve()
+            run_dir.mkdir(exist_ok=True, parents=True)
+
+        cmd = build_fastpose_train_command(
+            data_path=data_path,
+            output_dir=run_dir,
+            backbone=backbone,
+            variant=variant,
+            mode=mode,
+            input_size=input_size,
+            epochs=int(epochs),
+            batch_size=int(batch_size),
+            lr=float(lr),
+            device=device,
+            pretrained=bool(pretrained),
+            export_onnx=bool(export_onnx),
+            seed=int(seed),
+            pose_schema=pose_schema,
+        )
+        proc = self._launch_monitored_cli_training(
+            cmd=cmd,
+            task="fast_pose",
+            model=f"fastpose_{backbone}_{variant}",
+            run_dir=run_dir,
+            total_steps=max(1, int(epochs)),
+            step_unit="epoch",
+            missing_cli_title="annolid-run CLI not found",
+            missing_cli_hint="annolid-run train fast_pose",
+        )
+        if proc is None:
+            return False
+        if hasattr(self, "statusBar") and self.statusBar() is not None:
             self.statusBar().showMessage(
                 self.tr(
-                    "Mask R-CNN training started — monitoring in Training Dashboard."
+                    "Annolid FastPose training started — monitoring in Training Dashboard."
                 )
             )
+        return True
 
-        elif algo == "Keypoint RCNN":
-            # Keypoint R-CNN training: torchvision keypointrcnn_resnet50_fpn.
-            dataset_dir = str(Path(config_file).parent)
-            if out_dir is None:
-                run_dir = allocate_run_dir(
-                    task="keypoint_rcnn",
-                    model="train",
-                    runs_root=shared_runs_root(),
-                )
-            else:
-                run_dir = Path(out_dir).expanduser().resolve()
-                run_dir.mkdir(exist_ok=True, parents=True)
+    def _launch_behavior_classifier_training(
+        self,
+        *,
+        video_folder: str | Path,
+        out_dir: Optional[str | Path] = None,
+        feature_backbone: str = "dinov3",
+        epochs: int = 10,
+        batch_size: int = 1,
+        learning_rate: float = 1e-3,
+        validation_split: float = 0.2,
+        dinov3_model_name: Optional[str] = None,
+        unfreeze_dinov3: bool = False,
+        transformer_dim: Optional[int] = None,
+        feature_dim: Optional[int] = None,
+        device: Optional[str] = None,
+    ) -> bool:
+        """Validate video folder and launch monitored Behavior Classifier CLI training."""
+        from annolid.gui.training_launch import (
+            build_behavior_classifier_train_command,
+            inspect_behavior_video_folder,
+        )
 
-            cmd = [
-                "annolid-run",
-                "train",
-                "keypoint_rcnn",
-                f"--dataset-dir={dataset_dir}",
-                f"--max-iterations={max_iterations}",
-                f"--batch-size={batch_size}",
-                f"--output-dir={run_dir}",
-                "--num-workers=0",
-            ]
-            if model_path:
-                cmd.append(f"--weights={model_path}")
-
-            proc = self._launch_monitored_cli_training(
-                cmd=cmd,
-                task="keypoint_rcnn",
-                model="keypointrcnn_resnet50_fpn",
-                run_dir=run_dir,
-                total_steps=int(max_iterations),
-                step_unit="iteration",
-                missing_cli_title="annolid-run CLI not found",
-                missing_cli_hint="annolid-run train keypoint_rcnn",
+        inspection = inspect_behavior_video_folder(video_folder)
+        if not inspection.is_valid:
+            QtWidgets.QMessageBox.warning(
+                self,
+                self.tr("Invalid Behavior Video Folder"),
+                "\n".join(inspection.issues),
             )
-            if proc is None:
-                return
+            return False
+
+        if not out_dir:
+            run_dir = allocate_run_dir(
+                task="behavior_classifier",
+                model=str(feature_backbone or "dinov3"),
+                runs_root=shared_runs_root(),
+            )
+        else:
+            run_dir = Path(out_dir).expanduser().resolve()
+            run_dir.mkdir(exist_ok=True, parents=True)
+
+        cmd = build_behavior_classifier_train_command(
+            video_folder=video_folder,
+            output_dir=run_dir,
+            feature_backbone=feature_backbone,
+            epochs=int(epochs),
+            batch_size=int(batch_size),
+            learning_rate=float(learning_rate),
+            validation_split=float(validation_split),
+            dinov3_model_name=dinov3_model_name,
+            unfreeze_dinov3=bool(unfreeze_dinov3),
+            transformer_dim=transformer_dim,
+            feature_dim=feature_dim,
+            device=device,
+        )
+        proc = self._launch_monitored_cli_training(
+            cmd=cmd,
+            task="behavior_classifier",
+            model=f"behavior_{feature_backbone}",
+            run_dir=run_dir,
+            total_steps=max(1, int(epochs)),
+            step_unit="epoch",
+            missing_cli_title="annolid-run CLI not found",
+            missing_cli_hint="annolid-run train behavior_classifier",
+        )
+        if proc is None:
+            return False
+        if hasattr(self, "statusBar") and self.statusBar() is not None:
             self.statusBar().showMessage(
                 self.tr(
-                    "Keypoint R-CNN training started — monitoring in Training Dashboard."
+                    "Behavior Classifier training started — monitoring in Training Dashboard."
                 )
             )
+        return True
+
+    def _launch_tcn_behavior_training(
+        self,
+        *,
+        config_path: str | Path,
+        out_dir: Optional[str | Path] = None,
+        checkpoint_name: str = "best_model.pt",
+        epochs: Optional[int] = None,
+        device: Optional[str] = None,
+    ) -> bool:
+        """Validate TCN config YAML and launch monitored TCN Behavior CLI training."""
+        from annolid.gui.training_launch import (
+            build_tcn_behavior_train_command,
+            inspect_tcn_behavior_config,
+        )
+
+        inspection = inspect_tcn_behavior_config(config_path)
+        if not inspection.is_valid:
+            QtWidgets.QMessageBox.warning(
+                self,
+                self.tr("Invalid TCN Behavior Config"),
+                "\n".join(inspection.issues),
+            )
+            return False
+
+        if not out_dir:
+            run_dir = allocate_run_dir(
+                task="tcn_behavior",
+                model=Path(config_path).stem or "tcn",
+                runs_root=shared_runs_root(),
+            )
+        else:
+            run_dir = Path(out_dir).expanduser().resolve()
+            run_dir.mkdir(exist_ok=True, parents=True)
+
+        cmd = build_tcn_behavior_train_command(
+            config_path=config_path,
+            output_dir=run_dir,
+            checkpoint_name=checkpoint_name,
+            epochs=epochs,
+            device=device,
+        )
+        proc = self._launch_monitored_cli_training(
+            cmd=cmd,
+            task="tcn_behavior",
+            model="tcn_behavior",
+            run_dir=run_dir,
+            total_steps=int(epochs) if epochs and int(epochs) > 0 else None,
+            step_unit="epoch",
+            missing_cli_title="annolid-run CLI not found",
+            missing_cli_hint="annolid-run train tcn_behavior",
+        )
+        if proc is None:
+            return False
+        if hasattr(self, "statusBar") and self.statusBar() is not None:
+            self.statusBar().showMessage(
+                self.tr(
+                    "TCN Behavior training started — monitoring in Training Dashboard."
+                )
+            )
+        return True
+
+    def _launch_polygon_classifier_training(
+        self,
+        *,
+        input_path: str | Path,
+        out_dir: Optional[str | Path] = None,
+        model_type: str = "tcn",
+        test_csv: Optional[str | Path] = None,
+        run_name: str = "exp",
+        num_epochs: Optional[int] = None,
+        batch_size: Optional[int] = None,
+        learning_rate: Optional[float] = None,
+        window_size: Optional[int] = None,
+        hidden_dim: Optional[int] = None,
+        num_residual_blocks: Optional[int] = None,
+        kernel_size: Optional[int] = None,
+        dropout: Optional[float] = None,
+        device: Optional[str] = None,
+    ) -> bool:
+        """Validate polygon classifier input and launch monitored CLI training."""
+        from annolid.gui.training_launch import (
+            build_polygon_classifier_train_command,
+            inspect_polygon_classifier_input,
+        )
+
+        inspection = inspect_polygon_classifier_input(input_path, test_csv=test_csv)
+        if not inspection.is_valid:
+            QtWidgets.QMessageBox.warning(
+                self,
+                self.tr("Invalid Polygon Classifier Input"),
+                "\n".join(inspection.issues),
+            )
+            return False
+
+        if not out_dir:
+            run_dir = allocate_run_dir(
+                task="polygon_classifier",
+                model=str(model_type or "tcn"),
+                runs_root=shared_runs_root(),
+                run_name=run_name,
+            )
+        else:
+            run_dir = Path(out_dir).expanduser().resolve()
+            run_dir.mkdir(exist_ok=True, parents=True)
+
+        cmd = build_polygon_classifier_train_command(
+            input_path=input_path,
+            output_dir=run_dir,
+            model_type=model_type,
+            test_csv=test_csv,
+            run_name=run_name,
+            num_epochs=num_epochs,
+            batch_size=batch_size,
+            learning_rate=learning_rate,
+            window_size=window_size,
+            hidden_dim=hidden_dim,
+            num_residual_blocks=num_residual_blocks,
+            kernel_size=kernel_size,
+            dropout=dropout,
+            device=device,
+        )
+        proc = self._launch_monitored_cli_training(
+            cmd=cmd,
+            task="polygon_classifier",
+            model=f"polygon_{model_type}",
+            run_dir=run_dir,
+            total_steps=int(num_epochs) if num_epochs and int(num_epochs) > 0 else None,
+            step_unit="epoch",
+            missing_cli_title="annolid-run CLI not found",
+            missing_cli_hint="annolid-run train polygon_classifier",
+        )
+        if proc is None:
+            return False
+        if hasattr(self, "statusBar") and self.statusBar() is not None:
+            self.statusBar().showMessage(
+                self.tr(
+                    "Polygon Classifier training started — monitoring in Training Dashboard."
+                )
+            )
+        return True
 
     def _launch_monitored_cli_training(
         self,

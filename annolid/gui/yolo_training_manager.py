@@ -1,6 +1,4 @@
-import atexit
-import os
-import tempfile
+import shlex
 import threading
 import time
 from dataclasses import dataclass
@@ -11,10 +9,10 @@ import yaml
 from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.gui.qt_threads import (
-    GuiThreadBridge,
     attach_worker_to_thread,
     retire_thread,
 )
+from annolid.gui.training_manager_base import BaseTrainingManager
 from annolid.gui.workers import FlexibleWorker
 from annolid.utils.logger import logger
 from annolid.utils.runs import allocate_run_dir, shared_runs_root
@@ -46,22 +44,13 @@ def _locate_run_checkpoint(run_dir: Path) -> Optional[Path]:
     return None
 
 
-class YOLOTrainingManager(QtCore.QObject):
+class YOLOTrainingManager(BaseTrainingManager):
     """Encapsulates YOLO training orchestration for the Annolid GUI."""
 
-    training_started = QtCore.Signal(object)
-    training_finished = QtCore.Signal(object)
-
     def __init__(self, window: QtWidgets.QMainWindow) -> None:
-        super().__init__(parent=window)
-        self._window = window
-        self._temp_configs: List[Path] = []
+        super().__init__(window)
         self._temp_dataset_dirs: List[Path] = []
         self._active_jobs: List[Tuple[QtCore.QThread, FlexibleWorker, str]] = []
-        self._job_bridges: Dict[int, GuiThreadBridge] = {}
-        self._training_running = False
-        self._start_dialog: Optional[QtWidgets.QMessageBox] = None
-        atexit.register(self.cleanup)
 
     # ------------------------------------------------------------------ #
     # Public API
@@ -113,6 +102,14 @@ class YOLOTrainingManager(QtCore.QObject):
         resume: bool = False,
     ) -> bool:
         """Launch YOLO training on a background thread."""
+        if not str(data_config_path or "").strip():
+            QtWidgets.QMessageBox.warning(
+                self._window,
+                "Invalid Dataset",
+                "Please select a YOLO data.yaml or COCO dataset folder before starting training.",
+            )
+            return False
+
         expected_task = self._infer_expected_task(
             yolo_model_file,
             model_path=model_path,
@@ -176,12 +173,6 @@ class YOLOTrainingManager(QtCore.QObject):
                 self._release_temp_config(data_config_path)
                 return False
 
-        self._training_running = True
-        self._window.statusBar().showMessage(
-            self._window.tr("YOLO training started in the background...")
-        )
-        self._show_start_notification()
-
         model_label = Path(model_path or yolo_model_file).stem or "yolo"
         runs_root = (
             Path(out_dir).expanduser().resolve() if out_dir else shared_runs_root()
@@ -192,11 +183,20 @@ class YOLOTrainingManager(QtCore.QObject):
             runs_root=runs_root,
         )
         run_rel = run_dir.relative_to(runs_root)
+
+        self._training_running = True
+        self._active_run_dir = run_dir
+        self._window.statusBar().showMessage(
+            self._window.tr("YOLO training started in the background...")
+        )
+        self._show_start_notification(run_dir=run_dir)
         self.training_started.emit(
             {
                 "task": "yolo",
                 "model": model_label,
                 "run_dir": str(run_dir),
+                "total_steps": int(epochs),
+                "step_unit": "epoch",
             }
         )
 
@@ -242,10 +242,9 @@ class YOLOTrainingManager(QtCore.QObject):
                 overrides=overrides,
             )
 
+            cmd_line = shlex.join(str(tok) for tok in cmd)
             try:
-                (run_dir / "command.txt").write_text(
-                    " ".join(cmd) + "\n", encoding="utf-8"
-                )
+                (run_dir / "command.txt").write_text(cmd_line + "\n", encoding="utf-8")
             except OSError:
                 logger.debug(
                     "Failed writing YOLO training command.txt in %s",
@@ -257,7 +256,7 @@ class YOLOTrainingManager(QtCore.QObject):
 
             tb_logger = YOLORunTensorBoardLogger(run_dir=run_dir)
             tb_logger.write_static_metadata(
-                command=" ".join(cmd),
+                command=cmd_line,
                 hparams={
                     "model": str(model_arg),
                     "data": str(Path(data_config_path).expanduser().resolve()),
@@ -455,9 +454,6 @@ class YOLOTrainingManager(QtCore.QObject):
     def _count_images(self, entry: Union[str, List[str], Tuple[str, ...], None]) -> int:
         return count_dataset_images(entry)
 
-    def is_running(self) -> bool:
-        return self._training_running
-
     def cleanup(self) -> None:
         """Stop running jobs and remove temporary config files."""
         while self._active_jobs:
@@ -472,18 +468,9 @@ class YOLOTrainingManager(QtCore.QObject):
             retire_thread(thread, worker, bridge=bridge, wait_ms=2000)
             if temp_config:
                 self._release_temp_config(temp_config)
-        self._close_start_notification()
-        self._cleanup_temp_configs()
+        self._active_run_dir = None
+        super().cleanup()
         self._cleanup_temp_dataset_dirs()
-
-    def _stop_thread(self, thread: QtCore.QThread, label: str) -> None:
-        """Attempt cooperative thread shutdown without self-waiting or terminating."""
-        if thread is None:
-            return
-        if not retire_thread(thread, wait_ms=2000):
-            logger.warning(
-                "%s still draining in background; anchored until finished.", label
-            )
 
     # ------------------------------------------------------------------ #
     # Internal helpers
@@ -534,6 +521,7 @@ class YOLOTrainingManager(QtCore.QObject):
     ) -> None:
         del worker
         self._training_running = False
+        self._active_run_dir = None
         self._active_jobs = [job for job in self._active_jobs if job[0] is not thread]
         self._job_bridges.pop(id(thread), None)
 
@@ -608,86 +596,8 @@ class YOLOTrainingManager(QtCore.QObject):
                 QtCore.QUrl.fromLocalFile(str(Path(save_dir).resolve()))
             )
 
-    def _show_start_notification(self) -> None:
-        self._close_start_notification()
-        dialog = QtWidgets.QMessageBox(self._window)
-        dialog.setIcon(QtWidgets.QMessageBox.Information)
-        dialog.setWindowTitle("Training Started")
-        dialog.setText(
-            "YOLO training has started in the background.\n"
-            "You can continue working; a notification will appear when training finishes."
-        )
-        dialog.setStandardButtons(QtWidgets.QMessageBox.Ok)
-        dialog.setModal(False)
-        dialog.finished.connect(lambda _=None: self._clear_start_dialog())
-        dialog.open()
-        self._start_dialog = dialog
-
-    def _close_start_notification(self) -> None:
-        dialog = self._start_dialog
-        if dialog is None:
-            return
-        self._start_dialog = None
-        try:
-            if dialog.isVisible():
-                dialog.close()
-            dialog.deleteLater()
-        except RuntimeError:
-            pass
-        except Exception:
-            logger.debug("Could not close start notification dialog.")
-
-    def _clear_start_dialog(self) -> None:
-        self._start_dialog = None
-
-    def _write_temp_config(self, data_cfg: Dict[str, Any], config_path: Path) -> str:
-        fd, temp_path = tempfile.mkstemp(
-            prefix=f"{config_path.stem}_resolved_",
-            suffix=".yaml",
-            dir=str(config_path.parent),
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                yaml.safe_dump(data_cfg, handle, sort_keys=False)
-        except Exception:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            Path(temp_path).unlink(missing_ok=True)
-            raise
-        resolved_path = Path(temp_path)
-        self._temp_configs.append(resolved_path)
-        return str(resolved_path)
-
-    def _release_temp_config(self, path_str: str) -> None:
-        if not path_str:
-            return
-        path_obj = Path(path_str)
-        should_delete = False
-        try:
-            self._temp_configs.remove(path_obj)
-            should_delete = True
-        except ValueError:
-            should_delete = False
-        if not should_delete:
-            return
-        try:
-            path_obj.unlink()
-        except FileNotFoundError:
-            return
-        except Exception:
-            logger.debug("Could not remove temporary YOLO config: %s", path_obj)
-
-    def _cleanup_temp_configs(self) -> None:
-        while self._temp_configs:
-            temp_path = self._temp_configs.pop()
-            try:
-                temp_path.unlink()
-            except FileNotFoundError:
-                continue
-            except Exception:
-                logger.debug("Could not remove temporary YOLO config: %s", temp_path)
+    def _show_start_notification(self, *, run_dir: Optional[Path] = None) -> None:
+        super()._show_start_notification(backend_label="YOLO", run_dir=run_dir)
 
     def _cleanup_temp_dataset_dirs(self) -> None:
         while self._temp_dataset_dirs:

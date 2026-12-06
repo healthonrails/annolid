@@ -310,6 +310,23 @@ class WorkflowActionsMixin:
                 dialog.dashboard.register_training_manager(yolo_manager)
             if dino_manager is not None:
                 dialog.dashboard.register_training_manager(dino_manager)
+            if hasattr(dialog.dashboard, "train_model_requested"):
+
+                def _on_train_model_requested(mode: str) -> None:
+                    if mode == "fastpose_studio" and hasattr(
+                        self, "open_fastpose_studio"
+                    ):
+                        self.open_fastpose_studio(initial_tab="train")
+                    elif mode == "dialog" and hasattr(self, "models"):
+                        self.models()
+                    elif hasattr(self, "open_training_wizard"):
+                        self.open_training_wizard()
+                    elif hasattr(self, "models"):
+                        self.models()
+
+                dialog.dashboard.train_model_requested.connect(
+                    _on_train_model_requested
+                )
             dialog.finished.connect(
                 lambda *_: setattr(self, "_training_dashboard_dialog", None)
             )

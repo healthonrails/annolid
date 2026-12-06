@@ -1,28 +1,28 @@
 from __future__ import annotations
 
-import atexit
 import json
 import os
 import platform
 import queue
+import shlex
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
-from qtpy import QtCore, QtWidgets
+from qtpy import QtCore, QtGui, QtWidgets
 
+from annolid.datasets.coco import build_coco_spec_from_dataset_path
 from annolid.datasets.labelme_collection import DEFAULT_LABEL_INDEX_DIRNAME
 from annolid.gui.qt_threads import (
-    GuiThreadBridge,
     attach_worker_to_thread,
     retire_thread,
 )
+from annolid.gui.training_manager_base import BaseTrainingManager
 from annolid.gui.workers import FlexibleWorker
 from annolid.segmentation.dino_kpseg import defaults as dino_defaults
 from annolid.segmentation.dino_kpseg.format_utils import (
@@ -36,26 +36,53 @@ class _TrainingCancelled(RuntimeError):
     pass
 
 
-class DinoKPSEGTrainingManager(QtCore.QObject):
+class DinoKPSEGTrainingManager(BaseTrainingManager):
     """Encapsulates DinoKPSEG training orchestration for the Annolid GUI."""
 
-    training_started = QtCore.Signal(object)
-    training_finished = QtCore.Signal(object)
-
     def __init__(self, window: QtWidgets.QMainWindow) -> None:
-        super().__init__(parent=window)
-        self._window = window
-        self._temp_configs: List[Path] = []
+        super().__init__(window)
         self._active_jobs: List[Tuple[QtCore.QThread, FlexibleWorker]] = []
-        self._job_bridges: Dict[int, GuiThreadBridge] = {}
-        self._training_running = False
-        self._start_dialog: Optional[QtWidgets.QMessageBox] = None
         self._process_lock = threading.Lock()
         self._active_process: Optional[subprocess.Popen] = None
-        atexit.register(self.cleanup)
 
-    def is_running(self) -> bool:
-        return self._training_running
+    def stop_training(self) -> bool:
+        """Request graceful cancellation of the active DinoKPSEG training job."""
+        stopped_any = False
+        for _thread, worker in list(self._active_jobs):
+            try:
+                worker.request_stop()
+                stopped_any = True
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug("Could not signal DinoKPSEG worker stop: %s", exc)
+
+        with self._process_lock:
+            proc = self._active_process
+        if proc is not None and proc.poll() is None:
+            stopped_any = True
+            if self._active_jobs:
+                # Let the worker thread handle wait + SIGKILL escalation cleanly
+                # without blocking the Qt UI thread.
+                try:
+                    if platform.system().lower() != "windows":
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    else:
+                        proc.terminate()
+                except OSError as exc:
+                    logger.debug("Non-blocking stop signal fallback: %s", exc)
+            else:
+                self._terminate_active_process()
+
+        if stopped_any and self._window is not None:
+            try:
+                self._window.statusBar().showMessage(
+                    self._window.tr("Stopping DinoKPSEG training...")
+                )
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                logger.debug(
+                    "Failed updating status bar while stopping DinoKPSEG training: %s",
+                    exc,
+                )
+        return stopped_any
 
     def cleanup(self) -> None:
         self._terminate_active_process()
@@ -70,8 +97,8 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
                     exc,
                 )
             retire_thread(thread, worker, bridge=bridge, wait_ms=2000)
-        self._close_start_notification()
-        self._cleanup_temp_configs()
+        self._active_run_dir = None
+        super().cleanup()
 
     def prepare_data_config(
         self,
@@ -79,29 +106,66 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
         *,
         data_format: str = "auto",
     ) -> Optional[str]:
-        """Resolve relative paths in a pose dataset YAML and persist to a temp file."""
+        """Resolve relative paths in a pose dataset YAML or folder and persist to a temp file."""
         config_path = Path(config_file).expanduser().resolve()
         if not config_path.exists():
             QtWidgets.QMessageBox.warning(
                 self._window,
                 "Invalid Dataset",
-                f"Dataset configuration file not found:\n{config_path}",
+                f"Dataset configuration path not found:\n{config_path}",
             )
             return None
 
-        try:
-            with config_path.open("r", encoding="utf-8") as stream:
-                data_cfg: Dict[str, Any] = yaml.safe_load(stream) or {}
-        except Exception as exc:
-            logger.exception("Failed to load dataset config: %s", config_path)
-            QtWidgets.QMessageBox.critical(
-                self._window,
-                "Dataset Error",
-                f"Could not read dataset configuration:\n{config_path}\n\n{exc}",
+        anchor_path = config_path
+        data_cfg: Dict[str, Any]
+        if config_path.is_dir():
+            yaml_candidate = next(
+                (
+                    config_path / name
+                    for name in ("labelme_spec.yaml", "coco_spec.yaml", "data.yaml")
+                    if (config_path / name).is_file()
+                ),
+                None,
             )
-            return None
+            if yaml_candidate is not None:
+                config_path = yaml_candidate.resolve()
+                anchor_path = config_path
+                try:
+                    with config_path.open("r", encoding="utf-8") as stream:
+                        data_cfg = yaml.safe_load(stream) or {}
+                except Exception as exc:
+                    logger.exception("Failed to load dataset config: %s", config_path)
+                    QtWidgets.QMessageBox.critical(
+                        self._window,
+                        "Dataset Error",
+                        f"Could not read dataset configuration:\n{config_path}\n\n{exc}",
+                    )
+                    return None
+            else:
+                inferred_coco = build_coco_spec_from_dataset_path(config_path)
+                if inferred_coco is None:
+                    QtWidgets.QMessageBox.warning(
+                        self._window,
+                        "Invalid Dataset",
+                        f"Folder does not contain a pose YAML spec or recognizable COCO annotations:\n{config_path}",
+                    )
+                    return None
+                data_cfg = dict(inferred_coco)
+                anchor_path = config_path / "coco_spec.yaml"
+        else:
+            try:
+                with config_path.open("r", encoding="utf-8") as stream:
+                    data_cfg = yaml.safe_load(stream) or {}
+            except Exception as exc:
+                logger.exception("Failed to load dataset config: %s", config_path)
+                QtWidgets.QMessageBox.critical(
+                    self._window,
+                    "Dataset Error",
+                    f"Could not read dataset configuration:\n{config_path}\n\n{exc}",
+                )
+                return None
 
-        base_dir = config_path.parent
+        base_dir = config_path if config_path.is_dir() else config_path.parent
 
         def is_remote(path_str: str) -> bool:
             return path_str.startswith(("http://", "https://", "rtsp://", "rtmp://"))
@@ -204,7 +268,7 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
             if flip_idx:
                 data_cfg["flip_idx"] = flip_idx
 
-        return self._write_temp_config(data_cfg, config_path)
+        return self._write_temp_config(data_cfg, anchor_path)
 
     def _infer_flip_idx(self, data_cfg: Dict[str, Any]) -> Optional[List[int]]:
         kpt_shape = data_cfg.get("kpt_shape")
@@ -346,6 +410,26 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
         auto_report_paper: bool = True,
         freeze_bn: Optional[bool] = None,
     ) -> bool:
+        if not data_config_path:
+            QtWidgets.QMessageBox.warning(
+                self._window,
+                "Invalid Dataset",
+                "Please select a pose dataset YAML or COCO folder before starting training.",
+            )
+            return False
+
+        raw_cfg_path = Path(data_config_path).expanduser().resolve()
+        if raw_cfg_path not in self._temp_configs:
+            prepared_cfg = self.prepare_data_config(
+                str(raw_cfg_path),
+                data_format=str(data_format or "auto"),
+            )
+            if not prepared_cfg:
+                return False
+            data_config_path = prepared_cfg
+        else:
+            data_config_path = str(raw_cfg_path)
+
         if self._training_running:
             QtWidgets.QMessageBox.warning(
                 self._window,
@@ -391,13 +475,6 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
             out_dir=out_dir,
             model_name=model_name,
             data_config_path=data_config_path,
-        )
-        self.training_started.emit(
-            {
-                "task": "dino_kpseg",
-                "model": str(model_name),
-                "run_dir": str(output_dir),
-            }
         )
 
         def _tail_text(path: Path, *, max_lines: int = 80) -> str:
@@ -575,9 +652,10 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
             env.setdefault("TOKENIZERS_PARALLELISM", "false")
             env.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
+            cmd_line = shlex.join(str(tok) for tok in cmd)
             try:
                 (output_dir / "command.txt").write_text(
-                    " ".join(cmd) + "\n", encoding="utf-8"
+                    cmd_line + "\n", encoding="utf-8"
                 )
             except OSError as exc:
                 logger.debug(
@@ -588,7 +666,7 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
 
             with log_path.open("w", encoding="utf-8") as fh:
                 fh.write("Command:\n")
-                fh.write(" ".join(cmd) + "\n\n")
+                fh.write(cmd_line + "\n\n")
                 fh.flush()
 
                 creationflags = 0
@@ -729,10 +807,20 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
             }
 
         self._training_running = True
+        self._active_run_dir = output_dir
         self._window.statusBar().showMessage(
             self._window.tr("DinoKPSEG training started in the background...")
         )
-        self._show_start_notification()
+        self._show_start_notification(run_dir=output_dir)
+        self.training_started.emit(
+            {
+                "task": "dino_kpseg",
+                "model": str(model_name),
+                "run_dir": str(output_dir),
+                "total_steps": int(epochs),
+                "step_unit": "epoch",
+            }
+        )
 
         worker = FlexibleWorker(train_task)
         thread, bridge = attach_worker_to_thread(worker, owner=self)
@@ -1066,14 +1154,6 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
         finally:
             self._clear_active_process(proc)
 
-    def _stop_thread(self, thread: QtCore.QThread, label: str) -> None:
-        if thread is None:
-            return
-        if not retire_thread(thread, wait_ms=2000):
-            logger.warning(
-                "%s still draining in background; anchored until finished.", label
-            )
-
     def _handle_finished(
         self,
         outcome: Any,
@@ -1083,6 +1163,7 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
     ) -> None:
         del worker
         self._training_running = False
+        self._active_run_dir = None
         self._active_jobs = [job for job in self._active_jobs if job[0] is not thread]
         self._job_bridges.pop(id(thread), None)
 
@@ -1159,14 +1240,62 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
                     if post_report.get("error"):
                         details += f"\nReason: {post_report.get('error')}"
 
-        QtWidgets.QMessageBox.information(
-            self._window,
-            "Training Completed",
-            "DinoKPSEG training completed successfully!" + details,
-        )
+        best_path_obj: Optional[Path] = None
+        out_dir_str: Optional[str] = None
+        if isinstance(outcome, dict):
+            best = outcome.get("best")
+            out_dir = outcome.get("output_dir")
+            out_dir_str = str(out_dir) if out_dir else None
+            if best:
+                candidate = Path(str(best)).expanduser()
+                if candidate.is_file():
+                    best_path_obj = candidate.resolve()
+
         self._window.statusBar().showMessage(
             self._window.tr("DinoKPSEG training completed.")
         )
+
+        if best_path_obj is None and not out_dir_str:
+            QtWidgets.QMessageBox.information(
+                self._window,
+                "Training Completed",
+                "DinoKPSEG training completed successfully!" + details,
+            )
+            return
+
+        box = QtWidgets.QMessageBox(self._window)
+        box.setIcon(QtWidgets.QMessageBox.Information)
+        box.setWindowTitle("Training Completed")
+        box.setText("DinoKPSEG training completed successfully!")
+        box.setInformativeText(details.lstrip("\n"))
+
+        infer_btn = (
+            box.addButton("Run Inference...", QtWidgets.QMessageBox.ActionRole)
+            if best_path_obj is not None
+            and hasattr(self._window, "open_inference_wizard")
+            else None
+        )
+        folder_btn = (
+            box.addButton("Open Run Folder", QtWidgets.QMessageBox.ActionRole)
+            if out_dir_str
+            else None
+        )
+        box.addButton(QtWidgets.QMessageBox.Ok)
+        box.exec_()
+
+        clicked = box.clickedButton()
+        if infer_btn is not None and clicked == infer_btn and best_path_obj is not None:
+            try:
+                self._window.open_inference_wizard(model_path=str(best_path_obj))
+            except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                logger.debug(
+                    "Could not launch InferenceWizard for DinoKPSEG checkpoint: %s",
+                    exc,
+                )
+        elif folder_btn is not None and clicked == folder_btn and out_dir_str:
+            QtGui.QDesktopServices.openUrl(
+                QtCore.QUrl.fromLocalFile(str(Path(out_dir_str).resolve()))
+            )
 
     @staticmethod
     def _parse_pck_thresholds(text: str) -> Tuple[float, ...]:
@@ -1279,84 +1408,5 @@ class DinoKPSEGTrainingManager(QtCore.QObject):
             out["warnings"].append(f"paper_report: {type(exc).__name__}: {exc}")
         return out
 
-    def _show_start_notification(self) -> None:
-        self._close_start_notification()
-        dialog = QtWidgets.QMessageBox(self._window)
-        dialog.setIcon(QtWidgets.QMessageBox.Information)
-        dialog.setWindowTitle("Training Started")
-        dialog.setText(
-            "DinoKPSEG training has started in the background.\n"
-            "You can continue working; a notification will appear when training finishes."
-        )
-        dialog.setStandardButtons(QtWidgets.QMessageBox.Ok)
-        dialog.setModal(False)
-        dialog.finished.connect(lambda _=None: self._clear_start_dialog())
-        dialog.open()
-        self._start_dialog = dialog
-
-    def _close_start_notification(self) -> None:
-        dialog = self._start_dialog
-        if dialog is None:
-            return
-        # Clear immediately to avoid races with the dialog's finished() handler.
-        self._start_dialog = None
-        try:
-            if dialog.isVisible():
-                dialog.close()
-            dialog.deleteLater()
-        except (RuntimeError, AttributeError):
-            pass
-
-    def _clear_start_dialog(self) -> None:
-        self._start_dialog = None
-
-    def _write_temp_config(self, data_cfg: Dict[str, Any], config_path: Path) -> str:
-        fd, temp_path = tempfile.mkstemp(
-            prefix=f"{config_path.stem}_resolved_",
-            suffix=".yaml",
-            dir=str(config_path.parent),
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                yaml.safe_dump(data_cfg, handle, sort_keys=False)
-        except Exception:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            Path(temp_path).unlink(missing_ok=True)
-            raise
-        resolved_path = Path(temp_path)
-        self._temp_configs.append(resolved_path)
-        return str(resolved_path)
-
-    def _release_temp_config(self, path_str: str) -> None:
-        if not path_str:
-            return
-        path_obj = Path(path_str)
-        should_delete = False
-        try:
-            self._temp_configs.remove(path_obj)
-            should_delete = True
-        except ValueError:
-            # Never delete user-provided configs here. Only manager-created
-            # temp configs tracked in _temp_configs should be removed.
-            should_delete = False
-        if not should_delete:
-            return
-        try:
-            path_obj.unlink()
-        except FileNotFoundError:
-            return
-        except Exception:
-            logger.debug("Could not remove temporary config: %s", path_obj)
-
-    def _cleanup_temp_configs(self) -> None:
-        while self._temp_configs:
-            temp_path = self._temp_configs.pop()
-            try:
-                temp_path.unlink()
-            except FileNotFoundError:
-                continue
-            except Exception:
-                logger.debug("Could not remove temporary config: %s", temp_path)
+    def _show_start_notification(self, *, run_dir: Optional[Path] = None) -> None:
+        super()._show_start_notification(backend_label="DinoKPSEG", run_dir=run_dir)

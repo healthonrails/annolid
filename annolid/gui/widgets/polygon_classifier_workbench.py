@@ -337,6 +337,27 @@ class PolygonClassifierWorkbench(QtWidgets.QDialog):
 
         self._refresh_validation()
 
+    def select_tab(self, tab_key: str) -> None:
+        """Select a workbench tab by name ('points', 'dataset', 'train', 'inference')."""
+        tab_map = {
+            "points": 0,
+            "dataset": 1,
+            "train": 2,
+            "inference": 3,
+            "infer": 3,
+        }
+        idx = tab_map.get(str(tab_key or "").strip().lower())
+        if idx is not None and 0 <= idx < self.tabs.count():
+            self.tabs.setCurrentIndex(idx)
+
+    def set_inference_checkpoint(self, path: str | Path) -> None:
+        """Pre-populate the Inference tab checkpoint path and refresh validation."""
+        raw = str(path or "").strip()
+        if raw and hasattr(self, "checkpoint"):
+            self.checkpoint.setPath(raw)
+            self._last_checkpoint = raw
+            self._refresh_validation()
+
     def _build_points_tab(self, default_source_dir: str | None) -> None:
         tab, layout = _page_container()
         layout.addWidget(

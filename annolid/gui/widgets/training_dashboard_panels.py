@@ -72,6 +72,25 @@ class TrainingDashboardPanelsMixin:
         badge_font.setBold(True)
         self.live_summary_badge.setFont(badge_font)
 
+        self.train_new_btn = QtWidgets.QPushButton(self.tr("Train Model…"), self)
+        self.train_new_btn.setToolTip(
+            self.tr("Launch the Training Wizard or Train Models dialog")
+        )
+        train_menu = QtWidgets.QMenu(self.train_new_btn)
+        train_menu.addAction(
+            self.tr("Training Wizard (Guided)…"),
+            lambda: self.train_model_requested.emit("wizard"),
+        )
+        train_menu.addAction(
+            self.tr("Train Models (Advanced Dialog)…"),
+            lambda: self.train_model_requested.emit("dialog"),
+        )
+        train_menu.addAction(
+            self.tr("FastPose Studio…"),
+            lambda: self.train_model_requested.emit("fastpose_studio"),
+        )
+        self.train_new_btn.setMenu(train_menu)
+
         self.export_menu_btn = QtWidgets.QPushButton(self.tr("Export / Trackers"), self)
         export_menu = QtWidgets.QMenu(self.export_menu_btn)
         export_menu.addAction(
@@ -96,6 +115,7 @@ class TrainingDashboardPanelsMixin:
 
         badge_row.addStretch(1)
         badge_row.addWidget(self.live_summary_badge)
+        badge_row.addWidget(self.train_new_btn)
         badge_row.addWidget(self.export_menu_btn)
         right_header.addLayout(badge_row)
 
@@ -112,7 +132,7 @@ class TrainingDashboardPanelsMixin:
         self.runs_root_edit = QtWidgets.QLineEdit(self)
         self.runs_root_edit.setPlaceholderText(
             self.tr(
-                "Runs root (shared across YOLO, DINO KPSEG, Mask R-CNN, Keypoint R-CNN)"
+                "Runs root (shared across YOLO, FastPose, DINO KPSEG, R-CNN, and behavior classifiers)"
             )
         )
         self.runs_root_browse = QtWidgets.QPushButton(self.tr("Browse…"))
@@ -855,6 +875,7 @@ class TrainingDashboardPanelsMixin:
             self.open_log_btn.setEnabled(False)
             self.open_run_btn.setEnabled(False)
             self.open_run_tb_btn.setEnabled(False)
+            self.stop_training_btn.setText(self.tr("Stop Training"))
             self.stop_training_btn.setEnabled(False)
             self.run_inference_btn.setEnabled(False)
             self.progress_bar.setEnabled(False)
@@ -901,14 +922,25 @@ class TrainingDashboardPanelsMixin:
         )
 
         has_running_proc = state.process is not None and state.process.poll() is None
-        has_running_mgr = any(
-            callable(getattr(m, "stop_training", None))
-            and (not callable(getattr(m, "is_running", None)) or m.is_running())
+        running_managers = [
+            m
             for m in self._training_managers
+            if callable(getattr(m, "stop_training", None))
+            and (not callable(getattr(m, "is_running", None)) or m.is_running())
+        ]
+        matcher = getattr(self, "_manager_matches_run", None)
+        if callable(matcher) and any(matcher(m, state) for m in running_managers):
+            has_running_mgr = True
+        else:
+            has_running_mgr = bool(running_managers)
+        can_stop = state.status == "running" and (has_running_proc or has_running_mgr)
+        is_stopping = state.status == "running" and key in getattr(
+            self, "_stopping_keys", set()
         )
-        self.stop_training_btn.setEnabled(
-            state.status == "running" and (has_running_proc or has_running_mgr)
+        self.stop_training_btn.setText(
+            self.tr("Stopping…") if is_stopping else self.tr("Stop Training")
         )
+        self.stop_training_btn.setEnabled(can_stop and not is_stopping)
         self.run_inference_btn.setEnabled(self._find_run_checkpoint(state) is not None)
 
         # KPI cards

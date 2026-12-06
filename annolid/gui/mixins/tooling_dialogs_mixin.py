@@ -817,7 +817,13 @@ class ToolingDialogsMixin:
         except Exception as exc:
             logger.debug("Could not open Pose Estimation Workbench: %s", exc)
 
-    def open_fastpose_studio(self, *, initial_tab: str = "train") -> None:
+    def open_fastpose_studio(
+        self,
+        *,
+        initial_tab: str = "train",
+        initial_data_source: str | None = None,
+        initial_weights: str | None = None,
+    ) -> None:
         """Open the non-modal FastPose Studio (Train, Infer, Export/Process, Benchmark & Reports)."""
         try:
             from annolid.gui.widgets.fastpose_studio_dialog import FastPoseStudioDialog
@@ -848,6 +854,11 @@ class ToolingDialogsMixin:
                 dialog.studio.apply_owner_context()
                 dialog.studio.refresh_discovered_models()
                 dialog.studio.select_tab(initial_tab)
+
+            if initial_data_source and hasattr(dialog.studio, "set_train_source"):
+                dialog.studio.set_train_source(str(initial_data_source))
+            if initial_weights and hasattr(dialog.studio, "set_infer_weights"):
+                dialog.studio.set_infer_weights(str(initial_weights))
 
             dialog.show()
             dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)

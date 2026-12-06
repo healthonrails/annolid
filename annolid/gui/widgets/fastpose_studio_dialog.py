@@ -1004,6 +1004,16 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         if key in self._TAB_KEYS:
             self.tabs.setCurrentIndex(self._TAB_KEYS.index(key))
 
+    def set_train_source(self, path: str) -> None:
+        cleaned = str(path or "").strip()
+        if cleaned:
+            self.train_src_edit.setText(cleaned)
+
+    def set_infer_weights(self, path: str) -> None:
+        cleaned = str(path or "").strip()
+        if cleaned:
+            self.infer_weights_edit.setText(cleaned)
+
     def apply_owner_context(self) -> None:
         owner = self._owner_window
         if owner is None:
@@ -1657,7 +1667,13 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         if not out:
             from annolid.utils.runs import allocate_run_dir, shared_runs_root
 
-            out = str(allocate_run_dir(shared_runs_root(), prefix="fastpose_bench"))
+            out = str(
+                allocate_run_dir(
+                    task="fast_pose",
+                    model="benchmark",
+                    runs_root=shared_runs_root(),
+                )
+            )
             self.bench_out_edit.setText(out)
         req = FastPoseStudioBenchmarkRequest(
             output_dir=out,
@@ -1706,7 +1722,13 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         if not out:
             from annolid.utils.runs import allocate_run_dir, shared_runs_root
 
-            out = str(allocate_run_dir(shared_runs_root(), prefix="fastpose_report"))
+            out = str(
+                allocate_run_dir(
+                    task="fast_pose",
+                    model="report",
+                    runs_root=shared_runs_root(),
+                )
+            )
             self.rep_out_dir_edit.setText(out)
         req = FastPoseStudioReportRequest(
             output_dir=out,

@@ -93,6 +93,8 @@ class TrainingDashboardWidget(
 ):
     """Unified training monitoring, native curves, artifacts, and TensorBoard dashboard."""
 
+    train_model_requested = QtCore.Signal(str)  # "wizard" | "dialog"
+
     _COL_COMPARE = 0
     _COL_TASK = 1
     _COL_MODEL = 2
@@ -114,6 +116,7 @@ class TrainingDashboardWidget(
         self._tb_url = "http://127.0.0.1:6006/"
         self._runs: Dict[str, TrainingRunState] = {}
         self._compared_keys: set[str] = set()
+        self._stopping_keys: set[str] = set()
         self._training_managers: List[QtCore.QObject] = []
         self._selected_run_key: Optional[str] = None
         self._metadata_loaded_key: Optional[str] = None
@@ -216,6 +219,7 @@ class TrainingDashboardWidget(
             process=process,
             is_live=True,
         )
+        self._stopping_keys.discard(key)
         self._runs[key] = state
         self._sync_state_from_disk(state, include_tb_scalars=True)
         self._refresh_active_table()
@@ -271,6 +275,7 @@ class TrainingDashboardWidget(
                 include_tb_scalars=True,
             )
             state = self._state_from_discovered(disc)
+            self._stopping_keys.discard(key)
             self._runs[key] = state
         else:
             self._sync_state_from_disk(state, include_tb_scalars=True)
@@ -654,6 +659,7 @@ class TrainingDashboardWidget(
             step_unit=str(payload.get("step_unit") or "epoch"),
             is_live=True,
         )
+        self._stopping_keys.discard(key)
         self._runs[key] = state
         self._refresh_active_table()
         self._select_run(key)
@@ -669,6 +675,7 @@ class TrainingDashboardWidget(
             return
         resolved = canonicalize_run_dir(Path(str(run_dir)))
         key = str(resolved)
+        self._stopping_keys.discard(key)
         state = self._runs.get(key)
         if state is None:
             return
@@ -702,41 +709,94 @@ class TrainingDashboardWidget(
             candidate = state.run_dir / "weights" / filename
             if candidate.is_file():
                 return candidate
-        for filename in ("model_final.pth", "best_model.pth"):
+        for filename in (
+            "best.pt",
+            "last.pt",
+            "best.onnx",
+            "model_final.pth",
+            "best_model.pth",
+            "best_model.pt",
+            "polygon_tcn_classifier_best.pt",
+            "polygon_frame_classifier_best.pt",
+        ):
             candidate = state.run_dir / filename
             if candidate.is_file():
                 return candidate
+        if state.run_dir.is_dir():
+            for pattern in (
+                "*/polygon_tcn_classifier_best.pt",
+                "*/polygon_frame_classifier_best.pt",
+            ):
+                matches = sorted(state.run_dir.glob(pattern))
+                if matches:
+                    return matches[-1]
         return None
 
     # ------------------------------------------------------------------ #
     # Run Actions, Metadata Persistence & Export Completion Slots
     # ------------------------------------------------------------------ #
 
+    def _manager_matches_run(
+        self, manager: QtCore.QObject, state: Optional[TrainingRunState]
+    ) -> bool:
+        if state is None:
+            return False
+        active_dir_fn = getattr(manager, "active_run_dir", None)
+        if callable(active_dir_fn):
+            active_dir = active_dir_fn()
+            if active_dir is not None:
+                try:
+                    return canonicalize_run_dir(
+                        Path(active_dir)
+                    ) == canonicalize_run_dir(state.run_dir)
+                except OSError:
+                    return str(active_dir) == str(state.run_dir)
+        cls_name = type(manager).__name__.lower()
+        task = str(state.task or "").strip().lower()
+        if "yolo" in cls_name and task == "yolo":
+            return True
+        if "dino" in cls_name and task in {"dino", "dino_kpseg"}:
+            return True
+        return False
+
     def _stop_selected_training(self) -> None:
         stopped_any = False
         key = self._selected_run_key
         state = self._runs.get(key) if key else None
-        if (
-            state is not None
-            and state.process is not None
-            and state.process.poll() is None
-        ):
+        if state is None or state.status != "running":
+            return
+        if state.process is not None and state.process.poll() is None:
             _terminate_process(state.process, grace_s=1.5)
             state.status = "failed"
             state.updated_at = time.time()
             stopped_any = True
 
-        for manager in list(self._training_managers):
-            is_running = getattr(manager, "is_running", None)
-            stop_fn = getattr(manager, "stop_training", None)
-            if callable(stop_fn) and (not callable(is_running) or is_running()):
+        if not stopped_any:
+            running_managers = [
+                manager
+                for manager in list(self._training_managers)
+                if callable(getattr(manager, "stop_training", None))
+                and (
+                    not callable(getattr(manager, "is_running", None))
+                    or manager.is_running()
+                )
+            ]
+            targeted = [
+                manager
+                for manager in running_managers
+                if self._manager_matches_run(manager, state)
+            ]
+            candidates = targeted if targeted else running_managers
+            for manager in candidates:
                 try:
-                    if stop_fn():
+                    if manager.stop_training():
                         stopped_any = True
                 except Exception as exc:
                     logger.debug("Training manager stop_training failed: %s", exc)
 
         if stopped_any:
+            if state.status == "running":
+                self._stopping_keys.add(key)
             self.stop_training_btn.setEnabled(False)
             self._refresh_active_table()
 
@@ -744,11 +804,68 @@ class TrainingDashboardWidget(
         key = self._selected_run_key
         if not key or key not in self._runs:
             return
-        ckpt = self._find_run_checkpoint(self._runs[key])
+        state = self._runs[key]
+        ckpt = self._find_run_checkpoint(state)
         if ckpt is None:
             return
         win = self.window()
         parent_win = win.parent() if win is not None else None
+        task_key = str(state.task or "").strip().lower()
+        if task_key == "fast_pose":
+            for target in (parent_win, win):
+                if target is not None and hasattr(target, "open_fastpose_studio"):
+                    try:
+                        target.open_fastpose_studio(
+                            initial_tab="infer", initial_weights=str(ckpt)
+                        )
+                        return
+                    except Exception as exc:
+                        logger.debug(
+                            "Host open_fastpose_studio failed; falling back to inference wizard: %s",
+                            exc,
+                        )
+        elif task_key == "polygon_classifier":
+            for target in (parent_win, win):
+                if target is not None and hasattr(
+                    target, "open_polygon_classifier_workbench"
+                ):
+                    try:
+                        target.open_polygon_classifier_workbench(
+                            initial_tab="inference", initial_checkpoint=str(ckpt)
+                        )
+                        return
+                    except Exception as exc:
+                        logger.debug(
+                            "Host open_polygon_classifier_workbench failed: %s",
+                            exc,
+                        )
+            from annolid.gui.widgets.polygon_classifier_workbench import (
+                PolygonClassifierWorkbench,
+            )
+
+            wb = PolygonClassifierWorkbench(parent=self)
+            wb.set_inference_checkpoint(str(ckpt))
+            wb.select_tab("inference")
+            wb.exec_()
+            return
+        elif task_key in {"tcn_behavior", "behavior_classifier"}:
+            if task_key == "tcn_behavior":
+                example_cmd = (
+                    f"annolid-run predict tcn_behavior --config <config.yaml> "
+                    f'--checkpoint-path "{ckpt}" --output-csv predictions.csv'
+                )
+            else:
+                example_cmd = (
+                    f"annolid-run predict behavior_classifier --video-folder <videos_dir> "
+                    f'--checkpoint-path "{ckpt}"'
+                )
+            QtWidgets.QMessageBox.information(
+                self,
+                self.tr("Behavior Model Inference"),
+                self.tr("Checkpoint saved at:\n%s\n\nRun inference via CLI:\n%s")
+                % (ckpt, example_cmd),
+            )
+            return
         for target in (parent_win, win):
             if target is not None and hasattr(target, "open_inference_wizard"):
                 try:
