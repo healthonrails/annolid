@@ -10,6 +10,7 @@ import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import Signal
 
+from annolid.gui.qt_compat import is_signal_connected
 from annolid.gui.qt_threads import configure_worker_thread_stack
 from qtpy.QtWidgets import (
     QCheckBox,
@@ -372,6 +373,7 @@ class TtsControlsWidget(QWidget):
         self._preview_worker: Optional[_VoicePreviewWorker] = None
         self._previewing = False
         self._syncing_ui = False
+        self._fallback_studio_dialog: Optional[QtWidgets.QDialog] = None
 
         self._pocket_prompt_path = str(
             self._settings.get("pocket_prompt_path", "")
@@ -992,13 +994,38 @@ class TtsControlsWidget(QWidget):
             self._refresh_status_badge(override_text=status)
 
     def _on_open_studio_clicked(self) -> None:
+        has_handler = is_signal_connected(
+            self,
+            self.openVoiceStudioRequested,
+            "openVoiceStudioRequested()",
+        )
         self.openVoiceStudioRequested.emit()
         # If no parent connected a handler, open the studio dialog directly.
-        if self.receivers(self.openVoiceStudioRequested) <= 0:
+        if not has_handler:
             from annolid.gui.widgets.voice_studio_dialog import VoiceStudioDialog
 
-            dlg = VoiceStudioDialog(parent=self.window())
+            dlg = self._fallback_studio_dialog
+            if dlg is None:
+                dlg = VoiceStudioDialog(parent=self.window())
+
+                def _sync_from_fallback(_settings=None) -> None:
+                    self.reload_from_disk()
+
+                dlg.studio.tts_controls.settingsChanged.connect(_sync_from_fallback)
+                dlg.studio.tts_controls.profilesChanged.connect(_sync_from_fallback)
+                dlg.finished.connect(
+                    lambda *_: setattr(self, "_fallback_studio_dialog", None)
+                )
+                dlg.destroyed.connect(
+                    lambda *_: setattr(self, "_fallback_studio_dialog", None)
+                )
+                self._fallback_studio_dialog = dlg
+            else:
+                dlg.studio.refresh()
+                dlg.studio.select_tab("voice")
             dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
 
     # -------------------- Internal
 

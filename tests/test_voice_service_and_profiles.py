@@ -422,3 +422,76 @@ def test_tts_controls_and_voice_studio_dialog_headless(
         assert dlg.studio.narrate_profile_combo.findData("Pocket Demo") >= 0
     finally:
         dlg.close()
+
+
+def test_tts_controls_open_studio_button_handles_connected_and_fallback_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ["ANNOLID_DISABLE_AUDIO"] = "1"
+    _isolate_tts_store(tmp_path, monkeypatch)
+
+    from qtpy import QtWidgets
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    assert app is not None
+
+    import annolid.gui.widgets.voice_studio_dialog as vsd
+    from annolid.gui.widgets.tts_controls import TtsControlsWidget
+
+    created_dialogs: list[object] = []
+
+    class _FakeStudioDialog(QtWidgets.QDialog):
+        def __init__(self, *, initial_tab: str = "voice", parent=None) -> None:
+            super().__init__(parent)
+            self.initial_tab = initial_tab
+            self.shown = 0
+            self.refreshed = 0
+            self.selected_tabs: list[str] = []
+            self.studio = type(
+                "_FakeStudio",
+                (),
+                {
+                    "tts_controls": TtsControlsWidget(
+                        self, show_profiles=False, show_studio_button=False
+                    ),
+                    "refresh": lambda _self: setattr(
+                        self, "refreshed", self.refreshed + 1
+                    ),
+                    "select_tab": lambda _self, tab: self.selected_tabs.append(tab),
+                },
+            )()
+            created_dialogs.append(self)
+
+        def show(self) -> None:
+            self.shown += 1
+
+    monkeypatch.setattr(vsd, "VoiceStudioDialog", _FakeStudioDialog)
+
+    # 1. Connected parent handler: must NOT raise PySide6 QObject.receivers TypeError
+    #    and must NOT open a duplicate fallback dialog.
+    widget_connected = TtsControlsWidget(show_studio_button=True)
+    handled: list[str] = []
+    widget_connected.openVoiceStudioRequested.connect(lambda: handled.append("opened"))
+    try:
+        widget_connected.btn_open_studio.click()
+        assert handled == ["opened"]
+        assert created_dialogs == []
+    finally:
+        widget_connected.close()
+
+    # 2. Unconnected standalone widget: opens fallback dialog and reuses it on repeat click.
+    widget_standalone = TtsControlsWidget(show_studio_button=True)
+    try:
+        widget_standalone.btn_open_studio.click()
+        assert len(created_dialogs) == 1
+        assert created_dialogs[0].shown == 1
+        widget_standalone.btn_open_studio.click()
+        assert len(created_dialogs) == 1
+        assert created_dialogs[0].shown == 2
+        assert created_dialogs[0].refreshed == 1
+        assert created_dialogs[0].selected_tabs == ["voice"]
+    finally:
+        for dlg in created_dialogs:
+            dlg.close()
+        widget_standalone.close()

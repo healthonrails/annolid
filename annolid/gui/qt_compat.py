@@ -91,6 +91,53 @@ def normalize_orientation(value: Any) -> Any:
     return value
 
 
+def is_signal_connected(
+    obj: QtCore.QObject,
+    signal_instance: Any,
+    signature: str = "",
+) -> bool:
+    """Return True if ``signal_instance`` on ``obj`` has at least one connected slot.
+
+    Works across PySide6/PySide2 (where ``QObject.receivers`` only accepts a
+    ``SIGNAL(...)`` string) and PyQt5/PyQt6 (where ``QObject.receivers`` accepts
+    a bound signal).
+    """
+    from_signal = getattr(QtCore.QMetaMethod, "fromSignal", None)
+    if callable(from_signal) and signal_instance is not None:
+        try:
+            meta_method = from_signal(signal_instance)
+            if meta_method is not None and meta_method.isValid():
+                return bool(obj.isSignalConnected(meta_method))
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            pass
+
+    sig = str(signature or "").strip()
+    if sig:
+        try:
+            meta = obj.metaObject()
+            if meta is not None:
+                idx = meta.indexOfSignal(sig)
+                if idx >= 0:
+                    return bool(obj.isSignalConnected(meta.method(idx)))
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            pass
+
+        signal_macro = getattr(QtCore, "SIGNAL", None)
+        if callable(signal_macro):
+            try:
+                return int(obj.receivers(signal_macro(sig))) > 0
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                pass
+
+    if signal_instance is not None:
+        try:
+            return int(obj.receivers(signal_instance)) > 0
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            pass
+
+    return False
+
+
 def configure_compact_combo(
     combo: QtWidgets.QComboBox,
     *,

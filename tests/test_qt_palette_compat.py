@@ -5,6 +5,7 @@ import os
 from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.gui.qt_compat import (
+    is_signal_connected,
     normalize_orientation,
     painter_render_hint,
     palette_color_group,
@@ -59,3 +60,37 @@ def test_normalize_orientation_handles_qt_enums_and_raw_ints() -> None:
         assert normalize_orientation(int(QtCore.Qt.Vertical)) == QtCore.Qt.Vertical
     except Exception:
         pass
+
+
+def test_is_signal_connected_tracks_lambda_and_slot_across_bindings() -> None:
+    _ensure_qapp()
+
+    class _Emitter(QtCore.QObject):
+        pinged = QtCore.Signal()
+
+    class _Receiver(QtCore.QObject):
+        @QtCore.Slot()
+        def on_ping(self) -> None:
+            pass
+
+    emitter = _Emitter()
+    receiver = _Receiver()
+
+    assert is_signal_connected(emitter, emitter.pinged, "pinged()") is False
+
+    cb = lambda: None  # noqa: E731
+    emitter.pinged.connect(cb)
+    assert is_signal_connected(emitter, emitter.pinged, "pinged()") is True
+    emitter.pinged.disconnect(cb)
+    assert is_signal_connected(emitter, emitter.pinged, "pinged()") is False
+
+    emitter.pinged.connect(receiver.on_ping)
+    assert is_signal_connected(emitter, emitter.pinged, "pinged()") is True
+    emitter.pinged.disconnect(receiver.on_ping)
+    assert is_signal_connected(emitter, emitter.pinged, "pinged()") is False
+
+    # Fallback path when QMetaMethod.fromSignal is unavailable (e.g. PyQt)
+    assert is_signal_connected(emitter, None, "pinged()") is False
+    emitter.pinged.connect(cb)
+    assert is_signal_connected(emitter, None, "pinged()") is True
+    emitter.pinged.disconnect(cb)
