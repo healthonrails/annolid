@@ -26,6 +26,39 @@ from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
 # ---------------------------------------------------------------------------
 
 
+def _has_diffeomorphic_warp(method_id: str) -> bool:
+    """Return True iff the method predicts a spatial deformation warp field."""
+    mid = str(method_id or "").strip().lower()
+    if mid in {
+        "unsupervised_pca",
+        "seeded_1frame",
+        "ants_rigid_only",
+        "morphnet_direct_only",
+    }:
+        return False
+    if mid.startswith("sup_unet_"):
+        return False
+    return True
+
+
+def _normalize_capacity_label(text: str) -> str:
+    """Replace approximate baseline capacity shorthands with exact parameter counts."""
+    return (
+        str(text)
+        .replace("~200K", "262K")
+        .replace("200K", "262K")
+        .replace("~1.2M", "1.49M")
+        .replace("1.2M", "1.49M")
+    )
+
+
+def _format_folding_cell(row: Mapping[str, Any], *, latex: bool = False) -> str:
+    if not _has_diffeomorphic_warp(str(row.get("method_id", ""))):
+        return "---" if latex else "—"
+    pct = 100.0 * float(row.get("mean_folded_ratio", 0.0))
+    return f"{pct:.3f}\\%" if latex else f"{pct:.3f}%"
+
+
 def format_benchmark_markdown_tables(report: Mapping[str, Any]) -> str:
     """Format multi-experiment paper benchmark results into Markdown tables."""
     lines: List[str] = [
@@ -46,7 +79,7 @@ def format_benchmark_markdown_tables(report: Mapping[str, Any]) -> str:
         p50_s = f"{p50:.3f}L" if p50 is not None else "—"
         params_s = f"{int(m['num_parameters']):,}" if m["num_parameters"] > 0 else "0"
         lines.append(
-            f"| {m['display_name']} | `{m['family']}` | {m['num_labeled_instances']} | "
+            f"| {_normalize_capacity_label(m['display_name'])} | `{m['family']}` | {m['num_labeled_instances']} | "
             f"**{m['sem5_miou']:.3f}** [{ci[0]:.3f}, {ci[1]:.3f}] | {m['coarse3_miou']:.3f} | "
             f"{m['davis_jf']:.3f} | {pp.get('head', 0):.3f} | {pp.get('snout', 0):.3f} | "
             f"{pp.get('ear', 0):.3f} | {pp.get('torso', 0):.3f} | {pp.get('tail', 0):.3f} | "
@@ -67,7 +100,7 @@ def format_benchmark_markdown_tables(report: Mapping[str, Any]) -> str:
             dci = row["delta_ci95"]
             sig = "Yes" if row["significant_005"] else "No"
             lines.append(
-                f"| `{row['reference']}` vs. {row['comparator_name']} | {row['n_paired']} | "
+                f"| `{row['reference']}` vs. {_normalize_capacity_label(row['comparator_name'])} | {row['n_paired']} | "
                 f"{row['mean_delta']:+.4f} [{dci[0]:+.4f}, {dci[1]:+.4f}] | "
                 f"{row['p_wilcoxon_holm']:.2e} | {row['p_mcnemar_polarity']:.2e} | {sig} |"
             )
@@ -84,7 +117,7 @@ def format_benchmark_markdown_tables(report: Mapping[str, Any]) -> str:
         )
         for row in report["label_efficiency"]:
             lines.append(
-                f"| {row['display_name']} | {row['num_labeled_instances']} | "
+                f"| {_normalize_capacity_label(row['display_name'])} | {row['num_labeled_instances']} | "
                 f"{row['sem5_miou']:.3f} | {row['coarse3_miou']:.3f} | {row['davis_jf']:.3f} | "
                 f"{100.0 * row['polarity_accuracy']:.1f}% | {row['train_seconds']:.1f} |"
             )
@@ -95,17 +128,18 @@ def format_benchmark_markdown_tables(report: Mapping[str, Any]) -> str:
                 "",
                 "## Table 4 — Out-of-Distribution (OOD) Shift Generalization (Trained on Top-Down Daylight)",
                 "",
-                "| Method | In-Domain Sem-5 | OOD Macro Sem-5 | IR Night | Ventral Glass | Curled Grooming | Rearing Oblique | Wire-Bar Occl. | C57 Huddle |",
-                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                "| Method | In-Domain Sem-5 | OOD Macro Sem-5 | IR Night | Ventral Glass | Curled Grooming | Rearing Oblique | Wire-Bar Occl. | C57 Huddle | Social Huddle |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
         for row in report["ood_generalization"]:
             sc = row.get("per_scenario_sem5", {})
             lines.append(
-                f"| {row['display_name']} | {row['in_domain_sem5']:.3f} | **{row['ood_macro_sem5']:.3f}** | "
+                f"| {_normalize_capacity_label(row['display_name'])} | {row['in_domain_sem5']:.3f} | **{row['ood_macro_sem5']:.3f}** | "
                 f"{sc.get('ir_night_explore', 0):.3f} | {sc.get('ventral_glass_gait', 0):.3f} | "
                 f"{sc.get('curled_grooming', 0):.3f} | {sc.get('rearing_oblique', 0):.3f} | "
-                f"{sc.get('wire_bar_occluded', 0):.3f} | {sc.get('same_strain_c57_huddle', 0):.3f} |"
+                f"{sc.get('wire_bar_occluded', 0):.3f} | {sc.get('same_strain_c57_huddle', 0):.3f} | "
+                f"{sc.get('social_huddle', 0):.3f} |"
             )
 
     if report.get("ablations"):
@@ -114,15 +148,17 @@ def format_benchmark_markdown_tables(report: Mapping[str, Any]) -> str:
                 "",
                 "## Table 5 — Component Ablation Study",
                 "",
-                "| Variant | Sem-5 mIoU | Coarse-3 mIoU | DAVIS $\\mathcal{J}\\&\\mathcal{F}$ | Polarity | Folding % | ms/inst |",
-                "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+                "| Variant | Sem-5 mIoU | Coarse-3 mIoU | DAVIS $\\mathcal{J}\\&\\mathcal{F}$ | Polarity | Folding % | AUROC | ms/inst |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
         for row in report["ablations"]:
+            auc = row.get("failure_detection_auroc")
+            auc_s = f"{auc:.3f}" if auc is not None else "—"
             lines.append(
-                f"| {row['display_name']} | {row['sem5_miou']:.3f} | {row['coarse3_miou']:.3f} | "
+                f"| {_normalize_capacity_label(row['display_name'])} | {row['sem5_miou']:.3f} | {row['coarse3_miou']:.3f} | "
                 f"{row['davis_jf']:.3f} | {100.0 * row['polarity_accuracy']:.1f}% | "
-                f"{100.0 * row['mean_folded_ratio']:.3f}% | {row['ms_per_instance']:.1f} |"
+                f"{_format_folding_cell(row)} | {auc_s} | {row['ms_per_instance']:.1f} |"
             )
 
     if report.get("indomain_val_comparison"):
@@ -138,7 +174,7 @@ def format_benchmark_markdown_tables(report: Mapping[str, Any]) -> str:
         for row in report["indomain_val_comparison"]:
             pp = row.get("per_part_miou", {})
             lines.append(
-                f"| {row['display_name']} | {row['num_labeled_instances']} | "
+                f"| {_normalize_capacity_label(row['display_name'])} | {row['num_labeled_instances']} | "
                 f"**{row['sem5_miou']:.3f}** | {row['coarse3_miou']:.3f} | "
                 f"{row['davis_jf']:.3f} | {pp.get('head', 0):.3f} | {pp.get('snout', 0):.3f} | "
                 f"{pp.get('ear', 0):.3f} | {pp.get('torso', 0):.3f} | {pp.get('tail', 0):.3f} | "
@@ -169,9 +205,9 @@ def format_benchmark_markdown_tables(report: Mapping[str, Any]) -> str:
             ts_s = f"{ts:.3f}" if ts is not None else "—"
             hj_s = f"{hj:.3f}" if hj is not None else "—"
             lines.append(
-                f"| {m['display_name']} | {m.get('mean_uncertainty', 0.0):.3f} | "
+                f"| {_normalize_capacity_label(m['display_name'])} | {m.get('mean_uncertainty', 0.0):.3f} | "
                 f"**{auc_s}** | {m100:.3f} | {m90_s} | {m80_s} | "
-                f"{100.0 * m.get('mean_folded_ratio', 0.0):.3f}% | {ts_s} | {hj_s} |"
+                f"{_format_folding_cell(m)} | {ts_s} | {hj_s} |"
             )
 
     lines.append("")
@@ -183,7 +219,7 @@ def format_benchmark_latex_tables(report: Mapping[str, Any]) -> str:
 
     def _esc(s: str) -> str:
         return (
-            str(s)
+            _normalize_capacity_label(s)
             .replace("\\", "\\textbackslash{}")
             .replace("_", "\\_")
             .replace("%", "\\%")
@@ -191,58 +227,65 @@ def format_benchmark_latex_tables(report: Mapping[str, Any]) -> str:
             .replace("#", "\\#")
         )
 
-    out: List[str] = [
-        "% Auto-generated by annolid.segmentation.body_part_benchmark",
-        "\\begin{table*}[t]",
-        "\\centering",
-        "\\caption{Head-to-head comparison of 3D Mouse Atlas registration (ANTs SyN+), compact diffeomorphic \\texttt{MousePartMorphNet v3}, entropy-gated Bayesian fusion, and supervised body-part segmentation training on the independent 9-scenario Three.js benchmark.}",
-        "\\label{tab:main_bodypart_comparison}",
-        "\\resizebox{\\textwidth}{!}{%",
-        "\\begin{tabular}{lrrrrrrrrrrr}",
-        "\\toprule",
-        "Method & $N$ & Sem-5 mIoU & Coarse-3 & $\\mathcal{J}\\&\\mathcal{F}$ & Head & Snout & Ear & Torso & Tail & Polarity & ms/inst \\\\",
-        "\\midrule",
-    ]
-    for m in report.get("main_comparison", []):
-        pp = m.get("per_part_miou", {})
-        out.append(
-            f"{_esc(m['display_name'])} & {m['num_labeled_instances']} & "
-            f"{m['sem5_miou']:.3f} & {m['coarse3_miou']:.3f} & {m['davis_jf']:.3f} & "
-            f"{pp.get('head', 0):.3f} & {pp.get('snout', 0):.3f} & {pp.get('ear', 0):.3f} & "
-            f"{pp.get('torso', 0):.3f} & {pp.get('tail', 0):.3f} & "
-            f"{100.0 * m['polarity_accuracy']:.1f}\\% & {m['ms_per_instance']:.1f} \\\\"
-        )
-    out.extend(
-        [
-            "\\bottomrule",
-            "\\end{tabular}}",
-            "\\end{table*}",
-            "",
-        ]
-    )
+    def _fmt_bold(val: float, best: float, fmt: str = "{:.3f}") -> str:
+        txt = fmt.format(val)
+        return f"\\textbf{{{txt}}}" if abs(val - best) < 5e-4 else txt
 
-    if report.get("ood_generalization"):
+    main_rows = list(report.get("main_comparison", []))
+    out: List[str] = ["% Auto-generated by annolid.segmentation.body_part_benchmark"]
+
+    if main_rows:
+        best_sem5 = max(float(m["sem5_miou"]) for m in main_rows)
+        best_c3 = max(float(m["coarse3_miou"]) for m in main_rows)
+        best_jf = max(float(m["davis_jf"]) for m in main_rows)
+        best_parts = {
+            p: max(float(m.get("per_part_miou", {}).get(p, 0.0)) for m in main_rows)
+            for p in SEMANTIC_FG_PARTS
+        }
+        pose_vals = [
+            float(m["pose_p50_norm"])
+            for m in main_rows
+            if m.get("pose_p50_norm") is not None
+        ]
+        best_pose = min(pose_vals) if pose_vals else 0.0
+
         out.extend(
             [
                 "\\begin{table*}[t]",
                 "\\centering",
-                "\\caption{Out-of-distribution (OOD) generalization across 7 unseen imaging, viewpoint, posture, and occlusion shifts when supervised models are trained on top-down daylight frames.}",
-                "\\label{tab:ood_bodypart_generalization}",
+                "\\caption{Main comparison across 200 independent Three.js 3D mouse instances (9 scenarios; 52 in-domain, 148 OOD; CPU timing). Polarity accuracy is evaluated on all instances with defined ground-truth anterior--posterior axis ($n=188/200$). Best values per column are in \\textbf{bold}.}",
+                "\\label{tab:main_bodypart_comparison}",
                 "\\resizebox{\\textwidth}{!}{%",
-                "\\begin{tabular}{lrrrrrrrr}",
+                "\\begin{tabular}{lrrrrrrrrrrrrr}",
                 "\\toprule",
-                "Method & In-Domain & OOD Macro & IR Night & Ventral & Curled & Rearing & Wire-Bar & C57 Huddle \\\\",
+                "Method & $N$ & Sem-5 mIoU (95\\% CI) & Coarse-3 & $\\mathcal{J}\\&\\mathcal{F}$ & Head & Snout & Ear & Torso & Tail & Polarity & Pose p50 & Params & ms/inst \\\\",
                 "\\midrule",
             ]
         )
-        for row in report["ood_generalization"]:
-            sc = row.get("per_scenario_sem5", {})
+        for m in main_rows:
+            pp = m.get("per_part_miou", {})
+            ci = m.get("sem5_miou_ci", [0.0, 0.0])
+            sem_s = f"{_fmt_bold(float(m['sem5_miou']), best_sem5)} [{ci[0]:.3f}, {ci[1]:.3f}]"
+            p50 = m.get("pose_p50_norm")
+            p50_s = (
+                f"{_fmt_bold(float(p50), best_pose)}$L$" if p50 is not None else "---"
+            )
+            params_s = (
+                f"{int(m['num_parameters']):,}"
+                if int(m.get("num_parameters", 0)) > 0
+                else "0"
+            )
             out.append(
-                f"{_esc(row['display_name'])} & {row['in_domain_sem5']:.3f} & "
-                f"\\textbf{{{row['ood_macro_sem5']:.3f}}} & "
-                f"{sc.get('ir_night_explore', 0):.3f} & {sc.get('ventral_glass_gait', 0):.3f} & "
-                f"{sc.get('curled_grooming', 0):.3f} & {sc.get('rearing_oblique', 0):.3f} & "
-                f"{sc.get('wire_bar_occluded', 0):.3f} & {sc.get('same_strain_c57_huddle', 0):.3f} \\\\"
+                f"{_esc(m['display_name'])} & {m['num_labeled_instances']} & "
+                f"{sem_s} & {_fmt_bold(float(m['coarse3_miou']), best_c3)} & "
+                f"{_fmt_bold(float(m['davis_jf']), best_jf)} & "
+                f"{_fmt_bold(float(pp.get('head', 0)), best_parts['head'])} & "
+                f"{_fmt_bold(float(pp.get('snout', 0)), best_parts['snout'])} & "
+                f"{_fmt_bold(float(pp.get('ear', 0)), best_parts['ear'])} & "
+                f"{_fmt_bold(float(pp.get('torso', 0)), best_parts['torso'])} & "
+                f"{_fmt_bold(float(pp.get('tail', 0)), best_parts['tail'])} & "
+                f"{100.0 * float(m['polarity_accuracy']):.1f}\\% & {p50_s} & "
+                f"{params_s} & {float(m['ms_per_instance']):.1f} \\\\"
             )
         out.extend(
             [
@@ -252,6 +295,233 @@ def format_benchmark_latex_tables(report: Mapping[str, Any]) -> str:
                 "",
             ]
         )
+
+    sig_rows = list(report.get("significance_tests", []))
+    if sig_rows:
+        out.extend(
+            [
+                "\\begin{table*}[t]",
+                "\\centering",
+                "\\caption{Paired hypothesis tests ($n=200$ instances) referencing zero-shot \\texttt{MorphAtlas Hybrid Bayesian} (0.674 Sem-5 mIoU): 2,000-resample Bootstrap 95\\% CI of paired $\\Delta$ Sem-5, Holm--Bonferroni-adjusted Wilcoxon signed-rank $p$-values, and exact McNemar polarity $p$-values ($n=188$).}",
+                "\\label{tab:significance_tests}",
+                "\\resizebox{\\textwidth}{!}{%",
+                "\\begin{tabular}{llrrr}",
+                "\\toprule",
+                "Comparator vs.\\ \\texttt{MorphAtlas Hybrid Bayesian (0-shot)} & $\\Delta$ Sem-5 mIoU (95\\% CI) & $p_{\\text{Wilcoxon}}$ (Holm) & $p_{\\text{McNemar}}$ (Pol.) & Sig.\\ ($p<0.05$) \\\\",
+                "\\midrule",
+            ]
+        )
+        for row in sig_rows:
+            if row.get("comparator") == "morphnet_v3_zs":
+                continue
+            dci = row["delta_ci95"]
+            sig_s = "\\textbf{Yes}" if row["significant_005"] else "No"
+            out.append(
+                f"{_esc(row['comparator_name'])} & "
+                f"${row['mean_delta']:+.4f}$ $[{dci[0]:+.4f}, {dci[1]:+.4f}]$ & "
+                f"{row['p_wilcoxon_holm']:.2e} & {row['p_mcnemar_polarity']:.2e} & {sig_s} \\\\"
+            )
+        out.extend(
+            [
+                "\\bottomrule",
+                "\\end{tabular}}",
+                "\\end{table*}",
+                "",
+            ]
+        )
+
+    ood_rows = list(report.get("ood_generalization", []))
+    if ood_rows:
+        ood_keys = (
+            "ir_night_explore",
+            "ventral_glass_gait",
+            "curled_grooming",
+            "rearing_oblique",
+            "wire_bar_occluded",
+            "same_strain_c57_huddle",
+            "social_huddle",
+        )
+        best_in = max(float(r["in_domain_sem5"]) for r in ood_rows)
+        best_ood = max(float(r["ood_macro_sem5"]) for r in ood_rows)
+        best_sc = {
+            k: max(float(r.get("per_scenario_sem5", {}).get(k, 0.0)) for r in ood_rows)
+            for k in ood_keys
+        }
+        out.extend(
+            [
+                "\\begin{table*}[t]",
+                "\\centering",
+                "\\caption{Out-of-distribution (OOD) shift generalization across all 7 unseen shifts (148 OOD instances) when supervised models are trained on top-down daylight frames (52 in-domain instances).}",
+                "\\label{tab:ood_bodypart_generalization}",
+                "\\resizebox{\\textwidth}{!}{%",
+                "\\begin{tabular}{lrrrrrrrrr}",
+                "\\toprule",
+                "Method & In-Dom. & OOD Macro & IR Night & Ventral & Curled & Rearing & Wire-Bar & C57 Hud. & Social Hud. \\\\",
+                "\\midrule",
+            ]
+        )
+        for row in ood_rows:
+            sc = row.get("per_scenario_sem5", {})
+            sc_cells = " & ".join(
+                _fmt_bold(float(sc.get(k, 0.0)), best_sc[k]) for k in ood_keys
+            )
+            out.append(
+                f"{_esc(row['display_name'])} & "
+                f"{_fmt_bold(float(row['in_domain_sem5']), best_in)} & "
+                f"{_fmt_bold(float(row['ood_macro_sem5']), best_ood)} & {sc_cells} \\\\"
+            )
+        out.extend(
+            [
+                "\\bottomrule",
+                "\\end{tabular}}",
+                "\\end{table*}",
+                "",
+            ]
+        )
+
+    val_rows = list(report.get("indomain_val_comparison", []))
+    if val_rows:
+        best_v_sem = max(float(r["sem5_miou"]) for r in val_rows)
+        best_v_c3 = max(float(r["coarse3_miou"]) for r in val_rows)
+        best_v_jf = max(float(r["davis_jf"]) for r in val_rows)
+        best_v_parts = {
+            p: max(float(r.get("per_part_miou", {}).get(p, 0.0)) for r in val_rows)
+            for p in SEMANTIC_FG_PARTS
+        }
+        out.extend(
+            [
+                "\\begin{table*}[t]",
+                "\\centering",
+                "\\caption{Held-out same-camera in-domain validation (\\texttt{dataset\\_v3\\_bodyparts/val}, 96 instances from 4 strictly disjoint top-down clips; identical thin-appendage projection across all methods). Polarity is $100.0\\%$ ($96/96$) for all methods.}",
+                "\\label{tab:indomain_val}",
+                "\\resizebox{\\textwidth}{!}{%",
+                "\\begin{tabular}{lrrrrrrrrrr}",
+                "\\toprule",
+                "Method & $N$ & Sem-5 mIoU (95\\% CI) & Coarse-3 & $\\mathcal{J}\\&\\mathcal{F}$ & Head & Snout & Ear & Torso & Tail & Polarity \\\\",
+                "\\midrule",
+            ]
+        )
+        for row in val_rows:
+            pp = row.get("per_part_miou", {})
+            ci = row.get("sem5_miou_ci", [0.0, 0.0])
+            out.append(
+                f"{_esc(row['display_name'])} & {row['num_labeled_instances']} & "
+                f"{_fmt_bold(float(row['sem5_miou']), best_v_sem)} [{ci[0]:.3f}, {ci[1]:.3f}] & "
+                f"{_fmt_bold(float(row['coarse3_miou']), best_v_c3)} & "
+                f"{_fmt_bold(float(row['davis_jf']), best_v_jf)} & "
+                f"{_fmt_bold(float(pp.get('head', 0)), best_v_parts['head'])} & "
+                f"{_fmt_bold(float(pp.get('snout', 0)), best_v_parts['snout'])} & "
+                f"{_fmt_bold(float(pp.get('ear', 0)), best_v_parts['ear'])} & "
+                f"{_fmt_bold(float(pp.get('torso', 0)), best_v_parts['torso'])} & "
+                f"{_fmt_bold(float(pp.get('tail', 0)), best_v_parts['tail'])} & "
+                f"{100.0 * float(row['polarity_accuracy']):.1f}\\% \\\\"
+            )
+        out.extend(
+            [
+                "\\bottomrule",
+                "\\end{tabular}}",
+                "\\end{table*}",
+                "",
+            ]
+        )
+
+    abl_rows = list(report.get("ablations", []))
+    if abl_rows:
+        out.extend(
+            [
+                "\\begin{table*}[t]",
+                "\\centering",
+                "\\caption{Controlled component ablation study across \\texttt{ANTs~SyN+}, \\texttt{MorphNet-v3} (trained on identical synthetic 3D atlas samples), and hybrid posterior pooling rules. Folding \\% is marked --- for non-warping variants without a deformation field.}",
+                "\\label{tab:ablations}",
+                "\\resizebox{\\textwidth}{!}{%",
+                "\\begin{tabular}{lrrrrrrrr}",
+                "\\toprule",
+                "Variant & Sem-5 & Coarse-3 & $\\mathcal{J}\\&\\mathcal{F}$ & Snout & Ear & Folding \\% & AUROC & ms/inst \\\\",
+                "\\midrule",
+            ]
+        )
+        for row in abl_rows:
+            pp = row.get("per_part_miou", {})
+            auc = row.get("failure_detection_auroc")
+            auc_s = f"{auc:.3f}" if auc is not None else "---"
+            out.append(
+                f"{_esc(row['display_name'])} & {float(row['sem5_miou']):.3f} & "
+                f"{float(row['coarse3_miou']):.3f} & {float(row['davis_jf']):.3f} & "
+                f"{float(pp.get('snout', 0)):.3f} & {float(pp.get('ear', 0)):.3f} & "
+                f"{_format_folding_cell(row, latex=True)} & {auc_s} & "
+                f"{float(row['ms_per_instance']):.1f} \\\\"
+            )
+        out.extend(
+            [
+                "\\bottomrule",
+                "\\end{tabular}}",
+                "\\end{table*}",
+                "",
+            ]
+        )
+
+    if main_rows:
+        focus_unc = (
+            "ants_syn_plus",
+            "morphnet_v3_zs_onnx",
+            "morphnet_v3_distilled",
+            "atlas_hybrid_zs",
+            "morphnet_v3_ft_n25",
+            "morphnet_v3_ft_n200",
+            "sup_unet_small_n200",
+            "sup_unet_large_n200",
+            "sup_unet_large_aug_n200",
+        )
+        u_rows = [m for m in main_rows if m.get("method_id") in focus_unc]
+        if u_rows:
+            best_auc = max(
+                float(m["failure_detection_auroc"])
+                for m in u_rows
+                if m.get("failure_detection_auroc") is not None
+            )
+            best_m80 = max(
+                float((m.get("selective_miou_curve") or {}).get("80%", 0.0))
+                for m in u_rows
+            )
+            out.extend(
+                [
+                    "\\begin{table*}[t]",
+                    "\\centering",
+                    "\\caption{Active-QC uncertainty calibration (bottom-quartile failure-detection AUROC and selective prediction at 90\\%/80\\% auto-acceptance), diffeomorphic folding \\% (--- for direct pixel classifiers), and video temporal stability ($1 - \\mathrm{TV}$).}",
+                    "\\label{tab:uncertainty_temporal}",
+                    "\\resizebox{\\textwidth}{!}{%",
+                    "\\begin{tabular}{lrrrrrrrr}",
+                    "\\toprule",
+                    "Method & Mean Unc. & AUROC & mIoU@100\\% & mIoU@90\\% & mIoU@80\\% & Folding \\% & Temp.\\ Stab. & Head Jitter ($L$) \\\\",
+                    "\\midrule",
+                ]
+            )
+            for m in u_rows:
+                auc = m.get("failure_detection_auroc")
+                auc_s = _fmt_bold(float(auc), best_auc) if auc is not None else "---"
+                sc = m.get("selective_miou_curve") or {}
+                m100 = float(sc.get("100%", m.get("sem5_miou", 0.0)))
+                m90 = sc.get("90%")
+                m80 = sc.get("80%")
+                m90_s = f"{float(m90):.3f}" if m90 is not None else "---"
+                m80_s = _fmt_bold(float(m80), best_m80) if m80 is not None else "---"
+                ts = m.get("temporal_part_stability")
+                hj = m.get("temporal_head_jitter_norm")
+                ts_s = f"{float(ts):.3f}" if ts is not None else "---"
+                hj_s = f"{float(hj):.3f}" if hj is not None else "---"
+                out.append(
+                    f"{_esc(m['display_name'])} & {float(m.get('mean_uncertainty', 0.0)):.3f} & "
+                    f"{auc_s} & {m100:.3f} & {m90_s} & {m80_s} & "
+                    f"{_format_folding_cell(m, latex=True)} & {ts_s} & {hj_s} \\\\"
+                )
+            out.extend(
+                [
+                    "\\bottomrule",
+                    "\\end{tabular}}",
+                    "\\end{table*}",
+                    "",
+                ]
+            )
 
     return "\n".join(out)
 
@@ -315,7 +585,7 @@ def generate_publication_figures(
     *,
     qualitative_rows: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Dict[str, str]:
-    """Render 5 camera-ready multi-panel figures (vector PDF + 300 DPI PNG)."""
+    """Render 7 camera-ready multi-panel figures (vector PDF + 300 DPI PNG)."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -464,7 +734,7 @@ def generate_publication_figures(
         0.60,
         2.60,
         1.95,
-        "DiffeoMorphNet-v3 (234K)",
+        "MorphNet-v3 (234K)",
         "Depthwise U-Net + MicroASPP\n7×7 Separable Gaussian SVF\nJacobian Barrier: ReLU(τ − det J)²\nPure ONNX CPU (~90 FPS)",
         "#ECFDF5",
         "#009E73",
@@ -572,7 +842,7 @@ def generate_publication_figures(
             for r in main_rows
         ]
         colors = [pal.get(str(r["family"]), "#64748B") for r in main_rows]
-        labels = [str(r["display_name"]) for r in main_rows]
+        labels = [_normalize_capacity_label(str(r["display_name"])) for r in main_rows]
 
         ax0.barh(
             y_pos,
@@ -688,7 +958,7 @@ def generate_publication_figures(
                     linestyle=ls,
                     linewidth=2.1,
                     markersize=6.2,
-                    label=sname,
+                    label=_normalize_capacity_label(sname),
                 )
                 if all(ci_key in r and len(r[ci_key]) == 2 for r in pts_s):
                     lo = [float(r[ci_key][0]) for r in pts_s]
@@ -748,7 +1018,7 @@ def generate_publication_figures(
         )
         ax0.set_xticks(x_i)
         ax0.set_xticklabels(
-            [str(r["short_name"]) for r in ood_rows],
+            [_normalize_capacity_label(str(r["short_name"])) for r in ood_rows],
             rotation=22,
             ha="right",
             fontsize=8,
@@ -766,14 +1036,16 @@ def generate_publication_figures(
             "rearing_oblique",
             "wire_bar_occluded",
             "same_strain_c57_huddle",
+            "social_huddle",
         ]
         sc_labels = [
-            "IR Night",
+            "IR\nNight",
             "Ventral\nGlass",
             "Curled\nGroom",
             "Rearing\nOblique",
             "Wire-Bar\nOccl.",
             "C57\nHuddle",
+            "Social\nHuddle",
         ]
         mat_ood = np.array(
             [
@@ -786,7 +1058,10 @@ def generate_publication_figures(
         ax1.set_xticks(np.arange(len(ood_scs)))
         ax1.set_xticklabels(sc_labels, fontsize=8)
         ax1.set_yticks(np.arange(len(ood_rows)))
-        ax1.set_yticklabels([str(r["short_name"]) for r in ood_rows], fontsize=8)
+        ax1.set_yticklabels(
+            [_normalize_capacity_label(str(r["short_name"])) for r in ood_rows],
+            fontsize=8,
+        )
         ax1.set_title("B. Per-Shift OOD Semantic 5-Part mIoU Breakdown")
         for r_i in range(mat_ood.shape[0]):
             for c_i in range(mat_ood.shape[1]):
@@ -888,12 +1163,12 @@ def generate_publication_figures(
                 ):
                     return f"MorphNet-v3 (N={n_lbl})"
                 if mid.startswith("sup_unet_small_"):
-                    return f"Sup U-Net 200K (N={n_lbl})"
+                    return f"Sup U-Net 262K (N={n_lbl})"
                 if mid.startswith("sup_unet_large_aug_"):
-                    return f"Sup U-Net 1.2M+Aug (N={n_lbl})"
+                    return f"Sup U-Net 1.49M+Aug (N={n_lbl})"
                 if mid.startswith("sup_unet_large_"):
-                    return f"Sup U-Net 1.2M (N={n_lbl})"
-                return str(row.get("display_name", mid))
+                    return f"Sup U-Net 1.49M (N={n_lbl})"
+                return _normalize_capacity_label(str(row.get("display_name", mid)))
 
             pts_info: List[Tuple[float, float, float, str, str]] = []
             for r in main_rows:
@@ -1222,11 +1497,15 @@ def generate_publication_figures(
             cols_t = [pal.get(str(r["family"]), "#64748B") for r in t_rows]
             ax_t.barh(y_t, stabs, height=0.64, color=cols_t, alpha=0.88)
             for idx_t, r in enumerate(t_rows):
-                fold_pct = 100.0 * float(r.get("mean_folded_ratio", 0.0))
+                if _has_diffeomorphic_warp(str(r.get("method_id", ""))):
+                    fold_pct = 100.0 * float(r.get("mean_folded_ratio", 0.0))
+                    bar_lbl = f"{stabs[idx_t]:.3f} (fold {fold_pct:.2f}%)"
+                else:
+                    bar_lbl = f"{stabs[idx_t]:.3f} (no warp)"
                 ax_t.text(
                     min(1.005, stabs[idx_t] + 0.008),
                     idx_t,
-                    f"{stabs[idx_t]:.3f} (fold {fold_pct:.2f}%)",
+                    bar_lbl,
                     va="center",
                     fontsize=7.2,
                     color="#0F172A",

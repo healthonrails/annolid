@@ -11,7 +11,8 @@ Unlike full-frame segmentation trackers—which operate on the entire image and 
 
 ![Side-by-side comparison of 3D ground truth vs Annolid predicted head, torso, and tail body-part segmentation on two interacting mice](imgs/showcase/sim_body_part_segmentation.png)
 
-!!! tip "Step-by-Step Tutorials"
+!!! tip "Step-by-Step Tutorials & Research Paper"
+    - **MorphAtlas Research Paper:** For the full dual-branch formulation, 9-scenario zero-inverse-crime benchmark, statistical hypothesis tests, and Active-QC analysis, see [`paper/morphatlas/morphatlas.md`](https://github.com/healthonrails/annolid/blob/main/paper/morphatlas/morphatlas.md) ([PDF](https://github.com/healthonrails/annolid/blob/main/paper/morphatlas/morphatlas.pdf)).
     - **Zero-shot 3D Mouse Atlas Registration & Small Network Training:** Follow the [3D Mouse Body-Part Registration (ANTs SyN) & Compact `MousePartMorphNet` Tutorial](tutorials/mouse_body_part_registration_tutorial.md) for GUI Studio screenshots, Jacobian QC diagnostics, bidirectional polarity anchoring, ONNX Runtime deployment, and offline scripts.
     - **Hierarchical Segmentation, Cutie VOS, Pose Decoding & Ethograms:** Follow the [Mouse Instance Body-Part Segmentation, Part-to-Pose Decoding & Ethograms Tutorial](tutorials/mouse_body_part_segmentation_tutorial.md) for `seeded` / `keypoint_guided` / `unsupervised` runs, merged-parent huddle splitting, `Cutie (SAM3 Body Parts)`, CalMS21 7-keypoint decoding, `body-part-ethogram`, and Track QC.
 
@@ -280,7 +281,7 @@ annolid-run register-mouse-parts /path/to/session.mp4 \
   --morph-checkpoint ~/.annolid/models/mouse_part_morph/mouse_balanced_top.pt \
   --export-csv
 
-# Reproduce the 5-experiment paper benchmark (ANTs SyN+ & MorphNet v2 vs. Supervised U-Nets)
+# Reproduce the 5-experiment paper benchmark (ANTs SyN+ & MorphNet-v3 vs. Supervised U-Nets)
 annolid-run benchmark-body-parts \
   --threejs-dir output/two_mice_body_part_eval \
   --train-dataset-dir output/sim2real_mouse083_pose/dataset_v3_bodyparts \
@@ -288,31 +289,31 @@ annolid-run benchmark-body-parts \
   -o output/mouse_3d_body_part_paper_benchmark
 ```
 
-### Algorithmic Upgrades (`ANTs SyN+` & `MousePartMorphNet v3` / `MorphAtlas`)
+### Algorithmic Upgrades (`ANTs SyN+` & `MorphNet-v3` / `MorphAtlas`)
 
 - **Calibrated 3D Mouse Atlas (`mouse_3d_atlas.py`)**: Calibrated murine proportions (tapered tail, compact anterior snout, bilateral ears), upright bipedal rearing articulation (`body_pitch_deg`), and 3D turntable azimuth projection for left-facing oblique/side cameras so dorsal anatomy never inverts.
 - **`ANTs SyN+` (`ants_registration.py`)**: Multi-island occlusion bridging for wire-bar/cage-bar gaps (strictly clamped inside the parent Cutie mask for zero containment leakage), zero-bloat thin-appendage mask projection with Voronoi foreground completion, true 3D upright bipedal rearing hypotheses without 2D camera roll (`nose - spine_mid` heading alignment), 3-channel appearance-guided SyN (Mask + SDF + RGB dermal saliency), and geodesic posterior-tail / anterior-snout topology refinement (`0.000%` folding, `100.0%` polarity, 0 parameters).
-- **`DiffeoMorphNet-v3` (`mouse_part_network.py`, 234K params)**: Combines a depthwise U-Net + `_MicroASPP` bottleneck with **separable 7×7 Gaussian fluid velocity smoothing**, an explicit **differentiable Jacobian Positivity Barrier loss** (`ReLU(0.20 - det J)^2`, reducing neural warp folding to **`0.000%`**), an **anti-symmetric Canonical Orientation Verification (COV) head** (`[f_ant - f_post, f_ant + f_post]` trained on 180° hard negatives with COV-gated temporal self-correction and 4-way degenerate-PCA orientation search), 3×3 boundary-weighted CE + recall-weighted Focal Tversky loss, FP32-buffer-preserving FP16 checkpoints, pure ONNX Runtime CPU execution (`11.1 ms/inst`, ~90 FPS, `6.58e-05` FP32 parity), and **proportional multi-view 3D-atlas replay + elastic weight-anchor fine-tuning** (`fine_tune_mouse_part_morph_net`).
-- **Zero-Veto Entropy-Gated Bayesian MoE Fusion & Active-QC Uncertainty (`body_part_benchmark.py`)**: Pixel-wise Shannon-entropy Bayesian Mixture-of-Experts pooling (`fuse_body_part_posteriors_bayesian`) fusing `ANTs SyN+` topology with `MorphNet-v3` fine facial boundaries without geometric zero-veto, paired with exact MoE predictive entropy ($H(P_{\text{fuse}}) = \mathbb{E}_w[H] + \operatorname{JSD}_w$, **`0.860`** failure-detection AUROC for routing hard frames to human QC).
+- **`MorphNet-v3` (`mouse_part_network.py`, 234,070 params; `647 KB` `.pt` / `1.74 MB` FP32 `.onnx`)**: Combines a depthwise U-Net + `_MicroASPP` bottleneck with **separable 7×7 Gaussian fluid velocity smoothing**, an explicit **differentiable Jacobian Positivity Barrier loss** (`ReLU(0.20 - det J)^2`, eliminating neural warp folding from `1.058%` in v2 to **`0.000%`**), an **anti-symmetric Canonical Orientation Verification (COV) head** (`[f_ant - f_post, f_ant + f_post]` trained on 180° hard negatives with COV-gated temporal self-correction and 4-way degenerate-PCA orientation search), 3×3 boundary-weighted CE + recall-weighted Tversky loss, FP32-buffer-preserving FP16 checkpoints, pure ONNX Runtime CPU execution (`11.1 ms/inst`, ~90 FPS on Apple Silicon ARM64 CPU, `6.58e-05` FP32 parity), and **proportional multi-view 3D-atlas replay + elastic weight-anchor fine-tuning** (`fine_tune_mouse_part_morph_net`).
+- **Zero-Veto Entropy-Gated Bayesian MoE Fusion & Active-QC Uncertainty (`body_part_benchmark_metrics.py`)**: Pixel-wise Shannon-entropy linear opinion / Bayesian Mixture-of-Experts pooling (`fuse_body_part_posteriors_bayesian`) fusing `ANTs SyN+` topology with `MorphNet-v3` fine facial boundaries without geometric zero-veto, paired with mixture predictive entropy (**`0.860`** main-table failure-detection AUROC for routing hard frames to human QC).
 
 ### Empirical Benchmark vs. Supervised Body-Part Segmentation Training
 
-Evaluated on an **independent Three.js 3D skeletal mesh benchmark** (9 scenarios, 200 instances across top-down daylight, IR night, ventral glass, curled grooming, rearing oblique, wire-bar occlusion, and social huddles; zero synthetic-atlas overlap) against standard supervised ROI U-Nets trained from scratch on a clip-disjoint top-down dataset (`dataset_v3_bodyparts`, with identical thin-appendage downsampling and Voronoi foreground completion):
+Evaluated on an **independent Three.js 3D skeletal mesh benchmark** (9 scenarios, 200 instances across 52 top-down daylight in-domain and 148 OOD instances spanning IR night, ventral glass, curled grooming, rearing oblique, wire-bar occlusion, C57 huddle, and social huddle; zero synthetic-atlas overlap) against standard supervised ROI U-Nets trained from scratch on a clip-disjoint sim-to-real top-down dataset (`dataset_v3_bodyparts`, with identical thin-appendage downsampling and Voronoi foreground completion):
 
-| Method | Labeled $N$ | 9-Scenario Sem-5 mIoU | Coarse-3 mIoU | OOD Macro Sem-5 | Polarity | Folding % | Pose p50 | CPU ms/inst |
+| Method | Labeled $N$ | 9-Scenario Sem-5 mIoU | Coarse-3 mIoU | OOD Macro Sem-5 | Polarity ($n=188$) | Folding % | Pose p50 | CPU ms/inst |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Unsupervised PCA/Geodesic (0-shot) | 0 | 0.111 | 0.191 | — | 21.3% | 0.000% | 0.640L | 31.2 |
+| Unsupervised PCA/Geodesic (0-shot) | 0 | 0.111 | 0.191 | — | 21.3% | — | 0.640L | 31.2 |
 | **ANTs 3D-Atlas SyN+ (Ours, 0-shot)** | **0** | **0.523** | **0.741** | **0.498** | **100.0%** | **0.000%** | **0.045L** | 98.4 |
 | **MorphNet-v3 (0-shot, ONNX)** | **0** | **0.642** | **0.791** | **0.634** | **100.0%** | **0.000%** | **0.030L** | **11.1** |
 | **MorphNet-v3 (0-shot + Unlabeled SyN+ Distill)** | **0** | **0.664** | **0.812** | — | **100.0%** | **0.000%** | **0.027L** | **20.6** |
 | **MorphAtlas Hybrid Bayesian (0-shot, Ours)** | **0** | **0.674** | **0.821** | **0.669** | **100.0%** | **0.000%** | **0.030L** | 116.7 |
-| Annolid 1-Frame Seeded Prop. | 18 | 0.570 | 0.796 | — | 100.0% | 0.000% | 0.031L | 35.7 |
-| Supervised ROI U-Net (~200K, Scratch) | 25 | 0.538 | 0.766 | 0.524 | 95.7% | 0.000% | 0.047L | 8.7 |
+| Annolid 1-Frame Seeded Prop. | 18 | 0.570 | 0.796 | — | 100.0% | — | 0.031L | 35.7 |
+| Supervised ROI U-Net (262K, Scratch) | 25 | 0.538 | 0.766 | 0.524 | 95.7% | — | 0.047L | 8.7 |
 | **MorphNet-v3 (Atlas+Replay, N=25)** | **25** | **0.684** | **0.842** | **0.665** | **100.0%** | **0.000%** | **0.023L** | 27.9 |
-| Supervised ROI U-Net (1.2M + Domain Aug) | 200 | 0.627 | 0.814 | 0.603 | 98.4% | 0.000% | 0.029L | 13.3 |
-| Supervised ROI U-Net (~200K, Scratch) | 200 | 0.638 | 0.790 | — | 96.3% | 0.000% | 0.030L | 8.1 |
+| Supervised ROI U-Net (1.49M + Domain Aug) | 200 | 0.627 | 0.814 | 0.603 | 98.4% | — | 0.029L | 13.3 |
+| Supervised ROI U-Net (262K, Scratch) | 200 | 0.638 | 0.790 | — | 96.3% | — | 0.030L | 8.1 |
 | **MorphNet-v3 (Atlas+Replay, N=200)** | **200** | **0.687** | **0.851** | **0.662** | **100.0%** | **0.000%** | **0.019L** | 20.3 |
 
-- **Zero-shot & OOD advantage**: With zero manual labels, `MorphAtlas Hybrid Bayesian` (`0.674` Sem-5 / `0.821` Coarse-3 / `0.030L` pose p50 / `100.0%` polarity / `0.000%` folding / **`0.860`** Active-QC AUROC), SyN-distilled `MorphNet-v3` (`0.664`), and even standalone zero-shot ONNX `MorphNet-v3` (`0.642` at `11.1 ms/inst`, ~90 FPS CPU) all outperform standard supervised U-Nets trained on 200 labeled instances (`0.621–0.638`, Hybrid Wilcoxon Holm $p \le 7.14 \times 10^{-5}$). Across unseen shifts, zero-shot `MorphAtlas Hybrid Bayesian` leads overall (`0.669` OOD Macro Sem-5) and reaches `0.381` on `Rearing Oblique` (`2.6×` higher than `Sup 1.2M` at `0.145`).
-- **Monotonic label efficiency & zero catastrophic forgetting**: Proportional 3D-atlas replay + weight-anchor regularization climbs monotonically from $N=0$ to $N=200$ (`0.642 → 0.676 → 0.668 → 0.684 → 0.685 → 0.687`, `0.019L` pose p50) while staying strictly above scratch supervised U-Nets at every budget with `0.000%` Jacobian folding.
-- **In-domain validation leadership**: On the held-out same-camera/same-lighting validation split (`dataset_v3_bodyparts/val`, 96 instances, $N=200$), `MorphNet-v3 (Atlas+Replay, N=200)` ranks #1 overall at **`0.777`** Sem-5 (`100.0%` polarity, #1 on `head` `0.697`, `ear` `0.562`, and `torso` `0.970`) ahead of all three scratch supervised U-Nets (`0.749–0.775`), while both zero-shot models achieve `100.0%` single-frame polarity.
+- **Zero-shot & OOD advantage**: With zero manual labels, `MorphAtlas Hybrid Bayesian` (`0.674` Sem-5 / `0.821` Coarse-3 / `0.030L` pose p50 / `100.0%` polarity / `0.000%` folding / **`0.860`** Active-QC AUROC), SyN-distilled `MorphNet-v3` (`0.664`), and standalone zero-shot ONNX `MorphNet-v3` (`0.642` at `11.1 ms/inst`, ~90 FPS CPU) all outperform standard supervised U-Nets trained on 200 labeled instances (`0.621–0.638`, Hybrid Wilcoxon Holm $p \le 7.14 \times 10^{-5}$). Across all 7 unseen shifts, zero-shot `MorphAtlas Hybrid Bayesian` leads overall (`0.669` OOD Macro Sem-5) and reaches `0.381` on `Rearing Oblique` (`2.6×` higher than `Sup 1.49M` at `0.145`).
+- **Label efficiency & zero catastrophic forgetting**: Proportional 3D-atlas replay + weight-anchor regularization improves strictly monotonically in Coarse-3 (`0.791 → 0.851`) and climbs steadily without forgetting in Sem-5 (`0.642 → 0.676 → 0.668 → 0.684 → 0.685 → 0.687`, `0.019L` pose p50), staying strictly above scratch supervised U-Nets at every budget with `0.000%` Jacobian folding.
+- **In-domain validation leadership**: On the held-out same-camera/same-lighting validation split (`dataset_v3_bodyparts/val`, 96 instances from 4 disjoint clips, $N=200$), `MorphNet-v3 (Atlas+Replay, N=200)` ranks #1 overall at **`0.777`** Sem-5 (`100.0%` polarity, #1 on `head` `0.697`, `ear` `0.562`, and `torso` `0.970`) ahead of all three scratch supervised U-Nets (`0.749–0.775`), while both zero-shot models achieve `100.0%` single-frame polarity.
