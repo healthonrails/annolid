@@ -1,0 +1,4369 @@
+{
+  "schema_version": 2,
+  "device": "cpu",
+  "seed": 42,
+  "quick_mode": false,
+  "elapsed_sec": 3018.78,
+  "eval_suite_summary": "Three.js 9-scenario 3D mesh benchmark (200 instances, frame_step=1)",
+  "onnx_max_abs_logit_diff": 6.58e-05,
+  "main_comparison": [
+    {
+      "method_id": "unsupervised_pca",
+      "display_name": "Unsupervised PCA/Geodesic (0-shot)",
+      "family": "zero_shot_reg",
+      "num_labeled_instances": 0,
+      "num_parameters": 0,
+      "model_size_kb": 0.0,
+      "train_seconds": 0.0,
+      "backend": "numpy_cv2",
+      "n_instances": 200,
+      "sem5_miou": 0.1113,
+      "sem5_miou_ci": [
+        0.1067,
+        0.1162
+      ],
+      "coarse3_miou": 0.1912,
+      "coarse3_miou_ci": [
+        0.183,
+        0.1999
+      ],
+      "davis_j": 0.1113,
+      "davis_f": 0.1171,
+      "davis_jf": 0.1142,
+      "davis_jf_ci": [
+        0.107,
+        0.1221
+      ],
+      "pixel_acc": 0.4145,
+      "per_part_miou": {
+        "head": 0.0819,
+        "snout": 0.0,
+        "ear": 0.0,
+        "torso": 0.4544,
+        "tail": 0.0203
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.0954,
+        "calms_resident_intruder": 0.1161,
+        "curled_grooming": 0.1326,
+        "ir_night_explore": 0.1432,
+        "rearing_oblique": 0.106,
+        "same_strain_c57_huddle": 0.0688,
+        "social_huddle": 0.0939,
+        "ventral_glass_gait": 0.1114,
+        "wire_bar_occluded": 0.1427
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.159,
+        "calms_resident_intruder": 0.1935,
+        "curled_grooming": 0.2281,
+        "ir_night_explore": 0.25,
+        "rearing_oblique": 0.1968,
+        "same_strain_c57_huddle": 0.1146,
+        "social_huddle": 0.1565,
+        "ventral_glass_gait": 0.192,
+        "wire_bar_occluded": 0.2497
+      },
+      "polarity_accuracy": 0.2128,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.5519,
+      "pose_p50_norm": 0.6398,
+      "pose_pck_020": 0.175,
+      "pose_chirality_acc": 0.24,
+      "ms_per_instance": 31.2,
+      "fps": 32.05,
+      "mean_uncertainty": 0.0,
+      "failure_detection_auroc": null,
+      "selective_miou_curve": {
+        "100%": 0.1113,
+        "90%": 0.1078,
+        "80%": 0.1074,
+        "70%": 0.1094,
+        "60%": 0.1144
+      },
+      "temporal_part_stability": 0.9907,
+      "temporal_head_jitter_norm": 0.0108
+    },
+    {
+      "method_id": "ants_syn_plus",
+      "display_name": "ANTs 3D-Atlas SyN+ (Ours, 0-shot)",
+      "family": "zero_shot_reg",
+      "num_labeled_instances": 0,
+      "num_parameters": 0,
+      "model_size_kb": 0.0,
+      "train_seconds": 0.0,
+      "backend": "numpy_cv2",
+      "n_instances": 200,
+      "sem5_miou": 0.5229,
+      "sem5_miou_ci": [
+        0.5017,
+        0.5437
+      ],
+      "coarse3_miou": 0.7406,
+      "coarse3_miou_ci": [
+        0.7178,
+        0.7636
+      ],
+      "davis_j": 0.5229,
+      "davis_f": 0.5327,
+      "davis_jf": 0.5278,
+      "davis_jf_ci": [
+        0.5046,
+        0.5502
+      ],
+      "pixel_acc": 0.8883,
+      "per_part_miou": {
+        "head": 0.5794,
+        "snout": 0.3194,
+        "ear": 0.2135,
+        "torso": 0.9054,
+        "tail": 0.6166
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.6049,
+        "calms_resident_intruder": 0.6175,
+        "curled_grooming": 0.5606,
+        "ir_night_explore": 0.61,
+        "rearing_oblique": 0.298,
+        "same_strain_c57_huddle": 0.4022,
+        "social_huddle": 0.3872,
+        "ventral_glass_gait": 0.6144,
+        "wire_bar_occluded": 0.6115
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8151,
+        "calms_resident_intruder": 0.844,
+        "curled_grooming": 0.834,
+        "ir_night_explore": 0.8109,
+        "rearing_oblique": 0.5549,
+        "same_strain_c57_huddle": 0.6388,
+        "social_huddle": 0.5483,
+        "ventral_glass_gait": 0.8361,
+        "wire_bar_occluded": 0.8042
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0612,
+      "pose_p50_norm": 0.0454,
+      "pose_pck_020": 0.96,
+      "pose_chirality_acc": 0.985,
+      "ms_per_instance": 98.44,
+      "fps": 10.16,
+      "mean_uncertainty": 0.0867,
+      "failure_detection_auroc": 0.6968,
+      "selective_miou_curve": {
+        "100%": 0.5229,
+        "90%": 0.5332,
+        "80%": 0.5461,
+        "70%": 0.5549,
+        "60%": 0.5666
+      },
+      "temporal_part_stability": 0.9493,
+      "temporal_head_jitter_norm": 0.0276
+    },
+    {
+      "method_id": "morphnet_v3_zs",
+      "display_name": "MorphNet-v3 (0-shot Syn, PT)",
+      "family": "zero_shot_net",
+      "num_labeled_instances": 0,
+      "num_parameters": 234070,
+      "model_size_kb": 646.97,
+      "train_seconds": 279.8,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.6425,
+      "sem5_miou_ci": [
+        0.6211,
+        0.6623
+      ],
+      "coarse3_miou": 0.7907,
+      "coarse3_miou_ci": [
+        0.7714,
+        0.8091
+      ],
+      "davis_j": 0.6425,
+      "davis_f": 0.6465,
+      "davis_jf": 0.6445,
+      "davis_jf_ci": [
+        0.6233,
+        0.6637
+      ],
+      "pixel_acc": 0.8825,
+      "per_part_miou": {
+        "head": 0.6163,
+        "snout": 0.5678,
+        "ear": 0.3467,
+        "torso": 0.8812,
+        "tail": 0.8038
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.737,
+        "calms_resident_intruder": 0.57,
+        "curled_grooming": 0.6332,
+        "ir_night_explore": 0.7179,
+        "rearing_oblique": 0.3231,
+        "same_strain_c57_huddle": 0.7483,
+        "social_huddle": 0.7512,
+        "ventral_glass_gait": 0.6025,
+        "wire_bar_occluded": 0.6654
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8787,
+        "calms_resident_intruder": 0.7562,
+        "curled_grooming": 0.811,
+        "ir_night_explore": 0.8655,
+        "rearing_oblique": 0.481,
+        "same_strain_c57_huddle": 0.869,
+        "social_huddle": 0.8842,
+        "ventral_glass_gait": 0.7394,
+        "wire_bar_occluded": 0.7899
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0548,
+      "pose_p50_norm": 0.0313,
+      "pose_pck_020": 0.9436,
+      "pose_chirality_acc": 0.99,
+      "ms_per_instance": 23.9,
+      "fps": 41.85,
+      "mean_uncertainty": 0.1086,
+      "failure_detection_auroc": 0.6991,
+      "selective_miou_curve": {
+        "100%": 0.6425,
+        "90%": 0.6588,
+        "80%": 0.6672,
+        "70%": 0.6707,
+        "60%": 0.6748
+      },
+      "temporal_part_stability": 0.976,
+      "temporal_head_jitter_norm": 0.0173
+    },
+    {
+      "method_id": "morphnet_v3_zs_onnx",
+      "display_name": "MorphNet-v3 (0-shot, ONNX)",
+      "family": "zero_shot_net",
+      "num_labeled_instances": 0,
+      "num_parameters": 234070,
+      "model_size_kb": 1777.06,
+      "train_seconds": 279.8,
+      "backend": "onnxruntime",
+      "n_instances": 200,
+      "sem5_miou": 0.6425,
+      "sem5_miou_ci": [
+        0.6211,
+        0.6623
+      ],
+      "coarse3_miou": 0.7907,
+      "coarse3_miou_ci": [
+        0.7714,
+        0.8091
+      ],
+      "davis_j": 0.6425,
+      "davis_f": 0.6465,
+      "davis_jf": 0.6445,
+      "davis_jf_ci": [
+        0.6233,
+        0.6637
+      ],
+      "pixel_acc": 0.8825,
+      "per_part_miou": {
+        "head": 0.6163,
+        "snout": 0.5679,
+        "ear": 0.3468,
+        "torso": 0.8812,
+        "tail": 0.8038
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7371,
+        "calms_resident_intruder": 0.5701,
+        "curled_grooming": 0.6333,
+        "ir_night_explore": 0.7181,
+        "rearing_oblique": 0.3232,
+        "same_strain_c57_huddle": 0.7484,
+        "social_huddle": 0.7514,
+        "ventral_glass_gait": 0.6024,
+        "wire_bar_occluded": 0.6651
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8787,
+        "calms_resident_intruder": 0.7561,
+        "curled_grooming": 0.811,
+        "ir_night_explore": 0.8655,
+        "rearing_oblique": 0.481,
+        "same_strain_c57_huddle": 0.869,
+        "social_huddle": 0.8842,
+        "ventral_glass_gait": 0.7395,
+        "wire_bar_occluded": 0.79
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0549,
+      "pose_p50_norm": 0.0303,
+      "pose_pck_020": 0.9443,
+      "pose_chirality_acc": 0.99,
+      "ms_per_instance": 11.09,
+      "fps": 90.13,
+      "mean_uncertainty": 0.1086,
+      "failure_detection_auroc": 0.6992,
+      "selective_miou_curve": {
+        "100%": 0.6425,
+        "90%": 0.6588,
+        "80%": 0.6672,
+        "70%": 0.6708,
+        "60%": 0.6749
+      },
+      "temporal_part_stability": 0.976,
+      "temporal_head_jitter_norm": 0.0173
+    },
+    {
+      "method_id": "morphnet_v3_distilled",
+      "display_name": "MorphNet-v3 (0-shot + Unlabeled SyN+ Distill)",
+      "family": "zero_shot_net",
+      "num_labeled_instances": 0,
+      "num_parameters": 234070,
+      "model_size_kb": 646.97,
+      "train_seconds": 299.98,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.6644,
+      "sem5_miou_ci": [
+        0.6426,
+        0.6844
+      ],
+      "coarse3_miou": 0.8121,
+      "coarse3_miou_ci": [
+        0.7929,
+        0.829
+      ],
+      "davis_j": 0.6644,
+      "davis_f": 0.6622,
+      "davis_jf": 0.6633,
+      "davis_jf_ci": [
+        0.6429,
+        0.6827
+      ],
+      "pixel_acc": 0.9005,
+      "per_part_miou": {
+        "head": 0.6532,
+        "snout": 0.5965,
+        "ear": 0.3599,
+        "torso": 0.9034,
+        "tail": 0.8163
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7614,
+        "calms_resident_intruder": 0.5972,
+        "curled_grooming": 0.6269,
+        "ir_night_explore": 0.7454,
+        "rearing_oblique": 0.3364,
+        "same_strain_c57_huddle": 0.7506,
+        "social_huddle": 0.7976,
+        "ventral_glass_gait": 0.6283,
+        "wire_bar_occluded": 0.6897
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8806,
+        "calms_resident_intruder": 0.8303,
+        "curled_grooming": 0.839,
+        "ir_night_explore": 0.8689,
+        "rearing_oblique": 0.493,
+        "same_strain_c57_huddle": 0.8693,
+        "social_huddle": 0.887,
+        "ventral_glass_gait": 0.769,
+        "wire_bar_occluded": 0.8211
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0534,
+      "pose_p50_norm": 0.0269,
+      "pose_pck_020": 0.9436,
+      "pose_chirality_acc": 0.95,
+      "ms_per_instance": 20.59,
+      "fps": 48.56,
+      "mean_uncertainty": 0.0843,
+      "failure_detection_auroc": 0.7868,
+      "selective_miou_curve": {
+        "100%": 0.6644,
+        "90%": 0.6823,
+        "80%": 0.7017,
+        "70%": 0.7213,
+        "60%": 0.7238
+      },
+      "temporal_part_stability": 0.9801,
+      "temporal_head_jitter_norm": 0.018
+    },
+    {
+      "method_id": "atlas_hybrid_zs",
+      "display_name": "MorphAtlas Hybrid Bayesian (0-shot, Ours)",
+      "family": "hybrid",
+      "num_labeled_instances": 0,
+      "num_parameters": 234070,
+      "model_size_kb": 646.97,
+      "train_seconds": 299.98,
+      "backend": "hybrid",
+      "n_instances": 200,
+      "sem5_miou": 0.6741,
+      "sem5_miou_ci": [
+        0.6542,
+        0.6922
+      ],
+      "coarse3_miou": 0.8214,
+      "coarse3_miou_ci": [
+        0.8046,
+        0.8356
+      ],
+      "davis_j": 0.6741,
+      "davis_f": 0.6759,
+      "davis_jf": 0.675,
+      "davis_jf_ci": [
+        0.6554,
+        0.6932
+      ],
+      "pixel_acc": 0.9132,
+      "per_part_miou": {
+        "head": 0.6781,
+        "snout": 0.6013,
+        "ear": 0.3761,
+        "torso": 0.917,
+        "tail": 0.8178
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7389,
+        "calms_resident_intruder": 0.6149,
+        "curled_grooming": 0.64,
+        "ir_night_explore": 0.7416,
+        "rearing_oblique": 0.3812,
+        "same_strain_c57_huddle": 0.7464,
+        "social_huddle": 0.7742,
+        "ventral_glass_gait": 0.6734,
+        "wire_bar_occluded": 0.7268
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8778,
+        "calms_resident_intruder": 0.8453,
+        "curled_grooming": 0.848,
+        "ir_night_explore": 0.8775,
+        "rearing_oblique": 0.557,
+        "same_strain_c57_huddle": 0.8552,
+        "social_huddle": 0.8493,
+        "ventral_glass_gait": 0.8082,
+        "wire_bar_occluded": 0.8428
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0521,
+      "pose_p50_norm": 0.0301,
+      "pose_pck_020": 0.9486,
+      "pose_chirality_acc": 0.975,
+      "ms_per_instance": 116.68,
+      "fps": 8.57,
+      "mean_uncertainty": 0.1101,
+      "failure_detection_auroc": 0.8601,
+      "selective_miou_curve": {
+        "100%": 0.6741,
+        "90%": 0.6984,
+        "80%": 0.7142,
+        "70%": 0.7222,
+        "60%": 0.7263
+      },
+      "temporal_part_stability": 0.9723,
+      "temporal_head_jitter_norm": 0.0196
+    },
+    {
+      "method_id": "seeded_1frame",
+      "display_name": "Annolid 1-Frame Seeded Prop.",
+      "family": "seeded",
+      "num_labeled_instances": 18,
+      "num_parameters": 0,
+      "model_size_kb": 0.0,
+      "train_seconds": 0.0,
+      "backend": "numpy_cv2",
+      "n_instances": 200,
+      "sem5_miou": 0.5702,
+      "sem5_miou_ci": [
+        0.5524,
+        0.5879
+      ],
+      "coarse3_miou": 0.7965,
+      "coarse3_miou_ci": [
+        0.7768,
+        0.815
+      ],
+      "davis_j": 0.5702,
+      "davis_f": 0.5906,
+      "davis_jf": 0.5804,
+      "davis_jf_ci": [
+        0.562,
+        0.5976
+      ],
+      "pixel_acc": 0.8705,
+      "per_part_miou": {
+        "head": 0.5208,
+        "snout": 0.326,
+        "ear": 0.2918,
+        "torso": 0.8904,
+        "tail": 0.853
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.602,
+        "calms_resident_intruder": 0.6691,
+        "curled_grooming": 0.5446,
+        "ir_night_explore": 0.5992,
+        "rearing_oblique": 0.3154,
+        "same_strain_c57_huddle": 0.6434,
+        "social_huddle": 0.6101,
+        "ventral_glass_gait": 0.5555,
+        "wire_bar_occluded": 0.5305
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8465,
+        "calms_resident_intruder": 0.8517,
+        "curled_grooming": 0.8079,
+        "ir_night_explore": 0.8341,
+        "rearing_oblique": 0.4743,
+        "same_strain_c57_huddle": 0.8648,
+        "social_huddle": 0.8508,
+        "ventral_glass_gait": 0.7914,
+        "wire_bar_occluded": 0.7927
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0655,
+      "pose_p50_norm": 0.0308,
+      "pose_pck_020": 0.95,
+      "pose_chirality_acc": 0.96,
+      "ms_per_instance": 35.7,
+      "fps": 28.01,
+      "mean_uncertainty": 0.0,
+      "failure_detection_auroc": null,
+      "selective_miou_curve": {
+        "100%": 0.5702,
+        "90%": 0.5746,
+        "80%": 0.577,
+        "70%": 0.5733,
+        "60%": 0.5651
+      },
+      "temporal_part_stability": 0.9888,
+      "temporal_head_jitter_norm": 0.0148
+    },
+    {
+      "method_id": "sup_unet_small_n25",
+      "display_name": "Supervised ROI U-Net (Matched ~200K, N=25)",
+      "family": "supervised",
+      "num_labeled_instances": 25,
+      "num_parameters": 262118,
+      "model_size_kb": 511.95,
+      "train_seconds": 23.34,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.5378,
+      "sem5_miou_ci": [
+        0.5184,
+        0.5553
+      ],
+      "coarse3_miou": 0.7659,
+      "coarse3_miou_ci": [
+        0.7411,
+        0.7882
+      ],
+      "davis_j": 0.5378,
+      "davis_f": 0.5403,
+      "davis_jf": 0.5391,
+      "davis_jf_ci": [
+        0.5199,
+        0.5566
+      ],
+      "pixel_acc": 0.8927,
+      "per_part_miou": {
+        "head": 0.5706,
+        "snout": 0.4561,
+        "ear": 0.0,
+        "torso": 0.9013,
+        "tail": 0.7611
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.6105,
+        "calms_resident_intruder": 0.5429,
+        "curled_grooming": 0.635,
+        "ir_night_explore": 0.6233,
+        "rearing_oblique": 0.169,
+        "same_strain_c57_huddle": 0.5706,
+        "social_huddle": 0.5388,
+        "ventral_glass_gait": 0.582,
+        "wire_bar_occluded": 0.5514
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8331,
+        "calms_resident_intruder": 0.8819,
+        "curled_grooming": 0.8543,
+        "ir_night_explore": 0.8499,
+        "rearing_oblique": 0.2902,
+        "same_strain_c57_huddle": 0.7561,
+        "social_huddle": 0.7354,
+        "ventral_glass_gait": 0.8345,
+        "wire_bar_occluded": 0.8098
+      },
+      "polarity_accuracy": 0.9574,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0808,
+      "pose_p50_norm": 0.0469,
+      "pose_pck_020": 0.93,
+      "pose_chirality_acc": 0.96,
+      "ms_per_instance": 8.69,
+      "fps": 115.13,
+      "mean_uncertainty": 0.373,
+      "failure_detection_auroc": 0.7919,
+      "selective_miou_curve": {
+        "100%": 0.5378,
+        "90%": 0.5788,
+        "80%": 0.5855,
+        "70%": 0.588,
+        "60%": 0.5891
+      },
+      "temporal_part_stability": 0.9874,
+      "temporal_head_jitter_norm": 0.0223
+    },
+    {
+      "method_id": "morphnet_v3_ft_n25",
+      "display_name": "MorphNet-v3 (Atlas+Replay, N=25)",
+      "family": "hybrid",
+      "num_labeled_instances": 25,
+      "num_parameters": 234070,
+      "model_size_kb": 647.09,
+      "train_seconds": 123.21,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.6843,
+      "sem5_miou_ci": [
+        0.6625,
+        0.7043
+      ],
+      "coarse3_miou": 0.842,
+      "coarse3_miou_ci": [
+        0.8226,
+        0.8599
+      ],
+      "davis_j": 0.6843,
+      "davis_f": 0.6886,
+      "davis_jf": 0.6865,
+      "davis_jf_ci": [
+        0.6639,
+        0.7071
+      ],
+      "pixel_acc": 0.9234,
+      "per_part_miou": {
+        "head": 0.7373,
+        "snout": 0.5568,
+        "ear": 0.3778,
+        "torso": 0.9288,
+        "tail": 0.8244
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7748,
+        "calms_resident_intruder": 0.6733,
+        "curled_grooming": 0.6311,
+        "ir_night_explore": 0.7677,
+        "rearing_oblique": 0.3281,
+        "same_strain_c57_huddle": 0.776,
+        "social_huddle": 0.7823,
+        "ventral_glass_gait": 0.681,
+        "wire_bar_occluded": 0.6918
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.9107,
+        "calms_resident_intruder": 0.8807,
+        "curled_grooming": 0.887,
+        "ir_night_explore": 0.9159,
+        "rearing_oblique": 0.4818,
+        "same_strain_c57_huddle": 0.9181,
+        "social_huddle": 0.9085,
+        "ventral_glass_gait": 0.795,
+        "wire_bar_occluded": 0.824
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.044,
+      "pose_p50_norm": 0.0233,
+      "pose_pck_020": 0.9521,
+      "pose_chirality_acc": 0.99,
+      "ms_per_instance": 27.85,
+      "fps": 35.91,
+      "mean_uncertainty": 0.0679,
+      "failure_detection_auroc": 0.7223,
+      "selective_miou_curve": {
+        "100%": 0.6843,
+        "90%": 0.7112,
+        "80%": 0.7201,
+        "70%": 0.7342,
+        "60%": 0.7409
+      },
+      "temporal_part_stability": 0.9821,
+      "temporal_head_jitter_norm": 0.0177
+    },
+    {
+      "method_id": "sup_unet_small_n200",
+      "display_name": "Supervised ROI U-Net (Matched ~200K, N=200)",
+      "family": "supervised",
+      "num_labeled_instances": 200,
+      "num_parameters": 262118,
+      "model_size_kb": 511.95,
+      "train_seconds": 44.21,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.6383,
+      "sem5_miou_ci": [
+        0.6145,
+        0.6604
+      ],
+      "coarse3_miou": 0.7905,
+      "coarse3_miou_ci": [
+        0.7654,
+        0.813
+      ],
+      "davis_j": 0.6383,
+      "davis_f": 0.6598,
+      "davis_jf": 0.6491,
+      "davis_jf_ci": [
+        0.6234,
+        0.6734
+      ],
+      "pixel_acc": 0.8926,
+      "per_part_miou": {
+        "head": 0.5927,
+        "snout": 0.61,
+        "ear": 0.2793,
+        "torso": 0.9013,
+        "tail": 0.8082
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7286,
+        "calms_resident_intruder": 0.7013,
+        "curled_grooming": 0.6668,
+        "ir_night_explore": 0.7208,
+        "rearing_oblique": 0.1733,
+        "same_strain_c57_huddle": 0.691,
+        "social_huddle": 0.6657,
+        "ventral_glass_gait": 0.6308,
+        "wire_bar_occluded": 0.7123
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8671,
+        "calms_resident_intruder": 0.8922,
+        "curled_grooming": 0.8303,
+        "ir_night_explore": 0.8607,
+        "rearing_oblique": 0.3021,
+        "same_strain_c57_huddle": 0.8374,
+        "social_huddle": 0.7991,
+        "ventral_glass_gait": 0.8016,
+        "wire_bar_occluded": 0.8648
+      },
+      "polarity_accuracy": 0.9628,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0723,
+      "pose_p50_norm": 0.0296,
+      "pose_pck_020": 0.915,
+      "pose_chirality_acc": 0.945,
+      "ms_per_instance": 8.08,
+      "fps": 123.75,
+      "mean_uncertainty": 0.1301,
+      "failure_detection_auroc": 0.8399,
+      "selective_miou_curve": {
+        "100%": 0.6383,
+        "90%": 0.69,
+        "80%": 0.698,
+        "70%": 0.7038,
+        "60%": 0.7035
+      },
+      "temporal_part_stability": 0.986,
+      "temporal_head_jitter_norm": 0.0194
+    },
+    {
+      "method_id": "sup_unet_large_n200",
+      "display_name": "Supervised ROI U-Net (Large ~1.2M, N=200)",
+      "family": "supervised",
+      "num_labeled_instances": 200,
+      "num_parameters": 1492462,
+      "model_size_kb": 2914.96,
+      "train_seconds": 93.08,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.6213,
+      "sem5_miou_ci": [
+        0.5943,
+        0.6455
+      ],
+      "coarse3_miou": 0.7993,
+      "coarse3_miou_ci": [
+        0.7717,
+        0.8242
+      ],
+      "davis_j": 0.6213,
+      "davis_f": 0.6412,
+      "davis_jf": 0.6312,
+      "davis_jf_ci": [
+        0.6032,
+        0.6579
+      ],
+      "pixel_acc": 0.8965,
+      "per_part_miou": {
+        "head": 0.5883,
+        "snout": 0.4935,
+        "ear": 0.2788,
+        "torso": 0.9059,
+        "tail": 0.8399
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7387,
+        "calms_resident_intruder": 0.6598,
+        "curled_grooming": 0.5956,
+        "ir_night_explore": 0.7448,
+        "rearing_oblique": 0.1446,
+        "same_strain_c57_huddle": 0.6349,
+        "social_huddle": 0.6697,
+        "ventral_glass_gait": 0.6845,
+        "wire_bar_occluded": 0.6609
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8896,
+        "calms_resident_intruder": 0.8767,
+        "curled_grooming": 0.8365,
+        "ir_night_explore": 0.8887,
+        "rearing_oblique": 0.2476,
+        "same_strain_c57_huddle": 0.8421,
+        "social_huddle": 0.8442,
+        "ventral_glass_gait": 0.8268,
+        "wire_bar_occluded": 0.8744
+      },
+      "polarity_accuracy": 0.9574,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0931,
+      "pose_p50_norm": 0.0318,
+      "pose_pck_020": 0.8857,
+      "pose_chirality_acc": 0.9,
+      "ms_per_instance": 12.05,
+      "fps": 83.0,
+      "mean_uncertainty": 0.0849,
+      "failure_detection_auroc": 0.8113,
+      "selective_miou_curve": {
+        "100%": 0.6213,
+        "90%": 0.6743,
+        "80%": 0.6728,
+        "70%": 0.6853,
+        "60%": 0.6943
+      },
+      "temporal_part_stability": 0.9859,
+      "temporal_head_jitter_norm": 0.0232
+    },
+    {
+      "method_id": "sup_unet_large_aug_n200",
+      "display_name": "Supervised ROI U-Net (1.2M + Domain Aug, N=200)",
+      "family": "supervised",
+      "num_labeled_instances": 200,
+      "num_parameters": 1492462,
+      "model_size_kb": 2914.96,
+      "train_seconds": 94.06,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.6275,
+      "sem5_miou_ci": [
+        0.6062,
+        0.6471
+      ],
+      "coarse3_miou": 0.8142,
+      "coarse3_miou_ci": [
+        0.7911,
+        0.8341
+      ],
+      "davis_j": 0.6275,
+      "davis_f": 0.6421,
+      "davis_jf": 0.6348,
+      "davis_jf_ci": [
+        0.6123,
+        0.6552
+      ],
+      "pixel_acc": 0.8938,
+      "per_part_miou": {
+        "head": 0.5805,
+        "snout": 0.5397,
+        "ear": 0.2546,
+        "torso": 0.9065,
+        "tail": 0.8717
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7193,
+        "calms_resident_intruder": 0.6531,
+        "curled_grooming": 0.5828,
+        "ir_night_explore": 0.7259,
+        "rearing_oblique": 0.2477,
+        "same_strain_c57_huddle": 0.6269,
+        "social_huddle": 0.6917,
+        "ventral_glass_gait": 0.6946,
+        "wire_bar_occluded": 0.651
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8813,
+        "calms_resident_intruder": 0.8831,
+        "curled_grooming": 0.8427,
+        "ir_night_explore": 0.8867,
+        "rearing_oblique": 0.3802,
+        "same_strain_c57_huddle": 0.8339,
+        "social_huddle": 0.8582,
+        "ventral_glass_gait": 0.8347,
+        "wire_bar_occluded": 0.8684
+      },
+      "polarity_accuracy": 0.984,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0637,
+      "pose_p50_norm": 0.029,
+      "pose_pck_020": 0.9329,
+      "pose_chirality_acc": 0.955,
+      "ms_per_instance": 13.35,
+      "fps": 74.89,
+      "mean_uncertainty": 0.1093,
+      "failure_detection_auroc": 0.6787,
+      "selective_miou_curve": {
+        "100%": 0.6275,
+        "90%": 0.6697,
+        "80%": 0.6714,
+        "70%": 0.6715,
+        "60%": 0.6704
+      },
+      "temporal_part_stability": 0.9869,
+      "temporal_head_jitter_norm": 0.019
+    },
+    {
+      "method_id": "morphnet_v3_ft_n200",
+      "display_name": "MorphNet-v3 (Atlas+Replay, N=200)",
+      "family": "hybrid",
+      "num_labeled_instances": 200,
+      "num_parameters": 234070,
+      "model_size_kb": 647.09,
+      "train_seconds": 417.84,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.6869,
+      "sem5_miou_ci": [
+        0.6675,
+        0.7054
+      ],
+      "coarse3_miou": 0.8505,
+      "coarse3_miou_ci": [
+        0.8304,
+        0.8684
+      ],
+      "davis_j": 0.6869,
+      "davis_f": 0.6883,
+      "davis_jf": 0.6876,
+      "davis_jf_ci": [
+        0.6675,
+        0.707
+      ],
+      "pixel_acc": 0.9265,
+      "per_part_miou": {
+        "head": 0.7319,
+        "snout": 0.5853,
+        "ear": 0.3595,
+        "torso": 0.9368,
+        "tail": 0.8236
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7376,
+        "calms_resident_intruder": 0.7425,
+        "curled_grooming": 0.6352,
+        "ir_night_explore": 0.716,
+        "rearing_oblique": 0.3527,
+        "same_strain_c57_huddle": 0.7898,
+        "social_huddle": 0.7822,
+        "ventral_glass_gait": 0.654,
+        "wire_bar_occluded": 0.7013
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.9176,
+        "calms_resident_intruder": 0.8917,
+        "curled_grooming": 0.8719,
+        "ir_night_explore": 0.9194,
+        "rearing_oblique": 0.4895,
+        "same_strain_c57_huddle": 0.9256,
+        "social_huddle": 0.9098,
+        "ventral_glass_gait": 0.8129,
+        "wire_bar_occluded": 0.8628
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0406,
+      "pose_p50_norm": 0.0188,
+      "pose_pck_020": 0.9571,
+      "pose_chirality_acc": 0.98,
+      "ms_per_instance": 20.26,
+      "fps": 49.37,
+      "mean_uncertainty": 0.0596,
+      "failure_detection_auroc": 0.7777,
+      "selective_miou_curve": {
+        "100%": 0.6869,
+        "90%": 0.7098,
+        "80%": 0.7255,
+        "70%": 0.7311,
+        "60%": 0.7358
+      },
+      "temporal_part_stability": 0.9822,
+      "temporal_head_jitter_norm": 0.0176
+    }
+  ],
+  "significance_tests": [
+    {
+      "reference": "atlas_hybrid_zs",
+      "comparator": "unsupervised_pca",
+      "comparator_name": "Unsupervised PCA/Geodesic (0-shot)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": 0.5628,
+      "delta_ci95": [
+        0.5411,
+        0.5825
+      ],
+      "p_wilcoxon_raw": 1.436146412761353e-34,
+      "p_mcnemar_polarity": 5.605193857299268e-45,
+      "p_wilcoxon_holm": 1.7233756953136235e-33,
+      "significant_005": true
+    },
+    {
+      "reference": "atlas_hybrid_zs",
+      "comparator": "ants_syn_plus",
+      "comparator_name": "ANTs 3D-Atlas SyN+ (Ours, 0-shot)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": 0.1511,
+      "delta_ci95": [
+        0.1286,
+        0.173
+      ],
+      "p_wilcoxon_raw": 1.475909798157534e-26,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_holm": 1.4759097981575338e-25,
+      "significant_005": true
+    },
+    {
+      "reference": "atlas_hybrid_zs",
+      "comparator": "morphnet_v3_zs",
+      "comparator_name": "MorphNet-v3 (0-shot Syn, PT)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": 0.0316,
+      "delta_ci95": [
+        0.0222,
+        0.0409
+      ],
+      "p_wilcoxon_raw": 6.89887000861614e-09,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_holm": 4.139322005169684e-08,
+      "significant_005": true
+    },
+    {
+      "reference": "atlas_hybrid_zs",
+      "comparator": "morphnet_v3_zs_onnx",
+      "comparator_name": "MorphNet-v3 (0-shot, ONNX)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": 0.0316,
+      "delta_ci95": [
+        0.0221,
+        0.0409
+      ],
+      "p_wilcoxon_raw": 8.092305382503665e-09,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_holm": 4.139322005169684e-08,
+      "significant_005": true
+    },
+    {
+      "reference": "atlas_hybrid_zs",
+      "comparator": "morphnet_v3_distilled",
+      "comparator_name": "MorphNet-v3 (0-shot + Unlabeled SyN+ Distill)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": 0.0097,
+      "delta_ci95": [
+        0.0022,
+        0.0169
+      ],
+      "p_wilcoxon_raw": 0.03313719003033776,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_holm": 0.09941157009101327,
+      "significant_005": false
+    },
+    {
+      "reference": "atlas_hybrid_zs",
+      "comparator": "seeded_1frame",
+      "comparator_name": "Annolid 1-Frame Seeded Prop.",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": 0.1039,
+      "delta_ci95": [
+        0.0849,
+        0.1217
+      ],
+      "p_wilcoxon_raw": 3.229059026333212e-20,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_holm": 2.906153123699891e-19,
+      "significant_005": true
+    },
+    {
+      "reference": "atlas_hybrid_zs",
+      "comparator": "sup_unet_small_n25",
+      "comparator_name": "Supervised ROI U-Net (Matched ~200K, N=25)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": 0.1363,
+      "delta_ci95": [
+        0.1215,
+        0.15
+      ],
+      "p_wilcoxon_raw": 5.155305631499889e-29,
+      "p_mcnemar_polarity": 0.0078125,
+      "p_wilcoxon_holm": 5.670836194649877e-28,
+      "significant_005": true
+    },
+    {
+      "reference": "atlas_hybrid_zs",
+      "comparator": "morphnet_v3_ft_n25",
+      "comparator_name": "MorphNet-v3 (Atlas+Replay, N=25)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": -0.0102,
+      "delta_ci95": [
+        -0.022,
+        0.0006
+      ],
+      "p_wilcoxon_raw": 0.18312134640843614,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_holm": 0.19702408321102227,
+      "significant_005": false
+    },
+    {
+      "reference": "atlas_hybrid_zs",
+      "comparator": "sup_unet_small_n200",
+      "comparator_name": "Supervised ROI U-Net (Matched ~200K, N=200)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": 0.0358,
+      "delta_ci95": [
+        0.018,
+        0.0521
+      ],
+      "p_wilcoxon_raw": 1.7857791615303567e-05,
+      "p_mcnemar_polarity": 0.015625,
+      "p_wilcoxon_holm": 7.143116646121427e-05,
+      "significant_005": true
+    },
+    {
+      "reference": "atlas_hybrid_zs",
+      "comparator": "sup_unet_large_n200",
+      "comparator_name": "Supervised ROI U-Net (Large ~1.2M, N=200)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": 0.0528,
+      "delta_ci95": [
+        0.0356,
+        0.0701
+      ],
+      "p_wilcoxon_raw": 4.930651643054455e-09,
+      "p_mcnemar_polarity": 0.0078125,
+      "p_wilcoxon_holm": 3.4514561501381186e-08,
+      "significant_005": true
+    },
+    {
+      "reference": "atlas_hybrid_zs",
+      "comparator": "sup_unet_large_aug_n200",
+      "comparator_name": "Supervised ROI U-Net (1.2M + Domain Aug, N=200)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": 0.0466,
+      "delta_ci95": [
+        0.0324,
+        0.0599
+      ],
+      "p_wilcoxon_raw": 7.529647786459158e-10,
+      "p_mcnemar_polarity": 0.25,
+      "p_wilcoxon_holm": 6.023718229167327e-09,
+      "significant_005": true
+    },
+    {
+      "reference": "atlas_hybrid_zs",
+      "comparator": "morphnet_v3_ft_n200",
+      "comparator_name": "MorphNet-v3 (Atlas+Replay, N=200)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": -0.0128,
+      "delta_ci95": [
+        -0.0239,
+        -0.0019
+      ],
+      "p_wilcoxon_raw": 0.09851204160551114,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_holm": 0.19702408321102227,
+      "significant_005": false
+    }
+  ],
+  "significance_vs_ants": [
+    {
+      "reference": "ants_syn_plus",
+      "comparator": "unsupervised_pca",
+      "comparator_name": "Unsupervised PCA/Geodesic (0-shot)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": 0.4116,
+      "delta_ci95": [
+        0.3915,
+        0.4314
+      ],
+      "p_wilcoxon_raw": 1.436146412761353e-34,
+      "p_mcnemar_polarity": 5.605193857299268e-45,
+      "p_wilcoxon_holm": 1.7233756953136235e-33,
+      "significant_005": true
+    },
+    {
+      "reference": "ants_syn_plus",
+      "comparator": "morphnet_v3_zs",
+      "comparator_name": "MorphNet-v3 (0-shot Syn, PT)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": -0.1195,
+      "delta_ci95": [
+        -0.1451,
+        -0.0946
+      ],
+      "p_wilcoxon_raw": 1.819465686576719e-15,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_holm": 8.745654983125956e-15,
+      "significant_005": true
+    },
+    {
+      "reference": "ants_syn_plus",
+      "comparator": "morphnet_v3_zs_onnx",
+      "comparator_name": "MorphNet-v3 (0-shot, ONNX)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": -0.1196,
+      "delta_ci95": [
+        -0.1452,
+        -0.0946
+      ],
+      "p_wilcoxon_raw": 1.7491309966251914e-15,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_holm": 8.745654983125956e-15,
+      "significant_005": true
+    },
+    {
+      "reference": "ants_syn_plus",
+      "comparator": "morphnet_v3_distilled",
+      "comparator_name": "MorphNet-v3 (0-shot + Unlabeled SyN+ Distill)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": -0.1414,
+      "delta_ci95": [
+        -0.1665,
+        -0.1157
+      ],
+      "p_wilcoxon_raw": 4.802753034509904e-20,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_holm": 3.842202427607923e-19,
+      "significant_005": true
+    },
+    {
+      "reference": "ants_syn_plus",
+      "comparator": "atlas_hybrid_zs",
+      "comparator_name": "MorphAtlas Hybrid Bayesian (0-shot, Ours)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": -0.1511,
+      "delta_ci95": [
+        -0.173,
+        -0.1286
+      ],
+      "p_wilcoxon_raw": 1.475909798157534e-26,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_holm": 1.4759097981575338e-25,
+      "significant_005": true
+    },
+    {
+      "reference": "ants_syn_plus",
+      "comparator": "seeded_1frame",
+      "comparator_name": "Annolid 1-Frame Seeded Prop.",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": -0.0473,
+      "delta_ci95": [
+        -0.0703,
+        -0.0246
+      ],
+      "p_wilcoxon_raw": 0.00029018773186490203,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_holm": 0.0005803754637298041,
+      "significant_005": true
+    },
+    {
+      "reference": "ants_syn_plus",
+      "comparator": "sup_unet_small_n25",
+      "comparator_name": "Supervised ROI U-Net (Matched ~200K, N=25)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": -0.0149,
+      "delta_ci95": [
+        -0.0342,
+        0.004
+      ],
+      "p_wilcoxon_raw": 0.3253824861961634,
+      "p_mcnemar_polarity": 0.0078125,
+      "p_wilcoxon_holm": 0.3253824861961634,
+      "significant_005": false
+    },
+    {
+      "reference": "ants_syn_plus",
+      "comparator": "morphnet_v3_ft_n25",
+      "comparator_name": "MorphNet-v3 (Atlas+Replay, N=25)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": -0.1614,
+      "delta_ci95": [
+        -0.1852,
+        -0.1373
+      ],
+      "p_wilcoxon_raw": 5.444000350111666e-26,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_holm": 4.899600315100499e-25,
+      "significant_005": true
+    },
+    {
+      "reference": "ants_syn_plus",
+      "comparator": "sup_unet_small_n200",
+      "comparator_name": "Supervised ROI U-Net (Matched ~200K, N=200)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": -0.1154,
+      "delta_ci95": [
+        -0.1372,
+        -0.0932
+      ],
+      "p_wilcoxon_raw": 4.120680928691732e-17,
+      "p_mcnemar_polarity": 0.015625,
+      "p_wilcoxon_holm": 2.8844766500842125e-16,
+      "significant_005": true
+    },
+    {
+      "reference": "ants_syn_plus",
+      "comparator": "sup_unet_large_n200",
+      "comparator_name": "Supervised ROI U-Net (Large ~1.2M, N=200)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": -0.0984,
+      "delta_ci95": [
+        -0.1212,
+        -0.0755
+      ],
+      "p_wilcoxon_raw": 1.2621038291961014e-13,
+      "p_mcnemar_polarity": 0.0078125,
+      "p_wilcoxon_holm": 3.786311487588304e-13,
+      "significant_005": true
+    },
+    {
+      "reference": "ants_syn_plus",
+      "comparator": "sup_unet_large_aug_n200",
+      "comparator_name": "Supervised ROI U-Net (1.2M + Domain Aug, N=200)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": -0.1045,
+      "delta_ci95": [
+        -0.1253,
+        -0.0833
+      ],
+      "p_wilcoxon_raw": 2.071904705622823e-16,
+      "p_mcnemar_polarity": 0.25,
+      "p_wilcoxon_holm": 1.2431428233736936e-15,
+      "significant_005": true
+    },
+    {
+      "reference": "ants_syn_plus",
+      "comparator": "morphnet_v3_ft_n200",
+      "comparator_name": "MorphNet-v3 (Atlas+Replay, N=200)",
+      "metric": "sem5_miou",
+      "n_paired": 200,
+      "mean_delta": -0.1639,
+      "delta_ci95": [
+        -0.1868,
+        -0.1408
+      ],
+      "p_wilcoxon_raw": 9.446884508151795e-28,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_holm": 1.0391572958966975e-26,
+      "significant_005": true
+    }
+  ],
+  "label_efficiency": [
+    {
+      "method_id": "morphnet_v3_zs",
+      "display_name": "MorphNet-v3 (0-shot Syn, PT)",
+      "family": "zero_shot_net",
+      "num_labeled_instances": 0,
+      "num_parameters": 234070,
+      "model_size_kb": 646.97,
+      "train_seconds": 279.8,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.6425,
+      "sem5_miou_ci": [
+        0.6211,
+        0.6623
+      ],
+      "coarse3_miou": 0.7907,
+      "coarse3_miou_ci": [
+        0.7714,
+        0.8091
+      ],
+      "davis_j": 0.6425,
+      "davis_f": 0.6465,
+      "davis_jf": 0.6445,
+      "davis_jf_ci": [
+        0.6233,
+        0.6637
+      ],
+      "pixel_acc": 0.8825,
+      "per_part_miou": {
+        "head": 0.6163,
+        "snout": 0.5678,
+        "ear": 0.3467,
+        "torso": 0.8812,
+        "tail": 0.8038
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.737,
+        "calms_resident_intruder": 0.57,
+        "curled_grooming": 0.6332,
+        "ir_night_explore": 0.7179,
+        "rearing_oblique": 0.3231,
+        "same_strain_c57_huddle": 0.7483,
+        "social_huddle": 0.7512,
+        "ventral_glass_gait": 0.6025,
+        "wire_bar_occluded": 0.6654
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8787,
+        "calms_resident_intruder": 0.7562,
+        "curled_grooming": 0.811,
+        "ir_night_explore": 0.8655,
+        "rearing_oblique": 0.481,
+        "same_strain_c57_huddle": 0.869,
+        "social_huddle": 0.8842,
+        "ventral_glass_gait": 0.7394,
+        "wire_bar_occluded": 0.7899
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0548,
+      "pose_p50_norm": 0.0313,
+      "pose_pck_020": 0.9436,
+      "pose_chirality_acc": 0.99,
+      "ms_per_instance": 23.9,
+      "fps": 41.85,
+      "mean_uncertainty": 0.1086,
+      "failure_detection_auroc": 0.6991,
+      "selective_miou_curve": {
+        "100%": 0.6425,
+        "90%": 0.6588,
+        "80%": 0.6672,
+        "70%": 0.6707,
+        "60%": 0.6748
+      },
+      "temporal_part_stability": 0.976,
+      "temporal_head_jitter_norm": 0.0173,
+      "series": "MorphNet-v3 (3D Atlas Pretrained + Replay FT)"
+    },
+    {
+      "method_id": "morphnet_v3_ft_n5",
+      "display_name": "MorphNet-v3 (Atlas+Replay, N=5)",
+      "family": "hybrid",
+      "num_labeled_instances": 5,
+      "num_parameters": 234070,
+      "model_size_kb": 647.09,
+      "train_seconds": 108.82,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.6757,
+      "sem5_miou_ci": [
+        0.6525,
+        0.6966
+      ],
+      "coarse3_miou": 0.8147,
+      "coarse3_miou_ci": [
+        0.794,
+        0.8339
+      ],
+      "davis_j": 0.6757,
+      "davis_f": 0.6861,
+      "davis_jf": 0.6809,
+      "davis_jf_ci": [
+        0.6575,
+        0.7019
+      ],
+      "pixel_acc": 0.9154,
+      "per_part_miou": {
+        "head": 0.6967,
+        "snout": 0.5975,
+        "ear": 0.388,
+        "torso": 0.9197,
+        "tail": 0.7795
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7471,
+        "calms_resident_intruder": 0.6946,
+        "curled_grooming": 0.636,
+        "ir_night_explore": 0.7411,
+        "rearing_oblique": 0.3181,
+        "same_strain_c57_huddle": 0.7808,
+        "social_huddle": 0.7787,
+        "ventral_glass_gait": 0.6617,
+        "wire_bar_occluded": 0.6603
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.874,
+        "calms_resident_intruder": 0.8728,
+        "curled_grooming": 0.8575,
+        "ir_night_explore": 0.8676,
+        "rearing_oblique": 0.4614,
+        "same_strain_c57_huddle": 0.8928,
+        "social_huddle": 0.8803,
+        "ventral_glass_gait": 0.7897,
+        "wire_bar_occluded": 0.775
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0429,
+      "pose_p50_norm": 0.0204,
+      "pose_pck_020": 0.955,
+      "pose_chirality_acc": 0.995,
+      "ms_per_instance": 21.15,
+      "fps": 47.29,
+      "mean_uncertainty": 0.0708,
+      "failure_detection_auroc": 0.8145,
+      "selective_miou_curve": {
+        "100%": 0.6757,
+        "90%": 0.6897,
+        "80%": 0.7076,
+        "70%": 0.7274,
+        "60%": 0.7411
+      },
+      "temporal_part_stability": 0.9826,
+      "temporal_head_jitter_norm": 0.0181,
+      "series": "MorphNet-v3 (3D Atlas Pretrained + Replay FT)"
+    },
+    {
+      "method_id": "sup_unet_small_n5",
+      "display_name": "Supervised ROI U-Net (Matched ~200K, N=5)",
+      "family": "supervised",
+      "num_labeled_instances": 5,
+      "num_parameters": 262118,
+      "model_size_kb": 511.95,
+      "train_seconds": 19.75,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.3332,
+      "sem5_miou_ci": [
+        0.321,
+        0.3452
+      ],
+      "coarse3_miou": 0.5472,
+      "coarse3_miou_ci": [
+        0.5271,
+        0.5668
+      ],
+      "davis_j": 0.3332,
+      "davis_f": 0.3419,
+      "davis_jf": 0.3376,
+      "davis_jf_ci": [
+        0.3241,
+        0.3507
+      ],
+      "pixel_acc": 0.8421,
+      "per_part_miou": {
+        "head": 0.3526,
+        "snout": 0.0086,
+        "ear": 0.0,
+        "torso": 0.8787,
+        "tail": 0.4262
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.3597,
+        "calms_resident_intruder": 0.4127,
+        "curled_grooming": 0.4049,
+        "ir_night_explore": 0.3634,
+        "rearing_oblique": 0.1333,
+        "same_strain_c57_huddle": 0.3001,
+        "social_huddle": 0.2761,
+        "ventral_glass_gait": 0.3859,
+        "wire_bar_occluded": 0.3489
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.5903,
+        "calms_resident_intruder": 0.6669,
+        "curled_grooming": 0.6746,
+        "ir_night_explore": 0.5979,
+        "rearing_oblique": 0.2226,
+        "same_strain_c57_huddle": 0.4957,
+        "social_huddle": 0.4515,
+        "ventral_glass_gait": 0.6337,
+        "wire_bar_occluded": 0.573
+      },
+      "polarity_accuracy": 0.9574,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.1342,
+      "pose_p50_norm": 0.0782,
+      "pose_pck_020": 0.8529,
+      "pose_chirality_acc": 0.805,
+      "ms_per_instance": 9.21,
+      "fps": 108.62,
+      "mean_uncertainty": 0.3731,
+      "failure_detection_auroc": 0.8656,
+      "selective_miou_curve": {
+        "100%": 0.3332,
+        "90%": 0.3555,
+        "80%": 0.3643,
+        "70%": 0.3689,
+        "60%": 0.3703
+      },
+      "temporal_part_stability": 0.9867,
+      "temporal_head_jitter_norm": 0.0212,
+      "series": "Supervised ROI U-Net (Matched ~200K, Scratch)"
+    },
+    {
+      "method_id": "sup_unet_large_n5",
+      "display_name": "Supervised ROI U-Net (Large ~1.2M, N=5)",
+      "family": "supervised",
+      "num_labeled_instances": 5,
+      "num_parameters": 1492462,
+      "model_size_kb": 2914.96,
+      "train_seconds": 43.91,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.4,
+      "sem5_miou_ci": [
+        0.3886,
+        0.4111
+      ],
+      "coarse3_miou": 0.6487,
+      "coarse3_miou_ci": [
+        0.6309,
+        0.6661
+      ],
+      "davis_j": 0.4,
+      "davis_f": 0.4203,
+      "davis_jf": 0.4101,
+      "davis_jf_ci": [
+        0.3969,
+        0.4228
+      ],
+      "pixel_acc": 0.8337,
+      "per_part_miou": {
+        "head": 0.4352,
+        "snout": 0.0282,
+        "ear": 0.042,
+        "torso": 0.8369,
+        "tail": 0.6577
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.4297,
+        "calms_resident_intruder": 0.4512,
+        "curled_grooming": 0.4336,
+        "ir_night_explore": 0.4022,
+        "rearing_oblique": 0.1774,
+        "same_strain_c57_huddle": 0.4058,
+        "social_huddle": 0.4062,
+        "ventral_glass_gait": 0.4509,
+        "wire_bar_occluded": 0.414
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.6966,
+        "calms_resident_intruder": 0.7548,
+        "curled_grooming": 0.6836,
+        "ir_night_explore": 0.662,
+        "rearing_oblique": 0.3107,
+        "same_strain_c57_huddle": 0.6503,
+        "social_huddle": 0.6577,
+        "ventral_glass_gait": 0.6855,
+        "wire_bar_occluded": 0.6819
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.137,
+      "pose_p50_norm": 0.0891,
+      "pose_pck_020": 0.8443,
+      "pose_chirality_acc": 0.95,
+      "ms_per_instance": 14.49,
+      "fps": 69.02,
+      "mean_uncertainty": 0.2863,
+      "failure_detection_auroc": 0.8605,
+      "selective_miou_curve": {
+        "100%": 0.4,
+        "90%": 0.4247,
+        "80%": 0.4277,
+        "70%": 0.431,
+        "60%": 0.4361
+      },
+      "temporal_part_stability": 0.987,
+      "temporal_head_jitter_norm": 0.0191,
+      "series": "Supervised ROI U-Net (Large ~1.2M, Scratch)"
+    },
+    {
+      "method_id": "morphnet_v3_ft_n10",
+      "display_name": "MorphNet-v3 (Atlas+Replay, N=10)",
+      "family": "hybrid",
+      "num_labeled_instances": 10,
+      "num_parameters": 234070,
+      "model_size_kb": 647.09,
+      "train_seconds": 117.84,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.668,
+      "sem5_miou_ci": [
+        0.6456,
+        0.6876
+      ],
+      "coarse3_miou": 0.8247,
+      "coarse3_miou_ci": [
+        0.8044,
+        0.8431
+      ],
+      "davis_j": 0.668,
+      "davis_f": 0.6758,
+      "davis_jf": 0.6719,
+      "davis_jf_ci": [
+        0.6489,
+        0.6926
+      ],
+      "pixel_acc": 0.9154,
+      "per_part_miou": {
+        "head": 0.6921,
+        "snout": 0.5846,
+        "ear": 0.3469,
+        "torso": 0.924,
+        "tail": 0.7959
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7532,
+        "calms_resident_intruder": 0.6551,
+        "curled_grooming": 0.6281,
+        "ir_night_explore": 0.7501,
+        "rearing_oblique": 0.3126,
+        "same_strain_c57_huddle": 0.7681,
+        "social_huddle": 0.7687,
+        "ventral_glass_gait": 0.675,
+        "wire_bar_occluded": 0.6493
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8875,
+        "calms_resident_intruder": 0.8574,
+        "curled_grooming": 0.8663,
+        "ir_night_explore": 0.8973,
+        "rearing_oblique": 0.4655,
+        "same_strain_c57_huddle": 0.8867,
+        "social_huddle": 0.8929,
+        "ventral_glass_gait": 0.8147,
+        "wire_bar_occluded": 0.8012
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0442,
+      "pose_p50_norm": 0.0236,
+      "pose_pck_020": 0.9471,
+      "pose_chirality_acc": 0.995,
+      "ms_per_instance": 21.96,
+      "fps": 45.54,
+      "mean_uncertainty": 0.0717,
+      "failure_detection_auroc": 0.8253,
+      "selective_miou_curve": {
+        "100%": 0.668,
+        "90%": 0.6947,
+        "80%": 0.7131,
+        "70%": 0.7279,
+        "60%": 0.7312
+      },
+      "temporal_part_stability": 0.9805,
+      "temporal_head_jitter_norm": 0.0187,
+      "series": "MorphNet-v3 (3D Atlas Pretrained + Replay FT)"
+    },
+    {
+      "method_id": "sup_unet_small_n10",
+      "display_name": "Supervised ROI U-Net (Matched ~200K, N=10)",
+      "family": "supervised",
+      "num_labeled_instances": 10,
+      "num_parameters": 262118,
+      "model_size_kb": 511.95,
+      "train_seconds": 22.29,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.4897,
+      "sem5_miou_ci": [
+        0.472,
+        0.5056
+      ],
+      "coarse3_miou": 0.7429,
+      "coarse3_miou_ci": [
+        0.7219,
+        0.7635
+      ],
+      "davis_j": 0.4897,
+      "davis_f": 0.4995,
+      "davis_jf": 0.4946,
+      "davis_jf_ci": [
+        0.4755,
+        0.512
+      ],
+      "pixel_acc": 0.8621,
+      "per_part_miou": {
+        "head": 0.4884,
+        "snout": 0.2964,
+        "ear": 0.0561,
+        "torso": 0.8848,
+        "tail": 0.7226
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.4954,
+        "calms_resident_intruder": 0.6314,
+        "curled_grooming": 0.5433,
+        "ir_night_explore": 0.4807,
+        "rearing_oblique": 0.1785,
+        "same_strain_c57_huddle": 0.5259,
+        "social_huddle": 0.4734,
+        "ventral_glass_gait": 0.5289,
+        "wire_bar_occluded": 0.498
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.7897,
+        "calms_resident_intruder": 0.8649,
+        "curled_grooming": 0.8231,
+        "ir_night_explore": 0.7298,
+        "rearing_oblique": 0.321,
+        "same_strain_c57_huddle": 0.7916,
+        "social_huddle": 0.7654,
+        "ventral_glass_gait": 0.7426,
+        "wire_bar_occluded": 0.7912
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0741,
+      "pose_p50_norm": 0.0574,
+      "pose_pck_020": 0.9129,
+      "pose_chirality_acc": 0.945,
+      "ms_per_instance": 10.28,
+      "fps": 97.31,
+      "mean_uncertainty": 0.3887,
+      "failure_detection_auroc": 0.9812,
+      "selective_miou_curve": {
+        "100%": 0.4897,
+        "90%": 0.5242,
+        "80%": 0.5356,
+        "70%": 0.5484,
+        "60%": 0.5553
+      },
+      "temporal_part_stability": 0.984,
+      "temporal_head_jitter_norm": 0.0265,
+      "series": "Supervised ROI U-Net (Matched ~200K, Scratch)"
+    },
+    {
+      "method_id": "sup_unet_large_n10",
+      "display_name": "Supervised ROI U-Net (Large ~1.2M, N=10)",
+      "family": "supervised",
+      "num_labeled_instances": 10,
+      "num_parameters": 1492462,
+      "model_size_kb": 2914.96,
+      "train_seconds": 42.85,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.5387,
+      "sem5_miou_ci": [
+        0.5165,
+        0.5588
+      ],
+      "coarse3_miou": 0.7031,
+      "coarse3_miou_ci": [
+        0.6778,
+        0.7263
+      ],
+      "davis_j": 0.5387,
+      "davis_f": 0.5698,
+      "davis_jf": 0.5542,
+      "davis_jf_ci": [
+        0.5308,
+        0.5757
+      ],
+      "pixel_acc": 0.8657,
+      "per_part_miou": {
+        "head": 0.3713,
+        "snout": 0.5488,
+        "ear": 0.1261,
+        "torso": 0.8737,
+        "tail": 0.7735
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.6073,
+        "calms_resident_intruder": 0.6228,
+        "curled_grooming": 0.6037,
+        "ir_night_explore": 0.6202,
+        "rearing_oblique": 0.1388,
+        "same_strain_c57_huddle": 0.549,
+        "social_huddle": 0.4902,
+        "ventral_glass_gait": 0.5983,
+        "wire_bar_occluded": 0.5897
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.7673,
+        "calms_resident_intruder": 0.8518,
+        "curled_grooming": 0.7846,
+        "ir_night_explore": 0.7465,
+        "rearing_oblique": 0.2314,
+        "same_strain_c57_huddle": 0.6968,
+        "social_huddle": 0.6607,
+        "ventral_glass_gait": 0.7548,
+        "wire_bar_occluded": 0.7785
+      },
+      "polarity_accuracy": 0.9574,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.1138,
+      "pose_p50_norm": 0.0569,
+      "pose_pck_020": 0.88,
+      "pose_chirality_acc": 0.945,
+      "ms_per_instance": 14.21,
+      "fps": 70.38,
+      "mean_uncertainty": 0.2779,
+      "failure_detection_auroc": 0.6775,
+      "selective_miou_curve": {
+        "100%": 0.5387,
+        "90%": 0.5831,
+        "80%": 0.5881,
+        "70%": 0.5873,
+        "60%": 0.5766
+      },
+      "temporal_part_stability": 0.9868,
+      "temporal_head_jitter_norm": 0.0228,
+      "series": "Supervised ROI U-Net (Large ~1.2M, Scratch)"
+    },
+    {
+      "method_id": "morphnet_v3_ft_n25",
+      "display_name": "MorphNet-v3 (Atlas+Replay, N=25)",
+      "family": "hybrid",
+      "num_labeled_instances": 25,
+      "num_parameters": 234070,
+      "model_size_kb": 647.09,
+      "train_seconds": 123.21,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.6843,
+      "sem5_miou_ci": [
+        0.6625,
+        0.7043
+      ],
+      "coarse3_miou": 0.842,
+      "coarse3_miou_ci": [
+        0.8226,
+        0.8599
+      ],
+      "davis_j": 0.6843,
+      "davis_f": 0.6886,
+      "davis_jf": 0.6865,
+      "davis_jf_ci": [
+        0.6639,
+        0.7071
+      ],
+      "pixel_acc": 0.9234,
+      "per_part_miou": {
+        "head": 0.7373,
+        "snout": 0.5568,
+        "ear": 0.3778,
+        "torso": 0.9288,
+        "tail": 0.8244
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7748,
+        "calms_resident_intruder": 0.6733,
+        "curled_grooming": 0.6311,
+        "ir_night_explore": 0.7677,
+        "rearing_oblique": 0.3281,
+        "same_strain_c57_huddle": 0.776,
+        "social_huddle": 0.7823,
+        "ventral_glass_gait": 0.681,
+        "wire_bar_occluded": 0.6918
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.9107,
+        "calms_resident_intruder": 0.8807,
+        "curled_grooming": 0.887,
+        "ir_night_explore": 0.9159,
+        "rearing_oblique": 0.4818,
+        "same_strain_c57_huddle": 0.9181,
+        "social_huddle": 0.9085,
+        "ventral_glass_gait": 0.795,
+        "wire_bar_occluded": 0.824
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.044,
+      "pose_p50_norm": 0.0233,
+      "pose_pck_020": 0.9521,
+      "pose_chirality_acc": 0.99,
+      "ms_per_instance": 27.85,
+      "fps": 35.91,
+      "mean_uncertainty": 0.0679,
+      "failure_detection_auroc": 0.7223,
+      "selective_miou_curve": {
+        "100%": 0.6843,
+        "90%": 0.7112,
+        "80%": 0.7201,
+        "70%": 0.7342,
+        "60%": 0.7409
+      },
+      "temporal_part_stability": 0.9821,
+      "temporal_head_jitter_norm": 0.0177,
+      "series": "MorphNet-v3 (3D Atlas Pretrained + Replay FT)"
+    },
+    {
+      "method_id": "sup_unet_small_n25",
+      "display_name": "Supervised ROI U-Net (Matched ~200K, N=25)",
+      "family": "supervised",
+      "num_labeled_instances": 25,
+      "num_parameters": 262118,
+      "model_size_kb": 511.95,
+      "train_seconds": 23.34,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.5378,
+      "sem5_miou_ci": [
+        0.5184,
+        0.5553
+      ],
+      "coarse3_miou": 0.7659,
+      "coarse3_miou_ci": [
+        0.7411,
+        0.7882
+      ],
+      "davis_j": 0.5378,
+      "davis_f": 0.5403,
+      "davis_jf": 0.5391,
+      "davis_jf_ci": [
+        0.5199,
+        0.5566
+      ],
+      "pixel_acc": 0.8927,
+      "per_part_miou": {
+        "head": 0.5706,
+        "snout": 0.4561,
+        "ear": 0.0,
+        "torso": 0.9013,
+        "tail": 0.7611
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.6105,
+        "calms_resident_intruder": 0.5429,
+        "curled_grooming": 0.635,
+        "ir_night_explore": 0.6233,
+        "rearing_oblique": 0.169,
+        "same_strain_c57_huddle": 0.5706,
+        "social_huddle": 0.5388,
+        "ventral_glass_gait": 0.582,
+        "wire_bar_occluded": 0.5514
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8331,
+        "calms_resident_intruder": 0.8819,
+        "curled_grooming": 0.8543,
+        "ir_night_explore": 0.8499,
+        "rearing_oblique": 0.2902,
+        "same_strain_c57_huddle": 0.7561,
+        "social_huddle": 0.7354,
+        "ventral_glass_gait": 0.8345,
+        "wire_bar_occluded": 0.8098
+      },
+      "polarity_accuracy": 0.9574,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0808,
+      "pose_p50_norm": 0.0469,
+      "pose_pck_020": 0.93,
+      "pose_chirality_acc": 0.96,
+      "ms_per_instance": 8.69,
+      "fps": 115.13,
+      "mean_uncertainty": 0.373,
+      "failure_detection_auroc": 0.7919,
+      "selective_miou_curve": {
+        "100%": 0.5378,
+        "90%": 0.5788,
+        "80%": 0.5855,
+        "70%": 0.588,
+        "60%": 0.5891
+      },
+      "temporal_part_stability": 0.9874,
+      "temporal_head_jitter_norm": 0.0223,
+      "series": "Supervised ROI U-Net (Matched ~200K, Scratch)"
+    },
+    {
+      "method_id": "sup_unet_large_n25",
+      "display_name": "Supervised ROI U-Net (Large ~1.2M, N=25)",
+      "family": "supervised",
+      "num_labeled_instances": 25,
+      "num_parameters": 1492462,
+      "model_size_kb": 2914.96,
+      "train_seconds": 46.72,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.5525,
+      "sem5_miou_ci": [
+        0.5322,
+        0.5711
+      ],
+      "coarse3_miou": 0.776,
+      "coarse3_miou_ci": [
+        0.7534,
+        0.7968
+      ],
+      "davis_j": 0.5525,
+      "davis_f": 0.5601,
+      "davis_jf": 0.5563,
+      "davis_jf_ci": [
+        0.5359,
+        0.5761
+      ],
+      "pixel_acc": 0.8929,
+      "per_part_miou": {
+        "head": 0.5353,
+        "snout": 0.4063,
+        "ear": 0.1184,
+        "torso": 0.9054,
+        "tail": 0.797
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.6239,
+        "calms_resident_intruder": 0.5834,
+        "curled_grooming": 0.5718,
+        "ir_night_explore": 0.6143,
+        "rearing_oblique": 0.2026,
+        "same_strain_c57_huddle": 0.6135,
+        "social_huddle": 0.5839,
+        "ventral_glass_gait": 0.5412,
+        "wire_bar_occluded": 0.5984
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8475,
+        "calms_resident_intruder": 0.8792,
+        "curled_grooming": 0.8414,
+        "ir_night_explore": 0.8187,
+        "rearing_oblique": 0.347,
+        "same_strain_c57_huddle": 0.7958,
+        "social_huddle": 0.7805,
+        "ventral_glass_gait": 0.7662,
+        "wire_bar_occluded": 0.8502
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0812,
+      "pose_p50_norm": 0.0424,
+      "pose_pck_020": 0.9029,
+      "pose_chirality_acc": 0.965,
+      "ms_per_instance": 13.6,
+      "fps": 73.52,
+      "mean_uncertainty": 0.2451,
+      "failure_detection_auroc": 0.6793,
+      "selective_miou_curve": {
+        "100%": 0.5525,
+        "90%": 0.5913,
+        "80%": 0.5982,
+        "70%": 0.6013,
+        "60%": 0.6045
+      },
+      "temporal_part_stability": 0.9878,
+      "temporal_head_jitter_norm": 0.0195,
+      "series": "Supervised ROI U-Net (Large ~1.2M, Scratch)"
+    },
+    {
+      "method_id": "morphnet_v3_ft_n50",
+      "display_name": "MorphNet-v3 (Atlas+Replay, N=50)",
+      "family": "hybrid",
+      "num_labeled_instances": 50,
+      "num_parameters": 234070,
+      "model_size_kb": 647.09,
+      "train_seconds": 132.18,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.6852,
+      "sem5_miou_ci": [
+        0.6655,
+        0.7037
+      ],
+      "coarse3_miou": 0.843,
+      "coarse3_miou_ci": [
+        0.8225,
+        0.8613
+      ],
+      "davis_j": 0.6852,
+      "davis_f": 0.6862,
+      "davis_jf": 0.6857,
+      "davis_jf_ci": [
+        0.6651,
+        0.7048
+      ],
+      "pixel_acc": 0.9239,
+      "per_part_miou": {
+        "head": 0.7193,
+        "snout": 0.5601,
+        "ear": 0.3961,
+        "torso": 0.931,
+        "tail": 0.8226
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7317,
+        "calms_resident_intruder": 0.709,
+        "curled_grooming": 0.6458,
+        "ir_night_explore": 0.7456,
+        "rearing_oblique": 0.3464,
+        "same_strain_c57_huddle": 0.7681,
+        "social_huddle": 0.7768,
+        "ventral_glass_gait": 0.6733,
+        "wire_bar_occluded": 0.7142
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.9105,
+        "calms_resident_intruder": 0.8818,
+        "curled_grooming": 0.8824,
+        "ir_night_explore": 0.9125,
+        "rearing_oblique": 0.4725,
+        "same_strain_c57_huddle": 0.9037,
+        "social_huddle": 0.9211,
+        "ventral_glass_gait": 0.8161,
+        "wire_bar_occluded": 0.8264
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0401,
+      "pose_p50_norm": 0.0185,
+      "pose_pck_020": 0.9607,
+      "pose_chirality_acc": 0.99,
+      "ms_per_instance": 21.49,
+      "fps": 46.53,
+      "mean_uncertainty": 0.0636,
+      "failure_detection_auroc": 0.6793,
+      "selective_miou_curve": {
+        "100%": 0.6852,
+        "90%": 0.7041,
+        "80%": 0.713,
+        "70%": 0.7144,
+        "60%": 0.717
+      },
+      "temporal_part_stability": 0.9835,
+      "temporal_head_jitter_norm": 0.0182,
+      "series": "MorphNet-v3 (3D Atlas Pretrained + Replay FT)"
+    },
+    {
+      "method_id": "sup_unet_small_n50",
+      "display_name": "Supervised ROI U-Net (Matched ~200K, N=50)",
+      "family": "supervised",
+      "num_labeled_instances": 50,
+      "num_parameters": 262118,
+      "model_size_kb": 511.95,
+      "train_seconds": 23.32,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.5524,
+      "sem5_miou_ci": [
+        0.5296,
+        0.5745
+      ],
+      "coarse3_miou": 0.7599,
+      "coarse3_miou_ci": [
+        0.7346,
+        0.7841
+      ],
+      "davis_j": 0.5524,
+      "davis_f": 0.5684,
+      "davis_jf": 0.5604,
+      "davis_jf_ci": [
+        0.536,
+        0.5843
+      ],
+      "pixel_acc": 0.8824,
+      "per_part_miou": {
+        "head": 0.5576,
+        "snout": 0.3571,
+        "ear": 0.2397,
+        "torso": 0.8999,
+        "tail": 0.7076
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.6157,
+        "calms_resident_intruder": 0.6406,
+        "curled_grooming": 0.6086,
+        "ir_night_explore": 0.6378,
+        "rearing_oblique": 0.1661,
+        "same_strain_c57_huddle": 0.5751,
+        "social_huddle": 0.4726,
+        "ventral_glass_gait": 0.6296,
+        "wire_bar_occluded": 0.6093
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8362,
+        "calms_resident_intruder": 0.8805,
+        "curled_grooming": 0.8186,
+        "ir_night_explore": 0.8324,
+        "rearing_oblique": 0.2834,
+        "same_strain_c57_huddle": 0.7509,
+        "social_huddle": 0.7094,
+        "ventral_glass_gait": 0.8409,
+        "wire_bar_occluded": 0.8436
+      },
+      "polarity_accuracy": 0.9574,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0793,
+      "pose_p50_norm": 0.035,
+      "pose_pck_020": 0.8936,
+      "pose_chirality_acc": 0.96,
+      "ms_per_instance": 7.81,
+      "fps": 128.0,
+      "mean_uncertainty": 0.2854,
+      "failure_detection_auroc": 0.8523,
+      "selective_miou_curve": {
+        "100%": 0.5524,
+        "90%": 0.5953,
+        "80%": 0.595,
+        "70%": 0.6088,
+        "60%": 0.6166
+      },
+      "temporal_part_stability": 0.9827,
+      "temporal_head_jitter_norm": 0.0283,
+      "series": "Supervised ROI U-Net (Matched ~200K, Scratch)"
+    },
+    {
+      "method_id": "sup_unet_large_n50",
+      "display_name": "Supervised ROI U-Net (Large ~1.2M, N=50)",
+      "family": "supervised",
+      "num_labeled_instances": 50,
+      "num_parameters": 1492462,
+      "model_size_kb": 2914.96,
+      "train_seconds": 49.09,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.525,
+      "sem5_miou_ci": [
+        0.5048,
+        0.5444
+      ],
+      "coarse3_miou": 0.7264,
+      "coarse3_miou_ci": [
+        0.7064,
+        0.7457
+      ],
+      "davis_j": 0.525,
+      "davis_f": 0.543,
+      "davis_jf": 0.534,
+      "davis_jf_ci": [
+        0.5133,
+        0.5545
+      ],
+      "pixel_acc": 0.8724,
+      "per_part_miou": {
+        "head": 0.4322,
+        "snout": 0.3751,
+        "ear": 0.159,
+        "torso": 0.8869,
+        "tail": 0.7825
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.5571,
+        "calms_resident_intruder": 0.6148,
+        "curled_grooming": 0.5794,
+        "ir_night_explore": 0.5435,
+        "rearing_oblique": 0.2363,
+        "same_strain_c57_huddle": 0.5446,
+        "social_huddle": 0.575,
+        "ventral_glass_gait": 0.5363,
+        "wire_bar_occluded": 0.4755
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.7782,
+        "calms_resident_intruder": 0.8319,
+        "curled_grooming": 0.7671,
+        "ir_night_explore": 0.7428,
+        "rearing_oblique": 0.4046,
+        "same_strain_c57_huddle": 0.7045,
+        "social_huddle": 0.7625,
+        "ventral_glass_gait": 0.7527,
+        "wire_bar_occluded": 0.7261
+      },
+      "polarity_accuracy": 0.9947,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.109,
+      "pose_p50_norm": 0.064,
+      "pose_pck_020": 0.8529,
+      "pose_chirality_acc": 0.845,
+      "ms_per_instance": 11.55,
+      "fps": 86.56,
+      "mean_uncertainty": 0.2213,
+      "failure_detection_auroc": 0.6411,
+      "selective_miou_curve": {
+        "100%": 0.525,
+        "90%": 0.5571,
+        "80%": 0.5581,
+        "70%": 0.5557,
+        "60%": 0.5421
+      },
+      "temporal_part_stability": 0.9786,
+      "temporal_head_jitter_norm": 0.0312,
+      "series": "Supervised ROI U-Net (Large ~1.2M, Scratch)"
+    },
+    {
+      "method_id": "morphnet_v3_ft_n200",
+      "display_name": "MorphNet-v3 (Atlas+Replay, N=200)",
+      "family": "hybrid",
+      "num_labeled_instances": 200,
+      "num_parameters": 234070,
+      "model_size_kb": 647.09,
+      "train_seconds": 417.84,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.6869,
+      "sem5_miou_ci": [
+        0.6675,
+        0.7054
+      ],
+      "coarse3_miou": 0.8505,
+      "coarse3_miou_ci": [
+        0.8304,
+        0.8684
+      ],
+      "davis_j": 0.6869,
+      "davis_f": 0.6883,
+      "davis_jf": 0.6876,
+      "davis_jf_ci": [
+        0.6675,
+        0.707
+      ],
+      "pixel_acc": 0.9265,
+      "per_part_miou": {
+        "head": 0.7319,
+        "snout": 0.5853,
+        "ear": 0.3595,
+        "torso": 0.9368,
+        "tail": 0.8236
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7376,
+        "calms_resident_intruder": 0.7425,
+        "curled_grooming": 0.6352,
+        "ir_night_explore": 0.716,
+        "rearing_oblique": 0.3527,
+        "same_strain_c57_huddle": 0.7898,
+        "social_huddle": 0.7822,
+        "ventral_glass_gait": 0.654,
+        "wire_bar_occluded": 0.7013
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.9176,
+        "calms_resident_intruder": 0.8917,
+        "curled_grooming": 0.8719,
+        "ir_night_explore": 0.9194,
+        "rearing_oblique": 0.4895,
+        "same_strain_c57_huddle": 0.9256,
+        "social_huddle": 0.9098,
+        "ventral_glass_gait": 0.8129,
+        "wire_bar_occluded": 0.8628
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0406,
+      "pose_p50_norm": 0.0188,
+      "pose_pck_020": 0.9571,
+      "pose_chirality_acc": 0.98,
+      "ms_per_instance": 20.26,
+      "fps": 49.37,
+      "mean_uncertainty": 0.0596,
+      "failure_detection_auroc": 0.7777,
+      "selective_miou_curve": {
+        "100%": 0.6869,
+        "90%": 0.7098,
+        "80%": 0.7255,
+        "70%": 0.7311,
+        "60%": 0.7358
+      },
+      "temporal_part_stability": 0.9822,
+      "temporal_head_jitter_norm": 0.0176,
+      "series": "MorphNet-v3 (3D Atlas Pretrained + Replay FT)"
+    },
+    {
+      "method_id": "sup_unet_small_n200",
+      "display_name": "Supervised ROI U-Net (Matched ~200K, N=200)",
+      "family": "supervised",
+      "num_labeled_instances": 200,
+      "num_parameters": 262118,
+      "model_size_kb": 511.95,
+      "train_seconds": 44.21,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.6383,
+      "sem5_miou_ci": [
+        0.6145,
+        0.6604
+      ],
+      "coarse3_miou": 0.7905,
+      "coarse3_miou_ci": [
+        0.7654,
+        0.813
+      ],
+      "davis_j": 0.6383,
+      "davis_f": 0.6598,
+      "davis_jf": 0.6491,
+      "davis_jf_ci": [
+        0.6234,
+        0.6734
+      ],
+      "pixel_acc": 0.8926,
+      "per_part_miou": {
+        "head": 0.5927,
+        "snout": 0.61,
+        "ear": 0.2793,
+        "torso": 0.9013,
+        "tail": 0.8082
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7286,
+        "calms_resident_intruder": 0.7013,
+        "curled_grooming": 0.6668,
+        "ir_night_explore": 0.7208,
+        "rearing_oblique": 0.1733,
+        "same_strain_c57_huddle": 0.691,
+        "social_huddle": 0.6657,
+        "ventral_glass_gait": 0.6308,
+        "wire_bar_occluded": 0.7123
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8671,
+        "calms_resident_intruder": 0.8922,
+        "curled_grooming": 0.8303,
+        "ir_night_explore": 0.8607,
+        "rearing_oblique": 0.3021,
+        "same_strain_c57_huddle": 0.8374,
+        "social_huddle": 0.7991,
+        "ventral_glass_gait": 0.8016,
+        "wire_bar_occluded": 0.8648
+      },
+      "polarity_accuracy": 0.9628,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0723,
+      "pose_p50_norm": 0.0296,
+      "pose_pck_020": 0.915,
+      "pose_chirality_acc": 0.945,
+      "ms_per_instance": 8.08,
+      "fps": 123.75,
+      "mean_uncertainty": 0.1301,
+      "failure_detection_auroc": 0.8399,
+      "selective_miou_curve": {
+        "100%": 0.6383,
+        "90%": 0.69,
+        "80%": 0.698,
+        "70%": 0.7038,
+        "60%": 0.7035
+      },
+      "temporal_part_stability": 0.986,
+      "temporal_head_jitter_norm": 0.0194,
+      "series": "Supervised ROI U-Net (Matched ~200K, Scratch)"
+    },
+    {
+      "method_id": "sup_unet_large_n200",
+      "display_name": "Supervised ROI U-Net (Large ~1.2M, N=200)",
+      "family": "supervised",
+      "num_labeled_instances": 200,
+      "num_parameters": 1492462,
+      "model_size_kb": 2914.96,
+      "train_seconds": 93.08,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.6213,
+      "sem5_miou_ci": [
+        0.5943,
+        0.6455
+      ],
+      "coarse3_miou": 0.7993,
+      "coarse3_miou_ci": [
+        0.7717,
+        0.8242
+      ],
+      "davis_j": 0.6213,
+      "davis_f": 0.6412,
+      "davis_jf": 0.6312,
+      "davis_jf_ci": [
+        0.6032,
+        0.6579
+      ],
+      "pixel_acc": 0.8965,
+      "per_part_miou": {
+        "head": 0.5883,
+        "snout": 0.4935,
+        "ear": 0.2788,
+        "torso": 0.9059,
+        "tail": 0.8399
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7387,
+        "calms_resident_intruder": 0.6598,
+        "curled_grooming": 0.5956,
+        "ir_night_explore": 0.7448,
+        "rearing_oblique": 0.1446,
+        "same_strain_c57_huddle": 0.6349,
+        "social_huddle": 0.6697,
+        "ventral_glass_gait": 0.6845,
+        "wire_bar_occluded": 0.6609
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8896,
+        "calms_resident_intruder": 0.8767,
+        "curled_grooming": 0.8365,
+        "ir_night_explore": 0.8887,
+        "rearing_oblique": 0.2476,
+        "same_strain_c57_huddle": 0.8421,
+        "social_huddle": 0.8442,
+        "ventral_glass_gait": 0.8268,
+        "wire_bar_occluded": 0.8744
+      },
+      "polarity_accuracy": 0.9574,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0931,
+      "pose_p50_norm": 0.0318,
+      "pose_pck_020": 0.8857,
+      "pose_chirality_acc": 0.9,
+      "ms_per_instance": 12.05,
+      "fps": 83.0,
+      "mean_uncertainty": 0.0849,
+      "failure_detection_auroc": 0.8113,
+      "selective_miou_curve": {
+        "100%": 0.6213,
+        "90%": 0.6743,
+        "80%": 0.6728,
+        "70%": 0.6853,
+        "60%": 0.6943
+      },
+      "temporal_part_stability": 0.9859,
+      "temporal_head_jitter_norm": 0.0232,
+      "series": "Supervised ROI U-Net (Large ~1.2M, Scratch)"
+    }
+  ],
+  "ood_generalization": [
+    {
+      "method_id": "ants_syn_plus",
+      "display_name": "ANTs 3D-Atlas SyN+ (Ours, 0-shot)",
+      "short_name": "ANTs SyN+ (0-shot)",
+      "in_domain_sem5": 0.6112,
+      "ood_macro_sem5": 0.4977,
+      "per_scenario_sem5": {
+        "arena_explore": 0.6049,
+        "calms_resident_intruder": 0.6175,
+        "curled_grooming": 0.5606,
+        "ir_night_explore": 0.61,
+        "rearing_oblique": 0.298,
+        "same_strain_c57_huddle": 0.4022,
+        "social_huddle": 0.3872,
+        "ventral_glass_gait": 0.6144,
+        "wire_bar_occluded": 0.6115
+      }
+    },
+    {
+      "method_id": "morphnet_v3_zs",
+      "display_name": "MorphNet-v3 (0-shot Syn, PT)",
+      "short_name": "MorphNet-v3 (0-shot)",
+      "in_domain_sem5": 0.6535,
+      "ood_macro_sem5": 0.6345,
+      "per_scenario_sem5": {
+        "arena_explore": 0.737,
+        "calms_resident_intruder": 0.57,
+        "curled_grooming": 0.6332,
+        "ir_night_explore": 0.7179,
+        "rearing_oblique": 0.3231,
+        "same_strain_c57_huddle": 0.7483,
+        "social_huddle": 0.7512,
+        "ventral_glass_gait": 0.6025,
+        "wire_bar_occluded": 0.6654
+      }
+    },
+    {
+      "method_id": "atlas_hybrid_zs",
+      "display_name": "MorphAtlas Hybrid Bayesian (0-shot, Ours)",
+      "short_name": "Hybrid Bayesian (0-shot)",
+      "in_domain_sem5": 0.6769,
+      "ood_macro_sem5": 0.6691,
+      "per_scenario_sem5": {
+        "arena_explore": 0.7389,
+        "calms_resident_intruder": 0.6149,
+        "curled_grooming": 0.64,
+        "ir_night_explore": 0.7416,
+        "rearing_oblique": 0.3812,
+        "same_strain_c57_huddle": 0.7464,
+        "social_huddle": 0.7742,
+        "ventral_glass_gait": 0.6734,
+        "wire_bar_occluded": 0.7268
+      }
+    },
+    {
+      "method_id": "sup_unet_small_n25",
+      "display_name": "Supervised ROI U-Net (Matched ~200K, N=25)",
+      "short_name": "Sup U-Net (N=25)",
+      "in_domain_sem5": 0.5767,
+      "ood_macro_sem5": 0.5243,
+      "per_scenario_sem5": {
+        "arena_explore": 0.6105,
+        "calms_resident_intruder": 0.5429,
+        "curled_grooming": 0.635,
+        "ir_night_explore": 0.6233,
+        "rearing_oblique": 0.169,
+        "same_strain_c57_huddle": 0.5706,
+        "social_huddle": 0.5388,
+        "ventral_glass_gait": 0.582,
+        "wire_bar_occluded": 0.5514
+      }
+    },
+    {
+      "method_id": "morphnet_v3_ft_n25",
+      "display_name": "MorphNet-v3 (Atlas+Replay, N=25)",
+      "short_name": "MorphNet-v3 (N=25)",
+      "in_domain_sem5": 0.724,
+      "ood_macro_sem5": 0.6654,
+      "per_scenario_sem5": {
+        "arena_explore": 0.7748,
+        "calms_resident_intruder": 0.6733,
+        "curled_grooming": 0.6311,
+        "ir_night_explore": 0.7677,
+        "rearing_oblique": 0.3281,
+        "same_strain_c57_huddle": 0.776,
+        "social_huddle": 0.7823,
+        "ventral_glass_gait": 0.681,
+        "wire_bar_occluded": 0.6918
+      }
+    },
+    {
+      "method_id": "sup_unet_large_n200",
+      "display_name": "Supervised ROI U-Net (Large ~1.2M, N=200)",
+      "short_name": "Sup U-Net 1.2M (N=200)",
+      "in_domain_sem5": 0.6992,
+      "ood_macro_sem5": 0.5907,
+      "per_scenario_sem5": {
+        "arena_explore": 0.7387,
+        "calms_resident_intruder": 0.6598,
+        "curled_grooming": 0.5956,
+        "ir_night_explore": 0.7448,
+        "rearing_oblique": 0.1446,
+        "same_strain_c57_huddle": 0.6349,
+        "social_huddle": 0.6697,
+        "ventral_glass_gait": 0.6845,
+        "wire_bar_occluded": 0.6609
+      }
+    },
+    {
+      "method_id": "sup_unet_large_aug_n200",
+      "display_name": "Supervised ROI U-Net (1.2M + Domain Aug, N=200)",
+      "short_name": "Sup 1.2M+Aug (N=200)",
+      "in_domain_sem5": 0.6862,
+      "ood_macro_sem5": 0.603,
+      "per_scenario_sem5": {
+        "arena_explore": 0.7193,
+        "calms_resident_intruder": 0.6531,
+        "curled_grooming": 0.5828,
+        "ir_night_explore": 0.7259,
+        "rearing_oblique": 0.2477,
+        "same_strain_c57_huddle": 0.6269,
+        "social_huddle": 0.6917,
+        "ventral_glass_gait": 0.6946,
+        "wire_bar_occluded": 0.651
+      }
+    },
+    {
+      "method_id": "morphnet_v3_ft_n200",
+      "display_name": "MorphNet-v3 (Atlas+Replay, N=200)",
+      "short_name": "MorphNet-v3 (N=200)",
+      "in_domain_sem5": 0.7401,
+      "ood_macro_sem5": 0.6616,
+      "per_scenario_sem5": {
+        "arena_explore": 0.7376,
+        "calms_resident_intruder": 0.7425,
+        "curled_grooming": 0.6352,
+        "ir_night_explore": 0.716,
+        "rearing_oblique": 0.3527,
+        "same_strain_c57_huddle": 0.7898,
+        "social_huddle": 0.7822,
+        "ventral_glass_gait": 0.654,
+        "wire_bar_occluded": 0.7013
+      }
+    }
+  ],
+  "ablations": [
+    {
+      "method_id": "ants_rigid_only",
+      "display_name": "ANTs 3D-Atlas Rigid Only (no SyN)",
+      "family": "ablation",
+      "num_labeled_instances": 0,
+      "num_parameters": 0,
+      "model_size_kb": 0.0,
+      "train_seconds": 0.0,
+      "backend": "numpy_cv2",
+      "n_instances": 200,
+      "sem5_miou": 0.4696,
+      "sem5_miou_ci": [
+        0.4496,
+        0.488
+      ],
+      "coarse3_miou": 0.6991,
+      "coarse3_miou_ci": [
+        0.6765,
+        0.7206
+      ],
+      "davis_j": 0.4696,
+      "davis_f": 0.477,
+      "davis_jf": 0.4733,
+      "davis_jf_ci": [
+        0.4517,
+        0.4937
+      ],
+      "pixel_acc": 0.8817,
+      "per_part_miou": {
+        "head": 0.5734,
+        "snout": 0.2135,
+        "ear": 0.1817,
+        "torso": 0.8996,
+        "tail": 0.4913
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.5357,
+        "calms_resident_intruder": 0.5161,
+        "curled_grooming": 0.508,
+        "ir_night_explore": 0.5448,
+        "rearing_oblique": 0.2903,
+        "same_strain_c57_huddle": 0.3765,
+        "social_huddle": 0.3668,
+        "ventral_glass_gait": 0.5721,
+        "wire_bar_occluded": 0.5251
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.7515,
+        "calms_resident_intruder": 0.7945,
+        "curled_grooming": 0.7694,
+        "ir_night_explore": 0.7845,
+        "rearing_oblique": 0.5457,
+        "same_strain_c57_huddle": 0.5966,
+        "social_huddle": 0.5303,
+        "ventral_glass_gait": 0.8005,
+        "wire_bar_occluded": 0.738
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0689,
+      "pose_p50_norm": 0.0495,
+      "pose_pck_020": 0.9479,
+      "pose_chirality_acc": 0.975,
+      "ms_per_instance": 72.37,
+      "fps": 13.82,
+      "mean_uncertainty": 0.1087,
+      "failure_detection_auroc": 0.3805,
+      "selective_miou_curve": {
+        "100%": 0.4696,
+        "90%": 0.468,
+        "80%": 0.4683,
+        "70%": 0.4592,
+        "60%": 0.452
+      },
+      "temporal_part_stability": 0.9411,
+      "temporal_head_jitter_norm": 0.0288
+    },
+    {
+      "method_id": "ants_syn_v1",
+      "display_name": "ANTs 3D-Atlas SyN (Mask+SDF only)",
+      "family": "ablation",
+      "num_labeled_instances": 0,
+      "num_parameters": 0,
+      "model_size_kb": 0.0,
+      "train_seconds": 0.0,
+      "backend": "numpy_cv2",
+      "n_instances": 200,
+      "sem5_miou": 0.517,
+      "sem5_miou_ci": [
+        0.4941,
+        0.5386
+      ],
+      "coarse3_miou": 0.729,
+      "coarse3_miou_ci": [
+        0.7047,
+        0.7527
+      ],
+      "davis_j": 0.517,
+      "davis_f": 0.5266,
+      "davis_jf": 0.5218,
+      "davis_jf_ci": [
+        0.4974,
+        0.5457
+      ],
+      "pixel_acc": 0.8905,
+      "per_part_miou": {
+        "head": 0.5958,
+        "snout": 0.3222,
+        "ear": 0.2042,
+        "torso": 0.9062,
+        "tail": 0.5729
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.6131,
+        "calms_resident_intruder": 0.5648,
+        "curled_grooming": 0.5683,
+        "ir_night_explore": 0.616,
+        "rearing_oblique": 0.3057,
+        "same_strain_c57_huddle": 0.4207,
+        "social_huddle": 0.386,
+        "ventral_glass_gait": 0.626,
+        "wire_bar_occluded": 0.5662
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8157,
+        "calms_resident_intruder": 0.8007,
+        "curled_grooming": 0.835,
+        "ir_night_explore": 0.81,
+        "rearing_oblique": 0.5532,
+        "same_strain_c57_huddle": 0.6392,
+        "social_huddle": 0.5401,
+        "ventral_glass_gait": 0.8374,
+        "wire_bar_occluded": 0.7594
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0643,
+      "pose_p50_norm": 0.0461,
+      "pose_pck_020": 0.9521,
+      "pose_chirality_acc": 0.985,
+      "ms_per_instance": 88.17,
+      "fps": 11.34,
+      "mean_uncertainty": 0.0852,
+      "failure_detection_auroc": 0.6663,
+      "selective_miou_curve": {
+        "100%": 0.517,
+        "90%": 0.53,
+        "80%": 0.537,
+        "70%": 0.5484,
+        "60%": 0.5503
+      },
+      "temporal_part_stability": 0.9456,
+      "temporal_head_jitter_norm": 0.0271
+    },
+    {
+      "method_id": "ants_syn_bridge",
+      "display_name": "ANTs SyN (+ Occlusion Bridge)",
+      "family": "ablation",
+      "num_labeled_instances": 0,
+      "num_parameters": 0,
+      "model_size_kb": 0.0,
+      "train_seconds": 0.0,
+      "backend": "numpy_cv2",
+      "n_instances": 200,
+      "sem5_miou": 0.5212,
+      "sem5_miou_ci": [
+        0.4998,
+        0.5423
+      ],
+      "coarse3_miou": 0.7316,
+      "coarse3_miou_ci": [
+        0.7077,
+        0.7539
+      ],
+      "davis_j": 0.5212,
+      "davis_f": 0.5305,
+      "davis_jf": 0.5259,
+      "davis_jf_ci": [
+        0.503,
+        0.5486
+      ],
+      "pixel_acc": 0.8903,
+      "per_part_miou": {
+        "head": 0.5959,
+        "snout": 0.3264,
+        "ear": 0.2126,
+        "torso": 0.9054,
+        "tail": 0.5829
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.6131,
+        "calms_resident_intruder": 0.574,
+        "curled_grooming": 0.5683,
+        "ir_night_explore": 0.616,
+        "rearing_oblique": 0.3057,
+        "same_strain_c57_huddle": 0.4207,
+        "social_huddle": 0.386,
+        "ventral_glass_gait": 0.626,
+        "wire_bar_occluded": 0.5956
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8157,
+        "calms_resident_intruder": 0.7912,
+        "curled_grooming": 0.835,
+        "ir_night_explore": 0.81,
+        "rearing_oblique": 0.5532,
+        "same_strain_c57_huddle": 0.6392,
+        "social_huddle": 0.5401,
+        "ventral_glass_gait": 0.8374,
+        "wire_bar_occluded": 0.7987
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0643,
+      "pose_p50_norm": 0.0461,
+      "pose_pck_020": 0.9529,
+      "pose_chirality_acc": 0.985,
+      "ms_per_instance": 89.73,
+      "fps": 11.15,
+      "mean_uncertainty": 0.0842,
+      "failure_detection_auroc": 0.7007,
+      "selective_miou_curve": {
+        "100%": 0.5212,
+        "90%": 0.534,
+        "80%": 0.5452,
+        "70%": 0.5559,
+        "60%": 0.56
+      },
+      "temporal_part_stability": 0.9473,
+      "temporal_head_jitter_norm": 0.0271
+    },
+    {
+      "method_id": "ants_syn_rgb",
+      "display_name": "ANTs SyN (+ Bridge + RGB Saliency)",
+      "family": "ablation",
+      "num_labeled_instances": 0,
+      "num_parameters": 0,
+      "model_size_kb": 0.0,
+      "train_seconds": 0.0,
+      "backend": "numpy_cv2",
+      "n_instances": 200,
+      "sem5_miou": 0.5222,
+      "sem5_miou_ci": [
+        0.5005,
+        0.5431
+      ],
+      "coarse3_miou": 0.7318,
+      "coarse3_miou_ci": [
+        0.7076,
+        0.7542
+      ],
+      "davis_j": 0.5222,
+      "davis_f": 0.5304,
+      "davis_jf": 0.5263,
+      "davis_jf_ci": [
+        0.5036,
+        0.5488
+      ],
+      "pixel_acc": 0.8895,
+      "per_part_miou": {
+        "head": 0.5934,
+        "snout": 0.3256,
+        "ear": 0.2184,
+        "torso": 0.9045,
+        "tail": 0.5862
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.614,
+        "calms_resident_intruder": 0.5741,
+        "curled_grooming": 0.5687,
+        "ir_night_explore": 0.6184,
+        "rearing_oblique": 0.3054,
+        "same_strain_c57_huddle": 0.4221,
+        "social_huddle": 0.3871,
+        "ventral_glass_gait": 0.6243,
+        "wire_bar_occluded": 0.6003
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8151,
+        "calms_resident_intruder": 0.7919,
+        "curled_grooming": 0.834,
+        "ir_night_explore": 0.8109,
+        "rearing_oblique": 0.5525,
+        "same_strain_c57_huddle": 0.6399,
+        "social_huddle": 0.5394,
+        "ventral_glass_gait": 0.8361,
+        "wire_bar_occluded": 0.8028
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0649,
+      "pose_p50_norm": 0.0471,
+      "pose_pck_020": 0.9507,
+      "pose_chirality_acc": 0.985,
+      "ms_per_instance": 100.13,
+      "fps": 9.99,
+      "mean_uncertainty": 0.0843,
+      "failure_detection_auroc": 0.6692,
+      "selective_miou_curve": {
+        "100%": 0.5222,
+        "90%": 0.5351,
+        "80%": 0.5475,
+        "70%": 0.5533,
+        "60%": 0.5598
+      },
+      "temporal_part_stability": 0.9473,
+      "temporal_head_jitter_norm": 0.028
+    },
+    {
+      "method_id": "ants_syn_plus",
+      "display_name": "ANTs 3D-Atlas SyN+ (Ours, 0-shot)",
+      "family": "zero_shot_reg",
+      "num_labeled_instances": 0,
+      "num_parameters": 0,
+      "model_size_kb": 0.0,
+      "train_seconds": 0.0,
+      "backend": "numpy_cv2",
+      "n_instances": 200,
+      "sem5_miou": 0.5229,
+      "sem5_miou_ci": [
+        0.5017,
+        0.5437
+      ],
+      "coarse3_miou": 0.7406,
+      "coarse3_miou_ci": [
+        0.7178,
+        0.7636
+      ],
+      "davis_j": 0.5229,
+      "davis_f": 0.5327,
+      "davis_jf": 0.5278,
+      "davis_jf_ci": [
+        0.5046,
+        0.5502
+      ],
+      "pixel_acc": 0.8883,
+      "per_part_miou": {
+        "head": 0.5794,
+        "snout": 0.3194,
+        "ear": 0.2135,
+        "torso": 0.9054,
+        "tail": 0.6166
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.6049,
+        "calms_resident_intruder": 0.6175,
+        "curled_grooming": 0.5606,
+        "ir_night_explore": 0.61,
+        "rearing_oblique": 0.298,
+        "same_strain_c57_huddle": 0.4022,
+        "social_huddle": 0.3872,
+        "ventral_glass_gait": 0.6144,
+        "wire_bar_occluded": 0.6115
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8151,
+        "calms_resident_intruder": 0.844,
+        "curled_grooming": 0.834,
+        "ir_night_explore": 0.8109,
+        "rearing_oblique": 0.5549,
+        "same_strain_c57_huddle": 0.6388,
+        "social_huddle": 0.5483,
+        "ventral_glass_gait": 0.8361,
+        "wire_bar_occluded": 0.8042
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0612,
+      "pose_p50_norm": 0.0454,
+      "pose_pck_020": 0.96,
+      "pose_chirality_acc": 0.985,
+      "ms_per_instance": 98.44,
+      "fps": 10.16,
+      "mean_uncertainty": 0.0867,
+      "failure_detection_auroc": 0.6968,
+      "selective_miou_curve": {
+        "100%": 0.5229,
+        "90%": 0.5332,
+        "80%": 0.5461,
+        "70%": 0.5549,
+        "60%": 0.5666
+      },
+      "temporal_part_stability": 0.9493,
+      "temporal_head_jitter_norm": 0.0276
+    },
+    {
+      "method_id": "morphnet_v2_no_diffeo_cov",
+      "display_name": "MorphNet Ablation: v2 (No Gauss-SVF/Jac/COV)",
+      "family": "ablation",
+      "num_labeled_instances": 0,
+      "num_parameters": 229413,
+      "model_size_kb": 635.96,
+      "train_seconds": 174.28,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.613,
+      "sem5_miou_ci": [
+        0.5926,
+        0.6315
+      ],
+      "coarse3_miou": 0.7873,
+      "coarse3_miou_ci": [
+        0.7675,
+        0.8051
+      ],
+      "davis_j": 0.613,
+      "davis_f": 0.6256,
+      "davis_jf": 0.6193,
+      "davis_jf_ci": [
+        0.5992,
+        0.638
+      ],
+      "pixel_acc": 0.8661,
+      "per_part_miou": {
+        "head": 0.563,
+        "snout": 0.5102,
+        "ear": 0.295,
+        "torso": 0.8672,
+        "tail": 0.8401
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7,
+        "calms_resident_intruder": 0.5243,
+        "curled_grooming": 0.5354,
+        "ir_night_explore": 0.6796,
+        "rearing_oblique": 0.3556,
+        "same_strain_c57_huddle": 0.7033,
+        "social_huddle": 0.7283,
+        "ventral_glass_gait": 0.5574,
+        "wire_bar_occluded": 0.7057
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8728,
+        "calms_resident_intruder": 0.6953,
+        "curled_grooming": 0.7451,
+        "ir_night_explore": 0.8579,
+        "rearing_oblique": 0.5255,
+        "same_strain_c57_huddle": 0.8863,
+        "social_huddle": 0.8851,
+        "ventral_glass_gait": 0.7177,
+        "wire_bar_occluded": 0.8804
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.01058,
+      "pose_mae_norm": 0.0613,
+      "pose_p50_norm": 0.0356,
+      "pose_pck_020": 0.9336,
+      "pose_chirality_acc": 0.96,
+      "ms_per_instance": 23.64,
+      "fps": 42.3,
+      "mean_uncertainty": 0.1303,
+      "failure_detection_auroc": 0.8021,
+      "selective_miou_curve": {
+        "100%": 0.613,
+        "90%": 0.6342,
+        "80%": 0.6454,
+        "70%": 0.6506,
+        "60%": 0.661
+      },
+      "temporal_part_stability": 0.9791,
+      "temporal_head_jitter_norm": 0.0162
+    },
+    {
+      "method_id": "morphnet_svf_only",
+      "display_name": "MorphNet-v3 Ablation: Pure Diffeo SVF Only",
+      "family": "ablation",
+      "num_labeled_instances": 0,
+      "num_parameters": 234070,
+      "model_size_kb": 646.97,
+      "train_seconds": 265.9,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.5024,
+      "sem5_miou_ci": [
+        0.4877,
+        0.5162
+      ],
+      "coarse3_miou": 0.7329,
+      "coarse3_miou_ci": [
+        0.7128,
+        0.7507
+      ],
+      "davis_j": 0.5024,
+      "davis_f": 0.5433,
+      "davis_jf": 0.5229,
+      "davis_jf_ci": [
+        0.5078,
+        0.5376
+      ],
+      "pixel_acc": 0.822,
+      "per_part_miou": {
+        "head": 0.4611,
+        "snout": 0.3872,
+        "ear": 0.1056,
+        "torso": 0.846,
+        "tail": 0.7216
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.5634,
+        "calms_resident_intruder": 0.4591,
+        "curled_grooming": 0.4187,
+        "ir_night_explore": 0.5627,
+        "rearing_oblique": 0.3094,
+        "same_strain_c57_huddle": 0.577,
+        "social_huddle": 0.5375,
+        "ventral_glass_gait": 0.5052,
+        "wire_bar_occluded": 0.5795
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8313,
+        "calms_resident_intruder": 0.6005,
+        "curled_grooming": 0.6314,
+        "ir_night_explore": 0.8275,
+        "rearing_oblique": 0.5668,
+        "same_strain_c57_huddle": 0.8248,
+        "social_huddle": 0.8027,
+        "ventral_glass_gait": 0.6746,
+        "wire_bar_occluded": 0.8414
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0888,
+      "pose_p50_norm": 0.0525,
+      "pose_pck_020": 0.8707,
+      "pose_chirality_acc": 0.94,
+      "ms_per_instance": 24.18,
+      "fps": 41.36,
+      "mean_uncertainty": 0.1212,
+      "failure_detection_auroc": 0.8395,
+      "selective_miou_curve": {
+        "100%": 0.5024,
+        "90%": 0.5177,
+        "80%": 0.5272,
+        "70%": 0.531,
+        "60%": 0.533
+      },
+      "temporal_part_stability": 0.9813,
+      "temporal_head_jitter_norm": 0.0156
+    },
+    {
+      "method_id": "morphnet_direct_only",
+      "display_name": "MorphNet-v3 Ablation: Direct Head Only (no SVF)",
+      "family": "ablation",
+      "num_labeled_instances": 0,
+      "num_parameters": 234070,
+      "model_size_kb": 646.97,
+      "train_seconds": 258.54,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.5913,
+      "sem5_miou_ci": [
+        0.572,
+        0.6089
+      ],
+      "coarse3_miou": 0.8054,
+      "coarse3_miou_ci": [
+        0.7862,
+        0.8231
+      ],
+      "davis_j": 0.5913,
+      "davis_f": 0.5953,
+      "davis_jf": 0.5933,
+      "davis_jf_ci": [
+        0.5744,
+        0.611
+      ],
+      "pixel_acc": 0.8892,
+      "per_part_miou": {
+        "head": 0.5846,
+        "snout": 0.4016,
+        "ear": 0.2679,
+        "torso": 0.8998,
+        "tail": 0.8069
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.6293,
+        "calms_resident_intruder": 0.5526,
+        "curled_grooming": 0.5623,
+        "ir_night_explore": 0.5893,
+        "rearing_oblique": 0.3085,
+        "same_strain_c57_huddle": 0.6932,
+        "social_huddle": 0.7086,
+        "ventral_glass_gait": 0.5568,
+        "wire_bar_occluded": 0.6824
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8725,
+        "calms_resident_intruder": 0.7944,
+        "curled_grooming": 0.8048,
+        "ir_night_explore": 0.8651,
+        "rearing_oblique": 0.4645,
+        "same_strain_c57_huddle": 0.8806,
+        "social_huddle": 0.8943,
+        "ventral_glass_gait": 0.7651,
+        "wire_bar_occluded": 0.8633
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0543,
+      "pose_p50_norm": 0.0299,
+      "pose_pck_020": 0.9407,
+      "pose_chirality_acc": 0.96,
+      "ms_per_instance": 20.39,
+      "fps": 49.04,
+      "mean_uncertainty": 0.0898,
+      "failure_detection_auroc": 0.7905,
+      "selective_miou_curve": {
+        "100%": 0.5913,
+        "90%": 0.6119,
+        "80%": 0.6282,
+        "70%": 0.637,
+        "60%": 0.6491
+      },
+      "temporal_part_stability": 0.9775,
+      "temporal_head_jitter_norm": 0.0176
+    },
+    {
+      "method_id": "morphnet_v3_zs",
+      "display_name": "MorphNet-v3 (0-shot Syn, PT)",
+      "family": "zero_shot_net",
+      "num_labeled_instances": 0,
+      "num_parameters": 234070,
+      "model_size_kb": 646.97,
+      "train_seconds": 279.8,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.6425,
+      "sem5_miou_ci": [
+        0.6211,
+        0.6623
+      ],
+      "coarse3_miou": 0.7907,
+      "coarse3_miou_ci": [
+        0.7714,
+        0.8091
+      ],
+      "davis_j": 0.6425,
+      "davis_f": 0.6465,
+      "davis_jf": 0.6445,
+      "davis_jf_ci": [
+        0.6233,
+        0.6637
+      ],
+      "pixel_acc": 0.8825,
+      "per_part_miou": {
+        "head": 0.6163,
+        "snout": 0.5678,
+        "ear": 0.3467,
+        "torso": 0.8812,
+        "tail": 0.8038
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.737,
+        "calms_resident_intruder": 0.57,
+        "curled_grooming": 0.6332,
+        "ir_night_explore": 0.7179,
+        "rearing_oblique": 0.3231,
+        "same_strain_c57_huddle": 0.7483,
+        "social_huddle": 0.7512,
+        "ventral_glass_gait": 0.6025,
+        "wire_bar_occluded": 0.6654
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8787,
+        "calms_resident_intruder": 0.7562,
+        "curled_grooming": 0.811,
+        "ir_night_explore": 0.8655,
+        "rearing_oblique": 0.481,
+        "same_strain_c57_huddle": 0.869,
+        "social_huddle": 0.8842,
+        "ventral_glass_gait": 0.7394,
+        "wire_bar_occluded": 0.7899
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0548,
+      "pose_p50_norm": 0.0313,
+      "pose_pck_020": 0.9436,
+      "pose_chirality_acc": 0.99,
+      "ms_per_instance": 23.9,
+      "fps": 41.85,
+      "mean_uncertainty": 0.1086,
+      "failure_detection_auroc": 0.6991,
+      "selective_miou_curve": {
+        "100%": 0.6425,
+        "90%": 0.6588,
+        "80%": 0.6672,
+        "70%": 0.6707,
+        "60%": 0.6748
+      },
+      "temporal_part_stability": 0.976,
+      "temporal_head_jitter_norm": 0.0173
+    },
+    {
+      "method_id": "morphnet_v3_distilled",
+      "display_name": "MorphNet-v3 (0-shot + Unlabeled SyN+ Distill)",
+      "family": "zero_shot_net",
+      "num_labeled_instances": 0,
+      "num_parameters": 234070,
+      "model_size_kb": 646.97,
+      "train_seconds": 299.98,
+      "backend": "torch",
+      "n_instances": 200,
+      "sem5_miou": 0.6644,
+      "sem5_miou_ci": [
+        0.6426,
+        0.6844
+      ],
+      "coarse3_miou": 0.8121,
+      "coarse3_miou_ci": [
+        0.7929,
+        0.829
+      ],
+      "davis_j": 0.6644,
+      "davis_f": 0.6622,
+      "davis_jf": 0.6633,
+      "davis_jf_ci": [
+        0.6429,
+        0.6827
+      ],
+      "pixel_acc": 0.9005,
+      "per_part_miou": {
+        "head": 0.6532,
+        "snout": 0.5965,
+        "ear": 0.3599,
+        "torso": 0.9034,
+        "tail": 0.8163
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7614,
+        "calms_resident_intruder": 0.5972,
+        "curled_grooming": 0.6269,
+        "ir_night_explore": 0.7454,
+        "rearing_oblique": 0.3364,
+        "same_strain_c57_huddle": 0.7506,
+        "social_huddle": 0.7976,
+        "ventral_glass_gait": 0.6283,
+        "wire_bar_occluded": 0.6897
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8806,
+        "calms_resident_intruder": 0.8303,
+        "curled_grooming": 0.839,
+        "ir_night_explore": 0.8689,
+        "rearing_oblique": 0.493,
+        "same_strain_c57_huddle": 0.8693,
+        "social_huddle": 0.887,
+        "ventral_glass_gait": 0.769,
+        "wire_bar_occluded": 0.8211
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0534,
+      "pose_p50_norm": 0.0269,
+      "pose_pck_020": 0.9436,
+      "pose_chirality_acc": 0.95,
+      "ms_per_instance": 20.59,
+      "fps": 48.56,
+      "mean_uncertainty": 0.0843,
+      "failure_detection_auroc": 0.7868,
+      "selective_miou_curve": {
+        "100%": 0.6644,
+        "90%": 0.6823,
+        "80%": 0.7017,
+        "70%": 0.7213,
+        "60%": 0.7238
+      },
+      "temporal_part_stability": 0.9801,
+      "temporal_head_jitter_norm": 0.018
+    },
+    {
+      "method_id": "atlas_hybrid_logop_zs",
+      "display_name": "Hybrid Ablation: Log-Opinion Pool (0-shot)",
+      "family": "ablation",
+      "num_labeled_instances": 0,
+      "num_parameters": 234070,
+      "model_size_kb": 646.97,
+      "train_seconds": 299.98,
+      "backend": "hybrid",
+      "n_instances": 200,
+      "sem5_miou": 0.6416,
+      "sem5_miou_ci": [
+        0.6224,
+        0.6586
+      ],
+      "coarse3_miou": 0.7867,
+      "coarse3_miou_ci": [
+        0.7697,
+        0.8023
+      ],
+      "davis_j": 0.6416,
+      "davis_f": 0.6464,
+      "davis_jf": 0.644,
+      "davis_jf_ci": [
+        0.6252,
+        0.6619
+      ],
+      "pixel_acc": 0.9102,
+      "per_part_miou": {
+        "head": 0.6716,
+        "snout": 0.5884,
+        "ear": 0.3327,
+        "torso": 0.9142,
+        "tail": 0.7235
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7219,
+        "calms_resident_intruder": 0.6148,
+        "curled_grooming": 0.6233,
+        "ir_night_explore": 0.7168,
+        "rearing_oblique": 0.389,
+        "same_strain_c57_huddle": 0.6369,
+        "social_huddle": 0.6633,
+        "ventral_glass_gait": 0.675,
+        "wire_bar_occluded": 0.7196
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8615,
+        "calms_resident_intruder": 0.8433,
+        "curled_grooming": 0.8484,
+        "ir_night_explore": 0.858,
+        "rearing_oblique": 0.56,
+        "same_strain_c57_huddle": 0.737,
+        "social_huddle": 0.7093,
+        "ventral_glass_gait": 0.8124,
+        "wire_bar_occluded": 0.8437
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0584,
+      "pose_p50_norm": 0.039,
+      "pose_pck_020": 0.9443,
+      "pose_chirality_acc": 0.97,
+      "ms_per_instance": 118.12,
+      "fps": 8.47,
+      "mean_uncertainty": 0.0737,
+      "failure_detection_auroc": 0.806,
+      "selective_miou_curve": {
+        "100%": 0.6416,
+        "90%": 0.6633,
+        "80%": 0.6734,
+        "70%": 0.6811,
+        "60%": 0.693
+      },
+      "temporal_part_stability": 0.9677,
+      "temporal_head_jitter_norm": 0.0207
+    },
+    {
+      "method_id": "atlas_hybrid_linear_zs",
+      "display_name": "Hybrid Ablation: Linear Blend (0.55/0.45, 0-shot)",
+      "family": "ablation",
+      "num_labeled_instances": 0,
+      "num_parameters": 234070,
+      "model_size_kb": 646.97,
+      "train_seconds": 299.98,
+      "backend": "hybrid",
+      "n_instances": 200,
+      "sem5_miou": 0.6746,
+      "sem5_miou_ci": [
+        0.6546,
+        0.6927
+      ],
+      "coarse3_miou": 0.8274,
+      "coarse3_miou_ci": [
+        0.8099,
+        0.8422
+      ],
+      "davis_j": 0.6746,
+      "davis_f": 0.6761,
+      "davis_jf": 0.6753,
+      "davis_jf_ci": [
+        0.6557,
+        0.6941
+      ],
+      "pixel_acc": 0.9126,
+      "per_part_miou": {
+        "head": 0.6772,
+        "snout": 0.5935,
+        "ear": 0.3697,
+        "torso": 0.9166,
+        "tail": 0.8365
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7335,
+        "calms_resident_intruder": 0.6189,
+        "curled_grooming": 0.6389,
+        "ir_night_explore": 0.7389,
+        "rearing_oblique": 0.3882,
+        "same_strain_c57_huddle": 0.7484,
+        "social_huddle": 0.7822,
+        "ventral_glass_gait": 0.6706,
+        "wire_bar_occluded": 0.7192
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8807,
+        "calms_resident_intruder": 0.8461,
+        "curled_grooming": 0.8485,
+        "ir_night_explore": 0.8822,
+        "rearing_oblique": 0.5567,
+        "same_strain_c57_huddle": 0.8742,
+        "social_huddle": 0.8761,
+        "ventral_glass_gait": 0.8049,
+        "wire_bar_occluded": 0.8394
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0507,
+      "pose_p50_norm": 0.0286,
+      "pose_pck_020": 0.9479,
+      "pose_chirality_acc": 0.98,
+      "ms_per_instance": 115.39,
+      "fps": 8.67,
+      "mean_uncertainty": 0.1113,
+      "failure_detection_auroc": 0.8677,
+      "selective_miou_curve": {
+        "100%": 0.6746,
+        "90%": 0.6986,
+        "80%": 0.7137,
+        "70%": 0.7223,
+        "60%": 0.7269
+      },
+      "temporal_part_stability": 0.9728,
+      "temporal_head_jitter_norm": 0.0195
+    },
+    {
+      "method_id": "atlas_hybrid_zs",
+      "display_name": "MorphAtlas Hybrid Bayesian (0-shot, Ours)",
+      "family": "hybrid",
+      "num_labeled_instances": 0,
+      "num_parameters": 234070,
+      "model_size_kb": 646.97,
+      "train_seconds": 299.98,
+      "backend": "hybrid",
+      "n_instances": 200,
+      "sem5_miou": 0.6741,
+      "sem5_miou_ci": [
+        0.6542,
+        0.6922
+      ],
+      "coarse3_miou": 0.8214,
+      "coarse3_miou_ci": [
+        0.8046,
+        0.8356
+      ],
+      "davis_j": 0.6741,
+      "davis_f": 0.6759,
+      "davis_jf": 0.675,
+      "davis_jf_ci": [
+        0.6554,
+        0.6932
+      ],
+      "pixel_acc": 0.9132,
+      "per_part_miou": {
+        "head": 0.6781,
+        "snout": 0.6013,
+        "ear": 0.3761,
+        "torso": 0.917,
+        "tail": 0.8178
+      },
+      "per_scenario_sem5": {
+        "arena_explore": 0.7389,
+        "calms_resident_intruder": 0.6149,
+        "curled_grooming": 0.64,
+        "ir_night_explore": 0.7416,
+        "rearing_oblique": 0.3812,
+        "same_strain_c57_huddle": 0.7464,
+        "social_huddle": 0.7742,
+        "ventral_glass_gait": 0.6734,
+        "wire_bar_occluded": 0.7268
+      },
+      "per_scenario_coarse3": {
+        "arena_explore": 0.8778,
+        "calms_resident_intruder": 0.8453,
+        "curled_grooming": 0.848,
+        "ir_night_explore": 0.8775,
+        "rearing_oblique": 0.557,
+        "same_strain_c57_huddle": 0.8552,
+        "social_huddle": 0.8493,
+        "ventral_glass_gait": 0.8082,
+        "wire_bar_occluded": 0.8428
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 188,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0521,
+      "pose_p50_norm": 0.0301,
+      "pose_pck_020": 0.9486,
+      "pose_chirality_acc": 0.975,
+      "ms_per_instance": 116.68,
+      "fps": 8.57,
+      "mean_uncertainty": 0.1101,
+      "failure_detection_auroc": 0.8601,
+      "selective_miou_curve": {
+        "100%": 0.6741,
+        "90%": 0.6984,
+        "80%": 0.7142,
+        "70%": 0.7222,
+        "60%": 0.7263
+      },
+      "temporal_part_stability": 0.9723,
+      "temporal_head_jitter_norm": 0.0196
+    }
+  ],
+  "indomain_val_comparison": [
+    {
+      "method_id": "ants_syn_plus",
+      "display_name": "ANTs 3D-Atlas SyN+ (0-shot)",
+      "family": "indomain_val",
+      "num_labeled_instances": 0,
+      "num_parameters": 0,
+      "model_size_kb": 0.0,
+      "train_seconds": 0.0,
+      "backend": "numpy_cv2",
+      "n_instances": 96,
+      "sem5_miou": 0.5835,
+      "sem5_miou_ci": [
+        0.5628,
+        0.6057
+      ],
+      "coarse3_miou": 0.7845,
+      "coarse3_miou_ci": [
+        0.7724,
+        0.7969
+      ],
+      "davis_j": 0.5835,
+      "davis_f": 0.682,
+      "davis_jf": 0.6328,
+      "davis_jf_ci": [
+        0.6117,
+        0.6552
+      ],
+      "pixel_acc": 0.8666,
+      "per_part_miou": {
+        "head": 0.419,
+        "snout": 0.5453,
+        "ear": 0.2173,
+        "torso": 0.8875,
+        "tail": 0.8486
+      },
+      "per_scenario_sem5": {
+        "val_calms_01": 0.5794,
+        "val_corner_01": 0.6369,
+        "val_explore_01": 0.5763,
+        "val_huddle_01": 0.5489
+      },
+      "per_scenario_coarse3": {
+        "val_calms_01": 0.7719,
+        "val_corner_01": 0.8048,
+        "val_explore_01": 0.8035,
+        "val_huddle_01": 0.7613
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 96,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0615,
+      "pose_p50_norm": 0.0564,
+      "pose_pck_020": 0.9821,
+      "pose_chirality_acc": 1.0,
+      "ms_per_instance": 110.35,
+      "fps": 9.06,
+      "mean_uncertainty": 0.1162,
+      "failure_detection_auroc": 0.9022,
+      "selective_miou_curve": {
+        "100%": 0.5835,
+        "90%": 0.601,
+        "80%": 0.6106,
+        "70%": 0.6233,
+        "60%": 0.6393
+      },
+      "temporal_part_stability": 0.9379,
+      "temporal_head_jitter_norm": 0.0468
+    },
+    {
+      "method_id": "morphnet_v3_zs",
+      "display_name": "MorphNet-v3 (0-shot)",
+      "family": "indomain_val",
+      "num_labeled_instances": 0,
+      "num_parameters": 0,
+      "model_size_kb": 0.0,
+      "train_seconds": 0.0,
+      "backend": "numpy_cv2",
+      "n_instances": 96,
+      "sem5_miou": 0.5348,
+      "sem5_miou_ci": [
+        0.5218,
+        0.5477
+      ],
+      "coarse3_miou": 0.6978,
+      "coarse3_miou_ci": [
+        0.6843,
+        0.7117
+      ],
+      "davis_j": 0.5348,
+      "davis_f": 0.6252,
+      "davis_jf": 0.58,
+      "davis_jf_ci": [
+        0.5665,
+        0.5933
+      ],
+      "pixel_acc": 0.7722,
+      "per_part_miou": {
+        "head": 0.2585,
+        "snout": 0.611,
+        "ear": 0.1407,
+        "torso": 0.7701,
+        "tail": 0.8936
+      },
+      "per_scenario_sem5": {
+        "val_calms_01": 0.5396,
+        "val_corner_01": 0.5528,
+        "val_explore_01": 0.5273,
+        "val_huddle_01": 0.522
+      },
+      "per_scenario_coarse3": {
+        "val_calms_01": 0.7146,
+        "val_corner_01": 0.7173,
+        "val_explore_01": 0.6988,
+        "val_huddle_01": 0.6648
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 96,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0772,
+      "pose_p50_norm": 0.0698,
+      "pose_pck_020": 0.9405,
+      "pose_chirality_acc": 1.0,
+      "ms_per_instance": 33.14,
+      "fps": 30.17,
+      "mean_uncertainty": 0.1755,
+      "failure_detection_auroc": 0.6163,
+      "selective_miou_curve": {
+        "100%": 0.5348,
+        "90%": 0.5421,
+        "80%": 0.5453,
+        "70%": 0.548,
+        "60%": 0.5475
+      },
+      "temporal_part_stability": 0.9282,
+      "temporal_head_jitter_norm": 0.0443
+    },
+    {
+      "method_id": "morphnet_v3_ft_full",
+      "display_name": "MorphNet-v3 (Atlas+Replay, N=200)",
+      "family": "indomain_val",
+      "num_labeled_instances": 200,
+      "num_parameters": 0,
+      "model_size_kb": 0.0,
+      "train_seconds": 0.0,
+      "backend": "numpy_cv2",
+      "n_instances": 96,
+      "sem5_miou": 0.7771,
+      "sem5_miou_ci": [
+        0.7657,
+        0.7891
+      ],
+      "coarse3_miou": 0.9099,
+      "coarse3_miou_ci": [
+        0.9028,
+        0.9171
+      ],
+      "davis_j": 0.7771,
+      "davis_f": 0.8729,
+      "davis_jf": 0.825,
+      "davis_jf_ci": [
+        0.8143,
+        0.8361
+      ],
+      "pixel_acc": 0.9582,
+      "per_part_miou": {
+        "head": 0.6969,
+        "snout": 0.7386,
+        "ear": 0.5621,
+        "torso": 0.97,
+        "tail": 0.9177
+      },
+      "per_scenario_sem5": {
+        "val_calms_01": 0.7596,
+        "val_corner_01": 0.8198,
+        "val_explore_01": 0.7602,
+        "val_huddle_01": 0.7726
+      },
+      "per_scenario_coarse3": {
+        "val_calms_01": 0.9081,
+        "val_corner_01": 0.931,
+        "val_explore_01": 0.8959,
+        "val_huddle_01": 0.9066
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 96,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0374,
+      "pose_p50_norm": 0.03,
+      "pose_pck_020": 0.9762,
+      "pose_chirality_acc": 1.0,
+      "ms_per_instance": 33.98,
+      "fps": 29.43,
+      "mean_uncertainty": 0.0597,
+      "failure_detection_auroc": 0.4676,
+      "selective_miou_curve": {
+        "100%": 0.7771,
+        "90%": 0.7811,
+        "80%": 0.7814,
+        "70%": 0.785,
+        "60%": 0.784
+      },
+      "temporal_part_stability": 0.9723,
+      "temporal_head_jitter_norm": 0.0533
+    },
+    {
+      "method_id": "sup_unet_small_full",
+      "display_name": "Supervised U-Net 200K (N=200)",
+      "family": "indomain_val",
+      "num_labeled_instances": 200,
+      "num_parameters": 0,
+      "model_size_kb": 0.0,
+      "train_seconds": 0.0,
+      "backend": "numpy_cv2",
+      "n_instances": 96,
+      "sem5_miou": 0.7728,
+      "sem5_miou_ci": [
+        0.7589,
+        0.7853
+      ],
+      "coarse3_miou": 0.9182,
+      "coarse3_miou_ci": [
+        0.9095,
+        0.926
+      ],
+      "davis_j": 0.7728,
+      "davis_f": 0.8763,
+      "davis_jf": 0.8246,
+      "davis_jf_ci": [
+        0.8118,
+        0.8365
+      ],
+      "pixel_acc": 0.9564,
+      "per_part_miou": {
+        "head": 0.6914,
+        "snout": 0.7269,
+        "ear": 0.5256,
+        "torso": 0.9665,
+        "tail": 0.9536
+      },
+      "per_scenario_sem5": {
+        "val_calms_01": 0.773,
+        "val_corner_01": 0.7515,
+        "val_explore_01": 0.765,
+        "val_huddle_01": 0.7979
+      },
+      "per_scenario_coarse3": {
+        "val_calms_01": 0.9253,
+        "val_corner_01": 0.9068,
+        "val_explore_01": 0.9106,
+        "val_huddle_01": 0.9284
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 96,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0223,
+      "pose_p50_norm": 0.0181,
+      "pose_pck_020": 0.994,
+      "pose_chirality_acc": 1.0,
+      "ms_per_instance": 6.75,
+      "fps": 148.24,
+      "mean_uncertainty": 0.0751,
+      "failure_detection_auroc": 0.6325,
+      "selective_miou_curve": {
+        "100%": 0.7728,
+        "90%": 0.781,
+        "80%": 0.7818,
+        "70%": 0.7805,
+        "60%": 0.7801
+      },
+      "temporal_part_stability": 0.981,
+      "temporal_head_jitter_norm": 0.0485
+    },
+    {
+      "method_id": "sup_unet_large_full",
+      "display_name": "Supervised U-Net 1.2M (N=200)",
+      "family": "indomain_val",
+      "num_labeled_instances": 200,
+      "num_parameters": 0,
+      "model_size_kb": 0.0,
+      "train_seconds": 0.0,
+      "backend": "numpy_cv2",
+      "n_instances": 96,
+      "sem5_miou": 0.7747,
+      "sem5_miou_ci": [
+        0.7616,
+        0.7871
+      ],
+      "coarse3_miou": 0.9126,
+      "coarse3_miou_ci": [
+        0.9038,
+        0.9207
+      ],
+      "davis_j": 0.7747,
+      "davis_f": 0.8817,
+      "davis_jf": 0.8282,
+      "davis_jf_ci": [
+        0.8156,
+        0.8401
+      ],
+      "pixel_acc": 0.9564,
+      "per_part_miou": {
+        "head": 0.6898,
+        "snout": 0.7734,
+        "ear": 0.4972,
+        "torso": 0.9655,
+        "tail": 0.9477
+      },
+      "per_scenario_sem5": {
+        "val_calms_01": 0.7728,
+        "val_corner_01": 0.7751,
+        "val_explore_01": 0.7644,
+        "val_huddle_01": 0.7856
+      },
+      "per_scenario_coarse3": {
+        "val_calms_01": 0.9188,
+        "val_corner_01": 0.9032,
+        "val_explore_01": 0.909,
+        "val_huddle_01": 0.918
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 96,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0261,
+      "pose_p50_norm": 0.0203,
+      "pose_pck_020": 0.994,
+      "pose_chirality_acc": 1.0,
+      "ms_per_instance": 13.26,
+      "fps": 75.39,
+      "mean_uncertainty": 0.0637,
+      "failure_detection_auroc": 0.5064,
+      "selective_miou_curve": {
+        "100%": 0.7747,
+        "90%": 0.7811,
+        "80%": 0.7805,
+        "70%": 0.7767,
+        "60%": 0.7784
+      },
+      "temporal_part_stability": 0.9802,
+      "temporal_head_jitter_norm": 0.0501
+    },
+    {
+      "method_id": "sup_unet_large_aug_full",
+      "display_name": "Supervised U-Net 1.2M+Aug (N=200)",
+      "family": "indomain_val",
+      "num_labeled_instances": 200,
+      "num_parameters": 0,
+      "model_size_kb": 0.0,
+      "train_seconds": 0.0,
+      "backend": "numpy_cv2",
+      "n_instances": 96,
+      "sem5_miou": 0.7485,
+      "sem5_miou_ci": [
+        0.7314,
+        0.7657
+      ],
+      "coarse3_miou": 0.906,
+      "coarse3_miou_ci": [
+        0.8963,
+        0.915
+      ],
+      "davis_j": 0.7485,
+      "davis_f": 0.84,
+      "davis_jf": 0.7942,
+      "davis_jf_ci": [
+        0.7772,
+        0.8109
+      ],
+      "pixel_acc": 0.9511,
+      "per_part_miou": {
+        "head": 0.6472,
+        "snout": 0.7089,
+        "ear": 0.4866,
+        "torso": 0.9638,
+        "tail": 0.936
+      },
+      "per_scenario_sem5": {
+        "val_calms_01": 0.757,
+        "val_corner_01": 0.7487,
+        "val_explore_01": 0.7352,
+        "val_huddle_01": 0.7527
+      },
+      "per_scenario_coarse3": {
+        "val_calms_01": 0.9139,
+        "val_corner_01": 0.8989,
+        "val_explore_01": 0.9047,
+        "val_huddle_01": 0.906
+      },
+      "polarity_accuracy": 1.0,
+      "polarity_checked": 96,
+      "containment_violation_px": 0,
+      "overlap_violation_px": 0,
+      "mean_folded_ratio": 0.0,
+      "pose_mae_norm": 0.0283,
+      "pose_p50_norm": 0.0235,
+      "pose_pck_020": 0.9911,
+      "pose_chirality_acc": 1.0,
+      "ms_per_instance": 11.25,
+      "fps": 88.87,
+      "mean_uncertainty": 0.0756,
+      "failure_detection_auroc": 0.3953,
+      "selective_miou_curve": {
+        "100%": 0.7485,
+        "90%": 0.7538,
+        "80%": 0.7538,
+        "70%": 0.7527,
+        "60%": 0.7486
+      },
+      "temporal_part_stability": 0.9745,
+      "temporal_head_jitter_norm": 0.0492
+    }
+  ],
+  "artifacts": {
+    "json": "benchmark_results.json",
+    "markdown": "benchmark_tables.md",
+    "latex": "benchmark_tables.tex",
+    "csv": "main_comparison.csv"
+  },
+  "figures": {
+    "fig0_png": "figures/fig0_architecture_pipeline.png",
+    "fig0_pdf": "figures/fig0_architecture_pipeline.pdf",
+    "fig1_png": "figures/fig1_method_comparison.png",
+    "fig1_pdf": "figures/fig1_method_comparison.pdf",
+    "fig2_png": "figures/fig2_label_efficiency.png",
+    "fig2_pdf": "figures/fig2_label_efficiency.pdf",
+    "fig3_png": "figures/fig3_ood_generalization.png",
+    "fig3_pdf": "figures/fig3_ood_generalization.pdf",
+    "fig4_png": "figures/fig4_ablations_and_pareto.png",
+    "fig4_pdf": "figures/fig4_ablations_and_pareto.pdf",
+    "fig5_png": "figures/fig5_qualitative_panel.png",
+    "fig5_pdf": "figures/fig5_qualitative_panel.pdf",
+    "fig6_png": "figures/fig6_uncertainty_and_temporal.png",
+    "fig6_pdf": "figures/fig6_uncertainty_and_temporal.pdf"
+  }
+}

@@ -9,3 +9,5 @@ datas
 doubleclick
 thirdparty
 therefrom
+SMAL
+Gool
