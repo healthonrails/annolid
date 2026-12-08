@@ -1445,31 +1445,11 @@ def test_fastpose_v23_panoptic_vocab_matching_slicing_memory_replay_and_video_ad
     assert drop["drop_fraction"] == pytest.approx(0.25)
 
 
-def test_fastpose_v24_hrnet_backbones_and_topdown_cascade_distillation(
-    tmp_path: Path,
-) -> None:
-    """Verify HRNet-W32 / HRNet-W18-Small-v2 BN fusion inside FastPoseNet and
-    TopDownPoseNet, DARK sub-pixel accuracy, zero-grad masking, ONNX parity,
-    memory replay, cross-arch distillation, and detector-free CascadePosePredictor.
-    """
-    from annolid.annotation.pose_schema import PoseSchema
-    from annolid.pose.hrnet import (
-        CascadePosePredictor,
-        TopDownHeatmapLoss,
-        TopDownPoseConfig,
-        TopDownPoseNet,
-        TopDownPosePredictor,
-        TopDownTrainConfig,
-        _draw_unbiased_gaussian,
-        apply_affine_points,
-        decode_heatmaps_dark_np,
-        distill_panoptic_samples_from_topdown,
-        get_affine_transform,
-        load_topdown_init_weights,
-        train_topdown_pose,
-    )
+def test_fastpose_v24_hrnet_timm_backbones_bn_fusion() -> None:
+    """Verify timm-backed HRNet-W32 / HRNet-W18-Small-v2 BN fusion inside FastPoseNet & TopDownPoseNet."""
+    pytest.importorskip("timm")
+    from annolid.pose.hrnet import TopDownPoseConfig, TopDownPoseNet
 
-    # 1. Exact BN fusion parity for hrnet_w18_small_v2 inside FastPoseNet & TopDownPoseNet.
     torch.manual_seed(11)
     fp_hr_cfg = FastPoseConfig(
         num_keypoints=5,
@@ -1491,11 +1471,9 @@ def test_fastpose_v24_hrnet_backbones_and_topdown_cascade_distillation(
         y_after = fp_hr(x_fp)["kp_logits"].clone()
     assert float((y_before - y_after).abs().max().item()) < 1e-4
 
-    # Also verify TopDownPoseNet with HRNet-W32 (canonical + multi-scale) BN fusion!
     for bb, msf in (
         ("hrnet_w32", False),
         ("hrnet_w18_small_v2", True),
-        ("resnet18", False),
     ):
         td_cfg = TopDownPoseConfig(
             num_keypoints=5,
@@ -1516,6 +1494,74 @@ def test_fastpose_v24_hrnet_backbones_and_topdown_cascade_distillation(
             hm_a = td_net(x_fp).clone()
         assert hm_a.shape == (2, 5, 32, 32)
         assert torch.allclose(hm_b, hm_a, rtol=1e-4, atol=5e-4)
+
+
+def test_hrnet_encoder_missing_timm_raises_clear_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Requesting an HRNet backbone without optional timm must raise a clear ImportError."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "timm", None)
+    cfg = FastPoseConfig(
+        num_keypoints=5,
+        mode="multi",
+        variant="small",
+        input_size=(128, 128),
+        keypoint_names=("nose", "l_ear", "r_ear", "neck", "tail"),
+        backbone="hrnet_w18_small_v2",
+        pretrained=False,
+    )
+    with pytest.raises(ImportError, match="timm"):
+        FastPoseNet(cfg)
+
+
+def test_fastpose_v24_hrnet_backbones_and_topdown_cascade_distillation(
+    tmp_path: Path,
+) -> None:
+    """Verify TopDownPoseNet BN fusion (torchvision + optional HRNet), DARK sub-pixel
+    accuracy, zero-grad masking, ONNX parity, memory replay, cross-arch distillation,
+    and detector-free CascadePosePredictor.
+    """
+    from annolid.annotation.pose_schema import PoseSchema
+    from annolid.pose.hrnet import (
+        CascadePosePredictor,
+        TopDownHeatmapLoss,
+        TopDownPoseConfig,
+        TopDownPoseNet,
+        TopDownPosePredictor,
+        TopDownTrainConfig,
+        _draw_unbiased_gaussian,
+        apply_affine_points,
+        decode_heatmaps_dark_np,
+        distill_panoptic_samples_from_topdown,
+        get_affine_transform,
+        load_topdown_init_weights,
+        train_topdown_pose,
+    )
+
+    # 1. Exact BN fusion parity for TopDownPoseNet (torchvision backbone, no timm required).
+    torch.manual_seed(11)
+    x_fp = torch.randn(2, 3, 128, 128)
+    td_cfg = TopDownPoseConfig(
+        num_keypoints=5,
+        backbone="resnet18",
+        input_size=(128, 128),
+        pretrained=False,
+        fuse_multiscale=False,
+        keypoint_names=("nose", "l_ear", "r_ear", "neck", "tail"),
+        symmetry_pairs=((1, 2),),
+    )
+    td_net = TopDownPoseNet(td_cfg).train()
+    _ = td_net(x_fp)
+    td_net.eval()
+    with torch.inference_mode():
+        hm_b = td_net(x_fp).clone()
+    td_net.fuse_for_inference()
+    with torch.inference_mode():
+        hm_a = td_net(x_fp).clone()
+    assert hm_a.shape == (2, 5, 32, 32)
+    assert torch.allclose(hm_b, hm_a, rtol=1e-4, atol=5e-4)
 
     # 2. Unbiased affine round-trip (<1e-4 px) & DARK sub-pixel recovery (<0.15 px).
     mat, inv = get_affine_transform(

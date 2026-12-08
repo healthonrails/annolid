@@ -620,7 +620,13 @@ class _HRNetEncoder(nn.Module):
         in_channels: int = 3,
     ) -> None:
         super().__init__()
-        import timm
+        try:
+            import timm
+        except ImportError as exc:
+            raise ImportError(
+                f"HRNet backbone {arch!r} requires optional dependency 'timm'. "
+                "Install it with `pip install timm` (or `pip install 'annolid[all]'`)."
+            ) from exc
 
         arch_norm = str(arch).strip().lower()
         if arch_norm not in {"hrnet_w32", "hrnet_w18_small_v2", "hrnet_w18"}:
