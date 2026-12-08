@@ -20,6 +20,7 @@ __all__ = [
     "_cmd_boris_export",
     "_cmd_boris_import",
     "_cmd_check_timing",
+    "_cmd_correct_pose_ids",
     "_cmd_eval_pose",
     "_cmd_export_movement",
     "_cmd_export_nwb",
@@ -30,6 +31,7 @@ __all__ = [
     "_cmd_kinematics",
     "_cmd_pose_kinematics",
     "_cmd_pose_qc",
+    "_cmd_quantize_pose",
     "_cmd_render_pose_video",
     "_cmd_repair_tracks",
     "_cmd_segment_body_parts",
@@ -904,6 +906,52 @@ def _cmd_swap_pose(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_correct_pose_ids(
+    args: argparse.Namespace,
+    *,
+    runner: Optional[Callable[..., Any]] = None,
+) -> int:
+    if runner is None:
+        from annolid.services.track_analytics import (
+            run_cutie_pose_id_correction_cli as runner,
+        )
+
+    return int(
+        runner(
+            mask_source=args.mask_source,
+            pose_source=getattr(args, "pose_source", None),
+            pose_format=str(getattr(args, "pose_format", "auto") or "auto"),
+            pose_schema=getattr(args, "pose_schema", None),
+            output_path=getattr(args, "output_path", None),
+            output_format=str(getattr(args, "output_format", "auto") or "auto"),
+            video_path=getattr(args, "video", None),
+            decisions_path=getattr(args, "decisions", None),
+            apply_changes=bool(getattr(args, "apply", False)),
+            start_frame=getattr(args, "start_frame", None),
+            end_frame=getattr(args, "end_frame", None),
+            min_containment=float(getattr(args, "min_containment", 0.50)),
+            min_margin=float(getattr(args, "min_margin", 0.25)),
+            max_boundary_dist=float(getattr(args, "max_boundary_dist", 40.0)),
+            mask_overlap_iou=float(getattr(args, "mask_overlap_iou", 0.20)),
+            chimera_fraction=float(getattr(args, "chimera_fraction", 0.25)),
+            chimera_min_keypoints=int(getattr(args, "chimera_min_keypoints", 2)),
+            auto_rescue_chimeras=bool(getattr(args, "auto_rescue_chimeras", False)),
+            stabilize_flicker=not bool(getattr(args, "no_stabilize_flicker", False)),
+            flicker_max_frames=int(getattr(args, "flicker_max_frames", 2)),
+            check_cutie_health=not bool(getattr(args, "no_cutie_health", False)),
+            max_mask_area_ratio=float(getattr(args, "max_mask_area_ratio", 2.5)),
+            exclude_occluded=not bool(getattr(args, "include_occluded", False)),
+            span_merge_gap=int(getattr(args, "span_gap", 3)),
+            naming_style=str(getattr(args, "naming_style", "preserve") or "preserve"),
+            flag_missing_pose=bool(getattr(args, "flag_missing_pose", False)),
+            report_out=getattr(args, "report_out", None),
+            review_csv=getattr(args, "review_csv", None),
+            strict=bool(getattr(args, "strict", False)),
+            json_stdout=bool(getattr(args, "json", False)),
+        )
+    )
+
+
 def _cmd_pose_kinematics(args: argparse.Namespace) -> int:
     from annolid.postprocessing.pose_kinematics import (
         analyze_pose_kinematics,
@@ -1105,6 +1153,230 @@ def _cmd_benchmark_pose(args: argparse.Namespace) -> int:
     else:
         print(format_benchmark_markdown(report))
         print(f"Benchmark artifacts written to: {report.output_dir}")
+    return 0
+
+
+def _collect_calibration_rgbs(source: Path, *, max_samples: int = 32) -> list[Any]:
+    """Read up to ``max_samples`` RGB calibration frames from a video, image folder, or image."""
+    import cv2
+
+    max_n = max(1, int(max_samples))
+    imgs: list[Any] = []
+    video_exts = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v", ".mpg", ".mpeg"}
+    img_exts = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+
+    if source.is_file() and source.suffix.lower() in video_exts:
+        cap = cv2.VideoCapture(str(source))
+        try:
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            step = max(1, total // max_n) if total > max_n else 1
+            idx = 0
+            while len(imgs) < max_n:
+                ret, bgr = cap.read()
+                if not ret or bgr is None:
+                    break
+                if idx % step == 0:
+                    imgs.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+                idx += 1
+        finally:
+            cap.release()
+    elif source.is_file() and source.suffix.lower() in img_exts:
+        bgr = cv2.imread(str(source), cv2.IMREAD_COLOR)
+        if bgr is not None:
+            imgs.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    elif source.is_dir():
+        candidates = sorted(
+            p for p in source.rglob("*") if p.is_file() and p.suffix.lower() in img_exts
+        )
+        step = max(1, len(candidates) // max_n) if len(candidates) > max_n else 1
+        for p in candidates[::step][:max_n]:
+            bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
+            if bgr is not None:
+                imgs.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    return imgs
+
+
+def _cmd_quantize_pose(args: argparse.Namespace) -> int:
+    """Quantize a FastPose checkpoint (.pt) or ONNX model (.onnx) via PTQ, CLE, or STE QAT."""
+    from annolid.pose.export import (
+        export_fastpose_onnx,
+        quantize_fastpose_onnx_int8,
+    )
+
+    weights = Path(str(args.weights)).expanduser().resolve()
+    if not weights.is_file():
+        raise FileNotFoundError(f"FastPose weights not found: {weights}")
+
+    qat_epochs = int(getattr(args, "qat_epochs", 0) or 0)
+    max_calib = int(getattr(args, "max_calibration_samples", 32) or 32)
+    calib_method = str(getattr(args, "calibration_method", "minmax") or "minmax")
+    calib_pct = float(getattr(args, "calibration_percentile", 99.9) or 99.9)
+    excl_sens = bool(getattr(args, "exclude_sensitive_ops", False))
+    excl_heads = bool(getattr(args, "exclude_heads_only", False))
+    act_bits = int(getattr(args, "activation_bits", 8) or 8)
+    per_channel = not bool(getattr(args, "per_tensor", False))
+
+    if qat_epochs > 0:
+        if weights.suffix.lower() == ".onnx":
+            raise ValueError(
+                "QAT fine-tuning (--qat-epochs > 0) requires a PyTorch FastPose checkpoint (.pt)."
+            )
+        if not getattr(args, "data", None):
+            raise ValueError(
+                "QAT fine-tuning (--qat-epochs > 0) requires --data pointing to a labeled pose dataset."
+            )
+        from annolid.pose.dataset import load_pose_samples, split_pose_samples
+        from annolid.pose.qat import FastPoseQATConfig, finetune_fastpose_qat
+
+        all_samples, _schema = load_pose_samples(
+            Path(str(args.data)).expanduser().resolve(),
+            pose_schema=getattr(args, "pose_schema", None),
+        )
+        if not all_samples:
+            raise ValueError(f"No valid pose samples found in: {args.data}")
+        tr_samples, va_samples = split_pose_samples(
+            all_samples, val_fraction=0.2, seed=int(args.seed)
+        )
+        out_dir = (
+            Path(str(args.output)).expanduser().resolve()
+            if getattr(args, "output", None)
+            else weights.parent / f"{weights.stem}_qat"
+        )
+        if out_dir.suffix.lower() == ".onnx":
+            out_dir = out_dir.parent
+        calib_rgbs = (
+            _collect_calibration_rgbs(
+                Path(str(args.calib_data)).expanduser().resolve(),
+                max_samples=max_calib,
+            )
+            if getattr(args, "calib_data", None)
+            else None
+        )
+        qres = finetune_fastpose_qat(
+            weights,
+            out_dir,
+            train_samples=tr_samples,
+            val_samples=va_samples,
+            calibration_images_rgb=calib_rgbs,
+            config=FastPoseQATConfig(
+                epochs=qat_epochs,
+                batch_size=int(getattr(args, "batch_size", 8) or 8),
+                lr=float(getattr(args, "lr", 6.0e-4) or 6.0e-4),
+                device=str(getattr(args, "device", "auto") or "auto"),
+                seed=int(getattr(args, "seed", 42) or 42),
+                apply_cle=not bool(getattr(args, "no_cle", False)),
+                exclude_heads_only_onnx=excl_heads,
+                calibration_method=calib_method,
+                calibration_percentile=calib_pct,
+                max_calibration_samples=max_calib,
+            ),
+        )
+        summary: dict[str, Any] = {"mode": "cle_qat", **qres.to_dict()}
+        if bool(getattr(args, "json", False)):
+            print(json.dumps(summary, indent=2))
+        else:
+            print(
+                f"FastPose QAT ({qat_epochs} ep) complete: fused max act "
+                f"{qres.max_hidden_act_before:.2f} -> {qres.max_hidden_act_after:.2f} | "
+                f"A8W8 ONNX -> {qres.int8_a8w8_onnx_path}"
+            )
+        return 0
+
+    # Static PTQ (with optional zero-epoch Analytical CLE when input is .pt).
+    calib_src_raw = getattr(args, "calib_data", None) or getattr(args, "data", None)
+    if not calib_src_raw:
+        raise ValueError(
+            "Static INT8 quantization requires --calib-data (video, image folder, or image) or --data."
+        )
+    calib_rgbs = _collect_calibration_rgbs(
+        Path(str(calib_src_raw)).expanduser().resolve(), max_samples=max_calib
+    )
+    if not calib_rgbs:
+        raise ValueError(f"No readable calibration images found in: {calib_src_raw}")
+
+    src_onnx = weights
+    cle_stats: Optional[dict[str, Any]] = None
+    if weights.suffix.lower() != ".onnx":
+        export_dir = (
+            Path(str(args.output)).expanduser().resolve().parent
+            if getattr(args, "output", None)
+            else weights.parent
+        )
+        export_dir.mkdir(parents=True, exist_ok=True)
+        if bool(getattr(args, "cle", False)):
+            import numpy as np
+            import torch
+
+            from annolid.pose.dataset import (
+                letterbox_image_and_keypoints,
+                normalize_rgb_to_chw,
+            )
+            from annolid.pose.model import FastPoseConfig, FastPoseNet
+            from annolid.pose.qat import apply_cross_layer_equalization
+            from annolid.pose.trainer import _atomic_torch_save
+            from annolid.utils.safe_torch_load import safe_torch_load
+
+            payload = safe_torch_load(weights, map_location="cpu")
+            mcfg = FastPoseConfig.from_dict(payload["config"])
+            model = FastPoseNet(mcfg).eval()
+            model.load_state_dict(payload["model_state"])
+            empty_kps = np.zeros((0, mcfg.num_keypoints, 3), dtype=np.float32)
+            xs = [
+                normalize_rgb_to_chw(
+                    letterbox_image_and_keypoints(img, empty_kps, mcfg.input_size)[0],
+                    preprocess_mode=mcfg.preprocess_mode,
+                )
+                for img in calib_rgbs[:16]
+            ]
+            cle_stats = apply_cross_layer_equalization(
+                model, torch.from_numpy(np.stack(xs, axis=0))
+            )
+            cle_ckpt = export_dir / f"{weights.stem}_cle.pt"
+            _atomic_torch_save({**payload, "model_state": model.state_dict()}, cle_ckpt)
+            src_onnx = export_fastpose_onnx(
+                cle_ckpt, export_dir / f"{weights.stem}_cle.onnx"
+            )
+        else:
+            src_onnx = export_fastpose_onnx(
+                weights, export_dir / f"{weights.stem}.onnx"
+            )
+
+    out_onnx = (
+        Path(str(args.output)).expanduser().resolve()
+        if getattr(args, "output", None)
+        else src_onnx.with_name(f"{src_onnx.stem}_int8.onnx")
+    )
+    if out_onnx.is_dir():
+        out_onnx = out_onnx / f"{src_onnx.stem}_int8.onnx"
+    q_path = quantize_fastpose_onnx_int8(
+        src_onnx,
+        out_onnx,
+        calibration_images_rgb=calib_rgbs,
+        max_calibration_samples=max_calib,
+        exclude_sensitive_ops=excl_sens,
+        exclude_heads_only=excl_heads,
+        per_channel=per_channel,
+        activation_bits=act_bits,
+        calibration_method=calib_method,
+        calibration_percentile=calib_pct,
+    )
+    summary = {
+        "mode": "cle_ptq" if cle_stats is not None else "ptq",
+        "source_onnx": str(src_onnx),
+        "quantized_onnx": str(q_path),
+        "size_mb": round(q_path.stat().st_size / (1024.0 * 1024.0), 3),
+        "activation_bits": act_bits,
+        "per_channel": per_channel,
+        "calibration_method": calib_method,
+        "cle_stats": cle_stats,
+    }
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(summary, indent=2))
+    else:
+        print(
+            f"FastPose ONNX quantized (A{act_bits}W8, {calib_method}, "
+            f"{summary['size_mb']:.2f} MB) -> {q_path}"
+        )
     return 0
 
 

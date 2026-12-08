@@ -57,6 +57,7 @@ from annolid.engine.cli_commands.behavior_ops import (
     _cmd_kinematics,
     _cmd_pose_kinematics,
     _cmd_pose_qc,
+    _cmd_quantize_pose,
     _cmd_register_mouse_parts,
     _cmd_render_pose_video,
     _cmd_segment_body_parts,
@@ -164,6 +165,7 @@ __all__ = [
     "_cmd_citations_remove",
     "_cmd_citations_upsert",
     "_cmd_collect_labels",
+    "_cmd_correct_pose_ids",
     "_cmd_dino_kpseg_audit",
     "_cmd_dino_kpseg_embeddings",
     "_cmd_dino_kpseg_precompute",
@@ -187,6 +189,7 @@ __all__ = [
     "_cmd_list_models",
     "_cmd_pose_kinematics",
     "_cmd_pose_qc",
+    "_cmd_quantize_pose",
     "_cmd_register_mouse_parts",
     "_cmd_render_pose_video",
     "_cmd_repair_tracks",
@@ -273,6 +276,14 @@ def _cmd_repair_tracks(args: argparse.Namespace) -> int:
     from annolid.services.track_analytics import run_track_repair_cli
 
     return _behavior_ops._cmd_repair_tracks(args, runner=run_track_repair_cli)
+
+
+def _cmd_correct_pose_ids(args: argparse.Namespace) -> int:
+    from annolid.services.track_analytics import run_cutie_pose_id_correction_cli
+
+    return _behavior_ops._cmd_correct_pose_ids(
+        args, runner=run_cutie_pose_id_correction_cli
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -1344,6 +1344,175 @@ def register_tracking_pose_subparsers(
     )
     swap_pose_p.set_defaults(_handler=resolve("_cmd_swap_pose"))
 
+    correct_pose_p = sub.add_parser(
+        "correct-pose-ids",
+        help="Auto-correct pose instance IDs from Cutie tracked masks and generate a minimal-effort human audit queue (dry-run by default).",
+    )
+    correct_pose_p.add_argument(
+        "mask_source",
+        help="Cutie-tracked LabelMe/AnnotationStore directory or *_tracking.csv providing authoritative instance masks.",
+    )
+    correct_pose_p.add_argument(
+        "--pose-source",
+        default=None,
+        help="Optional separate pose source (LabelMe dir, SLEAP .slp/.h5, DLC CSV/H5, COCO JSON, or tracking CSV). Defaults to mask_source (co-located mode).",
+    )
+    correct_pose_p.add_argument(
+        "--pose-format",
+        default="auto",
+        help="Optional pose source format hint (default: auto).",
+    )
+    correct_pose_p.add_argument(
+        "--pose-schema",
+        default=None,
+        help="Optional PoseSchema JSON/YAML file.",
+    )
+    correct_pose_p.add_argument(
+        "-o",
+        "--output",
+        dest="output_path",
+        default=None,
+        help="Optional output directory or file for corrected pose outputs (default: in-place for LabelMe when --apply is set).",
+    )
+    correct_pose_p.add_argument(
+        "--output-format",
+        default="auto",
+        help="Output format when exporting external pose sources (auto, labelme, deeplabcut-csv, deeplabcut-h5, sleap-h5, sleap-slp, coco, tracking-csv).",
+    )
+    correct_pose_p.add_argument(
+        "--video",
+        default=None,
+        help="Optional source video path (for SLEAP export metadata).",
+    )
+    correct_pose_p.add_argument(
+        "--decisions",
+        default=None,
+        help="Optional cutie_pose_id_audit_state.json containing human audit decisions (approve, revert, swap, override, rescue_chimera).",
+    )
+    correct_pose_p.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write corrected pose IDs to disk (defaults to safe non-mutating dry-run audit).",
+    )
+    correct_pose_p.add_argument(
+        "--start-frame",
+        type=int,
+        default=None,
+        help="Optional inclusive start frame bound.",
+    )
+    correct_pose_p.add_argument(
+        "--end-frame",
+        type=int,
+        default=None,
+        help="Optional inclusive end frame bound (-1 = end of sequence).",
+    )
+    correct_pose_p.add_argument(
+        "--min-containment",
+        type=float,
+        default=0.50,
+        help="Minimum weighted fraction of visible keypoints inside the matched Cutie mask for auto-verification (default: 0.50).",
+    )
+    correct_pose_p.add_argument(
+        "--min-margin",
+        type=float,
+        default=0.25,
+        help="Minimum assignment affinity margin over runner-up / swap alternative for auto-verification (default: 0.25).",
+    )
+    correct_pose_p.add_argument(
+        "--max-boundary-dist",
+        type=float,
+        default=40.0,
+        help="Maximum keypoint distance (px) outside a Cutie mask contour allowed for matching (default: 40.0).",
+    )
+    correct_pose_p.add_argument(
+        "--mask-overlap-iou",
+        type=float,
+        default=0.20,
+        help="Pairwise Cutie mask overlap IoU threshold for flagging ambiguous close-contact spans (default: 0.20).",
+    )
+    correct_pose_p.add_argument(
+        "--chimera-fraction",
+        type=float,
+        default=0.25,
+        help="Minimum fraction of keypoints exclusively inside a foreign Cutie mask to flag a chimera pose (default: 0.25).",
+    )
+    correct_pose_p.add_argument(
+        "--chimera-min-keypoints",
+        type=int,
+        default=2,
+        help="Minimum number of foreign keypoints required to flag a chimera pose (default: 2).",
+    )
+    correct_pose_p.add_argument(
+        "--auto-rescue-chimeras",
+        action="store_true",
+        help="Opt-in automatic collision-safe reassignment/swapping of foreign chimera keypoints to their owning Cutie masks (default: flag only).",
+    )
+    correct_pose_p.add_argument(
+        "--no-stabilize-flicker",
+        action="store_true",
+        help="Disable temporal stabilization of brief low-margin A->B->A ID flickers.",
+    )
+    correct_pose_p.add_argument(
+        "--flicker-max-frames",
+        type=int,
+        default=2,
+        help="Maximum consecutive frames for short low-margin flicker detection/stabilization (default: 2).",
+    )
+    correct_pose_p.add_argument(
+        "--no-cutie-health",
+        action="store_true",
+        help="Disable Cutie mask health checks (recovery notes, area jumps, mask swap suspects).",
+    )
+    correct_pose_p.add_argument(
+        "--max-mask-area-ratio",
+        type=float,
+        default=2.5,
+        help="Cutie mask area fold-change ratio vs median before flagging cutie_mask_area_jump (default: 2.5).",
+    )
+    correct_pose_p.add_argument(
+        "--include-occluded",
+        action="store_true",
+        help="Include occluded keypoints (visibility=1) in spatial mask containment scoring.",
+    )
+    correct_pose_p.add_argument(
+        "--span-gap",
+        type=int,
+        default=3,
+        help="Maximum frame gap for merging adjacent risky frames into one AuditSpan (default: 3).",
+    )
+    correct_pose_p.add_argument(
+        "--naming-style",
+        choices=("preserve", "prefixed", "plain"),
+        default="preserve",
+        help="LabelMe keypoint naming style when rewriting IDs (default: preserve).",
+    )
+    correct_pose_p.add_argument(
+        "--flag-missing-pose",
+        action="store_true",
+        help="Also flag frames where a tracked Cutie mask has no matched pose instance.",
+    )
+    correct_pose_p.add_argument(
+        "--report-out",
+        default=None,
+        help="Optional JSON path to write the full Cutie pose ID audit report.",
+    )
+    correct_pose_p.add_argument(
+        "--review-csv",
+        default=None,
+        help="Optional CSV path to write the prioritized human audit span queue.",
+    )
+    correct_pose_p.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit with status 2 when unresolved needs_review spans remain.",
+    )
+    correct_pose_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON summary to stdout.",
+    )
+    correct_pose_p.set_defaults(_handler=resolve("_cmd_correct_pose_ids"))
+
     pose_kin_p = sub.add_parser(
         "pose-kinematics",
         help="Compute calibrated per-keypoint speeds, bone lengths, joint angles, egocentric pose, and dyadic keypoint metrics.",
@@ -1713,6 +1882,121 @@ def register_tracking_pose_subparsers(
         help="Emit machine-readable JSON summary.",
     )
     bench_pose_p.set_defaults(_handler=resolve("_cmd_benchmark_pose"))
+
+    quant_pose_p = sub.add_parser(
+        "quantize-pose",
+        help="Quantize a FastPose checkpoint (.pt) or ONNX model (.onnx) via static PTQ, Analytical CLE, or STE QAT A8W8.",
+    )
+    quant_pose_p.add_argument(
+        "weights",
+        help="Path to FastPose checkpoint (.pt) or ONNX model (.onnx).",
+    )
+    quant_pose_p.add_argument(
+        "--output",
+        "-o",
+        default=None,
+        help="Output quantized .onnx path (for PTQ) or output directory (for --qat-epochs > 0).",
+    )
+    quant_pose_p.add_argument(
+        "--data",
+        default=None,
+        help="Labeled pose dataset directory/file (required when --qat-epochs > 0; optional calibration source for PTQ).",
+    )
+    quant_pose_p.add_argument(
+        "--calib-data",
+        default=None,
+        help="Video (.mp4/.avi), image directory, or image used for INT8 activation calibration.",
+    )
+    quant_pose_p.add_argument(
+        "--pose-schema",
+        default=None,
+        help="Optional PoseSchema JSON/YAML when loading --data for QAT.",
+    )
+    quant_pose_p.add_argument(
+        "--qat-epochs",
+        type=int,
+        default=0,
+        help="Run Analytical CLE + STE QAT fine-tuning epochs before A8W8 export (e.g. 10 for MobileNetV3-Small; 0 = PTQ only).",
+    )
+    quant_pose_p.add_argument(
+        "--cle",
+        action="store_true",
+        help="Apply zero-epoch Analytical Cross-Layer Equalization before PTQ when input is .pt.",
+    )
+    quant_pose_p.add_argument(
+        "--no-cle",
+        action="store_true",
+        help="Disable automatic Analytical CLE pre-step during --qat-epochs > 0.",
+    )
+    quant_pose_p.add_argument(
+        "--activation-bits",
+        type=int,
+        choices=(8, 16),
+        default=8,
+        help="Activation quantization bit-width for PTQ: 8 (A8W8) or 16 (A16W8) (default: 8).",
+    )
+    quant_pose_p.add_argument(
+        "--per-tensor",
+        action="store_true",
+        help="Use per-tensor weight quantization instead of per-channel (default: per-channel).",
+    )
+    quant_pose_p.add_argument(
+        "--calibration-method",
+        choices=("minmax", "percentile", "entropy"),
+        default="minmax",
+        help="Static ONNX Runtime activation calibration algorithm (default: minmax).",
+    )
+    quant_pose_p.add_argument(
+        "--calibration-percentile",
+        type=float,
+        default=99.9,
+        help="Percentile threshold when --calibration-method percentile is selected (default: 99.9).",
+    )
+    quant_pose_p.add_argument(
+        "--exclude-sensitive-ops",
+        action="store_true",
+        help="Keep HardSwish/HardSigmoid and output heads in FP32 during static PTQ.",
+    )
+    quant_pose_p.add_argument(
+        "--exclude-heads-only",
+        action="store_true",
+        help="Keep only final output-head nodes in FP32 without mid-graph FP32/INT8 transitions.",
+    )
+    quant_pose_p.add_argument(
+        "--max-calibration-samples",
+        type=int,
+        default=32,
+        help="Maximum calibration frames to collect (default: 32).",
+    )
+    quant_pose_p.add_argument(
+        "--batch-size",
+        type=int,
+        default=8,
+        help="QAT fine-tuning batch size (default: 8).",
+    )
+    quant_pose_p.add_argument(
+        "--lr",
+        type=float,
+        default=6.0e-4,
+        help="QAT fine-tuning peak learning rate (default: 6e-4).",
+    )
+    quant_pose_p.add_argument(
+        "--device",
+        default="auto",
+        help="Execution device for QAT: auto, cpu, cuda, or mps (default: auto).",
+    )
+    quant_pose_p.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for QAT (default: 42).",
+    )
+    quant_pose_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON summary.",
+    )
+    quant_pose_p.set_defaults(_handler=resolve("_cmd_quantize_pose"))
 
     tri3d_p = sub.add_parser(
         "triangulate-3d",
