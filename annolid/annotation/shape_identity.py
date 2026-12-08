@@ -95,6 +95,43 @@ def parse_shape_identity(
                 group_id=gid,
                 raw_label=raw_label,
             )
+        # When PoseSchema lists canonical keypoints without pre-enumerated
+        # instance names (e.g., FastPose multi-animal outputs like
+        # ``mouse_1_nose`` or ``track_2_tail_base``), match exact keypoints
+        # first and otherwise strip the longest known keypoint suffix.
+        known_kps: list[str] = []
+        seen_kps: set[str] = set()
+        for raw_kp in list(pose_schema.keypoints or ()):
+            _kp_inst, base_kp = pose_schema.strip_instance_prefix(str(raw_kp or ""))
+            cand = str(base_kp or "").strip()
+            if cand and cand.lower() not in seen_kps:
+                seen_kps.add(cand.lower())
+                known_kps.append(cand)
+        if known_kps:
+            lower_raw = raw_label.lower()
+            exact_kp = next((kp for kp in known_kps if kp.lower() == lower_raw), None)
+            if exact_kp is not None:
+                return ShapeIdentity(
+                    instance=explicit_instance,
+                    keypoint=explicit_kp or exact_kp,
+                    group_id=gid,
+                    raw_label=raw_label,
+                )
+            for kp in sorted(known_kps, key=len, reverse=True):
+                kp_lower = kp.lower()
+                if len(lower_raw) <= len(kp_lower) + 1:
+                    continue
+                if lower_raw.endswith(kp_lower):
+                    sep_idx = len(raw_label) - len(kp) - 1
+                    if raw_label[sep_idx] in ("_", "-", ":", "|", " "):
+                        prefix = raw_label[:sep_idx].strip("_-:| ")
+                        if prefix:
+                            return ShapeIdentity(
+                                instance=explicit_instance or prefix,
+                                keypoint=explicit_kp or kp,
+                                group_id=gid,
+                                raw_label=raw_label,
+                            )
 
     if ":" in raw_label:
         prefix, rest = raw_label.split(":", 1)

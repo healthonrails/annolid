@@ -507,8 +507,8 @@ def test_menu_mixins_specs_pose_threejs_and_view_toggles(
         ai_specs = controller._ai_and_workflow_action_specs(profile_specs)
 
         combined_names = [spec["name"] for spec in [*view_specs, *ai_specs]]
-        assert len(combined_names) == 129
-        assert len(set(combined_names)) == 129
+        assert len(combined_names) == 130
+        assert len(set(combined_names)) == 130
         assert {
             "open_video",
             "open_3d",
@@ -524,6 +524,7 @@ def test_menu_mixins_specs_pose_threejs_and_view_toggles(
         assert {
             "open_ai_chat",
             "fastpose_studio",
+            "cutie_pose_id_audit",
             "mouse_body_part_studio",
             "build_brain_3d_model",
             "colab",

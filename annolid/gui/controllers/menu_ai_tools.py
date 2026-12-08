@@ -270,6 +270,14 @@ class MenuAiToolsMixin:
                 ),
             },
             {
+                "name": "cutie_pose_id_audit",
+                "text": w.tr("Cutie Mask -> Pose ID &Audit…"),
+                "slot": lambda: w.open_pose_workbench(initial_tab="cutie_pose_id"),
+                "tip": w.tr(
+                    "Auto-correct multi-animal pose instance IDs using Cutie tracked masks and triage only ambiguous/risky spans to minimize human review"
+                ),
+            },
+            {
                 "name": "next_labeled_frame",
                 "text": w.tr("Next &Labeled Frame"),
                 "slot": w.jumpToNextLabeledFrame,
@@ -864,6 +872,7 @@ class MenuAiToolsMixin:
             (
                 actions["run_optical_flow"],
                 actions["identity_governor"],
+                actions["cutie_pose_id_audit"],
                 actions["video_depth_anything"],
                 actions["add_stamps_action"],
             ),

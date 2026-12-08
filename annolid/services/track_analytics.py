@@ -68,6 +68,8 @@ __all__ = [
     "run_gap_report_cli",
     "run_tracking_stats",
     "run_tracking_stats_cli",
+    "run_cutie_pose_id_correction",
+    "run_cutie_pose_id_correction_cli",
 ]
 
 
@@ -687,4 +689,169 @@ def run_tracking_stats_cli(
         )
         print(f"Output directory: {artifacts.output_dir}")
         print(f"Overview CSV: {artifacts.overview_csv}")
+    return 0
+
+
+def run_cutie_pose_id_correction(
+    mask_source: Path | str,
+    pose_source: Optional[Path | str] = None,
+    *,
+    pose_format: str = "auto",
+    pose_schema: Optional[Path | str] = None,
+    config: Optional[Any] = None,
+    decisions: Optional[Any] = None,
+    decisions_path: Optional[Path | str] = None,
+    apply_changes: bool = False,
+    output_path: Optional[Path | str] = None,
+    output_format: str = "auto",
+    video_path: Optional[Path | str] = None,
+    report_path: Optional[Path | str] = None,
+    provenance: Optional[Mapping[str, Any]] = None,
+) -> Any:
+    """Service-layer orchestration for Cutie mask-guided pose ID auto-correction & audit."""
+    from annolid.postprocessing.cutie_pose_id_correction import (
+        correct_pose_ids_with_cutie_masks,
+        load_audit_decisions,
+    )
+
+    loaded_decisions = list(decisions or ())
+    if decisions_path is not None and str(decisions_path).strip():
+        loaded_decisions.extend(load_audit_decisions(decisions_path))
+
+    return correct_pose_ids_with_cutie_masks(
+        mask_source,
+        pose_source,
+        pose_format=pose_format,
+        pose_schema=pose_schema,
+        config=config,
+        decisions=loaded_decisions or None,
+        apply_changes=bool(apply_changes),
+        output_path=output_path,
+        output_format=output_format,
+        video_path=video_path,
+        report_path=report_path,
+        provenance=provenance,
+    )
+
+
+def run_cutie_pose_id_correction_cli(
+    *,
+    mask_source: Path | str,
+    pose_source: Optional[Path | str] = None,
+    pose_format: str = "auto",
+    pose_schema: Optional[Path | str] = None,
+    output_path: Optional[Path | str] = None,
+    output_format: str = "auto",
+    video_path: Optional[Path | str] = None,
+    decisions_path: Optional[Path | str] = None,
+    apply_changes: bool = False,
+    start_frame: Optional[int] = None,
+    end_frame: Optional[int] = None,
+    min_containment: float = 0.50,
+    min_margin: float = 0.25,
+    max_boundary_dist: float = 40.0,
+    mask_overlap_iou: float = 0.20,
+    chimera_fraction: float = 0.25,
+    chimera_min_keypoints: int = 2,
+    auto_rescue_chimeras: bool = False,
+    stabilize_flicker: bool = True,
+    flicker_max_frames: int = 2,
+    check_cutie_health: bool = True,
+    max_mask_area_ratio: float = 2.5,
+    exclude_occluded: bool = True,
+    span_merge_gap: int = 3,
+    naming_style: str = "preserve",
+    flag_missing_pose: bool = False,
+    report_out: Optional[Path | str] = None,
+    review_csv: Optional[Path | str] = None,
+    strict: bool = False,
+    json_stdout: bool = False,
+) -> int:
+    """Execute ``annolid-run correct-pose-ids`` and return a process exit code."""
+    from annolid.postprocessing.cutie_pose_id_correction import (
+        CutiePoseIDConfig,
+        format_cutie_pose_audit_summary,
+        write_cutie_pose_review_csv,
+    )
+
+    provenance: Dict[str, Any] = {
+        "schema": "cutie_pose_id_audit/v1",
+        "annolid_version": str(get_version() or "0.0.0"),
+        "generated_at_utc": _utc_now_iso(),
+        "parameters": {
+            "apply_changes": bool(apply_changes),
+            "start_frame": start_frame,
+            "end_frame": end_frame,
+            "min_containment": float(min_containment),
+            "min_margin": float(min_margin),
+            "max_boundary_dist": float(max_boundary_dist),
+            "mask_overlap_iou": float(mask_overlap_iou),
+            "chimera_fraction": float(chimera_fraction),
+            "chimera_min_keypoints": int(chimera_min_keypoints),
+            "auto_rescue_chimeras": bool(auto_rescue_chimeras),
+            "stabilize_flicker": bool(stabilize_flicker),
+            "flicker_max_frames": int(flicker_max_frames),
+            "check_cutie_health": bool(check_cutie_health),
+            "max_mask_area_ratio": float(max_mask_area_ratio),
+            "exclude_occluded": bool(exclude_occluded),
+            "span_merge_gap": int(span_merge_gap),
+            "naming_style": str(naming_style),
+            "flag_missing_pose": bool(flag_missing_pose),
+            "decisions_path": str(decisions_path) if decisions_path else None,
+            "strict": bool(strict),
+        },
+    }
+
+    try:
+        cfg = CutiePoseIDConfig(
+            min_containment_fraction=float(min_containment),
+            min_assignment_margin=float(min_margin),
+            max_boundary_distance_px=float(max_boundary_dist),
+            mask_overlap_iou_threshold=float(mask_overlap_iou),
+            chimera_foreign_fraction=float(chimera_fraction),
+            chimera_min_foreign_keypoints=int(chimera_min_keypoints),
+            auto_rescue_chimeras=bool(auto_rescue_chimeras),
+            stabilize_flicker=bool(stabilize_flicker),
+            flicker_max_frames=int(flicker_max_frames),
+            check_cutie_mask_health=bool(check_cutie_health),
+            max_mask_area_ratio=float(max_mask_area_ratio),
+            exclude_occluded_keypoints=bool(exclude_occluded),
+            span_merge_gap_frames=int(span_merge_gap),
+            start_frame=start_frame,
+            end_frame=end_frame,
+            keypoint_naming_style=str(naming_style or "preserve"),
+            flag_missing_pose_for_mask=bool(flag_missing_pose),
+        )
+        result = run_cutie_pose_id_correction(
+            mask_source,
+            pose_source,
+            pose_format=pose_format,
+            pose_schema=pose_schema,
+            config=cfg,
+            decisions_path=decisions_path,
+            apply_changes=bool(apply_changes),
+            output_path=output_path,
+            output_format=output_format,
+            video_path=video_path,
+            report_path=report_out,
+            provenance=provenance,
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    if review_csv is not None and str(review_csv).strip():
+        write_cutie_pose_review_csv(result, review_csv)
+
+    if json_stdout:
+        payload = result.to_dict(include_frame_records=False)
+        payload["provenance"] = provenance
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(format_cutie_pose_audit_summary(result))
+        if result.report_path:
+            print(f"\nAudit report JSON: {result.report_path}")
+
+    if strict and result.audit_decisions_needed > 0:
+        return 2
     return 0

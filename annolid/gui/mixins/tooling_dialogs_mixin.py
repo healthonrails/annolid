@@ -799,6 +799,10 @@ class ToolingDialogsMixin:
                             role="pose_outlier",
                         )
                     )
+                if hasattr(dialog, "correctionApplied"):
+                    dialog.correctionApplied.connect(
+                        self._on_identity_governor_repair_applied
+                    )
                 dialog.finished.connect(
                     lambda *_: setattr(self, "_pose_workbench_dialog", None)
                 )
@@ -1376,7 +1380,11 @@ class ToolingDialogsMixin:
             )
 
         try:
-            repaired_dir = getattr(result, "annotation_dir", None)
+            repaired_dir = (
+                getattr(result, "annotation_dir", None)
+                or getattr(result, "output_path", None)
+                or getattr(result, "pose_source", None)
+            )
             active_dir = getattr(self, "video_results_folder", None) or getattr(
                 self, "annotation_dir", None
             )

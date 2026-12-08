@@ -96,6 +96,18 @@ _LAZY_EXPORTS = {
         "annolid.gui.widgets.identity_governor_dialog",
         "IdentityGovernorDialog",
     ),
+    "CutiePoseIDAuditDialog": (
+        "annolid.gui.widgets.cutie_pose_id_audit_dialog",
+        "CutiePoseIDAuditDialog",
+    ),
+    "CutiePoseIDAuditWidget": (
+        "annolid.gui.widgets.cutie_pose_id_audit_dialog",
+        "CutiePoseIDAuditWidget",
+    ),
+    "CutiePoseOverlayPreviewCanvas": (
+        "annolid.gui.widgets.cutie_pose_id_audit_dialog",
+        "CutiePoseOverlayPreviewCanvas",
+    ),
     "KeypointMoSeqStudioDialog": (
         "annolid.gui.widgets.keypoint_moseq_dialog",
         "KeypointMoSeqStudioDialog",
@@ -152,6 +164,9 @@ __all__ = [
     "ConvertCOCO2LabelMeDialog",
     "ConvertCOODialog",
     "ConvertDLCDialog",
+    "CutiePoseIDAuditDialog",
+    "CutiePoseIDAuditWidget",
+    "CutiePoseOverlayPreviewCanvas",
     "DashboardWidget",
     "DatasetExportWizard",
     "DepthSettingsDialog",

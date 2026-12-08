@@ -745,6 +745,7 @@ class MenuViewAnalysisMixin:
                 actions["mouse_body_part_studio"],
                 actions["pose_workbench"],
                 actions["pose_label_qc"],
+                actions["cutie_pose_id_audit"],
                 actions["labeling_progress_dashboard"],
                 actions["tracking_stats_dashboard"],
                 actions["tracking_reports"],

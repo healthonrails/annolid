@@ -65,6 +65,66 @@ _EXPORTS = {
         "annolid.postprocessing.temporal_identity_repair",
         "run_temporal_identity_repair",
     ),
+    "AuditDecision": (
+        "annolid.postprocessing.cutie_pose_id_correction",
+        "AuditDecision",
+    ),
+    "AuditSpan": (
+        "annolid.postprocessing.cutie_pose_id_correction",
+        "AuditSpan",
+    ),
+    "CutiePoseIDConfig": (
+        "annolid.postprocessing.cutie_pose_id_correction",
+        "CutiePoseIDConfig",
+    ),
+    "CutiePoseIDCorrectionResult": (
+        "annolid.postprocessing.cutie_pose_id_correction",
+        "CutiePoseIDCorrectionResult",
+    ),
+    "FrameCorrectionRecord": (
+        "annolid.postprocessing.cutie_pose_id_correction",
+        "FrameCorrectionRecord",
+    ),
+    "FrameOverlayPreview": (
+        "annolid.postprocessing.cutie_pose_id_correction",
+        "FrameOverlayPreview",
+    ),
+    "PoseAssignmentDetail": (
+        "annolid.postprocessing.cutie_pose_id_correction",
+        "PoseAssignmentDetail",
+    ),
+    "correct_pose_ids_with_cutie_masks": (
+        "annolid.postprocessing.cutie_pose_id_correction",
+        "correct_pose_ids_with_cutie_masks",
+    ),
+    "format_cutie_pose_audit_summary": (
+        "annolid.postprocessing.cutie_pose_id_correction",
+        "format_cutie_pose_audit_summary",
+    ),
+    "load_audit_decisions": (
+        "annolid.postprocessing.cutie_pose_id_correction",
+        "load_audit_decisions",
+    ),
+    "load_frame_overlay_preview": (
+        "annolid.postprocessing.cutie_pose_id_correction",
+        "load_frame_overlay_preview",
+    ),
+    "recompute_result_with_decisions": (
+        "annolid.postprocessing.cutie_pose_id_correction",
+        "recompute_result_with_decisions",
+    ),
+    "save_audit_decisions": (
+        "annolid.postprocessing.cutie_pose_id_correction",
+        "save_audit_decisions",
+    ),
+    "write_cutie_pose_audit_report": (
+        "annolid.postprocessing.cutie_pose_id_correction",
+        "write_cutie_pose_audit_report",
+    ),
+    "write_cutie_pose_review_csv": (
+        "annolid.postprocessing.cutie_pose_id_correction",
+        "write_cutie_pose_review_csv",
+    ),
     "BidirectionalVerificationError": (
         "annolid.postprocessing.bidirectional_verification",
         "BidirectionalVerificationError",

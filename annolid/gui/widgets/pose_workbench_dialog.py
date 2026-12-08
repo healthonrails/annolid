@@ -1,6 +1,6 @@
 """Non-modal Pose Estimation Workbench dialog (SLEAP / DeepLabCut workflow parity).
 
-Provides a five-tab background-threaded workbench integrated with the main Annolid
+Provides a seven-tab background-threaded workbench integrated with the main Annolid
 canvas (including live canvas pose rendering controls and double-click frame seeking):
 
 1. Evaluate Pose (DLC RMSE/p-cutoff, SLEAP p50/p90/p95, PCK, OKS mAP, L/R swaps, worst frames)
@@ -9,6 +9,7 @@ canvas (including live canvas pose rendering controls and double-click frame see
 4. Pose Kinematics (per-keypoint speeds, bone lengths, joint angles, egocentric pose, dyadic pairs)
 5. Labeled Video & Swap IDs (offline skeleton video renderer + swap identities from frame t forward)
 6. Label QC (automated checks for L/R flips, chimeras, duplicate/split instances, bone/extent outliers, chain order, negative conflicts)
+7. Cutie Mask -> Pose ID (auto-correct pose instance IDs from Cutie tracked masks & audit only ambiguous spans)
 """
 
 from __future__ import annotations
@@ -63,8 +64,17 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
     jumpToFrameRequested = QtCore.Signal(int)
     openDirectoryRequested = QtCore.Signal(str)
     queueFramesRequested = QtCore.Signal(list, str, dict)
+    correctionApplied = QtCore.Signal(object)
 
-    _TAB_KEYS = ("eval", "filter", "outliers", "kinematics", "video", "qc")
+    _TAB_KEYS = (
+        "eval",
+        "filter",
+        "outliers",
+        "kinematics",
+        "video",
+        "qc",
+        "cutie_pose_id",
+    )
 
     def __init__(
         self,
@@ -227,6 +237,7 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
             self._build_video_and_swap_tab(), "5. Labeled Video && Swap IDs"
         )
         self.tabs.addTab(self._build_qc_tab(), "6. Label QC")
+        self.tabs.addTab(self._build_cutie_pose_id_tab(), "7. Cutie Mask -> Pose ID")
         root.addWidget(self.tabs, 1)
 
         status_row = QtWidgets.QHBoxLayout()
@@ -968,6 +979,27 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         layout.addWidget(self.qc_table, 1)
         return page
 
+    def _build_cutie_pose_id_tab(self) -> QtWidgets.QWidget:
+        from annolid.gui.widgets.cutie_pose_id_audit_dialog import (
+            CutiePoseIDAuditWidget,
+        )
+
+        self.cutie_pose_audit_widget = CutiePoseIDAuditWidget(
+            owner_window=self._owner_window,
+            pose_schema_provider=self._pose_schema_arg,
+            parent=self,
+        )
+        self.cutie_pose_audit_widget.jumpToFrameRequested.connect(
+            self.jumpToFrameRequested.emit
+        )
+        self.cutie_pose_audit_widget.queueFramesRequested.connect(
+            self.queueFramesRequested.emit
+        )
+        self.cutie_pose_audit_widget.correctionApplied.connect(
+            self.correctionApplied.emit
+        )
+        return self.cutie_pose_audit_widget
+
     # ------------------------------------------------------------------
     # Owner Context & Canvas Integration
     # ------------------------------------------------------------------
@@ -1014,6 +1046,8 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
             ):
                 if not edit.text().strip():
                     edit.setText(c_str)
+            if hasattr(self, "cutie_pose_audit_widget"):
+                self.cutie_pose_audit_widget.apply_owner_context()
 
         cur_frame = getattr(owner, "current_frame_number", None)
         if isinstance(cur_frame, int) and cur_frame >= 0:
@@ -1993,6 +2027,8 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         self._start_job("swap_pose", _job)
 
     def shutdown_workers(self, timeout_ms: int = 3000) -> None:
+        if hasattr(self, "cutie_pose_audit_widget"):
+            self.cutie_pose_audit_widget.shutdown_workers(timeout_ms=timeout_ms)
         worker = self._active_worker
         self._active_worker = None
         if worker is None:
@@ -2024,6 +2060,7 @@ class PoseWorkbenchDialog(QtWidgets.QDialog):
     jumpToFrameRequested = QtCore.Signal(int)
     openDirectoryRequested = QtCore.Signal(str)
     queueFramesRequested = QtCore.Signal(list, str, dict)
+    correctionApplied = QtCore.Signal(object)
 
     def __init__(
         self,
@@ -2047,6 +2084,7 @@ class PoseWorkbenchDialog(QtWidgets.QDialog):
         self.workbench.jumpToFrameRequested.connect(self.jumpToFrameRequested.emit)
         self.workbench.openDirectoryRequested.connect(self.openDirectoryRequested.emit)
         self.workbench.queueFramesRequested.connect(self.queueFramesRequested.emit)
+        self.workbench.correctionApplied.connect(self.correctionApplied.emit)
         layout.addWidget(self.workbench)
 
     def closeEvent(self, event) -> None:  # noqa: N802
