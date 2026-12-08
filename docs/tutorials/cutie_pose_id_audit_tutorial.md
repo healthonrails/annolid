@@ -278,47 +278,47 @@ You do **not** need Cutie masks and pose predictions in the same folder. A very 
 
 Because Annolid decodes COCO RLE masks in **pure Python + NumPy** (including curved, L-shaped, or interlocking postures whose bounding boxes overlap heavily), you can anchor external pose files directly to Cutie's pixel masks without modifying the raw pose predictions:
 
-=== "DeepLabCut CSV / H5"
+### DeepLabCut CSV / H5
 
-    ```bash
-    # Dry-run audit first
-    annolid-run correct-pose-ids ./trial_cutie_tracking.csv \
-      --pose-source ./trialDLC_dlcrnet_filtered.csv \
-      --report-out ./audit_dlc_report.json \
-      --review-csv ./audit_dlc_spans.csv
+```bash
+# Dry-run audit first
+annolid-run correct-pose-ids ./trial_cutie_tracking.csv \
+  --pose-source ./trialDLC_dlcrnet_filtered.csv \
+  --report-out ./audit_dlc_report.json \
+  --review-csv ./audit_dlc_spans.csv
 
-    # Non-destructive export of identity-corrected DLC CSV
-    annolid-run correct-pose-ids ./trial_cutie_tracking.csv \
-      --pose-source ./trialDLC_dlcrnet_filtered.csv \
-      --decisions ./cutie_pose_id_audit_state.json \
-      --output ./trialDLC_cutie_corrected.csv \
-      --output-format deeplabcut-csv \
-      --apply
-    ```
+# Non-destructive export of identity-corrected DLC CSV
+annolid-run correct-pose-ids ./trial_cutie_tracking.csv \
+  --pose-source ./trialDLC_dlcrnet_filtered.csv \
+  --decisions ./cutie_pose_id_audit_state.json \
+  --output ./trialDLC_cutie_corrected.csv \
+  --output-format deeplabcut-csv \
+  --apply
+```
 
-=== "SLEAP `.slp` / `.analysis.h5`"
+### SLEAP `.slp` / `.analysis.h5`
 
-    ```bash
-    # Export identity-corrected SLEAP Analysis HDF5 (works with .slp or .analysis.h5 input)
-    annolid-run correct-pose-ids ./trial_cutie_masks_dir \
-      --pose-source ./trial.predictions.analysis.h5 \
-      --video ./trial.mp4 \
-      --output ./trial.cutie_corrected.analysis.h5 \
-      --output-format sleap-h5 \
-      --apply
-    ```
+```bash
+# Export identity-corrected SLEAP Analysis HDF5 (works with .slp or .analysis.h5 input)
+annolid-run correct-pose-ids ./trial_cutie_masks_dir \
+  --pose-source ./trial.predictions.analysis.h5 \
+  --video ./trial.mp4 \
+  --output ./trial.cutie_corrected.analysis.h5 \
+  --output-format sleap-h5 \
+  --apply
+```
 
-=== "COCO Keypoints / LabelMe Export"
+### COCO Keypoints / LabelMe Export
 
-    ```bash
-    # Convert corrected external pose into an editable Annolid LabelMe directory
-    annolid-run correct-pose-ids ./trial_cutie_masks_dir \
-      --pose-source ./trial_coco_keypoints.json \
-      --output ./trial_pose_labelme_corrected \
-      --output-format labelme \
-      --naming-style prefixed \
-      --apply
-    ```
+```bash
+# Convert corrected external pose into an editable Annolid LabelMe directory
+annolid-run correct-pose-ids ./trial_cutie_masks_dir \
+  --pose-source ./trial_coco_keypoints.json \
+  --output ./trial_pose_labelme_corrected \
+  --output-format labelme \
+  --naming-style prefixed \
+  --apply
+```
 
 !!! tip "Also works with LabelMe `shape_type == 'mask'` bitmaps"
     If your Cutie/SAM folder stores raster masks (`shape_type: "mask"` with base64 PNG bitmaps) instead of polygons, Annolid automatically decodes the exact pixel bitmaps for containment, boundary distance, and pairwise IoU — no conversion step needed.
