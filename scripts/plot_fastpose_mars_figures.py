@@ -159,7 +159,7 @@ def build_fig6_benchmark(
     se = results["sample_efficiency"]
     bar_specs = [
         (
-            "SLEAP-TopDown\n(N=200, 40ep)",
+            "UNet-TopDown\n(scratch, 40ep)",
             models["sleap_topdown_n200_192"]["eval"]["overall"],
             SLATE,
         ),
@@ -174,7 +174,7 @@ def build_fig6_benchmark(
             PURPLE,
         ),
         (
-            "ShuffleNet v2.2\n(N=200, 0.78M)",
+            "ShuffleNet v2.2\n(N=200, FP32)",
             models["v22_shufflenet_n200_192"]["onnx_fp32_eval"]["overall"],
             GOLD,
         ),
@@ -227,10 +227,11 @@ def build_fig6_benchmark(
         label="OKS mAP (0.50:0.95)",
     )
     for yi, (ap, mp) in enumerate(zip(ap50s, maps)):
+        # Use half-up decimal rounding (+1e-9) so exact .xx15 matches manuscript tables
         ax.text(
             ap + 0.012,
             yi + h / 2,
-            f"{ap:.3f}",
+            f"{ap + 1e-9:.3f}",
             va="center",
             ha="left",
             fontsize=6.9,
@@ -240,7 +241,7 @@ def build_fig6_benchmark(
         ax.text(
             mp + 0.012,
             yi - h / 2,
-            f"{mp:.3f}",
+            f"{mp + 1e-9:.3f}",
             va="center",
             ha="left",
             fontsize=6.4,

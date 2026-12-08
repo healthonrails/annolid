@@ -45,7 +45,11 @@ plt.rcParams.update(
 )
 
 
-def build_fig10(results: Dict[str, Any], fig_dir: Path) -> None:
+def build_fig10(
+    results: Dict[str, Any],
+    fig_dir: Path,
+    hardening: Dict[str, Any] | None = None,
+) -> None:
     fig, axes = plt.subplots(2, 2, figsize=(11.8, 7.9))
     fig.subplots_adjust(
         left=0.062, right=0.985, top=0.935, bottom=0.082, wspace=0.24, hspace=0.40
@@ -57,22 +61,34 @@ def build_fig10(results: Dict[str, Any], fig_dir: Path) -> None:
     fp23 = results["fastpose_v23_exact_coco"]
     casc = results["detector_free_cascades"]
 
+    # 3-seed ~1.3% (N=2) TriMouse HRNet-W32 Hungarian-aligned replay stats
+    tm_n2_stats = (
+        (hardening or {})
+        .get("multiseed_fewshot", {})
+        .get("trimouse_n2_1pct", {})
+        .get("hrnet_w32_hungarian_replay", {})
+        .get("test9_map_010", {})
+    )
+    tm_n2_mean = float(tm_n2_stats.get("mean", 0.9013))
+    tm_n2_std = float(tm_n2_stats.get("std", 0.0094))
+
     # ------------------------------------------------------------------
     # Panel (a): SuperAnimal HRNet-W32 Reproduction vs. Ye et al. Table S1
     # ------------------------------------------------------------------
     ax = axes[0, 0]
     cats = [
         "IID 11-Lab\n(27 kp)",
-        "OOD Openfield\n(Zero-Shot)",
-        "Openfield 1%\nReplay (N=10)",
-        "OOD TriMouse\n(ZS, Hung.)",
-        "TriMouse 5%\nReplay (N=7)",
+        "OOD OF\n(Zero-Shot)",
+        "OF 1%\n(N=10)",
+        "OOD TriM\n(ZS, Hung.)",
+        "TriM ~1%\n(N=2, 3-sd)",
+        "TriM 5%\n(N=7)",
     ]
     x = np.arange(len(cats))
     w = 0.20
 
-    # Ye et al. Table S1 reference (HRNet-W32, 210 ep GPU; IID not reported in Table S1)
-    ye_vals = [np.nan, 0.952, 0.996, 0.761, 0.903]
+    # Ye et al. Table S1 reference (HRNet-W32, 210 ep GPU; 1% TriMouse = 0.903)
+    ye_vals = [np.nan, 0.952, 0.996, 0.761, 0.903, np.nan]
     ann_hr32 = [
         hr["zero_shot_gt_bbox_tta"]["iid_11lab_27kp"]["bbox_oks_map_010"],
         hr["cpu_quantization"]["int8_openfield"][
@@ -80,8 +96,10 @@ def build_fig10(results: Dict[str, Any], fig_dir: Path) -> None:
         ],  # 0.952 INT8 (0.945 FP32)
         hr["few_shot_openfield_n10_replay"]["openfield"]["bbox_oks_map_010"],
         hr["zero_shot_hungarian_matched"]["ood_trimouse_all161"]["bbox_oks_map_010"],
+        tm_n2_mean,
         hr["few_shot_trimouse_n7_replay"]["test9"]["bbox_oks_map_010"],
     ]
+    ann_hr32_err = [0.0, 0.0, 0.0, 0.0, tm_n2_std, 0.0]
     ann_h18s = [
         lt["hrnet_w18_small_v2_topdown"]["zero_shot_gt_bbox_tta"]["iid_11lab_27kp"][
             "bbox_oks_map_010"
@@ -93,6 +111,7 @@ def build_fig10(results: Dict[str, Any], fig_dir: Path) -> None:
         lt["hrnet_w18_small_v2_topdown"]["zero_shot_hungarian_trimouse_all161"][
             "bbox_oks_map_010"
         ],
+        np.nan,
         np.nan,
     ]
     ann_casc = [
@@ -107,88 +126,100 @@ def build_fig10(results: Dict[str, Any], fig_dir: Path) -> None:
             "ood_trimouse_all161_hungarian"
         ]["bbox_oks_map_010"],
         np.nan,
+        np.nan,
     ]
 
-    # Plot bars with NaN-safe masks
-    ye_idx = [i for i, v in enumerate(ye_vals) if not np.isnan(v)]
-    ax.bar(
-        [x[i] - 1.5 * w for i in ye_idx],
-        [ye_vals[i] for i in ye_idx],
-        width=w,
-        color="#94A3B8",
-        edgecolor="#475569",
-        linewidth=0.7,
-        hatch="///",
-        label="Ye et al. Table S1 (HRNet-W32, 210ep)",
-    )
-    ax.bar(
-        x - 0.5 * w,
-        ann_hr32,
-        width=w,
-        color=TEAL,
-        label="Annolid HRNet-W32 (29.3M, 10ep)",
-    )
-    h18_idx = [i for i, v in enumerate(ann_h18s) if not np.isnan(v)]
-    ax.bar(
-        [x[i] + 0.5 * w for i in h18_idx],
-        [ann_h18s[i] for i in h18_idx],
-        width=w,
-        color=GOLD,
-        label="Annolid HRNet-W18s-TD (3.88M, 124 c/s)",
-    )
-    ca_idx = [i for i, v in enumerate(ann_casc) if not np.isnan(v)]
-    ax.bar(
-        [x[i] + 1.5 * w for i in ca_idx],
-        [ann_casc[i] for i in ca_idx],
-        width=w,
-        color=PURPLE,
-        label="Detector-Free INT8 Cascade (0 GT boxes)",
-    )
+    # Plot bars centered cleanly over each x-tick according to group size
+    series_vals = [ye_vals, ann_hr32, ann_h18s, ann_casc]
+    series_meta = [
+        (
+            "#94A3B8",
+            "#475569",
+            0.7,
+            "///",
+            "Ye et al. Table S1 (HRNet-W32, 210ep)",
+            SLATE,
+            "normal",
+            5.7,
+        ),
+        (
+            TEAL,
+            None,
+            0.0,
+            None,
+            "Annolid HRNet-W32 (29.3M, 10ep)",
+            TEAL_DARK,
+            "bold",
+            5.9,
+        ),
+        (
+            GOLD,
+            None,
+            0.0,
+            None,
+            "Annolid HRNet-W18s-TD (3.88M, 124 c/s)",
+            "#92400E",
+            "normal",
+            5.7,
+        ),
+        (
+            PURPLE,
+            None,
+            0.0,
+            None,
+            "Detector-Free INT8 Cascade (0 GT boxes)",
+            PURPLE,
+            "normal",
+            5.7,
+        ),
+    ]
+    # Compute exact centered x-position for every non-NaN (series, cat) bar
+    bar_xpos: Dict[tuple[int, int], float] = {}
+    for ci in range(len(cats)):
+        present = [
+            si for si in range(len(series_vals)) if not np.isnan(series_vals[si][ci])
+        ]
+        k = len(present)
+        for rank, si in enumerate(present):
+            bar_xpos[(si, ci)] = float(x[ci]) + (rank - 0.5 * (k - 1)) * w
 
-    for i in ye_idx:
-        ax.text(
-            x[i] - 1.5 * w,
-            ye_vals[i] + 0.012,
-            f"{ye_vals[i]:.3f}".lstrip("0"),
-            ha="center",
-            va="bottom",
-            fontsize=5.9,
-            color=SLATE,
-        )
-    for i, v in enumerate(ann_hr32):
-        ax.text(
-            x[i] - 0.5 * w,
-            v + 0.012,
-            f"{v:.3f}".lstrip("0"),
-            ha="center",
-            va="bottom",
-            fontsize=6.1,
-            fontweight="bold",
-            color=TEAL_DARK,
-        )
-    for i in h18_idx:
-        ax.text(
-            x[i] + 0.5 * w,
-            ann_h18s[i] + 0.012,
-            f"{ann_h18s[i]:.3f}".lstrip("0"),
-            ha="center",
-            va="bottom",
-            fontsize=5.9,
-            color="#92400E",
-        )
-    for i in ca_idx:
-        ax.text(
-            x[i] + 1.5 * w,
-            ann_casc[i] + 0.012,
-            f"{ann_casc[i]:.3f}".lstrip("0"),
-            ha="center",
-            va="bottom",
-            fontsize=5.9,
-            color=PURPLE,
-        )
+    for si, (vals, (col, ec, lw, hatch, lbl, txt_col, fw, fsz)) in enumerate(
+        zip(series_vals, series_meta)
+    ):
+        idxs = [ci for ci, v in enumerate(vals) if not np.isnan(v)]
+        xs = [bar_xpos[(si, ci)] for ci in idxs]
+        ys = [vals[ci] for ci in idxs]
+        bar_kw: Dict[str, Any] = dict(width=w, color=col, label=lbl)
+        if ec is not None:
+            bar_kw.update(edgecolor=ec, linewidth=lw, hatch=hatch)
+        ax.bar(xs, ys, **bar_kw)
+        for ci, xp, yp in zip(idxs, xs, ys):
+            err = ann_hr32_err[ci] if si == 1 else 0.0
+            if err > 0:
+                ax.errorbar(
+                    [xp],
+                    [yp],
+                    yerr=[err],
+                    fmt="none",
+                    ecolor="#0F172A",
+                    elinewidth=1.0,
+                    capsize=2.5,
+                    zorder=6,
+                )
+            y_off = err + 0.014 if err > 0 else 0.012
+            ax.text(
+                xp,
+                yp + y_off,
+                f"{yp:.3f}".lstrip("0"),
+                ha="center",
+                va="bottom",
+                fontsize=fsz,
+                fontweight=fw,
+                color=txt_col,
+            )
 
     ax.set_xticks(x)
-    ax.set_xticklabels(cats)
+    ax.set_xticklabels(cats, fontsize=7.0)
     ax.set_ylim(0.50, 1.21)
     ax.set_ylabel("Exact COCO OKS mAP ($\\sigma=0.10$)")
     ax.set_title("(a) SuperAnimal HRNet-W32 Reproduction & Cascades")
@@ -265,16 +296,22 @@ def build_fig10(results: Dict[str, Any], fig_dir: Path) -> None:
     )
 
     # SuperAnimal DLCRNet 40M reference on Openfield
-    ax.plot([1 - 0.42, 1 + 0.42], [0.504, 0.504], color="#B91C1C", ls="--", lw=1.3)
+    ax.plot(
+        [1 - 0.42, 1 + 0.42], [0.504, 0.504], color="#B91C1C", ls="--", lw=1.3, zorder=6
+    )
     ax.text(
         1.0,
-        0.470,
+        0.478,
         "DLCRNet 40M (0.504)",
         ha="center",
         va="top",
-        fontsize=6.2,
+        fontsize=6.0,
         color="#B91C1C",
         fontweight="bold",
+        bbox=dict(
+            boxstyle="round,pad=0.18", fc="white", ec="#FCA5A5", lw=0.65, alpha=0.94
+        ),
+        zorder=7,
     )
 
     for i in range(len(b_labels)):
@@ -719,9 +756,15 @@ def build_fig10(results: Dict[str, Any], fig_dir: Path) -> None:
 
 def main() -> None:
     res_path = Path("paper/annolid_fastpose/hrnet_fastpose_v24_results.json")
+    hard_path = Path("paper/annolid_fastpose/review_hardening_results.json")
     fig_dir = Path("paper/annolid_fastpose/figures")
     results = json.loads(res_path.read_text(encoding="utf-8"))
-    build_fig10(results, fig_dir)
+    hardening = (
+        json.loads(hard_path.read_text(encoding="utf-8"))
+        if hard_path.exists()
+        else None
+    )
+    build_fig10(results, fig_dir, hardening=hardening)
 
 
 if __name__ == "__main__":

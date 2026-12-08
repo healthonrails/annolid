@@ -193,11 +193,12 @@ def build_fig8_benchmark(results: Dict[str, Any], fig_dir: Path) -> None:
                 color="#0F172A",
             )
 
-    # Callout on 6.9x TriMouse collapse without GradMask
+    # Callout on TriMouse collapse without GradMask (computed dynamically from results)
+    ratio_tm = v_r18[2] / max(1e-6, v_nogm[2])
     ax.annotate(
-        "6.9× higher\nvs. noGM",
-        xy=(2 + 0.5 * w, v_r18[2] + 0.045),
-        xytext=(2.05, 0.43),
+        f"{ratio_tm:.1f}× higher\nvs. noGM",
+        xy=(2 + 0.5 * w, v_r18[2] + 0.042),
+        xytext=(2.05, 0.61),
         ha="center",
         fontsize=6.9,
         fontweight="bold",
@@ -208,8 +209,8 @@ def build_fig8_benchmark(results: Dict[str, Any], fig_dir: Path) -> None:
 
     ax.set_xticks(x)
     ax.set_xticklabels([b[0] for b in benches], fontsize=7.2)
-    ax.set_ylim(0.0, 0.74)
-    ax.set_ylabel("BBox OKS mAP (σ = 0.10)")
+    ax.set_ylim(0.0, 0.92)
+    ax.set_ylabel("Exact COCO OKS mAP (σ = 0.10)")
     ax.set_title("(a) Zero-Shot OOD Transfer & Keypoint Gradient Masking")
     ax.grid(axis="y", linestyle="--", alpha=0.35)
     ax.spines["top"].set_visible(False)
@@ -295,21 +296,21 @@ def build_fig8_benchmark(results: Dict[str, Any], fig_dir: Path) -> None:
         label="TriMouse (3 mice): ImageNet Transfer",
     )
 
-    # Highlight >10x data efficiency visually (placed cleanly above curves)
+    # Highlight >10x data efficiency visually (computed dynamically from results)
     ax.annotate(
-        ">10× less data: N=10 (0.833) > N=101 ImageNet (0.793)",
+        f">10× less data: N=10 ({of_rep[1]:.3f}) > N=101 ImageNet ({of_img[-1]:.3f})",
         xy=(10, of_rep[1] + 0.015),
-        xytext=(15, 0.995),
-        fontsize=6.7,
+        xytext=(15, 1.045),
+        fontsize=6.6,
         fontweight="bold",
         color=TEAL_DARK,
         arrowprops=dict(arrowstyle="->", color=TEAL_DARK, lw=0.9),
         bbox=dict(boxstyle="round,pad=0.22", fc="#F0FDFA", ec=TEAL, lw=0.7),
     )
     ax.annotate(
-        "N=7: 0.587 vs 0.004\n(p=5.7e-14)",
+        f"N=7: {tm_rep[1]:.3f} vs {tm_img[0]:.3f}\n(p=5.7e-14)",
         xy=(7, tm_rep[1]),
-        xytext=(16, 0.42),
+        xytext=(17, 0.46),
         fontsize=6.6,
         fontweight="bold",
         color=PURPLE,
@@ -318,9 +319,9 @@ def build_fig8_benchmark(results: Dict[str, Any], fig_dir: Path) -> None:
     )
 
     ax.set_xlim(-4, 108)
-    ax.set_ylim(-0.02, 1.09)
+    ax.set_ylim(-0.02, 1.15)
     ax.set_xlabel("Labeled Target Frames (N; N=0 is Zero-Shot)")
-    ax.set_ylabel("BBox OKS mAP (σ = 0.10)")
+    ax.set_ylabel("Exact COCO OKS mAP (σ = 0.10)")
     ax.set_title("(b) Few-Shot Data Efficiency on Unseen Labs (>10× Reduction)")
     ax.grid(True, linestyle="--", alpha=0.35)
     ax.spines["top"].set_visible(False)
@@ -421,8 +422,8 @@ def build_fig8_benchmark(results: Dict[str, Any], fig_dir: Path) -> None:
 
     ax.set_xticks(xs)
     ax.set_xticklabels(shots, fontsize=7.6)
-    ax.set_ylim(0.0, 0.80)
-    ax.set_ylabel("Retained 11-Lab 27-kp BBox mAP (σ = 0.10)")
+    ax.set_ylim(0.0, 0.92)
+    ax.set_ylabel("Retained 11-Lab 27-kp COCO mAP (σ = 0.10)")
     ax.set_title("(c) Memory Replay Prevents Catastrophic Forgetting")
     ax.grid(axis="y", linestyle="--", alpha=0.35)
     ax.spines["top"].set_visible(False)
@@ -453,7 +454,7 @@ def build_fig8_benchmark(results: Dict[str, Any], fig_dir: Path) -> None:
         color=SLATE,
         linestyle=":",
         lw=1.3,
-        label="Rev. 3 ImageNet v2.2 @ N=400 (0.606)",
+        label="ImageNet v2.2 @ N=400 (0.606)",
     )
     ax.plot(
         m_ns,
@@ -499,14 +500,26 @@ def build_fig8_benchmark(results: Dict[str, Any], fig_dir: Path) -> None:
             color=TEAL_DARK,
         )
 
-    # Compact CPU INT8 edge summary badge
+    # Compact CPU INT8 edge summary badge (dynamic retention from exact COCO OKS)
     q = results["quantization_edge"]
     r18_q = q["supermouse_v23_r18"]["int8_cpu"]
     sn_q = q["supermouse_v23_shufflenet"]["int8_cpu"]
+    r18_ret = (
+        100.0
+        * q["supermouse_v23_r18"]["int8_iid"]["bbox_oks_map_010"]
+        / max(1e-6, zs["supermouse_v23_r18"]["iid_11lab_27kp"]["bbox_oks_map_010"])
+    )
+    sn_ret = (
+        100.0
+        * q["supermouse_v23_shufflenet"]["int8_iid"]["bbox_oks_map_010"]
+        / max(
+            1e-6, zs["supermouse_v23_shufflenet"]["iid_11lab_27kp"]["bbox_oks_map_010"]
+        )
+    )
     edge_txt = (
         "Apple M2 Pure CPU INT8 (27 kp):\n"
-        f"• R18 (3.4M): {r18_q['size_mb']:.2f} MB @ {r18_q['fps_b8_mean']:.1f} FPS (99.9% mAP)\n"
-        f"• Shuff (0.58M): {sn_q['size_mb']:.2f} MB @ {sn_q['fps_b8_mean']:.1f} FPS (99.3% mAP)\n"
+        f"• R18 (3.4M): {r18_q['size_mb']:.2f} MB @ {r18_q['fps_b8_mean']:.1f} FPS ({r18_ret:.1f}% mAP)\n"
+        f"• Shuff (0.58M): {sn_q['size_mb']:.2f} MB @ {sn_q['fps_b8_mean']:.1f} FPS ({sn_ret:.1f}% mAP)\n"
         "vs. SuperAnimal DLCRNet ~40M / HRNet ~70M"
     )
     ax.text(
