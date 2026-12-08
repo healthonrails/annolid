@@ -441,3 +441,268 @@ def test_fastpose_studio_dialog_headless_ui_and_workbench_wiring(
         assert opened_studio_tabs == ["train"]
     finally:
         wb.close()
+
+
+def test_fastpose_studio_dialog_milestone_controls_and_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Tab 1-3 milestone controls preserve safe defaults and build exact service requests."""
+    from qtpy import QtWidgets
+
+    import annolid.gui.widgets.fastpose_studio_dialog as dlg_mod
+    from annolid.gui.widgets.fastpose_studio_dialog import FastPoseStudioDialog
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    assert app is not None
+
+    ds_dir = tmp_path / "pose_ds"
+    ds_dir.mkdir()
+    fake_ckpt = tmp_path / "best.pt"
+    fake_ckpt.write_bytes(b"pt")
+    fake_vid = tmp_path / "clip.mp4"
+    fake_vid.write_bytes(b"mp4")
+
+    dlg = FastPoseStudioDialog(owner_window=None, initial_tab="train")
+    try:
+        st = dlg.studio
+
+        # Safe backward-compatible defaults across Tabs 1-3
+        assert st.train_preprocess_combo.currentData() == "standard"
+        assert st.train_curled_aug_cb.isChecked() is False
+        assert st.infer_reid_cb.isChecked() is False
+        assert st.infer_max_animals_spin.value() == 0
+        assert st.exp_quant_mode_combo.currentData() == "ptq_a8w8"
+        assert st.exp_calib_method_combo.currentData() == "minmax"
+
+        captured: dict[str, object] = {}
+
+        def _capture_train(req, **_kw):
+            captured["train_req"] = req
+            return SimpleNamespace()
+
+        def _capture_infer(req, **_kw):
+            captured["infer_req"] = req
+            return SimpleNamespace()
+
+        def _capture_export(ckpt, **kw):
+            captured.setdefault("export_calls", []).append((ckpt, kw))
+            return SimpleNamespace()
+
+        monkeypatch.setattr(dlg_mod, "run_fastpose_studio_training", _capture_train)
+        monkeypatch.setattr(dlg_mod, "run_fastpose_studio_inference", _capture_infer)
+        monkeypatch.setattr(
+            dlg_mod, "export_and_quantize_fastpose_model", _capture_export
+        )
+        monkeypatch.setattr(
+            st,
+            "_start_job",
+            lambda _name, fn, cancellable=False: fn(lambda *_a: None, None),
+        )
+
+        # Tab 1: CLAHE-Blend + Curled-Posture Aug
+        st.train_src_edit.setText(str(ds_dir))
+        st.train_preprocess_combo.setCurrentIndex(
+            st.train_preprocess_combo.findData("clahe_blend")
+        )
+        st.train_curled_aug_cb.setChecked(True)
+        st._run_training()
+        train_req = captured["train_req"]
+        assert train_req.preprocess_mode == "clahe_blend"
+        assert train_req.anisotropic_scale_jitter == pytest.approx(0.18)
+        assert train_req.local_contrast_prob == pytest.approx(0.35)
+
+        # Tab 2: Mask-Free Appearance Re-ID + Max Animals
+        st.infer_weights_edit.setText(str(fake_ckpt))
+        st.infer_input_edit.setText(str(fake_vid))
+        st.infer_out_edit.setText(str(tmp_path / "preds"))
+        st.infer_reid_cb.setChecked(True)
+        st.infer_max_animals_spin.setValue(2)
+        st._run_inference()
+        infer_req = captured["infer_req"]
+        assert infer_req.appearance_reid is True
+        assert infer_req.max_animals == 2
+
+        # Tab 3: CLE+PTQ, CLE+STE QAT, and A16W8 modes
+        st.exp_ckpt_edit.setText(str(fake_ckpt))
+        st.exp_calib_edit.setText(str(ds_dir))
+        st.exp_int8_cb.setChecked(True)
+
+        st.exp_quant_mode_combo.setCurrentIndex(
+            st.exp_quant_mode_combo.findData("cle_ptq")
+        )
+        st.exp_calib_method_combo.setCurrentIndex(
+            st.exp_calib_method_combo.findData("percentile")
+        )
+        st.exp_excl_cb.setChecked(False)
+        st._run_export_quantize()
+
+        st.exp_quant_mode_combo.setCurrentIndex(
+            st.exp_quant_mode_combo.findData("cle_qat")
+        )
+        st.exp_calib_method_combo.setCurrentIndex(
+            st.exp_calib_method_combo.findData("minmax")
+        )
+        st.exp_excl_cb.setChecked(True)
+        st._run_export_quantize()
+
+        st.exp_quant_mode_combo.setCurrentIndex(
+            st.exp_quant_mode_combo.findData("ptq_a16w8")
+        )
+        st.exp_excl_cb.setChecked(False)
+        st._run_export_quantize()
+
+        calls = captured["export_calls"]
+        assert len(calls) == 3
+        _, cle_ptq_kw = calls[0]
+        assert cle_ptq_kw["apply_cle"] is True
+        assert cle_ptq_kw["qat_epochs"] == 0
+        assert cle_ptq_kw["activation_bits"] == 8
+        assert cle_ptq_kw["calibration_method"] == "percentile"
+
+        _, cle_qat_kw = calls[1]
+        assert cle_qat_kw["qat_epochs"] == 10
+        assert cle_qat_kw["qat_data_source"] == str(ds_dir)
+        assert cle_qat_kw["exclude_heads_only"] is True
+        assert cle_qat_kw["activation_bits"] == 8
+        assert cle_qat_kw["calibration_method"] == "minmax"
+
+        _, a16w8_kw = calls[2]
+        assert a16w8_kw["activation_bits"] == 16
+        assert a16w8_kw["exclude_sensitive_ops"] is True
+        assert a16w8_kw["qat_epochs"] == 0
+    finally:
+        dlg.close()
+
+
+def test_fastpose_studio_milestones_service_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end service check for clahe_blend + curled aug, appearance Re-ID, and CLE/QAT export."""
+    pytest.importorskip("torch")
+    from annolid.pose.synthetic import (
+        SyntheticPoseDatasetSpec,
+        generate_synthetic_pose_dataset,
+    )
+    from annolid.services.fastpose_studio import (
+        FastPoseStudioInferRequest,
+        FastPoseStudioTrainRequest,
+        export_and_quantize_fastpose_model,
+        run_fastpose_studio_inference,
+        run_fastpose_studio_training,
+    )
+    from annolid.utils.safe_torch_load import safe_torch_load
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    ds_dir = tmp_path / "multi_ds"
+    generate_synthetic_pose_dataset(
+        ds_dir,
+        SyntheticPoseDatasetSpec(
+            num_frames=8,
+            image_size=(128, 128),
+            min_animals=2,
+            max_animals=2,
+            negative_fraction=0.0,
+            seed=23,
+        ),
+    )
+
+    run_dir = tmp_path / "run_mv3_milestones"
+    train_out = run_fastpose_studio_training(
+        FastPoseStudioTrainRequest(
+            data_source=str(ds_dir),
+            output_dir=str(run_dir),
+            backbone="mobilenet_v3_small",
+            variant="nano",
+            pretrained=False,
+            mode="multi",
+            input_size="128x128",
+            epochs=1,
+            batch_size=4,
+            device="cpu",
+            temporal_split=False,
+            export_onnx=_HAS_ONNX,
+            quantize_int8=False,
+            run_val_eval=False,
+            preprocess_mode="clahe_blend",
+            anisotropic_scale_jitter=0.15,
+            local_contrast_prob=0.25,
+        )
+    )
+    ckpt = Path(train_out.best_checkpoint)
+    assert ckpt.is_file()
+    payload = safe_torch_load(ckpt, map_location="cpu")
+    assert payload["config"]["preprocess_mode"] == "clahe_blend"
+    if train_out.onnx_path:
+        sidecar = Path(train_out.onnx_path).with_suffix(".fastpose.json")
+        assert sidecar.is_file()
+        assert (
+            json.loads(sidecar.read_text(encoding="utf-8"))["config"]["preprocess_mode"]
+            == "clahe_blend"
+        )
+
+    # Video inference with mask-free Voronoi appearance Re-ID + max_animals
+    vid_path = tmp_path / "multi_clip.mp4"
+    writer = cv2.VideoWriter(
+        str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), 20.0, (128, 128)
+    )
+    assert writer.isOpened()
+    for p in sorted(ds_dir.glob("*.png"))[:6]:
+        img = cv2.imread(str(p), cv2.IMREAD_COLOR)
+        assert img is not None
+        writer.write(img)
+    writer.release()
+
+    infer_out = run_fastpose_studio_inference(
+        FastPoseStudioInferRequest(
+            weights_path=str(ckpt),
+            input_path=str(vid_path),
+            output_dir=str(tmp_path / "infer_reid"),
+            backend="torch",
+            device="cpu",
+            batch_size=3,
+            score_threshold=0.0,
+            temporal_smooth=True,
+            appearance_reid=True,
+            max_animals=2,
+            save_ndjson=True,
+            save_tracking_csv=True,
+        )
+    )
+    assert infer_out.frames_processed == 6
+    assert infer_out.ndjson_path and Path(infer_out.ndjson_path).is_file()
+    assert infer_out.tracking_csv_path and Path(infer_out.tracking_csv_path).is_file()
+
+    if _HAS_ONNX_STACK:
+        cle_exp = export_and_quantize_fastpose_model(
+            ckpt,
+            output_dir=tmp_path / "exp_cle",
+            quantize_int8=True,
+            apply_cle=True,
+            calibration_source=ds_dir,
+            benchmark_speed=False,
+        )
+        assert Path(cle_exp.onnx_path).is_file()
+        assert cle_exp.int8_onnx_path and Path(cle_exp.int8_onnx_path).is_file()
+        cle_sidecar = Path(cle_exp.int8_onnx_path).with_suffix(".fastpose.json")
+        assert cle_sidecar.is_file()
+        assert (
+            json.loads(cle_sidecar.read_text(encoding="utf-8"))["config"][
+                "preprocess_mode"
+            ]
+            == "clahe_blend"
+        )
+
+        qat_exp = export_and_quantize_fastpose_model(
+            ckpt,
+            output_dir=tmp_path / "exp_qat",
+            quantize_int8=True,
+            qat_epochs=1,
+            qat_data_source=ds_dir,
+            qat_device="cpu",
+            benchmark_speed=False,
+        )
+        assert Path(qat_exp.onnx_path).is_file()
+        assert qat_exp.int8_onnx_path and Path(qat_exp.int8_onnx_path).is_file()
+        assert qat_exp.int8_size_mb and qat_exp.int8_size_mb > 0

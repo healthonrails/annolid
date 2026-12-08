@@ -37,6 +37,9 @@ __all__ = [
     "PoseSample",
     "PoseAugmentConfig",
     "FastPoseTorchDataset",
+    "VALID_PREPROCESS_MODES",
+    "preprocess_rgb_for_fastpose",
+    "normalize_rgb_to_chw",
     "load_pose_samples",
     "load_video_pose_samples",
     "split_pose_samples",
@@ -49,6 +52,8 @@ __all__ = [
     "build_single_targets",
     "build_multi_targets",
 ]
+
+VALID_PREPROCESS_MODES: Tuple[str, ...] = ("standard", "clahe", "clahe_blend")
 
 # ImageNet mean/std normalization (works cleanly for both scratch and pretrained backbones).
 _NORM_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -89,6 +94,8 @@ class PoseAugmentConfig:
     noise_std: float = 6.0
     blur_prob: float = 0.15
     cutout_prob: float = 0.20
+    anisotropic_scale_jitter: float = 0.0
+    local_contrast_prob: float = 0.0
 
 
 def adapt_augment_config_for_samples(
@@ -149,12 +156,74 @@ def adapt_augment_config_for_samples(
         noise_std=cfg.noise_std,
         blur_prob=cfg.blur_prob,
         cutout_prob=min(float(cfg.cutout_prob), 0.12),
+        anisotropic_scale_jitter=cfg.anisotropic_scale_jitter,
+        local_contrast_prob=cfg.local_contrast_prob,
     )
 
 
-def normalize_rgb_to_chw(img_rgb: np.ndarray) -> np.ndarray:
+def preprocess_rgb_for_fastpose(
+    img_rgb: np.ndarray,
+    *,
+    mode: str = "standard",
+) -> np.ndarray:
+    """Apply optional config-persisted contrast-adaptive preprocessing to uint8 RGB.
+
+    - ``"standard"``: identity (default, backward compatible with all legacy models).
+    - ``"clahe"``: local contrast-limited adaptive histogram equalization on luminance
+      (direct grayscale fast-path for monochrome IR cameras, Lab L-channel for color).
+    - ``"clahe_blend"``: 50/50 blend of original RGB and CLAHE luminance enhancement,
+      preserving global coat albedo (black vs. white) while sharpening low-contrast
+      anatomical contours on bright coats against bright arena bedding.
+    """
+    norm_mode = str(mode or "standard").strip().lower()
+    if norm_mode == "standard":
+        return img_rgb
+    if norm_mode not in VALID_PREPROCESS_MODES:
+        raise ValueError(
+            f"Unsupported preprocess_mode={mode!r}; expected one of {VALID_PREPROCESS_MODES}."
+        )
+    if img_rgb.ndim != 3 or img_rgb.shape[2] < 3:
+        return img_rgb
+
+    img_u8 = (
+        img_rgb
+        if img_rgb.dtype == np.uint8
+        else np.clip(img_rgb, 0, 255).astype(np.uint8)
+    )
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    # Fast path for monochrome IR arenas stored as 3-channel RGB (R == G == B).
+    if np.array_equal(img_u8[:, :, 0], img_u8[:, :, 1]) and np.array_equal(
+        img_u8[:, :, 1], img_u8[:, :, 2]
+    ):
+        eq_l = clahe.apply(img_u8[:, :, 0])
+        if norm_mode == "clahe_blend":
+            eq_l = (
+                (img_u8[:, :, 0].astype(np.uint16) + eq_l.astype(np.uint16)) >> 1
+            ).astype(np.uint8)
+        return np.repeat(eq_l[:, :, None], 3, axis=2)
+
+    lab = cv2.cvtColor(img_u8[:, :, :3], cv2.COLOR_RGB2LAB)
+    lab[:, :, 0] = clahe.apply(lab[:, :, 0])
+    eq_rgb = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
+    if norm_mode == "clahe_blend":
+        return (
+            (img_u8[:, :, :3].astype(np.uint16) + eq_rgb.astype(np.uint16)) >> 1
+        ).astype(np.uint8)
+    return eq_rgb
+
+
+def normalize_rgb_to_chw(
+    img_rgb: np.ndarray,
+    *,
+    preprocess_mode: str = "standard",
+) -> np.ndarray:
     """Convert uint8 RGB ``(H, W, 3)`` to float32 normalized ``(3, H, W)``."""
-    arr = img_rgb.astype(np.float32) * (1.0 / 255.0)
+    proc = (
+        preprocess_rgb_for_fastpose(img_rgb, mode=preprocess_mode)
+        if preprocess_mode != "standard"
+        else img_rgb
+    )
+    arr = proc.astype(np.float32) * (1.0 / 255.0)
     arr = (arr - _NORM_MEAN) / _NORM_STD
     return np.ascontiguousarray(np.transpose(arr, (2, 0, 1)))
 
@@ -1229,7 +1298,7 @@ def _augment_pose_sample_impl(
                 if left_i < def_m.shape[0] and right_i < def_m.shape[0]:
                     def_m[left_i], def_m[right_i] = def_m[right_i], def_m[left_i]
 
-    # 3. Random affine (rotation + scale + translation).
+    # 3. Random affine (rotation + isotropic/anisotropic scale + translation).
     angle = (
         float(rng.uniform(-cfg.rotation_deg, cfg.rotation_deg))
         if cfg.rotation_deg > 0
@@ -1239,9 +1308,32 @@ def _augment_pose_sample_impl(
     tx = float(rng.uniform(-cfg.translate_frac, cfg.translate_frac)) * float(w)
     ty = float(rng.uniform(-cfg.translate_frac, cfg.translate_frac)) * float(h)
 
-    mat = cv2.getRotationMatrix2D((0.5 * w, 0.5 * h), angle, scale)
-    mat[0, 2] += tx
-    mat[1, 2] += ty
+    cx_f, cy_f = 0.5 * float(w), 0.5 * float(h)
+    aniso = float(getattr(cfg, "anisotropic_scale_jitter", 0.0) or 0.0)
+    if aniso > 0.0:
+        # Chirality-preserving anisotropic aspect warp (sx > 0, sy > 0) simulates curled/hunched
+        # foreshortening without swapping anatomical left/right handedness.
+        a_lim = min(0.35, aniso)
+        sx = scale * float(rng.uniform(1.0 - a_lim, 1.0 + a_lim))
+        sy = scale * float(rng.uniform(1.0 - a_lim, 1.0 + a_lim))
+        rad = math.radians(-angle)
+        cos_a = math.cos(rad)
+        sin_a = math.sin(rad)
+        m00 = cos_a * sx
+        m01 = -sin_a * sy
+        m10 = sin_a * sx
+        m11 = cos_a * sy
+        mat = np.array(
+            [
+                [m00, m01, cx_f + tx - (m00 * cx_f + m01 * cy_f)],
+                [m10, m11, cy_f + ty - (m10 * cx_f + m11 * cy_f)],
+            ],
+            dtype=np.float64,
+        )
+    else:
+        mat = cv2.getRotationMatrix2D((cx_f, cy_f), angle, scale)
+        mat[0, 2] += tx
+        mat[1, 2] += ty
     img = cv2.warpAffine(
         img,
         mat,
@@ -1294,6 +1386,18 @@ def _augment_pose_sample_impl(
         cy = int(rng.integers(0, max(1, h - ch)))
         fill_val = int(rng.integers(40, 200))
         img[cy : cy + ch, cx : cx + cw] = fill_val
+
+    lc_prob = float(getattr(cfg, "local_contrast_prob", 0.0) or 0.0)
+    if lc_prob > 0.0 and float(rng.random()) < lc_prob:
+        if float(rng.random()) < 0.5:
+            img = preprocess_rgb_for_fastpose(img, mode="clahe_blend")
+        else:
+            # Mild bright-coat highlight compression / lift to build invariance to washed-out coats.
+            lift = float(rng.uniform(14.0, 38.0))
+            gain = float(rng.uniform(0.72, 0.92))
+            img = np.clip(img.astype(np.float32) * gain + lift, 0.0, 255.0).astype(
+                np.uint8
+            )
 
     return img, kps, def_m
 
@@ -1652,6 +1756,7 @@ class FastPoseTorchDataset(Dataset):
         adaptive_sigma: bool = True,
         kp_offset_radius: int = 1,
         center_keypoint_indices: Optional[Sequence[int]] = None,
+        preprocess_mode: str = "standard",
     ) -> None:
         self.samples = list(samples)
         self.mode = str(mode).strip().lower()
@@ -1674,6 +1779,7 @@ class FastPoseTorchDataset(Dataset):
             if center_keypoint_indices
             else None
         )
+        self.preprocess_mode = str(preprocess_mode or "standard").strip().lower()
 
     def set_epoch(self, epoch: int) -> None:
         self._epoch = int(epoch)
@@ -1724,7 +1830,9 @@ class FastPoseTorchDataset(Dataset):
                 defined_mask=def_mask,
             )
 
-        x_tensor = torch.from_numpy(normalize_rgb_to_chw(img_lb))
+        x_tensor = torch.from_numpy(
+            normalize_rgb_to_chw(img_lb, preprocess_mode=self.preprocess_mode)
+        )
         if self.mode == "single":
             targets = build_single_targets(
                 kps_lb,

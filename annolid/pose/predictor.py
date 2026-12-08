@@ -603,6 +603,7 @@ class FastPosePredictor:
         self._torch_device = None
         self._ort_session = None
         self._ort_output_names: Tuple[str, ...] = ()
+        self.preprocess_mode: str = "standard"
 
         if self.backend == "onnx":
             self._init_onnx(device=device, ort_provider=self.ort_provider)
@@ -620,6 +621,9 @@ class FastPosePredictor:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         cfg_dict = meta["config"]
         self.mode = str(cfg_dict.get("mode", "single"))
+        self.preprocess_mode = (
+            str(cfg_dict.get("preprocess_mode", "standard")).strip().lower()
+        )
         self.input_size = (
             int(cfg_dict["input_size"][0]),
             int(cfg_dict["input_size"][1]),
@@ -675,6 +679,7 @@ class FastPosePredictor:
 
         cfg = FastPoseConfig.from_dict(payload["config"])
         self.mode = cfg.mode
+        self.preprocess_mode = str(cfg.preprocess_mode or "standard").strip().lower()
         self.input_size = cfg.input_size
         self.keypoint_names = cfg.keypoint_names
         raw_schema = payload.get("schema")
@@ -896,7 +901,9 @@ class FastPosePredictor:
             metas: List[Tuple[float, float, float]] = []
             for img in images_rgb:
                 lb, _k, meta = letterbox_image_and_keypoints(img, empty_kps, target_hw)
-                tensors.append(normalize_rgb_to_chw(lb))
+                tensors.append(
+                    normalize_rgb_to_chw(lb, preprocess_mode=self.preprocess_mode)
+                )
                 metas.append(meta)
             x_np = np.stack(tensors, axis=0).astype(np.float32, copy=False)
             outputs = self._forward_numpy_batch(x_np)
@@ -912,7 +919,9 @@ class FastPosePredictor:
             metas = []
             for img in images_rgb:
                 lb, _k, meta = letterbox_image_and_keypoints(img, empty_kps, target_hw)
-                tensors.append(normalize_rgb_to_chw(lb))
+                tensors.append(
+                    normalize_rgb_to_chw(lb, preprocess_mode=self.preprocess_mode)
+                )
                 metas.append(meta)
             x_np = np.stack(tensors, axis=0).astype(np.float32, copy=False)
             outputs = self._forward_numpy_batch(x_np)
@@ -937,7 +946,9 @@ class FastPosePredictor:
                 canvas[pad_top : pad_top + inner_h, pad_left : pad_left + inner_w] = (
                     lb_in
                 )
-                tensors.append(normalize_rgb_to_chw(canvas))
+                tensors.append(
+                    normalize_rgb_to_chw(canvas, preprocess_mode=self.preprocess_mode)
+                )
                 metas.append((sc_in, px_in + float(pad_left), py_in + float(pad_top)))
             x_np = np.stack(tensors, axis=0).astype(np.float32, copy=False)
             outputs = self._forward_numpy_batch(x_np)
@@ -1512,6 +1523,8 @@ class FastPosePredictor:
         temporal_smooth: bool = False,
         confidence_weighted: bool = False,
         viterbi_heading: bool = False,
+        appearance_reid: bool = False,
+        max_animals: Optional[int] = None,
         save_ndjson: bool = False,
         save_tracking_csv: bool = False,
         progress_callback: Optional[
@@ -1545,9 +1558,16 @@ class FastPosePredictor:
         buf_rgb: List[np.ndarray] = []
         buf_idx: List[int] = []
         collected_frames: List[PoseFrame] = []
+        frame_embeddings: Dict[int, List[Optional[np.ndarray]]] = {}
         ndjson_lines: List[str] = []
         tracking_rows: List[Tuple[int, float, float, str, int, float]] = []
-        need_buffer_all = bool(temporal_smooth)
+        need_buffer_all = bool(temporal_smooth or appearance_reid)
+        schema_edges = list(self.schema.base_edges())
+        extract_app_fn = None
+        if appearance_reid:
+            from annolid.pose.temporal import extract_pose_appearance_features
+
+            extract_app_fn = extract_pose_appearance_features
         total_frames = 0
         was_cancelled = False
         t0 = time.perf_counter()
@@ -1598,6 +1618,10 @@ class FastPosePredictor:
                 return
             preds = self.predict_batch_rgb(buf_rgb)
             for f_i, rgb, insts in zip(buf_idx, buf_rgb, preds):
+                if extract_app_fn is not None:
+                    frame_embeddings[int(f_i)] = extract_app_fn(
+                        rgb, insts, edges=schema_edges
+                    )
                 if need_buffer_all:
                     collected_frames.append(
                         PoseFrame(
@@ -1649,23 +1673,35 @@ class FastPosePredictor:
         finally:
             cap.release()
 
-        if temporal_smooth and collected_frames:
-            from annolid.pose.temporal import smooth_pose_dataset_temporal
+        if need_buffer_all and collected_frames:
+            from annolid.pose.temporal import (
+                link_pose_tracks_hungarian,
+                smooth_pose_dataset_temporal,
+            )
 
             raw_ds = PoseDataset(
                 frames=collected_frames,
                 keypoints=list(self.keypoint_names),
-                edges=list(self.schema.base_edges()),
+                edges=schema_edges,
                 symmetry_pairs=list(self.schema.symmetry_pairs),
                 multi_animal=(self.mode == "multi"),
                 source_format="fastpose_video",
             )
-            sm_ds = smooth_pose_dataset_temporal(
-                raw_ds,
-                fps=vid_fps,
-                viterbi_heading=bool(viterbi_heading),
-                confidence_weighted=bool(confidence_weighted),
-            )
+            if temporal_smooth:
+                sm_ds = smooth_pose_dataset_temporal(
+                    raw_ds,
+                    fps=vid_fps,
+                    viterbi_heading=bool(viterbi_heading),
+                    confidence_weighted=bool(confidence_weighted),
+                    frame_embeddings=frame_embeddings if appearance_reid else None,
+                    max_animals=max_animals,
+                )
+            else:
+                sm_ds = link_pose_tracks_hungarian(
+                    raw_ds,
+                    frame_embeddings=frame_embeddings if appearance_reid else None,
+                    max_animals=max_animals,
+                )
             for fr in sm_ds.frames:
                 payload = self._write_labelme_frame(
                     out_dir / f"{stem}_{int(fr.frame_index):09d}.json",
@@ -1709,6 +1745,8 @@ class FastPosePredictor:
             "temporal_smooth": bool(temporal_smooth),
             "confidence_weighted": bool(confidence_weighted),
             "viterbi_heading": bool(viterbi_heading),
+            "appearance_reid": bool(appearance_reid),
+            "max_animals": int(max_animals) if max_animals is not None else None,
             "ndjson_path": str(ndjson_path) if ndjson_path is not None else None,
             "tracking_csv_path": (
                 str(tracking_csv_path) if tracking_csv_path is not None else None

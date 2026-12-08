@@ -97,6 +97,7 @@ class FastPoseConfig:
     backbone: str = "repres"  # "repres" | "resnet18" | "shufflenet_v2" | "mobilenet_v3_small" | "hrnet_w18_small_v2" | "hrnet_w32"
     pretrained: bool = False
     use_sppf: bool = True
+    preprocess_mode: str = "standard"  # "standard" | "clahe" | "clahe_blend"
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -113,6 +114,7 @@ class FastPoseConfig:
             "backbone": str(self.backbone),
             "pretrained": bool(self.pretrained),
             "use_sppf": bool(self.use_sppf),
+            "preprocess_mode": str(self.preprocess_mode),
         }
 
     @classmethod
@@ -140,6 +142,7 @@ class FastPoseConfig:
             backbone=str(data.get("backbone", default_backbone)),
             pretrained=bool(data.get("pretrained", False)),
             use_sppf=bool(data.get("use_sppf", True)),
+            preprocess_mode=str(data.get("preprocess_mode", "standard")),
         )
 
 

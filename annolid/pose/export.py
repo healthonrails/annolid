@@ -175,6 +175,28 @@ def _collect_sensitive_quant_nodes(onnx_path: Path) -> list[str]:
     return sorted(exclude)
 
 
+def _collect_output_head_nodes(onnx_path: Path) -> list[str]:
+    """Identify only final output-head Conv/Linear nodes feeding graph outputs.
+
+    Unlike :func:`_collect_sensitive_quant_nodes`, this keeps all backbone and FPN
+    activation blocks quantized in fast INT8 (preventing mid-graph FP32/INT8 ping-pong)
+    while preserving full FP32 sub-pixel precision on the final prediction tensors.
+    """
+    try:
+        import onnx
+    except Exception:
+        return []
+    model = onnx.load(str(onnx_path))
+    graph = model.graph
+    out_names = {o.name for o in graph.output}
+    exclude: set[str] = set()
+    for node in graph.node:
+        nname = str(node.name or "")
+        if nname and any(o in out_names for o in node.output):
+            exclude.add(nname)
+    return sorted(exclude)
+
+
 def quantize_fastpose_onnx_int8(
     onnx_path: str | Path,
     output_path: Optional[str | Path] = None,
@@ -182,22 +204,25 @@ def quantize_fastpose_onnx_int8(
     calibration_images_rgb: Sequence[np.ndarray],
     max_calibration_samples: int = 32,
     exclude_sensitive_ops: bool = False,
+    exclude_heads_only: bool = False,
     nodes_to_exclude: Optional[Sequence[str]] = None,
     per_channel: bool = True,
     activation_bits: int = 8,
+    calibration_method: str = "minmax",
+    calibration_percentile: float = 99.9,
 ) -> Path:
     """Static QDQ INT8/A16W8 quantization for fast CPU ONNX Runtime inference.
 
     Uses per-channel weight quantization (``per_channel=True``) by default to
-    preserve small-norm depthwise/grouped filters. For ``mobilenet_v3_small``
-    (whose Hardswish + Squeeze-Excite layers exhibit wide activation ranges),
-    set ``activation_bits=16`` with ``exclude_sensitive_ops=True`` (A16W8) to
-    prevent 8-bit activation collapse while shrinking weights ~2.5x. Copies the
-    ``.fastpose.json`` metadata sidecar beside the quantized model automatically.
+    preserve small-norm depthwise/grouped filters. Supports ``calibration_method``
+    in ``{"minmax", "percentile", "entropy"}`` and optional ``exclude_heads_only``
+    (keeps only final output-producing ops in FP32 without mid-graph transitions).
+    Copies the ``.fastpose.json`` metadata sidecar beside the quantized model.
     """
     import json
     from onnxruntime.quantization import (
         CalibrationDataReader,
+        CalibrationMethod,
         QuantFormat,
         QuantType,
         quantize_static,
@@ -212,6 +237,22 @@ def quantize_fastpose_onnx_int8(
         )
     act_qtype = QuantType.QUInt16 if act_bits == 16 else QuantType.QUInt8
 
+    cm_key = str(calibration_method or "minmax").strip().lower()
+    cm_map = {
+        "minmax": CalibrationMethod.MinMax,
+        "percentile": CalibrationMethod.Percentile,
+        "entropy": CalibrationMethod.Entropy,
+    }
+    if cm_key not in cm_map:
+        raise ValueError(
+            f"Unsupported calibration_method={calibration_method!r}; "
+            "expected 'minmax', 'percentile', or 'entropy'."
+        )
+    calib_enum = cm_map[cm_key]
+    extra_opts: Dict[str, object] = {}
+    if cm_key == "percentile":
+        extra_opts["CalibPercentile"] = float(calibration_percentile)
+
     src_path = Path(onnx_path).expanduser().resolve()
     if not src_path.is_file():
         raise FileNotFoundError(f"ONNX model not found: {src_path}")
@@ -225,6 +266,7 @@ def quantize_fastpose_onnx_int8(
     cfg_d = meta["config"]
     input_hw = (int(cfg_d["input_size"][0]), int(cfg_d["input_size"][1]))
     num_k = int(cfg_d["num_keypoints"])
+    preprocess_mode = str(cfg_d.get("preprocess_mode", "standard")).strip().lower()
 
     out_path = (
         Path(output_path).expanduser().resolve()
@@ -238,7 +280,11 @@ def quantize_fastpose_onnx_int8(
     for img in list(calibration_images_rgb)[: max(1, int(max_calibration_samples))]:
         lb, _, _ = letterbox_image_and_keypoints(img, empty_kps, input_hw)
         calib_inputs.append(
-            {"image": normalize_rgb_to_chw(lb)[None].astype(np.float32)}
+            {
+                "image": normalize_rgb_to_chw(lb, preprocess_mode=preprocess_mode)[
+                    None
+                ].astype(np.float32)
+            }
         )
 
     class _ArrayCalibReader(CalibrationDataReader):
@@ -251,6 +297,8 @@ def quantize_fastpose_onnx_int8(
     excl: set[str] = set(str(n) for n in (nodes_to_exclude or ()))
     if exclude_sensitive_ops:
         excl.update(_collect_sensitive_quant_nodes(src_path))
+    elif exclude_heads_only:
+        excl.update(_collect_output_head_nodes(src_path))
 
     quantize_static(
         model_input=str(src_path),
@@ -261,6 +309,8 @@ def quantize_fastpose_onnx_int8(
         weight_type=QuantType.QInt8,
         per_channel=bool(per_channel),
         nodes_to_exclude=sorted(excl) if excl else None,
+        calibrate_method=calib_enum,
+        extra_options=extra_opts,
     )
     shutil.copyfile(meta_path, onnx_metadata_path_for(out_path))
     return out_path

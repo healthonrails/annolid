@@ -425,10 +425,25 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         self.train_quantize_int8_cb.setChecked(False)
         self.train_val_eval_cb = QtWidgets.QCheckBox("Run Post-Train Holdout Eval")
         self.train_val_eval_cb.setChecked(True)
+        self.train_preprocess_combo = QtWidgets.QComboBox()
+        self.train_preprocess_combo.addItem("Preprocess: Standard", "standard")
+        self.train_preprocess_combo.addItem("Preprocess: CLAHE-Blend", "clahe_blend")
+        self.train_preprocess_combo.addItem("Preprocess: CLAHE", "clahe")
+        self.train_preprocess_combo.setToolTip(
+            "Config-persisted local contrast preprocessing (guaranteed train/ONNX/INT8 parity)."
+        )
+        self.train_curled_aug_cb = QtWidgets.QCheckBox("Curled-Posture Aug")
+        self.train_curled_aug_cb.setChecked(False)
+        self.train_curled_aug_cb.setToolTip(
+            "Opt-in chirality-preserving anisotropic scale jitter (0.18) + coat-contrast augmentation (0.35) "
+            "to reduce curled-compact L/R swaps."
+        )
         for cb in (
             self.train_export_onnx_cb,
             self.train_quantize_int8_cb,
             self.train_val_eval_cb,
+            self.train_preprocess_combo,
+            self.train_curled_aug_cb,
         ):
             checks_row2.addWidget(cb)
         checks_row2.addStretch(1)
@@ -624,11 +639,26 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
             "Global 2-state Viterbi heading smoothing helps solitary exploratory locomotion (OFT), "
             "but leave OFF for social interactions with backward retreats."
         )
+        self.infer_reid_cb = QtWidgets.QCheckBox("Mask-Free Appearance Re-ID")
+        self.infer_reid_cb.setChecked(False)
+        self.infer_reid_cb.setToolTip(
+            "Voronoi skeleton-corridor appearance Re-ID (<0.9 ms/frame CPU) with automatic Fisher "
+            "between-vs-within SNR gating (safe fallback on visually identical animals)."
+        )
+        self.infer_max_animals_spin = QtWidgets.QSpinBox()
+        self.infer_max_animals_spin.setRange(0, 64)
+        self.infer_max_animals_spin.setValue(0)
+        self.infer_max_animals_spin.setSpecialValueText("Auto animals")
+        self.infer_max_animals_spin.setToolTip(
+            "Optional expected animal count for Re-ID slot reuse (0 = automatic)."
+        )
         for cb in (
             self.infer_flip_tta_cb,
             self.infer_temporal_cb,
             self.infer_conf_weighted_cb,
             self.infer_viterbi_cb,
+            self.infer_reid_cb,
+            self.infer_max_animals_spin,
         ):
             c1.addWidget(cb)
         c1.addStretch(1)
@@ -709,8 +739,8 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
             file_filter="FastPose Models (*.pt *.onnx);;All Files (*)",
         )
         r_cal, self.exp_calib_edit = self._build_path_row(
-            "Calibration Video/Dir:",
-            "Optional video or image folder for INT8 activation calibration",
+            "Calibration / QAT Data:",
+            "Optional video/images for PTQ calibration, or labeled pose dataset dir for CLE + STE QAT",
         )
         ev.addLayout(r_ec)
         ev.addLayout(r_cal)
@@ -718,6 +748,21 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         exp_opts = QtWidgets.QHBoxLayout()
         self.exp_int8_cb = QtWidgets.QCheckBox("Quantize Static QDQ INT8")
         self.exp_int8_cb.setChecked(True)
+        self.exp_quant_mode_combo = QtWidgets.QComboBox()
+        self.exp_quant_mode_combo.addItem("Mode: A8W8 Static PTQ", "ptq_a8w8")
+        self.exp_quant_mode_combo.addItem("Mode: A16W8 (Sensitive Ops)", "ptq_a16w8")
+        self.exp_quant_mode_combo.addItem("Mode: Analytical CLE + PTQ A8W8", "cle_ptq")
+        self.exp_quant_mode_combo.addItem(
+            "Mode: CLE + STE QAT A8W8 (10 ep, MV3 Rescue)", "cle_qat"
+        )
+        self.exp_quant_mode_combo.setToolTip(
+            "CLE + STE QAT rescues MobileNetV3-Small A8W8 to 0.79 MB @ ~90 FPS CPU "
+            "(requires .pt checkpoint and a labeled dataset directory in Calibration/Dataset Source)."
+        )
+        self.exp_calib_method_combo = QtWidgets.QComboBox()
+        self.exp_calib_method_combo.addItem("Calib: MinMax", "minmax")
+        self.exp_calib_method_combo.addItem("Calib: Percentile 99.9", "percentile")
+        self.exp_calib_method_combo.addItem("Calib: Entropy", "entropy")
         self.exp_excl_cb = QtWidgets.QCheckBox("Exclude HardSwish / Head Ops")
         self.exp_excl_cb.setChecked(False)
         self.exp_speed_cb = QtWidgets.QCheckBox("Run CPU Speed Probe")
@@ -726,6 +771,8 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         self.exp_run_btn.clicked.connect(self._run_export_quantize)
         for w in (
             self.exp_int8_cb,
+            self.exp_quant_mode_combo,
+            self.exp_calib_method_combo,
             self.exp_excl_cb,
             self.exp_speed_cb,
         ):
@@ -1428,6 +1475,13 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
             export_onnx=bool(self.train_export_onnx_cb.isChecked()),
             quantize_int8=bool(self.train_quantize_int8_cb.isChecked()),
             run_val_eval=bool(self.train_val_eval_cb.isChecked()),
+            preprocess_mode=str(
+                self.train_preprocess_combo.currentData() or "standard"
+            ),
+            anisotropic_scale_jitter=(
+                0.18 if self.train_curled_aug_cb.isChecked() else 0.0
+            ),
+            local_contrast_prob=(0.35 if self.train_curled_aug_cb.isChecked() else 0.0),
         )
 
         def _job(progress_cb, cancel_ev):
@@ -1498,6 +1552,7 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
             self.infer_out_edit.setText(out)
 
         max_f_raw = int(self.infer_max_frames_spin.value())
+        max_a_raw = int(self.infer_max_animals_spin.value())
         req = FastPoseStudioInferRequest(
             weights_path=weights,
             input_path=inp,
@@ -1513,6 +1568,8 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
             temporal_smooth=bool(self.infer_temporal_cb.isChecked()),
             confidence_weighted=bool(self.infer_conf_weighted_cb.isChecked()),
             viterbi_heading=bool(self.infer_viterbi_cb.isChecked()),
+            appearance_reid=bool(self.infer_reid_cb.isChecked()),
+            max_animals=max_a_raw if max_a_raw > 0 else None,
             save_ndjson=bool(self.infer_ndjson_cb.isChecked()),
             save_tracking_csv=bool(self.infer_csv_cb.isChecked()),
             render_labeled_video=bool(self.infer_render_vid_cb.isChecked()),
@@ -1580,7 +1637,14 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
             return
         calib = self.exp_calib_edit.text().strip() or None
         do_i8 = bool(self.exp_int8_cb.isChecked())
-        excl = bool(self.exp_excl_cb.isChecked())
+        qmode = str(self.exp_quant_mode_combo.currentData() or "ptq_a8w8")
+        cmethod = str(self.exp_calib_method_combo.currentData() or "minmax")
+        excl_checked = bool(self.exp_excl_cb.isChecked())
+        excl = excl_checked or (qmode == "ptq_a16w8")
+        act_bits = 16 if qmode == "ptq_a16w8" else 8
+        apply_cle = qmode == "cle_ptq"
+        qat_ep = 10 if (do_i8 and qmode == "cle_qat") else 0
+        excl_heads_only = excl_checked if qat_ep > 0 else False
         bench = bool(self.exp_speed_cb.isChecked())
 
         def _job(_progress, _cancel):
@@ -1588,6 +1652,12 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
                 ckpt,
                 quantize_int8=do_i8,
                 exclude_sensitive_ops=excl,
+                exclude_heads_only=excl_heads_only,
+                activation_bits=act_bits,
+                calibration_method=cmethod,
+                apply_cle=apply_cle,
+                qat_epochs=qat_ep,
+                qat_data_source=calib if qat_ep > 0 else None,
                 calibration_source=calib,
                 benchmark_speed=bench,
             )

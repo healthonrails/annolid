@@ -122,6 +122,7 @@ class FastPoseTrainConfig:
     balanced_group_power: float = 1.0
     center_keypoint_indices: Optional[Tuple[int, ...]] = None
     keypoint_map: Optional[Dict[str, str]] = None
+    preprocess_mode: str = "standard"  # "standard" | "clahe" | "clahe_blend"
 
 
 @dataclass(frozen=True)
@@ -413,6 +414,7 @@ def train_fastpose(
         backbone=str(cfg.backbone).lower(),
         pretrained=bool(cfg.pretrained),
         use_sppf=bool(cfg.use_sppf),
+        preprocess_mode=str(cfg.preprocess_mode or "standard").strip().lower(),
     )
 
     schema_path = out_dir / "pose_schema.json"
@@ -432,6 +434,7 @@ def train_fastpose(
             "pretrained": bool(cfg.pretrained),
             "device": str(cfg.device),
             "seed": int(cfg.seed),
+            "preprocess_mode": model_cfg.preprocess_mode,
             "keypoints": list(kp_names),
         },
         indent=2,
@@ -494,6 +497,7 @@ def train_fastpose(
         adaptive_sigma=bool(cfg.adaptive_target_sigma),
         kp_offset_radius=int(cfg.kp_offset_radius),
         center_keypoint_indices=cfg.center_keypoint_indices,
+        preprocess_mode=model_cfg.preprocess_mode,
     )
     val_ds = FastPoseTorchDataset(
         va_list,
@@ -510,6 +514,7 @@ def train_fastpose(
         adaptive_sigma=bool(cfg.adaptive_target_sigma),
         kp_offset_radius=int(cfg.kp_offset_radius),
         center_keypoint_indices=cfg.center_keypoint_indices,
+        preprocess_mode=model_cfg.preprocess_mode,
     )
 
     eff_batch = max(1, min(int(cfg.batch_size), len(train_ds)))

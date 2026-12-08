@@ -96,7 +96,7 @@ FASTPOSE_PRESETS: Dict[str, Dict[str, Any]] = {
         "note": "3.32M params, O(1) single-pass multi-animal localization; best on MPS/CoreML or 3.3 MB CPU INT8.",
     },
     "insect_compact": {
-        "label": "Insect / Tiny ROI — Ultra-Compact (MobileNetV3-Small FP32)",
+        "label": "Insect / Tiny ROI — Ultra-Compact (MobileNetV3-Small)",
         "backbone": "mobilenet_v3_small",
         "variant": "small",
         "pretrained": True,
@@ -107,7 +107,7 @@ FASTPOSE_PRESETS: Dict[str, Dict[str, Any]] = {
         "lr": 2.0e-3,
         "export_onnx": True,
         "quantize_int8": False,
-        "note": "0.27M params, 80–101 FPS CPU FP32; keep FP32 (QDQ INT8 degrades SE/Hardswish activations).",
+        "note": "0.27–0.54M params, 80–101 FPS CPU FP32; use CLE + STE QAT A8W8 (Tab 3 / quantize-pose) for 0.79 MB @ 90.5 FPS CPU.",
     },
     "offline_scratch": {
         "label": "Offline Scratch — No Pretrained Weights (RepRes-nano)",
@@ -231,6 +231,9 @@ class FastPoseStudioTrainRequest:
     quantize_int8: bool = False
     exclude_sensitive_int8_ops: bool = False
     run_val_eval: bool = True
+    preprocess_mode: str = "standard"
+    anisotropic_scale_jitter: float = 0.0
+    local_contrast_prob: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -279,6 +282,8 @@ class FastPoseStudioInferRequest:
     temporal_smooth: bool = True
     confidence_weighted: bool = False
     viterbi_heading: bool = False
+    appearance_reid: bool = False
+    max_animals: Optional[int] = None
     save_ndjson: bool = True
     save_tracking_csv: bool = True
     render_labeled_video: bool = False
@@ -919,6 +924,7 @@ def run_fastpose_studio_training(
 ) -> FastPoseStudioTrainOutcome:
     """Run full FastPose Studio training: load -> split -> train -> eval -> export/INT8."""
     from annolid.pose.dataset import (
+        PoseAugmentConfig,
         infer_pose_metadata,
         load_pose_samples,
         load_video_pose_samples,
@@ -991,6 +997,10 @@ def run_fastpose_studio_training(
         request.input_size, native_hw=native_hw, target_long_side=target_long
     )
 
+    aug_cfg = PoseAugmentConfig(
+        anisotropic_scale_jitter=float(request.anisotropic_scale_jitter or 0.0),
+        local_contrast_prob=float(request.local_contrast_prob or 0.0),
+    )
     train_cfg = FastPoseTrainConfig(
         variant=str(request.variant),
         backbone=str(request.backbone),
@@ -1006,8 +1016,10 @@ def run_fastpose_studio_training(
         device=str(request.device or "auto"),
         seed=int(request.seed),
         val_fraction=float(request.val_fraction),
+        augment=aug_cfg,
         early_stop_patience=max(0, int(request.early_stop_patience)),
         export_onnx=bool(request.export_onnx),
+        preprocess_mode=str(request.preprocess_mode or "standard"),
     )
 
     res = train_fastpose(
@@ -1189,6 +1201,8 @@ def run_fastpose_studio_inference(
             temporal_smooth=bool(request.temporal_smooth),
             confidence_weighted=bool(request.confidence_weighted),
             viterbi_heading=bool(request.viterbi_heading),
+            appearance_reid=bool(request.appearance_reid),
+            max_animals=request.max_animals,
             save_ndjson=bool(request.save_ndjson),
             save_tracking_csv=bool(request.save_tracking_csv),
             progress_callback=progress_callback,
@@ -1388,10 +1402,17 @@ def export_and_quantize_fastpose_model(
     output_dir: Optional[str | Path] = None,
     quantize_int8: bool = True,
     exclude_sensitive_ops: bool = False,
+    exclude_heads_only: bool = False,
+    activation_bits: int = 8,
+    calibration_method: str = "minmax",
+    apply_cle: bool = False,
+    qat_epochs: int = 0,
+    qat_data_source: Optional[str | Path] = None,
+    qat_device: str = "auto",
     calibration_source: Optional[str | Path] = None,
     benchmark_speed: bool = True,
 ) -> FastPoseStudioExportOutcome:
-    """Export fused ONNX FP32 and optionally static QDQ INT8 with speed check."""
+    """Export fused ONNX FP32 and optionally PTQ / A16W8 / Analytical CLE / STE QAT A8W8."""
     from annolid.pose.export import export_fastpose_onnx, quantize_fastpose_onnx_int8
     from annolid.pose.predictor import FastPosePredictor
 
@@ -1403,30 +1424,114 @@ def export_and_quantize_fastpose_model(
     info = inspect_fastpose_checkpoint(ckpt)
     warnings_list: List[str] = []
 
-    if ckpt.suffix.lower() == ".onnx":
-        onnx_fp32 = ckpt
-    else:
-        onnx_fp32 = export_fastpose_onnx(ckpt, out_dir / f"{ckpt.stem}.onnx")
-    fp32_mb = round(float(onnx_fp32.stat().st_size) / (1024.0 * 1024.0), 3)
-
     calib_imgs = _sample_calibration_rgb(
-        calibration_source, input_size=info.input_size, max_frames=32
+        calibration_source or qat_data_source, input_size=info.input_size, max_frames=32
     )
 
     int8_path: Optional[Path] = None
     int8_mb: Optional[float] = None
-    if quantize_int8:
-        if info.backbone == "mobilenet_v3_small":
-            warnings_list.append(
-                "Note: MobileNetV3-Small QDQ INT8 typically degrades accuracy; FP32 CPU is recommended."
+    if int(qat_epochs) > 0:
+        if ckpt.suffix.lower() == ".onnx":
+            raise ValueError(
+                "CLE + STE QAT requires a PyTorch .pt checkpoint (not a pre-exported .onnx)."
             )
-        int8_path = quantize_fastpose_onnx_int8(
-            onnx_fp32,
-            out_dir / f"{onnx_fp32.stem}_int8.onnx",
+        ds_src = qat_data_source or calibration_source
+        if not ds_src:
+            raise ValueError(
+                "CLE + STE QAT requires a labeled pose dataset directory in Calibration/Dataset Source."
+            )
+        from annolid.pose.dataset import load_pose_samples, split_pose_samples
+        from annolid.pose.qat import FastPoseQATConfig, finetune_fastpose_qat
+
+        all_samples, _schema = load_pose_samples(Path(ds_src).expanduser().resolve())
+        if not all_samples:
+            raise ValueError(f"No valid pose samples found for QAT in: {ds_src}")
+        tr_s, va_s = split_pose_samples(all_samples, val_fraction=0.2, seed=42)
+        qres = finetune_fastpose_qat(
+            ckpt,
+            out_dir / f"{ckpt.stem}_cle_qat",
+            train_samples=tr_s,
+            val_samples=va_s,
             calibration_images_rgb=calib_imgs,
-            exclude_sensitive_ops=bool(exclude_sensitive_ops),
+            config=FastPoseQATConfig(
+                epochs=int(qat_epochs),
+                device=str(qat_device or "auto"),
+                apply_cle=True,
+                exclude_heads_only_onnx=bool(exclude_heads_only),
+                calibration_method=str(calibration_method or "minmax"),
+            ),
         )
-        int8_mb = round(float(int8_path.stat().st_size) / (1024.0 * 1024.0), 3)
+        onnx_fp32 = qres.fp32_onnx_path or export_fastpose_onnx(
+            qres.best_checkpoint, out_dir / f"{ckpt.stem}_qat.onnx"
+        )
+        int8_path = qres.int8_a8w8_onnx_path
+        fp32_mb = round(float(onnx_fp32.stat().st_size) / (1024.0 * 1024.0), 3)
+        if int8_path is not None and int8_path.is_file():
+            int8_mb = round(float(int8_path.stat().st_size) / (1024.0 * 1024.0), 3)
+    else:
+        if ckpt.suffix.lower() == ".onnx":
+            onnx_fp32 = ckpt
+        elif bool(apply_cle):
+            import numpy as np
+            import torch
+
+            from annolid.pose.dataset import (
+                letterbox_image_and_keypoints,
+                normalize_rgb_to_chw,
+            )
+            from annolid.pose.model import FastPoseConfig, FastPoseNet
+            from annolid.pose.qat import apply_cross_layer_equalization
+            from annolid.pose.trainer import _atomic_torch_save
+            from annolid.utils.safe_torch_load import safe_torch_load
+
+            pl = safe_torch_load(ckpt, map_location="cpu")
+            mcfg = FastPoseConfig.from_dict(pl["config"])
+            model = FastPoseNet(mcfg).eval()
+            model.load_state_dict(pl["model_state"])
+            empty_kps = np.zeros((0, mcfg.num_keypoints, 3), dtype=np.float32)
+            xs = [
+                normalize_rgb_to_chw(
+                    letterbox_image_and_keypoints(img, empty_kps, mcfg.input_size)[0],
+                    preprocess_mode=mcfg.preprocess_mode,
+                )
+                for img in calib_imgs[:16]
+            ]
+            apply_cross_layer_equalization(
+                model, torch.from_numpy(np.stack(xs, axis=0))
+            )
+            cle_ckpt = out_dir / f"{ckpt.stem}_cle.pt"
+            _atomic_torch_save({**pl, "model_state": model.state_dict()}, cle_ckpt)
+            onnx_fp32 = export_fastpose_onnx(
+                cle_ckpt, out_dir / f"{ckpt.stem}_cle.onnx"
+            )
+        else:
+            onnx_fp32 = export_fastpose_onnx(ckpt, out_dir / f"{ckpt.stem}.onnx")
+        fp32_mb = round(float(onnx_fp32.stat().st_size) / (1024.0 * 1024.0), 3)
+
+        if quantize_int8:
+            if (
+                info.backbone == "mobilenet_v3_small"
+                and int(activation_bits) == 8
+                and not bool(apply_cle)
+            ):
+                warnings_list.append(
+                    "Note: Static PTQ A8W8 degrades MobileNetV3-Small; use CLE + STE QAT A8W8 or A16W8."
+                )
+            suffix = (
+                f"{onnx_fp32.stem}_a{int(activation_bits)}w8.onnx"
+                if int(activation_bits) == 16
+                else f"{onnx_fp32.stem}_int8.onnx"
+            )
+            int8_path = quantize_fastpose_onnx_int8(
+                onnx_fp32,
+                out_dir / suffix,
+                calibration_images_rgb=calib_imgs,
+                exclude_sensitive_ops=bool(exclude_sensitive_ops),
+                exclude_heads_only=bool(exclude_heads_only),
+                activation_bits=int(activation_bits),
+                calibration_method=str(calibration_method or "minmax"),
+            )
+            int8_mb = round(float(int8_path.stat().st_size) / (1024.0 * 1024.0), 3)
 
     fp32_fps: Optional[float] = None
     int8_fps: Optional[float] = None

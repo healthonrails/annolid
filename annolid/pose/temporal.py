@@ -17,6 +17,9 @@ from annolid.annotation.pose_interop.model import (
 )
 
 __all__ = [
+    "extract_pose_appearance_features",
+    "extract_video_pose_appearance_features",
+    "pose_appearance_distance",
     "link_pose_tracks_hungarian",
     "correct_pose_heading_flips_viterbi",
     "smooth_pose_dataset_temporal",
@@ -25,6 +28,366 @@ __all__ = [
     "compute_convex_hull_area_stability",
     "compute_keypoint_drop_rate",
 ]
+
+APPEARANCE_FEATURE_DIM: int = 24
+
+
+def extract_pose_appearance_features(
+    image_rgb: np.ndarray,
+    instances: Sequence[PoseInstance],
+    *,
+    edges: Optional[Sequence[Tuple[str, str]]] = None,
+) -> List[Optional[np.ndarray]]:
+    """Extract fast mask-free pose-corridor appearance descriptors for multi-animal Re-ID.
+
+    Samples pixels strictly along each instance's interior skeleton corridor using a
+    Voronoi exclusion against co-occurring partner instances (preventing coat bleed
+    during close social huddles) and computes a compact 24-dim float32 descriptor:
+    - dims 0..7: 8-bin luminance histogram in ``[0, 1]``
+    - dims 8..13: luminance quantiles ``(p15, p35, p50, p80)``, trimmed mean, trimmed std
+    - dims 14..19: shifted chromaticity ``(R-Y, G-Y, B-Y)+0.5`` and normalized RGB
+    - dims 20..23: foreground-vs-local-background-ring contrast, IQR, local gradient,
+      and non-occluded Voronoi sample fraction.
+
+    Works on both monochrome infrared and color RGB cameras at <0.3 ms/frame on CPU.
+    """
+    if not instances:
+        return []
+    img = np.asarray(image_rgb)
+    if img.ndim == 2:
+        img = np.stack([img, img, img], axis=-1)
+    if img.ndim != 3 or img.shape[2] < 3:
+        return [None for _ in instances]
+
+    h_img, w_img = int(img.shape[0]), int(img.shape[1])
+    if h_img < 4 or w_img < 4:
+        return [None for _ in instances]
+
+    # Pre-collect valid keypoint coordinates for every instance for Voronoi partitioning.
+    inst_kmaps: List[Dict[str, Tuple[float, float]]] = []
+    inst_pts: List[np.ndarray] = []
+    for inst in instances:
+        kmap: Dict[str, Tuple[float, float]] = {}
+        pts_list: List[Tuple[float, float]] = []
+        for kn, pt in inst.keypoints.items():
+            if pt.is_valid and int(pt.visibility) > 0:
+                px = float(pt.x)
+                py = float(pt.y)
+                if math.isfinite(px) and math.isfinite(py):
+                    kmap[kn] = (px, py)
+                    pts_list.append((px, py))
+        inst_kmaps.append(kmap)
+        inst_pts.append(
+            np.asarray(pts_list, dtype=np.float32)
+            if pts_list
+            else np.zeros((0, 2), dtype=np.float32)
+        )
+
+    edge_list = list(edges) if edges else []
+    out_feats: List[Optional[np.ndarray]] = []
+    stencil_unit = np.array(
+        [
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [-1.0, 0.0],
+            [0.0, 1.0],
+            [0.0, -1.0],
+            [0.7, 0.7],
+            [-0.7, 0.7],
+            [0.7, -0.7],
+            [-0.7, -0.7],
+        ],
+        dtype=np.float32,
+    )
+    bone_ts = np.array([0.25, 0.5, 0.75], dtype=np.float32)
+
+    for idx, pts in enumerate(inst_pts):
+        if pts.shape[0] == 0:
+            out_feats.append(None)
+            continue
+
+        kmap = inst_kmaps[idx]
+        xmin, ymin = float(pts[:, 0].min()), float(pts[:, 1].min())
+        xmax, ymax = float(pts[:, 0].max()), float(pts[:, 1].max())
+        diag = max(12.0, math.hypot(xmax - xmin, ymax - ymin))
+        radius = float(np.clip(0.055 * diag, 2.0, 7.0))
+
+        # Build interior corridor anchors: keypoints + skeleton bone interior points.
+        anchors: List[np.ndarray] = [pts]
+        bone_mids: List[Tuple[float, float]] = []
+        for u, v in edge_list:
+            pu = kmap.get(u)
+            pv = kmap.get(v)
+            if pu is not None and pv is not None:
+                for t_val in bone_ts:
+                    bone_mids.append(
+                        (
+                            pu[0] + float(t_val) * (pv[0] - pu[0]),
+                            pu[1] + float(t_val) * (pv[1] - pu[1]),
+                        )
+                    )
+        if not bone_mids and pts.shape[0] >= 2:
+            cx, cy = float(pts[:, 0].mean()), float(pts[:, 1].mean())
+            for p_row in pts:
+                for t_val in bone_ts:
+                    bone_mids.append(
+                        (
+                            cx + float(t_val) * (float(p_row[0]) - cx),
+                            cy + float(t_val) * (float(p_row[1]) - cy),
+                        )
+                    )
+        if bone_mids:
+            anchors.append(np.asarray(bone_mids, dtype=np.float32))
+        anchor_xy = np.concatenate(anchors, axis=0)
+
+        # Expand anchors with tight interior stencil.
+        sample_xy = (
+            anchor_xy[:, None, :] + (stencil_unit[None, :, :] * radius)
+        ).reshape(-1, 2)
+        in_bounds = (
+            (sample_xy[:, 0] >= 0.0)
+            & (sample_xy[:, 0] <= float(w_img - 1))
+            & (sample_xy[:, 1] >= 0.0)
+            & (sample_xy[:, 1] <= float(h_img - 1))
+        )
+        sample_xy = sample_xy[in_bounds]
+        total_samples = int(sample_xy.shape[0])
+        if total_samples < 4:
+            out_feats.append(None)
+            continue
+
+        # Voronoi partner exclusion so co-occurring animals don't bleed coats in huddles.
+        other_chunks = [
+            inst_pts[j] for j in range(len(inst_pts)) if j != idx and inst_pts[j].size
+        ]
+        clean_frac = 1.0
+        if other_chunks:
+            other_pts = np.concatenate(other_chunks, axis=0)
+            d2_self = (
+                ((sample_xy[:, None, :] - pts[None, :, :]) ** 2)
+                .sum(axis=-1)
+                .min(axis=1)
+            )
+            d2_other = (
+                ((sample_xy[:, None, :] - other_pts[None, :, :]) ** 2)
+                .sum(axis=-1)
+                .min(axis=1)
+            )
+            keep_mask = d2_self < (0.85 * d2_other)
+            n_keep = int(keep_mask.sum())
+            clean_frac = float(n_keep) / float(max(1, total_samples))
+            if n_keep >= 12:
+                sample_xy = sample_xy[keep_mask]
+            else:
+                # Heavy full-body overlap: keep the most self-exclusive quartile.
+                margin = d2_other - d2_self
+                k_top = max(8, total_samples // 4)
+                top_idx = np.argpartition(margin, -k_top)[-k_top:]
+                sample_xy = sample_xy[top_idx]
+
+        xs = np.clip(np.rint(sample_xy[:, 0]).astype(np.int32), 0, w_img - 1)
+        ys = np.clip(np.rint(sample_xy[:, 1]).astype(np.int32), 0, h_img - 1)
+        rgb_s = img[ys, xs, :3].astype(np.float32) * (1.0 / 255.0)
+        y_lum = 0.299 * rgb_s[:, 0] + 0.587 * rgb_s[:, 1] + 0.114 * rgb_s[:, 2]
+
+        # 8-bin luminance histogram.
+        hist, _ = np.histogram(y_lum, bins=8, range=(0.0, 1.0))
+        hist_f = hist.astype(np.float32)
+        hist_sum = float(hist_f.sum())
+        if hist_sum > 0.0:
+            hist_f /= hist_sum
+
+        # Robust quantiles (reject glare speculars & dark rim shadows).
+        q15, q25, q35, q50, q75, q80, q85 = np.quantile(
+            y_lum, [0.15, 0.25, 0.35, 0.50, 0.75, 0.80, 0.85]
+        )
+        trim_mask = (y_lum >= q15) & (y_lum <= q85)
+        y_trim = y_lum[trim_mask] if int(trim_mask.sum()) >= 4 else y_lum
+        rgb_trim = rgb_s[trim_mask] if int(trim_mask.sum()) >= 4 else rgb_s
+        y_mean = float(y_trim.mean())
+        y_std = float(np.clip(y_trim.std() * 2.5, 0.0, 1.0))
+
+        # Chromaticity (zero-variance neutral 0.5 / 0.333 on monochrome IR).
+        r_t, g_t, b_t = rgb_trim[:, 0], rgb_trim[:, 1], rgb_trim[:, 2]
+        chr_off = np.clip(
+            np.array(
+                [
+                    float((r_t - y_trim).mean()),
+                    float((g_t - y_trim).mean()),
+                    float((b_t - y_trim).mean()),
+                ],
+                dtype=np.float32,
+            )
+            + 0.5,
+            0.0,
+            1.0,
+        )
+        rgb_sum = np.maximum(r_t + g_t + b_t, 0.05)
+        norm_rgb = np.array(
+            [
+                float((r_t / rgb_sum).mean()),
+                float((g_t / rgb_sum).mean()),
+                float((b_t / rgb_sum).mean()),
+            ],
+            dtype=np.float32,
+        )
+
+        # Local background annular ring luminance (cancels arena vignette lighting).
+        pad = max(14.0, 0.35 * diag)
+        rx0 = float(np.clip(xmin - pad, 0.0, float(w_img - 1)))
+        rx1 = float(np.clip(xmax + pad, 0.0, float(w_img - 1)))
+        ry0 = float(np.clip(ymin - pad, 0.0, float(h_img - 1)))
+        ry1 = float(np.clip(ymax + pad, 0.0, float(h_img - 1)))
+        ring_t = np.linspace(0.0, 1.0, 5, dtype=np.float32)
+        ring_pts = np.concatenate(
+            [
+                np.stack(
+                    [rx0 + ring_t * (rx1 - rx0), np.full_like(ring_t, ry0)], axis=1
+                ),
+                np.stack(
+                    [rx0 + ring_t * (rx1 - rx0), np.full_like(ring_t, ry1)], axis=1
+                ),
+                np.stack(
+                    [np.full_like(ring_t, rx0), ry0 + ring_t * (ry1 - ry0)], axis=1
+                ),
+                np.stack(
+                    [np.full_like(ring_t, rx1), ry0 + ring_t * (ry1 - ry0)], axis=1
+                ),
+            ],
+            axis=0,
+        )
+        all_pts = np.concatenate([p for p in inst_pts if p.size], axis=0)
+        d2_ring = (
+            ((ring_pts[:, None, :] - all_pts[None, :, :]) ** 2).sum(axis=-1).min(axis=1)
+        )
+        bg_sel = ring_pts[d2_ring >= (0.35 * diag) ** 2]
+        if bg_sel.shape[0] < 4:
+            bg_sel = ring_pts
+        bxs = np.clip(np.rint(bg_sel[:, 0]).astype(np.int32), 0, w_img - 1)
+        bys = np.clip(np.rint(bg_sel[:, 1]).astype(np.int32), 0, h_img - 1)
+        bg_rgb = img[bys, bxs, :3].astype(np.float32) * (1.0 / 255.0)
+        bg_y = float(
+            np.median(
+                0.299 * bg_rgb[:, 0] + 0.587 * bg_rgb[:, 1] + 0.114 * bg_rgb[:, 2]
+            )
+        )
+        fg_bg_contrast = float(np.clip(0.5 + 0.5 * (float(q50) - bg_y), 0.0, 1.0))
+
+        # Local interior gradient texture (2-px finite differences on sampled pixels).
+        xs_p = np.minimum(xs + 2, w_img - 1)
+        xs_m = np.maximum(xs - 2, 0)
+        ys_p = np.minimum(ys + 2, h_img - 1)
+        ys_m = np.maximum(ys - 2, 0)
+        gx_rgb = img[ys, xs_p, :3].astype(np.float32) - img[ys, xs_m, :3].astype(
+            np.float32
+        )
+        gy_rgb = img[ys_p, xs, :3].astype(np.float32) - img[ys_m, xs, :3].astype(
+            np.float32
+        )
+        grad_mag = float(
+            np.clip(
+                (np.abs(gx_rgb).mean() + np.abs(gy_rgb).mean()) * (1.0 / 255.0) * 3.0,
+                0.0,
+                1.0,
+            )
+        )
+        iqr_val = float(np.clip((float(q75) - float(q25)) * 2.0, 0.0, 1.0))
+
+        feat = np.empty((APPEARANCE_FEATURE_DIM,), dtype=np.float32)
+        feat[0:8] = hist_f
+        feat[8] = float(q15)
+        feat[9] = float(q35)
+        feat[10] = float(q50)
+        feat[11] = float(q80)
+        feat[12] = y_mean
+        feat[13] = y_std
+        feat[14:17] = chr_off
+        feat[17:20] = norm_rgb
+        feat[20] = fg_bg_contrast
+        feat[21] = iqr_val
+        feat[22] = grad_mag
+        feat[23] = float(np.clip(clean_frac, 0.0, 1.0))
+        out_feats.append(feat)
+    return out_feats
+
+
+def pose_appearance_distance(
+    emb_a: Optional[np.ndarray],
+    emb_b: Optional[np.ndarray],
+) -> float:
+    """Metric appearance distance in ``[0, 1]`` between two pose-corridor descriptors."""
+    if emb_a is None or emb_b is None:
+        return 0.5
+    a = np.asarray(emb_a, dtype=np.float32)
+    b = np.asarray(emb_b, dtype=np.float32)
+    if a.shape != (APPEARANCE_FEATURE_DIM,) or b.shape != (APPEARANCE_FEATURE_DIM,):
+        # Generic bounded fallback for caller-supplied custom embeddings.
+        na = float(np.linalg.norm(a))
+        nb = float(np.linalg.norm(b))
+        if na <= 1e-8 or nb <= 1e-8:
+            return 0.5
+        cos = float(np.dot(a, b) / (na * nb))
+        return float(np.clip(0.5 * (1.0 - cos), 0.0, 1.0))
+
+    d_hist = 0.5 * float(np.abs(a[0:8] - b[0:8]).sum())
+    d_lum = float(np.abs(a[8:13] - b[8:13]).mean())
+    d_bg = float(abs(float(a[20]) - float(b[20])))
+    d_chr = float(np.abs(a[14:20] - b[14:20]).mean())
+    d_tex = 0.5 * (abs(float(a[13]) - float(b[13])) + abs(float(a[22]) - float(b[22])))
+    dist = (
+        0.35 * d_hist
+        + 0.35 * d_lum
+        + 0.15 * d_bg
+        + 0.10 * min(1.0, 3.0 * d_chr)
+        + 0.05 * d_tex
+    )
+    return float(np.clip(dist, 0.0, 1.0))
+
+
+def extract_video_pose_appearance_features(
+    video_path: str | Path,
+    dataset: PoseDataset,
+) -> Dict[int, List[Optional[np.ndarray]]]:
+    """Decode only frames present in ``dataset`` from ``video_path`` and extract appearance descriptors."""
+    import cv2
+
+    vpath = Path(video_path).expanduser().resolve()
+    if not vpath.is_file():
+        raise FileNotFoundError(f"Video file not found: {vpath}")
+    cap = cv2.VideoCapture(str(vpath))
+    if not cap.isOpened():
+        raise RuntimeError(f"Unable to open video: {vpath}")
+
+    ordered = sorted(dataset.frames, key=lambda f: int(f.frame_index))
+    edges = list(dataset.edges)
+    out: Dict[int, List[Optional[np.ndarray]]] = {}
+    cur_pos = -1
+    try:
+        for fr in ordered:
+            f_idx = int(fr.frame_index)
+            if not fr.instances:
+                out[f_idx] = []
+                continue
+            if cur_pos < 0 or f_idx < cur_pos or (f_idx - cur_pos) > 32:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, float(f_idx))
+                cur_pos = f_idx
+            else:
+                while cur_pos < f_idx:
+                    if not cap.grab():
+                        break
+                    cur_pos += 1
+            ret, bgr = cap.read()
+            cur_pos += 1
+            if not ret or bgr is None:
+                out[f_idx] = [None for _ in fr.instances]
+                continue
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            out[f_idx] = extract_pose_appearance_features(
+                rgb, fr.instances, edges=edges
+            )
+    finally:
+        cap.release()
+    return out
 
 
 def _instance_centroid(inst: PoseInstance) -> Optional[Tuple[float, float]]:
@@ -88,47 +451,493 @@ def _hungarian_min(cost: np.ndarray) -> List[Tuple[int, int]]:
         return pairs
 
 
+def _compute_cooccur_separability(
+    cooccur_dists: Sequence[float],
+    within_dists: Sequence[float] = (),
+) -> Tuple[float, float]:
+    """Return ``(median_between_dist, sep_scale in [0, 1])`` using Fisher between-vs-within SNR.
+
+    Compares same-frame distinct-animal distance (``d_between``) against temporal
+    within-animal appearance drift (``d_within`` across ``>=10``-frame lags on the same
+    track). This cleanly separates true coat/tag individuality (e.g. black vs. white
+    mice: ``d_between=0.52, d_within_p90=0.20, SNR=6.2 -> sep_scale=1.0``) from spatial
+    arena lighting gradients across identical animals (e.g. 5 zebrafish under tank glare:
+    ``d_between=0.29, d_within_p90=0.25, SNR=2.8 -> sep_scale=0.0``).
+    """
+    if not cooccur_dists:
+        return 0.0, 0.0
+    d_between = float(np.median(cooccur_dists))
+    if len(within_dists) >= 10:
+        d_within_med = float(np.median(within_dists))
+        d_within_p90 = float(np.percentile(within_dists, 90))
+        margin = d_between - d_within_p90
+        fisher_snr = d_between / max(d_within_med, 0.04)
+        s_margin = (margin - 0.10) / 0.12
+        s_snr = (fisher_snr - 3.2) / 1.8
+        sep_scale = float(np.clip(min(s_margin, s_snr), 0.0, 1.0))
+    else:
+        # Before enough temporal within-track history accumulates, require strong absolute
+        # between-animal contrast (> 0.34) to avoid triggering on lighting vignettes.
+        sep_scale = float(np.clip((d_between - 0.30) / 0.14, 0.0, 1.0))
+    return d_between, sep_scale
+
+
+def _update_track_prototype(
+    st: Dict[str, Any],
+    emb: Optional[np.ndarray],
+    *,
+    is_isolated: bool,
+    ema_alpha: float,
+    match_app_dist: Optional[float] = None,
+    max_update_dist: float = 0.26,
+) -> None:
+    if emb is None:
+        return
+    arr = np.asarray(emb, dtype=np.float32)
+    clean_frac = float(arr[23]) if arr.shape == (APPEARANCE_FEATURE_DIM,) else 1.0
+    if st.get("prototype") is None:
+        st["prototype"] = arr.copy()
+        st["obs_count"] = 1 if (is_isolated and clean_frac >= 0.45) else 0
+        return
+    if not is_isolated or clean_frac < 0.45:
+        return
+    obs = int(st.get("obs_count", 0))
+    if (
+        match_app_dist is not None
+        and match_app_dist > float(max_update_dist)
+        and obs >= 4
+    ):
+        return
+    alpha = 0.25 if obs < 8 else float(ema_alpha)
+    st["prototype"] = ((1.0 - alpha) * st["prototype"] + alpha * arr).astype(np.float32)
+    st["obs_count"] = obs + 1
+
+
+def _consolidate_non_overlapping_tracklets(
+    out_frames: List[PoseFrame],
+    frame_embs_aligned: Dict[int, List[Optional[np.ndarray]]],
+    track_embs: Dict[int, List[Tuple[int, np.ndarray, bool]]],
+    *,
+    cooccur_med_d: float,
+    sep_scale: float,
+    appearance_gate: float,
+    max_animals: Optional[int],
+) -> None:
+    """Consolidate splinter tracklets & repair clear post-occlusion coat swaps using global prototypes.
+
+    Strictly gated on ``sep_scale >= 0.5`` (measured from same-frame distinct animals),
+    so identical-coat animals are never altered by appearance heuristics.
+    """
+    if sep_scale < 0.50:
+        return
+
+    tid_frames: Dict[int, set[int]] = {}
+    for fr in out_frames:
+        fi = int(fr.frame_index)
+        for inst in fr.instances:
+            if inst.track_id is not None:
+                tid_frames.setdefault(int(inst.track_id), set()).add(fi)
+    if not tid_frames:
+        return
+
+    # Build robust median prototype per tracklet from isolated observations.
+    tid_proto: Dict[int, np.ndarray] = {}
+    for tid, records in track_embs.items():
+        iso = [e for _fi, e, is_iso in records if is_iso]
+        use = iso if len(iso) >= 3 else [e for _fi, e, _is_iso in records]
+        if use:
+            tid_proto[tid] = np.median(np.stack(use, axis=0), axis=0).astype(np.float32)
+
+    eff_gate = min(float(appearance_gate), max(0.22, 0.65 * float(cooccur_med_d)))
+    ranked_tids = sorted(
+        tid_frames.keys(), key=lambda t: len(tid_frames[t]), reverse=True
+    )
+
+    # Pick visually distinct canonical anchors (at most one per distinct appearance cluster).
+    anchors: List[int] = []
+    for tid in ranked_tids:
+        if tid not in tid_proto:
+            continue
+        if not anchors:
+            anchors.append(tid)
+            continue
+        if max_animals is not None and len(anchors) >= int(max_animals):
+            break
+        min_d = min(
+            pose_appearance_distance(tid_proto[tid], tid_proto[a]) for a in anchors
+        )
+        if min_d > eff_gate:
+            anchors.append(tid)
+
+    if len(anchors) < 2:
+        return
+
+    anchor_protos: Dict[int, np.ndarray] = {a: tid_proto[a] for a in anchors}
+    anchor_occupied: Dict[int, set[int]] = {a: set(tid_frames[a]) for a in anchors}
+    remap: Dict[int, int] = {}
+
+    # Pass 1: Merge strictly non-overlapping splinter tracklets into their visually matching anchor.
+    for tid in ranked_tids:
+        if tid in anchor_occupied or tid not in tid_proto:
+            continue
+        all_dists = sorted(
+            (pose_appearance_distance(tid_proto[tid], anchor_protos[a]), a)
+            for a in anchors
+        )
+        best_d, best_a = all_dists[0]
+        second_d = all_dists[1][0] if len(all_dists) > 1 else 1.0
+        if best_d > eff_gate or (second_d - best_d) < 0.10:
+            continue
+        if not (tid_frames[tid] & anchor_occupied[best_a]):
+            remap[tid] = best_a
+            anchor_occupied[best_a].update(tid_frames[tid])
+
+    if remap:
+        for idx, fr in enumerate(out_frames):
+            changed = False
+            updated: List[PoseInstance] = []
+            for inst in fr.instances:
+                old_tid = int(inst.track_id) if inst.track_id is not None else None
+                if old_tid is not None and old_tid in remap:
+                    new_tid = remap[old_tid]
+                    changed = True
+                    updated.append(
+                        PoseInstance(
+                            instance_name=f"track_{new_tid}",
+                            keypoints=dict(inst.keypoints),
+                            track_id=new_tid,
+                            skeleton_name=inst.skeleton_name,
+                            score=inst.score,
+                            is_predicted=inst.is_predicted,
+                        )
+                    )
+                else:
+                    updated.append(inst)
+            if changed:
+                out_frames[idx] = PoseFrame(
+                    frame_index=fr.frame_index,
+                    instances=updated,
+                    image_path=fr.image_path,
+                    image_width=fr.image_width,
+                    image_height=fr.image_height,
+                    video_name=fr.video_name,
+                    source_image_path=fr.source_image_path,
+                    source_json_path=fr.source_json_path,
+                )
+
+    # Pass 2: Per-frame canonical prototype verification + temporal continuity fill.
+    # Repairs isolated coat swaps and short occlusion splinters when appearance is clear,
+    # while letting motion bridge 1-frame blurry occlusions without spawning overflow flickers.
+    if sep_scale >= 0.70:
+        anchor_last_inst: Dict[int, Tuple[int, PoseInstance]] = {}
+        for idx, fr in enumerate(out_frames):
+            fi = int(fr.frame_index)
+            embs = frame_embs_aligned.get(fi)
+            insts = list(fr.instances)
+            if not embs or len(embs) != len(insts) or not insts:
+                continue
+            cost = np.full((len(anchors), len(insts)), 1e6, dtype=np.float64)
+            app_mat = np.full((len(anchors), len(insts)), 0.5, dtype=np.float64)
+            for ai, a_tid in enumerate(anchors):
+                ap = anchor_protos[a_tid]
+                prev_info = anchor_last_inst.get(a_tid)
+                for di, emb in enumerate(embs):
+                    d_app = (
+                        pose_appearance_distance(ap, emb) if emb is not None else 0.5
+                    )
+                    app_mat[ai, di] = d_app
+                    pos_term = 0.0
+                    if prev_info is not None:
+                        dt_a = max(1, fi - prev_info[0])
+                        if dt_a <= 15:
+                            d_pos = _pose_pair_distance(
+                                prev_info[1], insts[di], (0.0, 0.0)
+                            )
+                            pos_term = 0.0015 * min(d_pos, 300.0)
+                    tie_bonus = -0.02 if insts[di].track_id == a_tid else 0.0
+                    cost[ai, di] = d_app + pos_term + tie_bonus
+
+            pairs = _hungarian_min(cost)
+            new_tids: Dict[int, int] = {}
+            for ai, di in pairs:
+                if cost[ai, di] >= 1e5:
+                    continue
+                a_tid = anchors[ai]
+                d_best = float(app_mat[ai, di])
+                other_ds = [
+                    float(app_mat[aj, di]) for aj in range(len(anchors)) if aj != ai
+                ]
+                d_second = min(other_ds) if other_ds else 1.0
+                # Accept if appearance is unambiguously this anchor...
+                app_ok = (
+                    embs[di] is not None
+                    and d_best <= eff_gate
+                    and (d_second - d_best) >= 0.08
+                )
+                # ...or if briefly blurred during a tight occlusion, bridge by tight spatial
+                # continuity provided appearance does not strongly prefer a different anchor.
+                prev_info = anchor_last_inst.get(a_tid)
+                pos_ok = False
+                if prev_info is not None and (fi - prev_info[0]) <= 10:
+                    d_pos = _pose_pair_distance(prev_info[1], insts[di], (0.0, 0.0))
+                    if d_pos <= 65.0 and (d_best <= d_second + 0.05):
+                        pos_ok = True
+                if app_ok or pos_ok:
+                    new_tids[di] = a_tid
+
+            used_new = set(new_tids.values())
+            changed = False
+            updated_insts: List[PoseInstance] = []
+            for di, inst in enumerate(insts):
+                target_tid = new_tids.get(di)
+                if target_tid is not None:
+                    anchor_last_inst[target_tid] = (fi, inst)
+                    if inst.track_id != target_tid:
+                        changed = True
+                        updated_insts.append(
+                            PoseInstance(
+                                instance_name=f"track_{target_tid}",
+                                keypoints=dict(inst.keypoints),
+                                track_id=target_tid,
+                                skeleton_name=inst.skeleton_name,
+                                score=inst.score,
+                                is_predicted=inst.is_predicted,
+                            )
+                        )
+                    else:
+                        updated_insts.append(inst)
+                elif inst.track_id in used_new:
+                    overflow_tid = max(anchors) + 100 + di
+                    changed = True
+                    updated_insts.append(
+                        PoseInstance(
+                            instance_name=f"track_{overflow_tid}",
+                            keypoints=dict(inst.keypoints),
+                            track_id=overflow_tid,
+                            skeleton_name=inst.skeleton_name,
+                            score=inst.score,
+                            is_predicted=inst.is_predicted,
+                        )
+                    )
+                else:
+                    updated_insts.append(inst)
+            if changed:
+                out_frames[idx] = PoseFrame(
+                    frame_index=fr.frame_index,
+                    instances=updated_insts,
+                    image_path=fr.image_path,
+                    image_width=fr.image_width,
+                    image_height=fr.image_height,
+                    video_name=fr.video_name,
+                    source_image_path=fr.source_image_path,
+                    source_json_path=fr.source_json_path,
+                )
+
+
 def link_pose_tracks_hungarian(
     dataset: PoseDataset,
     *,
     max_jump_px: float = 120.0,
     max_missing_frames: int = 15,
+    frame_embeddings: Optional[Dict[int, Sequence[Optional[np.ndarray]]]] = None,
+    appearance_weight: float = 280.0,
+    appearance_gate: float = 0.36,
+    reid_gallery_frames: int = 3000,
+    max_animals: Optional[int] = None,
+    gallery_ema_alpha: float = 0.03,
+    min_update_sep_px: float = 90.0,
 ) -> PoseDataset:
-    """Assign temporally persistent ``track_id``s across frames via velocity-guided Hungarian matching."""
+    """Assign temporally persistent ``track_id``s via velocity + optional mask-free appearance Re-ID.
+
+    When ``frame_embeddings is None`` and ``max_animals is None``, executes exact
+    velocity-extrapolated Hungarian linking (100% backward compatible).
+    When ``frame_embeddings`` are provided, adds:
+    1. Same-frame co-occurring separability gating (trusts appearance strongly on visually
+       distinct animals and automatically falls back to kinematics on identical-coat animals).
+    2. Separation-guarded EMA appearance gallery + dormant track re-association over
+       long occlusions (``reid_gallery_frames``).
+    3. Post-pass non-overlapping tracklet consolidation and unambiguous prototype verification.
+    """
     ordered = sorted(dataset.frames, key=lambda f: int(f.frame_index))
+    use_reid = frame_embeddings is not None or max_animals is not None
     active: Dict[int, Dict[str, Any]] = {}
+    dormant: Dict[int, Dict[str, Any]] = {}
+    track_embs: Dict[int, List[Tuple[int, np.ndarray, bool]]] = {}
+    frame_embs_aligned: Dict[int, List[Optional[np.ndarray]]] = {}
+    cooccur_pair_dists: List[float] = []
+    within_track_dists: List[float] = []
     next_tid = 1
     out_frames: List[PoseFrame] = []
 
     for fr in ordered:
         f_idx = int(fr.frame_index)
-        # Expire stale tracks.
+        # Move stale active tracks into dormant gallery (or delete if not using Re-ID).
         stale = [
             tid
             for tid, st in active.items()
             if (f_idx - int(st["last_frame"])) > int(max_missing_frames)
         ]
         for tid in stale:
-            del active[tid]
+            st = active.pop(tid)
+            if use_reid and int(reid_gallery_frames) != 0:
+                dormant[tid] = st
+
+        if use_reid and int(reid_gallery_frames) > 0:
+            expired = [
+                tid
+                for tid, st in dormant.items()
+                if (f_idx - int(st["last_frame"])) > int(reid_gallery_frames)
+            ]
+            for tid in expired:
+                del dormant[tid]
 
         tids = sorted(active.keys())
         insts = list(fr.instances)
-        assigned: Dict[int, int] = {}
+        cur_embs: List[Optional[np.ndarray]] = []
+        if frame_embeddings is not None:
+            raw_e = frame_embeddings.get(f_idx)
+            if raw_e is not None and len(raw_e) == len(insts):
+                cur_embs = [
+                    np.asarray(e, dtype=np.float32) if e is not None else None
+                    for e in raw_e
+                ]
+            else:
+                cur_embs = [None for _ in insts]
+            frame_embs_aligned[f_idx] = cur_embs
+        else:
+            cur_embs = [None for _ in insts]
 
+        # Precompute per-detection isolation and same-frame distinct-animal appearance distances.
+        cur_centroids = [_instance_centroid(inst) for inst in insts]
+        is_isolated: List[bool] = []
+        for ci, c_i in enumerate(cur_centroids):
+            if c_i is None:
+                is_isolated.append(False)
+                continue
+            min_sep = float("inf")
+            for cj, c_j in enumerate(cur_centroids):
+                if cj == ci or c_j is None:
+                    continue
+                d_ij = math.hypot(c_i[0] - c_j[0], c_i[1] - c_j[1])
+                min_sep = min(min_sep, d_ij)
+                if (
+                    cj > ci
+                    and d_ij >= float(min_update_sep_px)
+                    and cur_embs[ci] is not None
+                    and cur_embs[cj] is not None
+                    and len(cooccur_pair_dists) < 400
+                ):
+                    cooccur_pair_dists.append(
+                        pose_appearance_distance(cur_embs[ci], cur_embs[cj])
+                    )
+            is_isolated.append(min_sep >= float(min_update_sep_px))
+
+        cooccur_med_d, sep_scale = (
+            _compute_cooccur_separability(cooccur_pair_dists, within_track_dists)
+            if frame_embeddings is not None
+            else (0.0, 0.0)
+        )
+        eff_gate = (
+            min(float(appearance_gate), max(0.22, 0.65 * cooccur_med_d))
+            if cooccur_med_d > 0.20
+            else float(appearance_gate)
+        )
+
+        assigned: Dict[int, int] = {}
+        assigned_app_dist: Dict[int, float] = {}
+
+        # Stage 1: Match detections against active tracks (motion + gated appearance).
+        all_known_map = {**active, **dormant}
         if tids and insts:
             cost = np.full((len(tids), len(insts)), 1e6, dtype=np.float64)
+            app_cache = np.full((len(tids), len(insts)), 0.5, dtype=np.float64)
             for ri, tid in enumerate(tids):
                 st = active[tid]
                 dt = max(1, f_idx - int(st["last_frame"]))
                 vx, vy = st["vel"]
                 pred_vel = (vx * min(dt, 3), vy * min(dt, 3))
+                proto = st.get("prototype")
                 for ci, inst in enumerate(insts):
                     d = _pose_pair_distance(st["inst"], inst, pred_vel)
                     if d <= float(max_jump_px) * min(float(dt), 3.0):
-                        cost[ri, ci] = d
+                        if (
+                            sep_scale > 0.0
+                            and proto is not None
+                            and cur_embs[ci] is not None
+                        ):
+                            d_app = pose_appearance_distance(proto, cur_embs[ci])
+                            app_cache[ri, ci] = d_app
+                            if sep_scale >= 0.50 and d_app > eff_gate:
+                                # Reject contradictory appearance if another known prototype
+                                # matches significantly better OR motion jumped far; allow
+                                # tight spatial continuity across 1-frame blurry occlusions.
+                                other_protos = [
+                                    ost.get("prototype")
+                                    for otid, ost in all_known_map.items()
+                                    if otid != tid and ost.get("prototype") is not None
+                                ]
+                                min_other = (
+                                    min(
+                                        pose_appearance_distance(op, cur_embs[ci])
+                                        for op in other_protos
+                                    )
+                                    if other_protos
+                                    else 1.0
+                                )
+                                if d > 45.0 or (d_app - min_other) >= 0.08:
+                                    continue
+                            cost[ri, ci] = (
+                                d + sep_scale * float(appearance_weight) * d_app
+                            )
+                        else:
+                            cost[ri, ci] = d
             for ri, ci in _hungarian_min(cost):
                 if cost[ri, ci] < 1e5:
                     assigned[ci] = tids[ri]
+                    assigned_app_dist[ci] = float(app_cache[ri, ci])
+
+        # Stage 2: Re-associate unmatched detections against dormant gallery tracks.
+        unmatched_cis = [ci for ci in range(len(insts)) if ci not in assigned]
+        if use_reid and unmatched_cis and dormant:
+            dorm_tids = sorted(dormant.keys())
+            d_cost = np.full(
+                (len(dorm_tids), len(unmatched_cis)), 1e6, dtype=np.float64
+            )
+            d_app_mat = np.full(
+                (len(dorm_tids), len(unmatched_cis)), 0.5, dtype=np.float64
+            )
+            for ri, tid in enumerate(dorm_tids):
+                st = dormant[tid]
+                proto = st.get("prototype")
+                seen_bonus = -0.05 if int(st.get("seen_frames", 0)) >= 10 else 0.0
+                for col_i, ci in enumerate(unmatched_cis):
+                    d_pos = _pose_pair_distance(st["inst"], insts[ci], (0.0, 0.0))
+                    if (
+                        sep_scale >= 0.35
+                        and proto is not None
+                        and cur_embs[ci] is not None
+                    ):
+                        d_app = pose_appearance_distance(proto, cur_embs[ci])
+                        d_app_mat[ri, col_i] = d_app
+                        if d_app <= eff_gate:
+                            d_cost[ri, col_i] = (
+                                d_app + 0.0002 * min(d_pos, 600.0) + seen_bonus
+                            )
+                    elif (
+                        sep_scale < 0.35
+                        and max_animals is not None
+                        and (next_tid - 1) >= int(max_animals)
+                    ):
+                        # Identical-coat fallback when slot cap is known: spatial proximity.
+                        if d_pos <= float(max_jump_px) * 3.5:
+                            d_cost[ri, col_i] = d_pos
+            for ri, col_i in _hungarian_min(d_cost):
+                if d_cost[ri, col_i] < 1e5:
+                    tid = dorm_tids[ri]
+                    ci = unmatched_cis[col_i]
+                    assigned[ci] = tid
+                    assigned_app_dist[ci] = float(d_app_mat[ri, col_i])
+                    active[tid] = dormant.pop(tid)
 
         new_insts: List[PoseInstance] = []
         for ci, inst in enumerate(insts):
@@ -137,14 +946,15 @@ def link_pose_tracks_hungarian(
                 tid = next_tid
                 next_tid += 1
             prev = active.get(tid)
-            cur_c = _instance_centroid(inst)
+            cur_c = cur_centroids[ci]
             vel = (0.0, 0.0)
             if prev is not None and cur_c is not None and prev["centroid"] is not None:
                 dt = max(1, f_idx - int(prev["last_frame"]))
-                vel = (
-                    (cur_c[0] - prev["centroid"][0]) / float(dt),
-                    (cur_c[1] - prev["centroid"][1]) / float(dt),
-                )
+                if dt <= int(max_missing_frames):
+                    vel = (
+                        (cur_c[0] - prev["centroid"][0]) / float(dt),
+                        (cur_c[1] - prev["centroid"][1]) / float(dt),
+                    )
             linked = PoseInstance(
                 instance_name=f"track_{tid}",
                 keypoints=dict(inst.keypoints),
@@ -153,12 +963,39 @@ def link_pose_tracks_hungarian(
                 score=inst.score,
                 is_predicted=inst.is_predicted,
             )
-            active[tid] = {
+            st_new: Dict[str, Any] = {
                 "inst": linked,
                 "last_frame": f_idx,
                 "centroid": cur_c,
                 "vel": vel,
+                "prototype": prev.get("prototype") if prev is not None else None,
+                "obs_count": int(prev.get("obs_count", 0)) if prev is not None else 0,
+                "seen_frames": (int(prev.get("seen_frames", 0)) + 1)
+                if prev is not None
+                else 1,
             }
+            if cur_embs[ci] is not None:
+                _update_track_prototype(
+                    st_new,
+                    cur_embs[ci],
+                    is_isolated=is_isolated[ci],
+                    ema_alpha=gallery_ema_alpha,
+                    match_app_dist=assigned_app_dist.get(ci),
+                    max_update_dist=0.55 * cooccur_med_d
+                    if cooccur_med_d > 0.25
+                    else 0.26,
+                )
+                prev_hist = track_embs.setdefault(tid, [])
+                # Record within-animal temporal drift across >=10-frame lags for Fisher SNR gating.
+                if is_isolated[ci] and len(within_track_dists) < 400 and prev_hist:
+                    for old_fi, old_emb, old_iso in reversed(prev_hist[-40:]):
+                        if old_iso and (f_idx - old_fi) >= 10:
+                            within_track_dists.append(
+                                pose_appearance_distance(old_emb, cur_embs[ci])
+                            )
+                            break
+                prev_hist.append((f_idx, cur_embs[ci], is_isolated[ci]))
+            active[tid] = st_new
             new_insts.append(linked)
 
         out_frames.append(
@@ -172,6 +1009,20 @@ def link_pose_tracks_hungarian(
                 source_image_path=fr.source_image_path,
                 source_json_path=fr.source_json_path,
             )
+        )
+
+    if frame_embeddings is not None and track_embs:
+        final_med_d, final_sep_scale = _compute_cooccur_separability(
+            cooccur_pair_dists, within_track_dists
+        )
+        _consolidate_non_overlapping_tracklets(
+            out_frames,
+            frame_embs_aligned,
+            track_embs,
+            cooccur_med_d=final_med_d,
+            sep_scale=final_sep_scale,
+            appearance_gate=float(appearance_gate),
+            max_animals=max_animals,
         )
 
     return PoseDataset(
@@ -446,10 +1297,23 @@ def smooth_pose_dataset_temporal(
     confidence_weighted: bool = False,
     link_tracks: bool = True,
     max_jump_px: float = 120.0,
+    frame_embeddings: Optional[Dict[int, Sequence[Optional[np.ndarray]]]] = None,
+    appearance_weight: float = 220.0,
+    appearance_gate: float = 0.38,
+    reid_gallery_frames: int = 3000,
+    max_animals: Optional[int] = None,
 ) -> PoseDataset:
     """Apply gap-safe One-Euro temporal smoothing + isolated or Viterbi 180-deg flip suppression."""
     work = (
-        link_pose_tracks_hungarian(dataset, max_jump_px=max_jump_px)
+        link_pose_tracks_hungarian(
+            dataset,
+            max_jump_px=max_jump_px,
+            frame_embeddings=frame_embeddings,
+            appearance_weight=appearance_weight,
+            appearance_gate=appearance_gate,
+            reid_gallery_frames=reid_gallery_frames,
+            max_animals=max_animals,
+        )
         if link_tracks
         else dataset
     )

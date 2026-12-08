@@ -46,6 +46,9 @@ class FastPosePlugin(ModelPluginBase):
                 "--balanced-groups",
                 "--mode",
                 "--input-size",
+                "--preprocess-mode",
+                "--anisotropic-scale-jitter",
+                "--local-contrast-prob",
             ),
         ),
         (
@@ -94,6 +97,8 @@ class FastPosePlugin(ModelPluginBase):
                 "--flip-tta",
                 "--spatial-pyramid",
                 "--temporal-smooth",
+                "--appearance-reid",
+                "--max-animals",
                 "--max-frames",
             ),
         ),
@@ -199,6 +204,32 @@ class FastPosePlugin(ModelPluginBase):
             help="Input resolution divisible by 16: integer (e.g. '256') or 'HxW' (e.g. '192x320').",
         )
         parser.add_argument(
+            "--preprocess-mode",
+            choices=("standard", "clahe", "clahe_blend"),
+            default="standard",
+            help=(
+                "Contrast-adaptive RGB preprocessing persisted in model config/ONNX metadata: "
+                "'standard' (default), 'clahe', or 'clahe_blend'."
+            ),
+        )
+        parser.add_argument(
+            "--anisotropic-scale-jitter",
+            type=float,
+            default=0.0,
+            help=(
+                "Opt-in chirality-preserving anisotropic x/y scale jitter fraction for curled/hunched "
+                "postures (e.g. 0.18; default: 0.0)."
+            ),
+        )
+        parser.add_argument(
+            "--local-contrast-prob",
+            type=float,
+            default=0.0,
+            help=(
+                "Opt-in probability of coat-contrast augmentation during training (e.g. 0.35; default: 0.0)."
+            ),
+        )
+        parser.add_argument(
             "--epochs", type=int, default=40, help="Training epochs (default: 40)."
         )
         parser.add_argument(
@@ -278,6 +309,20 @@ class FastPosePlugin(ModelPluginBase):
             help="Enable Hungarian track linking + One-Euro temporal smoothing on video inference.",
         )
         parser.add_argument(
+            "--appearance-reid",
+            action="store_true",
+            help=(
+                "Enable mask-free pose-corridor appearance Re-ID + Fisher SNR gating on video "
+                "inference (eliminates motion-only fragmentation on distinct coats without Cutie masks)."
+            ),
+        )
+        parser.add_argument(
+            "--max-animals",
+            type=int,
+            default=None,
+            help="Optional expected maximum animal count for Re-ID track slot reuse on video inference.",
+        )
+        parser.add_argument(
             "--max-frames",
             type=int,
             default=None,
@@ -286,6 +331,7 @@ class FastPosePlugin(ModelPluginBase):
         parser.add_argument("--json", action="store_true", help="Emit JSON summary.")
 
     def train(self, args: argparse.Namespace) -> int:
+        from annolid.pose.dataset import PoseAugmentConfig
         from annolid.pose.trainer import FastPoseTrainConfig, train_fastpose
 
         if args.output:
@@ -315,6 +361,12 @@ class FastPosePlugin(ModelPluginBase):
         else:
             sz = max(64, (int(raw_sz) // 16) * 16)
             in_hw = (sz, sz)
+        aniso = float(getattr(args, "anisotropic_scale_jitter", 0.0) or 0.0)
+        lc_prob = float(getattr(args, "local_contrast_prob", 0.0) or 0.0)
+        aug_cfg = PoseAugmentConfig(
+            anisotropic_scale_jitter=aniso,
+            local_contrast_prob=lc_prob,
+        )
         cfg = FastPoseTrainConfig(
             variant=str(args.variant),
             backbone=str(getattr(args, "backbone", "repres")),
@@ -326,12 +378,16 @@ class FastPosePlugin(ModelPluginBase):
             lr=float(args.lr),
             device=str(args.device or "auto"),
             seed=int(args.seed),
+            augment=aug_cfg,
             export_onnx=not bool(args.no_onnx),
             init_weights=getattr(args, "init_weights", None),
             init_mode=str(getattr(args, "init_mode", "finetune") or "finetune"),
             memory_replay=bool(getattr(args, "memory_replay", False)),
             replay_threshold=float(getattr(args, "replay_threshold", 0.65)),
             balanced_group_sampling=bool(getattr(args, "balanced_groups", False)),
+            preprocess_mode=str(
+                getattr(args, "preprocess_mode", "standard") or "standard"
+            ),
         )
 
         data_path = Path(str(args.data)).expanduser().resolve()
@@ -436,6 +492,8 @@ class FastPosePlugin(ModelPluginBase):
                 batch_size=int(args.batch),
                 max_frames=args.max_frames,
                 temporal_smooth=bool(getattr(args, "temporal_smooth", False)),
+                appearance_reid=bool(getattr(args, "appearance_reid", False)),
+                max_animals=getattr(args, "max_animals", None),
             )
         elif in_path.is_file():
             out_dir.mkdir(parents=True, exist_ok=True)
