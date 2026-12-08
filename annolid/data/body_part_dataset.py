@@ -519,3 +519,132 @@ def summarize_body_part_dataset(dataset_root: str | Path) -> BodyPartDatasetStat
                     stats.polygons_by_class.get(cname, 0) + 1
                 )
     return stats
+
+
+def keypoints_and_mask_to_semantic_parts(
+    instance_mask: np.ndarray,
+    keypoints_xy: Mapping[str, Sequence[float]],
+    *,
+    snout_radius_ratio: float = 0.145,
+    ear_radius_ratio: float = 0.105,
+    tail_max_edt_ratio: float = 0.14,
+) -> np.ndarray:
+    """Convert sparse 7-keypoint mouse annotations + whole-body mask into 6-class semantic parts.
+
+    Generates dense, strictly parent-contained, chirality-free semantic part masks
+    (``0=bg, 1=head, 2=snout, 3=ear, 4=torso, 5=tail``) from standard CalMS21/MARS
+    keypoints (``nose``, ``left_ear``, ``right_ear``, ``neck``, ``left_hip``,
+    ``right_hip``, ``tail_base``) without requiring hand-drawn part polygons.
+    Because both ears collapse into class ``3`` (``ear``), the output is invariant
+    to whether input keypoints follow CalMS21 or anatomical left/right conventions.
+    """
+    fg = np.asarray(instance_mask, dtype=bool)
+    h, w = fg.shape[:2]
+    sem = np.zeros((h, w), dtype=np.uint8)
+    fg_n = int(np.count_nonzero(fg))
+    if fg_n < 16:
+        return sem
+
+    def _pt(name: str) -> Optional[np.ndarray]:
+        val = keypoints_xy.get(name)
+        if val is None or len(val) < 2:
+            return None
+        x, y = float(val[0]), float(val[1])
+        if not (np.isfinite(x) and np.isfinite(y)):
+            return None
+        return np.array([x, y], dtype=np.float64)
+
+    nose = _pt("nose")
+    neck = _pt("neck")
+    tail_base = _pt("tail_base")
+    left_ear = _pt("left_ear")
+    right_ear = _pt("right_ear")
+    left_hip = _pt("left_hip")
+    right_hip = _pt("right_hip")
+
+    if nose is None or tail_base is None:
+        return sem
+
+    scale_mask = max(24.0, float(np.sqrt(float(fg_n))))
+    body_len = float(np.linalg.norm(nose - tail_base))
+    if body_len < 10.0:
+        body_len = scale_mask
+
+    if neck is None:
+        if left_ear is not None and right_ear is not None:
+            ear_mid = 0.5 * (left_ear + right_ear)
+            neck = 0.72 * ear_mid + 0.28 * tail_base
+        else:
+            neck = 0.65 * nose + 0.35 * tail_base
+
+    head_vec = nose - neck
+    head_len = float(np.linalg.norm(head_vec))
+    if head_len < 3.0:
+        head_vec = nose - tail_base
+        head_len = max(1e-6, float(np.linalg.norm(head_vec)))
+    u_head = head_vec / head_len
+
+    torso_vec = neck - tail_base
+    torso_len = float(np.linalg.norm(torso_vec))
+    if torso_len < 3.0:
+        torso_vec = nose - tail_base
+        torso_len = max(1e-6, float(np.linalg.norm(torso_vec)))
+    u_torso = torso_vec / torso_len
+
+    ys, xs = np.nonzero(fg)
+    pts = np.stack([xs.astype(np.float64), ys.astype(np.float64)], axis=-1)
+
+    # Default every foreground pixel to torso (class 4)
+    cls_fg = np.full(fg_n, SEMANTIC_PART_NAME_TO_ID["torso"], dtype=np.uint8)
+
+    # 1. Tail (class 5): narrow posterior pixels extending behind tail_base
+    edt = cv2.distanceTransform(fg.astype(np.uint8), cv2.DIST_L2, 5)
+    edt_fg = edt[ys, xs].astype(np.float64)
+    post_proj = (pts - tail_base[None, :]) @ (-u_torso)
+    # Exclude hip region if hip landmarks are available
+    max_tail_r = float(np.clip(tail_max_edt_ratio * body_len, 4.0, 16.0))
+    tail_sel = (post_proj > max(4.0, 0.04 * body_len)) & (edt_fg <= max_tail_r)
+    if left_hip is not None and right_hip is not None:
+        hip_w = float(np.linalg.norm(left_hip - right_hip))
+        hip_mid = 0.5 * (left_hip + right_hip)
+        d_hip = np.linalg.norm(pts - hip_mid[None, :], axis=-1)
+        tail_sel &= d_hip > max(0.35 * hip_w, 0.10 * body_len)
+    cls_fg[tail_sel] = SEMANTIC_PART_NAME_TO_ID["tail"]
+
+    # 2. Head (class 1): anterior to neck plane & within cranial radius
+    head_proj = (pts - neck[None, :]) @ u_head
+    head_center = 0.52 * nose + 0.48 * neck
+    d_head = np.linalg.norm(pts - head_center[None, :], axis=-1)
+    head_max_r = max(head_len * 1.15, 0.38 * body_len)
+    head_sel = (head_proj > -0.04 * body_len) & (d_head <= head_max_r)
+    # Prevent curled rump/tail_base pixels from being swept into head
+    d_tb = np.linalg.norm(pts - tail_base[None, :], axis=-1)
+    head_sel &= d_head < (d_tb * 1.05 + 4.0)
+    cls_fg[head_sel] = SEMANTIC_PART_NAME_TO_ID["head"]
+
+    # 3. Snout (class 2): anterior muzzle cap centered on nose tip inside head
+    r_snout = float(np.clip(snout_radius_ratio * body_len, 5.5, 20.0))
+    d_nose = np.linalg.norm(pts - nose[None, :], axis=-1)
+    snout_sel = (d_nose <= r_snout) & (head_proj > 0.08 * head_len)
+    if left_ear is not None and right_ear is not None:
+        ear_mid = 0.5 * (left_ear + right_ear)
+        snout_sel &= ((pts - ear_mid[None, :]) @ u_head) > -0.05 * body_len
+    if not np.any(snout_sel):
+        # Guarantee anterior snout seed even on extreme foreshortening
+        snout_sel = d_nose <= max(r_snout, 7.0)
+    cls_fg[snout_sel] = SEMANTIC_PART_NAME_TO_ID["snout"]
+
+    # 4. Bilateral chirality-free ears (class 3)
+    r_ear = float(np.clip(ear_radius_ratio * body_len, 4.5, 16.0))
+    ear_sel = np.zeros(fg_n, dtype=bool)
+    for ear_pt in (left_ear, right_ear):
+        if ear_pt is None:
+            continue
+        d_ear = np.linalg.norm(pts - ear_pt[None, :], axis=-1)
+        ear_sel |= d_ear <= r_ear
+    # Keep snout tip crisp if mouse is tightly foreshortened
+    ear_sel &= d_nose > (0.55 * r_snout)
+    cls_fg[ear_sel] = SEMANTIC_PART_NAME_TO_ID["ear"]
+
+    sem[ys, xs] = cls_fg
+    return sem

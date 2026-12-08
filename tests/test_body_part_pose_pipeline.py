@@ -15,6 +15,7 @@ from annolid.data.body_part_dataset import (
     extract_hierarchical_body_part_polygons,
     fine_id_map_to_semantic_parts,
     format_yolo_seg_lines,
+    keypoints_and_mask_to_semantic_parts,
     summarize_body_part_dataset,
     write_coco_seg_split,
     write_yolo_seg_data_yaml,
@@ -30,7 +31,10 @@ from annolid.segmentation.cutie_vos.model.cutie_body_part_seg import (
     CutieBodyPartSegConfig,
     CutieBodyPartSegHead,
     compute_body_part_seg_loss,
+    compute_mask_geometry_channels,
     load_cutie_body_part_seg_checkpoint,
+    normalize_roi_foreground_rgb,
+    predict_cutie_body_part_probs,
     save_cutie_body_part_seg_checkpoint,
 )
 
@@ -438,3 +442,128 @@ def test_extract_insect_pose_from_part_masks_drosophila() -> None:
     assert kps["head_tip"].x > kps["neck_joint"].x > kps["thorax_center"].x
     assert kps["thorax_center"].x > kps["thorax_abdomen_joint"].x > kps["abdomen_tip"].x
     assert kps["abdomen_tip"].y > kps["thorax_center"].y
+
+
+def test_cutie_body_part_seg_v2_fg_norm_geometry_d4_tta_and_roundtrip(
+    tmp_path: Path,
+) -> None:
+    """CutieBodyPartSeg v2 enforces coat invariance, mask containment, D4 equivariance, and v1/v2 roundtrip."""
+    cfg = CutieBodyPartSegConfig.v2_default()
+    head = CutieBodyPartSegHead(cfg)
+    assert sum(p.numel() for p in head.parameters()) < 300_000
+
+    torch.manual_seed(0)
+    p4 = torch.randn(2, cfg.c_p4, cfg.feat_size, cfg.feat_size)
+    p8 = torch.randn(2, cfg.c_p8, cfg.feat_size // 2, cfg.feat_size // 2)
+    msk = torch.zeros(2, 1, cfg.roi_size, cfg.roi_size)
+    msk[:, :, 16:48, 12:52] = 1.0
+    img_dark = torch.rand(2, 3, cfg.roi_size, cfg.roi_size) * 0.15 + 0.05
+    # Affine brightness/contrast shift mimicking white BALB/c vs dark C57BL/6 coat
+    img_bright = img_dark * 2.5 + 0.45
+
+    # Foreground normalization must collapse pure affine intensity shifts inside the mask
+    norm_dark = normalize_roi_foreground_rgb(img_dark, msk)
+    norm_bright = normalize_roi_foreground_rgb(img_bright, msk)
+    assert torch.allclose(norm_dark, norm_bright, atol=1e-3)
+
+    # Geometry channels must show higher interior depth at mask center than boundary
+    geom = compute_mask_geometry_channels(msk)
+    assert geom.shape == (2, 2, cfg.roi_size, cfg.roi_size)
+    assert float(geom[0, 0, 32, 32]) > float(geom[0, 0, 16, 12])
+    assert float(geom[0, 0, 0, 0]) == 0.0
+
+    logits = head(p4, p8, msk, img_dark, None)
+    assert logits.shape == (2, cfg.num_classes, cfg.roi_size, cfg.roi_size)
+    tgt = torch.randint(0, cfg.num_classes, (2, cfg.roi_size, cfg.roi_size))
+    loss, metrics = compute_body_part_seg_loss(logits, tgt, use_boundary_tversky=True)
+    assert torch.isfinite(loss)
+    assert "tversky" in metrics
+    loss.backward()
+
+    head.eval()
+    probs, unc = predict_cutie_body_part_probs(
+        head, p4, p8, msk, img_dark, None, d4_tta=True, clamp_to_mask=True
+    )
+    assert probs.shape == (2, cfg.num_classes, cfg.roi_size, cfg.roi_size)
+    assert unc.shape == (2,)
+    assert torch.all((unc >= 0.0) & (unc <= 1.0))
+    # Strict parent-mask containment (0 leakage outside mask) and complete FG support inside mask
+    outside = msk[:, 0] <= 0.35
+    inside = msk[:, 0] > 0.35
+    assert float(probs[:, 1:].permute(0, 2, 3, 1)[outside].max()) == 0.0
+    assert torch.allclose(
+        probs[:, 1:].sum(dim=1)[inside], torch.ones_like(probs[:, 0][inside]), atol=1e-5
+    )
+
+    # D4 equivariance check: rotating inputs by 90 deg rotates D4-TTA probs identically
+    probs_rot, _ = predict_cutie_body_part_probs(
+        head,
+        torch.rot90(p4, 1, dims=(-2, -1)),
+        torch.rot90(p8, 1, dims=(-2, -1)),
+        torch.rot90(msk, 1, dims=(-2, -1)),
+        torch.rot90(img_dark, 1, dims=(-2, -1)),
+        None,
+        d4_tta=True,
+        clamp_to_mask=True,
+    )
+    assert torch.allclose(torch.rot90(probs, 1, dims=(-2, -1)), probs_rot, atol=1e-4)
+
+    ckpt = save_cutie_body_part_seg_checkpoint(
+        head, tmp_path / "bps_v2.pt", metadata={"version": "v2"}, fp16=True
+    )
+    loaded, meta = load_cutie_body_part_seg_checkpoint(ckpt, device="cpu")
+    assert loaded.cfg.use_fg_norm_rgb is True
+    assert loaded.cfg.use_mask_geometry is True
+    assert meta["version"] == "v2"
+
+
+def test_keypoints_and_mask_to_semantic_parts_weak_supervision_roundtrip() -> None:
+    """Weak keypoint-to-part generator stays strictly inside mask, chirality-free, and pose-consistent."""
+    track, _, _ = _draw_synthetic_mouse_id_maps(h=240, w=320, cx=160, cy=120, tid=1)
+    fg = track == 1
+    kps_anat = {
+        "nose": (208.0, 120.0),
+        "left_ear": (184.0, 106.0),
+        "right_ear": (184.0, 134.0),
+        "neck": (172.0, 120.0),
+        "left_hip": (132.0, 102.0),
+        "right_hip": (132.0, 138.0),
+        "tail_base": (110.0, 120.0),
+    }
+    kps_calms = dict(kps_anat)
+    kps_calms["left_ear"], kps_calms["right_ear"] = (
+        kps_anat["right_ear"],
+        kps_anat["left_ear"],
+    )
+    kps_calms["left_hip"], kps_calms["right_hip"] = (
+        kps_anat["right_hip"],
+        kps_anat["left_hip"],
+    )
+
+    sem_anat = keypoints_and_mask_to_semantic_parts(fg, kps_anat)
+    sem_calms = keypoints_and_mask_to_semantic_parts(fg, kps_calms)
+
+    # Chirality invariance: both conventions yield identical 6-class semantic part masks
+    assert np.array_equal(sem_anat, sem_calms)
+    # Zero leakage outside parent mask & all 5 foreground parts present
+    assert int(np.count_nonzero(sem_anat[~fg])) == 0
+    assert set(np.unique(sem_anat).tolist()) == {0, 1, 2, 3, 4, 5}
+
+    # Round-trip geometric pose reconstruction accuracy
+    part_masks = {
+        "head": (sem_anat == 1) | (sem_anat == 2) | (sem_anat == 3),
+        "snout": sem_anat == 2,
+        "ear": sem_anat == 3,
+        "torso": sem_anat == 4,
+        "tail": sem_anat == 5,
+    }
+    rec_kps, _ = extract_pose_from_part_masks(
+        part_masks,
+        instance_mask=fg,
+        config=BodyPartPoseConfig(chirality="anatomical"),
+    )
+    errs = [
+        float(np.hypot(rec_kps[k].x - gx, rec_kps[k].y - gy))
+        for k, (gx, gy) in kps_anat.items()
+    ]
+    assert float(np.mean(errs)) < 8.0

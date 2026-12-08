@@ -173,6 +173,9 @@ processor = CutieVideoProcessor(
 processor.process_video_frames(start_frame=0)
 ```
 
+!!! tip "Compact `CutieBodyPartSegHead v2` (581 KB) & Weak Keypoint-to-Part Adaptation"
+    For dense 6-class semantic body-part decoding (`head`, `snout`, `ear`, `torso`, `tail`) directly on frozen `cutie-sam3-bodyparts.pth` decoder features, use `CutieBodyPartSegConfig.v2_default()` and `predict_cutie_body_part_probs(...)` in `annolid.segmentation.cutie_vos.model.cutie_body_part_seg` (coat-invariant foreground normalization, multi-scale mask geometry, strict zero-leakage containment, optional $D_4$ equivariant TTA, and Active-QC entropy). To adapt from sparse 7-keypoint corpora (such as Caltech MARS, DeepLabCut, or SLEAP) without hand-drawing part polygons, synthesize dense weak semantic masks via `keypoints_and_mask_to_semantic_parts(...)` (`annolid.data.body_part_dataset`) or run `scripts/benchmark_cutie_bodypart_mars.py` (see [`paper/parts_before_points/parts_before_points.md`](https://github.com/healthonrails/annolid/blob/main/paper/parts_before_points/parts_before_points.md)).
+
 ---
 
 ## Step 4: Decode Mouse Body-Part Masks into CalMS21 7-Keypoint Skeletons

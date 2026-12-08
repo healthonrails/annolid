@@ -1,0 +1,2008 @@
+{
+  "protocol": {
+    "eval_dataset": "Caltech MARS Top-View (DOI: 10.22002/D1.2011), mars_eval_400",
+    "n_eval_frames": 200,
+    "n_eval_instances": 400,
+    "guard_band_indices": 15,
+    "seed": 42,
+    "chirality": "anatomical",
+    "cutie_backbone": "cutie-sam3-bodyparts.pth (30.26 MB, 15.76M params)"
+  },
+  "mars_400_comparison": [
+    {
+      "name": "Weak-KP->Part->Pose Oracle",
+      "n_total": 400,
+      "n_matched": 400,
+      "recall": 1.0,
+      "pck020_all": 0.9125,
+      "pck020_all_ci": [
+        0.8960625000000001,
+        0.9275
+      ],
+      "pck010_all": 0.7521428571428572,
+      "pck020_matched": 0.9125,
+      "pck010_matched": 0.7521428571428572,
+      "p50_norm": 0.0523234637352174,
+      "p50_px": 9.27951823505241,
+      "mae_norm": 0.09168238525239801,
+      "mae_px": 12.782355260063087,
+      "polarity": 1.0,
+      "chirality": 1.0,
+      "swap_rate": 0.005,
+      "auroc": null,
+      "pck020_at_80": null,
+      "p50_at_80": null,
+      "per_regime": {
+        "standard_separated": {
+          "pck020_all": 0.9728571428571429,
+          "pck020_matched": 0.9728571428571429,
+          "recall": 1.0
+        },
+        "close_social": {
+          "pck020_all": 0.93,
+          "pck020_matched": 0.93,
+          "recall": 1.0
+        },
+        "head_implant": {
+          "pck020_all": 0.9371428571428573,
+          "pck020_matched": 0.9371428571428573,
+          "recall": 1.0
+        },
+        "curled_compact": {
+          "pck020_all": 0.81,
+          "pck020_matched": 0.81,
+          "recall": 1.0
+        }
+      },
+      "per_strain": {
+        "black_c57": {
+          "pck020_all": 0.9514285714285714,
+          "pck020_matched": 0.9514285714285714,
+          "polarity": 1.0,
+          "swap": 0.0
+        },
+        "white_balbc": {
+          "pck020_all": 0.8735714285714284,
+          "pck020_matched": 0.8735714285714284,
+          "polarity": 1.0,
+          "swap": 0.01
+        }
+      },
+      "per_kp_p50_px": {
+        "nose": 6.1294600844755145,
+        "left_ear": 2.731467347466846,
+        "right_ear": 2.7481376777159925,
+        "neck": 15.246121649695613,
+        "left_hip": 14.480934682913922,
+        "right_hip": 15.588711621203736,
+        "tail_base": 10.929420708072552
+      },
+      "latency_ms": null
+    },
+    {
+      "name": "YOLO11n-pose Sim v3 (0-shot)",
+      "n_total": 400,
+      "n_matched": 298,
+      "recall": 0.745,
+      "pck020_all": 0.5257142857142857,
+      "pck020_all_ci": [
+        0.4853482142857142,
+        0.5685803571428572
+      ],
+      "pck010_all": 0.28892857142857137,
+      "pck020_matched": 0.7056567593480345,
+      "pck010_matched": 0.38782358581016296,
+      "p50_norm": 0.1197409395788404,
+      "p50_px": 21.333581715343016,
+      "mae_norm": 0.20129506819322757,
+      "mae_px": 35.20139322921908,
+      "polarity": 0.8993288590604027,
+      "chirality": 1.0,
+      "swap_rate": 0.1040268456375839,
+      "auroc": null,
+      "pck020_at_80": null,
+      "p50_at_80": null,
+      "per_regime": {
+        "standard_separated": {
+          "pck020_all": 0.6885714285714285,
+          "pck020_matched": 0.7914614121510674,
+          "recall": 0.87
+        },
+        "close_social": {
+          "pck020_all": 0.5157142857142857,
+          "pck020_matched": 0.6876190476190476,
+          "recall": 0.75
+        },
+        "head_implant": {
+          "pck020_all": 0.5485714285714285,
+          "pck020_matched": 0.7032967032967031,
+          "recall": 0.78
+        },
+        "curled_compact": {
+          "pck020_all": 0.35,
+          "pck020_matched": 0.603448275862069,
+          "recall": 0.58
+        }
+      },
+      "per_strain": {
+        "black_c57": {
+          "pck020_all": 0.5521428571428572,
+          "pck020_matched": 0.6692640692640692,
+          "polarity": 0.8666666666666667,
+          "swap": 0.13333333333333333
+        },
+        "white_balbc": {
+          "pck020_all": 0.49928571428571433,
+          "pck020_matched": 0.7508055853920514,
+          "polarity": 0.9398496240601504,
+          "swap": 0.06766917293233082
+        }
+      },
+      "per_kp_p50_px": {
+        "nose": 26.650037623558973,
+        "left_ear": 21.73267168875831,
+        "right_ear": 22.995620468708303,
+        "neck": 20.624143665348477,
+        "left_hip": 22.17442487448878,
+        "right_hip": 23.42878871155397,
+        "tail_base": 24.650257545704363
+      },
+      "latency_ms": 23.68
+    },
+    {
+      "name": "Points2Points-Distill (Ctrl)",
+      "n_total": 400,
+      "n_matched": 312,
+      "recall": 0.78,
+      "pck020_all": 0.545,
+      "pck020_all_ci": [
+        0.5060714285714286,
+        0.5860803571428571
+      ],
+      "pck010_all": 0.26035714285714284,
+      "pck020_matched": 0.6987179487179487,
+      "pck010_matched": 0.33379120879120877,
+      "p50_norm": 0.14112144248677755,
+      "p50_px": 24.670784607188565,
+      "mae_norm": 0.19865172493706731,
+      "mae_px": 33.926669740640754,
+      "polarity": 0.9230769230769231,
+      "chirality": 1.0,
+      "swap_rate": 0.08012820512820513,
+      "auroc": null,
+      "pck020_at_80": null,
+      "p50_at_80": null,
+      "per_regime": {
+        "standard_separated": {
+          "pck020_all": 0.6828571428571428,
+          "pck020_matched": 0.7422360248447204,
+          "recall": 0.92
+        },
+        "close_social": {
+          "pck020_all": 0.55,
+          "pck020_matched": 0.7051282051282052,
+          "recall": 0.78
+        },
+        "head_implant": {
+          "pck020_all": 0.6171428571428571,
+          "pck020_matched": 0.7435456110154904,
+          "recall": 0.83
+        },
+        "curled_compact": {
+          "pck020_all": 0.3299999999999999,
+          "pck020_matched": 0.5593220338983049,
+          "recall": 0.59
+        }
+      },
+      "per_strain": {
+        "black_c57": {
+          "pck020_all": 0.5614285714285714,
+          "pck020_matched": 0.637987012987013,
+          "polarity": 0.9204545454545454,
+          "swap": 0.07954545454545454
+        },
+        "white_balbc": {
+          "pck020_all": 0.5285714285714286,
+          "pck020_matched": 0.7773109243697478,
+          "polarity": 0.9264705882352942,
+          "swap": 0.08088235294117647
+        }
+      },
+      "per_kp_p50_px": {
+        "nose": 35.433197636214814,
+        "left_ear": 26.66078082321869,
+        "right_ear": 27.351369819838744,
+        "neck": 22.23576374662432,
+        "left_hip": 22.60450572854954,
+        "right_hip": 23.56502696522334,
+        "tail_base": 23.351871820772978
+      },
+      "latency_ms": 22.08
+    },
+    {
+      "name": "Parts2Points-Distill (Gated)",
+      "n_total": 400,
+      "n_matched": 331,
+      "recall": 0.8275,
+      "pck020_all": 0.6553571428571427,
+      "pck020_all_ci": [
+        0.6153482142857144,
+        0.6950089285714285
+      ],
+      "pck010_all": 0.38428571428571423,
+      "pck020_matched": 0.791972378075097,
+      "pck010_matched": 0.4643936124298662,
+      "p50_norm": 0.10903551967246665,
+      "p50_px": 19.64068649272242,
+      "mae_norm": 0.1531482405581011,
+      "mae_px": 26.003437003577123,
+      "polarity": 0.9697885196374623,
+      "chirality": 1.0,
+      "swap_rate": 0.03625377643504532,
+      "auroc": null,
+      "pck020_at_80": null,
+      "p50_at_80": null,
+      "per_regime": {
+        "standard_separated": {
+          "pck020_all": 0.7985714285714286,
+          "pck020_matched": 0.8495440729483283,
+          "recall": 0.94
+        },
+        "close_social": {
+          "pck020_all": 0.6457142857142857,
+          "pck020_matched": 0.7687074829931972,
+          "recall": 0.84
+        },
+        "head_implant": {
+          "pck020_all": 0.7428571428571429,
+          "pck020_matched": 0.8538587848932677,
+          "recall": 0.87
+        },
+        "curled_compact": {
+          "pck020_all": 0.4342857142857142,
+          "pck020_matched": 0.6580086580086579,
+          "recall": 0.66
+        }
+      },
+      "per_strain": {
+        "black_c57": {
+          "pck020_all": 0.73,
+          "pck020_matched": 0.8021978021978022,
+          "polarity": 0.9725274725274725,
+          "swap": 0.038461538461538464
+        },
+        "white_balbc": {
+          "pck020_all": 0.5807142857142857,
+          "pck020_matched": 0.7794822627037391,
+          "polarity": 0.9664429530201343,
+          "swap": 0.03355704697986577
+        }
+      },
+      "per_kp_p50_px": {
+        "nose": 24.34559638454818,
+        "left_ear": 20.648523147930746,
+        "right_ear": 22.333859748392538,
+        "neck": 19.42332015447914,
+        "left_hip": 16.83894544361582,
+        "right_hip": 17.994213107941405,
+        "tail_base": 17.76779412253303
+      },
+      "latency_ms": 22.83
+    },
+    {
+      "name": "YOLO11n-pose Sim v3 + AL-20*",
+      "n_total": 400,
+      "n_matched": 343,
+      "recall": 0.8575,
+      "pck020_all": 0.6735714285714286,
+      "pck020_all_ci": [
+        0.6342857142857143,
+        0.7125089285714286
+      ],
+      "pck010_all": 0.43214285714285716,
+      "pck020_matched": 0.7855060391503541,
+      "pck010_matched": 0.5039566847147021,
+      "p50_norm": 0.09417470907280943,
+      "p50_px": 17.611979863620746,
+      "mae_norm": 0.14570327581573428,
+      "mae_px": 24.410643825222376,
+      "polarity": 0.9737609329446064,
+      "chirality": 0.9970845481049563,
+      "swap_rate": 0.03498542274052478,
+      "auroc": null,
+      "pck020_at_80": null,
+      "p50_at_80": null,
+      "per_regime": {
+        "standard_separated": {
+          "pck020_all": 0.8285714285714285,
+          "pck020_matched": 0.8630952380952381,
+          "recall": 0.96
+        },
+        "close_social": {
+          "pck020_all": 0.6357142857142857,
+          "pck020_matched": 0.7392026578073089,
+          "recall": 0.86
+        },
+        "head_implant": {
+          "pck020_all": 0.7714285714285716,
+          "pck020_matched": 0.8571428571428572,
+          "recall": 0.9
+        },
+        "curled_compact": {
+          "pck020_all": 0.4585714285714285,
+          "pck020_matched": 0.6458752515090542,
+          "recall": 0.71
+        }
+      },
+      "per_strain": {
+        "black_c57": {
+          "pck020_all": 0.7378571428571429,
+          "pck020_matched": 0.8064012490242,
+          "polarity": 0.9726775956284153,
+          "swap": 0.03825136612021858
+        },
+        "white_balbc": {
+          "pck020_all": 0.6092857142857143,
+          "pck020_matched": 0.7616071428571428,
+          "polarity": 0.975,
+          "swap": 0.03125
+        }
+      },
+      "per_kp_p50_px": {
+        "nose": 21.231504777994633,
+        "left_ear": 17.869389583301434,
+        "right_ear": 19.349836683200415,
+        "neck": 15.518705642559649,
+        "left_hip": 15.795003958675467,
+        "right_hip": 17.03682692161457,
+        "tail_base": 19.7825811516939
+      },
+      "latency_ms": 21.8
+    },
+    {
+      "name": "YOLO11n-seg Body-Parts->Pose",
+      "n_total": 400,
+      "n_matched": 329,
+      "recall": 0.8225,
+      "pck020_all": 0.5182142857142857,
+      "pck020_all_ci": [
+        0.48,
+        0.557142857142857
+      ],
+      "pck010_all": 0.3382142857142857,
+      "pck020_matched": 0.6300477637863656,
+      "pck010_matched": 0.411202778983934,
+      "p50_norm": 0.13059379746854344,
+      "p50_px": 21.733419774714996,
+      "mae_norm": 0.2397104735970808,
+      "mae_px": 40.3373733170193,
+      "polarity": 0.8267477203647416,
+      "chirality": 1.0,
+      "swap_rate": 0.1641337386018237,
+      "auroc": null,
+      "pck020_at_80": null,
+      "p50_at_80": null,
+      "per_regime": {
+        "standard_separated": {
+          "pck020_all": 0.5957142857142856,
+          "pck020_matched": 0.6619047619047618,
+          "recall": 0.9
+        },
+        "close_social": {
+          "pck020_all": 0.5142857142857142,
+          "pck020_matched": 0.6050420168067226,
+          "recall": 0.85
+        },
+        "head_implant": {
+          "pck020_all": 0.5985714285714285,
+          "pck020_matched": 0.721170395869191,
+          "recall": 0.83
+        },
+        "curled_compact": {
+          "pck020_all": 0.3642857142857142,
+          "pck020_matched": 0.5130784708249497,
+          "recall": 0.71
+        }
+      },
+      "per_strain": {
+        "black_c57": {
+          "pck020_all": 0.5207142857142857,
+          "pck020_matched": 0.5690866510538641,
+          "polarity": 0.7978142076502732,
+          "swap": 0.1912568306010929
+        },
+        "white_balbc": {
+          "pck020_all": 0.5157142857142857,
+          "pck020_matched": 0.7064579256360078,
+          "polarity": 0.863013698630137,
+          "swap": 0.13013698630136986
+        }
+      },
+      "per_kp_p50_px": {
+        "nose": 29.487874315612117,
+        "left_ear": 33.48281764665467,
+        "right_ear": 32.991397636432104,
+        "neck": 22.705409622590413,
+        "left_hip": 17.278521517718435,
+        "right_hip": 18.671049712907458,
+        "tail_base": 13.928133498489684
+      },
+      "latency_ms": 50.56
+    },
+    {
+      "name": "Cutie-Pose v1 (582KB, Sim v3)",
+      "n_total": 400,
+      "n_matched": 400,
+      "recall": 1.0,
+      "pck020_all": 0.5475,
+      "pck020_all_ci": [
+        0.5135714285714286,
+        0.5810714285714286
+      ],
+      "pck010_all": 0.30857142857142855,
+      "pck020_matched": 0.5475,
+      "pck010_matched": 0.30857142857142855,
+      "p50_norm": 0.15968495992810927,
+      "p50_px": 27.63614298858908,
+      "mae_norm": 0.2900103878474024,
+      "mae_px": 43.211799500194736,
+      "polarity": 0.7675,
+      "chirality": 0.7925,
+      "swap_rate": 0.175,
+      "auroc": 0.6499,
+      "pck020_at_80": 0.59375,
+      "p50_at_80": 0.13809788795063627,
+      "per_regime": {
+        "standard_separated": {
+          "pck020_all": 0.6028571428571428,
+          "pck020_matched": 0.6028571428571428,
+          "recall": 1.0
+        },
+        "close_social": {
+          "pck020_all": 0.5942857142857144,
+          "pck020_matched": 0.5942857142857144,
+          "recall": 1.0
+        },
+        "head_implant": {
+          "pck020_all": 0.5914285714285714,
+          "pck020_matched": 0.5914285714285714,
+          "recall": 1.0
+        },
+        "curled_compact": {
+          "pck020_all": 0.40142857142857147,
+          "pck020_matched": 0.40142857142857147,
+          "recall": 1.0
+        }
+      },
+      "per_strain": {
+        "black_c57": {
+          "pck020_all": 0.6821428571428573,
+          "pck020_matched": 0.6821428571428573,
+          "polarity": 0.835,
+          "swap": 0.11
+        },
+        "white_balbc": {
+          "pck020_all": 0.41285714285714276,
+          "pck020_matched": 0.41285714285714276,
+          "polarity": 0.7,
+          "swap": 0.24
+        }
+      },
+      "per_kp_p50_px": {
+        "nose": 50.23008785802958,
+        "left_ear": 33.405471445344105,
+        "right_ear": 34.68874849978877,
+        "neck": 20.17237411646465,
+        "left_hip": 27.418501727836524,
+        "right_hip": 26.828718949660008,
+        "tail_base": 22.997066554434745
+      },
+      "latency_ms": 8.08
+    },
+    {
+      "name": "Cutie-BodyPartSeg v1 (580KB, Sim v3)",
+      "n_total": 400,
+      "n_matched": 400,
+      "recall": 1.0,
+      "pck020_all": 0.6539285714285714,
+      "pck020_all_ci": [
+        0.6214285714285714,
+        0.6857142857142855
+      ],
+      "pck010_all": 0.4189285714285714,
+      "pck020_matched": 0.6539285714285714,
+      "pck010_matched": 0.4189285714285714,
+      "p50_norm": 0.12143398806241903,
+      "p50_px": 21.40136165237913,
+      "mae_norm": 0.23876485987519344,
+      "mae_px": 33.26714477076416,
+      "polarity": 0.905,
+      "chirality": 0.9825,
+      "swap_rate": 0.1075,
+      "auroc": 0.6493666666666666,
+      "pck020_at_80": 0.7200892857142858,
+      "p50_at_80": 0.10541009314244656,
+      "per_regime": {
+        "standard_separated": {
+          "pck020_all": 0.7857142857142857,
+          "pck020_matched": 0.7857142857142857,
+          "recall": 1.0
+        },
+        "close_social": {
+          "pck020_all": 0.6757142857142856,
+          "pck020_matched": 0.6757142857142856,
+          "recall": 1.0
+        },
+        "head_implant": {
+          "pck020_all": 0.7042857142857142,
+          "pck020_matched": 0.7042857142857142,
+          "recall": 1.0
+        },
+        "curled_compact": {
+          "pck020_all": 0.45,
+          "pck020_matched": 0.45,
+          "recall": 1.0
+        }
+      },
+      "per_strain": {
+        "black_c57": {
+          "pck020_all": 0.7707142857142857,
+          "pck020_matched": 0.7707142857142857,
+          "polarity": 0.96,
+          "swap": 0.04
+        },
+        "white_balbc": {
+          "pck020_all": 0.537142857142857,
+          "pck020_matched": 0.537142857142857,
+          "polarity": 0.85,
+          "swap": 0.175
+        }
+      },
+      "per_kp_p50_px": {
+        "nose": 12.637912441039251,
+        "left_ear": 29.631723912112356,
+        "right_ear": 30.635394775168763,
+        "neck": 21.52574087827241,
+        "left_hip": 17.943932653361834,
+        "right_hip": 19.9659380686033,
+        "tail_base": 17.788566102078253
+      },
+      "latency_ms": 8.35
+    },
+    {
+      "name": "Cutie-BodyPartSeg v1 (+FG Clamp)",
+      "n_total": 400,
+      "n_matched": 400,
+      "recall": 1.0,
+      "pck020_all": 0.67,
+      "pck020_all_ci": [
+        0.6382142857142857,
+        0.7039285714285713
+      ],
+      "pck010_all": 0.4414285714285714,
+      "pck020_matched": 0.67,
+      "pck010_matched": 0.4414285714285714,
+      "p50_norm": 0.1087861784647824,
+      "p50_px": 19.60290138528972,
+      "mae_norm": 0.2350478069536026,
+      "mae_px": 32.55949982570384,
+      "polarity": 0.8925,
+      "chirality": 0.985,
+      "swap_rate": 0.115,
+      "auroc": 0.6504333333333333,
+      "pck020_at_80": 0.7316964285714286,
+      "p50_at_80": 0.09152206758194142,
+      "per_regime": {
+        "standard_separated": {
+          "pck020_all": 0.7857142857142857,
+          "pck020_matched": 0.7857142857142857,
+          "recall": 1.0
+        },
+        "close_social": {
+          "pck020_all": 0.6871428571428569,
+          "pck020_matched": 0.6871428571428569,
+          "recall": 1.0
+        },
+        "head_implant": {
+          "pck020_all": 0.7428571428571428,
+          "pck020_matched": 0.7428571428571428,
+          "recall": 1.0
+        },
+        "curled_compact": {
+          "pck020_all": 0.46428571428571425,
+          "pck020_matched": 0.46428571428571425,
+          "recall": 1.0
+        }
+      },
+      "per_strain": {
+        "black_c57": {
+          "pck020_all": 0.785,
+          "pck020_matched": 0.785,
+          "polarity": 0.95,
+          "swap": 0.04
+        },
+        "white_balbc": {
+          "pck020_all": 0.555,
+          "pck020_matched": 0.555,
+          "polarity": 0.835,
+          "swap": 0.19
+        }
+      },
+      "per_kp_p50_px": {
+        "nose": 10.930057868771684,
+        "left_ear": 28.667756255017032,
+        "right_ear": 30.145110347502204,
+        "neck": 22.37126191701458,
+        "left_hip": 18.741278992413502,
+        "right_hip": 15.567418554004107,
+        "tail_base": 16.622346480067172
+      },
+      "latency_ms": 8.69
+    },
+    {
+      "name": "Cutie-BodyPartSeg v2 (Sim v3, 1x)",
+      "n_total": 400,
+      "n_matched": 400,
+      "recall": 1.0,
+      "pck020_all": 0.6971428571428571,
+      "pck020_all_ci": [
+        0.6657142857142857,
+        0.7292857142857142
+      ],
+      "pck010_all": 0.4925,
+      "pck020_matched": 0.6971428571428571,
+      "pck010_matched": 0.4925,
+      "p50_norm": 0.09055478647311521,
+      "p50_px": 16.55555615334847,
+      "mae_norm": 0.2260787573904845,
+      "mae_px": 30.618935533027773,
+      "polarity": 0.91,
+      "chirality": 1.0,
+      "swap_rate": 0.105,
+      "auroc": 0.7636666666666667,
+      "pck020_at_80": 0.7741071428571429,
+      "p50_at_80": 0.07969084474800807,
+      "per_regime": {
+        "standard_separated": {
+          "pck020_all": 0.8214285714285713,
+          "pck020_matched": 0.8214285714285713,
+          "recall": 1.0
+        },
+        "close_social": {
+          "pck020_all": 0.7185714285714286,
+          "pck020_matched": 0.7185714285714286,
+          "recall": 1.0
+        },
+        "head_implant": {
+          "pck020_all": 0.7342857142857143,
+          "pck020_matched": 0.7342857142857143,
+          "recall": 1.0
+        },
+        "curled_compact": {
+          "pck020_all": 0.5142857142857143,
+          "pck020_matched": 0.5142857142857143,
+          "recall": 1.0
+        }
+      },
+      "per_strain": {
+        "black_c57": {
+          "pck020_all": 0.8092857142857143,
+          "pck020_matched": 0.8092857142857143,
+          "polarity": 0.97,
+          "swap": 0.04
+        },
+        "white_balbc": {
+          "pck020_all": 0.585,
+          "pck020_matched": 0.585,
+          "polarity": 0.85,
+          "swap": 0.17
+        }
+      },
+      "per_kp_p50_px": {
+        "nose": 8.759604596890572,
+        "left_ear": 28.48450805130814,
+        "right_ear": 25.975294187658992,
+        "neck": 17.756446564126428,
+        "left_hip": 16.64367658188809,
+        "right_hip": 15.930915768731005,
+        "tail_base": 16.802881040122543
+      },
+      "latency_ms": 15.54
+    },
+    {
+      "name": "Cutie-BodyPartSeg v2 (Sim v3 + D4-TTA)",
+      "n_total": 400,
+      "n_matched": 400,
+      "recall": 1.0,
+      "pck020_all": 0.6914285714285714,
+      "pck020_all_ci": [
+        0.66,
+        0.7232142857142857
+      ],
+      "pck010_all": 0.49214285714285716,
+      "pck020_matched": 0.6914285714285714,
+      "pck010_matched": 0.49214285714285716,
+      "p50_norm": 0.09317118717664966,
+      "p50_px": 16.71108114555882,
+      "mae_norm": 0.23084774525713936,
+      "mae_px": 31.02537475305194,
+      "polarity": 0.9075,
+      "chirality": 1.0,
+      "swap_rate": 0.1175,
+      "auroc": 0.7608,
+      "pck020_at_80": 0.7674107142857143,
+      "p50_at_80": 0.07846864200693404,
+      "per_regime": {
+        "standard_separated": {
+          "pck020_all": 0.8128571428571427,
+          "pck020_matched": 0.8128571428571427,
+          "recall": 1.0
+        },
+        "close_social": {
+          "pck020_all": 0.6985714285714286,
+          "pck020_matched": 0.6985714285714286,
+          "recall": 1.0
+        },
+        "head_implant": {
+          "pck020_all": 0.7342857142857143,
+          "pck020_matched": 0.7342857142857143,
+          "recall": 1.0
+        },
+        "curled_compact": {
+          "pck020_all": 0.52,
+          "pck020_matched": 0.52,
+          "recall": 1.0
+        }
+      },
+      "per_strain": {
+        "black_c57": {
+          "pck020_all": 0.8064285714285714,
+          "pck020_matched": 0.8064285714285714,
+          "polarity": 0.965,
+          "swap": 0.045
+        },
+        "white_balbc": {
+          "pck020_all": 0.5764285714285714,
+          "pck020_matched": 0.5764285714285714,
+          "polarity": 0.85,
+          "swap": 0.19
+        }
+      },
+      "per_kp_p50_px": {
+        "nose": 8.48990829961183,
+        "left_ear": 28.650478247048945,
+        "right_ear": 27.7086341518612,
+        "neck": 17.933241686214956,
+        "left_hip": 16.962780140885513,
+        "right_hip": 14.890605831511483,
+        "tail_base": 18.44846482891694
+      },
+      "latency_ms": 118.81
+    },
+    {
+      "name": "Cutie-BPS v2 + 0-Label MARS Distill (1x)",
+      "n_total": 400,
+      "n_matched": 400,
+      "recall": 1.0,
+      "pck020_all": 0.7628571428571428,
+      "pck020_all_ci": [
+        0.7317857142857142,
+        0.795
+      ],
+      "pck010_all": 0.5657142857142857,
+      "pck020_matched": 0.7628571428571428,
+      "pck010_matched": 0.5657142857142857,
+      "p50_norm": 0.07730351374091154,
+      "p50_px": 14.243641337313566,
+      "mae_norm": 0.1916977242906308,
+      "mae_px": 24.20835398420245,
+      "polarity": 0.9275,
+      "chirality": 1.0,
+      "swap_rate": 0.0675,
+      "auroc": 0.7810666666666667,
+      "pck020_at_80": 0.8683035714285715,
+      "p50_at_80": 0.06730440965997998,
+      "per_regime": {
+        "standard_separated": {
+          "pck020_all": 0.9114285714285715,
+          "pck020_matched": 0.9114285714285715,
+          "recall": 1.0
+        },
+        "close_social": {
+          "pck020_all": 0.7714285714285714,
+          "pck020_matched": 0.7714285714285714,
+          "recall": 1.0
+        },
+        "head_implant": {
+          "pck020_all": 0.8071428571428573,
+          "pck020_matched": 0.8071428571428573,
+          "recall": 1.0
+        },
+        "curled_compact": {
+          "pck020_all": 0.5614285714285714,
+          "pck020_matched": 0.5614285714285714,
+          "recall": 1.0
+        }
+      },
+      "per_strain": {
+        "black_c57": {
+          "pck020_all": 0.8685714285714287,
+          "pck020_matched": 0.8685714285714287,
+          "polarity": 0.985,
+          "swap": 0.015
+        },
+        "white_balbc": {
+          "pck020_all": 0.6571428571428573,
+          "pck020_matched": 0.6571428571428573,
+          "polarity": 0.87,
+          "swap": 0.12
+        }
+      },
+      "per_kp_p50_px": {
+        "nose": 8.048104320200464,
+        "left_ear": 17.690540614088576,
+        "right_ear": 17.06641619713171,
+        "neck": 17.74768085435828,
+        "left_hip": 14.790410687963735,
+        "right_hip": 15.627378669866903,
+        "tail_base": 12.86110747272809
+      },
+      "latency_ms": 15.52
+    },
+    {
+      "name": "Cutie-BPS v2 + 0-Label MARS Distill (D4)",
+      "n_total": 400,
+      "n_matched": 400,
+      "recall": 1.0,
+      "pck020_all": 0.7642857142857143,
+      "pck020_all_ci": [
+        0.7335714285714287,
+        0.7964285714285714
+      ],
+      "pck010_all": 0.5682142857142857,
+      "pck020_matched": 0.7642857142857143,
+      "pck010_matched": 0.5682142857142857,
+      "p50_norm": 0.07717460048971977,
+      "p50_px": 14.236994553077226,
+      "mae_norm": 0.19156567898806862,
+      "mae_px": 24.177820224150846,
+      "polarity": 0.9275,
+      "chirality": 1.0,
+      "swap_rate": 0.07,
+      "auroc": 0.7849666666666667,
+      "pck020_at_80": 0.8691964285714286,
+      "p50_at_80": 0.06809227018889635,
+      "per_regime": {
+        "standard_separated": {
+          "pck020_all": 0.9128571428571428,
+          "pck020_matched": 0.9128571428571428,
+          "recall": 1.0
+        },
+        "close_social": {
+          "pck020_all": 0.7699999999999999,
+          "pck020_matched": 0.7699999999999999,
+          "recall": 1.0
+        },
+        "head_implant": {
+          "pck020_all": 0.8114285714285714,
+          "pck020_matched": 0.8114285714285714,
+          "recall": 1.0
+        },
+        "curled_compact": {
+          "pck020_all": 0.5628571428571428,
+          "pck020_matched": 0.5628571428571428,
+          "recall": 1.0
+        }
+      },
+      "per_strain": {
+        "black_c57": {
+          "pck020_all": 0.8685714285714287,
+          "pck020_matched": 0.8685714285714287,
+          "polarity": 0.985,
+          "swap": 0.015
+        },
+        "white_balbc": {
+          "pck020_all": 0.66,
+          "pck020_matched": 0.66,
+          "polarity": 0.87,
+          "swap": 0.125
+        }
+      },
+      "per_kp_p50_px": {
+        "nose": 7.9747354181030765,
+        "left_ear": 17.789247869796498,
+        "right_ear": 17.14651454754906,
+        "neck": 17.390078135928526,
+        "left_hip": 14.982510321160314,
+        "right_hip": 15.60892434309368,
+        "tail_base": 12.726814087982373
+      },
+      "latency_ms": 118.36
+    },
+    {
+      "name": "Hybrid Cutie-BPS v2 + MorphNet (0-Label)",
+      "n_total": 400,
+      "n_matched": 400,
+      "recall": 1.0,
+      "pck020_all": 0.7642857142857143,
+      "pck020_all_ci": [
+        0.7317857142857142,
+        0.795
+      ],
+      "pck010_all": 0.5557142857142857,
+      "pck020_matched": 0.7642857142857143,
+      "pck010_matched": 0.5557142857142857,
+      "p50_norm": 0.07604123423282515,
+      "p50_px": 14.439704547516403,
+      "mae_norm": 0.1875452457314658,
+      "mae_px": 23.757093717513033,
+      "polarity": 0.9425,
+      "chirality": 1.0,
+      "swap_rate": 0.055,
+      "auroc": 0.8264333333333334,
+      "pck020_at_80": 0.8598214285714285,
+      "p50_at_80": 0.06862279683672351,
+      "per_regime": {
+        "standard_separated": {
+          "pck020_all": 0.9214285714285714,
+          "pck020_matched": 0.9214285714285714,
+          "recall": 1.0
+        },
+        "close_social": {
+          "pck020_all": 0.7742857142857144,
+          "pck020_matched": 0.7742857142857144,
+          "recall": 1.0
+        },
+        "head_implant": {
+          "pck020_all": 0.8128571428571427,
+          "pck020_matched": 0.8128571428571427,
+          "recall": 1.0
+        },
+        "curled_compact": {
+          "pck020_all": 0.5485714285714285,
+          "pck020_matched": 0.5485714285714285,
+          "recall": 1.0
+        }
+      },
+      "per_strain": {
+        "black_c57": {
+          "pck020_all": 0.8564285714285714,
+          "pck020_matched": 0.8564285714285714,
+          "polarity": 0.98,
+          "swap": 0.02
+        },
+        "white_balbc": {
+          "pck020_all": 0.6721428571428573,
+          "pck020_matched": 0.6721428571428573,
+          "polarity": 0.905,
+          "swap": 0.09
+        }
+      },
+      "per_kp_p50_px": {
+        "nose": 7.9747354181030765,
+        "left_ear": 18.421864271858816,
+        "right_ear": 18.248917453235272,
+        "neck": 17.516461037970295,
+        "left_hip": 14.893545118011568,
+        "right_hip": 15.531623289394208,
+        "tail_base": 12.750536287137411
+      },
+      "latency_ms": 149.93
+    },
+    {
+      "name": "Cutie-BPS v2 + Weak-KP MARS (N=50, D4)",
+      "n_total": 400,
+      "n_matched": 400,
+      "recall": 1.0,
+      "pck020_all": 0.7178571428571427,
+      "pck020_all_ci": [
+        0.6846428571428572,
+        0.7514285714285713
+      ],
+      "pck010_all": 0.4989285714285714,
+      "pck020_matched": 0.7178571428571427,
+      "pck010_matched": 0.4989285714285714,
+      "p50_norm": 0.09129036760173409,
+      "p50_px": 16.394962484502436,
+      "mae_norm": 0.2138723327686195,
+      "mae_px": 28.235834092281358,
+      "polarity": 0.9275,
+      "chirality": 1.0,
+      "swap_rate": 0.065,
+      "auroc": 0.7504333333333333,
+      "pck020_at_80": 0.825,
+      "p50_at_80": 0.07872051421349041,
+      "per_regime": {
+        "standard_separated": {
+          "pck020_all": 0.8542857142857143,
+          "pck020_matched": 0.8542857142857143,
+          "recall": 1.0
+        },
+        "close_social": {
+          "pck020_all": 0.71,
+          "pck020_matched": 0.71,
+          "recall": 1.0
+        },
+        "head_implant": {
+          "pck020_all": 0.7828571428571426,
+          "pck020_matched": 0.7828571428571426,
+          "recall": 1.0
+        },
+        "curled_compact": {
+          "pck020_all": 0.5242857142857142,
+          "pck020_matched": 0.5242857142857142,
+          "recall": 1.0
+        }
+      },
+      "per_strain": {
+        "black_c57": {
+          "pck020_all": 0.8257142857142857,
+          "pck020_matched": 0.8257142857142857,
+          "polarity": 0.96,
+          "swap": 0.035
+        },
+        "white_balbc": {
+          "pck020_all": 0.61,
+          "pck020_matched": 0.61,
+          "polarity": 0.895,
+          "swap": 0.095
+        }
+      },
+      "per_kp_p50_px": {
+        "nose": 8.391313381323144,
+        "left_ear": 24.656558958587397,
+        "right_ear": 22.812688041470246,
+        "neck": 16.97822369864252,
+        "left_hip": 18.055255061154703,
+        "right_hip": 17.32059486122823,
+        "tail_base": 19.087439583621837
+      },
+      "latency_ms": 118.94
+    },
+    {
+      "name": "Cutie-BPS v2 + Weak-KP MARS (N=200, D4)",
+      "n_total": 400,
+      "n_matched": 400,
+      "recall": 1.0,
+      "pck020_all": 0.7721428571428572,
+      "pck020_all_ci": [
+        0.7407142857142857,
+        0.8042946428571428
+      ],
+      "pck010_all": 0.55,
+      "pck020_matched": 0.7721428571428572,
+      "pck010_matched": 0.55,
+      "p50_norm": 0.08403617460604404,
+      "p50_px": 14.813276266414881,
+      "mae_norm": 0.19387511881825006,
+      "mae_px": 24.446355489820213,
+      "polarity": 0.94,
+      "chirality": 1.0,
+      "swap_rate": 0.075,
+      "auroc": 0.7428333333333333,
+      "pck020_at_80": 0.8848214285714286,
+      "p50_at_80": 0.07060763953791788,
+      "per_regime": {
+        "standard_separated": {
+          "pck020_all": 0.9128571428571428,
+          "pck020_matched": 0.9128571428571428,
+          "recall": 1.0
+        },
+        "close_social": {
+          "pck020_all": 0.79,
+          "pck020_matched": 0.79,
+          "recall": 1.0
+        },
+        "head_implant": {
+          "pck020_all": 0.8142857142857143,
+          "pck020_matched": 0.8142857142857143,
+          "recall": 1.0
+        },
+        "curled_compact": {
+          "pck020_all": 0.5714285714285714,
+          "pck020_matched": 0.5714285714285714,
+          "recall": 1.0
+        }
+      },
+      "per_strain": {
+        "black_c57": {
+          "pck020_all": 0.8771428571428571,
+          "pck020_matched": 0.8771428571428571,
+          "polarity": 0.985,
+          "swap": 0.02
+        },
+        "white_balbc": {
+          "pck020_all": 0.6671428571428573,
+          "pck020_matched": 0.6671428571428573,
+          "polarity": 0.895,
+          "swap": 0.13
+        }
+      },
+      "per_kp_p50_px": {
+        "nose": 7.785733074920607,
+        "left_ear": 19.30164650856249,
+        "right_ear": 17.652987177986226,
+        "neck": 16.05996033553754,
+        "left_hip": 15.184622897082399,
+        "right_hip": 16.437569561494918,
+        "tail_base": 14.396125883250228
+      },
+      "latency_ms": 118.0
+    },
+    {
+      "name": "Cutie-BPS v2 + Weak-KP MARS (N=600, D4)",
+      "n_total": 400,
+      "n_matched": 400,
+      "recall": 1.0,
+      "pck020_all": 0.7839285714285714,
+      "pck020_all_ci": [
+        0.7524910714285714,
+        0.8139285714285713
+      ],
+      "pck010_all": 0.5635714285714285,
+      "pck020_matched": 0.7839285714285714,
+      "pck010_matched": 0.5635714285714285,
+      "p50_norm": 0.08125356990707892,
+      "p50_px": 14.546615722347347,
+      "mae_norm": 0.18357588966637373,
+      "mae_px": 23.3133622350796,
+      "polarity": 0.9475,
+      "chirality": 1.0,
+      "swap_rate": 0.07,
+      "auroc": 0.7400333333333333,
+      "pck020_at_80": 0.8875,
+      "p50_at_80": 0.0686755743955497,
+      "per_regime": {
+        "standard_separated": {
+          "pck020_all": 0.9028571428571428,
+          "pck020_matched": 0.9028571428571428,
+          "recall": 1.0
+        },
+        "close_social": {
+          "pck020_all": 0.8100000000000002,
+          "pck020_matched": 0.8100000000000002,
+          "recall": 1.0
+        },
+        "head_implant": {
+          "pck020_all": 0.82,
+          "pck020_matched": 0.82,
+          "recall": 1.0
+        },
+        "curled_compact": {
+          "pck020_all": 0.6028571428571429,
+          "pck020_matched": 0.6028571428571429,
+          "recall": 1.0
+        }
+      },
+      "per_strain": {
+        "black_c57": {
+          "pck020_all": 0.8842857142857143,
+          "pck020_matched": 0.8842857142857143,
+          "polarity": 0.985,
+          "swap": 0.015
+        },
+        "white_balbc": {
+          "pck020_all": 0.6835714285714286,
+          "pck020_matched": 0.6835714285714286,
+          "polarity": 0.91,
+          "swap": 0.125
+        }
+      },
+      "per_kp_p50_px": {
+        "nose": 7.380688351894403,
+        "left_ear": 18.07160090083481,
+        "right_ear": 16.37220283064486,
+        "neck": 16.120348849086675,
+        "left_hip": 15.066588374293588,
+        "right_hip": 16.586236207417635,
+        "tail_base": 13.98214681953094
+      },
+      "latency_ms": 118.33
+    }
+  ],
+  "paired_significance_vs_zero_label_distill": [
+    {
+      "comparator": "Weak-KP->Part->Pose Oracle",
+      "delta_pck020": -0.1482142857142857,
+      "delta_ci": [
+        -0.17107142857142854,
+        -0.12427678571428576
+      ],
+      "p_wilcoxon_raw": 1.9220688567211442e-28,
+      "p_mcnemar_pol": 3.725290298461914e-09,
+      "pol_wins_losses": [
+        0,
+        29
+      ],
+      "p_wilcoxon_holm": 2.8831032850817163e-27
+    },
+    {
+      "comparator": "YOLO11n-pose Sim v3 (0-shot)",
+      "delta_pck020": 0.23857142857142855,
+      "delta_ci": [
+        0.2007142857142857,
+        0.2778660714285714
+      ],
+      "p_wilcoxon_raw": 6.771452505753373e-26,
+      "p_mcnemar_pol": 2.8319615385298505e-26,
+      "pol_wins_losses": [
+        108,
+        5
+      ],
+      "p_wilcoxon_holm": 8.125743006904047e-25
+    },
+    {
+      "comparator": "Points2Points-Distill (Ctrl)",
+      "delta_pck020": 0.2192857142857143,
+      "delta_ci": [
+        0.1857142857142857,
+        0.25430357142857135
+      ],
+      "p_wilcoxon_raw": 5.8606898000667735e-27,
+      "p_mcnemar_pol": 5.90963701961033e-19,
+      "pol_wins_losses": [
+        91,
+        8
+      ],
+      "p_wilcoxon_holm": 7.618896740086805e-26
+    },
+    {
+      "comparator": "Parts2Points-Distill (Gated)",
+      "delta_pck020": 0.10892857142857143,
+      "delta_ci": [
+        0.07714285714285715,
+        0.13999999999999999
+      ],
+      "p_wilcoxon_raw": 3.3911451465920845e-10,
+      "p_mcnemar_pol": 1.7951476752580547e-10,
+      "pol_wins_losses": [
+        58,
+        8
+      ],
+      "p_wilcoxon_holm": 2.373801602614459e-09
+    },
+    {
+      "comparator": "YOLO11n-pose Sim v3 + AL-20*",
+      "delta_pck020": 0.0907142857142857,
+      "delta_ci": [
+        0.05785714285714286,
+        0.12178571428571427
+      ],
+      "p_wilcoxon_raw": 5.371901571139653e-08,
+      "p_mcnemar_pol": 7.513043097095994e-07,
+      "pol_wins_losses": [
+        47,
+        10
+      ],
+      "p_wilcoxon_holm": 2.6859507855698266e-07
+    },
+    {
+      "comparator": "YOLO11n-seg Body-Parts->Pose",
+      "delta_pck020": 0.24607142857142858,
+      "delta_ci": [
+        0.2092857142857143,
+        0.28285714285714286
+      ],
+      "p_wilcoxon_raw": 2.482512236228305e-28,
+      "p_mcnemar_pol": 1.0825801034098942e-22,
+      "pol_wins_losses": [
+        108,
+        9
+      ],
+      "p_wilcoxon_holm": 3.4755171307196266e-27
+    },
+    {
+      "comparator": "Cutie-Pose v1 (582KB, Sim v3)",
+      "delta_pck020": 0.21678571428571428,
+      "delta_ci": [
+        0.1842767857142857,
+        0.24964285714285717
+      ],
+      "p_wilcoxon_raw": 5.76424815307359e-33,
+      "p_mcnemar_pol": 1.567340030469408e-12,
+      "pol_wins_losses": [
+        76,
+        12
+      ],
+      "p_wilcoxon_holm": 9.222797044917744e-32
+    },
+    {
+      "comparator": "Cutie-BodyPartSeg v1 (580KB, Sim v3)",
+      "delta_pck020": 0.11035714285714285,
+      "delta_ci": [
+        0.08642857142857142,
+        0.13428571428571429
+      ],
+      "p_wilcoxon_raw": 1.1065026434396053e-19,
+      "p_mcnemar_pol": 0.18774155899882317,
+      "pol_wins_losses": [
+        23,
+        14
+      ],
+      "p_wilcoxon_holm": 1.217152907783566e-18
+    },
+    {
+      "comparator": "Cutie-BodyPartSeg v1 (+FG Clamp)",
+      "delta_pck020": 0.09428571428571429,
+      "delta_ci": [
+        0.07213392857142856,
+        0.11715178571428568
+      ],
+      "p_wilcoxon_raw": 2.45386595889345e-16,
+      "p_mcnemar_pol": 0.03355243967962451,
+      "pol_wins_losses": [
+        26,
+        12
+      ],
+      "p_wilcoxon_holm": 2.4538659588934503e-15
+    },
+    {
+      "comparator": "Cutie-BodyPartSeg v2 (Sim v3, 1x)",
+      "delta_pck020": 0.06714285714285714,
+      "delta_ci": [
+        0.04892857142857143,
+        0.085
+      ],
+      "p_wilcoxon_raw": 7.023876800643296e-14,
+      "p_mcnemar_pol": 0.18924713134765625,
+      "pol_wins_losses": [
+        14,
+        7
+      ],
+      "p_wilcoxon_holm": 5.619101440514637e-13
+    },
+    {
+      "comparator": "Cutie-BodyPartSeg v2 (Sim v3 + D4-TTA)",
+      "delta_pck020": 0.07285714285714286,
+      "delta_ci": [
+        0.05428571428571429,
+        0.09072321428571425
+      ],
+      "p_wilcoxon_raw": 1.412161933273381e-15,
+      "p_mcnemar_pol": 0.15158963203430176,
+      "pol_wins_losses": [
+        16,
+        8
+      ],
+      "p_wilcoxon_holm": 1.2709457399460429e-14
+    },
+    {
+      "comparator": "Cutie-BPS v2 + 0-Label MARS Distill (1x)",
+      "delta_pck020": 0.001428571428571429,
+      "delta_ci": [
+        -0.003214285714285714,
+        0.006428571428571429
+      ],
+      "p_wilcoxon_raw": 0.2143811119361897,
+      "p_mcnemar_pol": 1.0,
+      "pol_wins_losses": [
+        0,
+        0
+      ],
+      "p_wilcoxon_holm": 0.6431433358085691
+    },
+    {
+      "comparator": "Hybrid Cutie-BPS v2 + MorphNet (0-Label)",
+      "delta_pck020": -1.1102230246251566e-18,
+      "delta_ci": [
+        -0.015357142857142856,
+        0.015714285714285712
+      ],
+      "p_wilcoxon_raw": 0.5360359746625832,
+      "p_mcnemar_pol": 0.210113525390625,
+      "pol_wins_losses": [
+        5,
+        11
+      ],
+      "p_wilcoxon_holm": 1.0
+    },
+    {
+      "comparator": "Cutie-BPS v2 + Weak-KP MARS (N=50, D4)",
+      "delta_pck020": 0.04642857142857143,
+      "delta_ci": [
+        0.02821428571428572,
+        0.06392857142857142
+      ],
+      "p_wilcoxon_raw": 1.759424934309954e-08,
+      "p_mcnemar_pol": 1.0,
+      "pol_wins_losses": [
+        13,
+        13
+      ],
+      "p_wilcoxon_holm": 1.0556549605859724e-07
+    },
+    {
+      "comparator": "Cutie-BPS v2 + Weak-KP MARS (N=200, D4)",
+      "delta_pck020": -0.007857142857142856,
+      "delta_ci": [
+        -0.023928571428571424,
+        0.007866071428571384
+      ],
+      "p_wilcoxon_raw": 0.8146925308774496,
+      "p_mcnemar_pol": 0.332305908203125,
+      "pol_wins_losses": [
+        6,
+        11
+      ],
+      "p_wilcoxon_holm": 1.0
+    },
+    {
+      "comparator": "Cutie-BPS v2 + Weak-KP MARS (N=600, D4)",
+      "delta_pck020": -0.019642857142857142,
+      "delta_ci": [
+        -0.03571428571428571,
+        -0.0035714285714285704
+      ],
+      "p_wilcoxon_raw": 0.02633256195886941,
+      "p_mcnemar_pol": 0.09625244140625,
+      "pol_wins_losses": [
+        5,
+        13
+      ],
+      "p_wilcoxon_holm": 0.10533024783547763
+    }
+  ],
+  "paired_significance_vs_weak_kp_n600": [
+    {
+      "comparator": "Weak-KP->Part->Pose Oracle",
+      "delta_pck020": -0.12857142857142856,
+      "delta_ci": [
+        -0.15,
+        -0.10749107142857148
+      ],
+      "p_wilcoxon_raw": 1.0706369820916592e-26,
+      "p_mcnemar_pol": 9.5367431640625e-07,
+      "pol_wins_losses": [
+        0,
+        21
+      ],
+      "p_wilcoxon_holm": 1.284764378509991e-25
+    },
+    {
+      "comparator": "YOLO11n-pose Sim v3 (0-shot)",
+      "delta_pck020": 0.2582142857142857,
+      "delta_ci": [
+        0.22035714285714283,
+        0.29714285714285715
+      ],
+      "p_wilcoxon_raw": 2.626854530030621e-29,
+      "p_mcnemar_pol": 1.561683673969122e-28,
+      "pol_wins_losses": [
+        116,
+        5
+      ],
+      "p_wilcoxon_holm": 3.414910889039807e-28
+    },
+    {
+      "comparator": "Points2Points-Distill (Ctrl)",
+      "delta_pck020": 0.23892857142857138,
+      "delta_ci": [
+        0.2053482142857143,
+        0.2735803571428571
+      ],
+      "p_wilcoxon_raw": 3.8528944084908257e-32,
+      "p_mcnemar_pol": 1.2388827013668045e-23,
+      "pol_wins_losses": [
+        95,
+        4
+      ],
+      "p_wilcoxon_holm": 5.7793416127362385e-31
+    },
+    {
+      "comparator": "Parts2Points-Distill (Gated)",
+      "delta_pck020": 0.1285714285714286,
+      "delta_ci": [
+        0.09642857142857142,
+        0.16035714285714284
+      ],
+      "p_wilcoxon_raw": 7.685325943733345e-14,
+      "p_mcnemar_pol": 6.9644370929921e-13,
+      "pol_wins_losses": [
+        65,
+        7
+      ],
+      "p_wilcoxon_holm": 5.379728160613341e-13
+    },
+    {
+      "comparator": "YOLO11n-pose Sim v3 + AL-20*",
+      "delta_pck020": 0.11035714285714285,
+      "delta_ci": [
+        0.07820535714285713,
+        0.1410892857142856
+      ],
+      "p_wilcoxon_raw": 3.2605808831503356e-11,
+      "p_mcnemar_pol": 6.108279451688681e-09,
+      "pol_wins_losses": [
+        54,
+        9
+      ],
+      "p_wilcoxon_holm": 1.630290441575168e-10
+    },
+    {
+      "comparator": "YOLO11n-seg Body-Parts->Pose",
+      "delta_pck020": 0.2657142857142857,
+      "delta_ci": [
+        0.22785714285714284,
+        0.3025
+      ],
+      "p_wilcoxon_raw": 1.475409937501873e-31,
+      "p_mcnemar_pol": 1.101682234382426e-26,
+      "pol_wins_losses": [
+        113,
+        6
+      ],
+      "p_wilcoxon_holm": 2.0655739125026223e-30
+    },
+    {
+      "comparator": "Cutie-Pose v1 (582KB, Sim v3)",
+      "delta_pck020": 0.23642857142857146,
+      "delta_ci": [
+        0.2042857142857143,
+        0.2682142857142857
+      ],
+      "p_wilcoxon_raw": 9.453860545456303e-34,
+      "p_mcnemar_pol": 1.2793974524745824e-15,
+      "pol_wins_losses": [
+        81,
+        9
+      ],
+      "p_wilcoxon_holm": 1.5126176872730085e-32
+    },
+    {
+      "comparator": "Cutie-BodyPartSeg v1 (580KB, Sim v3)",
+      "delta_pck020": 0.13,
+      "delta_ci": [
+        0.10464285714285713,
+        0.15535714285714286
+      ],
+      "p_wilcoxon_raw": 8.3352570358337e-21,
+      "p_mcnemar_pol": 0.007632078602910042,
+      "pol_wins_losses": [
+        27,
+        10
+      ],
+      "p_wilcoxon_holm": 9.16878273941707e-20
+    },
+    {
+      "comparator": "Cutie-BodyPartSeg v1 (+FG Clamp)",
+      "delta_pck020": 0.11392857142857142,
+      "delta_ci": [
+        0.09,
+        0.13786607142857138
+      ],
+      "p_wilcoxon_raw": 1.8776557403231052e-19,
+      "p_mcnemar_pol": 0.0004719867429230362,
+      "pol_wins_losses": [
+        30,
+        8
+      ],
+      "p_wilcoxon_holm": 1.877655740323105e-18
+    },
+    {
+      "comparator": "Cutie-BodyPartSeg v2 (Sim v3, 1x)",
+      "delta_pck020": 0.08678571428571429,
+      "delta_ci": [
+        0.06642857142857142,
+        0.10714285714285714
+      ],
+      "p_wilcoxon_raw": 4.831393333184701e-15,
+      "p_mcnemar_pol": 0.010673840530216694,
+      "pol_wins_losses": [
+        23,
+        8
+      ],
+      "p_wilcoxon_holm": 3.865114666547761e-14
+    },
+    {
+      "comparator": "Cutie-BodyPartSeg v2 (Sim v3 + D4-TTA)",
+      "delta_pck020": 0.0925,
+      "delta_ci": [
+        0.07214285714285715,
+        0.11428571428571427
+      ],
+      "p_wilcoxon_raw": 3.8776686691097024e-16,
+      "p_mcnemar_pol": 0.00904118549078703,
+      "pol_wins_losses": [
+        25,
+        9
+      ],
+      "p_wilcoxon_holm": 3.4899018021987323e-15
+    },
+    {
+      "comparator": "Cutie-BPS v2 + 0-Label MARS Distill (1x)",
+      "delta_pck020": 0.02107142857142857,
+      "delta_ci": [
+        0.004999999999999999,
+        0.037142857142857144
+      ],
+      "p_wilcoxon_raw": 0.006900967446711159,
+      "p_mcnemar_pol": 0.09625244140625,
+      "pol_wins_losses": [
+        13,
+        5
+      ],
+      "p_wilcoxon_holm": 0.027603869786844638
+    },
+    {
+      "comparator": "Cutie-BPS v2 + 0-Label MARS Distill (D4)",
+      "delta_pck020": 0.019642857142857142,
+      "delta_ci": [
+        0.0035714285714285704,
+        0.03571428571428571
+      ],
+      "p_wilcoxon_raw": 0.02633256195886941,
+      "p_mcnemar_pol": 0.09625244140625,
+      "pol_wins_losses": [
+        13,
+        5
+      ],
+      "p_wilcoxon_holm": 0.07899768587660823
+    },
+    {
+      "comparator": "Hybrid Cutie-BPS v2 + MorphNet (0-Label)",
+      "delta_pck020": 0.019642857142857142,
+      "delta_ci": [
+        -0.000723214285714287,
+        0.039999999999999994
+      ],
+      "p_wilcoxon_raw": 0.05257312142571606,
+      "p_mcnemar_pol": 0.8238029479980469,
+      "pol_wins_losses": [
+        11,
+        9
+      ],
+      "p_wilcoxon_holm": 0.07899768587660823
+    },
+    {
+      "comparator": "Cutie-BPS v2 + Weak-KP MARS (N=50, D4)",
+      "delta_pck020": 0.06607142857142857,
+      "delta_ci": [
+        0.04821428571428571,
+        0.08464285714285713
+      ],
+      "p_wilcoxon_raw": 6.87833373464318e-12,
+      "p_mcnemar_pol": 0.13380050659179688,
+      "pol_wins_losses": [
+        15,
+        7
+      ],
+      "p_wilcoxon_holm": 4.127000240785908e-11
+    },
+    {
+      "comparator": "Cutie-BPS v2 + Weak-KP MARS (N=200, D4)",
+      "delta_pck020": 0.011785714285714287,
+      "delta_ci": [
+        -0.0007142857142857129,
+        0.024642857142857143
+      ],
+      "p_wilcoxon_raw": 0.036444662515611195,
+      "p_mcnemar_pol": 0.548828125,
+      "pol_wins_losses": [
+        7,
+        4
+      ],
+      "p_wilcoxon_holm": 0.07899768587660823
+    }
+  ],
+  "threejs_9scen_dense_eval": {
+    "Cutie-BodyPartSeg v1 (Sim v3)": {
+      "n": 200,
+      "sem5_miou": 0.35455873223969425,
+      "sem5_ci": [
+        0.3322637025205899,
+        0.37754658061514373
+      ],
+      "coarse3_miou": 0.4778631992333704,
+      "auroc": 0.27853333333333335,
+      "per_part": {
+        "head": 0.2809540964468758,
+        "snout": 0.22643598241358706,
+        "ear": 0.14754305409029173,
+        "torso": 0.8509694827979513,
+        "tail": 0.26860442497093723
+      },
+      "per_scenario": {
+        "arena_explore": 0.33154266444992664,
+        "calms_resident_intruder": 0.6663284472216248,
+        "ir_night_explore": 0.3770584561646591,
+        "ventral_glass_gait": 0.34507945191436046,
+        "curled_grooming": 0.25672337161759845,
+        "rearing_oblique": 0.16078828409049511,
+        "wire_bar_occluded": 0.2686859938538865,
+        "same_strain_c57_huddle": 0.3568539277697659,
+        "social_huddle": 0.32120486681142174
+      },
+      "indomain_sem5": 0.5118119320962257,
+      "ood_macro_sem5": 0.29805633603174103
+    },
+    "Cutie-BodyPartSeg v2 (Sim v3 + D4-TTA)": {
+      "n": 200,
+      "sem5_miou": 0.4669090166075277,
+      "sem5_ci": [
+        0.45044412411524787,
+        0.48401638956522086
+      ],
+      "coarse3_miou": 0.5514947913686763,
+      "auroc": 0.6556,
+      "per_part": {
+        "head": 0.48806699437682594,
+        "snout": 0.4503471265697928,
+        "ear": 0.3424454582415255,
+        "torso": 0.9017298543045484,
+        "tail": 0.14410332321510663
+      },
+      "per_scenario": {
+        "arena_explore": 0.48593500586063704,
+        "calms_resident_intruder": 0.6468558483103741,
+        "ir_night_explore": 0.4560191391625656,
+        "ventral_glass_gait": 0.4114270907030793,
+        "curled_grooming": 0.4798959728978322,
+        "rearing_oblique": 0.2844561402792979,
+        "wire_bar_occluded": 0.4040577805377361,
+        "same_strain_c57_huddle": 0.4819885673045282,
+        "social_huddle": 0.47323234323067886
+      },
+      "indomain_sem5": 0.5725846902566493,
+      "ood_macro_sem5": 0.42729671915938827
+    },
+    "Cutie-BPS v2 + 0-Label MARS Distill (D4)": {
+      "n": 200,
+      "sem5_miou": 0.4881046284986577,
+      "sem5_ci": [
+        0.4744407717065851,
+        0.5020525697202369
+      ],
+      "coarse3_miou": 0.6014137724713724,
+      "auroc": 0.7386666666666667,
+      "per_part": {
+        "head": 0.7049357877305227,
+        "snout": 0.4001444210268812,
+        "ear": 0.3057895363449256,
+        "torso": 0.9214753707465627,
+        "tail": 0.09061840128235336
+      },
+      "per_scenario": {
+        "arena_explore": 0.5150300832956124,
+        "calms_resident_intruder": 0.6263916224117368,
+        "ir_night_explore": 0.501564251071869,
+        "ventral_glass_gait": 0.41037634094907655,
+        "curled_grooming": 0.42816111199485823,
+        "rearing_oblique": 0.32815199505776727,
+        "wire_bar_occluded": 0.4932057097887278,
+        "same_strain_c57_huddle": 0.5250083059038407,
+        "social_huddle": 0.49971014206376513
+      },
+      "indomain_sem5": 0.5749939889735255,
+      "ood_macro_sem5": 0.45516826526141496
+    },
+    "Cutie-BPS v2 + Weak-KP MARS (N=200)": {
+      "n": 200,
+      "sem5_miou": 0.42928789843078746,
+      "sem5_ci": [
+        0.4170334684070718,
+        0.44165749708929075
+      ],
+      "coarse3_miou": 0.6066202391157147,
+      "auroc": 0.6552,
+      "per_part": {
+        "head": 0.586166162238556,
+        "snout": 0.32052400190679764,
+        "ear": 0.21401242662937417,
+        "torso": 0.938281795841336,
+        "tail": 0.07352491803626862
+      },
+      "per_scenario": {
+        "arena_explore": 0.42766342469490537,
+        "calms_resident_intruder": 0.5872666864423218,
+        "ir_night_explore": 0.42516673142137174,
+        "ventral_glass_gait": 0.40915028342202114,
+        "curled_grooming": 0.4019277900774335,
+        "rearing_oblique": 0.3205057560518684,
+        "wire_bar_occluded": 0.4417786753272132,
+        "same_strain_c57_huddle": 0.3864887778884356,
+        "social_huddle": 0.408922499618853
+      },
+      "indomain_sem5": 0.5136036425588989,
+      "ood_macro_sem5": 0.39913435911531386
+    },
+    "Cutie-BPS v2 + Weak-KP MARS (N=600)": {
+      "n": 200,
+      "sem5_miou": 0.43821583804412306,
+      "sem5_ci": [
+        0.4253893704312248,
+        0.4509086794678814
+      ],
+      "coarse3_miou": 0.6156902687478517,
+      "auroc": 0.7264,
+      "per_part": {
+        "head": 0.5699212558779732,
+        "snout": 0.36996600882552033,
+        "ear": 0.21885523802922804,
+        "torso": 0.9388000095049349,
+        "tail": 0.0723890320834501
+      },
+      "per_scenario": {
+        "arena_explore": 0.4453279146761024,
+        "calms_resident_intruder": 0.5938205912138788,
+        "ir_night_explore": 0.44455671105545747,
+        "ventral_glass_gait": 0.38821133991963297,
+        "curled_grooming": 0.4184355487561576,
+        "rearing_oblique": 0.34208179402928185,
+        "wire_bar_occluded": 0.45331475427422274,
+        "same_strain_c57_huddle": 0.4037135823877077,
+        "social_huddle": 0.40435880336286967
+      },
+      "indomain_sem5": 0.5252855097349051,
+      "ood_macro_sem5": 0.40781036196933285
+    }
+  },
+  "sim_v3_val_dense_eval": {
+    "Cutie-BodyPartSeg v1 (Sim v3)": {
+      "n": 96,
+      "sem5_miou": 0.6831813035902422,
+      "sem5_ci": [
+        0.6666238336409342,
+        0.6999721624066797
+      ],
+      "coarse3_miou": 0.7090179106997532,
+      "auroc": 0.7407407407407407,
+      "per_part": {
+        "head": 0.7700427457852964,
+        "snout": 0.786799610925747,
+        "ear": 0.5466364237969149,
+        "torso": 0.9646720633266677,
+        "tail": 0.3477556741165852
+      }
+    },
+    "Cutie-BodyPartSeg v2 (Sim v3 + D4-TTA)": {
+      "n": 96,
+      "sem5_miou": 0.7285435573661528,
+      "sem5_ci": [
+        0.7153430687601038,
+        0.7412459965808554
+      ],
+      "coarse3_miou": 0.7069660568060794,
+      "auroc": 0.7233796296296297,
+      "per_part": {
+        "head": 0.8156849261857264,
+        "snout": 0.883955629746071,
+        "ear": 0.711452766925959,
+        "torso": 0.9732983628013395,
+        "tail": 0.25832610117166815
+      }
+    },
+    "Cutie-BPS v2 + 0-Label MARS Distill (D4)": {
+      "n": 96,
+      "sem5_miou": 0.6954964439561356,
+      "sem5_ci": [
+        0.6803207341026957,
+        0.7103382297273613
+      ],
+      "coarse3_miou": 0.6787279773233875,
+      "auroc": 0.8310185185185185,
+      "per_part": {
+        "head": 0.7668777751564049,
+        "snout": 0.8441388248649694,
+        "ear": 0.6775395251730726,
+        "torso": 0.9629266228207847,
+        "tail": 0.2259994717654462
+      }
+    },
+    "Cutie-BPS v2 + Weak-KP MARS (N=200)": {
+      "n": 96,
+      "sem5_miou": 0.6729643731512925,
+      "sem5_ci": [
+        0.6594988098443901,
+        0.6870313854435288
+      ],
+      "coarse3_miou": 0.666743566296487,
+      "auroc": 0.7841435185185185,
+      "per_part": {
+        "head": 0.7503620325614476,
+        "snout": 0.8330802465920017,
+        "ear": 0.6243139720087326,
+        "torso": 0.9611064630364105,
+        "tail": 0.19595915155787055
+      }
+    },
+    "Cutie-BPS v2 + Weak-KP MARS (N=600)": {
+      "n": 96,
+      "sem5_miou": 0.6867065597442572,
+      "sem5_ci": [
+        0.671826324504138,
+        0.7012359039075796
+      ],
+      "coarse3_miou": 0.6804190455794586,
+      "auroc": 0.8252314814814815,
+      "per_part": {
+        "head": 0.7616282994558677,
+        "snout": 0.8367105630169194,
+        "ear": 0.6425009879826445,
+        "torso": 0.9614786339425434,
+        "tail": 0.23121431432331133
+      }
+    }
+  },
+  "backbone_efficiency_mars_80": {
+    "Upstream Cutie Base Mega (133.9MB, 35.0M)": {
+      "weights_mb": 133.94,
+      "num_frames": 40,
+      "num_instances": 80,
+      "backbone_fps": 1.2,
+      "backbone_ms_per_frame": 832.5,
+      "zero_label_pck020": 0.7732,
+      "zero_label_p50_norm": 0.066,
+      "weak_kp_pck020": 0.7429,
+      "weak_kp_p50_norm": 0.0768
+    },
+    "Compressed Cutie-SAM3 (30.3MB, 15.8M)": {
+      "weights_mb": 30.26,
+      "num_frames": 40,
+      "num_instances": 80,
+      "backbone_fps": 1.47,
+      "backbone_ms_per_frame": 682.3,
+      "zero_label_pck020": 0.7589,
+      "zero_label_p50_norm": 0.0692,
+      "weak_kp_pck020": 0.8036,
+      "weak_kp_p50_norm": 0.0776
+    }
+  },
+  "training_logs": {
+    "v2_sim_only": {
+      "regime": "sim_v3_only_zero_real",
+      "train_n": 480,
+      "val_n": 96,
+      "epochs": 20,
+      "best_val_fg_dice": 0.7841382026672363,
+      "train_sec": 558.88,
+      "params": 283974,
+      "ckpt_kb": 580.7
+    },
+    "v2_zero_label_mars_distill": {
+      "regime": "zero_label_mars_consensus_distill",
+      "n_unlabeled_mars": 429,
+      "n_sim_replay": 280,
+      "train_n": 709,
+      "val_n": 96,
+      "epochs": 12,
+      "best_val_fg_dice": 0.7630171775817871,
+      "train_sec": 516.67,
+      "params": 283974,
+      "ckpt_kb": 580.8,
+      "n_candidates": 669
+    },
+    "v2_weak_kp_n50": {
+      "regime": "weak_kp_mars_n50",
+      "n_weak_mars": 50,
+      "train_n": 310,
+      "val_n": 96,
+      "epochs": 12,
+      "best_val_fg_dice": 0.7322680354118347,
+      "train_sec": 227.49,
+      "params": 283974,
+      "ckpt_kb": 580.7
+    },
+    "v2_weak_kp_n200": {
+      "regime": "weak_kp_mars_n200",
+      "n_weak_mars": 200,
+      "train_n": 600,
+      "val_n": 96,
+      "epochs": 12,
+      "best_val_fg_dice": 0.7310875654220581,
+      "train_sec": 411.55,
+      "params": 283974,
+      "ckpt_kb": 580.7
+    },
+    "v2_weak_kp_n600": {
+      "regime": "weak_kp_mars_n600",
+      "n_weak_mars": 600,
+      "train_n": 860,
+      "val_n": 96,
+      "epochs": 12,
+      "best_val_fg_dice": 0.7424875497817993,
+      "train_sec": 585.5,
+      "params": 283974,
+      "ckpt_kb": 580.7
+    }
+  }
+}
