@@ -39,6 +39,11 @@ class FastPosePlugin(ModelPluginBase):
                 "--variant",
                 "--backbone",
                 "--pretrained",
+                "--init-weights",
+                "--init-mode",
+                "--memory-replay",
+                "--replay-threshold",
+                "--balanced-groups",
                 "--mode",
                 "--input-size",
             ),
@@ -87,6 +92,7 @@ class FastPosePlugin(ModelPluginBase):
                 "--score-threshold",
                 "--center-threshold",
                 "--flip-tta",
+                "--spatial-pyramid",
                 "--temporal-smooth",
                 "--max-frames",
             ),
@@ -134,14 +140,51 @@ class FastPosePlugin(ModelPluginBase):
         )
         parser.add_argument(
             "--backbone",
-            choices=("repres", "resnet18", "shufflenet_v2", "mobilenet_v3_small"),
+            choices=(
+                "repres",
+                "resnet18",
+                "shufflenet_v2",
+                "mobilenet_v3_small",
+                "hrnet_w18_small_v2",
+                "hrnet_w32",
+            ),
             default="repres",
-            help="Encoder backbone: 'repres', 'resnet18', 'shufflenet_v2' (CPU-fast), or 'mobilenet_v3_small' (default: repres).",
+            help=(
+                "Encoder backbone: 'repres', 'resnet18', 'shufflenet_v2' (CPU-fast), "
+                "'mobilenet_v3_small', 'hrnet_w18_small_v2', or 'hrnet_w32' (default: repres)."
+            ),
         )
         parser.add_argument(
             "--pretrained",
             action="store_true",
             help="Initialize supported backbones (e.g. resnet18) from ImageNet weights.",
+        )
+        parser.add_argument(
+            "--init-weights",
+            default=None,
+            help="Optional pretrained FastPose (.pt) checkpoint for task-aware fine-tuning or transfer learning.",
+        )
+        parser.add_argument(
+            "--init-mode",
+            choices=("finetune", "transfer"),
+            default="finetune",
+            help="Weight init mode with --init-weights: 'finetune' (encoder+FPN+head) or 'transfer' (encoder+FPN only).",
+        )
+        parser.add_argument(
+            "--memory-replay",
+            action="store_true",
+            help="Enable SuperAnimal-style frozen zero-shot memory replay on undefined superset keypoints.",
+        )
+        parser.add_argument(
+            "--replay-threshold",
+            type=float,
+            default=0.65,
+            help="Confidence threshold for memory-replay pseudo-labels (default: 0.65).",
+        )
+        parser.add_argument(
+            "--balanced-groups",
+            action="store_true",
+            help="Balance sampling across heterogeneous source_group sub-datasets during panoptic training.",
         )
         parser.add_argument(
             "--mode",
@@ -224,6 +267,12 @@ class FastPosePlugin(ModelPluginBase):
             help="Enable symmetry-safe horizontal-flip Test-Time Augmentation.",
         )
         parser.add_argument(
+            "--spatial-pyramid",
+            type=str,
+            default=None,
+            help="Comma-separated test-time spatial-pyramid scales (e.g. '0.75,1.0,1.25').",
+        )
+        parser.add_argument(
             "--temporal-smooth",
             action="store_true",
             help="Enable Hungarian track linking + One-Euro temporal smoothing on video inference.",
@@ -278,6 +327,11 @@ class FastPosePlugin(ModelPluginBase):
             device=str(args.device or "auto"),
             seed=int(args.seed),
             export_onnx=not bool(args.no_onnx),
+            init_weights=getattr(args, "init_weights", None),
+            init_mode=str(getattr(args, "init_mode", "finetune") or "finetune"),
+            memory_replay=bool(getattr(args, "memory_replay", False)),
+            replay_threshold=float(getattr(args, "replay_threshold", 0.65)),
+            balanced_group_sampling=bool(getattr(args, "balanced_groups", False)),
         )
 
         data_path = Path(str(args.data)).expanduser().resolve()
@@ -353,6 +407,12 @@ class FastPosePlugin(ModelPluginBase):
     def predict(self, args: argparse.Namespace) -> int:
         from annolid.pose.predictor import FastPosePredictor
 
+        raw_pyr = getattr(args, "spatial_pyramid", None)
+        pyr_scales = (
+            tuple(float(x.strip()) for x in str(raw_pyr).split(",") if x.strip())
+            if raw_pyr
+            else None
+        )
         predictor = FastPosePredictor(
             args.weights,
             backend=str(args.backend or "auto"),
@@ -360,6 +420,7 @@ class FastPosePlugin(ModelPluginBase):
             flip_tta=bool(getattr(args, "flip_tta", False)),
             score_threshold=float(args.score_threshold),
             center_threshold=float(args.center_threshold),
+            spatial_pyramid_scales=pyr_scales,
         )
         in_path = Path(args.input).expanduser().resolve()
         out_dir = Path(args.out).expanduser().resolve()

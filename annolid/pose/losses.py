@@ -22,8 +22,15 @@ def penalty_reduced_focal_loss(
     *,
     alpha: float = 2.0,
     beta: float = 4.0,
+    channel_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """CornerNet / CenterNet penalty-reduced focal loss over Gaussian heatmaps in [0, 1]."""
+    """CornerNet / CenterNet penalty-reduced focal loss over Gaussian heatmaps in [0, 1].
+
+    When ``channel_mask`` is provided (shape ``(B, C)`` or broadcastable to ``logits``),
+    channels with mask value ``0`` (undefined keypoints in panoptic multi-dataset
+    training) contribute zero loss and zero gradient while defined-but-absent channels
+    (mask value ``1``) retain full negative supervision.
+    """
     logits_f = logits.float()
     targets_f = targets.float()
     probs = torch.clamp(torch.sigmoid(logits_f), min=1e-6, max=1.0 - 1e-6)
@@ -35,6 +42,16 @@ def penalty_reduced_focal_loss(
     neg_loss = (
         -torch.log(1.0 - probs) * torch.pow(probs, alpha) * neg_weights * neg_mask
     )
+
+    if channel_mask is not None:
+        cm = channel_mask.to(probs.dtype)
+        if cm.ndim == 2:
+            cm = cm.unsqueeze(-1).unsqueeze(-1)
+        elif cm.ndim == 1:
+            cm = cm.view(1, -1, 1, 1)
+        pos_loss = pos_loss * cm
+        neg_loss = neg_loss * cm
+        pos_mask = pos_mask * cm
 
     denom = torch.clamp(pos_mask.sum(), min=1.0)
     return (pos_loss.sum() + neg_loss.sum()) / denom
@@ -148,18 +165,25 @@ class FastPoseLoss(nn.Module):
         outputs: Dict[str, torch.Tensor],
         targets: Dict[str, torch.Tensor],
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        hm_loss = penalty_reduced_focal_loss(outputs["hm_logits"], targets["hm"])
-        simcc_loss = simcc_kl_loss(
-            outputs["simcc_x"],
-            outputs["simcc_y"],
-            targets["simcc_x"],
-            targets["simcc_y"],
-            targets["valid"],
+        def_mask = targets.get("defined_mask")
+        hm_loss = penalty_reduced_focal_loss(
+            outputs["hm_logits"], targets["hm"], channel_mask=def_mask
         )
 
         h_in, w_in = self.input_hw
         scale = float(max(h_in, w_in))
         valid = targets["valid"].to(outputs["coords_dsnt"].dtype)
+        if def_mask is not None:
+            valid = valid * def_mask.to(valid.dtype)
+
+        simcc_loss = simcc_kl_loss(
+            outputs["simcc_x"],
+            outputs["simcc_y"],
+            targets["simcc_x"],
+            targets["simcc_y"],
+            valid,
+        )
+
         denom = torch.clamp(valid.sum(), min=1.0)
 
         coord_dsnt_loss = (
@@ -201,9 +225,16 @@ class FastPoseLoss(nn.Module):
             norm_scale=scale,
         )
 
-        vis_loss = F.binary_cross_entropy_with_logits(
-            outputs["vis_logits"], targets["valid"].to(outputs["vis_logits"].dtype)
+        vis_raw = F.binary_cross_entropy_with_logits(
+            outputs["vis_logits"],
+            valid.to(outputs["vis_logits"].dtype),
+            reduction="none",
         )
+        if def_mask is not None:
+            dm_v = def_mask.to(vis_raw.dtype)
+            vis_loss = (vis_raw * dm_v).sum() / torch.clamp(dm_v.sum(), min=1.0)
+        else:
+            vis_loss = vis_raw.mean()
 
         bw_single = 5.0 if self.bone_weight is None else self.bone_weight
         total = (
@@ -221,13 +252,21 @@ class FastPoseLoss(nn.Module):
         outputs: Dict[str, torch.Tensor],
         targets: Dict[str, torch.Tensor],
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        def_mask = targets.get("kp_defined_mask")
         c_hm_loss = penalty_reduced_focal_loss(
             outputs["center_logits"], targets["center_hm"]
         )
-        k_hm_loss = penalty_reduced_focal_loss(outputs["kp_logits"], targets["kp_hm"])
+        k_hm_loss = penalty_reduced_focal_loss(
+            outputs["kp_logits"], targets["kp_hm"], channel_mask=def_mask
+        )
 
         c_valid = targets["center_kp_valid"].to(outputs["center_offsets"].dtype)
         b, k, hc, wc = c_valid.shape
+        if def_mask is not None:
+            dm4 = def_mask.to(c_valid.dtype).view(b, k, 1, 1)
+            c_valid = c_valid * dm4
+        else:
+            dm4 = None
         pred_coff = outputs["center_offsets"].reshape(b, k, 2, hc, wc)
         gt_coff = targets["center_offsets"].reshape(b, k, 2, hc, wc)
         grid_scale = float(max(hc, wc))
@@ -242,16 +281,25 @@ class FastPoseLoss(nn.Module):
             * c_valid
         ).sum() / c_denom
 
-        b_loss = bone_vector_loss(
-            pred_coff.permute(0, 3, 4, 1, 2),
-            gt_coff.permute(0, 3, 4, 1, 2),
-            c_valid.permute(0, 2, 3, 1),
-            self.skeleton_edges,
-            norm_scale=grid_scale,
-        )
+        active_cells = c_valid.sum(dim=1) > 0.5
+        p_act = pred_coff.permute(0, 3, 4, 1, 2)[active_cells]
+        if p_act.shape[0] > 0:
+            g_act = gt_coff.permute(0, 3, 4, 1, 2)[active_cells]
+            v_act = c_valid.permute(0, 2, 3, 1)[active_cells]
+            b_loss = bone_vector_loss(
+                p_act,
+                g_act,
+                v_act,
+                self.skeleton_edges,
+                norm_scale=grid_scale,
+            )
+        else:
+            b_loss = pred_coff.new_tensor(0.0)
 
         c_mask = targets["center_mask"].to(outputs["center_kp_vis"].dtype)
         c_mask_exp = c_mask.expand(-1, k, -1, -1)
+        if dm4 is not None:
+            c_mask_exp = c_mask_exp * dm4.to(c_mask_exp.dtype)
         vis_bce = F.binary_cross_entropy_with_logits(
             outputs["center_kp_vis"], c_valid, reduction="none"
         )
@@ -261,6 +309,8 @@ class FastPoseLoss(nn.Module):
 
         # High-resolution (stride-2) local keypoint sub-pixel offsets.
         k_mask = targets["kp_off_mask"].to(outputs["kp_offsets"].dtype)
+        if dm4 is not None:
+            k_mask = k_mask * dm4.to(k_mask.dtype)
         _b, _k, hk, wk = k_mask.shape
         pred_koff = outputs["kp_offsets"].reshape(b, k, 2, hk, wk)
         gt_koff = targets["kp_offsets"].reshape(b, k, 2, hk, wk)

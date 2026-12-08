@@ -555,6 +555,10 @@ class FastPosePredictor:
         use_kp_snap: bool = True,
         exclusive_assignment: str = "hungarian",
         pose_nms_oks: float = 0.70,
+        spatial_pyramid_scales: Optional[Sequence[float]] = None,
+        pyramid_conf_threshold: float = 0.20,
+        pyramid_cosine_threshold: float = 0.70,
+        inference_scale: float = 1.0,
     ) -> None:
         self.weights_path = Path(weights_path).expanduser().resolve()
         if not self.weights_path.is_file():
@@ -573,6 +577,14 @@ class FastPosePredictor:
             str(exclusive_assignment or "hungarian").strip().lower()
         )
         self.pose_nms_oks = float(pose_nms_oks)
+        self.spatial_pyramid_scales: Tuple[float, ...] = (
+            tuple(float(s) for s in spatial_pyramid_scales if float(s) > 0.0)
+            if spatial_pyramid_scales
+            else ()
+        )
+        self.pyramid_conf_threshold = float(pyramid_conf_threshold)
+        self.pyramid_cosine_threshold = float(pyramid_cosine_threshold)
+        self.inference_scale = max(0.25, float(inference_scale))
 
         req_backend = str(backend or "auto").strip().lower()
         if req_backend == "auto":
@@ -769,33 +781,18 @@ class FastPosePredictor:
                 for k, v in out_t.items()
             }
 
-    def predict_batch_rgb(
+    def _decode_outputs_to_instances(
         self,
-        images_rgb: Sequence[np.ndarray],
+        outputs: Dict[str, np.ndarray],
+        metas: Sequence[Tuple[float, float, float]],
+        *,
+        input_hw: Tuple[int, int],
     ) -> List[List[PoseInstance]]:
-        """Run batched pose inference on a list of uint8 RGB images."""
-        if not images_rgb:
-            return []
-        empty_kps = np.zeros((0, len(self.keypoint_names), 3), dtype=np.float32)
-        tensors: List[np.ndarray] = []
-        metas: List[Tuple[float, float, float]] = []
-        for img in images_rgb:
-            lb, _k, meta = letterbox_image_and_keypoints(
-                img, empty_kps, self.input_size
-            )
-            tensors.append(normalize_rgb_to_chw(lb))
-            metas.append(meta)
-
-        x_np = np.stack(tensors, axis=0).astype(np.float32, copy=False)
-        outputs = self._forward_numpy_batch(x_np)
-        if self.flip_tta:
-            outputs = self._blend_flip_tta(x_np, outputs)
-
         batch_instances: List[List[PoseInstance]] = []
         if self.mode == "single":
             decoded = _decode_single_np(
                 outputs,
-                input_hw=self.input_size,
+                input_hw=input_hw,
                 score_threshold=self.score_threshold,
                 min_present_keypoints=1,
             )
@@ -835,7 +832,7 @@ class FastPosePredictor:
         else:
             decoded_multi = _decode_multi_np(
                 outputs,
-                input_hw=self.input_size,
+                input_hw=input_hw,
                 center_threshold=self.center_threshold,
                 kp_threshold=self.kp_threshold,
                 snap_radius_px=self.snap_radius_px,
@@ -875,6 +872,434 @@ class FastPosePredictor:
                         )
                 batch_instances.append(out_insts)
         return batch_instances
+
+    def _predict_single_scale_batch_rgb(
+        self,
+        images_rgb: Sequence[np.ndarray],
+        *,
+        scale: float = 1.0,
+    ) -> List[List[PoseInstance]]:
+        """Run batched inference at a single relative scale factor.
+
+        - On PyTorch (100% fully convolutional FastPoseNet), ``scale != 1.0`` directly
+          resizes the network input to ``(round16(scale*H), round16(scale*W))``.
+        - On static-shape ONNX models, ``scale < 1.0`` renders a centered downscaled
+          canvas inside ``input_size`` (zoom-out) and ``scale > 1.0`` evaluates a 2x2
+          overlapping zoomed tile grid projected cleanly back to original coordinates.
+        """
+        s_val = max(0.25, float(scale))
+        empty_kps = np.zeros((0, len(self.keypoint_names), 3), dtype=np.float32)
+
+        if abs(s_val - 1.0) <= 1e-3:
+            target_hw = self.input_size
+            tensors: List[np.ndarray] = []
+            metas: List[Tuple[float, float, float]] = []
+            for img in images_rgb:
+                lb, _k, meta = letterbox_image_and_keypoints(img, empty_kps, target_hw)
+                tensors.append(normalize_rgb_to_chw(lb))
+                metas.append(meta)
+            x_np = np.stack(tensors, axis=0).astype(np.float32, copy=False)
+            outputs = self._forward_numpy_batch(x_np)
+            if self.flip_tta:
+                outputs = self._blend_flip_tta(x_np, outputs)
+            return self._decode_outputs_to_instances(outputs, metas, input_hw=target_hw)
+
+        if self.backend == "torch":
+            sh = max(64, min(1024, int(round(self.input_size[0] * s_val / 16.0)) * 16))
+            sw = max(64, min(1024, int(round(self.input_size[1] * s_val / 16.0)) * 16))
+            target_hw = (sh, sw)
+            tensors = []
+            metas = []
+            for img in images_rgb:
+                lb, _k, meta = letterbox_image_and_keypoints(img, empty_kps, target_hw)
+                tensors.append(normalize_rgb_to_chw(lb))
+                metas.append(meta)
+            x_np = np.stack(tensors, axis=0).astype(np.float32, copy=False)
+            outputs = self._forward_numpy_batch(x_np)
+            if self.flip_tta:
+                outputs = self._blend_flip_tta(x_np, outputs)
+            return self._decode_outputs_to_instances(outputs, metas, input_hw=target_hw)
+
+        # Static-shape ONNX path:
+        th, tw = self.input_size
+        if s_val < 1.0:
+            inner_h = max(32, int(round(th * s_val)))
+            inner_w = max(32, int(round(tw * s_val)))
+            pad_top = (th - inner_h) // 2
+            pad_left = (tw - inner_w) // 2
+            tensors = []
+            metas = []
+            for img in images_rgb:
+                lb_in, _k, (sc_in, px_in, py_in) = letterbox_image_and_keypoints(
+                    img, empty_kps, (inner_h, inner_w)
+                )
+                canvas = np.full((th, tw, 3), 114, dtype=np.uint8)
+                canvas[pad_top : pad_top + inner_h, pad_left : pad_left + inner_w] = (
+                    lb_in
+                )
+                tensors.append(normalize_rgb_to_chw(canvas))
+                metas.append((sc_in, px_in + float(pad_left), py_in + float(pad_top)))
+            x_np = np.stack(tensors, axis=0).astype(np.float32, copy=False)
+            outputs = self._forward_numpy_batch(x_np)
+            if self.flip_tta:
+                outputs = self._blend_flip_tta(x_np, outputs)
+            return self._decode_outputs_to_instances(
+                outputs, metas, input_hw=self.input_size
+            )
+
+        # Static-shape ONNX zoom-in (s_val > 1.0): 2x2 overlapping tiles projected back.
+        tile_frac = max(0.5, min(0.95, 1.0 / s_val))
+        merged_batch: List[List[PoseInstance]] = []
+        for img in images_rgb:
+            oh, ow = int(img.shape[0]), int(img.shape[1])
+            crop_h = max(32, int(round(oh * tile_frac)))
+            crop_w = max(32, int(round(ow * tile_frac)))
+            y_starts = [0, max(0, oh - crop_h)]
+            x_starts = [0, max(0, ow - crop_w)]
+            tiles: List[np.ndarray] = []
+            offsets: List[Tuple[int, int]] = []
+            for ys in y_starts:
+                for xs in x_starts:
+                    tiles.append(img[ys : ys + crop_h, xs : xs + crop_w])
+                    offsets.append((xs, ys))
+            tile_preds = self._predict_single_scale_batch_rgb(tiles, scale=1.0)
+            cand_insts: List[PoseInstance] = []
+            for (ox, oy), insts in zip(offsets, tile_preds):
+                for inst in insts:
+                    shifted_kps = {
+                        kn: PosePoint(
+                            x=float(pt.x) + float(ox),
+                            y=float(pt.y) + float(oy),
+                            score=pt.score,
+                            visibility=pt.visibility,
+                        )
+                        for kn, pt in inst.keypoints.items()
+                        if pt.is_valid
+                    }
+                    if shifted_kps:
+                        cand_insts.append(
+                            PoseInstance(
+                                instance_name=inst.instance_name,
+                                keypoints=shifted_kps,
+                                track_id=inst.track_id,
+                                score=inst.score,
+                                is_predicted=True,
+                            )
+                        )
+            cand_insts.sort(key=lambda inst: float(inst.score or 0.0), reverse=True)
+            if self.mode == "single":
+                merged_batch.append(cand_insts[:1])
+            else:
+                kept: List[PoseInstance] = []
+                for cand in cand_insts:
+                    cand_tuple = [
+                        (
+                            float(cand.keypoints[kn].x),
+                            float(cand.keypoints[kn].y),
+                            float(cand.keypoints[kn].score or 1.0),
+                        )
+                        if kn in cand.keypoints
+                        else (float("nan"), float("nan"), 0.0)
+                        for kn in self.keypoint_names
+                    ]
+                    is_dup = False
+                    for prev in kept:
+                        prev_tuple = [
+                            (
+                                float(prev.keypoints[kn].x),
+                                float(prev.keypoints[kn].y),
+                                float(prev.keypoints[kn].score or 1.0),
+                            )
+                            if kn in prev.keypoints
+                            else (float("nan"), float("nan"), 0.0)
+                            for kn in self.keypoint_names
+                        ]
+                        if _pose_pair_oks_input_space(cand_tuple, prev_tuple) >= max(
+                            0.55, float(self.pose_nms_oks) - 0.1
+                        ):
+                            is_dup = True
+                            break
+                    if not is_dup:
+                        kept.append(cand)
+                        if len(kept) >= int(self.max_instances):
+                            break
+                merged_batch.append(kept)
+        return merged_batch
+
+    def _aggregate_spatial_pyramid_frame(
+        self,
+        scale_preds: Sequence[List[PoseInstance]],
+    ) -> List[PoseInstance]:
+        """Aggregate multi-scale predictions via SuperAnimal confidence + cosine-similarity median."""
+        non_empty = [insts for insts in scale_preds if insts]
+        if not non_empty:
+            return []
+        if len(non_empty) == 1:
+            return list(non_empty[0])
+
+        def _merge_instance_cluster(cluster: Sequence[PoseInstance]) -> PoseInstance:
+            if len(cluster) == 1:
+                return cluster[0]
+            # 1. Compute preliminary per-keypoint median across scales (confidence filtered).
+            med_xy: Dict[str, Tuple[float, float]] = {}
+            for kn in self.keypoint_names:
+                xs: List[float] = []
+                ys: List[float] = []
+                for inst in cluster:
+                    pt = inst.keypoints.get(kn)
+                    if pt is None or not pt.is_valid:
+                        continue
+                    sc = float(pt.score) if pt.score is not None else 1.0
+                    if sc >= float(self.pyramid_conf_threshold):
+                        xs.append(float(pt.x))
+                        ys.append(float(pt.y))
+                if xs:
+                    med_xy[kn] = (float(np.median(xs)), float(np.median(ys)))
+
+            # 2. Filter outlier scales using centered pose-vector cosine similarity vs median pose.
+            kept_insts: List[PoseInstance] = []
+            if len(med_xy) >= 3:
+                med_kps = list(med_xy.keys())
+                m_arr = np.array([med_xy[kn] for kn in med_kps], dtype=np.float64)
+                m_vec = (m_arr - m_arr.mean(axis=0, keepdims=True)).reshape(-1)
+                m_norm = float(np.linalg.norm(m_vec))
+                for inst in cluster:
+                    shared = [
+                        kn
+                        for kn in med_kps
+                        if kn in inst.keypoints and inst.keypoints[kn].is_valid
+                    ]
+                    if len(shared) < 3 or m_norm < 1e-6:
+                        kept_insts.append(inst)
+                        continue
+                    idx_s = [med_kps.index(kn) for kn in shared]
+                    p_arr = np.array(
+                        [
+                            (float(inst.keypoints[kn].x), float(inst.keypoints[kn].y))
+                            for kn in shared
+                        ],
+                        dtype=np.float64,
+                    )
+                    m_sub = m_arr[idx_s]
+                    p_v = (p_arr - p_arr.mean(axis=0, keepdims=True)).reshape(-1)
+                    m_v = (m_sub - m_sub.mean(axis=0, keepdims=True)).reshape(-1)
+                    denom = float(np.linalg.norm(p_v) * np.linalg.norm(m_v))
+                    cos_sim = float(np.dot(p_v, m_v) / denom) if denom > 1e-6 else 1.0
+                    if cos_sim >= float(self.pyramid_cosine_threshold):
+                        kept_insts.append(inst)
+            if not kept_insts:
+                kept_insts = list(cluster)
+
+            # 3. Final per-keypoint median over filtered scales (fallback to unfiltered if needed).
+            final_kps: Dict[str, PosePoint] = {}
+            all_sc: List[float] = []
+            for kn in self.keypoint_names:
+                cands = [
+                    inst.keypoints[kn]
+                    for inst in kept_insts
+                    if kn in inst.keypoints
+                    and inst.keypoints[kn].is_valid
+                    and float(inst.keypoints[kn].score or 1.0)
+                    >= float(self.pyramid_conf_threshold)
+                ]
+                if not cands:
+                    cands = [
+                        inst.keypoints[kn]
+                        for inst in kept_insts
+                        if kn in inst.keypoints and inst.keypoints[kn].is_valid
+                    ]
+                if not cands:
+                    continue
+                fx = float(np.median([float(p.x) for p in cands]))
+                fy = float(np.median([float(p.y) for p in cands]))
+                fsc = float(np.max([float(p.score or 1.0) for p in cands]))
+                final_kps[kn] = PosePoint(
+                    x=fx,
+                    y=fy,
+                    score=fsc,
+                    visibility=int(KeypointVisibility.VISIBLE),
+                )
+                all_sc.append(fsc)
+            best_ref = max(kept_insts, key=lambda inst: float(inst.score or 0.0))
+            return PoseInstance(
+                instance_name=best_ref.instance_name,
+                keypoints=final_kps,
+                track_id=best_ref.track_id,
+                score=float(np.mean(all_sc)) if all_sc else best_ref.score,
+                is_predicted=True,
+            )
+
+        if self.mode == "single":
+            return [_merge_instance_cluster([insts[0] for insts in non_empty])]
+
+        # Multi-animal: anchor on scale with highest summed instance score, match others via Hungarian.
+        anchor_idx = max(
+            range(len(non_empty)),
+            key=lambda i: sum(float(inst.score or 0.0) for inst in non_empty[i]),
+        )
+        clusters: List[List[PoseInstance]] = [[inst] for inst in non_empty[anchor_idx]]
+        for si, insts in enumerate(non_empty):
+            if si == anchor_idx or not insts:
+                continue
+            cost: List[List[Optional[float]]] = [
+                [None] * len(insts) for _ in range(len(clusters))
+            ]
+            for ci, cl in enumerate(clusters):
+                ref = cl[0]
+                for pi, cand in enumerate(insts):
+                    ds = [
+                        math.hypot(
+                            float(ref.keypoints[kn].x) - float(cand.keypoints[kn].x),
+                            float(ref.keypoints[kn].y) - float(cand.keypoints[kn].y),
+                        )
+                        for kn in self.keypoint_names
+                        if kn in ref.keypoints
+                        and kn in cand.keypoints
+                        and ref.keypoints[kn].is_valid
+                        and cand.keypoints[kn].is_valid
+                    ]
+                    if ds:
+                        cost[ci][pi] = float(np.mean(ds))
+            for ci, pi in solve_linear_assignment(cost):
+                d_val = cost[ci][pi]
+                if d_val is not None and d_val <= 120.0:
+                    clusters[ci].append(insts[pi])
+
+        out: List[PoseInstance] = []
+        for idx, cl in enumerate(clusters):
+            merged = _merge_instance_cluster(cl)
+            out.append(
+                PoseInstance(
+                    instance_name=f"mouse_{idx + 1}",
+                    keypoints=merged.keypoints,
+                    track_id=idx + 1,
+                    score=merged.score,
+                    is_predicted=True,
+                )
+            )
+        return out
+
+    def calibrate_optimal_scale(
+        self,
+        sample_images_rgb: Sequence[np.ndarray],
+        *,
+        scales: Sequence[float] = (0.65, 0.85, 1.0, 1.25, 1.5),
+        lock_scale: bool = True,
+    ) -> Dict[str, Any]:
+        """One-shot unsupervised spatial-scale auto-calibration on sample OOD frames.
+
+        Probes each candidate scale, scores each scale by mean high-confidence keypoint
+        likelihood and agreement with the cross-scale median pose, and optionally locks
+        ``self.inference_scale`` to the optimal scale so subsequent video frames run at
+        full single-pass O(1) speed.
+        """
+        imgs = list(sample_images_rgb)
+        scale_list = [float(s) for s in scales if float(s) > 0.0]
+        if not imgs or not scale_list:
+            return {"best_scale": float(self.inference_scale), "per_scale": {}}
+
+        per_scale_preds: Dict[float, List[List[PoseInstance]]] = {}
+        for s_val in scale_list:
+            per_scale_preds[s_val] = self._predict_single_scale_batch_rgb(
+                imgs, scale=s_val
+            )
+
+        # Build cross-scale consensus reference per frame to penalize hallucinated outliers.
+        consensus = [
+            self._aggregate_spatial_pyramid_frame(
+                [per_scale_preds[s_val][fi] for s_val in scale_list]
+            )
+            for fi in range(len(imgs))
+        ]
+
+        per_scale_stats: Dict[str, Dict[str, float]] = {}
+        best_scale = scale_list[0]
+        best_obj = -1e9
+        for s_val in scale_list:
+            kp_scores: List[float] = []
+            det_frames = 0
+            agree_sims: List[float] = []
+            for fi, insts in enumerate(per_scale_preds[s_val]):
+                if not insts:
+                    continue
+                det_frames += 1
+                for inst in insts:
+                    for pt in inst.keypoints.values():
+                        if pt.is_valid:
+                            kp_scores.append(float(pt.score or 0.0))
+                if consensus[fi]:
+                    ref = consensus[fi][0]
+                    cand = insts[0]
+                    shared = [
+                        kn
+                        for kn in self.keypoint_names
+                        if kn in ref.keypoints
+                        and kn in cand.keypoints
+                        and ref.keypoints[kn].is_valid
+                        and cand.keypoints[kn].is_valid
+                    ]
+                    if shared:
+                        d_mean = float(
+                            np.mean(
+                                [
+                                    math.hypot(
+                                        float(ref.keypoints[kn].x)
+                                        - float(cand.keypoints[kn].x),
+                                        float(ref.keypoints[kn].y)
+                                        - float(cand.keypoints[kn].y),
+                                    )
+                                    for kn in shared
+                                ]
+                            )
+                        )
+                        agree_sims.append(math.exp(-d_mean / 40.0))
+
+            mean_conf = float(np.mean(kp_scores)) if kp_scores else 0.0
+            det_rate = float(det_frames) / float(len(imgs))
+            mean_agree = float(np.mean(agree_sims)) if agree_sims else 0.5
+            obj = det_rate * mean_conf * (0.5 + 0.5 * mean_agree)
+            per_scale_stats[f"{s_val:.2f}"] = {
+                "objective": round(obj, 4),
+                "mean_conf": round(mean_conf, 4),
+                "detect_rate": round(det_rate, 4),
+                "consensus_agreement": round(mean_agree, 4),
+            }
+            if obj > best_obj:
+                best_obj = obj
+                best_scale = s_val
+
+        if lock_scale:
+            self.inference_scale = float(best_scale)
+        return {
+            "best_scale": float(best_scale),
+            "best_objective": round(float(best_obj), 4),
+            "per_scale": per_scale_stats,
+        }
+
+    def predict_batch_rgb(
+        self,
+        images_rgb: Sequence[np.ndarray],
+    ) -> List[List[PoseInstance]]:
+        """Run batched pose inference on a list of uint8 RGB images."""
+        if not images_rgb:
+            return []
+        if len(self.spatial_pyramid_scales) >= 2:
+            all_scale_preds = [
+                self._predict_single_scale_batch_rgb(images_rgb, scale=s_val)
+                for s_val in self.spatial_pyramid_scales
+            ]
+            return [
+                self._aggregate_spatial_pyramid_frame(
+                    [sp[fi] for sp in all_scale_preds]
+                )
+                for fi in range(len(images_rgb))
+            ]
+        eff_scale = (
+            self.spatial_pyramid_scales[0]
+            if len(self.spatial_pyramid_scales) == 1
+            else self.inference_scale
+        )
+        return self._predict_single_scale_batch_rgb(images_rgb, scale=eff_scale)
 
     def predict_image(self, image: str | Path | np.ndarray) -> List[PoseInstance]:
         if isinstance(image, (str, Path)):

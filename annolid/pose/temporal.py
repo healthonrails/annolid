@@ -21,6 +21,9 @@ __all__ = [
     "correct_pose_heading_flips_viterbi",
     "smooth_pose_dataset_temporal",
     "evaluate_pose_tracking_vs_csv",
+    "compute_pose_jitter_score",
+    "compute_convex_hull_area_stability",
+    "compute_keypoint_drop_rate",
 ]
 
 
@@ -703,4 +706,209 @@ def evaluate_pose_tracking_vs_csv(
         if arr.size
         else None,
         "id_switches": int(id_switches),
+    }
+
+
+def _convex_hull_area_2d(points: Sequence[Tuple[float, float]]) -> float:
+    """Pure-Python Andrew's monotone chain convex hull area (zero external deps)."""
+    pts = sorted({(float(x), float(y)) for x, y in points})
+    if len(pts) < 3:
+        return 0.0
+
+    def _cross(
+        o: Tuple[float, float], a: Tuple[float, float], b: Tuple[float, float]
+    ) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: List[Tuple[float, float]] = []
+    for p in pts:
+        while len(lower) >= 2 and _cross(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+    upper: List[Tuple[float, float]] = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and _cross(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+    hull = lower[:-1] + upper[:-1]
+    if len(hull) < 3:
+        return 0.0
+    area2 = 0.0
+    n = len(hull)
+    for i in range(n):
+        x1, y1 = hull[i]
+        x2, y2 = hull[(i + 1) % n]
+        area2 += x1 * y2 - x2 * y1
+    return 0.5 * abs(area2)
+
+
+def compute_pose_jitter_score(
+    dataset: PoseDataset,
+    *,
+    score_threshold: float = 0.0,
+    max_gap_frames: int = 2,
+) -> Dict[str, Any]:
+    """Compute SuperAnimal unsupervised pose jitter metric (mean |centered speed|).
+
+    For each track and keypoint, computes frame-to-frame Euclidean speeds ``v_t``,
+    centers them around the trajectory mean speed ``|v_t - mean(v)|``, and averages
+    across keypoints and tracks (lower = smoother temporal predictions).
+    """
+    ordered = sorted(dataset.frames, key=lambda f: int(f.frame_index))
+    tracks: Dict[Tuple[int, str], List[Tuple[int, float, float]]] = {}
+    for fr in ordered:
+        fi = int(fr.frame_index)
+        for idx, inst in enumerate(fr.instances):
+            tid = int(inst.track_id) if inst.track_id is not None else (idx + 1)
+            for kp_name, pt in inst.keypoints.items():
+                if not pt.is_valid or int(pt.visibility) <= 0:
+                    continue
+                sc = float(pt.score) if pt.score is not None else 1.0
+                if sc < float(score_threshold):
+                    continue
+                tracks.setdefault((tid, kp_name), []).append(
+                    (fi, float(pt.x), float(pt.y))
+                )
+
+    per_kp_jitters: Dict[str, List[float]] = {}
+    all_centered: List[float] = []
+    for (_tid, kp_name), seq in tracks.items():
+        if len(seq) < 3:
+            continue
+        speeds: List[float] = []
+        for (f0, x0, y0), (f1, x1, y1) in zip(seq, seq[1:]):
+            dt = f1 - f0
+            if 1 <= dt <= int(max_gap_frames):
+                speeds.append(math.hypot(x1 - x0, y1 - y0) / float(dt))
+        if len(speeds) < 2:
+            continue
+        arr = np.asarray(speeds, dtype=np.float64)
+        centered = np.abs(arr - float(np.mean(arr)))
+        val = float(np.mean(centered))
+        per_kp_jitters.setdefault(kp_name, []).append(val)
+        all_centered.extend(centered.tolist())
+
+    return {
+        "jitter_mean_px": round(float(np.mean(all_centered)), 4)
+        if all_centered
+        else 0.0,
+        "jitter_median_px": round(float(np.median(all_centered)), 4)
+        if all_centered
+        else 0.0,
+        "num_speed_samples": len(all_centered),
+        "per_keypoint_jitter_px": {
+            k: round(float(np.mean(vs)), 4) for k, vs in sorted(per_kp_jitters.items())
+        },
+    }
+
+
+def compute_convex_hull_area_stability(
+    dataset: PoseDataset,
+    *,
+    score_threshold: float = 0.0,
+    max_gap_frames: int = 2,
+) -> Dict[str, Any]:
+    """Compute SuperAnimal convex-hull body area time series and temporal stability."""
+    ordered = sorted(dataset.frames, key=lambda f: int(f.frame_index))
+    track_areas: Dict[int, List[Tuple[int, float]]] = {}
+    for fr in ordered:
+        fi = int(fr.frame_index)
+        for idx, inst in enumerate(fr.instances):
+            tid = int(inst.track_id) if inst.track_id is not None else (idx + 1)
+            pts = [
+                (float(pt.x), float(pt.y))
+                for pt in inst.keypoints.values()
+                if pt.is_valid
+                and int(pt.visibility) > 0
+                and (pt.score is None or float(pt.score) >= float(score_threshold))
+            ]
+            if len(pts) >= 3:
+                track_areas.setdefault(tid, []).append((fi, _convex_hull_area_2d(pts)))
+
+    all_areas: List[float] = []
+    rel_deltas: List[float] = []
+    for _tid, seq in track_areas.items():
+        for _fi, area in seq:
+            all_areas.append(area)
+        for (f0, a0), (f1, a1) in zip(seq, seq[1:]):
+            dt = f1 - f0
+            if 1 <= dt <= int(max_gap_frames):
+                denom = max(1.0, 0.5 * (a0 + a1))
+                rel_deltas.append(abs(a1 - a0) / (denom * float(dt)))
+
+    if not all_areas:
+        return {
+            "mean_area_px2": 0.0,
+            "std_area_px2": 0.0,
+            "area_cv": 0.0,
+            "mean_rel_step_change": 0.0,
+            "num_samples": 0,
+        }
+    arr = np.asarray(all_areas, dtype=np.float64)
+    mean_a = float(np.mean(arr))
+    std_a = float(np.std(arr))
+    return {
+        "mean_area_px2": round(mean_a, 2),
+        "std_area_px2": round(std_a, 2),
+        "area_cv": round(std_a / max(1e-6, mean_a), 4),
+        "mean_rel_step_change": round(float(np.mean(rel_deltas)), 4)
+        if rel_deltas
+        else 0.0,
+        "num_samples": int(arr.size),
+    }
+
+
+def compute_keypoint_drop_rate(
+    dataset: PoseDataset,
+    *,
+    score_threshold: float = 0.10,
+    keypoints: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Compute SuperAnimal keypoint-dropping metric for catastrophic-forgetting evaluation.
+
+    Counts how many expected keypoints per detected instance are missing or fall below
+    ``score_threshold`` (lower = better retention of superset keypoints).
+    """
+    kp_list = (
+        [str(k) for k in keypoints]
+        if keypoints is not None
+        else list(dataset.keypoints or dataset.resolved_keypoints())
+    )
+    if not kp_list:
+        return {
+            "mean_dropped_per_instance": 0.0,
+            "drop_fraction": 0.0,
+            "num_instances": 0,
+            "num_keypoints": 0,
+            "per_keypoint_drop_rate": {},
+        }
+
+    n_inst = 0
+    dropped_total = 0
+    dropped_per_kp = {k: 0 for k in kp_list}
+    for fr in dataset.frames:
+        for inst in fr.instances:
+            n_inst += 1
+            for k in kp_list:
+                pt = inst.keypoints.get(k)
+                sc = (
+                    float(pt.score)
+                    if (pt is not None and pt.score is not None)
+                    else 1.0
+                )
+                if pt is None or not pt.is_valid or sc < float(score_threshold):
+                    dropped_total += 1
+                    dropped_per_kp[k] += 1
+
+    denom_inst = max(1, n_inst)
+    return {
+        "mean_dropped_per_instance": round(float(dropped_total) / float(denom_inst), 4),
+        "drop_fraction": round(
+            float(dropped_total) / float(denom_inst * len(kp_list)), 4
+        ),
+        "num_instances": int(n_inst),
+        "num_keypoints": len(kp_list),
+        "per_keypoint_drop_rate": {
+            k: round(float(v) / float(denom_inst), 4) for k, v in dropped_per_kp.items()
+        },
     }

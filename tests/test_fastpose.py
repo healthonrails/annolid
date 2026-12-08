@@ -1022,3 +1022,674 @@ def test_fastpose_v22_adaptive_close_contact_targets_and_a16w8(tmp_path: Path) -
                 calibration_images_rgb=[img],
                 activation_bits=12,
             )
+
+
+def test_fastpose_v23_keypoint_gradient_masking_exact_zero_grad() -> None:
+    """Undefined panoptic keypoints (defined_mask=0) receive exact zero gradient;
+    defined-but-occluded keypoints (defined_mask=1, vis=0) retain negative supervision.
+    """
+    # 1. Single-animal mode: K=4; kp 0,1 defined & visible; kp 2 defined & occluded; kp 3 UNDEFINED.
+    kps = np.array(
+        [[[32.0, 48.0, 2.0], [64.0, 48.0, 2.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]],
+        dtype=np.float32,
+    )
+    def_m = np.array([1.0, 1.0, 1.0, 0.0], dtype=np.float32)
+    t_s = build_single_targets(
+        kps,
+        input_hw=(128, 128),
+        stride=4,
+        kp_stride=2,
+        num_keypoints=4,
+        defined_mask=def_m,
+    )
+    targets_s = {k: v.unsqueeze(0) for k, v in t_s.items()}
+    hm_logits = torch.zeros((1, 4, 64, 64), requires_grad=True)
+    simcc_x = torch.zeros((1, 4, 128), requires_grad=True)
+    simcc_y = torch.zeros((1, 4, 128), requires_grad=True)
+    coords_dsnt = torch.full((1, 4, 2), 50.0, requires_grad=True)
+    vis_logits = torch.zeros((1, 4), requires_grad=True)
+    crit_s = FastPoseLoss(
+        mode="single", skeleton_edges=((0, 1), (1, 2), (2, 3)), input_hw=(128, 128)
+    )
+    loss_s, _ = crit_s(
+        {
+            "hm_logits": hm_logits,
+            "simcc_x": simcc_x,
+            "simcc_y": simcc_y,
+            "coords_dsnt": coords_dsnt,
+            "vis_logits": vis_logits,
+        },
+        targets_s,
+    )
+    loss_s.backward()
+    # Channel 3 (undefined) must have exact zero grad everywhere.
+    assert float(hm_logits.grad[0, 3].abs().max().item()) == 0.0
+    assert float(vis_logits.grad[0, 3].abs().item()) == 0.0
+    assert float(simcc_x.grad[0, 3].abs().max().item()) == 0.0
+    assert float(coords_dsnt.grad[0, 3].abs().max().item()) == 0.0
+    # Channel 2 (defined but occluded) must still receive negative heatmap & vis supervision!
+    assert float(hm_logits.grad[0, 2].abs().max().item()) > 0.0
+    assert float(vis_logits.grad[0, 2].abs().item()) > 0.0
+
+    # 2. Multi-animal mode: same 4-keypoint setup.
+    t_m = build_multi_targets(
+        kps,
+        input_hw=(128, 128),
+        stride=4,
+        kp_stride=2,
+        num_keypoints=4,
+        defined_mask=def_m,
+    )
+    targets_m = {k: v.unsqueeze(0) for k, v in t_m.items()}
+    c_logits = torch.zeros((1, 1, 32, 32), requires_grad=True)
+    c_off = torch.zeros((1, 8, 32, 32), requires_grad=True)
+    c_vis = torch.zeros((1, 4, 32, 32), requires_grad=True)
+    k_logits = torch.zeros((1, 4, 64, 64), requires_grad=True)
+    k_off = torch.zeros((1, 8, 64, 64), requires_grad=True)
+    crit_m = FastPoseLoss(
+        mode="multi", skeleton_edges=((0, 1), (1, 2), (2, 3)), input_hw=(128, 128)
+    )
+    loss_m, _ = crit_m(
+        {
+            "center_logits": c_logits,
+            "center_offsets": c_off,
+            "center_kp_vis": c_vis,
+            "kp_logits": k_logits,
+            "kp_offsets": k_off,
+        },
+        targets_m,
+    )
+    loss_m.backward()
+    assert float(k_logits.grad[0, 3].abs().max().item()) == 0.0
+    assert float(c_vis.grad[0, 3].abs().max().item()) == 0.0
+    assert float(c_off.grad[0, 6:8].abs().max().item()) == 0.0
+    assert float(k_off.grad[0, 6:8].abs().max().item()) == 0.0
+    # Defined-but-occluded channel 2 still gets negative supervision!
+    assert float(k_logits.grad[0, 2].abs().max().item()) > 0.0
+    assert float(c_vis.grad[0, 2].abs().max().item()) > 0.0
+
+
+def test_fastpose_v23_panoptic_vocab_matching_slicing_memory_replay_and_video_adapt(
+    tmp_path: Path,
+) -> None:
+    """Verify SuperAnimal-inspired panoptic vocabulary projection, auto-matching,
+    channel-sliced init, frozen memory-replay fine-tuning, spatial pyramid,
+    video adaptation (with frozen BN stats), and unsupervised smoothness metrics.
+    """
+    from annolid.annotation.pose_interop.model import (
+        PoseDataset,
+        PoseFrame,
+        PoseInstance,
+        PosePoint,
+    )
+    from annolid.annotation.pose_schema import PoseSchema
+    from annolid.pose.panoptic import (
+        adapt_fastpose_to_video,
+        build_memory_replay_samples,
+        compute_balanced_group_weights,
+        load_fastpose_init_weights,
+        match_keypoint_vocabulary,
+        project_samples_to_vocabulary,
+    )
+    from annolid.pose.temporal import (
+        compute_convex_hull_area_stability,
+        compute_keypoint_drop_rate,
+        compute_pose_jitter_score,
+    )
+    from annolid.pose.trainer import FastPoseTrainConfig, train_fastpose
+
+    # 1. Vocabulary projection + alias mapping + balanced group weights.
+    superset = ["nose", "left_ear", "right_ear", "neck", "mid_back", "tail_base"]
+    src_kps = ["snout", "leftear", "rightear", "tailbase"]
+    rng = np.random.default_rng(7)
+    imgs = [rng.integers(30, 210, size=(128, 128, 3), dtype=np.uint8) for _ in range(6)]
+    raw_samples = [
+        PoseSample(
+            image_path=None,
+            frame_index=i,
+            keypoints_xyv=np.array(
+                [[[40 + i, 40, 2], [50 + i, 34, 2], [50 + i, 46, 2], [85 + i, 40, 2]]],
+                dtype=np.float32,
+            ),
+            source_group="ds_a" if i < 2 else "ds_b",
+            image_rgb=imgs[i],
+        )
+        for i in range(6)
+    ]
+    proj_samples, alias_map = project_samples_to_vocabulary(
+        raw_samples, src_kps, superset
+    )
+    assert alias_map == {
+        "snout": "nose",
+        "leftear": "left_ear",
+        "rightear": "right_ear",
+        "tailbase": "tail_base",
+    }
+    assert proj_samples[0].keypoints_xyv.shape == (1, 6, 3)
+    # neck (idx 3) and mid_back (idx 4) must be marked undefined (0.0).
+    assert proj_samples[0].defined_mask is not None
+    assert proj_samples[0].defined_mask.tolist() == [1.0, 1.0, 1.0, 0.0, 0.0, 1.0]
+
+    grp_w = compute_balanced_group_weights(proj_samples, power=1.0)
+    assert grp_w[0] == pytest.approx(2.0 * grp_w[2])
+
+    # 2. Automatic two-stage Hungarian vocabulary matching (recover anonymous names).
+    gt_frames = []
+    pred_frames = []
+    anon_names = ["pt_a", "pt_b", "pt_c", "pt_d"]
+    for i in range(5):
+        pts_gt = {
+            "pt_a": PosePoint(x=40.0 + i, y=40.0, visibility=2),
+            "pt_b": PosePoint(x=50.0 + i, y=30.0, visibility=2),
+            "pt_c": PosePoint(x=50.0 + i, y=50.0, visibility=2),
+            "pt_d": PosePoint(x=85.0 + i, y=40.0, visibility=2),
+        }
+        pts_pr = {
+            "nose": PosePoint(x=40.5 + i, y=40.2, visibility=2, score=0.9),
+            "left_ear": PosePoint(x=49.8 + i, y=30.1, visibility=2, score=0.9),
+            "right_ear": PosePoint(x=50.3 + i, y=49.7, visibility=2, score=0.9),
+            "neck": PosePoint(x=60.0 + i, y=40.0, visibility=2, score=0.9),
+            "mid_back": PosePoint(x=72.0 + i, y=40.0, visibility=2, score=0.9),
+            "tail_base": PosePoint(x=84.8 + i, y=40.1, visibility=2, score=0.9),
+        }
+        gt_frames.append(
+            PoseFrame(
+                frame_index=i,
+                instances=[PoseInstance(instance_name="m1", keypoints=pts_gt)],
+            )
+        )
+        pred_frames.append(
+            PoseFrame(
+                frame_index=i,
+                instances=[
+                    PoseInstance(
+                        instance_name="m1", keypoints=pts_pr, is_predicted=True
+                    )
+                ],
+            )
+        )
+    match_res = match_keypoint_vocabulary(
+        PoseDataset(frames=pred_frames, keypoints=superset),
+        PoseDataset(frames=gt_frames, keypoints=anon_names),
+    )
+    assert match_res["mapping"] == {
+        "pt_a": "nose",
+        "pt_b": "left_ear",
+        "pt_c": "right_ear",
+        "pt_d": "tail_base",
+    }
+    assert all(
+        v == pytest.approx(1.0) for v in match_res["per_keypoint_agreement"].values()
+    )
+
+    # 3. Pretrained checkpoint channel-slicing + transfer mode + memory replay + train_fastpose.
+    super_schema = PoseSchema(
+        version="1.0",
+        keypoints=superset,
+        edges=[
+            ("nose", "neck"),
+            ("neck", "mid_back"),
+            ("mid_back", "tail_base"),
+        ],
+        symmetry_pairs=[("left_ear", "right_ear")],
+    )
+    pre_cfg = FastPoseConfig(
+        num_keypoints=6,
+        mode="multi",
+        variant="nano",
+        input_size=(128, 128),
+        keypoint_names=tuple(superset),
+        skeleton_edges=((0, 3), (3, 4), (4, 5)),
+        symmetry_pairs=((1, 2),),
+        backbone="repres",
+    )
+    torch.manual_seed(99)
+    pre_model = FastPoseNet(pre_cfg).train()
+    _ = pre_model(torch.randn(2, 3, 128, 128))
+    pre_model.eval()
+    pre_ckpt = tmp_path / "panoptic_pre.pt"
+    torch.save(
+        {
+            "format": "annolid_fastpose_v1",
+            "config": pre_cfg.to_dict(),
+            "schema": super_schema.to_dict(),
+            "train_config": {"center_keypoint_indices": [0, 3, 4]},
+            "model_state": pre_model.state_dict(),
+        },
+        pre_ckpt,
+    )
+
+    # Channel-slicing into a 4-kp subset model:
+    sub_cfg = FastPoseConfig(
+        num_keypoints=4,
+        mode="multi",
+        variant="nano",
+        input_size=(128, 128),
+        keypoint_names=("snout", "leftear", "rightear", "tailbase"),
+        backbone="repres",
+    )
+    sub_model = FastPoseNet(sub_cfg)
+    slice_info = load_fastpose_init_weights(sub_model, pre_ckpt, init_mode="finetune")
+    assert slice_info["sliced_tensors"] > 0
+    assert slice_info["matched_keypoints"] == alias_map
+    # Verify tailbase (dst idx 3) received exact pretrained tail_base (src idx 5) kp_hm weights!
+    assert torch.allclose(
+        sub_model.head.kp_hm.weight[3], pre_model.head.kp_hm.weight[5]
+    )
+    assert torch.allclose(
+        sub_model.head.center_offsets.weight[6:8],
+        pre_model.head.center_offsets.weight[10:12],
+    )
+
+    # Transfer mode skips all head tensors:
+    tr_model = FastPoseNet(pre_cfg)
+    tr_info = load_fastpose_init_weights(tr_model, pre_ckpt, init_mode="transfer")
+    assert tr_info["loaded_tensors"] > 0
+    assert tr_info["sliced_tensors"] == 0
+
+    # Memory replay fills undefined channels above threshold while keeping GT intact:
+    replayed, rep_stats = build_memory_replay_samples(
+        proj_samples[:4],
+        init_weights=pre_ckpt,
+        target_schema=super_schema,
+        device="cpu",
+        replay_threshold=0.0,
+    )
+    assert len(replayed) == 4
+    assert rep_stats["frames_checked"] == 4
+    # Defined target GT keypoint 0 (nose) must remain bit-for-bit untouched.
+    assert np.allclose(
+        replayed[0].keypoints_xyv[:, 0, :], proj_samples[0].keypoints_xyv[:, 0, :]
+    )
+
+    # End-to-end continual fine-tuning with memory_replay + auto BN freeze (<64 samples):
+    ft_dir = tmp_path / "ft_replay"
+    ft_res = train_fastpose(
+        None,
+        ft_dir,
+        config=FastPoseTrainConfig(
+            variant="nano",
+            backbone="repres",
+            mode="multi",
+            input_size=(128, 128),
+            epochs=2,
+            batch_size=2,
+            lr=1e-4,
+            device="cpu",
+            export_onnx=False,
+            init_weights=str(pre_ckpt),
+            init_mode="finetune",
+            memory_replay=True,
+            replay_threshold=0.0,
+            balanced_group_sampling=True,
+        ),
+        pose_schema=super_schema,
+        train_samples=proj_samples[:4],
+        val_samples=proj_samples[4:],
+    )
+    assert ft_res.best_checkpoint.is_file()
+
+    # 4. Spatial pyramid + one-shot scale auto-calibration (PyTorch & ONNX if available).
+    pred_pyr = FastPosePredictor(
+        pre_ckpt,
+        backend="torch",
+        device="cpu",
+        center_threshold=0.01,
+        kp_threshold=0.01,
+        spatial_pyramid_scales=(0.75, 1.0, 1.25),
+    )
+    pyr_out = pred_pyr.predict_batch_rgb(imgs[:2])
+    assert len(pyr_out) == 2
+
+    cal = pred_pyr.calibrate_optimal_scale(
+        imgs[:2], scales=(0.75, 1.0, 1.25), lock_scale=True
+    )
+    assert cal["best_scale"] in (0.75, 1.0, 1.25)
+
+    if _HAS_ONNX_STACK:
+        pre_onnx = tmp_path / "panoptic_pre.onnx"
+        export_fastpose_onnx(pre_ckpt, pre_onnx)
+        pred_ort_pyr = FastPosePredictor(
+            pre_onnx,
+            backend="onnx",
+            device="cpu",
+            ort_provider="cpu",
+            center_threshold=0.01,
+            kp_threshold=0.01,
+            spatial_pyramid_scales=(0.8, 1.0, 1.25),
+        )
+        assert len(pred_ort_pyr.predict_batch_rgb(imgs[:2])) == 2
+
+    # 5. Unsupervised video adaptation preserves BN running_mean/var while updating weights.
+    bn_before = {
+        k: v.clone()
+        for k, v in pre_model.state_dict().items()
+        if "running_mean" in k or "running_var" in k
+    }
+    adapt_dir = tmp_path / "video_adapt"
+    adapt_res = adapt_fastpose_to_video(
+        pre_ckpt,
+        imgs[:4],
+        adapt_dir,
+        conf_threshold=0.0,
+        epochs=1,
+        batch_size=2,
+        lr=1e-4,
+        anchor_weight=0.05,
+        calibrate_scale=True,
+        flip_tta=True,
+        device="cpu",
+        export_onnx=False,
+    )
+    assert adapt_res["steps_run"] >= 1
+    assert adapt_res["center_keypoint_indices"] == [0, 3, 4]
+    assert adapt_res["calibrated_teacher_scale"] in (0.75, 1.0, 1.25)
+    assert Path(adapt_res["adapted_checkpoint"]).is_file()
+    from annolid.utils.safe_torch_load import safe_torch_load
+
+    adapted_payload = safe_torch_load(
+        adapt_res["adapted_checkpoint"], map_location="cpu"
+    )
+    assert adapted_payload["train_config"]["center_keypoint_indices"] == [0, 3, 4]
+    for k, old_t in bn_before.items():
+        assert torch.allclose(adapted_payload["model_state"][k], old_t), (
+            f"BN drifted: {k}"
+        )
+
+    # 6. Unsupervised jitter, convex-hull area stability, and keypoint-drop metrics.
+    smooth_frames = []
+    jittery_frames = []
+    for t in range(8):
+        dx = float(t) * 2.0
+        jit = 12.0 if (t % 2 == 1) else -12.0
+        for target_list, off in ((smooth_frames, 0.0), (jittery_frames, jit)):
+            kdict = {
+                "nose": PosePoint(x=40 + dx + off, y=40, visibility=2, score=0.9),
+                "left_ear": PosePoint(
+                    x=50 + dx, y=30 - abs(off) * 0.5, visibility=2, score=0.8
+                ),
+                "right_ear": PosePoint(
+                    x=50 + dx, y=50 + abs(off) * 0.5, visibility=2, score=0.02
+                ),
+                "tail_base": PosePoint(x=80 + dx, y=40, visibility=2, score=0.9),
+            }
+            target_list.append(
+                PoseFrame(
+                    frame_index=t,
+                    instances=[
+                        PoseInstance(
+                            instance_name="m1",
+                            keypoints=kdict,
+                            track_id=1,
+                            is_predicted=True,
+                        )
+                    ],
+                )
+            )
+    ds_sm = PoseDataset(
+        frames=smooth_frames, keypoints=["nose", "left_ear", "right_ear", "tail_base"]
+    )
+    ds_jt = PoseDataset(
+        frames=jittery_frames, keypoints=["nose", "left_ear", "right_ear", "tail_base"]
+    )
+    j_sm = compute_pose_jitter_score(ds_sm)
+    j_jt = compute_pose_jitter_score(ds_jt)
+    assert j_jt["jitter_mean_px"] > j_sm["jitter_mean_px"]
+    hull_sm = compute_convex_hull_area_stability(ds_sm)
+    hull_jt = compute_convex_hull_area_stability(ds_jt)
+    assert hull_sm["mean_area_px2"] > 0.0
+    assert hull_jt["area_cv"] > hull_sm["area_cv"]
+    drop = compute_keypoint_drop_rate(ds_sm, score_threshold=0.10)
+    # Only right_ear (score=0.02) is dropped -> 1.0 dropped per instance (25%).
+    assert drop["mean_dropped_per_instance"] == pytest.approx(1.0)
+    assert drop["drop_fraction"] == pytest.approx(0.25)
+
+
+def test_fastpose_v24_hrnet_backbones_and_topdown_cascade_distillation(
+    tmp_path: Path,
+) -> None:
+    """Verify HRNet-W32 / HRNet-W18-Small-v2 BN fusion inside FastPoseNet and
+    TopDownPoseNet, DARK sub-pixel accuracy, zero-grad masking, ONNX parity,
+    memory replay, cross-arch distillation, and detector-free CascadePosePredictor.
+    """
+    from annolid.annotation.pose_schema import PoseSchema
+    from annolid.pose.hrnet import (
+        CascadePosePredictor,
+        TopDownHeatmapLoss,
+        TopDownPoseConfig,
+        TopDownPoseNet,
+        TopDownPosePredictor,
+        TopDownTrainConfig,
+        _draw_unbiased_gaussian,
+        apply_affine_points,
+        decode_heatmaps_dark_np,
+        distill_panoptic_samples_from_topdown,
+        get_affine_transform,
+        load_topdown_init_weights,
+        train_topdown_pose,
+    )
+
+    # 1. Exact BN fusion parity for hrnet_w18_small_v2 inside FastPoseNet & TopDownPoseNet.
+    torch.manual_seed(11)
+    fp_hr_cfg = FastPoseConfig(
+        num_keypoints=5,
+        mode="multi",
+        variant="small",
+        input_size=(128, 128),
+        keypoint_names=("nose", "l_ear", "r_ear", "neck", "tail"),
+        backbone="hrnet_w18_small_v2",
+        pretrained=False,
+    )
+    fp_hr = FastPoseNet(fp_hr_cfg).train()
+    x_fp = torch.randn(2, 3, 128, 128)
+    _ = fp_hr(x_fp)
+    fp_hr.eval()
+    with torch.inference_mode():
+        y_before = fp_hr(x_fp)["kp_logits"].clone()
+    fp_hr.fuse_for_inference()
+    with torch.inference_mode():
+        y_after = fp_hr(x_fp)["kp_logits"].clone()
+    assert float((y_before - y_after).abs().max().item()) < 1e-4
+
+    # Also verify TopDownPoseNet with HRNet-W32 (canonical + multi-scale) BN fusion!
+    for bb, msf in (
+        ("hrnet_w32", False),
+        ("hrnet_w18_small_v2", True),
+        ("resnet18", False),
+    ):
+        td_cfg = TopDownPoseConfig(
+            num_keypoints=5,
+            backbone=bb,
+            input_size=(128, 128),
+            pretrained=False,
+            fuse_multiscale=msf,
+            keypoint_names=("nose", "l_ear", "r_ear", "neck", "tail"),
+            symmetry_pairs=((1, 2),),
+        )
+        td_net = TopDownPoseNet(td_cfg).train()
+        _ = td_net(x_fp)
+        td_net.eval()
+        with torch.inference_mode():
+            hm_b = td_net(x_fp).clone()
+        td_net.fuse_for_inference()
+        with torch.inference_mode():
+            hm_a = td_net(x_fp).clone()
+        assert hm_a.shape == (2, 5, 32, 32)
+        assert torch.allclose(hm_b, hm_a, rtol=1e-4, atol=5e-4)
+
+    # 2. Unbiased affine round-trip (<1e-4 px) & DARK sub-pixel recovery (<0.15 px).
+    mat, inv = get_affine_transform(
+        (20.0, 30.0, 100.0, 110.0), (128, 128), rot_deg=37.0
+    )
+    pts = np.array([[42.3, 51.7], [88.9, 92.4]], dtype=np.float32)
+    pts_rt = apply_affine_points(apply_affine_points(pts, mat), inv)
+    assert np.allclose(pts, pts_rt, atol=1e-3)
+
+    hm_syn = np.zeros((1, 2, 64, 64), dtype=np.float32)
+    true_crop_xy = np.array([[103.3, 77.8], [181.6, 144.2]], dtype=np.float32)
+    sx = 63.0 / 255.0
+    _draw_unbiased_gaussian(
+        hm_syn[0, 0], true_crop_xy[0, 0] * sx, true_crop_xy[0, 1] * sx, 2.0
+    )
+    _draw_unbiased_gaussian(
+        hm_syn[0, 1], true_crop_xy[1, 0] * sx, true_crop_xy[1, 1] * sx, 2.0
+    )
+    dec_xy, dec_sc = decode_heatmaps_dark_np(hm_syn, input_hw=(256, 256), use_dark=True)
+    assert float(np.abs(dec_xy[0] - true_crop_xy).max()) < 0.15
+    assert float(dec_sc[0].min()) > 0.9
+
+    # 3. Exact zero-gradient masking on undefined (v == -1) channels in TopDownHeatmapLoss.
+    pred_h = torch.randn((1, 4, 32, 32), requires_grad=True)
+    tgt_h = torch.zeros((1, 4, 32, 32))
+    tw = torch.tensor([[1.0, 1.0, 0.0, 0.0]])
+    loss = TopDownHeatmapLoss()(pred_h, tgt_h, tw)
+    loss.backward()
+    assert float(pred_h.grad[0, 2:].abs().max().item()) == 0.0
+    assert float(pred_h.grad[0, :2].abs().max().item()) > 0.0
+
+    # 4. End-to-end TopDown training, ONNX parity, channel slicing, distillation & Cascade.
+    schema = PoseSchema(
+        version="1.0",
+        keypoints=["nose", "left_ear", "right_ear", "tail_base", "mid_back"],
+        edges=[("nose", "mid_back"), ("mid_back", "tail_base")],
+        symmetry_pairs=[("left_ear", "right_ear")],
+    )
+    rng = np.random.default_rng(19)
+    imgs = [rng.integers(30, 220, size=(160, 160, 3), dtype=np.uint8) for _ in range(4)]
+    samples = [
+        PoseSample(
+            image_path=None,
+            frame_index=i,
+            keypoints_xyv=np.array(
+                [[[50, 50, 2], [60, 42, 2], [60, 58, 2], [110, 50, 2], [0, 0, 0]]],
+                dtype=np.float32,
+            ),
+            source_group="lab_a",
+            image_rgb=imgs[i],
+            metadata={"bboxes": [[35.0, 32.0, 90.0, 40.0]]},
+            defined_mask=np.array([1.0, 1.0, 1.0, 1.0, 0.0], dtype=np.float32),
+        )
+        for i in range(4)
+    ]
+    td_dir = tmp_path / "td_run"
+    td_res = train_topdown_pose(
+        samples[:3],
+        samples[3:],
+        td_dir,
+        pose_schema=schema,
+        config=TopDownTrainConfig(
+            backbone="shufflenet_v2",
+            pretrained=False,
+            input_size=(128, 128),
+            epochs=2,
+            batch_size=2,
+            device="cpu",
+            export_onnx=_HAS_ONNX_STACK,
+            balanced_group_sampling=False,
+        ),
+    )
+    assert td_res.best_checkpoint.is_file()
+
+    # Channel slicing into 3-kp subset top-down model:
+    sub_td = TopDownPoseNet(
+        TopDownPoseConfig(
+            num_keypoints=3,
+            backbone="shufflenet_v2",
+            input_size=(128, 128),
+            pretrained=False,
+            keypoint_names=("snout", "leftear", "tailbase"),
+        )
+    )
+    sl_info = load_topdown_init_weights(
+        sub_td, td_res.best_checkpoint, init_mode="finetune"
+    )
+    assert sl_info["sliced_tensors"] > 0
+    assert sl_info["matched_keypoints"] == {
+        "snout": "nose",
+        "leftear": "left_ear",
+        "tailbase": "tail_base",
+    }
+
+    # Same-vocabulary keypoint_map must permute head channels (e.g., Hungarian matching):
+    perm_td = TopDownPoseNet(
+        TopDownPoseConfig(
+            num_keypoints=5,
+            backbone="shufflenet_v2",
+            input_size=(128, 128),
+            pretrained=False,
+            keypoint_names=tuple(schema.keypoints),
+        )
+    )
+    from annolid.utils.safe_torch_load import safe_torch_load
+
+    orig_payload = safe_torch_load(td_res.best_checkpoint, map_location="cpu")
+    perm_info = load_topdown_init_weights(
+        perm_td,
+        td_res.best_checkpoint,
+        init_mode="finetune",
+        keypoint_map={"nose": "tail_base", "tail_base": "nose"},
+    )
+    assert perm_info["sliced_tensors"] >= 2
+    assert torch.allclose(
+        perm_td.head.weight[0], orig_payload["model_state"]["head.weight"][3]
+    )
+    assert torch.allclose(
+        perm_td.head.weight[3], orig_payload["model_state"]["head.weight"][0]
+    )
+
+    # PyTorch vs ONNX numerical parity & cross-architecture distillation:
+    pred_pt = TopDownPosePredictor(
+        td_res.best_checkpoint, backend="torch", device="cpu", flip_tta=True
+    )
+    pds_pt, _ = pred_pt.predict_samples_with_gt_bboxes(samples[:2])
+    assert len(pds_pt.frames) == 2 and len(pds_pt.frames[0].instances) == 1
+    if _HAS_ONNX_STACK and td_res.onnx_path is not None:
+        pred_ort = TopDownPosePredictor(
+            td_res.onnx_path,
+            backend="onnx",
+            device="cpu",
+            ort_provider="cpu",
+            flip_tta=True,
+        )
+        pds_ort, _ = pred_ort.predict_samples_with_gt_bboxes(samples[:2])
+        for kp in schema.keypoints:
+            a = pds_pt.frames[0].instances[0].keypoints[kp]
+            b = pds_ort.frames[0].instances[0].keypoints[kp]
+            assert abs(a.x - b.x) < 0.5 and abs(a.y - b.y) < 0.5
+
+    # Cross-arch distillation fills undefined slot 4 (mid_back) while preserving GT slot 0:
+    distilled, dist_stats = distill_panoptic_samples_from_topdown(
+        samples[:2], pred_pt, schema, distill_threshold=0.0
+    )
+    assert dist_stats["slots_filled"] >= 2
+    assert float(distilled[0].defined_mask[4]) == 1.0
+    assert np.allclose(
+        distilled[0].keypoints_xyv[:, 0, :], samples[0].keypoints_xyv[:, 0, :]
+    )
+
+    # Detector-free CascadePosePredictor (FastPose detector -> TopDown refiner):
+    det_ckpt = tmp_path / "det_fp.pt"
+    det_cfg = FastPoseConfig(
+        num_keypoints=5,
+        mode="multi",
+        variant="nano",
+        input_size=(128, 128),
+        keypoint_names=tuple(schema.keypoints),
+        backbone="repres",
+    )
+    det_m = FastPoseNet(det_cfg).eval()
+    torch.save(
+        {
+            "format": "annolid_fastpose_v1",
+            "config": det_cfg.to_dict(),
+            "schema": schema.to_dict(),
+            "model_state": det_m.state_dict(),
+        },
+        det_ckpt,
+    )
+    det_pred = FastPosePredictor(
+        det_ckpt, backend="torch", device="cpu", center_threshold=0.0, kp_threshold=0.0
+    )
+    casc = CascadePosePredictor(det_pred, pred_pt)
+    casc_ds, _ = casc.predict_samples(samples[:2])
+    assert len(casc_ds.frames) == 2

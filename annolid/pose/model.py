@@ -94,9 +94,7 @@ class FastPoseConfig:
     symmetry_pairs: Tuple[Tuple[int, int], ...] = ()
     stride: int = 4  # center map stride (multi) or legacy stride
     kp_stride: int = 2  # keypoint heatmap stride (2 for v2 high-res, 4 for legacy v1)
-    backbone: str = (
-        "repres"  # "repres" | "resnet18" | "shufflenet_v2" | "mobilenet_v3_small"
-    )
+    backbone: str = "repres"  # "repres" | "resnet18" | "shufflenet_v2" | "mobilenet_v3_small" | "hrnet_w18_small_v2" | "hrnet_w32"
     pretrained: bool = False
     use_sppf: bool = True
 
@@ -603,6 +601,129 @@ class _MobileNetV3SmallTruncatedEncoder(nn.Module):
         _fuse_sequential_conv_bns(self)
 
 
+class _HRNetEncoder(nn.Module):
+    """True 4-stage parallel multi-resolution HRNet encoder (``hrnet_w32`` / ``hrnet_w18_small_v2``).
+
+    Strips ImageNet classification head modules (``incre_modules``, ``downsamp_modules``,
+    ``final_layer``, ``classifier``) and returns ``(s2, s4, s8, s16)`` for :class:`FastPoseNet`
+    plus ``forward_stage4(x) -> [s4, s8, s16, s32]`` for :class:`TopDownPoseNet`.
+    """
+
+    def __init__(
+        self,
+        *,
+        arch: str = "hrnet_w32",
+        pretrained: bool = True,
+        in_channels: int = 3,
+    ) -> None:
+        super().__init__()
+        import timm
+
+        arch_norm = str(arch).strip().lower()
+        if arch_norm not in {"hrnet_w32", "hrnet_w18_small_v2", "hrnet_w18"}:
+            raise ValueError(
+                f"Unsupported HRNet variant {arch!r}; expected 'hrnet_w32', "
+                "'hrnet_w18_small_v2', or 'hrnet_w18'."
+            )
+        self.arch = arch_norm
+        try:
+            net = timm.create_model(
+                arch_norm,
+                pretrained=bool(pretrained and int(in_channels) == 3),
+            )
+        except Exception:
+            # Offline fallback when pretrained weights are not cached locally.
+            net = timm.create_model(arch_norm, pretrained=False)
+
+        if int(in_channels) != 3:
+            self.conv1: nn.Conv2d = nn.Conv2d(
+                int(in_channels), 64, kernel_size=3, stride=2, padding=1, bias=False
+            )
+        else:
+            self.conv1 = net.conv1
+        self.bn1: nn.Module = net.bn1
+        self.act1: nn.Module = net.act1
+        self.conv2: nn.Conv2d = net.conv2
+        self.bn2: nn.Module = net.bn2
+        self.act2: nn.Module = net.act2
+        self.layer1: nn.Module = net.layer1
+        self.transition1: nn.ModuleList = net.transition1
+        self.stage2: nn.Module = net.stage2
+        self.transition2: nn.ModuleList = net.transition2
+        self.stage3: nn.Module = net.stage3
+        self.transition3: nn.ModuleList = net.transition3
+        self.stage4: nn.Module = net.stage4
+
+        if arch_norm == "hrnet_w32":
+            self.stage4_channels = (32, 64, 128, 256)
+        elif arch_norm in {"hrnet_w18_small_v2", "hrnet_w18"}:
+            self.stage4_channels = (18, 36, 72, 144)
+        self.out_channels = (
+            64,
+            self.stage4_channels[0],
+            self.stage4_channels[1],
+            self.stage4_channels[2],
+        )
+
+    def _run_stages(self, x: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        s2 = self.act1(self.bn1(self.conv1(x)))
+        y = self.act2(self.bn2(self.conv2(s2)))
+        y = self.layer1(y)
+        xl = [t(y) for t in self.transition1]
+        yl = self.stage2(xl)
+        xl = [
+            t(yl[-1]) if not isinstance(t, nn.Identity) else yl[i]
+            for i, t in enumerate(self.transition2)
+        ]
+        yl = self.stage3(xl)
+        xl = [
+            t(yl[-1]) if not isinstance(t, nn.Identity) else yl[i]
+            for i, t in enumerate(self.transition3)
+        ]
+        yl = self.stage4(xl)
+        return s2, list(yl)
+
+    def forward_stage4(self, x: torch.Tensor) -> List[torch.Tensor]:
+        """Return all four stage-4 parallel multi-resolution streams ``[s4, s8, s16, s32]``."""
+        _s2, yl = self._run_stages(x)
+        return yl
+
+    def forward(
+        self, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        s2, yl = self._run_stages(x)
+        return s2, yl[0], yl[1], yl[2]
+
+    @torch.no_grad()
+    def fuse(self) -> None:
+        """Algebraically fold every Conv2d + BatchNorm2d pair across all 4 HRNet stages."""
+        for mod in self.modules():
+            for cname, bname in (
+                ("conv1", "bn1"),
+                ("conv2", "bn2"),
+                ("conv3", "bn3"),
+            ):
+                conv = getattr(mod, cname, None)
+                bn = getattr(mod, bname, None)
+                if isinstance(conv, nn.Conv2d) and isinstance(bn, nn.BatchNorm2d):
+                    w, b = _fuse_conv_bn_weights(conv, bn)
+                    fused = nn.Conv2d(
+                        conv.in_channels,
+                        conv.out_channels,
+                        kernel_size=conv.kernel_size,
+                        stride=conv.stride,
+                        padding=conv.padding,
+                        dilation=conv.dilation,
+                        groups=conv.groups,
+                        bias=True,
+                    ).to(device=w.device, dtype=w.dtype)
+                    fused.weight.copy_(w)
+                    fused.bias.copy_(b)
+                    setattr(mod, cname, fused)
+                    setattr(mod, bname, nn.Identity())
+        _fuse_sequential_conv_bns(self)
+
+
 class _RepResEncoder(nn.Module):
     """Hardware-friendly dense 3x3 RepRes encoder returning ``(s2, s4, s8, s16)``."""
 
@@ -846,6 +967,15 @@ class FastPoseNet(nn.Module):
             if str(config.variant).lower() == "nano":
                 fpn_dim = min(fpn_dim, 48)
                 p2_dim = min(p2_dim, 24)
+        elif bb_name in {"hrnet_w32", "hrnet_w18_small_v2", "hrnet_w18"}:
+            self.encoder = _HRNetEncoder(
+                arch=bb_name,
+                pretrained=bool(config.pretrained),
+                in_channels=int(config.in_channels),
+            )
+            c0, c1, c2, c3 = self.encoder.out_channels
+            fpn_dim = max(fpn_dim, 96 if bb_name == "hrnet_w32" else 64)
+            p2_dim = max(p2_dim, 48 if bb_name == "hrnet_w32" else 32)
         elif bb_name == "repres":
             self.encoder = _RepResEncoder(
                 in_channels=int(config.in_channels),
@@ -857,11 +987,12 @@ class FastPoseNet(nn.Module):
             raise ValueError(
                 "Legacy FastPose v1 ('convnext_dw') checkpoints are not supported in "
                 "FastPose v2+. Please retrain with a v2 backbone ('repres', 'resnet18', "
-                "'shufflenet_v2', or 'mobilenet_v3_small')."
+                "'shufflenet_v2', 'mobilenet_v3_small', 'hrnet_w18_small_v2', or 'hrnet_w32')."
             )
         else:
             raise ValueError(
-                f"Unsupported FastPose backbone {config.backbone!r}; expected 'repres', 'resnet18', 'shufflenet_v2', or 'mobilenet_v3_small'."
+                f"Unsupported FastPose backbone {config.backbone!r}; expected 'repres', "
+                "'resnet18', 'shufflenet_v2', 'mobilenet_v3_small', 'hrnet_w18_small_v2', or 'hrnet_w32'."
             )
 
         # Global receptive field pyramid pooling at stride-16 (toggleable for ablations).

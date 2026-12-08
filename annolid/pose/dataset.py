@@ -67,6 +67,9 @@ class PoseSample:
     image_rgb: Optional[np.ndarray] = None  # optional in-memory RGB cache
     instance_names: Tuple[str, ...] = ()
     metadata: Dict[str, Any] = field(default_factory=dict)
+    defined_mask: Optional[np.ndarray] = (
+        None  # optional (K,) float32 in {0, 1}; 0 = undefined in source dataset
+    )
 
 
 @dataclass(frozen=True)
@@ -1175,17 +1178,23 @@ def load_video_pose_samples(
     return samples, schema, gt_dataset
 
 
-def augment_pose_sample(
+def _augment_pose_sample_impl(
     img_rgb: np.ndarray,
     kps_xyv: np.ndarray,
     *,
     cfg: PoseAugmentConfig,
     symmetry_pairs: Sequence[Tuple[int, int]],
     rng: np.random.Generator,
-) -> Tuple[np.ndarray, np.ndarray]:
+    defined_mask: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
     """Apply pose-aware geometric + photometric augmentations with symmetry-safe flips."""
     img = img_rgb.copy()
     kps = kps_xyv.astype(np.float32, copy=True)
+    def_m = (
+        None
+        if defined_mask is None
+        else np.asarray(defined_mask, dtype=np.float32).copy()
+    )
     h, w = int(img.shape[0]), int(img.shape[1])
 
     # 1. Symmetry-preserving horizontal flip.
@@ -1199,6 +1208,10 @@ def augment_pose_sample(
                     tmp = kps[:, left_i, :].copy()
                     kps[:, left_i, :] = kps[:, right_i, :]
                     kps[:, right_i, :] = tmp
+        if def_m is not None:
+            for left_i, right_i in symmetry_pairs:
+                if left_i < def_m.shape[0] and right_i < def_m.shape[0]:
+                    def_m[left_i], def_m[right_i] = def_m[right_i], def_m[left_i]
 
     # 2. Symmetry-preserving vertical flip (for top-down arenas).
     if cfg.vflip_prob > 0.0 and float(rng.random()) < float(cfg.vflip_prob):
@@ -1211,6 +1224,10 @@ def augment_pose_sample(
                     tmp = kps[:, left_i, :].copy()
                     kps[:, left_i, :] = kps[:, right_i, :]
                     kps[:, right_i, :] = tmp
+        if def_m is not None:
+            for left_i, right_i in symmetry_pairs:
+                if left_i < def_m.shape[0] and right_i < def_m.shape[0]:
+                    def_m[left_i], def_m[right_i] = def_m[right_i], def_m[left_i]
 
     # 3. Random affine (rotation + scale + translation).
     angle = (
@@ -1278,6 +1295,26 @@ def augment_pose_sample(
         fill_val = int(rng.integers(40, 200))
         img[cy : cy + ch, cx : cx + cw] = fill_val
 
+    return img, kps, def_m
+
+
+def augment_pose_sample(
+    img_rgb: np.ndarray,
+    kps_xyv: np.ndarray,
+    *,
+    cfg: PoseAugmentConfig,
+    symmetry_pairs: Sequence[Tuple[int, int]],
+    rng: np.random.Generator,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Apply pose-aware geometric + photometric augmentations with symmetry-safe flips."""
+    img, kps, _dm = _augment_pose_sample_impl(
+        img_rgb,
+        kps_xyv,
+        cfg=cfg,
+        symmetry_pairs=symmetry_pairs,
+        rng=rng,
+        defined_mask=None,
+    )
     return img, kps
 
 
@@ -1316,6 +1353,7 @@ def build_single_targets(
     kp_stride: Optional[int] = None,
     sigma_hm: Optional[float] = None,
     sigma_simcc: float = 3.0,
+    defined_mask: Optional[np.ndarray] = None,
 ) -> Dict[str, torch.Tensor]:
     """Build single-animal supervision tensors (supports stride-2 or stride-4 heatmaps)."""
     h_in, w_in = int(input_hw[0]), int(input_hw[1])
@@ -1326,6 +1364,16 @@ def build_single_targets(
     eff_sigma = (
         float(sigma_hm) if sigma_hm is not None else (2.2 if eff_stride <= 2 else 1.8)
     )
+
+    if defined_mask is None:
+        def_m = np.ones((k,), dtype=np.float32)
+    else:
+        def_m = (
+            np.asarray(defined_mask, dtype=np.float32).reshape(-1)[:k] > 0.5
+        ).astype(np.float32)
+        if def_m.shape[0] < k:
+            pad = np.ones((k - def_m.shape[0],), dtype=np.float32)
+            def_m = np.concatenate([def_m, pad], axis=0)
 
     hm = np.zeros((k, h_k, w_k), dtype=np.float32)
     simcc_x = np.zeros((k, w_in), dtype=np.float32)
@@ -1341,7 +1389,7 @@ def build_single_targets(
         inv_2s2 = 1.0 / (2.0 * float(sigma_simcc) ** 2)
 
         for ki in range(k):
-            if inst[ki, 2] <= 0:
+            if def_m[ki] <= 0.5 or inst[ki, 2] <= 0:
                 continue
             x, y = float(inst[ki, 0]), float(inst[ki, 1])
             if not (0.0 <= x < float(w_in) and 0.0 <= y < float(h_in)):
@@ -1364,6 +1412,7 @@ def build_single_targets(
         "simcc_y": torch.from_numpy(simcc_y),
         "coords": torch.from_numpy(coords),
         "valid": torch.from_numpy(valid),
+        "defined_mask": torch.from_numpy(def_m),
     }
 
 
@@ -1378,6 +1427,8 @@ def build_multi_targets(
     sigma_kp: Optional[float] = None,
     adaptive_sigma: bool = True,
     kp_offset_radius: int = 1,
+    defined_mask: Optional[np.ndarray] = None,
+    center_keypoint_indices: Optional[Sequence[int]] = None,
 ) -> Dict[str, torch.Tensor]:
     """Build single-stage multi-animal CenterPose (stride-4) + Local Heatmap Snap (stride-2/4) targets.
 
@@ -1386,6 +1437,8 @@ def build_multi_targets(
     attenuated so adjacent animals do not merge into one unimodal heatmap peak.
     ``kp_offset_radius=1`` supervises local keypoint sub-pixel offsets across a
     nearest-owner 3x3 neighborhood rather than a single integer cell.
+    ``defined_mask`` (FastPose v2.3) implements SuperAnimal keypoint gradient masking
+    for heterogeneous panoptic multi-dataset training.
     """
     h_in, w_in = int(input_hw[0]), int(input_hw[1])
     h_c = h_in // int(stride)
@@ -1398,6 +1451,22 @@ def build_multi_targets(
         float(sigma_kp)
         if sigma_kp is not None
         else (1.45 if eff_kp_stride <= 2 else 1.15)
+    )
+
+    if defined_mask is None:
+        def_m = np.ones((k,), dtype=np.float32)
+    else:
+        def_m = (
+            np.asarray(defined_mask, dtype=np.float32).reshape(-1)[:k] > 0.5
+        ).astype(np.float32)
+        if def_m.shape[0] < k:
+            pad = np.ones((k - def_m.shape[0],), dtype=np.float32)
+            def_m = np.concatenate([def_m, pad], axis=0)
+
+    core_idx_set = (
+        {int(i) for i in center_keypoint_indices if 0 <= int(i) < k}
+        if center_keypoint_indices
+        else None
     )
 
     center_hm = np.zeros((1, h_c, w_c), dtype=np.float32)
@@ -1422,15 +1491,24 @@ def build_multi_targets(
         valid_pts = [
             (ki, float(inst[ki, 0]), float(inst[ki, 1]))
             for ki in range(k)
-            if inst[ki, 2] > 0
+            if def_m[ki] > 0.5
+            and inst[ki, 2] > 0
             and 0.0 <= float(inst[ki, 0]) < float(w_in)
             and 0.0 <= float(inst[ki, 1]) < float(h_in)
         ]
         if not valid_pts:
             continue
 
-        xs = [p[1] for p in valid_pts]
-        ys = [p[2] for p in valid_pts]
+        center_pts = (
+            [p for p in valid_pts if p[0] in core_idx_set]
+            if core_idx_set is not None
+            else valid_pts
+        )
+        if not center_pts:
+            center_pts = valid_pts
+
+        xs = [p[1] for p in center_pts]
+        ys = [p[2] for p in center_pts]
         cx_px = 0.5 * (min(xs) + max(xs))
         cy_px = 0.5 * (min(ys) + max(ys))
         cx_g = cx_px / float(stride) - 0.5
@@ -1549,6 +1627,7 @@ def build_multi_targets(
         "kp_hm": torch.from_numpy(kp_hm),
         "kp_offsets": torch.from_numpy(kp_offsets),
         "kp_off_mask": torch.from_numpy(kp_off_mask),
+        "kp_defined_mask": torch.from_numpy(def_m),
     }
 
 
@@ -1572,6 +1651,7 @@ class FastPoseTorchDataset(Dataset):
         sigma_kp: Optional[float] = None,
         adaptive_sigma: bool = True,
         kp_offset_radius: int = 1,
+        center_keypoint_indices: Optional[Sequence[int]] = None,
     ) -> None:
         self.samples = list(samples)
         self.mode = str(mode).strip().lower()
@@ -1589,6 +1669,11 @@ class FastPoseTorchDataset(Dataset):
         self.sigma_kp = None if sigma_kp is None else float(sigma_kp)
         self.adaptive_sigma = bool(adaptive_sigma)
         self.kp_offset_radius = int(kp_offset_radius)
+        self.center_keypoint_indices = (
+            tuple(int(i) for i in center_keypoint_indices)
+            if center_keypoint_indices
+            else None
+        )
 
     def set_epoch(self, epoch: int) -> None:
         self._epoch = int(epoch)
@@ -1613,13 +1698,14 @@ class FastPoseTorchDataset(Dataset):
         img_lb, kps_lb, _meta = letterbox_image_and_keypoints(
             rgb, sample.keypoints_xyv, self.input_hw
         )
-        if self.cache_images and len(self._lb_cache) < 2048:
+        if self.cache_images and len(self._lb_cache) < 6144:
             self._lb_cache[index] = (img_lb, kps_lb)
         return img_lb, kps_lb
 
     def __getitem__(self, index: int) -> Dict[str, Any]:
         sample = self.samples[index]
         img_lb, kps_lb = self._read_letterboxed(index)
+        def_mask = sample.defined_mask
 
         if self.augment is not None and self.augment.enabled:
             h_seed = int.from_bytes(
@@ -1629,12 +1715,13 @@ class FastPoseTorchDataset(Dataset):
                 "little",
             )
             rng = np.random.default_rng(h_seed)
-            img_lb, kps_lb = augment_pose_sample(
+            img_lb, kps_lb, def_mask = _augment_pose_sample_impl(
                 img_lb,
                 kps_lb,
                 cfg=self.augment,
                 symmetry_pairs=self.symmetry_pairs,
                 rng=rng,
+                defined_mask=def_mask,
             )
 
         x_tensor = torch.from_numpy(normalize_rgb_to_chw(img_lb))
@@ -1645,6 +1732,7 @@ class FastPoseTorchDataset(Dataset):
                 stride=self.stride,
                 kp_stride=self.kp_stride,
                 num_keypoints=self.num_keypoints,
+                defined_mask=def_mask,
             )
         else:
             targets = build_multi_targets(
@@ -1657,6 +1745,8 @@ class FastPoseTorchDataset(Dataset):
                 sigma_kp=self.sigma_kp,
                 adaptive_sigma=self.adaptive_sigma,
                 kp_offset_radius=self.kp_offset_radius,
+                defined_mask=def_mask,
+                center_keypoint_indices=self.center_keypoint_indices,
             )
         return {
             "image": x_tensor,

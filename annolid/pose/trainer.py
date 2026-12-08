@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from annolid.annotation.pose_interop.model import PoseDataset
 from annolid.annotation.pose_schema import PoseSchema
@@ -108,6 +108,20 @@ class FastPoseTrainConfig:
     adaptive_target_sigma: bool = True
     kp_offset_radius: int = 1
     center_offset_beta: float = 0.012
+    # FastPose v2.3 SuperAnimal-inspired panoptic & continual fine-tuning options:
+    init_weights: Optional[str] = None
+    init_mode: str = (
+        "finetune"  # "finetune" (encoder+FPN+head) | "transfer" (encoder+FPN only)
+    )
+    memory_replay: bool = False
+    replay_threshold: float = 0.65
+    freeze_bn_stats: Optional[bool] = (
+        None  # None = auto-freeze when init_weights is set and len(train) < 64
+    )
+    balanced_group_sampling: bool = False
+    balanced_group_power: float = 1.0
+    center_keypoint_indices: Optional[Tuple[int, ...]] = None
+    keypoint_map: Optional[Dict[str, str]] = None
 
 
 @dataclass(frozen=True)
@@ -425,6 +439,37 @@ def train_fastpose(
 
     device = resolve_torch_device(cfg.device)
     model = FastPoseNet(model_cfg).to(device)
+
+    init_info: Optional[Dict[str, Any]] = None
+    replay_info: Optional[Dict[str, Any]] = None
+    if cfg.init_weights:
+        from annolid.pose.panoptic import (
+            build_memory_replay_samples,
+            load_fastpose_init_weights,
+        )
+
+        init_info = load_fastpose_init_weights(
+            model,
+            cfg.init_weights,
+            init_mode=str(cfg.init_mode or "finetune"),
+            target_keypoint_names=kp_names,
+            keypoint_map=cfg.keypoint_map,
+        )
+        if bool(cfg.memory_replay):
+            tr_list, replay_info = build_memory_replay_samples(
+                tr_list,
+                init_weights=cfg.init_weights,
+                target_schema=schema,
+                device=str(cfg.device),
+                replay_threshold=float(cfg.replay_threshold),
+                batch_size=max(1, int(cfg.batch_size)),
+            )
+
+    should_freeze_bn = (
+        bool(cfg.freeze_bn_stats)
+        if cfg.freeze_bn_stats is not None
+        else (bool(cfg.init_weights) and len(tr_list) < 64)
+    )
     ema = _ModelEMA(model, decay=float(cfg.ema_decay)) if cfg.ema_decay > 0.0 else None
 
     eff_aug = (
@@ -448,6 +493,7 @@ def train_fastpose(
         sigma_kp=cfg.sigma_kp,
         adaptive_sigma=bool(cfg.adaptive_target_sigma),
         kp_offset_radius=int(cfg.kp_offset_radius),
+        center_keypoint_indices=cfg.center_keypoint_indices,
     )
     val_ds = FastPoseTorchDataset(
         va_list,
@@ -463,13 +509,30 @@ def train_fastpose(
         sigma_kp=cfg.sigma_kp,
         adaptive_sigma=bool(cfg.adaptive_target_sigma),
         kp_offset_radius=int(cfg.kp_offset_radius),
+        center_keypoint_indices=cfg.center_keypoint_indices,
     )
 
     eff_batch = max(1, min(int(cfg.batch_size), len(train_ds)))
+    train_sampler = None
+    if bool(cfg.balanced_group_sampling) and len(tr_list) > 1:
+        from annolid.pose.panoptic import compute_balanced_group_weights
+
+        weights = compute_balanced_group_weights(
+            tr_list, power=float(cfg.balanced_group_power)
+        )
+        gen = torch.Generator()
+        gen.manual_seed(int(cfg.seed))
+        train_sampler = WeightedRandomSampler(
+            weights=torch.as_tensor(weights, dtype=torch.double),
+            num_samples=len(tr_list),
+            replacement=True,
+            generator=gen,
+        )
     train_loader = DataLoader(
         train_ds,
         batch_size=eff_batch,
-        shuffle=True,
+        shuffle=(train_sampler is None),
+        sampler=train_sampler,
         num_workers=int(cfg.num_workers),
         drop_last=False,
     )
@@ -490,7 +553,10 @@ def train_fastpose(
         center_offset_beta=float(cfg.center_offset_beta),
     )
 
-    if bool(cfg.pretrained) and str(cfg.backbone).lower() != "repres":
+    use_split_lr = (
+        bool(cfg.pretrained) and str(cfg.backbone).lower() != "repres"
+    ) or bool(cfg.init_weights)
+    if use_split_lr:
         param_groups = [
             {
                 "params": model.backbone_parameters(),
@@ -554,6 +620,10 @@ def train_fastpose(
                 break
             train_ds.set_epoch(epoch)
             model.train()
+            if should_freeze_bn:
+                from annolid.pose.panoptic import _freeze_batchnorm_stats
+
+                _freeze_batchnorm_stats(model)
             running_loss = 0.0
             n_steps = 0
 
@@ -692,6 +762,9 @@ def train_fastpose(
         "best_epoch": int(best_epoch),
         "best_val_loss": float(best_val_loss),
         "best_val_rmse_px": best_val_rmse,
+        "init_info": init_info,
+        "memory_replay_info": replay_info,
+        "freeze_bn_stats": bool(should_freeze_bn),
     }
     _atomic_torch_save({**base_payload, "model_state": best_state}, best_ckpt)
     _atomic_torch_save({**base_payload, "model_state": last_state}, last_ckpt)
