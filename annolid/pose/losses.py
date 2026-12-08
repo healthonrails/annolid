@@ -102,6 +102,7 @@ class FastPoseLoss(nn.Module):
         input_hw: Tuple[int, int] = (256, 256),
         stride: int = 4,
         bone_weight: Optional[float] = None,
+        center_offset_beta: float = 0.012,
     ) -> None:
         super().__init__()
         self.mode = str(mode).strip().lower()
@@ -109,6 +110,7 @@ class FastPoseLoss(nn.Module):
         self.input_hw = (int(input_hw[0]), int(input_hw[1]))
         self.stride = int(stride)
         self.bone_weight = None if bone_weight is None else float(bone_weight)
+        self.center_offset_beta = float(center_offset_beta)
 
     def forward(
         self,
@@ -234,7 +236,7 @@ class FastPoseLoss(nn.Module):
             F.smooth_l1_loss(
                 pred_coff / grid_scale,
                 gt_coff / grid_scale,
-                beta=0.03,
+                beta=self.center_offset_beta,
                 reduction="none",
             ).sum(dim=2)
             * c_valid
@@ -270,10 +272,10 @@ class FastPoseLoss(nn.Module):
         bw_multi = 18.0 if self.bone_weight is None else self.bone_weight
         total = (
             1.5 * c_hm_loss
-            + 2.0 * k_hm_loss
+            + 2.5 * k_hm_loss
             + 40.0 * coff_loss
             + bw_multi * b_loss
             + 0.8 * c_vis_loss
-            + 4.0 * koff_loss
+            + 5.0 * koff_loss
         )
         return total, {}

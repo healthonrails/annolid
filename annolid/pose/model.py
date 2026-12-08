@@ -1065,161 +1065,34 @@ def decode_multi_animal(
     *,
     input_hw: Tuple[int, int],
     center_threshold: float = 0.35,
-    kp_threshold: float = 0.20,
+    kp_threshold: float = 0.15,
     snap_radius_px: float = 18.0,
     max_instances: int = 16,
-    nms_radius_px: float = 6.5,
+    nms_radius_px: float = 4.5,
     claim_penalty: float = 0.25,
     use_kp_snap: bool = True,
+    exclusive_assignment: str = "hungarian",
+    pose_nms_oks: float = 0.70,
 ) -> List[List[Dict[str, Any]]]:
-    """Decode Stride-4 CenterPose + Stride-2 Local Keypoint Snap with exclusive peak matching."""
-    center_hm = torch.sigmoid(outputs["center_logits"])  # (B, 1, H_c, W_c)
-    center_off = outputs["center_offsets"]  # (B, 2K, H_c, W_c)
-    center_vis = torch.sigmoid(outputs["center_kp_vis"])  # (B, K, H_c, W_c)
-    kp_hm = torch.sigmoid(outputs["kp_logits"])  # (B, K, H_k, W_k)
-    kp_off = outputs["kp_offsets"]  # (B, 2K, H_k, W_k)
+    """Decode Stride-4 CenterPose + Stride-2 Local Keypoint Snap with Hungarian matching & Pose-OKS NMS."""
+    import numpy as np
 
-    b, _1, hc, wc = center_hm.shape
-    _b, k, hk, wk = kp_hm.shape
-    h_in, w_in = int(input_hw[0]), int(input_hw[1])
-    c_stride_x = float(w_in) / float(wc)
-    c_stride_y = float(h_in) / float(hc)
-    k_stride_x = float(w_in) / float(wk)
-    k_stride_y = float(h_in) / float(hk)
+    from annolid.pose.predictor import _decode_multi_np
 
-    center_max = F.max_pool2d(center_hm, kernel_size=3, stride=1, padding=1)
-    center_peaks = center_hm * (center_hm == center_max).to(center_hm.dtype)
-
-    kp_max = F.max_pool2d(kp_hm, kernel_size=3, stride=1, padding=1)
-    kp_peaks = kp_hm * (kp_hm == kp_max).to(kp_hm.dtype)
-
-    c_peaks_np = center_peaks[:, 0].detach().cpu().numpy()
-    c_off_np = center_off.detach().cpu().numpy()
-    c_vis_np = center_vis.detach().cpu().numpy()
-    k_hm_np = kp_hm.detach().cpu().numpy()
-    k_peaks_np = kp_peaks.detach().cpu().numpy()
-    k_off_np = kp_off.detach().cpu().numpy()
-
-    snap_rx = max(1, int(math.ceil(float(snap_radius_px) / max(k_stride_x, 1e-6))))
-    snap_ry = max(1, int(math.ceil(float(snap_radius_px) / max(k_stride_y, 1e-6))))
-    sigma_px = max(4.0, 0.45 * float(snap_radius_px))
-
-    batch_results: List[List[Dict[str, Any]]] = []
-    for bi in range(b):
-        c_map = c_peaks_np[bi]
-        ys, xs = (c_map >= float(center_threshold)).nonzero()
-        if len(ys) == 0:
-            batch_results.append([])
-            continue
-
-        order = sorted(
-            range(len(ys)), key=lambda idx: float(c_map[ys[idx], xs[idx]]), reverse=True
-        )
-        kept_centers: List[Tuple[float, float]] = []
-        claimed_peaks: set[Tuple[int, int, int]] = set()
-        instances: List[Dict[str, Any]] = []
-
-        for idx in order:
-            if len(instances) >= int(max_instances):
-                break
-            cy_i = int(ys[idx])
-            cx_i = int(xs[idx])
-            c_score = float(c_map[cy_i, cx_i])
-            cx_px = (cx_i + 0.5) * c_stride_x
-            cy_px = (cy_i + 0.5) * c_stride_y
-
-            if any(
-                math.hypot(cx_px - kx, cy_px - ky) < float(nms_radius_px)
-                for kx, ky in kept_centers
-            ):
-                continue
-
-            keypoints: List[Tuple[float, float, float]] = []
-            valid_count = 0
-            for ki in range(k):
-                dx_s = float(c_off_np[bi, 2 * ki, cy_i, cx_i])
-                dy_s = float(c_off_np[bi, 2 * ki + 1, cy_i, cx_i])
-                vis_p = float(c_vis_np[bi, ki, cy_i, cx_i])
-
-                # Rough keypoint location in input pixels from stride-4 center + offset.
-                rx_px = (cx_i + dx_s + 0.5) * c_stride_x
-                ry_px = (cy_i + dy_s + 0.5) * c_stride_y
-
-                # Map rough pixel coordinate into stride-2 keypoint heatmap coordinates.
-                rkx = rx_px / k_stride_x - 0.5
-                rky = ry_px / k_stride_y - 0.5
-                x0 = max(0, int(math.floor(rkx)) - snap_rx)
-                x1 = min(wk - 1, int(math.ceil(rkx)) + snap_rx)
-                y0 = max(0, int(math.floor(rky)) - snap_ry)
-                y1 = min(hk - 1, int(math.ceil(rky)) + snap_ry)
-
-                best_score = -1.0
-                best_xy: Optional[Tuple[int, int]] = None
-                best_raw_hm = 0.0
-                if bool(use_kp_snap) and x1 >= x0 and y1 >= y0:
-                    patch = k_peaks_np[bi, ki, y0 : y1 + 1, x0 : x1 + 1]
-                    py_rel, px_rel = (patch > 0.05).nonzero()
-                    for pr, pc in zip(py_rel, px_rel):
-                        gy = y0 + int(pr)
-                        gx = x0 + int(pc)
-                        pk_px = (gx + 0.5) * k_stride_x
-                        pk_py = (gy + 0.5) * k_stride_y
-                        d_px = math.hypot(pk_px - rx_px, pk_py - ry_px)
-                        if d_px > float(snap_radius_px):
-                            continue
-                        hm_v = float(patch[pr, pc])
-                        aff = hm_v * math.exp(-0.5 * (d_px / sigma_px) ** 2)
-                        # Penalize peaks already claimed by a higher-confidence animal.
-                        if (ki, gx, gy) in claimed_peaks:
-                            aff *= float(claim_penalty)
-                        if aff > best_score:
-                            best_score = aff
-                            best_xy = (gx, gy)
-                            best_raw_hm = hm_v
-
-                if best_xy is not None and best_raw_hm >= float(kp_threshold):
-                    gx, gy = best_xy
-                    claimed_peaks.add((ki, gx, gy))
-                    ox = float(k_off_np[bi, 2 * ki, gy, gx])
-                    oy = float(k_off_np[bi, 2 * ki + 1, gy, gx])
-                    # Local 3x3 heatmap centroid blended with learned sub-pixel offset.
-                    ly0, ly1 = max(0, gy - 1), min(hk - 1, gy + 1)
-                    lx0, lx1 = max(0, gx - 1), min(wk - 1, gx + 1)
-                    lp = k_hm_np[bi, ki, ly0 : ly1 + 1, lx0 : lx1 + 1]
-                    lw = float(lp.sum())
-                    if lw > 1e-6:
-                        cx_loc = float(
-                            (lp * torch.arange(lx0, lx1 + 1).numpy()[None, :]).sum()
-                            / lw
-                        )
-                        cy_loc = float(
-                            (lp * torch.arange(ly0, ly1 + 1).numpy()[:, None]).sum()
-                            / lw
-                        )
-                    else:
-                        cx_loc, cy_loc = float(gx), float(gy)
-                    px_f = (0.5 * (gx + ox) + 0.5 * cx_loc + 0.5) * k_stride_x
-                    py_f = (0.5 * (gy + oy) + 0.5 * cy_loc + 0.5) * k_stride_y
-                    kp_sc = float(math.sqrt(max(0.0, best_raw_hm * max(vis_p, 0.25))))
-                    keypoints.append((px_f, py_f, kp_sc))
-                    valid_count += 1
-                elif vis_p >= max(float(kp_threshold), 0.35):
-                    keypoints.append((rx_px, ry_px, float(vis_p * c_score)))
-                    valid_count += 1
-                else:
-                    keypoints.append(
-                        (float("nan"), float("nan"), float(vis_p * c_score))
-                    )
-
-            if valid_count == 0:
-                continue
-            kept_centers.append((cx_px, cy_px))
-            instances.append(
-                {
-                    "score": c_score,
-                    "center": (cx_px, cy_px),
-                    "keypoints": keypoints,
-                }
-            )
-        batch_results.append(instances)
-    return batch_results
+    np_outputs = {
+        k: np.ascontiguousarray(v.detach().cpu().contiguous().numpy())
+        for k, v in outputs.items()
+    }
+    return _decode_multi_np(
+        np_outputs,
+        input_hw=input_hw,
+        center_threshold=center_threshold,
+        kp_threshold=kp_threshold,
+        snap_radius_px=snap_radius_px,
+        max_instances=max_instances,
+        nms_radius_px=nms_radius_px,
+        claim_penalty=claim_penalty,
+        use_kp_snap=use_kp_snap,
+        exclusive_assignment=exclusive_assignment,
+        pose_nms_oks=pose_nms_oks,
+    )

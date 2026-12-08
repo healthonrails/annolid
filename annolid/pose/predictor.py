@@ -36,6 +36,7 @@ from annolid.pose.export import (
     SINGLE_OUTPUT_NAMES,
     onnx_metadata_path_for,
 )
+from annolid.utils.assignment import solve_linear_assignment
 from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -131,14 +132,88 @@ def _decode_single_np(
 
 
 def _max_pool_3x3_np(arr: np.ndarray) -> np.ndarray:
-    """Fast 3x3 max filter over last two spatial axes using OpenCV dilate."""
-    out = np.empty_like(arr)
+    """Fast 3x3 max filter over last two spatial axes using OpenCV dilate.
+
+    Enforces C-contiguity so NHWC / ``channels_last`` strided arrays from
+    PyTorch CPU never produce copy-on-reshape views that discard dilated writes.
+    """
+    arr_c = np.ascontiguousarray(arr)
+    out = np.empty(arr_c.shape, dtype=arr_c.dtype, order="C")
     kernel = np.ones((3, 3), dtype=np.uint8)
-    flat = arr.reshape(-1, arr.shape[-2], arr.shape[-1])
-    out_flat = out.reshape(-1, arr.shape[-2], arr.shape[-1])
+    flat = arr_c.reshape(-1, arr_c.shape[-2], arr_c.shape[-1])
+    out_flat = out.reshape(-1, arr_c.shape[-2], arr_c.shape[-1])
     for i in range(flat.shape[0]):
         out_flat[i] = cv2.dilate(flat[i], kernel)
     return out
+
+
+def _pose_pair_oks_input_space(
+    kps_a: Sequence[Tuple[float, float, float]],
+    kps_b: Sequence[Tuple[float, float, float]],
+    *,
+    sigma: float = 0.08,
+) -> float:
+    """Compute symmetric Pose-OKS similarity between two decoded instances in input-px space."""
+    pts_a: List[Tuple[float, float]] = []
+    pts_b: List[Tuple[float, float]] = []
+    shared_d2: List[float] = []
+    for (ax, ay, _as), (bx, by, _bs) in zip(kps_a, kps_b):
+        va = math.isfinite(ax) and math.isfinite(ay)
+        vb = math.isfinite(bx) and math.isfinite(by)
+        if va:
+            pts_a.append((ax, ay))
+        if vb:
+            pts_b.append((bx, by))
+        if va and vb:
+            dx = ax - bx
+            dy = ay - by
+            shared_d2.append(dx * dx + dy * dy)
+    if not shared_d2:
+        return 0.0
+    xs = [p[0] for p in pts_a] + [p[0] for p in pts_b]
+    ys = [p[1] for p in pts_a] + [p[1] for p in pts_b]
+    bw = max(1.0, max(xs) - min(xs))
+    bh = max(1.0, max(ys) - min(ys))
+    diag = max(8.0, math.hypot(bw, bh))
+    area = max(64.0, bw * bh, (0.5 * diag) ** 2)
+    denom = 2.0 * area * (float(sigma) ** 2) * 2.0
+    if denom <= 1e-12:
+        return 0.0
+    return float(sum(math.exp(-d2 / denom) for d2 in shared_d2) / float(len(shared_d2)))
+
+
+def _refine_snapped_keypoint(
+    k_hm_bi_ki: np.ndarray,
+    k_off_bi: np.ndarray,
+    *,
+    ki: int,
+    gx: int,
+    gy: int,
+    hk: int,
+    wk: int,
+    k_stride_x: float,
+    k_stride_y: float,
+) -> Tuple[float, float]:
+    """Blend learned sub-pixel offset with power-sharpened 3x3 local heatmap centroid."""
+    ox = float(k_off_bi[2 * ki, gy, gx])
+    oy = float(k_off_bi[2 * ki + 1, gy, gx])
+    ly0, ly1 = max(0, gy - 1), min(hk - 1, gy + 1)
+    lx0, lx1 = max(0, gx - 1), min(wk - 1, gx + 1)
+    lp = np.maximum(k_hm_bi_ki[ly0 : ly1 + 1, lx0 : lx1 + 1], 0.0)
+    lp_w = lp * lp
+    lw = float(lp_w.sum())
+    if lw > 1e-8:
+        cx_loc = float(
+            (lp_w * np.arange(lx0, lx1 + 1, dtype=np.float32)[None, :]).sum() / lw
+        )
+        cy_loc = float(
+            (lp_w * np.arange(ly0, ly1 + 1, dtype=np.float32)[:, None]).sum() / lw
+        )
+    else:
+        cx_loc, cy_loc = float(gx), float(gy)
+    px_f = (0.5 * (gx + ox) + 0.5 * cx_loc + 0.5) * k_stride_x
+    py_f = (0.5 * (gy + oy) + 0.5 * cy_loc + 0.5) * k_stride_y
+    return float(px_f), float(py_f)
 
 
 def _decode_multi_np(
@@ -146,19 +221,27 @@ def _decode_multi_np(
     *,
     input_hw: Tuple[int, int],
     center_threshold: float = 0.35,
-    kp_threshold: float = 0.20,
+    kp_threshold: float = 0.15,
     snap_radius_px: float = 18.0,
     max_instances: int = 16,
-    nms_radius_px: float = 6.5,
+    nms_radius_px: float = 4.5,
     claim_penalty: float = 0.25,
     use_kp_snap: bool = True,
+    exclusive_assignment: str = "hungarian",
+    pose_nms_oks: float = 0.70,
 ) -> List[List[Dict[str, Any]]]:
-    """Pure-NumPy decoder for Stride-4 CenterPose + Stride-2 Local Keypoint Snap."""
-    center_hm = _sigmoid_np(outputs["center_logits"])
-    c_off_np = outputs["center_offsets"]
-    c_vis_np = _sigmoid_np(outputs["center_kp_vis"])
-    kp_hm = _sigmoid_np(outputs["kp_logits"])
-    k_off_np = outputs["kp_offsets"]
+    """Pure-NumPy FastPose v2.2 multi-animal decoder.
+
+    Combines Stride-4 CenterPose proposals with Stride-2 local keypoint snap,
+    globally optimal per-keypoint Hungarian (bipartite) peak assignment across
+    co-occurring instances, and Pose-OKS duplicate suppression so close social
+    huddles retain high recall without duplicate ghosts.
+    """
+    center_hm = _sigmoid_np(np.ascontiguousarray(outputs["center_logits"]))
+    c_off_np = np.ascontiguousarray(outputs["center_offsets"])
+    c_vis_np = _sigmoid_np(np.ascontiguousarray(outputs["center_kp_vis"]))
+    kp_hm = _sigmoid_np(np.ascontiguousarray(outputs["kp_logits"]))
+    k_off_np = np.ascontiguousarray(outputs["kp_offsets"])
 
     b, _1, hc, wc = center_hm.shape
     _b, k, hk, wk = kp_hm.shape
@@ -174,6 +257,13 @@ def _decode_multi_np(
     snap_rx = max(1, int(math.ceil(float(snap_radius_px) / max(k_stride_x, 1e-6))))
     snap_ry = max(1, int(math.ceil(float(snap_radius_px) / max(k_stride_y, 1e-6))))
     sigma_px = max(4.0, 0.45 * float(snap_radius_px))
+    assign_mode = str(exclusive_assignment or "hungarian").strip().lower()
+    use_pose_nms = float(pose_nms_oks) > 0.0
+    cand_limit = (
+        min(32, max(int(max_instances) * 2, int(max_instances)))
+        if use_pose_nms
+        else int(max_instances)
+    )
 
     batch_results: List[List[Dict[str, Any]]] = []
     for bi in range(b):
@@ -186,12 +276,11 @@ def _decode_multi_np(
         order = sorted(
             range(len(ys)), key=lambda idx: float(c_map[ys[idx], xs[idx]]), reverse=True
         )
+        # Stage 1: Gather candidate center proposals (with light spatial pre-NMS).
+        candidates: List[Dict[str, Any]] = []
         kept_centers: List[Tuple[float, float]] = []
-        claimed_peaks: set[Tuple[int, int, int]] = set()
-        instances: List[Dict[str, Any]] = []
-
         for idx in order:
-            if len(instances) >= int(max_instances):
+            if len(candidates) >= cand_limit:
                 break
             cy_i = int(ys[idx])
             cx_i = int(xs[idx])
@@ -203,93 +292,221 @@ def _decode_multi_np(
                 for kx, ky in kept_centers
             ):
                 continue
-
-            keypoints: List[Tuple[float, float, float]] = []
-            valid_count = 0
+            rough: List[Tuple[float, float, float]] = []
             for ki in range(k):
                 dx_s = float(c_off_np[bi, 2 * ki, cy_i, cx_i])
                 dy_s = float(c_off_np[bi, 2 * ki + 1, cy_i, cx_i])
                 vis_p = float(c_vis_np[bi, ki, cy_i, cx_i])
                 rx_px = (cx_i + dx_s + 0.5) * c_stride_x
                 ry_px = (cy_i + dy_s + 0.5) * c_stride_y
-
-                rkx = rx_px / k_stride_x - 0.5
-                rky = ry_px / k_stride_y - 0.5
-                x0 = max(0, int(math.floor(rkx)) - snap_rx)
-                x1 = min(wk - 1, int(math.ceil(rkx)) + snap_rx)
-                y0 = max(0, int(math.floor(rky)) - snap_ry)
-                y1 = min(hk - 1, int(math.ceil(rky)) + snap_ry)
-
-                best_score = -1.0
-                best_xy: Optional[Tuple[int, int]] = None
-                best_raw_hm = 0.0
-                if bool(use_kp_snap) and x1 >= x0 and y1 >= y0:
-                    patch = k_peaks_np[bi, ki, y0 : y1 + 1, x0 : x1 + 1]
-                    py_rel, px_rel = (patch > 0.05).nonzero()
-                    for pr, pc in zip(py_rel, px_rel):
-                        gy = y0 + int(pr)
-                        gx = x0 + int(pc)
-                        pk_px = (gx + 0.5) * k_stride_x
-                        pk_py = (gy + 0.5) * k_stride_y
-                        d_px = math.hypot(pk_px - rx_px, pk_py - ry_px)
-                        if d_px > float(snap_radius_px):
-                            continue
-                        hm_v = float(patch[pr, pc])
-                        aff = hm_v * math.exp(-0.5 * (d_px / sigma_px) ** 2)
-                        if (ki, gx, gy) in claimed_peaks:
-                            aff *= float(claim_penalty)
-                        if aff > best_score:
-                            best_score = aff
-                            best_xy = (gx, gy)
-                            best_raw_hm = hm_v
-
-                if best_xy is not None and best_raw_hm >= float(kp_threshold):
-                    gx, gy = best_xy
-                    claimed_peaks.add((ki, gx, gy))
-                    ox = float(k_off_np[bi, 2 * ki, gy, gx])
-                    oy = float(k_off_np[bi, 2 * ki + 1, gy, gx])
-                    ly0, ly1 = max(0, gy - 1), min(hk - 1, gy + 1)
-                    lx0, lx1 = max(0, gx - 1), min(wk - 1, gx + 1)
-                    lp = kp_hm[bi, ki, ly0 : ly1 + 1, lx0 : lx1 + 1]
-                    lw = float(lp.sum())
-                    if lw > 1e-6:
-                        cx_loc = float(
-                            (
-                                lp * np.arange(lx0, lx1 + 1, dtype=np.float32)[None, :]
-                            ).sum()
-                            / lw
-                        )
-                        cy_loc = float(
-                            (
-                                lp * np.arange(ly0, ly1 + 1, dtype=np.float32)[:, None]
-                            ).sum()
-                            / lw
-                        )
-                    else:
-                        cx_loc, cy_loc = float(gx), float(gy)
-                    px_f = (0.5 * (gx + ox) + 0.5 * cx_loc + 0.5) * k_stride_x
-                    py_f = (0.5 * (gy + oy) + 0.5 * cy_loc + 0.5) * k_stride_y
-                    kp_sc = float(math.sqrt(max(0.0, best_raw_hm * max(vis_p, 0.25))))
-                    keypoints.append((px_f, py_f, kp_sc))
-                    valid_count += 1
-                elif vis_p >= max(float(kp_threshold), 0.35):
-                    keypoints.append((rx_px, ry_px, float(vis_p * c_score)))
-                    valid_count += 1
-                else:
-                    keypoints.append(
-                        (float("nan"), float("nan"), float(vis_p * c_score))
-                    )
-
-            if valid_count == 0:
-                continue
+                rough.append((rx_px, ry_px, vis_p))
             kept_centers.append((cx_px, cy_px))
-            instances.append(
+            candidates.append(
                 {
                     "score": c_score,
                     "center": (cx_px, cy_px),
-                    "keypoints": keypoints,
+                    "rough": rough,
+                    "keypoints": [(float("nan"), float("nan"), 0.0)] * k,
+                    "valid_count": 0,
                 }
             )
+
+        if not candidates:
+            batch_results.append([])
+            continue
+
+        n_cands = len(candidates)
+        # Stage 2: Snap rough keypoints to Stride-2 local kp_hm peaks.
+        if assign_mode == "hungarian" and bool(use_kp_snap) and n_cands > 1:
+            for ki in range(k):
+                py_all, px_all = (k_peaks_np[bi, ki] >= float(kp_threshold)).nonzero()
+                peaks: List[Tuple[int, int, float, float, float]] = []
+                if len(py_all) > 0:
+                    p_order = sorted(
+                        range(len(py_all)),
+                        key=lambda pi: float(
+                            k_peaks_np[bi, ki, py_all[pi], px_all[pi]]
+                        ),
+                        reverse=True,
+                    )[:48]
+                    for pi in p_order:
+                        gy = int(py_all[pi])
+                        gx = int(px_all[pi])
+                        hm_v = float(k_peaks_np[bi, ki, gy, gx])
+                        peaks.append(
+                            (
+                                gx,
+                                gy,
+                                (gx + 0.5) * k_stride_x,
+                                (gy + 0.5) * k_stride_y,
+                                hm_v,
+                            )
+                        )
+
+                matched_peak: Dict[int, int] = {}
+                claimed_peak_idx: set[int] = set()
+                n_peaks = len(peaks)
+                if n_peaks > 0:
+                    # Rectangular cost matrix maximizing sum of linear affinities (-aff);
+                    # unmatched diagonal slots have 0.0 cost so a strong peak is never
+                    # sacrificed for weak distant noise peaks.
+                    cost_mat: List[List[Optional[float]]] = [
+                        [None] * (n_peaks + n_cands) for _ in range(n_cands)
+                    ]
+                    any_edge = False
+                    min_aff = max(0.05, 0.25 * float(kp_threshold))
+                    for ci, cand in enumerate(candidates):
+                        rx_px, ry_px, _vis_p = cand["rough"][ki]
+                        cost_mat[ci][n_peaks + ci] = 0.0
+                        for pi, (_gx, _gy, pk_px, pk_py, hm_v) in enumerate(peaks):
+                            d_px = math.hypot(pk_px - rx_px, pk_py - ry_px)
+                            if d_px <= float(snap_radius_px):
+                                aff = hm_v * math.exp(-0.5 * (d_px / sigma_px) ** 2)
+                                if aff >= min_aff:
+                                    cost_mat[ci][pi] = -aff
+                                    any_edge = True
+                    if any_edge:
+                        for ci, col_i in solve_linear_assignment(cost_mat):
+                            if col_i < n_peaks:
+                                matched_peak[ci] = col_i
+                                claimed_peak_idx.add(col_i)
+
+                for ci, cand in enumerate(candidates):
+                    rx_px, ry_px, vis_p = cand["rough"][ki]
+                    c_score = float(cand["score"])
+                    chosen_pi = matched_peak.get(ci)
+
+                    # Occlusion-safe shared snap if two close animals truly share 1 merged peak.
+                    if chosen_pi is None and n_peaks > 0 and float(claim_penalty) > 0.0:
+                        best_aff = -1.0
+                        best_pi: Optional[int] = None
+                        shared_r = 0.65 * float(snap_radius_px)
+                        for pi, (_gx, _gy, pk_px, pk_py, hm_v) in enumerate(peaks):
+                            d_px = math.hypot(pk_px - rx_px, pk_py - ry_px)
+                            if d_px > shared_r:
+                                continue
+                            aff = hm_v * math.exp(-0.5 * (d_px / sigma_px) ** 2)
+                            if pi in claimed_peak_idx:
+                                aff *= float(claim_penalty)
+                            if aff > best_aff:
+                                best_aff = aff
+                                best_pi = pi
+                        if best_pi is not None:
+                            chosen_pi = best_pi
+
+                    if chosen_pi is not None:
+                        gx, gy, _pkx, _pky, hm_v = peaks[chosen_pi]
+                        px_f, py_f = _refine_snapped_keypoint(
+                            kp_hm[bi, ki],
+                            k_off_np[bi],
+                            ki=ki,
+                            gx=gx,
+                            gy=gy,
+                            hk=hk,
+                            wk=wk,
+                            k_stride_x=k_stride_x,
+                            k_stride_y=k_stride_y,
+                        )
+                        kp_sc = float(math.sqrt(max(0.0, hm_v * max(vis_p, 0.25))))
+                        cand["keypoints"][ki] = (px_f, py_f, kp_sc)
+                        cand["valid_count"] += 1
+                    elif vis_p >= max(float(kp_threshold), 0.35):
+                        cand["keypoints"][ki] = (rx_px, ry_px, float(vis_p * c_score))
+                        cand["valid_count"] += 1
+                    else:
+                        cand["keypoints"][ki] = (
+                            float("nan"),
+                            float("nan"),
+                            float(vis_p * c_score),
+                        )
+        else:
+            # Fast single-instance or legacy greedy sequential snap.
+            claimed_peaks: set[Tuple[int, int, int]] = set()
+            for cand in candidates:
+                c_score = float(cand["score"])
+                for ki in range(k):
+                    rx_px, ry_px, vis_p = cand["rough"][ki]
+                    rkx = rx_px / k_stride_x - 0.5
+                    rky = ry_px / k_stride_y - 0.5
+                    x0 = max(0, int(math.floor(rkx)) - snap_rx)
+                    x1 = min(wk - 1, int(math.ceil(rkx)) + snap_rx)
+                    y0 = max(0, int(math.floor(rky)) - snap_ry)
+                    y1 = min(hk - 1, int(math.ceil(rky)) + snap_ry)
+
+                    best_score = -1.0
+                    best_xy: Optional[Tuple[int, int]] = None
+                    best_raw_hm = 0.0
+                    if bool(use_kp_snap) and x1 >= x0 and y1 >= y0:
+                        patch = k_peaks_np[bi, ki, y0 : y1 + 1, x0 : x1 + 1]
+                        py_rel, px_rel = (patch > 0.05).nonzero()
+                        for pr, pc in zip(py_rel, px_rel):
+                            gy = y0 + int(pr)
+                            gx = x0 + int(pc)
+                            pk_px = (gx + 0.5) * k_stride_x
+                            pk_py = (gy + 0.5) * k_stride_y
+                            d_px = math.hypot(pk_px - rx_px, pk_py - ry_px)
+                            if d_px > float(snap_radius_px):
+                                continue
+                            hm_v = float(patch[pr, pc])
+                            aff = hm_v * math.exp(-0.5 * (d_px / sigma_px) ** 2)
+                            if (ki, gx, gy) in claimed_peaks:
+                                aff *= float(claim_penalty)
+                            if aff > best_score:
+                                best_score = aff
+                                best_xy = (gx, gy)
+                                best_raw_hm = hm_v
+
+                    if best_xy is not None and best_raw_hm >= float(kp_threshold):
+                        gx, gy = best_xy
+                        claimed_peaks.add((ki, gx, gy))
+                        px_f, py_f = _refine_snapped_keypoint(
+                            kp_hm[bi, ki],
+                            k_off_np[bi],
+                            ki=ki,
+                            gx=gx,
+                            gy=gy,
+                            hk=hk,
+                            wk=wk,
+                            k_stride_x=k_stride_x,
+                            k_stride_y=k_stride_y,
+                        )
+                        kp_sc = float(
+                            math.sqrt(max(0.0, best_raw_hm * max(vis_p, 0.25)))
+                        )
+                        cand["keypoints"][ki] = (px_f, py_f, kp_sc)
+                        cand["valid_count"] += 1
+                    elif vis_p >= max(float(kp_threshold), 0.35):
+                        cand["keypoints"][ki] = (rx_px, ry_px, float(vis_p * c_score))
+                        cand["valid_count"] += 1
+                    else:
+                        cand["keypoints"][ki] = (
+                            float("nan"),
+                            float("nan"),
+                            float(vis_p * c_score),
+                        )
+
+        # Stage 3: Pose-OKS duplicate suppression (preserves close huddles, removes double-peaks).
+        instances: List[Dict[str, Any]] = []
+        for cand in candidates:
+            if cand["valid_count"] == 0:
+                continue
+            if use_pose_nms and instances:
+                is_dup = any(
+                    _pose_pair_oks_input_space(cand["keypoints"], prev["keypoints"])
+                    >= float(pose_nms_oks)
+                    for prev in instances
+                )
+                if is_dup:
+                    continue
+            instances.append(
+                {
+                    "score": float(cand["score"]),
+                    "center": cand["center"],
+                    "keypoints": cand["keypoints"],
+                }
+            )
+            if len(instances) >= int(max_instances):
+                break
         batch_results.append(instances)
     return batch_results
 
@@ -330,12 +547,14 @@ class FastPosePredictor:
         flip_tta: bool = False,
         score_threshold: float = 0.25,
         center_threshold: float = 0.35,
-        kp_threshold: float = 0.20,
+        kp_threshold: float = 0.15,
         max_instances: int = 16,
-        nms_radius_px: float = 6.5,
+        nms_radius_px: float = 4.5,
         snap_radius_px: float = 18.0,
         claim_penalty: float = 0.25,
         use_kp_snap: bool = True,
+        exclusive_assignment: str = "hungarian",
+        pose_nms_oks: float = 0.70,
     ) -> None:
         self.weights_path = Path(weights_path).expanduser().resolve()
         if not self.weights_path.is_file():
@@ -350,6 +569,10 @@ class FastPosePredictor:
         self.snap_radius_px = float(snap_radius_px)
         self.claim_penalty = float(claim_penalty)
         self.use_kp_snap = bool(use_kp_snap)
+        self.exclusive_assignment = (
+            str(exclusive_assignment or "hungarian").strip().lower()
+        )
+        self.pose_nms_oks = float(pose_nms_oks)
 
         req_backend = str(backend or "auto").strip().lower()
         if req_backend == "auto":
@@ -541,7 +764,10 @@ class FastPosePredictor:
             else:
                 x_t = x_t.to(self._torch_device)
             out_t = self._torch_model(x_t)
-            return {k: v.detach().cpu().numpy() for k, v in out_t.items()}
+            return {
+                k: np.ascontiguousarray(v.detach().cpu().contiguous().numpy())
+                for k, v in out_t.items()
+            }
 
     def predict_batch_rgb(
         self,
@@ -617,6 +843,8 @@ class FastPosePredictor:
                 nms_radius_px=self.nms_radius_px,
                 claim_penalty=self.claim_penalty,
                 use_kp_snap=self.use_kp_snap,
+                exclusive_assignment=self.exclusive_assignment,
+                pose_nms_oks=self.pose_nms_oks,
             )
             for inst_dicts, meta in zip(decoded_multi, metas):
                 out_insts: List[PoseInstance] = []

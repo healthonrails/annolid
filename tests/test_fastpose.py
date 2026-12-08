@@ -776,3 +776,249 @@ def test_fastpose_cli_help_sections_render_cleanly(
     assert "Required inputs:" in predict_help
     assert "Inference controls:" in predict_help
     assert "--temporal-smooth" in predict_help
+
+
+def test_fastpose_v22_channels_last_maxpool_and_cpu_onnx_multi_parity(
+    tmp_path: Path,
+) -> None:
+    """Regression: PyTorch CPU channels_last must not corrupt _max_pool_3x3_np or multi decoding."""
+    from annolid.pose.predictor import _max_pool_3x3_np
+
+    t_nhwc = torch.randn(4, 7, 32, 48).to(memory_format=torch.channels_last)
+    arr_nhwc = t_nhwc.numpy()
+    assert not arr_nhwc.flags.c_contiguous
+    mp_nhwc = _max_pool_3x3_np(arr_nhwc)
+    mp_contig = _max_pool_3x3_np(np.ascontiguousarray(arr_nhwc))
+    assert np.allclose(mp_nhwc, mp_contig, atol=1e-6)
+    assert int((arr_nhwc == mp_nhwc).sum()) == int(
+        (np.ascontiguousarray(arr_nhwc) == mp_contig).sum()
+    )
+
+    if _HAS_ONNX_STACK:
+        torch.manual_seed(42)
+        cfg = FastPoseConfig(
+            num_keypoints=5,
+            mode="multi",
+            variant="nano",
+            input_size=(128, 192),
+            keypoint_names=("nose", "l_ear", "r_ear", "neck", "tail"),
+            skeleton_edges=((0, 3), (3, 4)),
+            symmetry_pairs=((1, 2),),
+            backbone="repres",
+        )
+        m = FastPoseNet(cfg).eval()
+        ckpt = tmp_path / "m_multi.pt"
+        onnx_p = tmp_path / "m_multi.onnx"
+        torch.save(
+            {
+                "format": "annolid_fastpose_v2",
+                "config": cfg.to_dict(),
+                "schema": {"version": "1.0", "keypoints": list(cfg.keypoint_names)},
+                "model_state": m.state_dict(),
+            },
+            ckpt,
+        )
+        export_fastpose_onnx(ckpt, onnx_p)
+        pred_pt = FastPosePredictor(
+            ckpt,
+            backend="torch",
+            device="cpu",
+            center_threshold=0.05,
+            kp_threshold=0.05,
+        )
+        pred_ort = FastPosePredictor(
+            onnx_p,
+            backend="onnx",
+            device="cpu",
+            ort_provider="cpu",
+            center_threshold=0.05,
+            kp_threshold=0.05,
+        )
+        rng = np.random.default_rng(3)
+        imgs = [
+            rng.integers(20, 220, size=(128, 192, 3), dtype=np.uint8) for _ in range(4)
+        ]
+        out_pt = pred_pt.predict_batch_rgb(imgs)
+        out_ort = pred_ort.predict_batch_rgb(imgs)
+        assert len(out_pt) == len(out_ort) == 4
+        for insts_pt, insts_ort in zip(out_pt, out_ort):
+            assert len(insts_pt) == len(insts_ort)
+            for a, b in zip(insts_pt, insts_ort):
+                assert abs(float(a.score or 0.0) - float(b.score or 0.0)) < 1e-3
+                for kp in cfg.keypoint_names:
+                    assert abs(a.keypoints[kp].x - b.keypoints[kp].x) < 1e-2
+                    assert abs(a.keypoints[kp].y - b.keypoints[kp].y) < 1e-2
+
+
+def test_fastpose_v22_hungarian_snap_and_pose_oks_nms() -> None:
+    """Hungarian keypoint snap prevents greedy stealing; Pose-OKS NMS keeps huddles & drops duplicates."""
+    from annolid.pose.predictor import _decode_multi_np
+
+    # 1. Greedy stealing vs Hungarian joint assignment on 2 close mice (1 keypoint, 2 peaks).
+    # Input 128x128 -> center stride-4 (32x32), kp stride-2 (64x64).
+    c_logits = np.full((1, 1, 32, 32), -8.0, dtype=np.float32)
+    c_off = np.zeros((1, 2, 32, 32), dtype=np.float32)
+    c_vis = np.full((1, 1, 32, 32), 4.0, dtype=np.float32)
+    k_logits = np.full((1, 1, 64, 64), -8.0, dtype=np.float32)
+    k_off = np.zeros((1, 2, 64, 64), dtype=np.float32)
+
+    # Mouse A center at (10, 10) [score 0.90]; rough nose at x=50, y=42.
+    # Mouse B center at (16, 10) [score 0.85]; rough nose at x=61, y=42.
+    # Peak 1 (true Mouse A nose) at gx=22, gy=20 -> px=(45, 41), hm=0.55.
+    # Peak 2 (true Mouse B nose) at gx=28, gy=20 -> px=(57, 41), hm=0.95 (brighter!).
+    # Mouse A's rough nose (50, 42) is 5 px from Peak 1 and 7 px from brighter Peak 2 ->
+    # greedy picks Peak 2 (0.95*exp(-0.5*(7/8.1)^2)=0.65 > 0.55*exp(-0.5*(5/8.1)^2)=0.45) and STEALS Mouse B's nose!
+    # Hungarian maximizes joint log-affinity -> Mouse A gets Peak 1, Mouse B gets Peak 2!
+    c_logits[0, 0, 10, 10] = 2.2
+    c_logits[0, 0, 10, 16] = 1.7
+    # rx_px = (cx + dx + 0.5) * 4 -> for cx=10, rx=50 => dx = 50/4 - 10.5 = 2.0
+    c_off[0, 0, 10, 10] = 2.0
+    c_off[0, 1, 10, 10] = 0.0
+    # for cx=16, rx=61 => dx = 61/4 - 16.5 = -1.25
+    c_off[0, 0, 10, 16] = -1.25
+    c_off[0, 1, 10, 16] = 0.0
+    k_logits[0, 0, 20, 22] = 0.20  # sigmoid ~0.55
+    k_logits[0, 0, 20, 28] = 2.94  # sigmoid ~0.95
+
+    outs = {
+        "center_logits": c_logits,
+        "center_offsets": c_off,
+        "center_kp_vis": c_vis,
+        "kp_logits": k_logits,
+        "kp_offsets": k_off,
+    }
+    dec_hung = _decode_multi_np(
+        outs, input_hw=(128, 128), exclusive_assignment="hungarian", pose_nms_oks=0.0
+    )[0]
+    dec_greedy = _decode_multi_np(
+        outs, input_hw=(128, 128), exclusive_assignment="greedy", pose_nms_oks=0.0
+    )[0]
+    assert len(dec_hung) == 2 and len(dec_greedy) == 2
+    # Mouse A (index 0) should snap near x=45 under Hungarian, whereas greedy steals x=57!
+    assert abs(dec_hung[0]["keypoints"][0][0] - 45.0) < 2.0
+    assert abs(dec_hung[1]["keypoints"][0][0] - 57.0) < 2.0
+    assert abs(dec_greedy[0]["keypoints"][0][0] - 57.0) < 2.0
+
+    # 2. Pose-OKS NMS: duplicate centers predicting the same 3 keypoints merge; close huddles stay separate.
+    c_logits2 = np.full((1, 1, 32, 32), -8.0, dtype=np.float32)
+    c_off2 = np.zeros((1, 6, 32, 32), dtype=np.float32)
+    c_vis2 = np.full((1, 3, 32, 32), 4.0, dtype=np.float32)
+    k_logits2 = np.full((1, 3, 64, 64), -8.0, dtype=np.float32)
+    k_off2 = np.zeros((1, 6, 64, 64), dtype=np.float32)
+    # Candidate 0 at (10,10) and Candidate 1 at (12,10) [8 px apart > nms_radius_px=4.5]:
+    # BOTH predict identical skeleton (30,42), (46,42), (62,42) -> duplicate ghost!
+    # Candidate 2 at (10,12) [8 px from Cand 0] predicts a second huddled mouse pointing south (42,60),(42,76),(42,92).
+    c_logits2[0, 0, 10, 10] = 3.0
+    c_logits2[0, 0, 10, 12] = 2.0
+    c_logits2[0, 0, 12, 10] = 2.5
+    for cy_i, cx_i, pts in [
+        (10, 10, [(30.0, 42.0), (46.0, 42.0), (62.0, 42.0)]),
+        (10, 12, [(30.0, 42.0), (46.0, 42.0), (62.0, 42.0)]),
+        (12, 10, [(42.0, 62.0), (42.0, 78.0), (42.0, 94.0)]),
+    ]:
+        for ki, (px, py) in enumerate(pts):
+            c_off2[0, 2 * ki, cy_i, cx_i] = px / 4.0 - cx_i - 0.5
+            c_off2[0, 2 * ki + 1, cy_i, cx_i] = py / 4.0 - cy_i - 0.5
+    outs2 = {
+        "center_logits": c_logits2,
+        "center_offsets": c_off2,
+        "center_kp_vis": c_vis2,
+        "kp_logits": k_logits2,
+        "kp_offsets": k_off2,
+    }
+    kept = _decode_multi_np(
+        outs2,
+        input_hw=(128, 128),
+        use_kp_snap=False,
+        nms_radius_px=4.5,
+        pose_nms_oks=0.70,
+    )[0]
+    assert len(kept) == 2
+    assert kept[0]["center"] == (42.0, 42.0)
+    assert kept[1]["center"] == (42.0, 50.0)
+
+
+def test_fastpose_v22_adaptive_close_contact_targets_and_a16w8(tmp_path: Path) -> None:
+    """Adaptive multi-animal targets carve close-contact center saddles and supervise 3x3 kp_offsets."""
+    # Two mice whose bbox centers are 4 stride-4 cells apart (x=42 and x=58 at y=62).
+    kps = np.array(
+        [
+            [[34.0, 62.0, 2.0], [50.0, 62.0, 2.0]],
+            [[50.0, 62.0, 2.0], [66.0, 62.0, 2.0]],
+        ],
+        dtype=np.float32,
+    )
+    t_adapt = build_multi_targets(
+        kps,
+        input_hw=(128, 128),
+        stride=4,
+        kp_stride=2,
+        num_keypoints=2,
+        adaptive_sigma=True,
+        kp_offset_radius=1,
+    )
+    t_legacy = build_multi_targets(
+        kps,
+        input_hw=(128, 128),
+        stride=4,
+        kp_stride=2,
+        num_keypoints=2,
+        sigma_center=2.0,
+        adaptive_sigma=False,
+        kp_offset_radius=0,
+    )
+    # Center peaks at x_c=10 and x_c=14, midpoint at x_c=12, y_c=15.
+    assert float(t_adapt["center_hm"][0, 15, 10]) == pytest.approx(1.0)
+    assert float(t_adapt["center_hm"][0, 15, 14]) == pytest.approx(1.0)
+    mid_adapt = float(t_adapt["center_hm"][0, 15, 12])
+    mid_legacy = float(t_legacy["center_hm"][0, 15, 12])
+    assert mid_adapt < 0.25 and mid_legacy > 0.55
+    # 3x3 kp_off_mask covers >1 pixel per keypoint vs 1 pixel in legacy mode.
+    assert int(t_adapt["kp_off_mask"].sum().item()) > int(
+        t_legacy["kp_off_mask"].sum().item()
+    )
+
+    if _HAS_ONNX_STACK:
+        cfg = FastPoseConfig(
+            num_keypoints=4,
+            mode="single",
+            variant="nano",
+            input_size=(128, 128),
+            keypoint_names=("a", "b", "c", "d"),
+            backbone="mobilenet_v3_small",
+            pretrained=False,
+        )
+        m = FastPoseNet(cfg).eval()
+        ckpt = tmp_path / "mv3_a16.pt"
+        onnx_p = tmp_path / "mv3_a16.onnx"
+        torch.save(
+            {
+                "format": "annolid_fastpose_v2",
+                "config": cfg.to_dict(),
+                "schema": {"version": "1.0", "keypoints": list(cfg.keypoint_names)},
+                "model_state": m.state_dict(),
+            },
+            ckpt,
+        )
+        export_fastpose_onnx(ckpt, onnx_p)
+        img = np.full((128, 128, 3), 120, dtype=np.uint8)
+        a16_p = quantize_fastpose_onnx_int8(
+            onnx_p,
+            tmp_path / "mv3_a16w8.onnx",
+            calibration_images_rgb=[img],
+            exclude_sensitive_ops=True,
+            per_channel=True,
+            activation_bits=16,
+        )
+        assert a16_p.is_file()
+        pred_a16 = FastPosePredictor(
+            a16_p, backend="onnx", device="cpu", ort_provider="cpu", score_threshold=0.0
+        )
+        assert len(pred_a16.predict_image(img)) == 1
+        with pytest.raises(ValueError, match="activation_bits"):
+            quantize_fastpose_onnx_int8(
+                onnx_p,
+                tmp_path / "bad.onnx",
+                calibration_images_rgb=[img],
+                activation_bits=12,
+            )

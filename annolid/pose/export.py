@@ -183,11 +183,16 @@ def quantize_fastpose_onnx_int8(
     max_calibration_samples: int = 32,
     exclude_sensitive_ops: bool = False,
     nodes_to_exclude: Optional[Sequence[str]] = None,
+    per_channel: bool = True,
+    activation_bits: int = 8,
 ) -> Path:
-    """Static QDQ INT8 quantization for fast CPU ONNX Runtime inference (1.5x-2.2x speedup).
+    """Static QDQ INT8/A16W8 quantization for fast CPU ONNX Runtime inference.
 
-    Set ``exclude_sensitive_ops=True`` for ``mobilenet_v3_small`` (keeps Hardswish blocks
-    and output-head logits in FP32 to prevent asymmetric activation clipping). Copies the
+    Uses per-channel weight quantization (``per_channel=True``) by default to
+    preserve small-norm depthwise/grouped filters. For ``mobilenet_v3_small``
+    (whose Hardswish + Squeeze-Excite layers exhibit wide activation ranges),
+    set ``activation_bits=16`` with ``exclude_sensitive_ops=True`` (A16W8) to
+    prevent 8-bit activation collapse while shrinking weights ~2.5x. Copies the
     ``.fastpose.json`` metadata sidecar beside the quantized model automatically.
     """
     import json
@@ -199,6 +204,13 @@ def quantize_fastpose_onnx_int8(
     )
 
     from annolid.pose.dataset import letterbox_image_and_keypoints, normalize_rgb_to_chw
+
+    act_bits = int(activation_bits)
+    if act_bits not in (8, 16):
+        raise ValueError(
+            f"Unsupported activation_bits={activation_bits!r}; expected 8 or 16."
+        )
+    act_qtype = QuantType.QUInt16 if act_bits == 16 else QuantType.QUInt8
 
     src_path = Path(onnx_path).expanduser().resolve()
     if not src_path.is_file():
@@ -245,9 +257,9 @@ def quantize_fastpose_onnx_int8(
         model_output=str(out_path),
         calibration_data_reader=_ArrayCalibReader(calib_inputs),
         quant_format=QuantFormat.QDQ,
-        activation_type=QuantType.QUInt8,
+        activation_type=act_qtype,
         weight_type=QuantType.QInt8,
-        per_channel=False,
+        per_channel=bool(per_channel),
         nodes_to_exclude=sorted(excl) if excl else None,
     )
     shutil.copyfile(meta_path, onnx_metadata_path_for(out_path))

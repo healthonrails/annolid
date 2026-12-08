@@ -82,6 +82,7 @@ class PoseAugmentConfig:
     vflip_prob: float = 0.5
     brightness_jitter: float = 0.22
     contrast_jitter: float = 0.22
+    gamma_jitter: float = 0.25
     noise_std: float = 6.0
     blur_prob: float = 0.15
     cutout_prob: float = 0.20
@@ -141,6 +142,7 @@ def adapt_augment_config_for_samples(
         vflip_prob=0.0,
         brightness_jitter=cfg.brightness_jitter,
         contrast_jitter=cfg.contrast_jitter,
+        gamma_jitter=cfg.gamma_jitter,
         noise_std=cfg.noise_std,
         blur_prob=cfg.blur_prob,
         cutout_prob=min(float(cfg.cutout_prob), 0.12),
@@ -1242,13 +1244,24 @@ def augment_pose_sample(
         kps[..., 1] = np.where(keep, ny, 0.0)
         kps[..., 2] = np.where(keep, kps[..., 2], 0.0)
 
-    # 4. Photometric jitter (brightness, contrast, noise, mild blur, random cutout).
+    # 4. Photometric jitter (brightness, contrast, gamma, noise, mild blur, random cutout).
     if cfg.brightness_jitter > 0.0 or cfg.contrast_jitter > 0.0:
         alpha = float(rng.uniform(1.0 - cfg.contrast_jitter, 1.0 + cfg.contrast_jitter))
         beta = float(rng.uniform(-cfg.brightness_jitter, cfg.brightness_jitter) * 255.0)
         img = np.clip(img.astype(np.float32) * alpha + beta, 0.0, 255.0).astype(
             np.uint8
         )
+
+    if cfg.gamma_jitter > 0.0 and float(rng.random()) < 0.5:
+        gamma = float(
+            math.exp(rng.uniform(-float(cfg.gamma_jitter), float(cfg.gamma_jitter)))
+        )
+        lut = np.clip(
+            np.round(((np.arange(256, dtype=np.float32) / 255.0) ** gamma) * 255.0),
+            0.0,
+            255.0,
+        ).astype(np.uint8)
+        img = cv2.LUT(img, lut)
 
     if cfg.noise_std > 0.0 and float(rng.random()) < 0.5:
         noise = rng.normal(0.0, float(cfg.noise_std), size=img.shape).astype(np.float32)
@@ -1361,10 +1374,19 @@ def build_multi_targets(
     stride: int,
     num_keypoints: int,
     kp_stride: Optional[int] = None,
-    sigma_center: float = 2.0,
+    sigma_center: float = 1.6,
     sigma_kp: Optional[float] = None,
+    adaptive_sigma: bool = True,
+    kp_offset_radius: int = 1,
 ) -> Dict[str, torch.Tensor]:
-    """Build single-stage multi-animal CenterPose (stride-4) + Local Heatmap Snap (stride-2/4) targets."""
+    """Build single-stage multi-animal CenterPose (stride-4) + Local Heatmap Snap (stride-2/4) targets.
+
+    When ``adaptive_sigma=True`` (FastPose v2.2), Gaussian radii tighten adaptively
+    for close-contact pairs and Voronoi saddle cells between nearby centers are
+    attenuated so adjacent animals do not merge into one unimodal heatmap peak.
+    ``kp_offset_radius=1`` supervises local keypoint sub-pixel offsets across a
+    nearest-owner 3x3 neighborhood rather than a single integer cell.
+    """
     h_in, w_in = int(input_hw[0]), int(input_hw[1])
     h_c = h_in // int(stride)
     w_c = w_in // int(stride)
@@ -1375,7 +1397,7 @@ def build_multi_targets(
     eff_sigma_kp = (
         float(sigma_kp)
         if sigma_kp is not None
-        else (2.0 if eff_kp_stride <= 2 else 1.5)
+        else (1.45 if eff_kp_stride <= 2 else 1.15)
     )
 
     center_hm = np.zeros((1, h_c, w_c), dtype=np.float32)
@@ -1387,6 +1409,13 @@ def build_multi_targets(
     kp_off_mask = np.zeros((k, h_k, w_k), dtype=np.float32)
 
     center_owner_dist = np.full((h_c, w_c), float("inf"), dtype=np.float32)
+    kp_owner_dist = np.full((k, h_k, w_k), float("inf"), dtype=np.float32)
+
+    # Pass 1: Gather valid instances and centers for inter-instance adaptive spacing.
+    inst_records: List[
+        Tuple[float, float, int, int, List[Tuple[int, float, float]]]
+    ] = []
+    kp_positions_by_type: List[List[Tuple[float, float]]] = [[] for _ in range(k)]
 
     for inst_i in range(int(kps_xyv.shape[0])):
         inst = kps_xyv[inst_i]
@@ -1408,7 +1437,26 @@ def build_multi_targets(
         cy_g = cy_px / float(stride) - 0.5
         cxi = max(0, min(w_c - 1, int(round(cx_g))))
         cyi = max(0, min(h_c - 1, int(round(cy_g))))
-        draw_gaussian_2d(center_hm[0], float(cxi), float(cyi), sigma_center)
+        inst_records.append((cx_g, cy_g, cxi, cyi, valid_pts))
+        for ki, px, py in valid_pts:
+            kp_positions_by_type[ki].append(
+                (px / float(eff_kp_stride) - 0.5, py / float(eff_kp_stride) - 0.5)
+            )
+
+    k_rad = max(0, int(kp_offset_radius))
+
+    # Pass 2: Render adaptive center & keypoint heatmaps and nearest-owner offset fields.
+    for idx_i, (cx_g, cy_g, cxi, cyi, valid_pts) in enumerate(inst_records):
+        sig_c = float(sigma_center)
+        if bool(adaptive_sigma) and len(inst_records) > 1:
+            d_nn = min(
+                math.hypot(cx_g - ox_g, cy_g - oy_g)
+                for idx_j, (ox_g, oy_g, _oxi, _oyi, _vp) in enumerate(inst_records)
+                if idx_j != idx_i
+            )
+            if math.isfinite(d_nn):
+                sig_c = max(0.75, min(sig_c, 0.32 * d_nn))
+        draw_gaussian_2d(center_hm[0], float(cxi), float(cyi), sig_c)
 
         for dy in (-1, 0, 1):
             ny = cyi + dy
@@ -1431,20 +1479,67 @@ def build_multi_targets(
                     center_offsets[2 * ki + 1, ny, nx] = kp_gy - float(ny)
                     center_kp_valid[ki, ny, nx] = 1.0
 
-        # High-resolution (stride-2) local keypoint heatmaps + sub-pixel offsets.
+        # High-resolution (stride-2) local keypoint heatmaps + nearest-owner neighborhood offsets.
         for ki, px, py in valid_pts:
             kp_gx = px / float(eff_kp_stride) - 0.5
             kp_gy = py / float(eff_kp_stride) - 0.5
             kxi = max(0, min(w_k - 1, int(round(kp_gx))))
             kyi = max(0, min(h_k - 1, int(round(kp_gy))))
-            draw_gaussian_2d(kp_hm[ki], float(kxi), float(kyi), eff_sigma_kp)
-            kp_offsets[2 * ki, kyi, kxi] = float(
-                np.clip(kp_gx - float(kxi), -0.75, 0.75)
-            )
-            kp_offsets[2 * ki + 1, kyi, kxi] = float(
-                np.clip(kp_gy - float(kyi), -0.75, 0.75)
-            )
-            kp_off_mask[ki, kyi, kxi] = 1.0
+
+            sig_k = eff_sigma_kp
+            if bool(adaptive_sigma) and len(kp_positions_by_type[ki]) > 1:
+                others = [
+                    math.hypot(kp_gx - ox, kp_gy - oy)
+                    for ox, oy in kp_positions_by_type[ki]
+                    if abs(ox - kp_gx) > 1e-4 or abs(oy - kp_gy) > 1e-4
+                ]
+                if others:
+                    sig_k = max(0.85, min(sig_k, 0.32 * min(others)))
+            draw_gaussian_2d(kp_hm[ki], float(kxi), float(kyi), sig_k)
+
+            for dy in range(-k_rad, k_rad + 1):
+                ny = kyi + dy
+                if ny < 0 or ny >= h_k:
+                    continue
+                for dx in range(-k_rad, k_rad + 1):
+                    nx = kxi + dx
+                    if nx < 0 or nx >= w_k:
+                        continue
+                    d_kown = math.hypot(nx - kp_gx, ny - kp_gy)
+                    if d_kown >= float(kp_owner_dist[ki, ny, nx]):
+                        continue
+                    kp_owner_dist[ki, ny, nx] = float(d_kown)
+                    kp_offsets[2 * ki, ny, nx] = float(
+                        np.clip(kp_gx - float(nx), -0.75, 0.75)
+                    )
+                    kp_offsets[2 * ki + 1, ny, nx] = float(
+                        np.clip(kp_gy - float(ny), -0.75, 0.75)
+                    )
+                    kp_off_mask[ki, ny, nx] = 1.0
+
+    # Pass 3: Carve Voronoi separation troughs between close-contact animal centers
+    # so penalty-reduced focal loss strongly suppresses merged double-hump bridges.
+    if bool(adaptive_sigma) and len(inst_records) > 1:
+        peak_cells = {(cxi, cyi) for _cx, _cy, cxi, cyi, _vp in inst_records}
+        for i in range(len(inst_records)):
+            cxi_a, cyi_a = inst_records[i][2], inst_records[i][3]
+            for j in range(i + 1, len(inst_records)):
+                cxi_b, cyi_b = inst_records[j][2], inst_records[j][3]
+                d_ab = math.hypot(cxi_a - cxi_b, cyi_a - cyi_b)
+                if d_ab < 1.8 or d_ab > 6.5:
+                    continue
+                x0 = max(0, min(cxi_a, cxi_b) - 1)
+                x1 = min(w_c - 1, max(cxi_a, cxi_b) + 1)
+                y0 = max(0, min(cyi_a, cyi_b) - 1)
+                y1 = min(h_c - 1, max(cyi_a, cyi_b) + 1)
+                for gy in range(y0, y1 + 1):
+                    for gx in range(x0, x1 + 1):
+                        if (gx, gy) in peak_cells:
+                            continue
+                        da = math.hypot(gx - cxi_a, gy - cyi_a)
+                        db = math.hypot(gx - cxi_b, gy - cyi_b)
+                        if abs(da - db) <= 0.75 and (da + db) <= (d_ab + 1.5):
+                            center_hm[0, gy, gx] *= 0.25
 
     return {
         "center_hm": torch.from_numpy(center_hm),
@@ -1473,6 +1568,10 @@ class FastPoseTorchDataset(Dataset):
         augment: Optional[PoseAugmentConfig] = None,
         cache_images: bool = True,
         seed: int = 42,
+        sigma_center: float = 1.6,
+        sigma_kp: Optional[float] = None,
+        adaptive_sigma: bool = True,
+        kp_offset_radius: int = 1,
     ) -> None:
         self.samples = list(samples)
         self.mode = str(mode).strip().lower()
@@ -1486,6 +1585,10 @@ class FastPoseTorchDataset(Dataset):
         self._lb_cache: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
         self._base_seed = int(seed)
         self._epoch = 0
+        self.sigma_center = float(sigma_center)
+        self.sigma_kp = None if sigma_kp is None else float(sigma_kp)
+        self.adaptive_sigma = bool(adaptive_sigma)
+        self.kp_offset_radius = int(kp_offset_radius)
 
     def set_epoch(self, epoch: int) -> None:
         self._epoch = int(epoch)
@@ -1550,6 +1653,10 @@ class FastPoseTorchDataset(Dataset):
                 stride=self.stride,
                 kp_stride=self.kp_stride,
                 num_keypoints=self.num_keypoints,
+                sigma_center=self.sigma_center,
+                sigma_kp=self.sigma_kp,
+                adaptive_sigma=self.adaptive_sigma,
+                kp_offset_radius=self.kp_offset_radius,
             )
         return {
             "image": x_tensor,

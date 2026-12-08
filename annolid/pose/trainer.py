@@ -103,6 +103,11 @@ class FastPoseTrainConfig:
     val_interval: int = (
         0  # 0 = auto (~8 validation checks across training + final epoch)
     )
+    sigma_center: float = 1.6
+    sigma_kp: Optional[float] = None
+    adaptive_target_sigma: bool = True
+    kp_offset_radius: int = 1
+    center_offset_beta: float = 0.012
 
 
 @dataclass(frozen=True)
@@ -439,6 +444,10 @@ def train_fastpose(
         symmetry_pairs=sym_indices,
         augment=eff_aug,
         seed=int(cfg.seed),
+        sigma_center=float(cfg.sigma_center),
+        sigma_kp=cfg.sigma_kp,
+        adaptive_sigma=bool(cfg.adaptive_target_sigma),
+        kp_offset_radius=int(cfg.kp_offset_radius),
     )
     val_ds = FastPoseTorchDataset(
         va_list,
@@ -450,6 +459,10 @@ def train_fastpose(
         symmetry_pairs=sym_indices,
         augment=None,
         seed=int(cfg.seed) + 1000,
+        sigma_center=float(cfg.sigma_center),
+        sigma_kp=cfg.sigma_kp,
+        adaptive_sigma=bool(cfg.adaptive_target_sigma),
+        kp_offset_radius=int(cfg.kp_offset_radius),
     )
 
     eff_batch = max(1, min(int(cfg.batch_size), len(train_ds)))
@@ -474,6 +487,7 @@ def train_fastpose(
         input_hw=(h_in, w_in),
         stride=model_cfg.stride,
         bone_weight=cfg.bone_loss_weight,
+        center_offset_beta=float(cfg.center_offset_beta),
     )
 
     if bool(cfg.pretrained) and str(cfg.backbone).lower() != "repres":
