@@ -1,18 +1,18 @@
 # Annolid FastPose: Hardware-Aware Single-Stage Sub-Pixel Animal Pose Estimation and Temporal Tracking on Apple Silicon MPS, CoreML, and CPU
 
-**Author:** Annolid Engineering & Research Team · **System Version:** Annolid FastPose v2.1 (`annolid.pose`) · **Revision:** Revision 2 (November 2026)
+**Author:** Annolid Engineering & Research Team · **System Version:** Annolid FastPose v2.2 (`annolid.pose`) · **Revision:** Revision 3 (December 2026)
 
-> **Compiled PDF (10 pages, Rev. 2):** [`annolid_fastpose.pdf`](annolid_fastpose.pdf) | **LaTeX Source:** [`annolid_fastpose.tex`](annolid_fastpose.tex) | **Raw Revision Metrics:** [`benchmark_results.json`](benchmark_results.json)
+> **Compiled PDF (13 pages, Rev. 3):** [`annolid_fastpose.pdf`](annolid_fastpose.pdf) | **LaTeX Source:** [`annolid_fastpose.tex`](annolid_fastpose.tex) | **Within-Video Metrics:** [`benchmark_results.json`](benchmark_results.json) | **Caltech MARS Metrics:** [`caltech_mars_fastpose_results.json`](caltech_mars_fastpose_results.json)
 
 ---
 
 ## Abstract
 
-Markerless animal pose estimation is foundational to quantitative behavioral neuroscience, yet deploying mainstream UNet and heavy backbone pipelines on modest laboratory annotation budgets (~100–300 frames) and Apple Silicon workstations exposes recurring bottlenecks: two-stage multi-animal latency scaling linearly as `O(1 + N)` with animal count, bimodal global soft-argmax bias under head–tail symmetry, dynamic coordinate-grid failures on Apple CoreML, and OpenMP barrier stalls on hybrid `4P+4E` CPUs. We present **Annolid FastPose (v2.1)**, a unified single-stage sub-pixel pose estimation and temporal tracking stack built into Annolid.
+Markerless animal pose estimation is foundational to quantitative behavioral neuroscience, yet deploying mainstream UNet and heavy backbone pipelines on modest laboratory annotation budgets (~100–400 frames) and Apple Silicon workstations exposes recurring bottlenecks: two-stage multi-animal latency scaling linearly as `O(1 + N)` with animal count, bimodal global soft-argmax bias under head–tail symmetry, close-contact peak merging during social huddles, dynamic coordinate-grid failures on Apple CoreML, and OpenMP barrier stalls on hybrid `4P+4E` CPUs. We present **Annolid FastPose (v2.2)**, a unified single-stage sub-pixel pose estimation and temporal tracking stack built into Annolid.
 
-Evaluated under strict leak-free chronological temporal splits on synthetic multi-animal scenes and three real laboratory recordings—human-annotated resident–intruder mice (`mouse083`, `1024×570`), silhouette-derived open-field mice (`OFT_54`, `192×192`), and 3-tagma tethered *Drosophila* (`2019_06_26_fly2`, `280×230`)—against **fairly converged SLEAP-style UNets** (80–100 epochs, matched orientation-adaptive augmentation, validation checkpointing, tightened NMS, and ONNX export) and a pretrained **DeepLabCut-style `DLC-ResNet50`** (`13.3M`), we resolve five core failure modes: (1) Apple MPS depthwise `5×5` backward stalls via dense `3×3` `RepRes` and lightweight pretrained backbones (`resnet18`, `shufflenet_v2`, `mobilenet_v3_small`) with exact Conv+BN fusion; (2) bimodal global soft-argmax tail-pull bias ($\|\mathbb{E}_p[u] - \mu_{\text{true}}\| = \alpha L$), eliminated via local-window peak soft-argmax (`5×5` 2D + 9-bin 1D SimCC) lifting `OFT_54` OKS mAP from `0.001 → 0.640` with zero retraining; (3) tethered spatial overfitting and CoreML crashes via CoordConv-free static-`2×` FPNs and training-split orientation-adaptive augmentation; (4) multi-animal localization via CenterPose + local keypoint snap + bone-vector supervision (validated by controlled leave-one-out ablations and 3-seed variance); and (5) Apple M2 hybrid-core P-core pinning (`+45%` to `+142%`), PyTorch CPU `channels_last` (`+26%` to `+48%`), and static QDQ INT8 quantization (`1.5×–3.2×` CPU speedup).
+Evaluated under strict leak-free splits on synthetic multi-animal scenes, three within-video laboratory recordings—human-annotated resident–intruder mice (`mouse083`, `1024×570`), silhouette-derived open-field mice (`OFT_54`, `192×192`), and 3-tagma tethered *Drosophila* (`2019_06_26_fly2`, `280×230`)—and an external **multi-session 15,000-frame Caltech MARS human-GT benchmark** (`mars_eval_400`: 200 frames / 400 mice across four regimes with a `±15`-frame guard band), we resolve six core failure modes against **fairly converged SLEAP-style UNets** and pretrained **`DLC-ResNet50`** (`13.3M`): (1) Apple MPS depthwise backward stalls via BN-fused `RepRes` and pretrained backbones; (2) bimodal soft-argmax tail-pull bias ($\|\mathbb{E}_p[u] - \mu_{\text{true}}\| = \alpha L$), fixed via local-window soft-argmax lifting `OFT_54` mAP `0.001 → 0.640` with zero retraining; (3) tethered overfitting and CoreML crashes via CoordConv-free static-`2×` FPNs and orientation-adaptive augmentation; (4) multi-animal close-contact localization via **FastPose v2.2** adaptive inter-instance target sigmas with Voronoi center-saddle carving, `3×3` nearest-owner `kp_offsets`, linear-affinity Hungarian bipartite keypoint snapping, and Pose-OKS duplicate suppression; (5) a critical PyTorch CPU `channels_last` non-contiguous max-pool corruption bug (`9.6×` multi-animal mAP recovery); and (6) hybrid-core P-core pinning, per-channel QDQ INT8 (`2.3×–3.2×` CPU speedup), and **A16W8** quantization rescuing `MobileNetV3-Small` from complete A8W8 collapse (`0.0% → 101.6%` FP32 mAP retention).
 
-On human-annotated multi-animal `mouse083` (`1024×570`), `FastPose-v2.1-r18` (`3.32M`, 35 ep) achieves `15.69 px` RMSE (`2.0×` lower than fair 80-ep `SLEAP-TopDown`'s `31.57 px`), `30.59 px` p95 (`2.7×` lower), `0.335` OKS mAP (`2.04×` higher than SLEAP's `0.164`), `0.790` AP50 (`0.828` CPU INT8; 95% paired bootstrap CI `[+0.014, +0.071]` vs. FP32), `95.5%` instance recall, and `0.26%` L/R swaps (`19.5×` fewer), while scaling `O(1)` up to `5.49×` faster on CPU (`3.41×` on MPS) at `N=20` animals. On `OFT_54` and `fly2`, our `0.50M` `shufflenet_v2` and `0.27M` `mobilenet_v3_small` models reach **114–253 FPS on pure Apple M2 CPU**, outperforming both MPS and CoreML while matching or surpassing fair 100-ep SLEAP and `13.3M` `DLC-ResNet50`.
+On `mouse083`, `FastPose-r18` (`3.32M`) cuts RMSE `2.0×` (`15.69` vs. `31.57 px`) and L/R swaps `19.5×` (`0.26%` vs. `5.08%`) vs. fair 80-ep `SLEAP-TopDown` while scaling `O(1)` up to `5.49×` faster at `N=20`. On multi-session Caltech MARS (`mars_eval_400`), `FastPose-v2.2-r18` significantly reduces per-frame error over v2.1 (Wilcoxon `p = 0.0084`; median error `-12.0%`; Active-QC outlier AUROC `0.650 → 0.737`, reaching `0.812` at `N=400`), outperforms fair 40-ep `SLEAP-TopDown` by `-46.2 px` (`p = 1.48e-33`), and reaches **`0.932` AP50 (`100%` recall, `0.0%` swaps)** on separated pairs and **`0.623` overall AP50 (`3.33 MB` INT8, `38–65 FPS` pure CPU)** across all four regimes.
 
 ---
 
@@ -28,11 +28,11 @@ Markerless pose estimation and multi-animal identity tracking underpin quantitat
 
 ### Summary of Contributions
 
-- **Unified Single-Stage Architecture (`FastPoseNet` v2.1):** One-pass single- and multi-animal network across four pluggable BN-fused backbones (`repres`, `resnet18`, `shufflenet_v2`, `mobilenet_v3_small`; fusion drift `< 1e-4`) scaling `O(1)` up to `5.49×` faster than two-stage top-down at `N=20` animals.
+- **Unified Single-Stage Architecture (`FastPoseNet` v2.2):** One-pass single- and multi-animal network across four pluggable BN-fused backbones (`repres`, `resnet18`, `shufflenet_v2`, `mobilenet_v3_small`; fusion drift `< 1e-4`) scaling `O(1)` up to `5.49×` faster than two-stage top-down at `N=20` animals.
+- **Close-Contact Multi-Animal Training & Decoding (v2.2):** Adaptive inter-instance Gaussian targets with Voronoi center-valley carving, `3×3` nearest-owner `kp_offsets` supervision, tightened Smooth-$L_1$ ($\beta = 0.012$), gamma exposure jitter, linear-affinity Hungarian bipartite keypoint snapping, and Pose-OKS duplicate NMS, plus a critical PyTorch CPU `channels_last` non-contiguous max-pool bugfix (`9.6×` CPU mAP recovery).
 - **Analytical Proof & Fix for Bimodal Global Soft-Argmax Tail-Pull Bias:** Proves $\|\mathbb{E}_p[u] - \mu_{\text{true}}\| = \alpha L$ and introduces local-window peak soft-argmax (`5×5` 2D + 9-bin 1D), cutting `OFT_54` median error `4.1×` (`4.28 → 1.04 px`) and lifting OKS mAP `0.001 → 0.640` with zero retraining.
-- **Controlled Ablations, Fair Baselines & Statistical Rigor:** Benchmarks against fairly converged 80–100 epoch SLEAP baselines (matched augmentation, validation checkpointing, tight NMS, ONNX export) and pretrained `DLC-ResNet50` (`13.3M`), alongside 3-seed variance, leave-one-out ablations, close-contact stratification, `25–280`-frame sample-efficiency curves, confidence calibration, and paired bootstrap CIs.
-- **Video-Direct Pipeline, Viterbi Heading Analysis & Gap-Safe Smoothing:** Zero-extraction `.mp4`+NDJSON loading, training-split orientation-adaptive auto-augmentation, Hungarian tracking + confidence-weighted One-Euro smoothing, and an explicit domain study contrasting solitary-locomotion Viterbi heading smoothing (`OFT_54`) vs. backward-retreat social interactions (`mouse083`).
-- **Apple Silicon M2 Systems Engineering & Stage Profiling:** 5-repeat stage-level latency breakdowns (`Preprocess`/`Forward`/`Decode`), CoreML partition telemetry (`4–6` vs. `23–40` subgraphs), P-core pinning (`+45%` to `+142%`), and static QDQ INT8 analysis (including an honest negative ablation on selective `MV3-Small` quantization).
+- **Multi-Session External Human-GT Validation (Caltech MARS) & Fair Baselines:** Adds a leak-free 15,000-frame multi-session Caltech MARS benchmark [17] (`mars_eval_400`, 200 frames / 400 mice across standard, close-social, head-implant, and curled regimes) alongside within-video `mouse083`/`OFT_54`/`fly2` comparisons vs. fair SLEAP and `DLC-ResNet50`.
+- **Apple Silicon M2 Systems Engineering & A16W8 Quantization Rescue:** 5-repeat stage profiling, CoreML partition telemetry, P-core pinning (`+45%` to `+142%`), per-channel static QDQ INT8 (`2.0×–3.2×` CPU speedup), and **A16W8** (`QUInt16` activations + per-channel `QInt8` weights) solving `MobileNetV3-Small`'s A8W8 collapse (`0.0% → 101.6%` mAP retention).
 
 ---
 
@@ -86,7 +86,9 @@ Composite weights:
 
 $$\mathcal{L}_{\text{single}} = 1.2\mathcal{L}_{\text{hm}} + 0.6\mathcal{L}_{\text{simcc}} + 12\mathcal{L}_{\text{dsnt}} + 10\mathcal{L}_{\text{sim}} + 5\mathcal{L}_{\text{bone}} + 0.5\mathcal{L}_{\text{vis}}$$
 
-$$\mathcal{L}_{\text{multi}} = 1.5\mathcal{L}_{\text{chm}} + 2.0\mathcal{L}_{\text{khm}} + 40\mathcal{L}_{\text{coff}} + 18\mathcal{L}_{\text{bone}} + 0.8\mathcal{L}_{\text{cvis}} + 4\mathcal{L}_{\text{koff}}$$
+$$\mathcal{L}_{\text{multi}} = 1.5\mathcal{L}_{\text{chm}} + 2.5\mathcal{L}_{\text{khm}} + 40\mathcal{L}_{\text{coff}} + 18\mathcal{L}_{\text{bone}} + 0.8\mathcal{L}_{\text{cvis}} + 5\mathcal{L}_{\text{koff}}$$
+
+FastPose v2.2 tightens the scale-normalized `center_offsets` Smooth-$L_1$ transition from $\beta = 0.03$ to $\beta = 0.012$, supervises `kp_offsets` across a nearest-owner `3×3` neighborhood around each keypoint cell, adapts close-contact center/keypoint Gaussian sigmas ($\sigma_i \in [0.75, 1.6]$, $\sigma_{k,i} \in [0.85, 1.45]$) with Voronoi center-valley carving ($0.25\times$ attenuation on midpoint saddle cells), and applies non-linear gamma jitter ($\gamma = e^u, u \sim \mathcal{U}[-0.25, 0.25]$) for monochrome infrared exposure robustness.
 
 ### 3.4 Bimodal Soft-Argmax Tail-Pull Bias and Local-Window Decoding
 
@@ -98,11 +100,7 @@ On a `60 px` mouse ($L \approx 50\text{ px}$), just $\alpha = 0.15$ tail mass dr
 
 **Local-Window Peak Soft-Argmax.** FastPose v2.1 keeps global DSNT/SimCC during training for smooth gradients, but decodes at inference strictly inside local neighborhoods: (1) `5×5` softmax expectation around $\arg\max Z_{\text{hm}}$ ($\hat{p}_{\text{2D}}$); (2) 9-bin local 1D SimCC softmax expectation ($\hat{p}_{\text{1D}}$); and (3) `0.5 / 0.5` fusion whenever $\|\hat{p}_{\text{1D}} - \hat{p}_{\text{2D}}\|_2 \le 6.0\text{ px}$ (else $\hat{p}_{\text{2D}}$).
 
-**Multi-Animal Exclusive Snap & `3×3` Refine.** Stride-4 center peaks (NMS `6.5 px`) predict rough keypoints $r_{i,k} = (c_i + \Delta c_{i,k} + 0.5)s_c$, which snap in descending center-confidence order to stride-2 `kp_hm` peaks within $R_{\text{snap}} = 18\text{ px}$ maximizing:
-
-$$A(i,k,g) = \lambda_{\text{claim}}(k,g)\,H_k(g)\,\exp\!\left(-\frac{\|g s_k - r_{i,k}\|_2^2}{2\sigma_{\text{snap}}^2}\right)$$
-
-with $\lambda_{\text{claim}} = 0.25$ on claimed peaks (`1.0` otherwise), blended with learned local offset and `3×3` centroid. Optional symmetry-safe Flip-TTA averages original and horizontally flipped predictions after permuting L/R pairs.
+**Multi-Animal Linear-Affinity Hungarian Snap & Pose-OKS NMS (v2.2).** Stride-4 center proposals (pre-NMS `4.5 px`) predict rough keypoints $r_{i,k} = (c_i + \Delta c_{i,k} + 0.5)s_c$ and affinity scores $A(i,k,g) = H_k(g)\exp(-\|g s_k - r_{i,k}\|_2^2 / 2\sigma_{\text{snap}}^2)$ to stride-2 `kp_hm` peaks within $R_{\text{snap}} = 18\text{ px}$. FastPose v2.2 replaces v2.1's greedy sequential claiming with a globally optimal per-keypoint rectangular Hungarian assignment (`solve_linear_assignment`) maximizing $\sum_i A(i,k,g_i)$ with $0$-affinity unmatched slots and minimum affinity floor $\max(0.05, 0.25\,\tau_{\text{kp}})$, followed by occlusion-safe soft sharing ($\lambda_{\text{claim}} = 0.25$ within $0.65 R_{\text{snap}}$), power-sharpened ($H_k^2$) `3×3` local centroid + offset blending, and **Pose-OKS duplicate NMS** ($\text{OKS} \ge 0.70$). Both `decode_multi_animal` and `_decode_multi_np` share one C-contiguous implementation, eliminating a silent v2.1 PyTorch CPU `channels_last` NHWC stride bug in `_max_pool_3x3_np`. Optional symmetry-safe Flip-TTA averages original and horizontally flipped predictions after permuting L/R pairs.
 
 ### 3.5 Video-Direct Pipeline, Auto-Augmentation, and Temporal Tracking
 
@@ -127,7 +125,8 @@ with $\lambda_{\text{claim}} = 0.25$ on claimed peaks (`1.0` otherwise), blended
 | --- | --- | :---: | ---: | --- | --- | --- |
 | `synth_single` | Exact synth | `160²` | 128 | 1 mouse (7kp) + 8% neg | 75% / — / 25% stratified | Curved posture, empty negative frames |
 | `synth_multi` | Exact synth | `160²` | 128 | 2–3 mice (7kp) + 8% neg | 75% / — / 25% stratified | Multi-mouse overlap, empty negative frames |
-| `mouse083` | **Human GT** | `1024×570`@30 | 4,881 | 2 mice (7kp CalMS21 [11]) | 280 (`0..3412`) / 20 / 100 (`3669..4880`) | 1.80:1 arena, `216 px` extent, **19% val `<100 px`** (`min 10.2 px`) |
+| `mouse083` | **Human GT** | `1024×570`@30 | 4,881 | 2 mice (7kp CalMS21 [11]) | 280 (`0..3412`) / 20 / 100 (`3669..4880`) | Single video, `216 px` extent, **19% val `<100 px`** (`min 10.2 px`) |
+| `caltech_mars` | **Multi-Sess. GT** | `1024×570` | 15,000 | 2 mice (7kp MARS [17]) | 100–400 (+48 val) / `±15` / 200 (`mars_eval_400`) | Multi-session monochrome IR, black+white strains, **4 regimes (400 mice)**: separated, close social (`min 7.8 px`), head implant + cable, curled |
 | `OFT_54` | Silhouette DP | `192²`@25 | 14,000 | 1 mouse (7kp Viterbi) | 280 (`1..9789`) / 20 / 100 (`10525..13999`) | Low res/contrast, `60 px` mouse, `180°` head–tail symmetry |
 | `fly2` | 3-tagma mask | `280×230`@70 | 45,000 | 1 fly (5kp insect) | Full `1..31k`/`33.8..45k`; Clean `1..16.8k`/`18..24k` | Side-view (`-45.5°..-11.7°`), upstream mask drift `>30k` |
 
@@ -281,7 +280,44 @@ with $\lambda_{\text{claim}} = 0.25$ on claimed peaks (`1.0` otherwise), blended
 | `mouse083` | Viterbi + Conf-OE | 57.87 | 7.67 | 139.9 | 0.231 | 14.17% | *Degrades on social backward retreats (keep OFF)* |
 | `fly2` (`19000..19149`, 150f) | Raw → One-Euro | **11.06** | 7.6 | — | **0.167** | n/a | Centroid RMSE `14.02 → 13.94`, **0 ID sw.**, rec `1.00` |
 
-### 5.6 Data-Quality Case Study: Upstream Mask Drift in `fly2`
+### 5.6 External Multi-Session Caltech MARS Benchmark (`FastPose v2.2`)
+
+To address Revision 2's within-video scope, we evaluated **FastPose v2.2** on the 15,000-frame multi-session **Caltech MARS Top-View** human-GT corpus [17] (`DOI: 10.22002/D1.2011`) using the standardized 200-frame / 400-mouse `mars_eval_400` test set (50 frames each of `standard_separated`, `close_social` [`min 7.8 px`], `head_implant` with cranial fiberoptic cables, and `curled_compact`; 200 black C57BL/6 + 200 white BALB/c mice). All training frames (`N ∈ {100, 200, 400}`) and 48 internal validation frames are sampled strictly outside a `±15`-frame guard band around every test index (`scripts/benchmark_fastpose_mars.py`, raw JSON in [`caltech_mars_fastpose_results.json`](caltech_mars_fastpose_results.json)):
+
+| Model (`N_train`, Resolution) | Runtime / Quant | Size | FPS (b1/b8) | RMSE | p50 | PCK12 | mAP | AP50 | Rec | Swap | AUROC | Soc. RMSE |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `SLEAP-TopDown` (`200`, `192×320`, 40ep) | PyT CPU (`8.7M`) | 33.2 MB | 12.5 / 13.9 | 86.02 | 39.18 | 13.9% | 0.000 | 0.000 | 69.0% | 46.8% | — | 93.16 |
+| `FastPose-v2.2-repres` (`200`, scratch) | ORT FP32 (`1.8M`) | 6.85 MB | 31.2 / 33.6 | 68.80 | 35.29 | 21.7% | 0.008 | 0.034 | 86.0% | 15.8% | 0.612 | 61.33 |
+| `FastPose-v2.2-mv3small` (`200`, pt) | ORT FP32 (`0.5M`) | 2.10 MB | 31.3 / 32.5 | 32.76 | 15.88 | 39.1% | 0.080 | 0.281 | 95.8% | 6.27% | 0.622 | 39.66 |
+| `FastPose-v2.2-mv3small` (`200`, A8W8) | ORT INT8 (pt/pc) | 0.79 MB | 59.1 / 55.7 | 171.2 | 58.38 | — | 0.003 | 0.015 | 16.0% | — | — | *collapsed* |
+| **`FastPose-v2.2-mv3small` (`200`, A16W8)** | **ORT A16W8 (pc)** | **1.37 MB** | 30.4 / 32.2 | 33.34 | 16.10 | — | **0.081** | 0.274 | 96.3% | — | — | *101.6% ret.* |
+| `FastPose-v2.2-shufflenet` (`200`, pt) | ORT INT8 (`0.8M`) | **1.17 MB** | 60.4 / 66.9 | 32.81 | 15.33 | 41.9%* | 0.102 | 0.332 | 95.5% | 6.96%* | 0.646* | 42.77* |
+| `FastPose-v2.1-r18` (`200`, `192×320`) | ORT FP32 (`3.3M`) | 12.69 MB | 30.0 / 30.8 | 26.28 | 12.25 | 49.2% | 0.165 | 0.506 | 96.5% | 4.27% | 0.650 | 30.93 |
+| `FastPose-v2.2-r18` (`200`, `192×320`) | ORT FP32 (`3.3M`) | 12.69 MB | 28.3 / 29.1 | 25.56 | 10.78 | 53.3% | 0.184 | 0.502 | 96.5% | 4.27% | 0.737 | 28.79 |
+| **`FastPose-v2.2-r18` (`200`, INT8)** | **ORT INT8 (pc)** | 3.33 MB | **61.2 / 65.4** | 25.45 | 10.76 | — | 0.191 | 0.516 | 96.8% | — | — | — |
+| `FastPose-v2.2-r18` (`200`, Flip-TTA) | ORT FP32 TTA | 12.69 MB | — | 25.17 | 10.38 | — | 0.212 | 0.549 | 96.5% | 5.05% | — | — |
+| `FastPose-v2.2-r18` (`100`, `192×320`) | ORT FP32 (`3.3M`) | 12.69 MB | 21.0 / 22.3 | 36.11 | 17.60 | 33.7% | 0.051 | 0.210 | 94.8% | 8.05% | — | 38.06 |
+| `FastPose-v2.2-r18` (`400`, `192×320`) | ORT FP32 (`3.3M`) | 12.69 MB | 16.9 / 17.8 | 23.77 | 9.23 | **60.5%** | 0.262 | 0.606 | 97.5% | 4.36% | **0.812** | 24.48 |
+| **`FastPose-v2.2-r18` (`400`, `192×320`)** | **ORT INT8 (pc)** | 3.33 MB | 38.2 / 41.4 | 24.37 | 9.15 | — | 0.268 | **0.623** | **97.8%** | — | — | — |
+| **`FastPose-v2.2-r18` (`400`, Flip-TTA)** | ORT FP32 TTA | 12.69 MB | — | 22.97 | **8.70** | — | **0.282** | **0.626** | 97.0% | — | — | — |
+| **`FastPose-v2.2-r18` (`400`, `224×384`)** | **ORT INT8 (pc)** | 3.33 MB | 39.8 / 42.7 | **22.87** | 9.46 | 58.6%* | 0.258 | 0.593 | 96.8% | **3.75%*** | 0.756* | **23.51*** |
+
+*\*FP32 value reported alongside INT8 summary. At relaxed $\sigma=0.10$, `FastPose-v2.2-r18` (`N=400`, `192×320`) achieves **0.570 OKS mAP / 0.834 AP50** (**0.582 / 0.861** with Flip-TTA).*
+
+![External Multi-Session Caltech MARS Benchmark](figures/fig6_caltech_mars_benchmark.png)
+*Figure 6: External multi-session Caltech MARS benchmark (`mars_eval_400`, 200 frames / 400 mice) — (a) model comparison & sample scaling, (b) 4-regime median error & black/white strain gap, (c) `A16W8` quantization rescue for `MobileNetV3-Small` and per-channel INT8 retention, and (d) Active-QC outlier detection ROC curves.*
+
+![Qualitative Multi-Session Caltech MARS Predictions](figures/fig7_mars_qualitative_fastpose.png)
+*Figure 7: Representative held-out Caltech MARS frames from all four regimes comparing human GT (green dashed) against single-pass `FastPose-v2.2-r18` (`N=400`, `3.33 MB` CPU INT8) predictions.*
+
+Key verified takeaways:
+1. **Controlled v2.2 vs. v2.1 gains (`p = 0.0084`):** At `N=200`, v2.2 cuts paired per-frame error `-0.847 px` (`95% CI [-1.467, -0.292]`), median error `-12.0%` (`12.25 → 10.78 px`), and `close_social` RMSE `-2.14 px` (`30.93 → 28.79 px`), lifts strict OKS mAP `+11.2%` (`0.165 → 0.184`; `0.191` INT8), beats greedy snapping by `+2.81 pts` AP50 on `<100 px` huddles at `224×384`, and boosts Active-QC outlier detection from `AUROC = 0.650` to **`0.737` (`N=200`) and `0.812` (`N=400`, $\rho = -0.559$)**.
+2. **Pretrained single-stage vs. scratch multi-session collapse:** ImageNet-pretrained `FastPose-v2.2-r18` beats fair 40-ep `SLEAP-TopDown` by `-46.24 px` (`p = 1.48e-33`) in `4.3×` less training time, reaching **`100%` recall, `0.0%` swaps, `6.93 px` p50, and `0.932` AP50** on `standard_separated` (`N=400`) and **`0.775` AP50** on `head_implant` (`224×384`).
+3. **`A16W8` rescues `MobileNetV3-Small` & per-channel INT8 parity:** Legacy A8W8 collapses `MV3-Small` (`0.000`–`0.003` mAP), whereas **v2.2 `A16W8`** (`1.37 MB`) restores **`101.6%` of FP32 mAP (`0.081` vs. `0.080`, `96.3%` recall)**. On `ResNet-18` (`224×384`), per-channel INT8 (`3.33 MB`) is statistically equivalent to FP32 (`p = 0.151`) at `2.3×` CPU speedup.
+4. **Critical PyTorch CPU `channels_last` bugfix:** Enforcing C-contiguity before `_max_pool_3x3_np` fixed a silent v2.1 NHWC stride bug that slashed PyTorch CPU multi-animal mAP `9.6×`, restoring exact PyTorch CPU vs. ONNX FP32 parity (`25.558 px` RMSE, `0.1836` mAP).
+5. **Coat-strain & curled-posture error taxonomy:** White BALB/c mice on bright monochrome bedding incur `~1.5×` higher RMSE than black C57BL/6 mice (`28.37` vs. `18.25 px` at `N=400`), and `curled_compact` retains the highest swap rate (`9.7–11.7%`).
+
+### 5.7 Data-Quality Case Study: Upstream Mask Drift in `fly2`
 
 Auditing NDJSON masks against frame pixel intensities explained the `15.7–17.0 px` plateau on `fly2`'s full temporal holdout (`33834..44999`):
 
@@ -301,14 +337,14 @@ Always train on MPS/CUDA (`4.63×` faster: `88.7 s` vs. `410.5 s` on `OFT_54` `s
 
 | Lab Scenario | Backbone | Runtime | Verified FPS |
 | --- | --- | --- | ---: |
-| Single animal, CPU laptop | `shufflenet_v2` | ORT CPU INT8 (`0.9 MB`) | **141–162** |
-| Insect / tiny ROI, CPU | `mobilenet_v3_small` | ORT CPU FP32 (no INT8) | **80–101** |
+| Single animal, CPU laptop | `shufflenet_v2` | ORT INT8 pc (`0.9 MB`) | **141–162** |
+| Insect / tiny ROI, CPU | `mobilenet_v3_small` | FP32 or **A16W8** (`1.4 MB`) | **80–101** |
 | Multi-animal, Apple Silicon | `resnet18` | CoreML (`b=8`) / MPS | **55–81** |
-| Multi-animal, CPU-only | `resnet18` | ORT CPU INT8 (`3.3 MB`) | **31–33** |
+| Multi-animal, CPU-only | `resnet18` | ORT INT8 pc (`3.3 MB`) | **38–65** |
 | Offline scratch (no weights) | `repres` | CoreML / MPS | **93–196** |
 
 ```bash
-# 1. Train FastPose v2.1 (MPS/CUDA: 4.6x faster)
+# 1. Train FastPose v2.2 (MPS/CUDA: 4.6x faster)
 annolid-run train fast_pose \
   --data dataset/ --output run_dir/ \
   --backbone resnet18 --pretrained \
@@ -331,10 +367,10 @@ annolid-run benchmark-pose \
 
 ## 7. Limitations, Threats to Validity, and Future Work
 
-1. **Within-video splits & pseudo-GT scope:** Only `mouse083` uses human anatomical keypoints (CalMS21); `OFT_54` and `fly2` derive pose targets from silhouettes/part-masks, and all real evaluations test future frames from the same recording. Evaluating cross-video / unseen-subject generalization (full CalMS21 test mice, DLC TriMouse, and SuperAnimal zero-shot baselines) is our top priority for future work.
-2. **Close-contact recall & appearance re-ID (`mouse083`):** Stratified evaluation confirms close social contact (`<100 px`) drops recall to `76.3%` and induces 2 ID switches in 150 frames. Adding short-gap interpolation and coat-appearance embeddings (resident vs. intruder) will close these contact errors.
+1. **Cross-species & zero-shot scope:** Revision 3 adds external multi-session human-GT validation across 15,000 Caltech MARS frames (`mars_eval_400`, 400 mice across 4 regimes), resolving Revision 2's single-video limitation; `OFT_54` and `fly2` remain silhouette/mask-derived, and evaluating multi-species zero-shot foundation baselines (DLC TriMouse, SuperAnimal [13]) remains future work.
+2. **Extreme close contact, white-coat contrast, and curled swaps:** While v2.2 adaptive targets, Voronoi carving, and Hungarian snapping significantly cut close-social errors (`p = 0.0084`), `<100 px` huddles still drop recall to `84–88%` (`100%` when separated), white BALB/c mice on bright bedding lag black C57BL/6 mice by `~1.5×` RMSE, and curled postures retain `9.7–11.7%` L/R swaps. Adding coat-contrast normalization, short-gap temporal interpolation, and appearance re-ID embeddings is our next priority.
 3. **Heavy-tail `180°` flips & semi-supervised video priors:** Single-frame detectors still exhibit `7–8.5%` flips on low-contrast top-down silhouettes (`OFT_54` `p95 ≈ 31 px`). Incorporating semi-supervised unlabeled video consistency and unimodal training losses [15] plus confidence-weighted RTS/EKS smoothing is a natural next step.
-4. **Quantization & cross-vendor hardware:** Even selective QDQ INT8 failed on `MobileNetV3-Small` (`0.006` mAP); quantization-aware training (QAT) is needed for SE/Hardswish encoders. All hardware claims are scoped to Apple Silicon M2; NVIDIA CUDA/TensorRT and x86 AVX-512/VNNI profiling remains future work.
+4. **Quantization speed vs. range & cross-vendor hardware:** While `A16W8` rescues `MobileNetV3-Small` accuracy (`101.6%` mAP retention at `1.5×` smaller size), it runs at FP32 speed on ARM64 CPU; quantization-aware training (QAT) is still needed to unlock fast A8W8 throughput on SE/Hardswish encoders. Hardware profiling beyond Apple Silicon M2 (NVIDIA TensorRT, x86 AVX-512/VNNI) remains future work.
 
 ---
 
@@ -356,3 +392,4 @@ annolid-run benchmark-pose \
 14. T. Jiang et al., "RTMPose: Real-time multi-person pose estimation based on MMPose," *arXiv:2303.07399*, 2023.
 15. D. Biderman et al., "Lightning Pose: improved animal pose estimation via semi-supervised learning, Bayesian ensembling and cloud-native open-source tools," *Nature Methods*, vol. 21, pp. 1316–1328, 2024.
 16. D. Maji et al., "YOLO-Pose: Enhancing YOLO for multi person pose estimation using object keypoint similarity loss," in *CVPRW*, 2022.
+17. C. Segalin et al., "The Mouse Action Recognition System (MARS) software pipeline for automated analysis of social behaviors in mice," *eLife*, vol. 10, e63720, 2021 (top-view dataset DOI: 10.22002/D1.2011).
