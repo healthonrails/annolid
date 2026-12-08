@@ -1381,7 +1381,11 @@ def generate_publication_figures(
                 ax.set_xticks([])
                 ax.set_yticks([])
                 if r_i == 0:
-                    ax.set_title(ckey, fontsize=8.5, fontweight="bold")
+                    ax.set_title(
+                        _normalize_capacity_label(ckey),
+                        fontsize=8.5,
+                        fontweight="bold",
+                    )
                 if c_i == 0:
                     ax.set_ylabel(str(qrow["label"]), fontsize=8.5, fontweight="bold")
         part_handles = [

@@ -1,0 +1,2006 @@
+{
+  "dataset": {
+    "name": "Caltech MARS Pose Annotation Data (Top-View)",
+    "doi": "10.22002/D1.2011",
+    "record_id": "j1ww1-mdc55",
+    "num_frames": 200,
+    "num_instances": 400,
+    "mask_generator": "SAM 2.1 Base (sam2.1_b.pt) 1-centroid-click + 1-neg-click + tight-box + mutual exclusion",
+    "sam_mean_area_px": 13320.9,
+    "sam_mean_kp_coverage_8px": 0.9632,
+    "sam_max_overlap_px": 0,
+    "pose_chirality": "anatomical",
+    "evaluation_mode": "single-frame i.i.d. (zero temporal tracking)"
+  },
+  "methods": [
+    {
+      "method_id": "pca_geodesic",
+      "display_name": "Unsupervised PCA/Geodesic (0-shot)",
+      "short_name": "PCA/Geodesic (0-shot)",
+      "color": "#94A3B8",
+      "summary": {
+        "n_instances": 400,
+        "p50_mae_norm": 0.6174,
+        "mean_mae_norm": 0.6022,
+        "mean_mae_ci95": [
+          0.5827,
+          0.6269
+        ],
+        "p50_mae_px": 109.46,
+        "pck_010": 0.0261,
+        "pck_015": 0.0396,
+        "pck_020": 0.0539,
+        "pck_020_ci95": [
+          0.0375,
+          0.07
+        ],
+        "pol_acc": 0.135,
+        "chir_acc": 0.125,
+        "folding_pct": null,
+        "is_warping": false,
+        "containment_violations": 0,
+        "mean_ms": 26.11,
+        "fps": 38.3,
+        "auroc_failure": null,
+        "selective_curve": {
+          "100": {
+            "pck_020": 0.0539,
+            "p50_mae_norm": 0.6174,
+            "pol_acc": 0.135
+          },
+          "90": {
+            "pck_020": 0.0556,
+            "p50_mae_norm": 0.6166,
+            "pol_acc": 0.1417
+          },
+          "80": {
+            "pck_020": 0.0571,
+            "p50_mae_norm": 0.6183,
+            "pol_acc": 0.1469
+          },
+          "70": {
+            "pck_020": 0.0607,
+            "p50_mae_norm": 0.6188,
+            "pol_acc": 0.1464
+          },
+          "60": {
+            "pck_020": 0.0619,
+            "p50_mae_norm": 0.6138,
+            "pol_acc": 0.1333
+          }
+        },
+        "per_kp_p50": {
+          "nose": 0.9895,
+          "left_ear": 0.662,
+          "right_ear": 0.652,
+          "neck": 0.3606,
+          "left_hip": 0.4564,
+          "right_hip": 0.4494,
+          "tail_base": 0.6903
+        },
+        "by_regime": {
+          "standard_separated": {
+            "n": 100,
+            "p50_mae_norm": 0.6097,
+            "pck_020": 0.0457,
+            "pck_010": 0.0314,
+            "pol_acc": 0.07
+          },
+          "close_social": {
+            "n": 100,
+            "p50_mae_norm": 0.6107,
+            "pck_020": 0.0471,
+            "pck_010": 0.0243,
+            "pol_acc": 0.11
+          },
+          "head_implant": {
+            "n": 100,
+            "p50_mae_norm": 0.6194,
+            "pck_020": 0.0686,
+            "pck_010": 0.03,
+            "pol_acc": 0.11
+          },
+          "curled_compact": {
+            "n": 100,
+            "p50_mae_norm": 0.6248,
+            "pck_020": 0.0543,
+            "pck_010": 0.0186,
+            "pol_acc": 0.25
+          }
+        },
+        "by_strain": {
+          "black_c57": {
+            "n": 200,
+            "p50_mae_norm": 0.6082,
+            "pck_020": 0.0379,
+            "pol_acc": 0.065
+          },
+          "white_balbc": {
+            "n": 200,
+            "p50_mae_norm": 0.6243,
+            "pck_020": 0.07,
+            "pol_acc": 0.205
+          }
+        }
+      }
+    },
+    {
+      "method_id": "ants_syn_plus",
+      "display_name": "ANTs 3D-Atlas SyN+ (Ours, 0-shot)",
+      "short_name": "ANTs SyN+ (0-shot)",
+      "color": "#0072B2",
+      "summary": {
+        "n_instances": 400,
+        "p50_mae_norm": 0.1252,
+        "mean_mae_norm": 0.2434,
+        "mean_mae_ci95": [
+          0.2131,
+          0.2781
+        ],
+        "p50_mae_px": 22.96,
+        "pck_010": 0.4218,
+        "pck_015": 0.5582,
+        "pck_020": 0.6621,
+        "pck_020_ci95": [
+          0.6289,
+          0.695
+        ],
+        "pol_acc": 0.86,
+        "chir_acc": 0.8675,
+        "folding_pct": 0.1399,
+        "is_warping": true,
+        "containment_violations": 0,
+        "mean_ms": 69.14,
+        "fps": 14.5,
+        "auroc_failure": 0.7798,
+        "selective_curve": {
+          "100": {
+            "pck_020": 0.6621,
+            "p50_mae_norm": 0.1252,
+            "pol_acc": 0.86
+          },
+          "90": {
+            "pck_020": 0.7036,
+            "p50_mae_norm": 0.1202,
+            "pol_acc": 0.8944
+          },
+          "80": {
+            "pck_020": 0.7286,
+            "p50_mae_norm": 0.1178,
+            "pol_acc": 0.9187
+          },
+          "70": {
+            "pck_020": 0.7459,
+            "p50_mae_norm": 0.1146,
+            "pol_acc": 0.9321
+          },
+          "60": {
+            "pck_020": 0.7702,
+            "p50_mae_norm": 0.1102,
+            "pol_acc": 0.9417
+          }
+        },
+        "per_kp_p50": {
+          "nose": 0.057,
+          "left_ear": 0.2083,
+          "right_ear": 0.2174,
+          "neck": 0.1547,
+          "left_hip": 0.086,
+          "right_hip": 0.0864,
+          "tail_base": 0.0784
+        },
+        "by_regime": {
+          "standard_separated": {
+            "n": 100,
+            "p50_mae_norm": 0.1108,
+            "pck_020": 0.7657,
+            "pck_010": 0.4714,
+            "pol_acc": 0.91
+          },
+          "close_social": {
+            "n": 100,
+            "p50_mae_norm": 0.123,
+            "pck_020": 0.6771,
+            "pck_010": 0.4443,
+            "pol_acc": 0.86
+          },
+          "head_implant": {
+            "n": 100,
+            "p50_mae_norm": 0.1201,
+            "pck_020": 0.7086,
+            "pck_010": 0.4729,
+            "pol_acc": 0.9
+          },
+          "curled_compact": {
+            "n": 100,
+            "p50_mae_norm": 0.2322,
+            "pck_020": 0.4971,
+            "pck_010": 0.2986,
+            "pol_acc": 0.77
+          }
+        },
+        "by_strain": {
+          "black_c57": {
+            "n": 200,
+            "p50_mae_norm": 0.1137,
+            "pck_020": 0.7407,
+            "pol_acc": 0.885
+          },
+          "white_balbc": {
+            "n": 200,
+            "p50_mae_norm": 0.1532,
+            "pck_020": 0.5836,
+            "pol_acc": 0.835
+          }
+        }
+      }
+    },
+    {
+      "method_id": "morphnet_v3_onnx",
+      "display_name": "MorphNet-v3 (0-shot, Pure ONNX CPU)",
+      "short_name": "MorphNet-v3 (0-shot ONNX)",
+      "color": "#009E73",
+      "summary": {
+        "n_instances": 400,
+        "p50_mae_norm": 0.1029,
+        "mean_mae_norm": 0.215,
+        "mean_mae_ci95": [
+          0.1889,
+          0.2427
+        ],
+        "p50_mae_px": 19.15,
+        "pck_010": 0.4971,
+        "pck_015": 0.6393,
+        "pck_020": 0.7175,
+        "pck_020_ci95": [
+          0.6828,
+          0.7514
+        ],
+        "pol_acc": 0.885,
+        "chir_acc": 0.83,
+        "folding_pct": 0.0,
+        "is_warping": true,
+        "containment_violations": 0,
+        "mean_ms": 11.95,
+        "fps": 83.7,
+        "auroc_failure": 0.8471,
+        "selective_curve": {
+          "100": {
+            "pck_020": 0.7175,
+            "p50_mae_norm": 0.1029,
+            "pol_acc": 0.885
+          },
+          "90": {
+            "pck_020": 0.7706,
+            "p50_mae_norm": 0.0959,
+            "pol_acc": 0.925
+          },
+          "80": {
+            "pck_020": 0.825,
+            "p50_mae_norm": 0.0887,
+            "pol_acc": 0.9437
+          },
+          "70": {
+            "pck_020": 0.8515,
+            "p50_mae_norm": 0.0841,
+            "pol_acc": 0.9464
+          },
+          "60": {
+            "pck_020": 0.8702,
+            "p50_mae_norm": 0.0768,
+            "pol_acc": 0.9417
+          }
+        },
+        "per_kp_p50": {
+          "nose": 0.0812,
+          "left_ear": 0.1114,
+          "right_ear": 0.1392,
+          "neck": 0.1032,
+          "left_hip": 0.0867,
+          "right_hip": 0.0929,
+          "tail_base": 0.0788
+        },
+        "by_regime": {
+          "standard_separated": {
+            "n": 100,
+            "p50_mae_norm": 0.0759,
+            "pck_020": 0.8929,
+            "pck_010": 0.6814,
+            "pol_acc": 0.97
+          },
+          "close_social": {
+            "n": 100,
+            "p50_mae_norm": 0.1093,
+            "pck_020": 0.7271,
+            "pck_010": 0.4714,
+            "pol_acc": 0.88
+          },
+          "head_implant": {
+            "n": 100,
+            "p50_mae_norm": 0.0909,
+            "pck_020": 0.7814,
+            "pck_010": 0.56,
+            "pol_acc": 0.89
+          },
+          "curled_compact": {
+            "n": 100,
+            "p50_mae_norm": 0.2415,
+            "pck_020": 0.4686,
+            "pck_010": 0.2757,
+            "pol_acc": 0.8
+          }
+        },
+        "by_strain": {
+          "black_c57": {
+            "n": 200,
+            "p50_mae_norm": 0.0925,
+            "pck_020": 0.8,
+            "pol_acc": 0.92
+          },
+          "white_balbc": {
+            "n": 200,
+            "p50_mae_norm": 0.1227,
+            "pck_020": 0.635,
+            "pol_acc": 0.85
+          }
+        }
+      }
+    },
+    {
+      "method_id": "morphnet_v3_distill",
+      "display_name": "MorphNet-v3 (0-shot + SyN+ Distill)",
+      "short_name": "MorphNet-v3 (SyN Distill)",
+      "color": "#0D9488",
+      "summary": {
+        "n_instances": 400,
+        "p50_mae_norm": 0.1104,
+        "mean_mae_norm": 0.2319,
+        "mean_mae_ci95": [
+          0.2027,
+          0.2647
+        ],
+        "p50_mae_px": 19.81,
+        "pck_010": 0.47,
+        "pck_015": 0.615,
+        "pck_020": 0.6907,
+        "pck_020_ci95": [
+          0.6539,
+          0.7275
+        ],
+        "pol_acc": 0.8475,
+        "chir_acc": 0.8125,
+        "folding_pct": 0.0,
+        "is_warping": true,
+        "containment_violations": 0,
+        "mean_ms": 40.77,
+        "fps": 24.5,
+        "auroc_failure": 0.8181,
+        "selective_curve": {
+          "100": {
+            "pck_020": 0.6907,
+            "p50_mae_norm": 0.1104,
+            "pol_acc": 0.8475
+          },
+          "90": {
+            "pck_020": 0.752,
+            "p50_mae_norm": 0.1,
+            "pol_acc": 0.8889
+          },
+          "80": {
+            "pck_020": 0.7902,
+            "p50_mae_norm": 0.0921,
+            "pol_acc": 0.9094
+          },
+          "70": {
+            "pck_020": 0.827,
+            "p50_mae_norm": 0.0858,
+            "pol_acc": 0.9214
+          },
+          "60": {
+            "pck_020": 0.8583,
+            "p50_mae_norm": 0.082,
+            "pol_acc": 0.9375
+          }
+        },
+        "per_kp_p50": {
+          "nose": 0.0936,
+          "left_ear": 0.1376,
+          "right_ear": 0.1446,
+          "neck": 0.1066,
+          "left_hip": 0.0895,
+          "right_hip": 0.0954,
+          "tail_base": 0.0889
+        },
+        "by_regime": {
+          "standard_separated": {
+            "n": 100,
+            "p50_mae_norm": 0.0813,
+            "pck_020": 0.8643,
+            "pck_010": 0.6386,
+            "pol_acc": 0.92
+          },
+          "close_social": {
+            "n": 100,
+            "p50_mae_norm": 0.1121,
+            "pck_020": 0.6957,
+            "pck_010": 0.4643,
+            "pol_acc": 0.85
+          },
+          "head_implant": {
+            "n": 100,
+            "p50_mae_norm": 0.0997,
+            "pck_020": 0.7286,
+            "pck_010": 0.5057,
+            "pol_acc": 0.85
+          },
+          "curled_compact": {
+            "n": 100,
+            "p50_mae_norm": 0.2432,
+            "pck_020": 0.4743,
+            "pck_010": 0.2714,
+            "pol_acc": 0.77
+          }
+        },
+        "by_strain": {
+          "black_c57": {
+            "n": 200,
+            "p50_mae_norm": 0.0986,
+            "pck_020": 0.76,
+            "pol_acc": 0.86
+          },
+          "white_balbc": {
+            "n": 200,
+            "p50_mae_norm": 0.131,
+            "pck_020": 0.6214,
+            "pol_acc": 0.835
+          }
+        }
+      }
+    },
+    {
+      "method_id": "hybrid_bayesian",
+      "display_name": "MorphAtlas Hybrid Bayesian MoE (0-shot)",
+      "short_name": "Hybrid Bayes (0-shot)",
+      "color": "#CC79A7",
+      "summary": {
+        "n_instances": 400,
+        "p50_mae_norm": 0.1025,
+        "mean_mae_norm": 0.2199,
+        "mean_mae_ci95": [
+          0.1889,
+          0.2573
+        ],
+        "p50_mae_px": 18.48,
+        "pck_010": 0.5207,
+        "pck_015": 0.6496,
+        "pck_020": 0.7246,
+        "pck_020_ci95": [
+          0.6896,
+          0.7586
+        ],
+        "pol_acc": 0.875,
+        "chir_acc": 0.845,
+        "folding_pct": 0.1399,
+        "is_warping": true,
+        "containment_violations": 0,
+        "mean_ms": 82.7,
+        "fps": 12.1,
+        "auroc_failure": 0.8532,
+        "selective_curve": {
+          "100": {
+            "pck_020": 0.7246,
+            "p50_mae_norm": 0.1025,
+            "pol_acc": 0.875
+          },
+          "90": {
+            "pck_020": 0.7778,
+            "p50_mae_norm": 0.0931,
+            "pol_acc": 0.9111
+          },
+          "80": {
+            "pck_020": 0.8196,
+            "p50_mae_norm": 0.0886,
+            "pol_acc": 0.9375
+          },
+          "70": {
+            "pck_020": 0.8526,
+            "p50_mae_norm": 0.0818,
+            "pol_acc": 0.9643
+          },
+          "60": {
+            "pck_020": 0.8756,
+            "p50_mae_norm": 0.0763,
+            "pol_acc": 0.9708
+          }
+        },
+        "per_kp_p50": {
+          "nose": 0.0656,
+          "left_ear": 0.1211,
+          "right_ear": 0.1537,
+          "neck": 0.0923,
+          "left_hip": 0.0829,
+          "right_hip": 0.0819,
+          "tail_base": 0.0762
+        },
+        "by_regime": {
+          "standard_separated": {
+            "n": 100,
+            "p50_mae_norm": 0.0773,
+            "pck_020": 0.88,
+            "pck_010": 0.6714,
+            "pol_acc": 0.96
+          },
+          "close_social": {
+            "n": 100,
+            "p50_mae_norm": 0.0985,
+            "pck_020": 0.7514,
+            "pck_010": 0.5243,
+            "pol_acc": 0.87
+          },
+          "head_implant": {
+            "n": 100,
+            "p50_mae_norm": 0.093,
+            "pck_020": 0.78,
+            "pck_010": 0.5614,
+            "pol_acc": 0.89
+          },
+          "curled_compact": {
+            "n": 100,
+            "p50_mae_norm": 0.2425,
+            "pck_020": 0.4871,
+            "pck_010": 0.3257,
+            "pol_acc": 0.78
+          }
+        },
+        "by_strain": {
+          "black_c57": {
+            "n": 200,
+            "p50_mae_norm": 0.0907,
+            "pck_020": 0.8,
+            "pol_acc": 0.91
+          },
+          "white_balbc": {
+            "n": 200,
+            "p50_mae_norm": 0.1173,
+            "pck_020": 0.6493,
+            "pol_acc": 0.84
+          }
+        }
+      }
+    },
+    {
+      "method_id": "hybrid_linear",
+      "display_name": "MorphAtlas Hybrid Linear (0.55/0.45, 0-shot)",
+      "short_name": "Hybrid Linear (0-shot)",
+      "color": "#A855F7",
+      "summary": {
+        "n_instances": 400,
+        "p50_mae_norm": 0.101,
+        "mean_mae_norm": 0.2153,
+        "mean_mae_ci95": [
+          0.1852,
+          0.2513
+        ],
+        "p50_mae_px": 18.44,
+        "pck_010": 0.5232,
+        "pck_015": 0.6546,
+        "pck_020": 0.73,
+        "pck_020_ci95": [
+          0.6953,
+          0.7646
+        ],
+        "pol_acc": 0.8775,
+        "chir_acc": 0.855,
+        "folding_pct": 0.1399,
+        "is_warping": true,
+        "containment_violations": 0,
+        "mean_ms": 80.37,
+        "fps": 12.4,
+        "auroc_failure": 0.8588,
+        "selective_curve": {
+          "100": {
+            "pck_020": 0.73,
+            "p50_mae_norm": 0.101,
+            "pol_acc": 0.8775
+          },
+          "90": {
+            "pck_020": 0.7817,
+            "p50_mae_norm": 0.0924,
+            "pol_acc": 0.9167
+          },
+          "80": {
+            "pck_020": 0.8259,
+            "p50_mae_norm": 0.088,
+            "pol_acc": 0.9437
+          },
+          "70": {
+            "pck_020": 0.8592,
+            "p50_mae_norm": 0.0811,
+            "pol_acc": 0.9679
+          },
+          "60": {
+            "pck_020": 0.8774,
+            "p50_mae_norm": 0.0759,
+            "pol_acc": 0.9667
+          }
+        },
+        "per_kp_p50": {
+          "nose": 0.0669,
+          "left_ear": 0.1188,
+          "right_ear": 0.1495,
+          "neck": 0.0908,
+          "left_hip": 0.0834,
+          "right_hip": 0.0833,
+          "tail_base": 0.0732
+        },
+        "by_regime": {
+          "standard_separated": {
+            "n": 100,
+            "p50_mae_norm": 0.0788,
+            "pck_020": 0.88,
+            "pck_010": 0.6771,
+            "pol_acc": 0.97
+          },
+          "close_social": {
+            "n": 100,
+            "p50_mae_norm": 0.0945,
+            "pck_020": 0.7529,
+            "pck_010": 0.5371,
+            "pol_acc": 0.88
+          },
+          "head_implant": {
+            "n": 100,
+            "p50_mae_norm": 0.0923,
+            "pck_020": 0.7857,
+            "pck_010": 0.5514,
+            "pol_acc": 0.88
+          },
+          "curled_compact": {
+            "n": 100,
+            "p50_mae_norm": 0.2326,
+            "pck_020": 0.5014,
+            "pck_010": 0.3271,
+            "pol_acc": 0.78
+          }
+        },
+        "by_strain": {
+          "black_c57": {
+            "n": 200,
+            "p50_mae_norm": 0.0903,
+            "pck_020": 0.8036,
+            "pol_acc": 0.915
+          },
+          "white_balbc": {
+            "n": 200,
+            "p50_mae_norm": 0.1159,
+            "pck_020": 0.6564,
+            "pol_acc": 0.84
+          }
+        }
+      }
+    },
+    {
+      "method_id": "morphnet_v3_ft25",
+      "display_name": "MorphNet-v3 (Cross-Lab mouse083 N=25)",
+      "short_name": "MorphNet-v3 (X-Lab N=25)",
+      "color": "#F59E0B",
+      "summary": {
+        "n_instances": 400,
+        "p50_mae_norm": 0.0904,
+        "mean_mae_norm": 0.2113,
+        "mean_mae_ci95": [
+          0.181,
+          0.2476
+        ],
+        "p50_mae_px": 17.35,
+        "pck_010": 0.545,
+        "pck_015": 0.6693,
+        "pck_020": 0.7364,
+        "pck_020_ci95": [
+          0.7007,
+          0.77
+        ],
+        "pol_acc": 0.88,
+        "chir_acc": 0.8575,
+        "folding_pct": 0.0,
+        "is_warping": true,
+        "containment_violations": 0,
+        "mean_ms": 41.08,
+        "fps": 24.3,
+        "auroc_failure": 0.8247,
+        "selective_curve": {
+          "100": {
+            "pck_020": 0.7364,
+            "p50_mae_norm": 0.0904,
+            "pol_acc": 0.88
+          },
+          "90": {
+            "pck_020": 0.7817,
+            "p50_mae_norm": 0.0827,
+            "pol_acc": 0.9111
+          },
+          "80": {
+            "pck_020": 0.817,
+            "p50_mae_norm": 0.0769,
+            "pol_acc": 0.9156
+          },
+          "70": {
+            "pck_020": 0.8566,
+            "p50_mae_norm": 0.0727,
+            "pol_acc": 0.925
+          },
+          "60": {
+            "pck_020": 0.8815,
+            "p50_mae_norm": 0.0712,
+            "pol_acc": 0.9375
+          }
+        },
+        "per_kp_p50": {
+          "nose": 0.0609,
+          "left_ear": 0.0982,
+          "right_ear": 0.1094,
+          "neck": 0.0907,
+          "left_hip": 0.0832,
+          "right_hip": 0.0905,
+          "tail_base": 0.0788
+        },
+        "by_regime": {
+          "standard_separated": {
+            "n": 100,
+            "p50_mae_norm": 0.0693,
+            "pck_020": 0.9129,
+            "pck_010": 0.7329,
+            "pol_acc": 0.96
+          },
+          "close_social": {
+            "n": 100,
+            "p50_mae_norm": 0.0994,
+            "pck_020": 0.76,
+            "pck_010": 0.5386,
+            "pol_acc": 0.89
+          },
+          "head_implant": {
+            "n": 100,
+            "p50_mae_norm": 0.0749,
+            "pck_020": 0.7986,
+            "pck_010": 0.6114,
+            "pol_acc": 0.9
+          },
+          "curled_compact": {
+            "n": 100,
+            "p50_mae_norm": 0.2389,
+            "pck_020": 0.4743,
+            "pck_010": 0.2971,
+            "pol_acc": 0.77
+          }
+        },
+        "by_strain": {
+          "black_c57": {
+            "n": 200,
+            "p50_mae_norm": 0.0783,
+            "pck_020": 0.83,
+            "pol_acc": 0.915
+          },
+          "white_balbc": {
+            "n": 200,
+            "p50_mae_norm": 0.119,
+            "pck_020": 0.6429,
+            "pol_acc": 0.845
+          }
+        }
+      }
+    },
+    {
+      "method_id": "morphnet_v3_ft200",
+      "display_name": "MorphNet-v3 (Cross-Lab mouse083 N=200)",
+      "short_name": "MorphNet-v3 (X-Lab N=200)",
+      "color": "#D97706",
+      "summary": {
+        "n_instances": 400,
+        "p50_mae_norm": 0.0936,
+        "mean_mae_norm": 0.2191,
+        "mean_mae_ci95": [
+          0.1881,
+          0.2566
+        ],
+        "p50_mae_px": 17.03,
+        "pck_010": 0.5357,
+        "pck_015": 0.6518,
+        "pck_020": 0.7246,
+        "pck_020_ci95": [
+          0.6886,
+          0.7582
+        ],
+        "pol_acc": 0.875,
+        "chir_acc": 0.845,
+        "folding_pct": 0.0,
+        "is_warping": true,
+        "containment_violations": 0,
+        "mean_ms": 41.46,
+        "fps": 24.1,
+        "auroc_failure": 0.804,
+        "selective_curve": {
+          "100": {
+            "pck_020": 0.7246,
+            "p50_mae_norm": 0.0936,
+            "pol_acc": 0.875
+          },
+          "90": {
+            "pck_020": 0.779,
+            "p50_mae_norm": 0.0869,
+            "pol_acc": 0.8972
+          },
+          "80": {
+            "pck_020": 0.8179,
+            "p50_mae_norm": 0.0792,
+            "pol_acc": 0.9187
+          },
+          "70": {
+            "pck_020": 0.8342,
+            "p50_mae_norm": 0.0744,
+            "pol_acc": 0.9214
+          },
+          "60": {
+            "pck_020": 0.8661,
+            "p50_mae_norm": 0.073,
+            "pol_acc": 0.9417
+          }
+        },
+        "per_kp_p50": {
+          "nose": 0.0558,
+          "left_ear": 0.1096,
+          "right_ear": 0.1388,
+          "neck": 0.0904,
+          "left_hip": 0.0865,
+          "right_hip": 0.0896,
+          "tail_base": 0.0789
+        },
+        "by_regime": {
+          "standard_separated": {
+            "n": 100,
+            "p50_mae_norm": 0.0714,
+            "pck_020": 0.8886,
+            "pck_010": 0.7071,
+            "pol_acc": 0.94
+          },
+          "close_social": {
+            "n": 100,
+            "p50_mae_norm": 0.0972,
+            "pck_020": 0.7343,
+            "pck_010": 0.52,
+            "pol_acc": 0.85
+          },
+          "head_implant": {
+            "n": 100,
+            "p50_mae_norm": 0.08,
+            "pck_020": 0.7857,
+            "pck_010": 0.5886,
+            "pol_acc": 0.89
+          },
+          "curled_compact": {
+            "n": 100,
+            "p50_mae_norm": 0.23,
+            "pck_020": 0.49,
+            "pck_010": 0.3271,
+            "pol_acc": 0.82
+          }
+        },
+        "by_strain": {
+          "black_c57": {
+            "n": 200,
+            "p50_mae_norm": 0.0785,
+            "pck_020": 0.8014,
+            "pol_acc": 0.885
+          },
+          "white_balbc": {
+            "n": 200,
+            "p50_mae_norm": 0.1213,
+            "pck_020": 0.6479,
+            "pol_acc": 0.865
+          }
+        }
+      }
+    },
+    {
+      "method_id": "sup_unet_262k_n200",
+      "display_name": "Supervised ROI U-Net 262K (Cross-Lab N=200)",
+      "short_name": "Sup U-Net 262K (X-Lab)",
+      "color": "#EA580C",
+      "summary": {
+        "n_instances": 400,
+        "p50_mae_norm": 0.3435,
+        "mean_mae_norm": 0.421,
+        "mean_mae_ci95": [
+          0.3906,
+          0.4542
+        ],
+        "p50_mae_px": 52.75,
+        "pck_010": 0.1629,
+        "pck_015": 0.2471,
+        "pck_020": 0.325,
+        "pck_020_ci95": [
+          0.2925,
+          0.3586
+        ],
+        "pol_acc": 0.5175,
+        "chir_acc": 0.575,
+        "folding_pct": null,
+        "is_warping": false,
+        "containment_violations": 0,
+        "mean_ms": 44.33,
+        "fps": 22.6,
+        "auroc_failure": 0.5455,
+        "selective_curve": {
+          "100": {
+            "pck_020": 0.325,
+            "p50_mae_norm": 0.3435,
+            "pol_acc": 0.5175
+          },
+          "90": {
+            "pck_020": 0.344,
+            "p50_mae_norm": 0.3188,
+            "pol_acc": 0.5278
+          },
+          "80": {
+            "pck_020": 0.3616,
+            "p50_mae_norm": 0.3035,
+            "pol_acc": 0.5469
+          },
+          "70": {
+            "pck_020": 0.3709,
+            "p50_mae_norm": 0.2988,
+            "pol_acc": 0.5464
+          },
+          "60": {
+            "pck_020": 0.3839,
+            "p50_mae_norm": 0.2816,
+            "pol_acc": 0.5667
+          }
+        },
+        "per_kp_p50": {
+          "nose": 0.2584,
+          "left_ear": 0.3521,
+          "right_ear": 0.3345,
+          "neck": 0.2164,
+          "left_hip": 0.3978,
+          "right_hip": 0.3705,
+          "tail_base": 0.5335
+        },
+        "by_regime": {
+          "standard_separated": {
+            "n": 100,
+            "p50_mae_norm": 0.2775,
+            "pck_020": 0.3657,
+            "pck_010": 0.1814,
+            "pol_acc": 0.52
+          },
+          "close_social": {
+            "n": 100,
+            "p50_mae_norm": 0.3112,
+            "pck_020": 0.3543,
+            "pck_010": 0.1686,
+            "pol_acc": 0.51
+          },
+          "head_implant": {
+            "n": 100,
+            "p50_mae_norm": 0.3788,
+            "pck_020": 0.3257,
+            "pck_010": 0.18,
+            "pol_acc": 0.52
+          },
+          "curled_compact": {
+            "n": 100,
+            "p50_mae_norm": 0.4832,
+            "pck_020": 0.2543,
+            "pck_010": 0.1214,
+            "pol_acc": 0.52
+          }
+        },
+        "by_strain": {
+          "black_c57": {
+            "n": 200,
+            "p50_mae_norm": 0.2989,
+            "pck_020": 0.3514,
+            "pol_acc": 0.605
+          },
+          "white_balbc": {
+            "n": 200,
+            "p50_mae_norm": 0.4768,
+            "pck_020": 0.2986,
+            "pol_acc": 0.43
+          }
+        }
+      }
+    },
+    {
+      "method_id": "sup_unet_149m_n200",
+      "display_name": "Supervised ROI U-Net 1.49M (Cross-Lab N=200)",
+      "short_name": "Sup U-Net 1.49M (X-Lab)",
+      "color": "#C2410C",
+      "summary": {
+        "n_instances": 400,
+        "p50_mae_norm": 0.6333,
+        "mean_mae_norm": 0.5205,
+        "mean_mae_ci95": [
+          0.4906,
+          0.5512
+        ],
+        "p50_mae_px": 86.88,
+        "pck_010": 0.1268,
+        "pck_015": 0.1736,
+        "pck_020": 0.2221,
+        "pck_020_ci95": [
+          0.1886,
+          0.2557
+        ],
+        "pol_acc": 0.3925,
+        "chir_acc": 0.3925,
+        "folding_pct": null,
+        "is_warping": false,
+        "containment_violations": 0,
+        "mean_ms": 48.38,
+        "fps": 20.7,
+        "auroc_failure": 0.4634,
+        "selective_curve": {
+          "100": {
+            "pck_020": 0.2221,
+            "p50_mae_norm": 0.6333,
+            "pol_acc": 0.3925
+          },
+          "90": {
+            "pck_020": 0.2373,
+            "p50_mae_norm": 0.6333,
+            "pol_acc": 0.3889
+          },
+          "80": {
+            "pck_020": 0.2411,
+            "p50_mae_norm": 0.6365,
+            "pol_acc": 0.3875
+          },
+          "70": {
+            "pck_020": 0.2449,
+            "p50_mae_norm": 0.6444,
+            "pol_acc": 0.3857
+          },
+          "60": {
+            "pck_020": 0.2405,
+            "p50_mae_norm": 0.6514,
+            "pol_acc": 0.3792
+          }
+        },
+        "per_kp_p50": {
+          "nose": 0.9351,
+          "left_ear": 0.5892,
+          "right_ear": 0.6031,
+          "neck": 0.3949,
+          "left_hip": 0.4843,
+          "right_hip": 0.4751,
+          "tail_base": 0.7552
+        },
+        "by_regime": {
+          "standard_separated": {
+            "n": 100,
+            "p50_mae_norm": 0.6308,
+            "pck_020": 0.2543,
+            "pck_010": 0.1457,
+            "pol_acc": 0.42
+          },
+          "close_social": {
+            "n": 100,
+            "p50_mae_norm": 0.6263,
+            "pck_020": 0.23,
+            "pck_010": 0.1286,
+            "pol_acc": 0.34
+          },
+          "head_implant": {
+            "n": 100,
+            "p50_mae_norm": 0.6327,
+            "pck_020": 0.2457,
+            "pck_010": 0.15,
+            "pol_acc": 0.41
+          },
+          "curled_compact": {
+            "n": 100,
+            "p50_mae_norm": 0.6566,
+            "pck_020": 0.1586,
+            "pck_010": 0.0829,
+            "pol_acc": 0.4
+          }
+        },
+        "by_strain": {
+          "black_c57": {
+            "n": 200,
+            "p50_mae_norm": 0.663,
+            "pck_020": 0.2114,
+            "pol_acc": 0.35
+          },
+          "white_balbc": {
+            "n": 200,
+            "p50_mae_norm": 0.6021,
+            "pck_020": 0.2329,
+            "pol_acc": 0.435
+          }
+        }
+      }
+    },
+    {
+      "method_id": "sup_unet_149m_aug_n200",
+      "display_name": "Supervised ROI U-Net 1.49M+Aug (Cross-Lab N=200)",
+      "short_name": "Sup 1.49M+Aug (X-Lab)",
+      "color": "#9A3412",
+      "summary": {
+        "n_instances": 400,
+        "p50_mae_norm": 0.3479,
+        "mean_mae_norm": 0.4076,
+        "mean_mae_ci95": [
+          0.3797,
+          0.4384
+        ],
+        "p50_mae_px": 46.21,
+        "pck_010": 0.2139,
+        "pck_015": 0.3086,
+        "pck_020": 0.385,
+        "pck_020_ci95": [
+          0.3486,
+          0.4211
+        ],
+        "pol_acc": 0.5375,
+        "chir_acc": 0.5725,
+        "folding_pct": null,
+        "is_warping": false,
+        "containment_violations": 0,
+        "mean_ms": 48.07,
+        "fps": 20.8,
+        "auroc_failure": 0.5462,
+        "selective_curve": {
+          "100": {
+            "pck_020": 0.385,
+            "p50_mae_norm": 0.3479,
+            "pol_acc": 0.5375
+          },
+          "90": {
+            "pck_020": 0.4083,
+            "p50_mae_norm": 0.2946,
+            "pol_acc": 0.5361
+          },
+          "80": {
+            "pck_020": 0.4308,
+            "p50_mae_norm": 0.2666,
+            "pol_acc": 0.5344
+          },
+          "70": {
+            "pck_020": 0.4454,
+            "p50_mae_norm": 0.2563,
+            "pol_acc": 0.5393
+          },
+          "60": {
+            "pck_020": 0.4601,
+            "p50_mae_norm": 0.2271,
+            "pol_acc": 0.5417
+          }
+        },
+        "per_kp_p50": {
+          "nose": 0.2893,
+          "left_ear": 0.3239,
+          "right_ear": 0.3474,
+          "neck": 0.208,
+          "left_hip": 0.3228,
+          "right_hip": 0.3354,
+          "tail_base": 0.4975
+        },
+        "by_regime": {
+          "standard_separated": {
+            "n": 100,
+            "p50_mae_norm": 0.186,
+            "pck_020": 0.5,
+            "pck_010": 0.3029,
+            "pol_acc": 0.58
+          },
+          "close_social": {
+            "n": 100,
+            "p50_mae_norm": 0.3276,
+            "pck_020": 0.3843,
+            "pck_010": 0.2071,
+            "pol_acc": 0.5
+          },
+          "head_implant": {
+            "n": 100,
+            "p50_mae_norm": 0.3006,
+            "pck_020": 0.3943,
+            "pck_010": 0.2086,
+            "pol_acc": 0.51
+          },
+          "curled_compact": {
+            "n": 100,
+            "p50_mae_norm": 0.5739,
+            "pck_020": 0.2614,
+            "pck_010": 0.1371,
+            "pol_acc": 0.56
+          }
+        },
+        "by_strain": {
+          "black_c57": {
+            "n": 200,
+            "p50_mae_norm": 0.2946,
+            "pck_020": 0.405,
+            "pol_acc": 0.52
+          },
+          "white_balbc": {
+            "n": 200,
+            "p50_mae_norm": 0.3864,
+            "pck_020": 0.365,
+            "pol_acc": 0.555
+          }
+        }
+      }
+    },
+    {
+      "method_id": "morphnet_v3_direct",
+      "display_name": "MorphNet-v3 Ablation: Direct Only (no SVF)",
+      "short_name": "MorphNet-v3 Direct Only",
+      "color": "#64748B",
+      "summary": {
+        "n_instances": 400,
+        "p50_mae_norm": 0.106,
+        "mean_mae_norm": 0.2293,
+        "mean_mae_ci95": [
+          0.2042,
+          0.2566
+        ],
+        "p50_mae_px": 19.32,
+        "pck_010": 0.4871,
+        "pck_015": 0.6218,
+        "pck_020": 0.6975,
+        "pck_020_ci95": [
+          0.6593,
+          0.7332
+        ],
+        "pol_acc": 0.8475,
+        "chir_acc": 0.81,
+        "folding_pct": null,
+        "is_warping": false,
+        "containment_violations": 0,
+        "mean_ms": 41.06,
+        "fps": 24.4,
+        "auroc_failure": 0.7744,
+        "selective_curve": {
+          "100": {
+            "pck_020": 0.6975,
+            "p50_mae_norm": 0.106,
+            "pol_acc": 0.8475
+          },
+          "90": {
+            "pck_020": 0.7274,
+            "p50_mae_norm": 0.0972,
+            "pol_acc": 0.8722
+          },
+          "80": {
+            "pck_020": 0.7759,
+            "p50_mae_norm": 0.0931,
+            "pol_acc": 0.9031
+          },
+          "70": {
+            "pck_020": 0.8153,
+            "p50_mae_norm": 0.0859,
+            "pol_acc": 0.9286
+          },
+          "60": {
+            "pck_020": 0.8488,
+            "p50_mae_norm": 0.08,
+            "pol_acc": 0.9375
+          }
+        },
+        "per_kp_p50": {
+          "nose": 0.1003,
+          "left_ear": 0.1234,
+          "right_ear": 0.1399,
+          "neck": 0.1014,
+          "left_hip": 0.088,
+          "right_hip": 0.0928,
+          "tail_base": 0.0893
+        },
+        "by_regime": {
+          "standard_separated": {
+            "n": 100,
+            "p50_mae_norm": 0.0899,
+            "pck_020": 0.8457,
+            "pck_010": 0.62,
+            "pol_acc": 0.92
+          },
+          "close_social": {
+            "n": 100,
+            "p50_mae_norm": 0.103,
+            "pck_020": 0.7086,
+            "pck_010": 0.4814,
+            "pol_acc": 0.84
+          },
+          "head_implant": {
+            "n": 100,
+            "p50_mae_norm": 0.0933,
+            "pck_020": 0.7443,
+            "pck_010": 0.5329,
+            "pol_acc": 0.84
+          },
+          "curled_compact": {
+            "n": 100,
+            "p50_mae_norm": 0.269,
+            "pck_020": 0.4914,
+            "pck_010": 0.3143,
+            "pol_acc": 0.79
+          }
+        },
+        "by_strain": {
+          "black_c57": {
+            "n": 200,
+            "p50_mae_norm": 0.0942,
+            "pck_020": 0.7807,
+            "pol_acc": 0.87
+          },
+          "white_balbc": {
+            "n": 200,
+            "p50_mae_norm": 0.1305,
+            "pck_020": 0.6143,
+            "pol_acc": 0.825
+          }
+        }
+      }
+    },
+    {
+      "method_id": "morphnet_v2_ablation",
+      "display_name": "MorphNet-v2 Ablation (No Gauss-SVF/Jac/COV)",
+      "short_name": "MorphNet-v2 Ablation",
+      "color": "#EF4444",
+      "summary": {
+        "n_instances": 400,
+        "p50_mae_norm": 0.1142,
+        "mean_mae_norm": 0.255,
+        "mean_mae_ci95": [
+          0.2249,
+          0.2867
+        ],
+        "p50_mae_px": 20.79,
+        "pck_010": 0.4686,
+        "pck_015": 0.5868,
+        "pck_020": 0.6507,
+        "pck_020_ci95": [
+          0.6125,
+          0.6879
+        ],
+        "pol_acc": 0.8175,
+        "chir_acc": 0.7425,
+        "folding_pct": 3.8433,
+        "is_warping": true,
+        "containment_violations": 0,
+        "mean_ms": 40.58,
+        "fps": 24.6,
+        "auroc_failure": 0.7852,
+        "selective_curve": {
+          "100": {
+            "pck_020": 0.6507,
+            "p50_mae_norm": 0.1142,
+            "pol_acc": 0.8175
+          },
+          "90": {
+            "pck_020": 0.6968,
+            "p50_mae_norm": 0.1042,
+            "pol_acc": 0.8583
+          },
+          "80": {
+            "pck_020": 0.7384,
+            "p50_mae_norm": 0.0946,
+            "pol_acc": 0.8844
+          },
+          "70": {
+            "pck_020": 0.7806,
+            "p50_mae_norm": 0.0885,
+            "pol_acc": 0.9071
+          },
+          "60": {
+            "pck_020": 0.8101,
+            "p50_mae_norm": 0.0836,
+            "pol_acc": 0.9125
+          }
+        },
+        "per_kp_p50": {
+          "nose": 0.0796,
+          "left_ear": 0.1465,
+          "right_ear": 0.1704,
+          "neck": 0.0934,
+          "left_hip": 0.0993,
+          "right_hip": 0.1008,
+          "tail_base": 0.0968
+        },
+        "by_regime": {
+          "standard_separated": {
+            "n": 100,
+            "p50_mae_norm": 0.0891,
+            "pck_020": 0.8014,
+            "pck_010": 0.61,
+            "pol_acc": 0.89
+          },
+          "close_social": {
+            "n": 100,
+            "p50_mae_norm": 0.1131,
+            "pck_020": 0.6743,
+            "pck_010": 0.4686,
+            "pol_acc": 0.81
+          },
+          "head_implant": {
+            "n": 100,
+            "p50_mae_norm": 0.1086,
+            "pck_020": 0.6543,
+            "pck_010": 0.4757,
+            "pol_acc": 0.79
+          },
+          "curled_compact": {
+            "n": 100,
+            "p50_mae_norm": 0.2951,
+            "pck_020": 0.4729,
+            "pck_010": 0.32,
+            "pol_acc": 0.78
+          }
+        },
+        "by_strain": {
+          "black_c57": {
+            "n": 200,
+            "p50_mae_norm": 0.0954,
+            "pck_020": 0.7479,
+            "pol_acc": 0.86
+          },
+          "white_balbc": {
+            "n": 200,
+            "p50_mae_norm": 0.1844,
+            "pck_020": 0.5536,
+            "pol_acc": 0.775
+          }
+        }
+      }
+    }
+  ],
+  "paired_significance_vs_hybrid_linear": [
+    {
+      "comparator_id": "pca_geodesic",
+      "comparator_name": "Unsupervised PCA/Geodesic (0-shot)",
+      "delta_pck020": 0.6761,
+      "delta_pck020_ci95": [
+        0.6336,
+        0.72
+      ],
+      "p_wilcoxon_pck_raw": 3.753978703437022e-58,
+      "p_wilcoxon_mae_raw": 1.6551134374976482e-51,
+      "p_mcnemar_polarity": 4.483303693987e-68,
+      "p_wilcoxon_pck_holm": 4.5047744441244266e-57,
+      "p_wilcoxon_mae_holm": 1.9861361249971779e-50,
+      "significant_pck_005": true
+    },
+    {
+      "comparator_id": "ants_syn_plus",
+      "comparator_name": "ANTs 3D-Atlas SyN+ (Ours, 0-shot)",
+      "delta_pck020": 0.0679,
+      "delta_pck020_ci95": [
+        0.0429,
+        0.0918
+      ],
+      "p_wilcoxon_pck_raw": 3.694625654953359e-12,
+      "p_wilcoxon_mae_raw": 2.204330276304939e-22,
+      "p_mcnemar_polarity": 0.3367836351899315,
+      "p_wilcoxon_pck_holm": 2.955700523962687e-11,
+      "p_wilcoxon_mae_holm": 1.763464221043951e-21,
+      "significant_pck_005": true
+    },
+    {
+      "comparator_id": "morphnet_v3_onnx",
+      "comparator_name": "MorphNet-v3 (0-shot, Pure ONNX CPU)",
+      "delta_pck020": 0.0125,
+      "delta_pck020_ci95": [
+        -0.0011,
+        0.0264
+      ],
+      "p_wilcoxon_pck_raw": 0.1547552567878337,
+      "p_wilcoxon_mae_raw": 0.8424089427171984,
+      "p_mcnemar_polarity": 0.375,
+      "p_wilcoxon_pck_holm": 0.6190210271513348,
+      "p_wilcoxon_mae_holm": 0.8424089427171984,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "morphnet_v3_distill",
+      "comparator_name": "MorphNet-v3 (0-shot + SyN+ Distill)",
+      "delta_pck020": 0.0393,
+      "delta_pck020_ci95": [
+        0.0146,
+        0.0632
+      ],
+      "p_wilcoxon_pck_raw": 0.045692222074546346,
+      "p_wilcoxon_mae_raw": 0.08177492830844459,
+      "p_mcnemar_polarity": 0.09614175442061423,
+      "p_wilcoxon_pck_holm": 0.2741533324472781,
+      "p_wilcoxon_mae_holm": 0.24532478492533377,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "hybrid_bayesian",
+      "comparator_name": "MorphAtlas Hybrid Bayesian MoE (0-shot)",
+      "delta_pck020": 0.0054,
+      "delta_pck020_ci95": [
+        -0.0014,
+        0.0121
+      ],
+      "p_wilcoxon_pck_raw": 0.19644137375736948,
+      "p_wilcoxon_mae_raw": 7.948981065456165e-07,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_pck_holm": 0.6190210271513348,
+      "p_wilcoxon_mae_holm": 5.564286745819315e-06,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "morphnet_v3_ft25",
+      "comparator_name": "MorphNet-v3 (Cross-Lab mouse083 N=25)",
+      "delta_pck020": -0.0064,
+      "delta_pck020_ci95": [
+        -0.0246,
+        0.0132
+      ],
+      "p_wilcoxon_pck_raw": 0.3988248426960519,
+      "p_wilcoxon_mae_raw": 0.01606799583701571,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_pck_holm": 0.7976496853921038,
+      "p_wilcoxon_mae_holm": 0.08033997918507854,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "morphnet_v3_ft200",
+      "comparator_name": "MorphNet-v3 (Cross-Lab mouse083 N=200)",
+      "delta_pck020": 0.0054,
+      "delta_pck020_ci95": [
+        -0.0132,
+        0.0254
+      ],
+      "p_wilcoxon_pck_raw": 0.5530283364983493,
+      "p_wilcoxon_mae_raw": 0.040412875445748564,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_pck_holm": 0.7976496853921038,
+      "p_wilcoxon_mae_holm": 0.16165150178299426,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "sup_unet_262k_n200",
+      "comparator_name": "Supervised ROI U-Net 262K (Cross-Lab N=200)",
+      "delta_pck020": 0.405,
+      "delta_pck020_ci95": [
+        0.3643,
+        0.4454
+      ],
+      "p_wilcoxon_pck_raw": 1.505157508365698e-43,
+      "p_wilcoxon_mae_raw": 5.614813109603924e-39,
+      "p_mcnemar_polarity": 1.562159005616626e-28,
+      "p_wilcoxon_pck_holm": 1.505157508365698e-42,
+      "p_wilcoxon_mae_holm": 5.614813109603924e-38,
+      "significant_pck_005": true
+    },
+    {
+      "comparator_id": "sup_unet_149m_n200",
+      "comparator_name": "Supervised ROI U-Net 1.49M (Cross-Lab N=200)",
+      "delta_pck020": 0.5079,
+      "delta_pck020_ci95": [
+        0.4643,
+        0.5507
+      ],
+      "p_wilcoxon_pck_raw": 2.591150372642273e-50,
+      "p_wilcoxon_mae_raw": 1.4188798030073208e-48,
+      "p_mcnemar_polarity": 3.2396465380894446e-43,
+      "p_wilcoxon_pck_holm": 2.8502654099065004e-49,
+      "p_wilcoxon_mae_holm": 1.560767783308053e-47,
+      "significant_pck_005": true
+    },
+    {
+      "comparator_id": "sup_unet_149m_aug_n200",
+      "comparator_name": "Supervised ROI U-Net 1.49M+Aug (Cross-Lab N=200)",
+      "delta_pck020": 0.345,
+      "delta_pck020_ci95": [
+        0.305,
+        0.3882
+      ],
+      "p_wilcoxon_pck_raw": 1.9968014779017747e-37,
+      "p_wilcoxon_mae_raw": 2.1028463303192905e-37,
+      "p_mcnemar_polarity": 2.6023612310285452e-27,
+      "p_wilcoxon_pck_holm": 1.7971213301115974e-36,
+      "p_wilcoxon_mae_holm": 1.8925616972873615e-36,
+      "significant_pck_005": true
+    },
+    {
+      "comparator_id": "morphnet_v3_direct",
+      "comparator_name": "MorphNet-v3 Ablation: Direct Only (no SVF)",
+      "delta_pck020": 0.0325,
+      "delta_pck020_ci95": [
+        0.0096,
+        0.0575
+      ],
+      "p_wilcoxon_pck_raw": 0.04927543453420284,
+      "p_wilcoxon_mae_raw": 0.11318875364161816,
+      "p_mcnemar_polarity": 0.0806904677519924,
+      "p_wilcoxon_pck_holm": 0.2741533324472781,
+      "p_wilcoxon_mae_holm": 0.24532478492533377,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "morphnet_v2_ablation",
+      "comparator_name": "MorphNet-v2 Ablation (No Gauss-SVF/Jac/COV)",
+      "delta_pck020": 0.0793,
+      "delta_pck020_ci95": [
+        0.0518,
+        0.1061
+      ],
+      "p_wilcoxon_pck_raw": 1.1017564727358243e-07,
+      "p_wilcoxon_mae_raw": 0.0002136994177170132,
+      "p_mcnemar_polarity": 0.0007172696733945829,
+      "p_wilcoxon_pck_holm": 7.71229530915077e-07,
+      "p_wilcoxon_mae_holm": 0.001282196506302079,
+      "significant_pck_005": true
+    }
+  ],
+  "paired_significance_vs_hybrid_bayesian": [
+    {
+      "comparator_id": "pca_geodesic",
+      "comparator_name": "Unsupervised PCA/Geodesic (0-shot)",
+      "delta_pck020": 0.6707,
+      "delta_pck020_ci95": [
+        0.6282,
+        0.7154
+      ],
+      "p_wilcoxon_pck_raw": 5.161238510103258e-58,
+      "p_wilcoxon_mae_raw": 2.228949583796992e-50,
+      "p_mcnemar_polarity": 8.367350262643191e-68,
+      "p_wilcoxon_pck_holm": 6.19348621212391e-57,
+      "p_wilcoxon_mae_holm": 2.67473950055639e-49,
+      "significant_pck_005": true
+    },
+    {
+      "comparator_id": "ants_syn_plus",
+      "comparator_name": "ANTs 3D-Atlas SyN+ (Ours, 0-shot)",
+      "delta_pck020": 0.0625,
+      "delta_pck020_ci95": [
+        0.0386,
+        0.0864
+      ],
+      "p_wilcoxon_pck_raw": 1.5972722908209893e-11,
+      "p_wilcoxon_mae_raw": 7.312127969302538e-20,
+      "p_mcnemar_polarity": 0.4050322461407632,
+      "p_wilcoxon_pck_holm": 1.2778178326567914e-10,
+      "p_wilcoxon_mae_holm": 5.849702375442031e-19,
+      "significant_pck_005": true
+    },
+    {
+      "comparator_id": "morphnet_v3_onnx",
+      "comparator_name": "MorphNet-v3 (0-shot, Pure ONNX CPU)",
+      "delta_pck020": 0.0071,
+      "delta_pck020_ci95": [
+        -0.0064,
+        0.0207
+      ],
+      "p_wilcoxon_pck_raw": 0.4535063709550521,
+      "p_wilcoxon_mae_raw": 0.6637107836669576,
+      "p_mcnemar_polarity": 0.2890625,
+      "p_wilcoxon_pck_holm": 0.5893241212721084,
+      "p_wilcoxon_mae_holm": 0.7659168647767407,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "morphnet_v3_distill",
+      "comparator_name": "MorphNet-v3 (0-shot + SyN+ Distill)",
+      "delta_pck020": 0.0339,
+      "delta_pck020_ci95": [
+        0.0104,
+        0.0575
+      ],
+      "p_wilcoxon_pck_raw": 0.05855802463540795,
+      "p_wilcoxon_mae_raw": 0.2553056215922469,
+      "p_mcnemar_polarity": 0.1351564508456704,
+      "p_wilcoxon_pck_holm": 0.3513481478124477,
+      "p_wilcoxon_mae_holm": 0.7659168647767407,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "hybrid_linear",
+      "comparator_name": "MorphAtlas Hybrid Linear (0.55/0.45, 0-shot)",
+      "delta_pck020": -0.0054,
+      "delta_pck020_ci95": [
+        -0.0121,
+        0.0014
+      ],
+      "p_wilcoxon_pck_raw": 0.19644137375736948,
+      "p_wilcoxon_mae_raw": 7.948981065456165e-07,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_pck_holm": 0.5893241212721084,
+      "p_wilcoxon_mae_holm": 5.564286745819315e-06,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "morphnet_v3_ft25",
+      "comparator_name": "MorphNet-v3 (Cross-Lab mouse083 N=25)",
+      "delta_pck020": -0.0118,
+      "delta_pck020_ci95": [
+        -0.0289,
+        0.0068
+      ],
+      "p_wilcoxon_pck_raw": 0.14269544239210077,
+      "p_wilcoxon_mae_raw": 0.0017300866566433914,
+      "p_mcnemar_polarity": 0.8318119049072266,
+      "p_wilcoxon_pck_holm": 0.5707817695684031,
+      "p_wilcoxon_mae_holm": 0.008650433283216958,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "morphnet_v3_ft200",
+      "comparator_name": "MorphNet-v3 (Cross-Lab mouse083 N=200)",
+      "delta_pck020": 0.0,
+      "delta_pck020_ci95": [
+        -0.0196,
+        0.0204
+      ],
+      "p_wilcoxon_pck_raw": 0.20412221104614436,
+      "p_wilcoxon_mae_raw": 0.0031357887015304006,
+      "p_mcnemar_polarity": 1.0,
+      "p_wilcoxon_pck_holm": 0.5893241212721084,
+      "p_wilcoxon_mae_holm": 0.012543154806121603,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "sup_unet_262k_n200",
+      "comparator_name": "Supervised ROI U-Net 262K (Cross-Lab N=200)",
+      "delta_pck020": 0.3996,
+      "delta_pck020_ci95": [
+        0.3589,
+        0.4397
+      ],
+      "p_wilcoxon_pck_raw": 1.1667090829357545e-43,
+      "p_wilcoxon_mae_raw": 4.4042437058977767e-38,
+      "p_mcnemar_polarity": 1.4715280498331594e-27,
+      "p_wilcoxon_pck_holm": 1.1667090829357546e-42,
+      "p_wilcoxon_mae_holm": 4.404243705897777e-37,
+      "significant_pck_005": true
+    },
+    {
+      "comparator_id": "sup_unet_149m_n200",
+      "comparator_name": "Supervised ROI U-Net 1.49M (Cross-Lab N=200)",
+      "delta_pck020": 0.5025,
+      "delta_pck020_ci95": [
+        0.4596,
+        0.5443
+      ],
+      "p_wilcoxon_pck_raw": 8.38623126469966e-50,
+      "p_wilcoxon_mae_raw": 2.0175111655800343e-47,
+      "p_mcnemar_polarity": 5.974787526857116e-43,
+      "p_wilcoxon_pck_holm": 9.224854391169627e-49,
+      "p_wilcoxon_mae_holm": 2.2192622821380378e-46,
+      "significant_pck_005": true
+    },
+    {
+      "comparator_id": "sup_unet_149m_aug_n200",
+      "comparator_name": "Supervised ROI U-Net 1.49M+Aug (Cross-Lab N=200)",
+      "delta_pck020": 0.3396,
+      "delta_pck020_ci95": [
+        0.2989,
+        0.3829
+      ],
+      "p_wilcoxon_pck_raw": 2.251890098504905e-36,
+      "p_wilcoxon_mae_raw": 1.444222839498346e-35,
+      "p_mcnemar_polarity": 4.61751549651932e-27,
+      "p_wilcoxon_pck_holm": 2.0267010886544146e-35,
+      "p_wilcoxon_mae_holm": 1.2998005555485113e-34,
+      "significant_pck_005": true
+    },
+    {
+      "comparator_id": "morphnet_v3_direct",
+      "comparator_name": "MorphNet-v3 Ablation: Direct Only (no SVF)",
+      "delta_pck020": 0.0271,
+      "delta_pck020_ci95": [
+        0.0039,
+        0.0518
+      ],
+      "p_wilcoxon_pck_raw": 0.0984122931281323,
+      "p_wilcoxon_mae_raw": 0.29320520027000496,
+      "p_mcnemar_polarity": 0.11727520595741225,
+      "p_wilcoxon_pck_holm": 0.49206146564066144,
+      "p_wilcoxon_mae_holm": 0.7659168647767407,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "morphnet_v2_ablation",
+      "comparator_name": "MorphNet-v2 Ablation (No Gauss-SVF/Jac/COV)",
+      "delta_pck020": 0.0739,
+      "delta_pck020_ci95": [
+        0.0471,
+        0.1014
+      ],
+      "p_wilcoxon_pck_raw": 2.3953405089563226e-07,
+      "p_wilcoxon_mae_raw": 0.0006222030638672194,
+      "p_mcnemar_polarity": 0.001402688503695515,
+      "p_wilcoxon_pck_holm": 1.6767383562694257e-06,
+      "p_wilcoxon_mae_holm": 0.0037332183832033167,
+      "significant_pck_005": true
+    }
+  ],
+  "paired_significance_vs_morphnet_v3_onnx": [
+    {
+      "comparator_id": "pca_geodesic",
+      "comparator_name": "Unsupervised PCA/Geodesic (0-shot)",
+      "delta_pck020": 0.6636,
+      "delta_pck020_ci95": [
+        0.6203,
+        0.7057
+      ],
+      "p_wilcoxon_pck_raw": 7.195077959781823e-58,
+      "p_wilcoxon_mae_raw": 9.049521323265107e-54,
+      "p_mcnemar_polarity": 9.43303784388048e-71,
+      "p_wilcoxon_pck_holm": 8.634093551738188e-57,
+      "p_wilcoxon_mae_holm": 1.085942558791813e-52,
+      "significant_pck_005": true
+    },
+    {
+      "comparator_id": "ants_syn_plus",
+      "comparator_name": "ANTs 3D-Atlas SyN+ (Ours, 0-shot)",
+      "delta_pck020": 0.0554,
+      "delta_pck020_ci95": [
+        0.0268,
+        0.0814
+      ],
+      "p_wilcoxon_pck_raw": 4.4798683183622176e-07,
+      "p_wilcoxon_mae_raw": 1.5869278562281052e-09,
+      "p_mcnemar_polarity": 0.17417114727072658,
+      "p_wilcoxon_pck_holm": 3.583894654689774e-06,
+      "p_wilcoxon_mae_holm": 1.2695422849824842e-08,
+      "significant_pck_005": true
+    },
+    {
+      "comparator_id": "morphnet_v3_distill",
+      "comparator_name": "MorphNet-v3 (0-shot + SyN+ Distill)",
+      "delta_pck020": 0.0268,
+      "delta_pck020_ci95": [
+        0.0046,
+        0.05
+      ],
+      "p_wilcoxon_pck_raw": 0.13911223191658184,
+      "p_wilcoxon_mae_raw": 0.0420881066064954,
+      "p_mcnemar_polarity": 0.023702702470473014,
+      "p_wilcoxon_pck_holm": 0.5564489276663274,
+      "p_wilcoxon_mae_holm": 0.1683524264259816,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "hybrid_bayesian",
+      "comparator_name": "MorphAtlas Hybrid Bayesian MoE (0-shot)",
+      "delta_pck020": -0.0071,
+      "delta_pck020_ci95": [
+        -0.0207,
+        0.0064
+      ],
+      "p_wilcoxon_pck_raw": 0.4535063709550521,
+      "p_wilcoxon_mae_raw": 0.6637107836669576,
+      "p_mcnemar_polarity": 0.2890625,
+      "p_wilcoxon_pck_holm": 0.5564489276663274,
+      "p_wilcoxon_mae_holm": 1.0,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "hybrid_linear",
+      "comparator_name": "MorphAtlas Hybrid Linear (0.55/0.45, 0-shot)",
+      "delta_pck020": -0.0125,
+      "delta_pck020_ci95": [
+        -0.0264,
+        0.0011
+      ],
+      "p_wilcoxon_pck_raw": 0.1547552567878337,
+      "p_wilcoxon_mae_raw": 0.8424089427171984,
+      "p_mcnemar_polarity": 0.375,
+      "p_wilcoxon_pck_holm": 0.5564489276663274,
+      "p_wilcoxon_mae_holm": 1.0,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "morphnet_v3_ft25",
+      "comparator_name": "MorphNet-v3 (Cross-Lab mouse083 N=25)",
+      "delta_pck020": -0.0189,
+      "delta_pck020_ci95": [
+        -0.0368,
+        -0.0018
+      ],
+      "p_wilcoxon_pck_raw": 0.02218249594936002,
+      "p_wilcoxon_mae_raw": 0.00036233031656181047,
+      "p_mcnemar_polarity": 0.8450189828872681,
+      "p_wilcoxon_pck_holm": 0.13309497569616013,
+      "p_wilcoxon_mae_holm": 0.0021739818993708627,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "morphnet_v3_ft200",
+      "comparator_name": "MorphNet-v3 (Cross-Lab mouse083 N=200)",
+      "delta_pck020": -0.0071,
+      "delta_pck020_ci95": [
+        -0.0257,
+        0.0107
+      ],
+      "p_wilcoxon_pck_raw": 0.23787404041594895,
+      "p_wilcoxon_mae_raw": 0.013347557936784755,
+      "p_mcnemar_polarity": 0.5846647117286922,
+      "p_wilcoxon_pck_holm": 0.5564489276663274,
+      "p_wilcoxon_mae_holm": 0.06673778968392377,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "sup_unet_262k_n200",
+      "comparator_name": "Supervised ROI U-Net 262K (Cross-Lab N=200)",
+      "delta_pck020": 0.3925,
+      "delta_pck020_ci95": [
+        0.3507,
+        0.4329
+      ],
+      "p_wilcoxon_pck_raw": 6.977356408285365e-43,
+      "p_wilcoxon_mae_raw": 8.015084328747376e-40,
+      "p_mcnemar_polarity": 1.7305050449776733e-30,
+      "p_wilcoxon_pck_holm": 6.977356408285366e-42,
+      "p_wilcoxon_mae_holm": 8.015084328747376e-39,
+      "significant_pck_005": true
+    },
+    {
+      "comparator_id": "sup_unet_149m_n200",
+      "comparator_name": "Supervised ROI U-Net 1.49M (Cross-Lab N=200)",
+      "delta_pck020": 0.4954,
+      "delta_pck020_ci95": [
+        0.4528,
+        0.5375
+      ],
+      "p_wilcoxon_pck_raw": 8.701709167667977e-49,
+      "p_wilcoxon_mae_raw": 1.6895040603918116e-49,
+      "p_mcnemar_polarity": 4.0047645568775357e-45,
+      "p_wilcoxon_pck_holm": 9.571880084434775e-48,
+      "p_wilcoxon_mae_holm": 1.8584544664309928e-48,
+      "significant_pck_005": true
+    },
+    {
+      "comparator_id": "sup_unet_149m_aug_n200",
+      "comparator_name": "Supervised ROI U-Net 1.49M+Aug (Cross-Lab N=200)",
+      "delta_pck020": 0.3325,
+      "delta_pck020_ci95": [
+        0.2904,
+        0.3757
+      ],
+      "p_wilcoxon_pck_raw": 2.532250849896707e-35,
+      "p_wilcoxon_mae_raw": 5.48444871902042e-37,
+      "p_mcnemar_polarity": 7.050074361705803e-29,
+      "p_wilcoxon_pck_holm": 2.2790257649070362e-34,
+      "p_wilcoxon_mae_holm": 4.9360038471183775e-36,
+      "significant_pck_005": true
+    },
+    {
+      "comparator_id": "morphnet_v3_direct",
+      "comparator_name": "MorphNet-v3 Ablation: Direct Only (no SVF)",
+      "delta_pck020": 0.02,
+      "delta_pck020_ci95": [
+        -0.0021,
+        0.0421
+      ],
+      "p_wilcoxon_pck_raw": 0.10140230245374215,
+      "p_wilcoxon_mae_raw": 0.25458407589490917,
+      "p_mcnemar_polarity": 0.023702702470473014,
+      "p_wilcoxon_pck_holm": 0.5070115122687108,
+      "p_wilcoxon_mae_holm": 0.7637522276847275,
+      "significant_pck_005": false
+    },
+    {
+      "comparator_id": "morphnet_v2_ablation",
+      "comparator_name": "MorphNet-v2 Ablation (No Gauss-SVF/Jac/COV)",
+      "delta_pck020": 0.0668,
+      "delta_pck020_ci95": [
+        0.0407,
+        0.0921
+      ],
+      "p_wilcoxon_pck_raw": 1.4278986804655257e-06,
+      "p_wilcoxon_mae_raw": 3.400791393686729e-05,
+      "p_mcnemar_polarity": 0.00014197068519905542,
+      "p_wilcoxon_pck_holm": 9.99529076325868e-06,
+      "p_wilcoxon_mae_holm": 0.00023805539755807103,
+      "significant_pck_005": true
+    }
+  ]
+}

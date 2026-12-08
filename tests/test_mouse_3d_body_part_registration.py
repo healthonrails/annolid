@@ -1512,3 +1512,50 @@ def test_ants_syn_tailless_rearing_no_phantom_tail_and_3d_projection() -> None:
     torso_m = pred == 4
     assert np.any(head_m) and np.any(torso_m)
     assert float(np.nonzero(head_m)[0].mean()) < float(np.nonzero(torso_m)[0].mean())
+
+
+def test_fig5_qualitative_panel_normalizes_legacy_capacity_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """fig5_qualitative_panel column titles normalize legacy 1.2M labels to 1.49M."""
+    from matplotlib.axes import Axes
+
+    from annolid.segmentation.body_part_benchmark_plots import (
+        _normalize_capacity_label,
+        generate_publication_figures,
+    )
+
+    assert (
+        _normalize_capacity_label("Sup 1.2M+Aug\n(N=200)") == "Sup 1.49M+Aug\n(N=200)"
+    )
+    assert (
+        _normalize_capacity_label("Supervised ROI U-Net (Large ~1.2M, N=200)")
+        == "Supervised ROI U-Net (Large 1.49M, N=200)"
+    )
+
+    seen_titles: list[str] = []
+    orig_set_title = Axes.set_title
+
+    def _capture_title(self, label, *args, **kwargs):  # type: ignore[no-untyped-def]
+        seen_titles.append(str(label))
+        return orig_set_title(self, label, *args, **kwargs)
+
+    monkeypatch.setattr(Axes, "set_title", _capture_title)
+    panel = np.zeros((16, 16, 3), dtype=np.uint8)
+    created = generate_publication_figures(
+        report={},
+        output_dir=tmp_path,
+        qualitative_rows=[
+            {
+                "label": "Arena",
+                "panels": {
+                    "Input": panel,
+                    "Sup 1.2M+Aug\n(N=200)": panel,
+                },
+            }
+        ],
+    )
+    assert "fig5_png" in created
+    assert Path(created["fig5_png"]).is_file()
+    assert "Sup 1.49M+Aug\n(N=200)" in seen_titles
+    assert all("1.2M" not in title for title in seen_titles)
