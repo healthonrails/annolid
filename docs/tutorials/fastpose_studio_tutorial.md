@@ -1,6 +1,6 @@
 # FastPose Studio Tutorial: End-to-End Pose Training, Inference, Processing & Reports
 
-This step-by-step tutorial walks you through the entire **Annolid FastPose v2.2** workflow inside the desktop GUI—from generating a sample mouse pose dataset, to training a lightweight model with live loss/RMSE curves, running `166+ FPS` CPU inference with temporal tracking and skeleton video rendering, benchmarking against SLEAP, and exporting a shareable HTML5/SVG results report.
+This step-by-step tutorial walks you through the entire **Annolid FastPose v2.4** workflow inside the desktop GUI—from generating a sample mouse pose dataset, to training or continually fine-tuning a lightweight model (including native `hrnet_w18_small_v2` / `hrnet_w32` backbones and Top-Down/Cascade APIs) with live loss/RMSE curves, running `166+ FPS` CPU inference with temporal tracking and skeleton video rendering, benchmarking against SLEAP, and exporting a shareable HTML5/SVG results report.
 
 No external datasets or manual file preparation are needed: you can complete every step in under 3 minutes using FastPose Studio's built-in **Generate Demo Dataset…** generator.
 
@@ -75,6 +75,8 @@ In the **Model & Training Configuration** panel, pick a **Quick Preset** matchin
 | --- | --- | --- |
 | **Single Animal — Fastest CPU (ShuffleNetV2 + INT8)** | `shufflenet_v2` (~0.5–0.6M, `1.0 MB` INT8) | Solitary open-field assays on laptops/CPUs (`114–183 FPS` pure CPU) |
 | **Multi-Animal — Peak Accuracy (ResNet-18, Auto Aspect)** | `resnet18` (~3.3M, `3.3 MB` INT8) | 2+ interacting animals (`O(1)` single pass; MPS/CoreML or CPU INT8) |
+| **Panoptic Multi-Lab — 4-Branch HRNet (`--backbone hrnet_w18_small_v2`)** | `hrnet_w18_small_v2` (~4.3M, `4.6 MB` INT8) | Peak single-stage 27-kp accuracy (`58.5 FPS` pure CPU) or Top-Down refiner (`123.8 crops/s`) |
+| **Top-Down Teacher / Cascade (`annolid.pose.hrnet`)** | `hrnet_w32` (`29.3M`, `28.5 MB` INT8) | SuperAnimal-grade Top-Down pose (`28.4 crops/s` CPU INT8), cross-arch distillation, or detector-free cascades |
 | **Insect / Tiny ROI — Ultra-Compact (MobileNetV3-Small FP32)** | `mobilenet_v3_small` (~0.3M, FP32) | Tethered flies / small ROIs (`80–101 FPS` CPU FP32; keep INT8 OFF) |
 | **Offline Scratch — No Pretrained Weights (RepRes-nano)** | `repres` (~1.7–1.8M) | Air-gapped lab computers without internet access |
 
@@ -179,7 +181,7 @@ Once you have verified the workflow on the generated dataset, running on your ow
 3. **Headless / Batch CLI Equivalents:** Every FastPose Studio step is reproducible from the command line:
 
 ```bash
-# 1. Train FastPose v2.2 (e.g., multi-animal ResNet-18 on MPS or CUDA)
+# 1. Train FastPose v2.3 from scratch/ImageNet (e.g., multi-animal ResNet-18 on MPS or CUDA)
 annolid-run train fast_pose \
   --data ./my_pose_dataset \
   --output ./runs/fastpose_r18 \
@@ -187,14 +189,23 @@ annolid-run train fast_pose \
   --input-size 224x384 --epochs 35 --batch 16 \
   --device auto
 
-# 2. Run batched ONNX video inference with temporal tracking & smoothing
+# 2. Continual few-shot fine-tuning from a panoptic FastPose checkpoint (v2.3 memory replay)
+annolid-run train fast_pose \
+  --data ./my_fewshot_lab_dataset \
+  --output ./runs/fastpose_replay \
+  --init-weights ./supermouse_v23_r18/best.pt \
+  --init-mode finetune --memory-replay \
+  --replay-threshold 0.55 --balanced-groups \
+  --epochs 25 --device auto
+
+# 3. Run batched ONNX video inference with temporal tracking & optional spatial pyramid
 annolid-run predict fast_pose \
   --weights ./runs/fastpose_r18/best.onnx \
   --input ./trial_01.mp4 \
   --out ./preds/trial_01 \
   --backend onnx --temporal-smooth
 
-# 3. Inspect all available flags at any time
+# 4. Inspect all available flags at any time
 annolid-run help train fast_pose
 annolid-run help predict fast_pose
 ```
@@ -203,7 +214,8 @@ annolid-run help predict fast_pose
 
 ## Quick Troubleshooting & Best Practices
 
-- **Small multi-session datasets (~100–400 frames):** Keep **ImageNet Pretrained** enabled (`shufflenet_v2` for single animal, `resnet18` for multi-animal) and train for `25–35` epochs; FastPose v2.2 automatically uses adaptive close-contact target sigmas, Voronoi center-valley carving, `3×3` local keypoint offsets, gamma exposure jitter, linear-affinity Hungarian peak snapping, and Pose-OKS duplicate suppression (`0.932` AP50 / `100%` recall on separated Caltech MARS pairs and `0.812` Active-QC outlier AUROC at `N=400`).
+- **Few-shot transfer from panoptic checkpoints (`10–50` frames, v2.3–v2.4):** Initialize with `--init-weights <supermouse_ckpt.pt> --init-mode finetune --memory-replay` to keep all unannotated panoptic keypoints alive (`0.0/23` forgetting) while reaching `>10×` data efficiency on unseen laboratories; omit `--memory-replay` when projecting strictly onto a smaller custom keypoint schema (`load_fastpose_init_weights` automatically slices exact matching head channels). For unlabeled OOD videos, `annolid.pose.panoptic.adapt_fastpose_to_video(..., calibrate_scale=True, flip_tta=True, anchor_weight=0.05)` performs zero-label test-time self-distillation in `<40 s` on pure CPU. For top-down `HRNet-W32` reproduction, cross-architecture distillation (`distill_panoptic_samples_from_topdown`), or detector-free pure-CPU cascades (`CascadePosePredictor`), import from `annolid.pose.hrnet` (or pass `--backbone hrnet_w18_small_v2` / `--backbone hrnet_w32` to `annolid-run train fast_pose`).
+- **Small multi-session datasets (~100–400 frames):** Keep **ImageNet Pretrained** enabled (`shufflenet_v2` for single animal, `resnet18` for multi-animal) and train for `25–35` epochs; FastPose automatically uses adaptive close-contact target sigmas, Voronoi center-valley carving, `3×3` local keypoint offsets, gamma exposure jitter, linear-affinity Hungarian peak snapping, and Pose-OKS duplicate suppression (`0.932` AP50 / `100%` recall on separated Caltech MARS pairs and `0.812` Active-QC outlier AUROC at `N=400`).
 - **MobileNetV3-Small quantization:** Standard 8-bit activation quantization (`A8W8`) degrades Squeeze-and-Excite / Hardswish layers; deploy `mobilenet_v3_small` either as **ONNX FP32 on CPU** (`80–101 FPS`) or via **`A16W8`** (`quantize_fastpose_onnx_int8(..., per_channel=True, activation_bits=16, exclude_sensitive_ops=True)`), which retains `101.6%` of FP32 OKS mAP at `1.5×` smaller file size (`1.37 MB`).
 - **High-resolution multi-animal videos (`1024×570`+):** Leave **Input Size** set to `auto` so FastPose preserves your arena's native aspect ratio (e.g. `224×384` or `192×320`) instead of squashing into a square; per-channel QDQ INT8 runs `FastPose-v2.2-r18` (`3.33 MB`) at `38–65 FPS` on pure Apple Silicon CPU with zero accuracy loss vs. FP32.
 - **Further reading:** See the [Pose Estimation Workflow](../pose_estimation_workflow.md) and the full technical paper ([`paper/annolid_fastpose/annolid_fastpose.md`](https://github.com/healthonrails/annolid/blob/main/paper/annolid_fastpose/annolid_fastpose.md)).

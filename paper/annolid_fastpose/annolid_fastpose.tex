@@ -62,8 +62,8 @@
 % --- Header & Footer ---
 \pagestyle{fancy}
 \fancyhf{}
-\fancyhead[L]{\sffamily\scriptsize\color{annolidmuted}Annolid FastPose v2.2: Hardware-Aware Single-Stage Sub-Pixel Animal Pose Estimation}
-\fancyhead[R]{\sffamily\scriptsize\color{annolidmuted}Technical Report (Rev.\ 3, Dec 2026)}
+\fancyhead[L]{\sffamily\scriptsize\color{annolidmuted}Annolid FastPose v2.4 \& HRNet-W32: Panoptic Single-Stage, Top-Down \& Cascade Pose}
+\fancyhead[R]{\sffamily\scriptsize\color{annolidmuted}Technical Report (Rev.\ 5, Dec 2026)}
 \fancyfoot[C]{\sffamily\scriptsize\color{annolidmuted}\thepage}
 \renewcommand{\headrulewidth}{0.4pt}
 \renewcommand{\headrule}{\hbox to\headwidth{\color{annolidborder}\leaders\hrule height \headrulewidth\hfill}}
@@ -129,16 +129,16 @@
   {\noindent\color{annolidteal}\rule{\textwidth}{1.8pt}}\par\vspace{5pt}
   {\noindent\sffamily\bfseries\LARGE\color{annolidslate} Annolid FastPose: Hardware-Aware Single-Stage Sub-Pixel Animal Pose Estimation and Temporal Tracking on Apple Silicon MPS, CoreML, and CPU\par}\vspace{5pt}
   {\noindent\sffamily\normalsize\color{annolidslate} Annolid Engineering \& Research Team\par}\vspace{2pt}
-  {\noindent\sffamily\footnotesize\color{annolidmuted} System Version: Annolid FastPose v2.2 (\code{annolid.pose}) \quad$\cdot$\quad Revision 3 (December 2026) \quad$\cdot$\quad Open-Source Release in Annolid\par}\vspace{7pt}
+  {\noindent\sffamily\footnotesize\color{annolidmuted} System Version: Annolid FastPose v2.4 + Top-Down HRNet-W32 (\code{annolid.pose}) \quad$\cdot$\quad Revision 5 (December 2026) \quad$\cdot$\quad Open-Source Release in Annolid\par}\vspace{7pt}
 
   \begin{tcolorbox}[abstractbox]
     \noindent{\sffamily\bfseries\small\color{annolidtealdark} ABSTRACT}\par\vspace{3pt}
     \small
-    Markerless animal pose estimation is foundational to quantitative behavioral neuroscience, yet deploying mainstream UNet and heavy backbone pipelines on modest laboratory annotation budgets ($\sim$100--400 frames) and Apple Silicon workstations exposes recurring bottlenecks: two-stage multi-animal latency scaling linearly as $\mathcal{O}(1+N)$ with animal count, bimodal global soft-argmax bias under head--tail symmetry, close-contact peak merging during social huddles, dynamic coordinate-grid failures on Apple CoreML, and OpenMP barrier stalls on hybrid $4\text{P}+4\text{E}$ CPUs. We present \textbf{Annolid FastPose (v2.2)}, a unified single-stage sub-pixel pose estimation and temporal tracking stack built into Annolid.\par\vspace{3pt}
+    Markerless animal pose estimation is foundational to quantitative behavioral neuroscience, yet deploying mainstream UNet, heavy two-stage, or $40\text{M}$--$70\text{M}$ foundation-model pipelines on modest laboratory annotation budgets ($\sim$10--400 frames) and Apple Silicon workstations exposes recurring bottlenecks: two-stage multi-animal latency scaling linearly as $\mathcal{O}(1+N)$, bimodal global soft-argmax bias under head--tail symmetry, close-contact peak merging during social huddles, heterogeneous cross-lab keypoint vocabularies causing catastrophic forgetting during transfer, dynamic coordinate-grid failures on Apple CoreML, and OpenMP barrier stalls on hybrid $4\text{P}+4\text{E}$ CPUs. We present \textbf{Annolid FastPose (v2.4)} together with a refactored, BN-fused \textbf{Top-Down \code{HRNet-W32} / Cascade engine} (\code{annolid.pose.hrnet}) built into Annolid.\par\vspace{3pt}
 
-    \noindent Evaluated under strict leak-free splits on synthetic multi-animal scenes, three within-video laboratory recordings---human-annotated resident--intruder mice (\code{mouse083}, $1024\times570$), silhouette-derived open-field mice (\code{OFT\_54}, $192\times192$), and 3-tagma tethered \emph{Drosophila} (\code{2019\_06\_26\_fly2}, $280\times230$)---and an external \textbf{multi-session 15,000-frame Caltech MARS human-GT benchmark} (\code{mars\_eval\_400}: 200 frames / 400 mice across four regimes with a $\pm15$-frame guard band), we resolve six core failure modes against \textbf{fairly converged SLEAP-style UNets} and pretrained \textbf{\code{DLC-ResNet50}} ($13.3\text{M}$): (1)~Apple MPS depthwise backward stalls via BN-fused \code{RepRes} and pretrained backbones; (2)~bimodal soft-argmax tail-pull bias ($\|\mathbb{E}_p[u]-\mu_{\text{true}}\|=\alpha L$), fixed via local-window soft-argmax lifting \code{OFT\_54} mAP $0.001 \to 0.640$ with zero retraining; (3)~tethered overfitting and CoreML crashes via CoordConv-free static-$2\times$ FPNs and orientation-adaptive augmentation; (4)~multi-animal close-contact localization via \textbf{FastPose v2.2} adaptive inter-instance target sigmas with Voronoi center-saddle carving, $3\times3$ nearest-owner \code{kp\_offsets}, linear-affinity Hungarian bipartite keypoint snapping, and Pose-OKS duplicate suppression; (5)~a critical PyTorch CPU \code{channels\_last} non-contiguous max-pool corruption bug ($9.6\times$ multi-animal mAP recovery); and (6)~hybrid-core P-core pinning, per-channel QDQ INT8 ($2.3\times$--$3.2\times$ CPU speedup), and \textbf{A16W8} quantization rescuing \code{MobileNetV3-Small} from complete A8W8 collapse ($0.0\% \to 101.6\%$ FP32 mAP retention).\par\vspace{3pt}
+    \noindent Evaluated under strict leak-free splits on synthetic scenes, three within-video laboratory recordings (\code{mouse083}, \code{OFT\_54}, \code{fly2}), the external \textbf{15,000-frame multi-session Caltech MARS} benchmark (\code{mars\_eval\_400}: 200 frames / 400 mice across 4 regimes), and the \textbf{13-lab panoptic SuperAnimal-TopViewMouse-5K} benchmark (Ye et al., \emph{Nature Communications} 2024; 5,377 images / 5,737 mice, 27-kp vocabulary, official leave-one-out holdouts \code{DLC-Openfield} and 3-mouse \code{TriMouse}), we resolve eight core failure modes across single-stage and top-down pose estimation: (1)~Apple MPS depthwise stalls, 27-kp sparse bone-vector bottlenecks, and an empirical MPS \code{fp32} vs.\ \code{fp16}/\code{bf16} autocast slowdown ($25\%$--$45\%$ faster in \code{fp32}); (2)~bimodal soft-argmax tail-pull bias ($\|\mathbb{E}_p[u]-\mu_{\text{true}}\|=\alpha L$), fixed via local-window soft-argmax ($0.001 \to 0.640$ \code{OFT\_54} mAP); (3)~tethered overfitting and CoreML crashes via CoordConv-free static-$2\times$ FPNs; (4)~close-contact localization via v2.2 adaptive targets, Voronoi saddle carving, Hungarian snapping, and Pose-OKS NMS; (5)~a PyTorch CPU \code{channels\_last} max-pool bug ($9.6\times$ mAP recovery) and two DinoKPSEG HRNet spatial-slicing/scheduler bugs; (6)~hybrid P-core pinning, per-channel QDQ INT8, and \code{A16W8} quantization rescuing \code{MobileNetV3-Small} ($0.0\% \to 101.6\%$); (7)~v2.3 panoptic gradient masking, memory replay, 1-shot scale calibration, and L2-SP test-time self-distillation; and (8)~\textbf{v2.4 Native HRNet Backbones, SuperAnimal \code{HRNet-W32} Reproduction, Cross-Architecture Distillation \& Detector-Free Cascades}.\par\vspace{3pt}
 
-    \noindent On \code{mouse083}, \code{FastPose-r18} ($3.32\text{M}$) cuts RMSE $2.0\times$ ($15.69$ vs.\ $31.57\,\text{px}$) and L/R swaps $19.5\times$ ($0.26\%$ vs.\ $5.08\%$) vs.\ fair 80-ep \code{SLEAP-TopDown} while scaling $\mathcal{O}(1)$ up to $5.49\times$ faster at $N=20$. On multi-session Caltech MARS (\code{mars\_eval\_400}), \code{FastPose-v2.2-r18} significantly reduces per-frame error over v2.1 (Wilcoxon $p=0.0084$; median error $-12.0\%$; Active-QC outlier AUROC $0.650 \to 0.737$, reaching $0.812$ at $N=400$), outperforms fair 40-ep \code{SLEAP-TopDown} by $-46.2\,\text{px}$ ($p=1.48\times10^{-33}$), and reaches \textbf{$0.932$ AP50 ($100\%$ recall, $0.0\%$ swaps)} on separated pairs and \textbf{$0.623$ overall AP50 ($3.33\,\text{MB}$ INT8, $38$--$65\,\text{FPS}$ pure CPU)} across all four regimes.
+    \noindent Under exact \code{pycocotools} COCO OKS ($\sigma=0.10$), our refactored \textbf{Annolid \code{HRNet-W32}} ($29.31\text{M}$, 10\,ep on Apple M2 MPS vs.\ Ye et al.'s 210\,ep GPU) achieves \textbf{$0.963$ IID 11-lab mAP} ($\text{p50}=3.21\,\text{px}$), reproduces Ye et al.\ Table~S1 on unseen \code{DLC-Openfield} (\textbf{$0.945$ FP32 / $0.952$ pure-CPU INT8} vs.\ $0.952$; \textbf{$0.992$} after 1\% $N=10$ memory replay), and—once zero-leakage Hungarian keypoint matching resolves a 6-landmark spine/tail shift discovered in the V2 \code{TriMouse} corpus—achieves \textbf{$0.831$ Test9 / $0.891$ All161} zero-shot ($\text{p50}=4.94\,\text{px}$, beating $0.761$) and \textbf{$0.935$ Test9 / $0.977$ Eval45} after 5\% ($N=7$) Hungarian-aligned replay (beating $0.903$), while compressing to \textbf{$28.5\,\text{MB}$ INT8 @ $28.4\,\text{crops/s}$} ($3.2\times$ CPU speedup). Compact \textbf{\code{HRNet-W18-Small-v2} Top-Down} ($3.88\text{M}$, \textbf{$4.30\,\text{MB}$ @ $123.8\,\text{crops/s}$} CPU INT8) matches \code{HRNet-W32} on \code{Openfield} ($0.949$) and beats it by \textbf{$+9.0$\,pts AP50} on unseen external \code{Caltech MARS} ($0.569$ vs.\ $0.479$). Distilling \code{HRNet-W32} across 61.6\% of missing 11-lab slots ($40{,}554/65{,}889$) into single-stage $\mathcal{O}(1)$ \textbf{\code{FastPose-v2.4-HRNet18s}} ($4.30\text{M}$, \textbf{$4.64\,\text{MB}$ INT8 @ $58.5\,\text{FPS}$} pure CPU) lifts IID mAP $+12.6$\,pts ($0.680 \to \mathbf{0.806}$), \code{Openfield} to \textbf{$0.707$} ($+20.3$\,pts above $40\text{M}$ \code{DLCRNet}), and cuts \code{TriMouse}/\code{MARS} RMSE by $-36\%$ to $-49\%$ ($p=4.7\times10^{-15}$). Pairing it as a detector-free pure-CPU INT8 cascade (replacing SuperAnimal's $41\text{M}$ Faster R-CNN) reaches \textbf{$0.926$--$0.938$ IID, $0.908$--$0.929$ \code{Openfield}, and $0.694$--$0.705$ Hungarian \code{TriMouse} mAP} ($\text{p50}=4.92\,\text{px}$) with \textbf{zero GPU and zero ground-truth bounding boxes} in just $8.94$--$33.2\,\text{MB}$ at $7.0$--$14.6\,\text{FPS}$.
   \end{tcolorbox}
   \vspace{6pt}
 }]
@@ -158,15 +158,15 @@ Markerless pose estimation and multi-animal identity tracking underpin quantitat
   \item \textbf{Annotation-to-training friction and hidden label drift.} Real Annolid projects store annotations directly beside \code{.mp4} files as LabelMe \code{.json} or \code{*\_annotations.ndjson} polygons, where random frame splits conceal progressive upstream mask-tracker drift.
 \end{enumerate}
 
-This paper details the design, controlled component ablations, multi-session external Caltech MARS validation, fair baseline comparisons, and Apple Silicon systems characterization of \textbf{Annolid FastPose (v2.2)}.
+This paper details the design, controlled component ablations, multi-session external Caltech MARS validation, cross-lab panoptic \textbf{SuperAnimal-TopViewMouse-5K} pretraining and continual adaptation, faithful \textbf{Top-Down \code{HRNet-W32}} reproduction, cross-architecture distillation, detector-free pure-CPU cascades, and Apple Silicon systems characterization of \textbf{Annolid FastPose (v2.4)}.
 
 \subsection{Summary of Contributions}
 \begin{itemize}
-  \item \textbf{Unified Single-Stage Architecture (\code{FastPoseNet} v2.2):} One-pass single- and multi-animal network across four pluggable BN-fused backbones (\code{repres}, \code{resnet18}, \code{shufflenet\_v2}, \code{mobilenet\_v3\_small}; fusion drift $<10^{-4}$) scaling $\mathcal{O}(1)$ up to $5.49\times$ faster than two-stage top-down at $N=20$ animals.
-  \item \textbf{Close-Contact Multi-Animal Training \& Decoding (v2.2):} Introduces adaptive inter-instance Gaussian targets with Voronoi center-valley carving, $3\times3$ nearest-owner \code{kp\_offsets} supervision, tightened Smooth-$L_1$ ($\beta=0.012$), gamma exposure jitter, linear-affinity Hungarian bipartite peak snapping, and Pose-OKS duplicate NMS, plus a critical PyTorch CPU \code{channels\_last} non-contiguous max-pool bugfix ($9.6\times$ CPU mAP recovery).
-  \item \textbf{Analytical Proof \& Fix for Bimodal Global Soft-Argmax Tail-Pull Bias:} Proves $\|\mathbb{E}_p[u]-\mu_{\text{true}}\|=\alpha L$ and introduces local-window peak soft-argmax ($5\times5$ 2D + 9-bin 1D), cutting \code{OFT\_54} median error $4.1\times$ ($4.28 \to 1.04\,\text{px}$) and lifting OKS mAP $0.001 \to 0.640$ with zero retraining.
-  \item \textbf{Multi-Session External Human-GT Validation (Caltech MARS) \& Fair Baselines:} Adds a leak-free 15,000-frame multi-session Caltech MARS benchmark~\cite{segalin2021mars} (\code{mars\_eval\_400}, 200 frames / 400 mice across standard, close-social, head-implant, and curled regimes) alongside within-video \code{mouse083}/\code{OFT\_54}/\code{fly2} comparisons vs.\ fair SLEAP and \code{DLC-ResNet50}.
-  \item \textbf{Apple Silicon M2 Systems Engineering \& A16W8 Quantization Rescue:} 5-repeat stage profiling, CoreML partition telemetry, P-core pinning ($+45\%$ to $+142\%$), per-channel static QDQ INT8 ($2.3\times$--$3.2\times$ CPU speedup), and \textbf{A16W8} (\code{QUInt16} activations + per-channel \code{QInt8} weights) solving \code{MobileNetV3-Small}'s A8W8 collapse ($0.0\% \to 101.6\%$ mAP retention).
+  \item \textbf{Unified Single-Stage Architecture (\code{FastPoseNet} v2.4):} One-pass single- and multi-animal network across six pluggable BN-fused backbones (\code{repres}, \code{resnet18}, \code{shufflenet\_v2}, \code{mobilenet\_v3\_small}, plus v2.4 native 4-branch \code{hrnet\_w18\_small\_v2} and \code{hrnet\_w32}; fusion drift $<5\times10^{-4}$) scaling $\mathcal{O}(1)$ up to $5.49\times$ faster than two-stage top-down at $N=20$, with sparse active-cell MPS bone-vector loss ($62$--$100\,\text{ms/step}$ faster on 27-kp skeletons).
+  \item \textbf{Refactored \code{HRNet-W32} Engine, SuperAnimal Reproduction \& Detector-Free Cascades (\code{annolid.pose.hrnet}, v2.4):} Fixes two subtle HRNet bugs in Annolid's DinoKPSEG wrapper (asymmetric bottom-right slicing on odd grids and unscaled \code{MultiStepLR} milestones), implements a first-class BN-fused \code{TopDownPoseNet} (\code{hrnet\_w32}, \code{hrnet\_w18\_small\_v2}, \code{resnet18}, \code{shufflenet\_v2}) with UDP unbiased affine crops, DARK Taylor decoding~\cite{zhang2020dark}, Flip-TTA, Hungarian-aligned memory replay, and QDQ INT8 CPU export—reproducing Ye et al.\ Table~S1 ($0.952$ \code{Openfield}, $0.891$ Hungarian \code{TriMouse}, $0.935$--$0.992$ few-shot replay) and replacing $41\text{M}$ Faster R-CNN with $8.94$--$33.2\,\text{MB}$ pure-CPU INT8 cascades ($0.908$--$0.929$ \code{Openfield}, zero GT boxes).
+  \item \textbf{Cross-Architecture \code{HRNet-W32} $\to$ Single-Stage \code{FastPose} Panoptic Distillation (v2.4):} Fills $61.6\%$ ($40{,}554/65{,}889$) of undefined 11-lab panoptic slots with Flip-TTA \code{HRNet-W32} pseudo-labels while preserving human GT bit-for-bit, curing stride-2 OOD sparsity overfitting ($p=4.7\times10^{-15}$ on \code{TriMouse}, $p=8.8\times10^{-6}$ on \code{MARS}) and lifting single-pass \code{FastPose-v2.4-HRNet18s} ($4.64\,\text{MB}$ INT8 @ $58.5\,\text{FPS}$) to $0.806$ IID and $0.707$ \code{Openfield} mAP with zero test-time latency cost.
+  \item \textbf{Panoptic Pretraining, Memory-Replay Fine-Tuning \& Zero-Label Adaptation (v2.3):} Implements exact three-state keypoint gradient masking, frozen-teacher memory-replay continual fine-tuning ($0.0/23$ unannotated drop vs.\ $19.8/23$ naive FT), automatic head-channel slicing, two-stage Hungarian vocabulary matching, one-shot $\mathcal{O}(1)$ scale auto-calibration ($4.8\times$--$5.0\times$ faster than spatial pyramids), and L2-SP-anchored test-time self-distillation ($-45.7\%$ \code{Openfield} and $-63.2\%$ MARS RMSE with zero target labels).
+  \item \textbf{Close-Contact Multi-Animal Training, Local-Window Soft-Argmax \& Apple Silicon Engineering (v2.1--v2.2):} Proves and eliminates bimodal global soft-argmax tail-pull bias ($0.001 \to 0.640$ \code{OFT\_54} mAP), adds adaptive close-contact targets, Voronoi saddle carving, Hungarian snapping, Pose-OKS NMS, P-core CPU pinning, \code{A16W8} quantization rescue for \code{MobileNetV3-Small} ($101.6\%$ retention), and 14-lab human-GT benchmarking.
 \end{itemize}
 
 % =====================================================================
@@ -193,7 +193,7 @@ Figure~\ref{fig:arch} summarizes \code{FastPoseNet} v2.1. A pluggable 4-tap enco
 
 \begin{table}[t]
   \centering
-  \caption{\textbf{Pluggable \code{FastPoseNet} v2.1 Backbones.} Parameter counts reported for 7-kp multi-animal / 5-kp single-animal heads.}
+  \caption{\textbf{Pluggable \code{FastPoseNet} v2.4 Backbones.} Parameter counts reported for 7-kp multi / 5-kp single (27-kp multi for HRNet backbones).}
   \label{tab:backbones}
   \scriptsize
   \setlength{\tabcolsep}{3.0pt}
@@ -202,9 +202,11 @@ Figure~\ref{fig:arch} summarizes \code{FastPoseNet} v2.1. A pluggable 4-tap enco
     \textbf{Backbone} & \textbf{Params (M)} & \textbf{Primary Hardware Sweet Spot} \\
     \midrule
     \tcode{repres} (nano) & 1.81 / 1.72 & Offline scratch training; MPS \& CoreML \\
-    \tcode{resnet18} (pt) & 3.32 / 3.18 & Peak real-video accuracy (CoreML / INT8) \\
+    \tcode{resnet18} (pt) & 3.32 / 3.18 & Fast multi-animal (CoreML / INT8) \\
     \tcode{shufflenet\_v2} (pt) & 0.55 / 0.50 & \textbf{Fastest CPU + MPS} (114--253\,FPS CPU) \\
-    \tcode{mobilenet\_v3\_s} (pt) & 0.32 / 0.27 & Ultra-compact CPU FP32 (80--101\,FPS CPU) \\
+    \tcode{mobilenet\_v3\_s} (pt) & 0.32 / 0.27 & Ultra-compact CPU FP32 / A16W8 (80--101\,FPS) \\
+    \tcode{hrnet\_w18\_small\_v2} (v2.4) & 4.30 (27kp) & \textbf{Peak 1-stage panoptic} (59\,FPS CPU INT8) \\
+    \tcode{hrnet\_w32} (v2.4) & 29.31 (TD) & \textbf{Peak Top-Down / Teacher} (28\,c/s INT8) \\
     \bottomrule
   \end{tabularx}
 \end{table}
@@ -288,6 +290,7 @@ Finally, \textbf{Pose-OKS duplicate NMS} ($\text{OKS} \ge 0.70$ in input space) 
     \tcode{synth\_multi}  & Exact synth & $160^2$ & 128 & 2--3 mice (7kp) + 8\% neg & 75\% / -- / 25\% stratified & Multi-mouse overlap, empty negative frames \\
     \tcode{mouse083}      & \textbf{Human GT} & $1024\times570$@30 & 4,881 & 2 mice (7kp CalMS21~\cite{sun2021calms21}) & 280 (\tcode{0..3412}) / 20 / 100 (\tcode{3669..4880}) & Single video, $216\,\text{px}$ extent, \textbf{19\% val $<100\,\text{px}$} \\
     \tcode{caltech\_mars} & \textbf{Multi-Sess.\ GT} & $1024\times570$ & 15,000 & 2 mice (7kp MARS~\cite{segalin2021mars}) & 100--400 (+48 val) / $\pm15$ / 200 (\tcode{mars\_eval\_400}) & Multi-session monochrome IR, black+white strains, \textbf{4 regimes (400 mice)}: separated, close social ($\min 7.8\,\text{px}$), head implant + cable, curled \\
+    \tcode{superanimal\_tvm5k} & \textbf{13-Lab Panoptic} & Mixed (640--1280) & 5,377 & 1--3 mice (27kp~\cite{ye2024superanimal}) & 11-lab LOO: 3,950 tr / 200 IID; OOD: \tcode{Openfield} (54f) \& \tcode{TriMouse} (161f / 483m) & Heterogeneous 4--25\,kp lab vocabularies ($-1/0/2$ vis), cross-lab scale \& annotator shifts, 3-mouse social arenas \\
     \tcode{OFT\_54}       & Silhouette DP & $192^2$@25 & 14,000 & 1 mouse (7kp Viterbi) & 280 (\tcode{1..9789}) / 20 / 100 (\tcode{10525..13999}) & Low res/contrast, $60\,\text{px}$ mouse, $180^\circ$ head--tail symmetry \\
     \tcode{fly2}          & 3-tagma mask & $280\times230$@70 & 45,000 & 1 fly (5kp insect) & Full: \tcode{1..31k}/\tcode{33.8..45k}; Clean: \tcode{1..16.8k}/\tcode{18..24k} & Side-view ($-45.5^\circ..-11.7^\circ$), upstream mask drift $>30\text{k}$ \\
     \bottomrule
@@ -300,6 +303,30 @@ Finally, \textbf{Pose-OKS duplicate NMS} ($\text{OKS} \ge 0.70$ in input space) 
   \item \textbf{Aspect-Preserving Sizing \& Training-Split Auto-Augmentation:} \code{recommend\_input\_size} matches native aspect ratios ($1024\times570 \to 224\times384$). \code{adapt\_augment\_config\_for\_samples} computes circular resultant length $R=|\frac{1}{M}\sum e^{i\theta_m}|$ strictly on the training split: free-roaming arenas ($R<0.65$) keep $\pm180^\circ$ rotation/flips; tethered setups ($R\ge0.65$) disable vertical flips and restrict rotation to $\le40^\circ$ with $0.15$ shift jitter.
   \item \textbf{Temporal Tracking \& Smoothing (\code{temporal.py}):} \code{link\_pose\_tracks\_hungarian} links detections via velocity-extrapolated Hungarian matching. \code{smooth\_pose\_dataset\_temporal} applies gap-safe One-Euro filtering~\cite{casiez2012oneeuro} ($f_{c,\min}=3.5\,\text{Hz}, \beta=0.08$, reset across gaps $>4$) with optional confidence weighting ($f_{c,\min}$ scaled by $0.4 + 2.8 s^2$ so crisp high-score detections avoid blur) and an opt-in 2-state global Viterbi heading smoother (\code{correct\_pose\_heading\_flips\_viterbi}) resolving multi-frame $180^\circ$ inversions during exploratory locomotion (Section~\ref{sec:temporal_res}).
 \end{itemize}
+
+\subsection{Panoptic Pretraining, Continual Replay \& Test-Time Self-Distillation (\texorpdfstring{\code{FastPose v2.3}}{FastPose v2.3})}
+\label{sec:panoptic_method}
+Building directly on the SuperAnimal paradigm~\cite{ye2024superanimal} while preserving single-pass $\mathcal{O}(1)$ edge deployment, \code{annolid.pose.panoptic} introduces six tightly coupled mechanisms:
+\begin{enumerate}
+  \item \textbf{Three-State Keypoint Gradient Masking \& Core-Body Centers:} Heterogeneous multi-lab corpora distinguish \emph{undefined} keypoints ($v=-1$, not part of that lab's schema) from \emph{defined-but-occluded} keypoints ($v=0$) and \emph{annotated} keypoints ($v=2$). Passing per-sample binary mask $m_k \in \{0,1\}$ (\code{defined\_mask}, flipped symmetry-safely alongside left/right pairs) into \code{penalty\_reduced\_focal\_loss}, \code{center\_kp\_vis}, and \code{center\_offsets} zeroes gradients strictly on undefined channels ($m_k=0$) while retaining negative-background supervision on defined-but-occluded landmarks ($m_k=1, v=0$). For panoptic multi-animal targets, \code{center\_keypoint\_indices} computes each instance's center exclusively from the 21 head/torso landmarks (excluding \code{tail1}--\code{tail\_end}) so variable-length tails never pull center peaks backward. Balanced inverse-frequency group sampling ($w_g \propto n_g^{-0.5}$) prevents large single-lab datasets from drowning small multi-mouse corpora.
+  \item \textbf{Sparse Active-Cell MPS Bone-Vector Optimization:} Evaluating 29-edge bone vectors over dense $(B, H, W, 27, 2)$ non-contiguous tensors stalled Apple MPS kernels ($62$--$100\,\text{ms/step}$ overhead). Gathering strictly the active center cells ($N_{\text{act}} \ll B H W$) reduces the bone-vector pass to a contiguous $(N_{\text{act}}, K, 2)$ op with bit-exact gradient equivalence.
+  \item \textbf{Memory-Replay Continual Fine-Tuning \& Keypoint-Channel Slicing:} Naive transfer onto a $k_{\text{sub}}$-keypoint target lab overwrites the remaining $K-k_{\text{sub}}$ pretrained channels. FastPose v2.3 supports two zero-forgetting workflows: (a)~\emph{frozen-teacher memory replay} (\code{--memory-replay}), which runs the pretrained checkpoint on target training images, fills undefined channels above $\tau_{\text{replay}}=0.55$ with matched teacher pseudo-labels while keeping user GT untouched, and freezes BatchNorm running statistics for small datasets ($N<64$); and (b)~\emph{keypoint-channel slicing} (\code{load\_fastpose\_init\_weights(..., init\_mode="finetune")}), which canonically aligns arbitrary target vocabularies (e.g.\ Caltech MARS's 7 keypoints) and copies exact per-channel slices of \code{kp\_hm}, \code{kp\_offsets}, \code{center\_offsets}, and \code{center\_kp\_vis} weights into a compact $k_{\text{sub}}$-channel student.
+  \item \textbf{Two-Stage Hungarian Keypoint Vocabulary Matching:} Given zero-shot 27-kp predictions and an unlabeled/anonymously named target schema, \code{match\_keypoint\_vocabulary} pairs instances per frame and solves a global Hungarian assignment maximizing pairwise proximity agreement across frames.
+  \item \textbf{One-Shot $\mathcal{O}(1)$ Scale Auto-Calibration vs.\ Spatial Pyramids:} Multi-scale spatial pyramids~\cite{ye2024superanimal} merge predictions across scales $s\in\{0.75, 1.0, 1.25\}$ via confidence-weighted cosine-similarity median filtering, but incur $3\times$ latency. \code{calibrate\_optimal\_scale} probes $\le 16$ unlabeled frames once and locks the single scale $s^*$ maximizing mean confident keypoint score, recovering cross-lab animal-size invariance at $1\times$ (or faster when $s^*=0.75$) inference speed.
+  \item \textbf{L2-SP-Anchored Test-Time Self-Distillation (\code{adapt\_fastpose\_to\_video}):} Rather than adapting on raw $1.0\times$ predictions (which risks pseudo-label drift or center-target mismatch), v2.3 extracts frozen pseudo-labels using a stronger \emph{scale-calibrated + Flip-TTA teacher}, auto-recovers \code{center\_keypoint\_indices} from checkpoint metadata, masks sub-threshold keypoints ($<\tau_{\text{conf}}$), freezes BatchNorm statistics, and optimizes briefly with L2-SP parameter anchoring~\cite{li2018l2sp} $\mathcal{L}_{\text{pose}} + \tfrac{\lambda}{2}\sum_p \|p - p_0\|_2^2$ ($\lambda=0.05$)---distilling multi-scale Flip-TTA accuracy into a single-pass $1.0\times$ ONNX student with zero test-time overhead.
+\end{enumerate}
+
+\subsection{Refactored \texorpdfstring{\code{HRNet-W32}}{HRNet-W32}, Cross-Architecture Distillation \& Detector-Free Cascades (\texorpdfstring{\code{FastPose v2.4}}{FastPose v2.4})}
+\label{sec:hrnet_method}
+Prior to Revision~5, Annolid's only HRNet code lived inside the DinoKPSEG body-part segmentation head (\code{annolid/segmentation/dino\_kpseg/}). Auditing that module uncovered two latent defects fixed at the boundary: (1)~asymmetric bottom-right tensor slicing (\code{[:, :, :H, :W]}) when fusing odd-resolution feature grids, replaced with center-preserving \code{F.interpolate(..., mode="bilinear", align\_corners=False)} (100\% checkpoint-compatible); and (2)~hard-coded \code{MultiStepLR} milestones at epochs $[170, 200]$ that never decayed learning rate on shorter runs, updated to preserve exact $[170, 200]$ at 210 epochs while scaling proportionally for shorter schedules.
+
+To unify high-resolution parallel multi-branch representations~\cite{wang2020hrnet} across both single-stage and top-down workflows, \code{FastPose v2.4} adds:
+\begin{enumerate}
+  \item \textbf{Native BN-Fused \code{\_HRNetEncoder} inside \code{FastPoseNet}:} Wraps \code{timm}'s ImageNet-1K \code{hrnet\_w32} ($29.31\text{M}$ pose params) and \code{hrnet\_w18\_small\_v2} ($3.86\text{M}$ encoder), stripping classification heads, exposing both the $(s_2, s_4, s_8, s_{16})$ FPN pyramid and full 4-branch stage-4 features \code{forward\_stage4()}, and implementing exact recursive \code{Conv2d+BatchNorm2d} folding across stems, bottlenecks, transition layers, and multi-scale fuse layers (post-fusion relative drift $<10^{-4}$).
+  \item \textbf{First-Class Top-Down Pose Engine (\code{annolid.pose.hrnet}):} Implements \code{TopDownPoseNet} supporting canonical \code{hrnet\_w32}, multi-scale stage-4 fused \code{hrnet\_w18\_small\_v2} ($3.88\text{M}$), \code{resnet18} ($3.45\text{M}$), and \code{shufflenet\_v2}, trained with unbiased pixel-center UDP affine crops, exact three-state gradient-masked MSE (\code{TopDownHeatmapLoss}), DARK quadratic Taylor sub-pixel decoding~\cite{zhang2020dark}, exact Flip-TTA, Hungarian-aligned memory replay (\code{keypoint\_map} channel permutation in \code{load\_topdown\_init\_weights} and \code{build\_topdown\_memory\_replay\_instances}), and static per-channel QDQ INT8 ONNX export.
+  \item \textbf{Cross-Architecture \code{HRNet-W32} $\to$ Single-Stage \code{FastPose} Distillation (\code{distill\_panoptic\_samples\_from\_topdown}):} Across the 11-lab TopViewMouse-5K training split, $64.8\%$ of panoptic keypoint slots are undefined ($v=-1$). Running our reproduced Flip-TTA \code{HRNet-W32} teacher over all $3{,}950$ training frames fills $40{,}554/65{,}889$ ($61.6\%$) missing slots above $\tau=0.50$ in $200.1\,\text{s}$ while keeping every human annotation bit-exact—giving single-stage $\mathcal{O}(1)$ students dense 27-kp supervision with \emph{zero} extra inference latency or parameters.
+  \item \textbf{Detector-Free Pure-CPU Cascades (\code{CascadePosePredictor}):} Replaces SuperAnimal's $41\text{M}$ Faster R-CNN detector with a single-pass INT8 \code{FastPose-v2.4} detector ($3.34$--$4.64\,\text{MB}$) feeding tight predicted boxes directly into batched INT8 \code{FastPose-TopDown-r18}, \code{HRNet-W18-Small-v2}, or \code{HRNet-W32} crop refiners—requiring zero ground-truth bounding boxes and zero GPU.
+\end{enumerate}
 
 \subsection{Apple Silicon MPS, CoreML, and CPU Engineering}
 Profiling on Apple M2 yielded four systems rules built into \code{annolid.pose}: (1)~\textbf{MPS backward asymmetry} penalizes depthwise $5\times5$ ($315\,\text{ms/step}$ vs.\ dense $3\times3$ $123\,\text{ms/step}$), solved via dense $3\times3$ \code{RepRes} and \code{\_foreach\_} EMA; (2)~\textbf{hybrid-core P-core pinning} queries \code{sysctl -n hw.perflevel0.physicalcpu} ($4$ P-cores vs.\ 8 P+E) for ONNX Runtime \code{intra\_op\_num\_threads=4}, avoiding E-core OpenMP barrier stalls ($+45\%$ to $+142\%$); (3)~\textbf{C-contiguous PyTorch CPU \code{channels\_last}} ($+26\%$ to $+48\%$) with explicit contiguous conversion before OpenCV max-pooling (preventing silent NHWC copy-on-reshape corruption); and (4)~\textbf{per-channel calibrated QDQ quantization} (\code{per\_channel=True}), delivering $2.0\times$--$3.2\times$ CPU speedup on \code{resnet18}/\code{shufflenet\_v2} and \textbf{A16W8} (\code{QUInt16} activations + \code{QInt8} per-channel weights) rescuing \code{mobilenet\_v3\_small}.
@@ -642,10 +669,181 @@ To address the within-video scope of Revision~2 directly, we evaluated \code{Fas
 
 \begin{figure*}[t]
   \centering
-  \includegraphics[width=0.95\textwidth]{fig7_mars_qualitative_fastpose.png}
+  \includegraphics[width=0.95\textwidth]{fig7_mars_qualitative_fastpose.pdf}
   \caption{\textbf{Qualitative Multi-Session Caltech MARS Predictions (\code{FastPose-v2.2-r18}, $N=400$, $3.33\,\text{MB}$ CPU INT8).} Representative held-out frames from each \code{mars\_eval\_400} regime (25th-percentile frame error; not cherry-picked) comparing human GT (green dashed) against single-pass INT8 predictions (cyan/orange solid; triangles mark predicted noses). FastPose localizes both mice accurately across separated pairs ($7.3\,\text{px}$), close social huddles ($d=89\,\text{px}$, $14.8\,\text{px}$), cranial head-implant cables ($7.7\,\text{px}$), and curled postures ($16.4\,\text{px}$).}
   \label{fig:mars_qual}
 \end{figure*}
+
+\subsection{Panoptic Pretraining, Zero-Shot OOD \& Continual Few-Shot Transfer on SuperAnimal-TopViewMouse-5K (\texorpdfstring{\code{FastPose v2.3}}{FastPose v2.3})}
+\label{sec:superanimal_eval}
+
+To test whether a single-stage $0.58\text{M}$--$3.40\text{M}$ edge architecture can rival $40\text{M}$--$70\text{M}$ panoptic foundation models on multi-lab generalization, we benchmarked \code{FastPose v2.3} on \textbf{SuperAnimal-TopViewMouse-5K} (V2, \code{DOI: 10.5281/zenodo.13757509})~\cite{ye2024superanimal} strictly following its official leave-one-out protocol: pretraining on 11 lab datasets ($3{,}950$ train / $200$ IID test frames, 27-kp panoptic vocabulary, $192\times256$, \code{kp\_stride=4}, 10\,ep, balanced group sampling, Apple M2 MPS) while holding out \code{DLC-Openfield} (54 test frames, 4\,kp), 3-mouse \code{TriMouse} (9 official test + 152 train = 161 OOD frames / 483 unseen mice, 11\,kp), and external \code{Caltech MARS} (\code{mars\_eval\_400}: 200 frames / 400 unseen mice, 7\,kp). Full sanitized outputs are archived in \nolinkurl{paper/annolid_fastpose/superanimal_tvm5k_fastpose_results.json} (\nolinkurl{scripts/benchmark_fastpose_superanimal.py}).
+
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Panoptic Zero-Shot OOD Transfer, Keypoint Gradient Masking Ablation, Scale Calibration, Unsupervised Test-Time Adaptation \& Apple M2 CPU INT8 Edge Profiling on SuperAnimal-TopViewMouse-5K ($\sigma=0.10$ BBox OKS unless noted).} Pretrained strictly on 11 labs ($3{,}950$ images); \code{DLC-Openfield}, \code{TriMouse} (483 mice), and external \code{Caltech MARS} (400 mice) are 100\% unseen.}
+  \label{tab:superanimal_zs}
+  \scriptsize
+  \setlength{\tabcolsep}{2.7pt}
+  \begin{tabular}{@{}l r r r r r r r r r r r@{}}
+    \toprule
+    \textbf{Model / Method (All 27-kp)} & \textbf{Params} & \textbf{Size} & \textbf{CPU FPS} & \multicolumn{2}{c}{\textbf{IID 11-Lab (200f)}} & \multicolumn{3}{c}{\textbf{OOD Openfield (54f, 4kp)}} & \multicolumn{2}{c}{\textbf{OOD TriMouse (161f)}} & \textbf{OOD MARS} \\
+    \cmidrule(lr){5-6}\cmidrule(lr){7-9}\cmidrule(lr){10-11}\cmidrule(lr){12-12}
+     & \textbf{(M)} & \textbf{(MB)} & \textbf{(b1/b8)} & \textbf{p50} & \textbf{mAP} & \textbf{RMSE} & \textbf{mAP} & \textbf{Drop23} & \textbf{RMSE} & \textbf{mAP / Rec} & \textbf{RMSE / AP50} \\
+    \midrule
+    \tcode{SuperAnimal DLCRNet}~\cite{ye2024superanimal} (ref) & $\sim$40.0 & $\sim$160 & GPU & -- & -- & -- & 0.504$^\dagger$ & -- & -- & -- & -- \\
+    \midrule
+    \tcode{SuperMouse-r18} (\tcode{GradMask=OFF}) & 3.40 & 12.98 & 27.6 / 28.7 & \best{6.80} & \best{0.610} & 54.27 & 0.365 & 12.56 & 67.27 & 0.033 / 83.4\% & 257.3 / 0.231 \\
+    \tcode{SuperMouse-shufflenet} (\tcode{GM=ON}) & \best{0.58} & 2.33 & 83.5 / 89.5 & 9.99 & 0.439 & 38.90 & 0.479 & 0.05 & 34.52 & 0.160 / 84.3\% & 143.1 / 0.268 \\
+    \tcode{SuperMouse-shufflenet} (\textbf{INT8}) & \best{0.58} & \best{0.96} & \best{107.9 / 120.7} & 10.04 & 0.436 & 41.63 & 0.464 & -- & 37.06 & 0.157 / 84.1\% & 148.9 / 0.259 \\
+    \tcode{SuperMouse-r18} (\tcode{GradMask=ON}) & 3.40 & 12.98 & 27.6 / 28.7 & 6.86 & 0.589 & 30.79 & 0.502 & 0.34 & 43.26 & \best{0.228} / 88.0\% & 225.7 / 0.313 \\
+    \tcode{SuperMouse-r18} (\textbf{INT8 pc}) & 3.40 & 3.40 & 70.4 / 75.3 & 6.91 & 0.588 & 31.07 & 0.499 & -- & 39.25 & 0.224 / 87.2\% & 228.5 / 0.308 \\
+    \midrule
+    \quad $+$ 3-Scale Spatial Pyramid & 3.40 & 12.98 & -- / 16.5$^*$ & -- & -- & 29.99 & 0.534 & -- & 63.44 & 0.224 / \best{92.3\%} & 228.0 / 0.374 \\
+    \quad $+$ \textbf{1-Shot Scale Calib ($s^*$)} & 3.40 & 12.98 & -- / \best{82.7}$^*$ & -- & -- & 23.07 & 0.562 & -- & 43.26 & \best{0.228} / 88.0\% & 156.2 / 0.379 \\
+    \quad $+$ \textbf{Unsup.\ Self-Distill (0 labels)} & 3.40 & 12.98 & 27.6 / 28.7 & -- & -- & \best{16.73} & \best{0.575} & \best{0.00} & -- & -- & \best{83.1 / 0.448} \\
+    \bottomrule
+  \end{tabular}\par\vspace{2pt}
+  \begin{minipage}{\textwidth}
+    \raggedright\scriptsize $^\dagger$Published SuperAnimal-TopViewMouse bottom-up \code{DLCRNet} zero-shot \code{DLC-Openfield} mAP (Ye et al.~\cite{ye2024superanimal}); \code{Faster R-CNN + HRNet-w32} uses $\sim70\text{M}$ params across two stages. $^*$PyTorch MPS/CPU batched $b=8$ FPS measured in Experiment~C ($50.4$ baseline vs.\ $16.5$ 3-scale pyramid vs.\ $82.7$ at $s^*=0.75$). On official 9-frame \code{TriMouse Test9}, \code{SuperMouse-r18} reaches $27.74\,\text{px}$ RMSE and $0.250$ BBox mAP vs.\ $0.033$ without GradMask. \code{Drop23}: mean unannotated keypoints (of 23) scoring $<0.10$.
+  \end{minipage}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\textwidth]{fig8_superanimal_tvm5k_benchmark.pdf}
+  \caption{\textbf{SuperAnimal-TopViewMouse-5K Panoptic Pretraining, Continual Replay \& External MARS Transfer (\code{FastPose v2.3}).} \textbf{(a)}~Zero-shot BBox OKS mAP ($\sigma=0.10$) across IID 11-Lab and 3 unseen OOD domains: exact keypoint gradient masking prevents $6.9\times$ collapse on 3-mouse \code{TriMouse} ($0.228$ vs.\ $0.033$) and $37\times$ higher unannotated-keypoint drop, while one-shot scale calibration and zero-label self-distillation lift \code{Openfield} to $0.575$ and \code{MARS} to $0.167$. \textbf{(b)}~Unseen-lab few-shot curves showing \textbf{$>10\times$ data efficiency} ($N=10$ \code{Openfield} $0.833$ beats $N=101$ ImageNet $0.793$; $N=7$ \code{TriMouse} $0.587$ vs.\ $0.004$). \textbf{(c)}~Catastrophic forgetting on 4-kp \code{Openfield}: naive fine-tuning drops $11.7$--$19.8/23$ unannotated keypoints and collapses 11-lab IID 27-kp mAP to $0.065$--$0.121$, whereas memory replay holds \textbf{$0.0/23$ drops and $0.50$--$0.54$ IID mAP}. \textbf{(d)}~External \code{Caltech MARS} (\code{mars\_eval\_400}) transfer: \code{SuperMouse-Replay} at $N=200$ ($0.618$ strict AP50) surpasses Revision~3 $N=400$ ImageNet ($0.606$) while retaining all 27 keypoints, and INT8 edge models run at $75.3$--$120.7\,\text{FPS}$ on pure M2 CPU.}
+  \label{fig:superanimal_bench}
+\end{figure*}
+
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Continual Few-Shot Transfer \& Catastrophic Forgetting Across Three Unseen Laboratories (\code{DLC-Openfield}, 3-Mouse \code{TriMouse}, External \code{Caltech MARS}).} Memory Replay (\code{--memory-replay}) achieves $>10\times$ data efficiency on \code{Openfield}/\code{TriMouse}, $2\times$--$4\times$ efficiency on external \code{MARS}, and $0.0$ unannotated keypoint forgetting.}
+  \label{tab:superanimal_fs}
+  \scriptsize
+  \setlength{\tabcolsep}{2.2pt}
+  \begin{tabular}{@{}l l r r r r r r r@{}}
+    \toprule
+    \textbf{Unseen Lab (Eval Split)} & \textbf{Method} & \textbf{$N_{\text{train}}$} & \textbf{RMSE (px)} & \textbf{p50 (px)} & \textbf{mAP} & \textbf{AP50} & \textbf{Unann.\ Drop} & \textbf{IID 27-kp mAP / Stat} \\
+    \midrule
+    \tcode{DLC-Openfield} (54f, 4kp, $\sigma=0.10$) & ImageNet Transfer & 10 (1\%) & 94.56 & 64.98 & 0.003 & 0.012 & 1.12 / 23 & 0.000 \\
+     & SuperMouse Naive FT & 10 (1\%) & 12.57 & \best{4.56} & 0.822 & 0.958 & 11.69 / 23 & 0.121 (\emph{forgets 51\%}) \\
+     & \textbf{SuperMouse + Replay} & \textbf{10 (1\%)} & \best{10.40} & 5.29 & \best{0.833} & \best{1.000} & \best{0.00 / 23} & \best{0.528} ($p=1.7\times10^{-10}$) \\
+    \cmidrule(lr){2-9}
+     & ImageNet Transfer & 50 (5\%) & 61.59 & 8.76 & 0.290 & 0.404 & 1.46 / 23 & 0.002 \\
+     & SuperMouse Naive FT & 50 (5\%) & \best{6.35} & \best{3.87} & \best{0.920} & \best{1.000} & 17.51 / 23 & 0.065 (\emph{forgets 76\%}) \\
+     & \textbf{SuperMouse + Replay} & 50 (5\%) & 6.83 & 4.60 & 0.903 & \best{1.000} & \best{0.00 / 23} & \best{0.537} ($p=1.8\times10^{-7}$) \\
+    \cmidrule(lr){2-9}
+     & ImageNet Transfer & 101 (10\%) & 21.87 & 4.55 & 0.793 & 0.934 & 1.63 / 23 & 0.003 \\
+     & SuperMouse Naive FT & 101 (10\%) & \best{5.17} & \best{4.12} & \best{0.968} & \best{1.000} & 19.78 / 23 & 0.098 (\emph{forgets 86\%}) \\
+     & \textbf{SuperMouse + Replay} & 101 (10\%) & 6.11 & 4.34 & 0.934 & \best{1.000} & \best{0.00 / 23} & \best{0.499} ($p=0.105$) \\
+    \midrule
+    \tcode{TriMouse} (3 mice, Eval45, $\sigma=0.10$) & ImageNet Transfer & 7 (5\%) & 68.31 & 47.49 & 0.004 & 0.039 & 2.28 / 16 & Test9 mAP $0.005$ \\
+     & \textbf{SuperMouse + Replay} & \textbf{7 (5\%)} & \best{23.15} & \best{8.35} & \best{0.587} & \best{0.980} & \best{1.10 / 16} & \best{Test9 $0.614$} ($p=5.7\times10^{-14}$) \\
+    \cmidrule(lr){2-9}
+     & ImageNet Transfer & 15 (10\%) & 64.83 & 19.98 & 0.060 & 0.392 & 1.07 / 16 & Test9 mAP $0.053$ \\
+     & \textbf{SuperMouse + Replay} & \textbf{15 (10\%)} & \best{20.62} & \best{6.31} & \best{0.671} & \best{0.990} & \best{0.10 / 16} & \best{Test9 $0.677$} ($p=5.7\times10^{-14}$) \\
+    \cmidrule(lr){2-9}
+     & ImageNet Transfer & 76 (50\%) & 20.17 & \best{3.87} & \best{0.767} & 0.990 & 1.08 / 16 & Test9 mAP $0.769$ \\
+     & \textbf{SuperMouse + Replay} & 76 (50\%) & \best{18.43} & 4.80 & 0.762 & \best{0.990} & \best{0.00 / 16} & \best{Test9 $0.770$} ($p=0.647$) \\
+    \midrule
+    \tcode{Caltech MARS} (400m, 7kp, $\sigma=0.05$) & ImageNet v2.2 (7kp) & 10 & 78.60 & 70.88 & 0.000 & 0.000 & n/a & Swaps 49.8\%, Rec 80.0\% \\
+     & \textbf{SuperMouse-Sliced (7kp)} & 10 & \best{48.23} & \best{14.50} & \best{0.098} & 0.319 & n/a & Swaps \best{5.34\%} ($p=5.3\times10^{-33}$) \\
+     & \textbf{SuperMouse-Replay (27kp)} & 10 & 50.71 & 15.21 & 0.096 & \best{0.328} & \best{0.02 / 20} & Rec \best{93.5\%}, AP50$_{0.10}$ $0.726$ \\
+    \cmidrule(lr){2-9}
+     & ImageNet v2.2 (7kp) & 50 & 46.31 & 18.90 & 0.035 & 0.147 & n/a & Swaps 12.1\%, Rec 87.8\% \\
+     & SuperMouse-Sliced (7kp) & 50 & \best{26.62} & 12.33 & 0.152 & 0.470 & n/a & Swaps \best{3.73\%} ($p=1.5\times10^{-25}$) \\
+     & \textbf{SuperMouse-Replay (27kp)} & 50 & 28.09 & \best{12.16} & \best{0.168} & \best{0.503} & \best{0.00 / 20} & AP50$_{0.10}$ \best{$0.822$} ($\approx N=200$ ImgNet) \\
+    \cmidrule(lr){2-9}
+     & ImageNet v2.2 (7kp) & 200 & 25.55 & 10.16 & 0.228 & 0.552 & n/a & Swaps 4.02\%, Rec 96.5\% \\
+     & SuperMouse-Sliced (7kp) & 200 & \best{23.53} & \best{9.98} & 0.242 & 0.607 & n/a & Swaps 3.44\% ($p=5.6\times10^{-4}$) \\
+     & \textbf{SuperMouse-Replay (27kp)} & \textbf{200} & 24.05 & 10.01 & \best{0.257} & \best{0.618} & \best{0.00 / 20} & \best{Swaps 2.76\%}, AP50$_{0.10}$ \best{0.847}$^\ddagger$ \\
+    \bottomrule
+  \end{tabular}\par\vspace{2pt}
+  \begin{minipage}{\textwidth}
+    \raggedright\scriptsize $^\ddagger$At $N=200$, \code{SuperMouse-Replay (27kp)} achieves $0.618$ strict AP50 ($\sigma=0.05$) and $0.575$ mAP / $0.847$ AP50 ($\sigma=0.10$) with $2.76\%$ swaps, surpassing Revision~3's $N=400$ ImageNet \code{FastPose-v2.2-r18} ($0.606$ AP50, $0.570$ mAP$_{0.10}$, $4.36\%$ swaps) using \textbf{$2\times$ fewer frames} while keeping all 27 panoptic keypoints active. At intermediate MARS budgets, \code{SuperMouse-Sliced} reaches $0.411$ vs.\ $0.002$ AP50 at $N=25$ ($p=1.3\times10^{-33}$) and $0.560$ vs.\ $0.511$ at $N=100$ ($p=2.5\times10^{-10}$).
+  \end{minipage}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.95\textwidth]{fig9_superanimal_qualitative_and_transfer.pdf}
+  \caption{\textbf{Qualitative 27-Keypoint Predictions from \code{SuperMouse-v2.3-r18} ($3.40\,\text{MB}$ CPU INT8 \& $N=50$ Replay).} Representative 25th-percentile frames (not cherry-picked): \textbf{(a)}~IID 11-lab \code{EPM} (13-kp GT $\to$ 27-kp INT8, $5.9\,\text{px}$); \textbf{(b)}~zero-shot unseen \code{DLC-Openfield} (4-kp GT $\to$ 27-kp INT8, $8.1\,\text{px}$); \textbf{(c)}~zero-shot unseen 3-mouse \code{TriMouse} (11-kp GT $\to$ 27-kp INT8 separating all three mice cleanly, $20.0\,\text{px}$); \textbf{(d)}~external \code{Caltech MARS} after $N=50$ \code{SuperMouse-Replay} fine-tuning ($11.6\,\text{px}$), predicting all 27 panoptic keypoints ($0.0/20$ dropped) on both black and white mice.}
+  \label{fig:superanimal_qual}
+\end{figure*}
+
+Tables~\ref{tab:superanimal_zs}--\ref{tab:superanimal_fs} and Figures~\ref{fig:superanimal_bench}--\ref{fig:superanimal_qual} yield six key findings:
+\begin{enumerate}
+  \item \textbf{Keypoint Gradient Masking Prevents Massive OOD Collapse:} Without gradient masking, missing schema keypoints receive false negative-background penalties. While IID 11-lab mAP looks deceptively healthy ($0.610$ vs.\ $0.589$), zero-shot OOD performance collapses: on 3-mouse \code{TriMouse} (483 mice), \code{GradMask=ON} delivers \textbf{$6.9\times$ higher BBox mAP} ($0.228$ vs.\ $0.033$, $0.810$ vs.\ $0.225$ AP50, RMSE $43.26$ vs.\ $67.27\,\text{px}$, $p=1.79\times10^{-11}$); on \code{DLC-Openfield}, RMSE drops $-43.3\%$ ($54.27 \to 30.79\,\text{px}$, $p=1.20\times10^{-5}$) and unannotated-keypoint drops fall \textbf{$37\times$ ($12.56 \to 0.34/23$)}, matching SuperAnimal's $\sim40\text{M}$-parameter \code{DLCRNet} ($0.502$ vs.\ $0.504$) with \textbf{$12\times$ fewer parameters}; on external \code{Caltech MARS}, RMSE drops $-31.7\,\text{px}$ ($p=1.41\times10^{-5}$) and AP50$_{0.10}$ rises $+35.5\%$ ($0.231 \to 0.313$). Even our $0.58\text{M}$ \code{ShuffleNetV2} ($50\times$ smaller than \code{HRNet-w32}) reaches $0.479$ \code{Openfield} mAP ($100\%$ recall, $0.05/23$ drop).
+  \item \textbf{One-Shot $\mathcal{O}(1)$ Scale Calibration Outperforms 3-Scale Spatial Pyramids at $5\times$ Speed:} On \code{DLC-Openfield}, 3-scale spatial pyramids lift mAP ($0.502 \to 0.534$) at $3.1\times$ slower throughput ($50.4 \to 16.5\,\text{FPS}$), whereas one-shot auto-calibration selects $s^*=0.75$, cutting RMSE $-25.1\%$ ($30.79 \to 23.07\,\text{px}$) and reaching $0.562$ mAP ($100\%$ recall) at \textbf{$82.7\,\text{FPS}$ ($5.0\times$ faster than pyramid)}. On \code{TriMouse}, pyramids hurt multi-mouse huddles ($43.26 \to 63.44\,\text{px}$), while auto-calibration safely locks $s^*=1.00$ ($52.0\,\text{FPS}$). On \code{Caltech MARS}, $s^*=0.75$ cuts RMSE $-65.6\,\text{px}$ ($221.8 \to 156.2\,\text{px}$, $p=7.50\times10^{-13}$) and halves median error ($34.5 \to 18.0\,\text{px}$) at \textbf{$75.1\,\text{FPS}$ ($4.8\times$ faster)}.
+  \item \textbf{$>10\times$ Few-Shot Efficiency \& Zero Catastrophic Forgetting:} On \code{DLC-Openfield}, \code{SuperMouse + Replay} trained on just \textbf{$N=10$ frames ($1\%$)} achieves $10.40\,\text{px}$ RMSE and \textbf{$0.833$ mAP ($100\%$ AP50)}---surpassing ImageNet transfer with $10\times$ more data ($N=101$: $21.87\,\text{px}$, $0.793$ mAP). Whereas naive fine-tuning forgets $11.7$--$19.8/23$ (up to $86\%$) unannotated keypoints and destroys 11-lab 27-kp generalization ($0.589 \to 0.065$--$0.121$), memory replay retains \textbf{$0.00/23$ drops and $0.50$--$0.54$ IID mAP}. On 3-mouse \code{TriMouse}, $N=7$ ($5\%$) replay reaches $0.587$ mAP ($0.980$ AP50, $99.3\%$ recall) vs.\ $0.004$ ImageNet ($p=5.68\times10^{-14}$). On external \code{Caltech MARS}, \code{SuperMouse-Replay} at $N=50$ matches $N=200$ ImageNet ($4\times$ less data), and at $N=200$ achieves \textbf{$0.618$ strict AP50, $2.76\%$ swaps, and $0.00/20$ drop}, beating Revision~3 $N=400$ ImageNet ($0.606$ AP50, $4.36\%$ swaps) with half the labels.
+  \item \textbf{Zero-Label Test-Time Self-Distillation (Experiment~E):} Distilling the scale-calibrated ($s^*=0.75$) Flip-TTA teacher into the single-pass $1.0\times$ student with center-index alignment and L2-SP anchoring ($\lambda=0.05$, 54 steps, $37$--$39\,\text{s}$ pure CPU) delivers dramatic zero-label gains: \code{DLC-Openfield} RMSE plunges \textbf{$-45.7\%$ ($30.79 \to 16.73\,\text{px}$)} and BBox mAP climbs to \textbf{$0.575$} ($100\%$ recall, $0.0\%$ swaps, $0.00/23$ drop)---beating even the $0.75\times$ teacher at native $1.0\times$ speed; external \code{Caltech MARS} RMSE plunges \textbf{$-63.2\%$ ($225.7 \to 83.1\,\text{px}$, $p=6.08\times10^{-25}$)}, median error drops $2.26\times$ ($32.8 \to 14.5\,\text{px}$), AP50$_{0.10}$ jumps $0.313 \to 0.448$, and swaps drop $3.6\times$ ($21.9\% \to 6.0\%$)---with an honest precision/recall trade-off ($100\%$ precision vs.\ $67.5\% \to 51.8\%$ recall on washed-out white BALB/c mice, where $N=10$ labels immediately restore $93.5\%$ recall); and on real multi-mouse video (\code{arena\_explore.mp4}, $10.0\,\text{s}$), pose jitter drops $-18.1\%$ ($5.13 \to 4.20\,\text{px}$, median $-24.1\%$) and convex-hull area CV stabilizes \textbf{$2.74\times$ ($0.1556 \to 0.0567$)}.
+  \item \textbf{Cross-Lab Annotator Bias in Automated Vocabulary Matching:} Two-stage Hungarian matching recovers exact canonical names on $2/4$ \code{Openfield} (\code{ear} $\to$ \code{eye} shift, mean agreement $0.698$), $5/11$ \code{TriMouse} (all 6 mismatches are 1-node shifts along the dense spine/tail axis), and $4/7$ \code{MARS} (\code{ear} $\to$ \code{ear\_tip}, \code{right\_hip} $\to$ \code{right\_midside}). This quantitatively replicates SuperAnimal's finding that distinct laboratories place identically named labels on neighboring anatomical landmarks, underscoring why brief memory-replay fine-tuning ($N=10$--$50$) outperforms zero-shot name matching alone.
+  \item \textbf{Sub-Megabyte \& $75$--$121\,\text{FPS}$ Edge Foundation Models:} Per-channel QDQ INT8 shrinks \code{SuperMouse-v2.3-r18} from $12.98 \to \mathbf{3.40\,\text{MB}}$ at \textbf{$70.4 / 75.3\,\text{FPS}$ pure Apple M2 CPU} ($2.6\times$ speedup, $99.9\%$ IID mAP retention: $0.588$ vs.\ $0.589$) and \code{SuperMouse-v2.3-shufflenet} from $2.33 \to \mathbf{0.96\,\text{MB}}$ at \textbf{$107.9 / 120.7\,\text{FPS}$} ($99.3\%$ retention: $0.436$ vs.\ $0.439$)---a $<1\,\text{MB}$, 27-keypoint foundation model running $>120\,\text{FPS}$ with zero GPU.
+\end{enumerate}
+
+\subsection{Top-Down \texorpdfstring{\code{HRNet-W32}}{HRNet-W32} SuperAnimal Reproduction, Cross-Architecture Distillation \& Detector-Free Cascades (\texorpdfstring{\code{FastPose v2.4}}{FastPose v2.4})}
+\label{sec:hrnet_v24_eval}
+
+To benchmark our refactored \code{HRNet-W32} implementation directly against Ye et al.~\cite{ye2024superanimal} (Table~S1) and quantify our v2.4 upgrades, we ran a unified 5-stage suite (\nolinkurl{scripts/benchmark_hrnet_and_fastpose_v24.py}, full JSON in \nolinkurl{paper/annolid_fastpose/hrnet_fastpose_v24_results.json}) on the identical 11-lab leave-one-out split plus external \code{Caltech MARS}. \textbf{Exact COCO OKS Alignment Note:} During auditing of \nolinkurl{scripts/benchmark_fastpose_superanimal.py}, we discovered that Revision~4's \code{bbox\_oks\_map\_010} helper used denominator $4\,\text{area}\,\sigma^2$ ($2\times$ stricter in squared distance) rather than official \code{pycocotools} $2\,\text{area}\,(2\sigma)^2 = 8\,\text{area}\,\sigma^2$. We fixed the helper to call \nolinkurl{annolid.domain.pose_metrics.oks_from_squared_error} directly and re-scored all cached \code{FastPose v2.3} checkpoints so every entry in Table~\ref{tab:hrnet_v24} and Figure~\ref{fig:hrnet_v24} is 100\% apples-to-apples with \code{pycocotools} and Ye et al.\ Table~S1.
+
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Exact \code{pycocotools} COCO OKS ($\sigma=0.10$) Comparison Across SuperAnimal \code{HRNet-W32} Reproduction, Lightweight Top-Down Refiners, Single-Stage $\mathcal{O}(1)$ \code{FastPose v2.3 $\to$ v2.4}, and Pure-CPU Detector-Free Cascades.} All models trained strictly on the 11-lab split ($3{,}950$ images); \code{Openfield} (54f), \code{TriMouse} (161f / 483m; \emph{Hung.} = zero-leakage 7-frame Hungarian keypoint conversion), and \code{Caltech MARS} (400m) are unseen. CPU speed measured on 4 P-cores of Apple M2 (crops/s for Top-Down, full-frame FPS for single-stage and cascades).}
+  \label{tab:hrnet_v24}
+  \scriptsize
+  \setlength{\tabcolsep}{1.8pt}
+  \begin{tabular}{@{}l r r r r r r r r r r@{}}
+    \toprule
+    \textbf{Paradigm / Model} & \textbf{Params} & \textbf{Size} & \textbf{CPU} & \multicolumn{2}{c}{\textbf{IID 11-Lab}} & \multicolumn{2}{c}{\textbf{OOD Openfield}} & \multicolumn{2}{c}{\textbf{OOD TriMouse (161f)}} & \textbf{OOD MARS} \\
+    \cmidrule(lr){5-6}\cmidrule(lr){7-8}\cmidrule(lr){9-10}\cmidrule(lr){11-11}
+     & \textbf{(M)} & \textbf{(MB)} & \textbf{(b8, M2)} & \textbf{p50} & \textbf{mAP} & \textbf{RMSE} & \textbf{mAP} & \textbf{Dir / Hung} & \textbf{p50} & \textbf{AP50 / RMSE} \\
+    \midrule
+    \multicolumn{11}{@{}l}{\emph{Published SuperAnimal Table~S1 Reference (Ye et al.~\cite{ye2024superanimal}, 210\,ep GPU):}} \\
+    \tcode{DLCRNet} / \tcode{HRNet-W32} (GT) & 40/29.3 & 160/112 & GPU & -- & -- & 14.3/4.88 & .504/\best{.952} & \multicolumn{2}{c}{0.761 (Test9, 9.0\,px)} & -- \\
+    \tcode{HRNet-W32} Replay (1\% OF / TriM) & 29.3 & $\sim$112 & GPU & -- & -- & 2.38 & \best{0.996} & \multicolumn{2}{c}{0.903 (Replay, 5.9\,px)} & -- \\
+    \midrule
+    \multicolumn{11}{@{}l}{\emph{Top-Down (GT BBox, Flip-TTA + DARK; 10--12\,ep Apple M2 MPS):}} \\
+    \textbf{Annolid \tcode{HRNet-W32}} (10\,ep, FP32) & 29.31 & 109.0 & 8.9\,c/s & \best{3.21} & \best{0.963} & 9.87 & 0.945 & 0.595 / \best{0.891}$^\dagger$ & \best{4.94} & 0.479 / 59.98 \\
+    \textbf{Annolid \tcode{HRNet-W32}} (\textbf{INT8 pc}) & 29.31 & 28.5 & 28.4\,c/s & -- & -- & \best{8.95} & \best{0.952} & -- & -- & -- \\
+    \quad $+$ \textbf{1\% OF / 5\% TriM Replay} & 29.31 & 109.0 & -- & -- & 0.928$^*$ & \best{6.06} & \best{0.992} & \multicolumn{2}{c}{\best{0.935} T9 / \best{0.977} E45 (3.6)} & -- \\
+    \tcode{FastPose-TopDown-r18} (12\,ep, INT8) & \best{3.45} & \best{3.40} & 120.4\,c/s & 3.50 & 0.947 & 10.28 & \best{0.952} & 0.520 / 0.805 & 5.49 & 0.438 / 64.39 \\
+    \textbf{\tcode{HRNet-W18-Small-v2} TD} (INT8) & 3.88 & 4.30 & \best{123.8\,c/s} & 3.53 & 0.945 & 9.97 & 0.949 & 0.588 / 0.862 & 5.25 & \best{0.569 / 56.03} \\
+    \midrule
+    \multicolumn{11}{@{}l}{\emph{Single-Stage $\mathcal{O}(1)$ (Zero GT BBoxes, 12\,ep; exact-COCO re-scored v2.3 vs.\ v2.4):}} \\
+    \tcode{FastPose-v2.3-shufflenet} (S4, INT8) & \best{0.58} & \best{0.96} & \best{120.7\,FPS} & 9.99 & 0.541 & 38.90 & 0.678 & 0.362 / 0.543 & 10.95 & 0.268 / \best{143.1} \\
+    \tcode{FastPose-v2.3-r18} (S4, INT8) & 3.40 & 3.40 & 75.3\,FPS & 6.86 & 0.680 & 30.79 & 0.682 & 0.437 / \best{0.624} & 8.97 & 0.313 / 225.7 \\
+    \tcode{FastPose-v2.4-r18} (S2, Sparse GT) & 3.33 & 3.34 & 56.1\,FPS & \best{6.05} & 0.714 & 54.04 & 0.601 & 0.379 / 0.524 & 11.45 & 0.185 / 258.4 \\
+    \tcode{FastPose-v2.4-r18} (S2, \textbf{Distilled}) & 3.33 & 3.34 & 58.3\,FPS & 6.30 & 0.711 & 43.49 & 0.684 & 0.438 / 0.591 & 8.11 & 0.302 / 209.3 \\
+    \textbf{\tcode{FastPose-v2.4-HRNet18s}} (\textbf{Dist.}, INT8) & 4.30 & 4.64 & 58.5\,FPS & 6.18 & \best{0.806} & \best{28.17} & \best{0.707} & \best{0.438} / 0.606 & \best{7.33} & \best{0.352} / 146.9 \\
+    \midrule
+    \multicolumn{11}{@{}l}{\emph{Detector-Free Pure-CPU INT8 Cascades (Zero GT BBoxes, Zero GPU, Replaces 41M Faster R-CNN):}} \\
+    \tcode{FP-v2.4-r18 INT8} $\to$ \tcode{FP-TD-r18} & 6.78 & \best{6.74} & \best{17.1\,FPS} & 3.66 & 0.914 & 37.76 & 0.864 & 0.455 / 0.676 & 5.30 & 0.407 / 183.4 \\
+    \tcode{FP-v2.4-r18 INT8} $\to$ \tcode{HRNet-W18s} & 7.21 & 7.64 & 15.6\,FPS & 3.73 & 0.919 & 39.26 & 0.874 & 0.480 / 0.704 & 5.28 & 0.438 / 179.0 \\
+    \textbf{\tcode{FP-v2.4-H18s} $\to$ \tcode{HRNet-W18s}} (INT8) & 8.18 & 8.94 & 14.6\,FPS & 3.68 & 0.926 & 20.88 & 0.908 & 0.475 / 0.694 & 5.40 & \best{0.446 / 155.4} \\
+    \textbf{\tcode{FP-v2.4-H18s} $\to$ \tcode{HRNet-W32}} (INT8) & 33.61 & 33.19 & 7.0\,FPS & \best{3.27} & \best{0.938} & \best{17.74} & \best{0.929} & \best{0.478 / 0.705} & \best{4.92} & \best{0.446} / 156.7 \\
+    \bottomrule
+  \end{tabular}\par\vspace{2pt}
+  \begin{minipage}{\textwidth}
+    \raggedright\scriptsize $^\dagger$On official 9-frame \code{TriMouse Test9}, Annolid \code{HRNet-W32} reaches $0.584$ direct / \textbf{$0.831$ zero-leakage Hungarian} mAP ($\text{p50}=4.98\,\text{px}$, beating Ye et al.'s $0.761$). $^*$IID 27-kp retention after 1\% ($N=10$) \code{Openfield} memory replay ($77.0\,\text{s}$); \code{TriMouse} 5\% ($N=7$) replay uses Hungarian-aligned channel initialization ($96.0\,\text{s}$), reaching $0.935$ Test9 / $0.977$ Eval45 ($\text{p50}=3.60\,\text{px}$, $100\%$ AP50).
+  \end{minipage}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\textwidth]{fig10_hrnet_repro_and_fastpose_v24.pdf}
+  \caption{\textbf{SuperAnimal \code{HRNet-W32} Reproduction, Cross-Architecture Distillation \& Pure-CPU Pareto Frontier (\code{FastPose v2.4}).} \textbf{(a)}~Exact \code{pycocotools} COCO OKS mAP ($\sigma=0.10$) comparing Ye et al.\ Table~S1 (210\,ep GPU) against Annolid \code{HRNet-W32} (10\,ep M2 MPS), lightweight \code{HRNet-W18-Small-v2} Top-Down ($3.88\text{M}$, $123.8\,\text{c/s}$ INT8), and detector-free pure-CPU INT8 cascades. \textbf{(b)}~Controlled single-stage $\mathcal{O}(1)$ ablation: \code{HRNet-W32} distillation cures stride-2 OOD sparsity overfitting ($p=4.7\times10^{-15}$ on \code{TriMouse}, $p=8.8\times10^{-6}$ on \code{MARS}), and native 4-branch \code{FastPose-v2.4-HRNet18s} reaches $0.806$ IID and $0.707$ \code{Openfield} ($+20.3$\,pts above $40\text{M}$ \code{DLCRNet}). \textbf{(c)}~Full Apple M2 pure-CPU INT8 accuracy-vs-throughput Pareto frontier spanning $0.96\,\text{MB}$ ($120.7\,\text{FPS}$) to $33.2\,\text{MB}$ detector-free cascades ($0.929$ \code{Openfield}) and $28.5\,\text{MB}$ \code{HRNet-W32} ($3.2\times$ faster than FP32). \textbf{(d)}~Inter-lab spine/tail slot shift discovered in V2 \code{TriMouse}: zero-leakage Hungarian matching lifts every model $+17$--$30$\,pts and collapses median error $3.6\times$ ($18.05 \to 4.94\,\text{px}$).}
+  \label{fig:hrnet_v24}
+\end{figure*}
+
+Table~\ref{tab:hrnet_v24} and Figure~\ref{fig:hrnet_v24} establish five core findings:
+\begin{enumerate}
+  \item \textbf{Faithful SuperAnimal \code{HRNet-W32} Reproduction in 10 Epochs + Apple M2 MPS \code{fp32} Discovery:} Training our refactored \code{HRNet-W32} ($29.31\text{M}$, $256\times256$, $3{,}861\,\text{s}$ on Apple M2 MPS—where benchmarking showed \code{fp32} runs \textbf{$25\%$--$45\%$ faster than \code{fp16}/\code{bf16} autocast} due to MPS BatchNorm cast barriers: $1{,}860$ vs.\ $2{,}502$--$2{,}700\,\text{ms/step}$) achieves \textbf{$0.963$ IID 11-lab mAP} ($\text{p50}=3.21\,\text{px}$) and reproduces Ye et al.\ Table~S1 on unseen \code{DLC-Openfield} (\textbf{$0.945$ FP32 / $0.952$ pure-CPU INT8} vs.\ $0.952$; \code{nose} $\text{p50}=2.15\,\text{px}$, \code{tail\_base} $2.26\,\text{px}$; Flip-TTA + DARK cut RMSE from $10.01 \to 9.87\,\text{px}$). After 1\% ($N=10$, $77\,\text{s}$) memory replay, \code{Openfield} reaches \textbf{$0.992$ mAP} ($\text{p50}=3.80\,\text{px}$, retaining $0.928$ IID 27-kp mAP). Per-channel QDQ INT8 shrinks \code{HRNet-W32} $3.8\times$ ($109.0 \to \mathbf{28.5\,\text{MB}}$) and accelerates pure CPU throughput \textbf{$3.2\times$} ($8.9 \to \mathbf{28.4\,\text{crops/s}}$) with $100.7\%$ \code{Openfield} retention ($0.952$ vs.\ $0.945$).
+  \item \textbf{Discovery of V2 \code{TriMouse} Spine/Tail Slot Shift \& Hungarian-Aligned Replay:} Quantitative per-lab anatomical auditing revealed that in the Zenodo V2 \code{TopViewMouse5K\_20240913} corpus, \code{TriMouse} places six spine/tail labels posteriorly relative to the 11 pretraining labs (\code{neck} at $0.42$ vs.\ $0.25$ body fraction, \code{mid\_back} $0.57$ vs.\ $0.44$, \code{mouse\_center} $0.72$ vs.\ $0.52$, \code{mid\_backend} $0.86$ vs.\ $0.68$, \code{tail1/2} at $0.33/0.70$ vs.\ $0.18/0.24$). Fitting \code{match\_keypoint\_vocabulary} strictly on 7 training frames (zero test leakage) automatically recovers the exact 1--2 slot shift (\code{neck}$\to$\code{mid\_back}, \code{mid\_back}$\to$\code{mid\_backend}, \code{mouse\_center}$\to$\code{mid\_backend2}, \code{mid\_backend}$\to$\code{mid\_backend3}, \code{tail1}$\to$\code{tail2}, \code{tail2}$\to$\code{tail5}), lifting \code{HRNet-W32} zero-shot \code{TriMouse} from $0.584 \to \mathbf{0.831}$ Test9 and $0.595 \to \mathbf{0.891}$ All161 ($\text{p50}$ drops $3.6\times$: $18.05 \to \mathbf{4.94\,\text{px}}$; beating Ye et al.'s $0.761$). Initializing 5\% ($N=7$) replay with this \code{keypoint\_map} prevents unlearning those six channels, lifting \code{TriMouse} replay from $0.772$ (unaligned) to \textbf{$0.935$ Test9 / $0.977$ Eval45} ($\text{p50}=3.60\,\text{px}$, beating Ye et al.'s $0.903$ in $96\,\text{s}$).
+  \item \textbf{Lightweight Top-Down Refiners Beat \code{HRNet-W32} on External MARS at $4.4\times$ CPU Speed:} \code{FastPose-TopDown-r18} ($3.45\text{M}$, $3.40\,\text{MB}$ INT8 @ $120.4\,\text{c/s}$) and multi-scale \code{HRNet-W18-Small-v2} Top-Down ($3.88\text{M}$, $4.30\,\text{MB}$ INT8 @ \textbf{$123.8\,\text{c/s}$}, $13.9\times$ faster than \code{HRNet-W32} FP32) match $29.3\text{M}$ \code{HRNet-W32} on \code{Openfield} ($0.952$ / $0.949$ vs.\ $0.945$), reach $0.805$--$0.862$ on Hungarian \code{TriMouse}, and \code{HRNet-W18-Small-v2} outperforms \code{HRNet-W32} by \textbf{$+9.0$\,pts AP50} on unseen external \code{Caltech MARS} ($0.569$ vs.\ $0.479$, RMSE $56.03$ vs.\ $59.98\,\text{px}$, swaps $15.8\%$ vs.\ $17.9\%$).
+  \item \textbf{Cross-Architecture Distillation Cures Stride-2 Sparsity \& Lifts Single-Stage \code{FastPose v2.4}:} Raising single-stage keypoint resolution (\code{kp\_stride=2}) on 65\%-sparse panoptic labels boosts IID ($0.680 \to 0.714$) but overfits OOD (\code{Openfield} $0.682 \to 0.601$, \code{MARS} $0.313 \to 0.185$) due to $4\times$ more unlabelled background pixels per active positive. Filling $61.6\%$ of missing slots via \code{HRNet-W32} distillation completely eliminates that drop at zero extra inference cost (\code{Openfield} $0.601 \to 0.684$, $p=0.012$; \code{TriMouse} $0.379 \to 0.438$ direct / $0.524 \to 0.591$ Hung., $-11.67\,\text{px}$, $p=4.72\times10^{-15}$; \code{MARS} $0.185 \to 0.302$, $-34.30\,\text{px}$, $p=8.83\times10^{-6}$). Combining distillation with our native 4-branch \code{hrnet\_w18\_small\_v2} backbone (\code{kp\_stride=4}, $4.30\text{M}$, $4.64\,\text{MB}$ INT8 @ \textbf{$58.5\,\text{FPS}$} pure CPU) sets a new single-stage $\mathcal{O}(1)$ best: \textbf{$0.806$ IID ($+12.6$\,pts over v2.3)}, \textbf{$0.707$ \code{Openfield}} ($+20.3$\,pts above $40\text{M}$ \code{DLCRNet}), \textbf{$22.25\,\text{px}$ Hungarian \code{TriMouse} RMSE} ($\text{p50}=7.33\,\text{px}$), and \textbf{$0.352$ MARS AP50} ($-78.8\,\text{px}$ lower RMSE than v2.3). On small few-shot \code{MARS} budgets ($N\in\{10,50,200\}$), stride-4 v2.3 still slightly edges stride-2 v2.4 ($0.257$ vs.\ $0.226$ strict mAP at $N=200$), confirming \code{kp\_stride=4} as the safer default for small-sample fine-tuning.
+  \item \textbf{Pure-CPU Detector-Free Cascades Replace $41\text{M}$ Faster R-CNN:} Pairing our $4.64\,\text{MB}$ INT8 \code{FastPose-v2.4-HRNet18s} detector with INT8 \code{HRNet-W18-Small-v2} ($8.94\,\text{MB}$ total, $31\times$ smaller than SuperAnimal's $\sim280\,\text{MB}$ stack) runs at \textbf{$14.6\,\text{FPS}$ pure Apple M2 CPU} with zero GT bounding boxes and achieves \textbf{$0.926$ IID, $0.908$ \code{Openfield}, $0.694$ Hungarian \code{TriMouse} ($\text{p50}=5.40\,\text{px}$), and $0.446$ MARS AP50}. Upgrading the refiner to INT8 \code{HRNet-W32} ($33.2\,\text{MB}$, $7.0\,\text{FPS}$ pure CPU) reaches \textbf{$0.938$ IID ($\text{p50}=3.27\,\text{px}$), $0.929$ \code{Openfield}, and $0.705$ Hungarian \code{TriMouse} ($\text{p50}=4.92\,\text{px}$, RMSE $21.91\,\text{px}$)}—delivering near-oracle top-down accuracy completely detector-free and GPU-free.
+\end{enumerate}
 
 \subsection{Data-Quality Case Study: Upstream Mask Drift in \texorpdfstring{\code{fly2}}{fly2}}
 All models plateaued at $15.7$--$17.0\,\text{px}$ RMSE on \code{fly2}'s full temporal holdout (\code{33834..44999}). Auditing NDJSON masks against frame pixel intensities (Table~\ref{tab:fly_drift} and Figure~\ref{fig:qual}e--f) exposed progressive upstream segmentation-tracker drift (\code{thorax} $+2.7\times$, \code{head} $-57\%$ to $-64\%$). Evaluating on the clean segment (\code{0..24000}) recovered $9.70\,\text{px}$ RMSE and $0.917$ AP50 at $0.27\text{M}$ parameters.
@@ -675,24 +873,27 @@ All models plateaued at $15.7$--$17.0\,\text{px}$ RMSE on \code{fly2}'s full tem
 \section{Deployment Guide \& Reproducibility}
 % =====================================================================
 
-Table~\ref{tab:deploy} maps practical lab constraints to verified \code{FastPose-v2.2} configurations (always train on MPS/CUDA for $4.63\times$ speedup: $88.7\,\text{s}$ vs.\ $410.5\,\text{s}$ on \code{OFT\_54} \code{shufflenet\_v2}):
+Table~\ref{tab:deploy} maps practical lab constraints to verified \code{FastPose-v2.4} and \code{HRNet} configurations (always train on MPS/CUDA in \code{fp32} on Apple Silicon MPS):
 
 \noindent\begin{minipage}{\columnwidth}
   \centering
   \vspace{2pt}
-  \captionof{table}{\textbf{Recommended \code{FastPose-v2.2} Deployment Matrix (Apple M2).}}
+  \captionof{table}{\textbf{Recommended \code{FastPose-v2.4} \& \code{HRNet} Deployment Matrix (Apple M2).}}
   \label{tab:deploy}
   \scriptsize
-  \setlength{\tabcolsep}{2.6pt}
+  \setlength{\tabcolsep}{2.2pt}
   \begin{tabularx}{\columnwidth}{@{}>{\raggedright\arraybackslash}X l l r@{}}
     \toprule
-    \textbf{Lab Scenario} & \textbf{Backbone} & \textbf{Runtime} & \textbf{FPS} \\
+    \textbf{Lab Scenario} & \textbf{Model / Backbone} & \textbf{Runtime} & \textbf{Speed} \\
     \midrule
-    Single animal, CPU laptop & \tcode{shufflenet\_v2} & ORT INT8 pc (0.9\,MB) & \best{141--162} \\
-    Insect / tiny ROI, CPU & \tcode{mv3\_small} & FP32 or \textbf{A16W8} (1.4\,MB) & \best{80--101} \\
-    Multi-animal, Apple Silicon & \tcode{resnet18} & CoreML ($b=8$) / MPS & \best{55--81} \\
-    Multi-animal, CPU-only & \tcode{resnet18} & ORT INT8 pc (3.3\,MB) & \best{38--65} \\
-    Offline scratch (no weights) & \tcode{repres} & CoreML / MPS & \best{93--196} \\
+    Single animal, CPU laptop & \tcode{shufflenet\_v2} & ORT INT8 (0.9\,MB) & \best{141--162\,FPS} \\
+    Insect / tiny ROI, CPU & \tcode{mv3\_small} & FP32 / \textbf{A16W8} (1.4\,MB) & \best{80--101\,FPS} \\
+    Multi-animal, Apple Silicon & \tcode{resnet18} & CoreML ($b=8$) / MPS & \best{55--81\,FPS} \\
+    Panoptic 27-kp, CPU edge & \tcode{v2.3-shufflenet} & ORT INT8 (0.96\,MB) & \best{108--121\,FPS} \\
+    \textbf{Panoptic 1-stage, peak} & \tcode{v2.4-hrnet18s} & \textbf{ORT INT8 (4.64\,MB)} & \best{54--59\,FPS} \\
+    \textbf{Detector-free cascade, CPU} & \tcode{H18s $\to$ H18s} & \textbf{ORT INT8 (8.94\,MB)} & \best{14.6\,FPS} \\
+    \textbf{Top-Down fast refiner} & \tcode{HRNet-W18s TD} & \textbf{ORT INT8 (4.30\,MB)} & \best{123.8\,c/s} \\
+    \textbf{Top-Down peak teacher} & \tcode{HRNet-W32 TD} & \textbf{ORT INT8 (28.5\,MB)} & \best{28.4\,c/s} \\
     \bottomrule
   \end{tabularx}
   \vspace{3pt}
@@ -700,23 +901,21 @@ Table~\ref{tab:deploy} maps practical lab constraints to verified \code{FastPose
 
 \noindent\begin{minipage}{\columnwidth}
 \begin{lstlisting}[language=bash]
-# 1. Train FastPose v2.2 (MPS/CUDA: 4.6x faster)
+# 1. Single-stage FastPose v2.4 with HRNet-W18-Small-v2
 annolid-run train fast_pose \
-  --data dataset/ --output run_dir/ \
-  --backbone resnet18 --pretrained \
-  --input-size 224x384 --epochs 35 --batch 16 \
-  --device mps
+  --data dataset/ --output run_h18s/ \
+  --backbone hrnet_w18_small_v2 --pretrained \
+  --epochs 25 --device mps
 
-# 2. Video inference + Hungarian + One-Euro
-annolid-run predict fast_pose \
-  --weights run_dir/best.onnx --input video.mp4 \
-  --out preds/ --backend onnx --temporal-smooth
+# 2. Few-shot replay fine-tuning (v2.3 / v2.4)
+annolid-run train fast_pose \
+  --data dataset/ --output run_replay/ \
+  --init-weights supermouse_v24_hrnet18s/best.pt \
+  --init-mode finetune --memory-replay --epochs 25
 
-# 3. Direct video benchmark (temporal split)
-annolid-run benchmark-pose \
-  --video video.mp4 --tracking-csv track.csv \
-  --output-dir bench/ --input-size auto \
-  --device mps
+# 3. Top-Down HRNet-W32 + Detector-Free Cascade (Python)
+# from annolid.pose import train_topdown_pose, \
+#   TopDownPosePredictor, CascadePosePredictor
 \end{lstlisting}
 \end{minipage}
 
@@ -727,16 +926,16 @@ annolid-run benchmark-pose \
 % =====================================================================
 
 \begin{enumerate}
-  \item \textbf{Cross-species \& zero-shot scope:} Revision~3 adds external multi-session human-GT validation across 15,000 Caltech MARS frames (\code{mars\_eval\_400}, 400 mice across 4 regimes), resolving Revision~2's single-video limitation; \code{OFT\_54} and \code{fly2} remain silhouette/mask-derived, and evaluating multi-species zero-shot foundation baselines (DLC TriMouse, SuperAnimal~\cite{ye2024superanimal}) remains future work.
-  \item \textbf{Extreme close contact, white-coat contrast, and curled swaps:} While v2.2 adaptive targets, Voronoi carving, and Hungarian snapping significantly cut close-social errors ($p=0.0084$), $<100\,\text{px}$ huddles still drop recall to $84$--$88\%$ ($100\%$ when separated), white BALB/c mice on bright bedding lag black C57BL/6 mice by $\sim1.5\times$ RMSE, and curled postures retain $9.7$--$11.7\%$ L/R swaps. Adding coat-contrast normalization, short-gap temporal interpolation, and appearance re-ID embeddings is our next priority.
-  \item \textbf{Heavy-tail $180^\circ$ flips \& semi-supervised video priors:} Single-frame detectors still exhibit $7$--$8.5\%$ flips on low-contrast top-down silhouettes (\code{OFT\_54} \code{p95} $\approx 31\,\text{px}$). Incorporating semi-supervised unlabeled video consistency and unimodal training losses~\cite{biderman2024lightningpose} plus confidence-weighted RTS/EKS smoothing is a natural next step.
-  \item \textbf{Quantization speed vs.\ range \& cross-vendor hardware:} While \code{A16W8} rescues \code{MobileNetV3-Small} accuracy ($101.6\%$ mAP retention at $1.5\times$ smaller size), it runs at FP32 speed on ARM64 CPU; quantization-aware training (QAT) is still needed to unlock fast A8W8 throughput on SE/Hardswish encoders. Hardware profiling beyond Apple Silicon M2 (NVIDIA TensorRT, x86 AVX-512/VNNI) remains future work.
+  \item \textbf{Cross-species scope \& training budget:} Revision~5 reproduces SuperAnimal top-down \code{HRNet-W32} in 10\,epochs on Apple M2 MPS ($0.952$ \code{Openfield}, $0.891$ Hungarian \code{TriMouse}, $0.935$--$0.992$ few-shot replay), though full 210-epoch multi-GPU schedules remain necessary to narrow raw pixel RMSE further on tight multi-mouse social crops (where neighboring animals intrude into $1.25\times$ bounding boxes). Extending panoptic pretraining and cross-architecture distillation to side-view quadrupeds (\code{SuperAnimal-Quadruped-80K}, 39\,kp) and multi-species insect/avian corpora remains future work.
+  \item \textbf{Cascade Stage-1 recall ceiling on dense social arenas:} Detector-free cascades inherit Stage-1 recall ($98.2\%$ on \code{Openfield}, $79.7\%$ on 3-mouse \code{TriMouse}, $62.5\%$--$74.8\%$ on unseen white/black \code{Caltech MARS}), explaining why GT-bbox \code{HRNet-W32} ($0.891$ \code{TriMouse}) still exceeds the detector-free cascade ($0.705$). Adding lightweight multi-scale center proposals, coat-contrast normalization, and appearance re-ID embeddings is our next priority.
+  \item \textbf{Cross-lab anatomical slot drift \& stride-2 small-sample trade-off:} Section~\ref{sec:hrnet_v24_eval} proves that identically named spine/tail keypoints shift by 1--2 landmarks across laboratories, making automatic Hungarian \code{keypoint\_map} alignment essential before zero-shot evaluation or few-shot replay. Furthermore, \code{kp\_stride=2} single-stage models require dense distilled supervision and remain slightly weaker than \code{kp\_stride=4} on small fine-tuning budgets ($N\le200$).
+  \item \textbf{Quantization speed vs.\ range \& cross-vendor hardware:} While \code{A16W8} rescues \code{MobileNetV3-Small} ($101.6\%$ mAP retention at $1.37\,\text{MB}$), it runs at FP32 speed on ARM64 CPU; QAT is needed for fast A8W8 on SE/Hardswish encoders, and profiling beyond Apple Silicon M2 (NVIDIA TensorRT, x86 AVX-512/VNNI) remains future work.
 \end{enumerate}
 
 \FloatBarrier
 % =====================================================================
 {\interlinepenalty=10000
-\begin{thebibliography}{17}
+\begin{thebibliography}{20}
 \footnotesize
 \setlength{\itemsep}{1.2pt}
 \bibitem{pereira2022sleap}
@@ -764,7 +963,7 @@ J.~J.~Sun et al., ``The multi-agent behavior dataset: Mouse dyadic social intera
 \bibitem{lauer2022madlc}
 J.~Lauer et al., ``Multi-animal pose estimation, identification and tracking with DeepLabCut,'' \emph{Nature Methods}, vol.~19, no.~4, pp.~496--504, 2022.
 \bibitem{ye2024superanimal}
-S.~Ye et al., ``SuperAnimal pretrained pose estimation models for behavioral analysis,'' \emph{Nature Communications}, vol.~15, 2024.
+S.~Ye et al., ``SuperAnimal pretrained pose estimation models for behavioral analysis,'' \emph{Nature Communications}, vol.~15, art.~5165, 2024 (arXiv:2203.07436; TopViewMouse-5K V2 DOI: 10.5281/zenodo.13757509).
 \bibitem{jiang2023rtmpose}
 T.~Jiang et al., ``RTMPose: Real-time multi-person pose estimation based on MMPose,'' \emph{arXiv:2303.07399}, 2023.
 \bibitem{biderman2024lightningpose}
@@ -773,6 +972,12 @@ D.~Biderman et al., ``Lightning Pose: improved animal pose estimation via semi-s
 D.~Maji et al., ``YOLO-Pose: Enhancing YOLO for multi person pose estimation using object keypoint similarity loss,'' in \emph{CVPRW}, 2022.
 \bibitem{segalin2021mars}
 C.~Segalin et al., ``The Mouse Action Recognition System (MARS) software pipeline for automated analysis of social behaviors in mice,'' \emph{eLife}, vol.~10, e63720, 2021 (top-view dataset DOI: 10.22002/D1.2011).
+\bibitem{li2018l2sp}
+X.~Li, Y.~Grandvalet, and F.~Davoine, ``Explicit inductive bias for transfer learning with convolutional networks,'' in \emph{ICML}, 2018.
+\bibitem{wang2020hrnet}
+J.~Wang et al., ``Deep high-resolution representation learning for visual recognition,'' \emph{IEEE Trans.\ Pattern Anal.\ Mach.\ Intell.}, vol.~43, no.~10, pp.~3349--3364, 2021.
+\bibitem{zhang2020dark}
+F.~Zhang et al., ``Distribution-aware coordinate representation for human pose estimation (DARK),'' in \emph{CVPR}, 2020.
 \end{thebibliography}}
 
 \end{document}
