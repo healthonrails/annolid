@@ -19,6 +19,7 @@ This page summarizes the main workflows supported by Annolid today. Start with t
 | Score behavior events or time budgets | [Behavior Analysis Workflow](#4-behavior-analysis-workflow) |
 | Generate kinematics, IRR, cohort stats, or HTML5/SVG reports | [Reporting, Statistics & Analysis Studio](reporting_and_statistics.md) |
 | Verify multi-animal CUTIE passes & isolate ID swaps | [Bidirectional Cutie Verification](bidirectional_cutie.md) and [Step-by-Step Tutorial](tutorials/bidirectional_cutie_tutorial.md) |
+| Auto-correct multi-animal pose IDs from Cutie masks & audit chimeras with minimal effort | [Cutie Mask-Guided Pose ID Audit](cutie_pose_id_audit.md) and [Step-by-Step Tutorial](tutorials/cutie_pose_id_audit_tutorial.md) |
 | Repair identity switches after tracking | [Identity Repair Workflow](#identity-repair-workflow) |
 | Use Annolid Bot or external tools | [Annolid Bot Workflow](#2-annolid-bot-workflow) |
 | Run local CPU OCR on videos, multi-page PDFs, or images (Cutie-style `Pred` + LayoutNet tables) | [Local OCR (`OCRia-nano-1`)](ocr_ocria_nano.md) and [OCR Tutorial](tutorials/ocr_video_pdf_tutorial.md) |

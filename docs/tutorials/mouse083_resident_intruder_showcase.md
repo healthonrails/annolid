@@ -100,6 +100,9 @@ annolid-run track-qc mouse083_task1_annotator1_tracked.csv \
 
 Double-clicking any row in **Analysis → Analysis & Reporting Studio → Track QC & Gaps** jumps the main canvas straight to frame `3361` so you can repair the single occluded frame and re-propagate cleanly with Cutie or SAM3.
 
+!!! tip "Anchoring FastPose 7-Keypoint Predictions to `mouse083` Cutie Masks"
+    Want to run neural pose inference (**FastPose v2.2 ONNX** at `54.5 FPS` pure-CPU INT8 / `23.1 FPS` FP32) directly on `mouse083_task1_annotator1.mp4`, anchor all `4,881` frames to the Cutie tracked `resident`/`intruder` COCO RLE masks (**`98.6%` global MOT IDF1** vs. `47.6%` motion-only, `65.1×` audit compression), rescue close-contact chimeras, and clean spikes with `filter-pose`? Follow the companion [Real CalMS21 FastPose + Cutie Pose Cleaning Walkthrough](calms21_fastpose_cutie_pose_cleaning.md).
+
 ## 4. Ethogram Timeline, Social Proximity & Arena Kinematics
 
 ![Ethogram timeline raster, inter-animal centroid proximity curve, thigmotaxis arena trajectories, and behavior time budget for mouse083_task1_annotator1](../imgs/showcase/mouse083_ethogram_kinematics.png)

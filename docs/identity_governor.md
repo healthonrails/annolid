@@ -11,6 +11,10 @@ For multi-animal recordings where you want automated forward-vs-reverse swap
 detection, side-by-side mask triage, and an auditable verified-frame percentage,
 see [Bidirectional Cutie Verification](bidirectional_cutie.md) and its
 [step-by-step tutorial](tutorials/bidirectional_cutie_tutorial.md).
+To use Cutie tracked instance masks directly to auto-correct multi-animal pose
+identities with minimal human audit effort, see
+[Cutie Mask-Guided Pose ID Audit](cutie_pose_id_audit.md) and its
+[step-by-step tutorial](tutorials/cutie_pose_id_audit_tutorial.md).
 
 Use this Identity Governor page for advanced post-processing after tracking:
 policy rules, report-driven temporal repair, and batch audits. These tools are

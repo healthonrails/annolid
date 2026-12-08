@@ -1,6 +1,6 @@
 # DeepLabCut, SLEAP & External Pose Interoperability
 
-Annolid provides bidirectional import and export for pose and keypoint tracking ecosystems used in behavioral neuroscience. For the complete end-to-end pose estimation workflow (k-means frame sampling, evaluation metrics, active-learning outliers, filtering/interpolation, pose kinematics, and labeled skeleton video export), see [Pose Estimation Workflow](pose_estimation_workflow.md).
+Annolid provides bidirectional import and export for pose and keypoint tracking ecosystems used in behavioral neuroscience. For the complete end-to-end pose estimation workflow (k-means frame sampling, evaluation metrics, active-learning outliers, filtering/interpolation, pose kinematics, and labeled skeleton video export), see [Pose Estimation Workflow](pose_estimation_workflow.md). To anchor multi-animal DeepLabCut, SLEAP, or COCO pose predictions to Cutie tracked instance masks and minimize ID-swap proofreading, see [Cutie Mask-Guided Pose ID Audit](cutie_pose_id_audit.md) and its [Step-by-Step Tutorial](tutorials/cutie_pose_id_audit_tutorial.md).
 
 | Ecosystem / Format | Import to Annolid | Export from Annolid | Notes |
 | --- | --- | --- | --- |

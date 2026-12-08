@@ -4,7 +4,7 @@ Annolid provides an end-to-end pose estimation workflow spanning visual-diversit
 
 For bidirectional format conversion with DeepLabCut, Lightning Pose, SLEAP (`.slp`, `.pkg.slp`, `.analysis.h5`), SimBA, `movement`, and COCO Keypoints, see [DeepLabCut, SLEAP & Pose Interoperability](pose_interoperability.md). For unsupervised behavioral syllable discovery from tracked keypoints (PCA, kappa scan, Student-*t* SLDS, trajectories, dendrograms, transitions, and cohort statistics), see [Keypoint-MoSeq Studio](keypoint_moseq.md) and the [Keypoint-MoSeq Studio Tutorial (GUI & CLI)](tutorials/keypoint_moseq_studio_tutorial.md).
 
-For the Annolid FastPose v2.1 architecture, controlled ablations, and Apple Silicon hardware benchmarks, see [`paper/annolid_fastpose/annolid_fastpose.md`](https://github.com/healthonrails/annolid/blob/main/paper/annolid_fastpose/annolid_fastpose.md). For a guided walkthrough with screenshots on a generated dataset, see the [FastPose Studio Tutorial (Train, Infer, Process & Reports)](tutorials/fastpose_studio_tutorial.md). In the GUI, open **AI & Models → FastPose Studio (Train, Infer & Reports)…** (or click **FastPose Studio…** inside the Pose Estimation Workbench) for end-to-end training with live curves, ONNX/INT8 export, video inference & temporal tracking, head-to-head benchmarking, and HTML/Markdown/CSV results reports.
+For the Annolid FastPose v2.4 architecture, controlled ablations, Apple Silicon hardware benchmarks, and Cutie mask-guided multi-animal pose ID correction evaluation, see [`paper/annolid_fastpose/annolid_fastpose.md`](https://github.com/healthonrails/annolid/blob/main/paper/annolid_fastpose/annolid_fastpose.md). For a guided walkthrough with screenshots on a generated dataset, see the [FastPose Studio Tutorial (Train, Infer, Process & Reports)](tutorials/fastpose_studio_tutorial.md). In the GUI, open **AI & Models → FastPose Studio (Train, Infer & Reports)…** (or click **FastPose Studio…** inside the Pose Estimation Workbench) for end-to-end training with live curves, ONNX/INT8 export, video inference & temporal tracking, head-to-head benchmarking, and HTML/Markdown/CSV results reports.
 
 ---
 
@@ -126,6 +126,14 @@ annolid-run swap-pose ./pred_labelme \
 ```
 
 Automatic repair via `annolid-run repair-tracks` (temporal continuity or Identity Governor) also keeps child pose keypoints synchronized when parent animal identities are corrected, and `annolid-run track-qc` (and **Analysis & Reporting Studio → Track QC & Gaps**) checks stretched bones, collapsed bones, and per-keypoint velocity spikes.
+
+### Mask-Free Appearance Re-ID (`--appearance-reid`) & FastPose INT8 QAT (`quantize-pose`)
+
+For multi-animal videos with visually distinct coats or markings where no Cutie masks are available, pass `--temporal-smooth --appearance-reid` (and optionally `--max-animals N`) to `annolid-run predict fast_pose` to attach Voronoi pose-corridor appearance descriptors (`<0.9 ms/frame` CPU) with automatic Fisher between-vs-within SNR gating (lifting 4,881-frame CalMS21 `mouse083` IDF1 from `47.55% → 97.44%` with zero masks while safely falling back to pure kinematics on visually identical C57BL/6 mice and 5-zebrafish tanks). To compress and accelerate trained FastPose models for pure-CPU deployment—including Analytical Cross-Layer Equalization + STE QAT `A8W8` rescue for `MobileNetV3-Small` (`0.79 MB`, `90.5 FPS` CPU)—use `annolid-run quantize-pose <best.pt|best.onnx>`.
+
+### Cutie Mask-Guided Pose ID Auto-Correction & Minimal-Effort Audit (`correct-pose-ids`)
+
+When Cutie tracked whole-animal masks are available alongside multi-animal pose predictions (co-located in the same LabelMe/`AnnotationStore` folder or in a separate pose source such as FastPose, SLEAP, DeepLabCut, COCO, or `*_tracking.csv` with COCO RLE masks), use `annolid-run correct-pose-ids` or **Pose Estimation Workbench → 7. Cutie Mask -> Pose ID** to lock semantic identities, safely rescue chimera keypoints, and audit only ambiguous spans—**before** running `annolid-run filter-pose`. See [Cutie Mask-Guided Pose ID Audit](cutie_pose_id_audit.md), the [Real CalMS21 FastPose + Cutie Cleaning Walkthrough (`mouse083`)](tutorials/calms21_fastpose_cutie_pose_cleaning.md), and the [Offline Step-by-Step Tutorial](tutorials/cutie_pose_id_audit_tutorial.md).
 
 ---
 

@@ -114,6 +114,28 @@ report = run_identity_governor(
 print("Proposed frame repairs:", report.get("total_repairs"))
 ```
 
+---
+
+## Part 3: Cutie Mask-Guided Pose ID Auto-Correction & Minimal-Effort Audit
+
+Multi-animal pose estimators (FastPose, SLEAP, DeepLabCut, YOLO-Pose) frequently swap skeleton IDs or produce **chimera skeletons** (keypoints straddling two animals) during close contact, whereas **Cutie VOS** retains stable long-term instance masks. Annolid's **Cutie Mask-Guided Pose ID Audit** anchors pose IDs directly to Cutie masks (polygons, LabelMe raster masks, or `*_tracking.csv` COCO RLE masks) and compresses only risky frames (overlaps, chimeras, flickers, or Cutie mask glitches) into ranked **Audit Spans**:
+
+### Run in the GUI or CLI
+- **GUI:** Open **`Analysis → Cutie Mask → Pose ID Audit…`**, **`Video Tools → Cutie Mask → Pose ID Audit…`**, or **Pose Estimation Workbench (`Ctrl+Shift+P`) → `7. Cutie Mask -> Pose ID`**. Inspect side-by-side **Before vs. After** overlays and triage spans with single-key shortcuts (`A` Approve, `S` Swap / Swap forward, `R` Revert, `O` Override, `C` Rescue Chimera, `K` Defer).
+- **CLI (`annolid-run correct-pose-ids`):**
+
+```bash
+# 1. Dry-run audit (never mutates files without --apply)
+annolid-run correct-pose-ids ./trial_video \
+  --report-out ./trial_video/cutie_pose_id_audit_report.json \
+  --review-csv ./trial_video/cutie_pose_id_review_spans.csv
+
+# 2. Apply auto-corrections + saved human audit decisions (or export external DLC/SLEAP)
+annolid-run correct-pose-ids ./trial_video \
+  --decisions ./trial_video/cutie_pose_id_audit_state.json \
+  --apply
+```
+
 ```{tip}
-Want to embed audio vocalizations (`.wav`) alongside video frames in EmbeddingGemma 2, or configure advanced backtracking spans in Identity Governor? See the [Behavior Embedding Search](https://annolid.com/portal/behavior_embedding_search/) and [Identity Governor](https://annolid.com/portal/identity_governor/) guides on the Docs Portal.
+Want to embed audio vocalizations (`.wav`) alongside video frames in EmbeddingGemma 2, configure advanced backtracking spans in Identity Governor, follow the 60-frame offline sandbox, or explore the full **4,881-frame real CalMS21 (`mouse083`) FastPose + Cutie RLE + `filter-pose` walkthrough** (`99.86%` GT ID accuracy, `65.1×` audit compression, `−88.7%` RMSE)? See the [Behavior Embedding Search](https://annolid.com/portal/behavior_embedding_search/), [Identity Governor](https://annolid.com/portal/identity_governor/), [Cutie Mask-Guided Pose ID Audit](https://annolid.com/portal/cutie_pose_id_audit/), [Real CalMS21 FastPose + Cutie Cleaning Tutorial](https://annolid.com/portal/tutorials/calms21_fastpose_cutie_pose_cleaning/), and [Step-by-Step Pose ID Audit Tutorial](https://annolid.com/portal/tutorials/cutie_pose_id_audit_tutorial/) guides on the Docs Portal.
 ```

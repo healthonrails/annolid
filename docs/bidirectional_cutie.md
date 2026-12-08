@@ -43,6 +43,7 @@ For every frame across the union of forward and reverse passes, `compare_bidirec
 | Scenario | Recommended Tool |
 | --- | --- |
 | Visually identical multi-animal recordings (2–6 mice/rats) where you want **proven verification %** and targeted swap triage | **Bidirectional Cutie** (`run_bidirectional_vos_segment` + `Analysis -> Bidirectional VOS Verification…`) |
+| Auto-correcting multi-animal **pose skeleton IDs** (LabelMe, FastPose, SLEAP, DeepLabCut, COCO) using Cutie tracked masks & rescuing chimera keypoints | [Cutie Mask-Guided Pose ID Audit](cutie_pose_id_audit.md) and [Step-by-Step Tutorial](tutorials/cutie_pose_id_audit_tutorial.md) |
 | Single obvious ID flip during interactive labeling | [Manual seed-frame reseeding](tutorials/segment-based-batch-tracking.md#10-repair-id-switches-with-manual-seed-frames) |
 | Post-tracking rule-based identity repair using zones, size, or distance priors without rerunning VOS | [Identity Governor](identity_governor.md) (`Video Tools -> Identity Governor…`) |
 | Filling empty frames or repairing localized mask defects via an agent loop | [Tracking Correction with SAM3 Bot](tutorials/tracking_correction_with_sam3_bot.md) |
