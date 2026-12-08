@@ -586,13 +586,27 @@ def build_lr_scheduler(
         try:
             from torch.optim.lr_scheduler import MultiStepLR  # type: ignore
 
+            total_ep = max(1, int(epochs))
+            if total_ep == 210:
+                milestones = [170, 200]
+            else:
+                m1 = max(1, min(total_ep - 1, int(round(total_ep * (170.0 / 210.0)))))
+                m2 = max(
+                    m1 + 1 if total_ep > 2 else m1,
+                    min(total_ep - 1, int(round(total_ep * (200.0 / 210.0)))),
+                )
+                milestones = sorted(set(m for m in (m1, m2) if 1 <= m < total_ep)) or [
+                    max(1, total_ep)
+                ]
             scheduler = MultiStepLR(
                 opt,
-                milestones=[170, 200],
+                milestones=milestones,
                 gamma=0.1,
             )
-            scheduler_name = "multistep_170_200_gamma0.1"
-            lr_decay_start_epoch = 170
+            scheduler_name = (
+                f"multistep_{'_'.join(str(m) for m in milestones)}_gamma0.1"
+            )
+            lr_decay_start_epoch = int(milestones[0])
         except (ImportError, RuntimeError, TypeError, ValueError):
             logger.debug(
                 "Failed to initialize MultiStepLR scheduler; continuing without LR decay",

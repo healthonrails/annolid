@@ -190,9 +190,15 @@ class _HRNetFusionModule(nn.Module):
                 if src_scale > tgt_scale:
                     # Upsample with learned ConvTranspose2d
                     src = self.upsamplers[i][j](src)
-                    # Trim if needed (ConvTranspose2d may produce slightly different size)
+                    # Center-preserving resize when odd spatial dimensions differ
+                    # (avoids asymmetric bottom-right coordinate drift from slicing).
                     if src.shape[2:] != branches[i].shape[2:]:
-                        src = src[:, :, : target_sizes[i][0], : target_sizes[i][1]]
+                        src = F.interpolate(
+                            src,
+                            size=target_sizes[i],
+                            mode="bilinear",
+                            align_corners=False,
+                        )
                 elif src_scale < tgt_scale:
                     # Downsample with adaptive avg pool
                     src = F.adaptive_avg_pool2d(src, target_sizes[i])
@@ -341,9 +347,18 @@ class DinoKPSEGHRNetHead(nn.Module):
         target_h, target_w = int(branches[0].shape[2]), int(branches[0].shape[3])
         br_half = self.up_half_to_full(branches[1])
         br_quarter = self.up_quarter_to_full(branches[2])
-        # Trim if needed
-        br_half = br_half[:, :, :target_h, :target_w]
-        br_quarter = br_quarter[:, :, :target_h, :target_w]
+        # Center-preserving resize on odd spatial grids (zero coordinate shift).
+        if br_half.shape[2:] != (target_h, target_w):
+            br_half = F.interpolate(
+                br_half, size=(target_h, target_w), mode="bilinear", align_corners=False
+            )
+        if br_quarter.shape[2:] != (target_h, target_w):
+            br_quarter = F.interpolate(
+                br_quarter,
+                size=(target_h, target_w),
+                mode="bilinear",
+                align_corners=False,
+            )
 
         fused = torch.cat([branches[0], br_half, br_quarter], dim=1)
 
