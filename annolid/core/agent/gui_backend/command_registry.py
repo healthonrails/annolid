@@ -793,6 +793,68 @@ def _parse_snapshot_command(text: str) -> Dict[str, Any]:
     }
 
 
+def _parse_split_command(text: str) -> Dict[str, Any]:
+    trimmed = str(text or "").strip()
+    lowered = trimmed.lower()
+    if lowered != "/split" and not lowered.startswith("/split "):
+        return {}
+    rest = trimmed[len("/split") :].strip()
+    positionals, kv, flags = _tokenize_slash_args(rest)
+    source = str(
+        kv.get("source") or kv.get("path") or (positionals[0] if positionals else "")
+    ).strip()
+    output = str(
+        kv.get("output")
+        or kv.get("out")
+        or kv.get("output_dir")
+        or (positionals[1] if len(positionals) >= 2 else "")
+    ).strip()
+    val_ratio = 0.2
+    raw_val = kv.get("val_ratio") or kv.get("val-ratio") or kv.get("val")
+    if raw_val is not None:
+        try:
+            val_ratio = float(raw_val)
+        except ValueError:
+            val_ratio = 0.2
+    test_ratio = 0.0
+    raw_test = kv.get("test_ratio") or kv.get("test-ratio") or kv.get("test")
+    if raw_test is not None:
+        try:
+            test_ratio = float(raw_test)
+        except ValueError:
+            test_ratio = 0.0
+    seed = 42
+    if kv.get("seed") is not None:
+        try:
+            seed = int(kv["seed"])
+        except ValueError:
+            seed = 42
+    link_mode = str(kv.get("link_mode") or kv.get("mode") or "copy").strip().lower()
+    group_regex = str(kv.get("group_regex") or kv.get("group-regex") or "").strip()
+    apply_flag = _parse_bool_flag(kv.get("apply"), default="--apply" in flags)
+    if "dry_run" in kv or "dry-run" in kv:
+        dry_run = _parse_bool_flag(kv.get("dry_run") or kv.get("dry-run"), default=True)
+    elif "--dry-run" in flags:
+        dry_run = True
+    else:
+        dry_run = not apply_flag
+    args_dict: Dict[str, Any] = {
+        "source": source,
+        "output": output,
+        "val_ratio": val_ratio,
+        "test_ratio": test_ratio,
+        "seed": seed,
+        "link_mode": link_mode,
+        "dry_run": dry_run,
+    }
+    if group_regex:
+        args_dict["group_regex"] = group_regex
+    return {
+        "name": "split_slash",
+        "args": args_dict,
+    }
+
+
 DIRECT_SLASH_COMMAND_SPECS: Tuple[SlashCommandSpec, ...] = (
     SlashCommandSpec(
         name="behavior",
@@ -1068,6 +1130,18 @@ DIRECT_SLASH_COMMAND_SPECS: Tuple[SlashCommandSpec, ...] = (
             "'/snapshot restore /path/to/backup.zip output=/path/to/project'",
         ),
         parser=_parse_snapshot_command,
+    ),
+    SlashCommandSpec(
+        name="split",
+        aliases=("split",),
+        display="/split",
+        description="Create a reproducible, leakage-free group-aware train/val[/test] split (YOLO/COCO/LabelMe)",
+        insert="/split ",
+        examples=(
+            "'/split /path/to/data.yaml output=/path/to/clean_split val_ratio=0.2'",
+            "'/split /path/to/data.yaml output=/path/to/clean_split --apply'",
+        ),
+        parser=_parse_split_command,
     ),
     SlashCommandSpec(
         name="capabilities",

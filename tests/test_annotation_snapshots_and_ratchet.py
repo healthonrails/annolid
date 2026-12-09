@@ -531,7 +531,7 @@ def test_gui_storage_tools_dialog_snapshot_and_restore_tab(tmp_path: Path) -> No
 
     dlg = AnnotationStorageToolsDialog(initial_path=proj, initial_tab=2)
     try:
-        assert dlg.tabs.count() == 3
+        assert dlg.tabs.count() == 4
         assert dlg.tabs.currentIndex() == 2
 
         dlg.snap_output_edit.setText(str(archive))

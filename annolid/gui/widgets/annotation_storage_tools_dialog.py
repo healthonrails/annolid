@@ -22,6 +22,11 @@ from annolid.services.annotation_ops import (
     merge_annotation_runs,
     restore_annotation_snapshot,
 )
+from annolid.services.dataset_split import (
+    GroupSplitResult,
+    format_split_result,
+    split_dataset_by_group,
+)
 from annolid.utils.logger import logger
 
 __all__ = ["AnnotationStorageToolsDialog"]
@@ -29,6 +34,8 @@ __all__ = ["AnnotationStorageToolsDialog"]
 
 class AnnotationStorageToolsDialog(QtWidgets.QDialog):
     """Non-blocking dual-storage Sync, Multi-Annotator Merge, and Snapshot dialog."""
+
+    split_completed = QtCore.Signal(str, str)
 
     def __init__(
         self,
@@ -49,6 +56,7 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
         self._last_merge_result: Optional[MergeResult] = None
         self._last_snapshot_result: Optional[SnapshotResult] = None
         self._last_restore_result: Optional[RestoreResult] = None
+        self._last_split_result: Optional[GroupSplitResult] = None
         self._last_output_path: Optional[str] = None
         self._closed = False
 
@@ -57,7 +65,8 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
         self._build_materialize_tab(initial_path=initial_path)
         self._build_merge_tab(initial_path=initial_path)
         self._build_snapshot_tab(initial_path=initial_path)
-        self.tabs.setCurrentIndex(max(0, min(2, int(initial_tab))))
+        self._build_split_tab(initial_path=initial_path)
+        self.tabs.setCurrentIndex(max(0, min(3, int(initial_tab))))
         layout.addWidget(self.tabs, 1)
 
         footer = QtWidgets.QHBoxLayout()
@@ -95,6 +104,10 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
     @property
     def last_restore_result(self) -> Optional[RestoreResult]:
         return self._last_restore_result
+
+    @property
+    def last_split_result(self) -> Optional[GroupSplitResult]:
+        return self._last_split_result
 
     def _build_materialize_tab(self, *, initial_path: Optional[str | Path]) -> None:
         tab = QtWidgets.QWidget(self)
@@ -408,6 +421,101 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
         vbox.addWidget(self.snapshot_output_view, 1)
         self.tabs.addTab(tab, "Snapshot & Restore (SHA-256)")
 
+    def _build_split_tab(self, *, initial_path: Optional[str | Path]) -> None:
+        tab = QtWidgets.QWidget(self)
+        vbox = QtWidgets.QVBoxLayout(tab)
+
+        form = QtWidgets.QGridLayout()
+        form.addWidget(QtWidgets.QLabel("Source Dataset:", tab), 0, 0)
+        self.split_source_edit = QtWidgets.QLineEdit(
+            str(initial_path) if initial_path else "", tab
+        )
+        self.split_source_edit.setPlaceholderText(
+            "YOLO data.yaml / folder, COCO annotations.json / folder, or LabelMe folder"
+        )
+        form.addWidget(self.split_source_edit, 0, 1)
+        self.split_src_dir_btn = QtWidgets.QPushButton("Folder…", tab)
+        self.split_src_dir_btn.clicked.connect(
+            lambda _c=False: self._browse_dir(self.split_source_edit)
+        )
+        form.addWidget(self.split_src_dir_btn, 0, 2)
+        self.split_src_file_btn = QtWidgets.QPushButton("YAML / COCO…", tab)
+        self.split_src_file_btn.clicked.connect(
+            lambda _c=False: self._browse_dataset_manifest(self.split_source_edit)
+        )
+        form.addWidget(self.split_src_file_btn, 0, 3)
+
+        form.addWidget(QtWidgets.QLabel("Output Folder:", tab), 1, 0)
+        self.split_output_edit = QtWidgets.QLineEdit("", tab)
+        self.split_output_edit.setPlaceholderText(
+            "Distinct destination directory for leakage-free split"
+        )
+        form.addWidget(self.split_output_edit, 1, 1)
+        self.split_out_dir_btn = QtWidgets.QPushButton("Folder…", tab)
+        self.split_out_dir_btn.clicked.connect(
+            lambda _c=False: self._browse_dir(self.split_output_edit)
+        )
+        form.addWidget(self.split_out_dir_btn, 1, 2)
+
+        form.addWidget(QtWidgets.QLabel("Group Regex:", tab), 2, 0)
+        self.split_group_regex_edit = QtWidgets.QLineEdit("", tab)
+        self.split_group_regex_edit.setPlaceholderText(
+            r"Optional regex to extract source group (uses group 1), e.g. ^(mouse\d+)_"
+        )
+        form.addWidget(self.split_group_regex_edit, 2, 1, 1, 3)
+        vbox.addLayout(form)
+
+        opts = QtWidgets.QHBoxLayout()
+        opts.addWidget(QtWidgets.QLabel("Val Ratio:", tab))
+        self.split_val_ratio_spin = QtWidgets.QDoubleSpinBox(tab)
+        self.split_val_ratio_spin.setRange(0.05, 0.90)
+        self.split_val_ratio_spin.setSingleStep(0.05)
+        self.split_val_ratio_spin.setDecimals(2)
+        self.split_val_ratio_spin.setValue(0.20)
+        opts.addWidget(self.split_val_ratio_spin)
+
+        opts.addWidget(QtWidgets.QLabel("Test Ratio:", tab))
+        self.split_test_ratio_spin = QtWidgets.QDoubleSpinBox(tab)
+        self.split_test_ratio_spin.setRange(0.00, 0.50)
+        self.split_test_ratio_spin.setSingleStep(0.05)
+        self.split_test_ratio_spin.setDecimals(2)
+        self.split_test_ratio_spin.setValue(0.00)
+        opts.addWidget(self.split_test_ratio_spin)
+
+        opts.addWidget(QtWidgets.QLabel("Seed:", tab))
+        self.split_seed_spin = QtWidgets.QSpinBox(tab)
+        self.split_seed_spin.setRange(0, 999999)
+        self.split_seed_spin.setValue(42)
+        opts.addWidget(self.split_seed_spin)
+
+        opts.addWidget(QtWidgets.QLabel("Mode:", tab))
+        self.split_link_mode_combo = QtWidgets.QComboBox(tab)
+        self.split_link_mode_combo.addItem("Copy files (portable)", "copy")
+        self.split_link_mode_combo.addItem("Hardlink (fast, same disk)", "hardlink")
+        self.split_link_mode_combo.addItem("Symlink", "symlink")
+        opts.addWidget(self.split_link_mode_combo)
+        opts.addStretch(1)
+        vbox.addLayout(opts)
+
+        btns = QtWidgets.QHBoxLayout()
+        self.split_preview_btn = QtWidgets.QPushButton("Preview Split (Dry Run)", tab)
+        self.split_preview_btn.clicked.connect(
+            lambda _c=False: self.start_group_split(dry_run=True)
+        )
+        btns.addWidget(self.split_preview_btn)
+        self.split_apply_btn = QtWidgets.QPushButton("Create Leakage-Free Split", tab)
+        self.split_apply_btn.clicked.connect(
+            lambda _c=False: self.start_group_split(dry_run=False)
+        )
+        btns.addWidget(self.split_apply_btn)
+        btns.addStretch(1)
+        vbox.addLayout(btns)
+
+        self.split_output_view = QtWidgets.QPlainTextEdit(tab)
+        self.split_output_view.setReadOnly(True)
+        vbox.addWidget(self.split_output_view, 1)
+        self.tabs.addTab(tab, "Leakage-Free Split")
+
     def _browse_dir(self, target_edit: QtWidgets.QLineEdit) -> None:
         start_dir = target_edit.text().strip() or str(Path.home())
         selected = QtWidgets.QFileDialog.getExistingDirectory(
@@ -451,6 +559,17 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
                 selected = f"{selected}.zip"
             target_edit.setText(selected)
 
+    def _browse_dataset_manifest(self, target_edit: QtWidgets.QLineEdit) -> None:
+        start_dir = target_edit.text().strip() or str(Path.home())
+        selected, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Select YOLO data.yaml or COCO annotations.json",
+            start_dir,
+            "Dataset Manifests (*.yaml *.yml *.json);;All Files (*)",
+        )
+        if selected:
+            target_edit.setText(selected)
+
     def _set_running_state(self, running: bool) -> None:
         try:
             for btn in (
@@ -462,6 +581,8 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
                 self.snap_create_btn,
                 self.restore_preview_btn,
                 self.restore_apply_btn,
+                self.split_preview_btn,
+                self.split_apply_btn,
             ):
                 btn.setEnabled(not running)
             self.cancel_btn.setEnabled(running)
@@ -791,6 +912,96 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
                 self.status_label.setText(f"Restore failed: {msg}")
             except RuntimeError:
                 logger.debug("Ignored restore error update after teardown.")
+
+        def _on_finished(_rec) -> None:
+            self._active_task_id = None
+            if not self._closed:
+                self._set_running_state(False)
+
+        self._active_task_id = self._task_manager.submit(
+            title,
+            _worker,
+            category="storage",
+            output_path=output_dir if not dry_run else None,
+            on_result=_on_result,
+            on_error=_on_error,
+            on_finished=_on_finished,
+        )
+        return self._active_task_id
+
+    def start_group_split(self, *, dry_run: bool = False) -> Optional[str]:
+        source = self.split_source_edit.text().strip()
+        output_dir = self.split_output_edit.text().strip()
+        if not source or not output_dir:
+            self.status_label.setText(
+                "Please select both a source dataset and a distinct output folder."
+            )
+            return None
+        val_ratio = float(self.split_val_ratio_spin.value())
+        test_ratio = float(self.split_test_ratio_spin.value())
+        seed = int(self.split_seed_spin.value())
+        link_mode = str(self.split_link_mode_combo.currentData() or "copy")
+        group_regex = self.split_group_regex_edit.text().strip() or None
+        title = (
+            "Preview Leakage-Free Group Split"
+            if dry_run
+            else "Create Leakage-Free Group Split"
+        )
+
+        self._set_running_state(True)
+        self.status_label.setText(f"Running {title}...")
+
+        def _worker(cancel_event, report_progress) -> GroupSplitResult:
+            return split_dataset_by_group(
+                source,
+                output_dir,
+                val_ratio=val_ratio,
+                test_ratio=test_ratio,
+                seed=seed,
+                link_mode=link_mode,
+                dry_run=dry_run,
+                group_regex=group_regex,
+                cancel_check=cancel_event.is_set,
+                progress_cb=report_progress,
+            )
+
+        def _on_result(res: GroupSplitResult) -> None:
+            if self._closed:
+                return
+            self._last_split_result = res
+            self._last_output_path = (
+                res.output_dir if (not res.dry_run and not res.cancelled) else None
+            )
+            try:
+                self.split_output_view.setPlainText(format_split_result(res))
+                if res.cancelled:
+                    self.status_label.setText("Group split cancelled.")
+                else:
+                    self.status_label.setText(
+                        f"Group split {'preview' if res.dry_run else 'complete'} "
+                        f"({res.dataset_format.upper()}): {res.total_images} image(s), "
+                        f"{res.total_groups} group(s), zero_leakage={res.verified_zero_leakage}."
+                    )
+                self.open_output_btn.setEnabled(
+                    bool(
+                        self._last_output_path and Path(self._last_output_path).exists()
+                    )
+                )
+                if not res.dry_run and not res.cancelled:
+                    clean_target = res.data_yaml_path or res.output_dir
+                    self.split_completed.emit(
+                        str(clean_target), str(res.dataset_format)
+                    )
+            except RuntimeError:
+                logger.debug("Ignored group-split UI update after teardown.")
+
+        def _on_error(msg: str) -> None:
+            if self._closed:
+                return
+            try:
+                self.status_label.setText(f"Group split failed: {msg}")
+            except RuntimeError:
+                logger.debug("Ignored group-split error update after teardown.")
 
         def _on_finished(_rec) -> None:
             self._active_task_id = None

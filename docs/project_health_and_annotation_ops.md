@@ -19,12 +19,12 @@ Use the Project Health Doctor before training, sharing a dataset, or archiving a
 
 - **Storage integrity:** corrupt or malformed LabelMe `.json` files, invalid JSON lines in `*_annotations.ndjson`, stale binary `.idx.json` sidecar indexes, and redundant append-only rows that can be compacted.
 - **Image & geometry checks:** missing `imagePath` assets, empty or degenerate shapes, out-of-bounds coordinates, and unclosed/invalid polygons.
-- **Training readiness (`--training-ready`):** checks class balance against `--min-class-examples` (default `5`), detects duplicate or ambiguous labels, and verifies split/source readiness before launching training.
+- **Training readiness (`--training-ready`):** works across **LabelMe/NDJSON**, **YOLO** (`data.yaml`, detection/segmentation/pose `.txt` labels, class IDs, normalized coordinates), and **COCO** (`annotations.json` / multi-split JSONs, image/category references, bbox validity). Checks class balance against `--min-class-examples` (default `5`) and flags **train/val/test split leakage** (both exact duplicate image filenames and frames from the same source video spanning multiple splits) before launching training.
 
 ### Desktop GUI
 
-- Open **Tools → Project & Storage Health Doctor…** to scan the active workspace, preview fixes with **Dry Run**, toggle **Training Readiness**, and apply safe auto-fixes or NDJSON compaction without blocking the UI.
-- In the **Training Wizard**, click **Run Pre-Flight Dataset Check** to inspect your training dataset right before starting a training run.
+- Open **Tools → Project & Storage Health Doctor…** to scan the active workspace (or pick a `data.yaml` / COCO JSON via **YAML / COCO…**), create a pre-fix backup via **Snapshot Backup…**, preview fixes with **Dry Run**, toggle **Training Readiness**, and apply safe auto-fixes or NDJSON compaction without blocking the UI. If cross-split leakage or duplicate images are found, click **Fix Split Leakage…** to jump straight into the prefilled **Leakage-Free Split** tab.
+- In the **Training Wizard**, click **Pre-Flight Dataset Check** to inspect your training dataset right before starting a training run (with a one-click **Fix Split Leakage…** shortcut if leakage is detected).
 
 ### CLI
 
@@ -121,6 +121,29 @@ annolid-run annotations relabel ./session_results/ \
 
 In the desktop GUI, use **Tools → Batch Rename Shape Labels…**.
 
+### Leakage-Free Group-Aware Dataset Split
+
+When `annolid-run doctor --training-ready` flags `training_split_leakage` or `training_split_duplicate_images`, use `annotations split` to rebuild a clean, reproducible, class-stratified `train`/`val`/`test` split where all frames from the same source video stay strictly inside a single split:
+
+```bash
+# Preview deterministic group assignment and verify zero leakage
+annolid-run annotations split ./my_yolo/data.yaml \
+    --output ./my_yolo_clean/ \
+    --val-ratio 0.2 \
+    --seed 42 \
+    --dry-run
+
+# Materialize clean dataset, data.yaml, and split_manifest.json
+# (add --group-regex for non-standard video/session filename prefixes)
+annolid-run annotations split ./my_yolo/data.yaml \
+    --output ./my_yolo_clean/ \
+    --val-ratio 0.2 \
+    --seed 42 \
+    --group-regex '^(mouse\d+)_'
+```
+
+Supports **YOLO** (`data.yaml` or `images/`+`labels/`), **COCO** (`annotations.json` or multi-split COCO JSONs, preserving keypoints/skeleton), and **LabelMe** dual-storage directories (standalone `.json` + `*_annotations.ndjson`). It rejects overlapping or nested output directories, removes cross-split duplicates automatically, normalizes LabelMe `imagePath` links without cross-group filename collisions, and supports `--link-mode copy|hardlink|symlink`. In the desktop GUI, use the **Leakage-Free Split** tab inside **Tools → Sync & Merge Annotations…**, or click **Fix Split Leakage…** from Project Doctor or the Training Wizard Pre-Flight Check to split and one-click **Re-Audit Clean Split** / **Use Clean Split & Re-Check**.
+
 ---
 
 ## 4. Checksummed Annotation Snapshots & Verified Restore
@@ -185,6 +208,7 @@ In the Annolid Bot dock, quick slash commands route directly into these services
 | `/materialize <source> [--to-json\|--to-ndjson] [--dry-run]` | Sync between NDJSON and LabelMe JSON |
 | `/merge <run_a> <run_b> --output <dest> [--strategy prefer-a\|prefer-b\|union]` | Merge two annotation runs |
 | `/snapshot [source] [output=<zip>] [--apply]` / `/snapshot restore <zip> output=<dir> [--apply]` | Preview, create, verify, or restore a SHA-256 checksummed annotation snapshot |
+| `/split <source> output=<dir> [val_ratio=0.2] [seed=42] [group_regex=<re>] [--apply]` | Preview or build a leakage-free group-aware train/val[/test] split (YOLO/COCO/LabelMe) |
 
 For autonomous or tool-calling workflows, Annolid Bot also exposes sandboxed typed tools enforcing workspace read/write boundaries (`dry_run=true` by default on mutating tools):
 
@@ -196,5 +220,6 @@ For autonomous or tool-calling workflows, Annolid Bot also exposes sandboxed typ
 - `relabel_annotations`
 - `snapshot_annotations`
 - `restore_annotations`
+- `split_dataset_by_group`
 
 See also [Reference](reference.md) and [Agent CLI with annolid-run](agent_annolid_run.md).

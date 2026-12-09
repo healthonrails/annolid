@@ -49,6 +49,9 @@ class ProjectDoctorDialog(QtWidgets.QDialog):
         self.browse_btn = QtWidgets.QPushButton("Browse…", self)
         self.browse_btn.clicked.connect(self._browse_target)
         path_row.addWidget(self.browse_btn)
+        self.browse_manifest_btn = QtWidgets.QPushButton("YAML / COCO…", self)
+        self.browse_manifest_btn.clicked.connect(self._browse_manifest)
+        path_row.addWidget(self.browse_manifest_btn)
         layout.addLayout(path_row)
 
         opts_row = QtWidgets.QHBoxLayout()
@@ -104,8 +107,38 @@ class ProjectDoctorDialog(QtWidgets.QDialog):
         self.export_btn.setEnabled(False)
         self.export_btn.clicked.connect(self._export_report)
         actions_row.addWidget(self.export_btn)
+
+        self.snapshot_btn = QtWidgets.QPushButton("Snapshot Backup…", self)
+        self.snapshot_btn.setToolTip(
+            "Open Snapshot & Restore prefilled with the current folder before applying fixes"
+        )
+        self.snapshot_btn.clicked.connect(
+            lambda _checked=False: self.open_storage_tools_tab(2)
+        )
+        actions_row.addWidget(self.snapshot_btn)
+
+        self.fix_leakage_btn = QtWidgets.QPushButton("Fix Split Leakage…", self)
+        self.fix_leakage_btn.setToolTip(
+            "Open Leakage-Free Split prefilled with this dataset to rebuild group-separated splits"
+        )
+        self.fix_leakage_btn.setVisible(False)
+        self.fix_leakage_btn.setEnabled(False)
+        self.fix_leakage_btn.clicked.connect(
+            lambda _checked=False: self.open_storage_tools_tab(3)
+        )
+        actions_row.addWidget(self.fix_leakage_btn)
+
+        self.reaudit_split_btn = QtWidgets.QPushButton("Re-Audit Clean Split", self)
+        self.reaudit_split_btn.setToolTip(
+            "Switch target to the newly created leakage-free split and run a verification audit"
+        )
+        self.reaudit_split_btn.setVisible(False)
+        self.reaudit_split_btn.setEnabled(False)
+        self.reaudit_split_btn.clicked.connect(self.reaudit_last_clean_split)
+        actions_row.addWidget(self.reaudit_split_btn)
         actions_row.addStretch(1)
         layout.addLayout(actions_row)
+        self._last_clean_split_target: Optional[str] = None
 
         self.status_label = QtWidgets.QLabel("Ready.", self)
         layout.addWidget(self.status_label)
@@ -132,12 +165,73 @@ class ProjectDoctorDialog(QtWidgets.QDialog):
         if selected:
             self.path_edit.setText(selected)
 
+    def _browse_manifest(self) -> None:
+        start_dir = self.path_edit.text().strip() or str(Path.home())
+        selected, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Select YOLO data.yaml or COCO annotations.json",
+            start_dir,
+            "Dataset Manifests (*.yaml *.yml *.json);;All Files (*)",
+        )
+        if selected:
+            self.path_edit.setText(selected)
+            self.training_ready_checkbox.setChecked(True)
+
+    def open_storage_tools_tab(self, initial_tab: int = 0):
+        """Open AnnotationStorageToolsDialog prefilled with the active target path."""
+        from annolid.gui.widgets.annotation_storage_tools_dialog import (
+            AnnotationStorageToolsDialog,
+        )
+
+        target = self.path_edit.text().strip() or None
+        if target and int(initial_tab) == 2:
+            cand = Path(target).expanduser()
+            if cand.is_file() and cand.suffix.lower() in {".yaml", ".yml"}:
+                target = str(cand.parent)
+        dlg = AnnotationStorageToolsDialog(
+            initial_path=target,
+            initial_tab=int(initial_tab),
+            task_manager=self._task_manager,
+            parent=self,
+        )
+        if int(initial_tab) == 3:
+            dlg.split_completed.connect(self._on_clean_split_created)
+        dlg.setModal(False)
+        dlg.show()
+        dlg.raise_()
+        self._storage_tools_dialog = dlg
+        return dlg
+
+    def _on_clean_split_created(self, clean_target: str, _dataset_format: str) -> None:
+        if self._closed or not clean_target:
+            return
+        self._last_clean_split_target = clean_target
+        try:
+            self.reaudit_split_btn.setVisible(True)
+            self.reaudit_split_btn.setEnabled(True)
+            self.status_label.setText(
+                f"Clean split ready at {clean_target} — click 'Re-Audit Clean Split' to verify."
+            )
+        except RuntimeError:
+            logger.debug("Ignored clean split signal after teardown.")
+
+    def reaudit_last_clean_split(self) -> Optional[str]:
+        """Point Doctor at the most recently created clean split and run a verification audit."""
+        if not self._last_clean_split_target:
+            return None
+        self.path_edit.setText(self._last_clean_split_target)
+        self.training_ready_checkbox.setChecked(True)
+        self.reaudit_split_btn.setVisible(False)
+        self.reaudit_split_btn.setEnabled(False)
+        return self.start_doctor(fix=False, compact=False)
+
     def _set_running_state(self, running: bool) -> None:
         try:
             self.audit_btn.setEnabled(not running)
             self.preview_fix_btn.setEnabled(not running)
             self.fix_btn.setEnabled(not running)
             self.browse_btn.setEnabled(not running)
+            self.browse_manifest_btn.setEnabled(not running)
             self.cancel_btn.setEnabled(running)
         except RuntimeError:
             logger.debug(
@@ -173,6 +267,8 @@ class ProjectDoctorDialog(QtWidgets.QDialog):
             title = "Project Doctor (Audit)"
 
         self._set_running_state(True)
+        self.fix_leakage_btn.setVisible(False)
+        self.fix_leakage_btn.setEnabled(False)
         self.status_label.setText(f"Running {title}...")
 
         def _worker(cancel_event, report_progress) -> ProjectDoctorReport:
@@ -215,6 +311,22 @@ class ProjectDoctorDialog(QtWidgets.QDialog):
                     f"{fix_txt}{tr_suffix}"
                 )
                 self.export_btn.setEnabled(True)
+                has_leakage = bool(
+                    isinstance(tr, dict)
+                    and (
+                        tr.get("split_duplicate_stems")
+                        or tr.get("split_leakage_groups")
+                    )
+                ) or any(
+                    issue.code
+                    in {
+                        "training_split_leakage",
+                        "training_split_duplicate_images",
+                    }
+                    for issue in report.issues
+                )
+                self.fix_leakage_btn.setVisible(has_leakage)
+                self.fix_leakage_btn.setEnabled(has_leakage)
             except RuntimeError:
                 logger.debug("Ignored ProjectDoctorDialog result after teardown.")
 
@@ -223,6 +335,8 @@ class ProjectDoctorDialog(QtWidgets.QDialog):
                 return
             try:
                 self.status_label.setText(f"Doctor failed: {msg}")
+                self.fix_leakage_btn.setVisible(False)
+                self.fix_leakage_btn.setEnabled(False)
             except RuntimeError:
                 logger.debug("Ignored ProjectDoctorDialog error after teardown.")
 

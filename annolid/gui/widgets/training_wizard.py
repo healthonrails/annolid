@@ -1090,6 +1090,25 @@ class TrainingSummaryPage(QtWidgets.QWizardPage):
         )
         quick.addWidget(self.preflight_btn)
 
+        self.fix_split_leakage_btn = QtWidgets.QPushButton("Fix Split Leakage…")
+        self.fix_split_leakage_btn.setToolTip(
+            "Open Leakage-Free Split prefilled with this dataset to separate overlapping video groups"
+        )
+        self.fix_split_leakage_btn.setVisible(False)
+        self.fix_split_leakage_btn.clicked.connect(
+            lambda _checked=False: self.open_leakage_split_dialog()
+        )
+        quick.addWidget(self.fix_split_leakage_btn)
+
+        self.use_clean_split_btn = QtWidgets.QPushButton("Use Clean Split && Re-Check")
+        self.use_clean_split_btn.setToolTip(
+            "Switch this training wizard to the newly created leakage-free split and re-run pre-flight check"
+        )
+        self.use_clean_split_btn.setVisible(False)
+        self.use_clean_split_btn.setEnabled(False)
+        self.use_clean_split_btn.clicked.connect(self.apply_clean_split_and_recheck)
+        quick.addWidget(self.use_clean_split_btn)
+
         self.colab_btn = QtWidgets.QPushButton("Run on Google Colab…")
         self.colab_btn.setToolTip(
             "Open Google Colab Studio prefilled with this training configuration"
@@ -1108,6 +1127,9 @@ class TrainingSummaryPage(QtWidgets.QWizardPage):
         self._owns_preflight_manager = False
         self._preflight_task_id: Optional[str] = None
         self._last_preflight_report = None
+        self._last_preflight_target: Optional[str] = None
+        self._last_preflight_dataset_raw: Optional[str] = None
+        self._pending_clean_split: Optional[tuple[str, str]] = None
         self._preflight_closed = False
 
         options_group = QtWidgets.QGroupBox("Monitoring")
@@ -1188,14 +1210,18 @@ class TrainingSummaryPage(QtWidgets.QWizardPage):
             return None
 
         target = Path(raw_path).expanduser()
-        if target.is_file():
+        if target.is_file() and target.suffix.lower() not in {".yaml", ".yml", ".json"}:
             target = target.parent
+        self._last_preflight_target = str(target)
+        self._last_preflight_dataset_raw = raw_path
 
         from annolid.services.project_doctor import run_project_doctor
 
         manager = self._ensure_preflight_manager()
         self._preflight_closed = False
         self.preflight_btn.setEnabled(False)
+        self.fix_split_leakage_btn.setVisible(False)
+        self.fix_split_leakage_btn.setEnabled(False)
         self.preflight_label.setText(
             f"Running pre-flight dataset check on {target.name}..."
         )
@@ -1218,20 +1244,31 @@ class TrainingSummaryPage(QtWidgets.QWizardPage):
             s = report.summary
             tr = s.get("training_readiness") or {}
             badge = "READY" if tr.get("ready") else "ATTENTION NEEDED"
+            fmt_txt = str(tr.get("format") or "labelme").upper()
             ratio = tr.get("imbalance_ratio")
             ratio_txt = f"{ratio:.1f}x" if ratio is not None else "n/a"
+            leak_groups = tr.get("split_leakage_groups") or []
+            dup_stems = tr.get("split_duplicate_stems") or []
+            leak_txt = (
+                f", split_dups={len(dup_stems)}, leak_groups={len(leak_groups)}"
+                if (dup_stems or leak_groups)
+                else ""
+            )
             top_msg = ""
             if report.issues:
                 top_msg = f" Top issue: [{report.issues[0].severity.upper()}] {report.issues[0].message}"
             try:
                 self.preflight_label.setText(
-                    f"Pre-Flight [{badge}]: labeled={tr.get('total_labeled_frames', 0)}, "
+                    f"Pre-Flight [{badge}] ({fmt_txt}): labeled={tr.get('total_labeled_frames', 0)}, "
                     f"classes={tr.get('unique_labels', 0)}, "
                     f"source_groups={tr.get('source_group_count', 0)}, "
-                    f"imbalance={ratio_txt}, errors={s.get('error_count', 0)}, "
+                    f"imbalance={ratio_txt}{leak_txt}, errors={s.get('error_count', 0)}, "
                     f"warnings={s.get('warning_count', 0)}.{top_msg}"
                 )
                 self.preflight_label.setVisible(True)
+                has_leakage = bool(dup_stems or leak_groups)
+                self.fix_split_leakage_btn.setVisible(has_leakage)
+                self.fix_split_leakage_btn.setEnabled(has_leakage)
             except RuntimeError:
                 pass
 
@@ -1241,6 +1278,7 @@ class TrainingSummaryPage(QtWidgets.QWizardPage):
             try:
                 self.preflight_label.setText(f"Pre-flight check failed: {err}")
                 self.preflight_label.setVisible(True)
+                self.fix_split_leakage_btn.setVisible(False)
             except RuntimeError:
                 pass
 
@@ -1262,6 +1300,64 @@ class TrainingSummaryPage(QtWidgets.QWizardPage):
         )
         return self._preflight_task_id
 
+    def open_leakage_split_dialog(self):
+        """Open AnnotationStorageToolsDialog on the Leakage-Free Split tab."""
+        from annolid.gui.widgets.annotation_storage_tools_dialog import (
+            AnnotationStorageToolsDialog,
+        )
+
+        dlg = AnnotationStorageToolsDialog(
+            initial_path=self._last_preflight_target,
+            initial_tab=3,
+            task_manager=self._ensure_preflight_manager(),
+            parent=self,
+        )
+        dlg.split_completed.connect(self._on_clean_split_completed)
+        dlg.setModal(False)
+        dlg.show()
+        dlg.raise_()
+        self._leakage_split_dialog = dlg
+        return dlg
+
+    def _on_clean_split_completed(self, clean_target: str, dataset_format: str) -> None:
+        if self._preflight_closed or not clean_target:
+            return
+        self._pending_clean_split = (str(clean_target), str(dataset_format or ""))
+        try:
+            self.use_clean_split_btn.setVisible(True)
+            self.use_clean_split_btn.setEnabled(True)
+            self.preflight_label.setText(
+                f"Clean split created at {clean_target} — click 'Use Clean Split & Re-Check' to switch and verify."
+            )
+            self.preflight_label.setVisible(True)
+        except RuntimeError:
+            pass
+
+    def apply_clean_split_and_recheck(self) -> Optional[str]:
+        """Switch wizard dataset selection to the clean split and re-run pre-flight check."""
+        if not self._pending_clean_split:
+            return None
+        clean_target, dataset_format = self._pending_clean_split
+        self._pending_clean_split = None
+        self.use_clean_split_btn.setVisible(False)
+        self.use_clean_split_btn.setEnabled(False)
+
+        wizard = self.wizard()
+        if isinstance(wizard, TrainingWizard):
+            ds_page = wizard.select_dataset_page
+            fmt = dataset_format.strip().lower()
+            if fmt == "yolo":
+                ds_page.source_tabs.setCurrentIndex(0)
+                ds_page.yolo_picker.setPath(clean_target)
+            elif fmt == "coco":
+                ds_page.source_tabs.setCurrentIndex(1)
+                ds_page.coco_picker.setPath(clean_target)
+            else:
+                ds_page.source_tabs.setCurrentIndex(3)
+                ds_page.general_picker.setPath(clean_target)
+            self.initializePage()
+        return self.run_preflight_check(dataset_path_override=clean_target)
+
     def cleanup_preflight(self) -> None:
         self._preflight_closed = True
         if self._preflight_task_id and self._preflight_task_manager is not None:
@@ -1280,6 +1376,21 @@ class TrainingSummaryPage(QtWidgets.QWizardPage):
         dataset_type = wizard.select_dataset_page.get_dataset_type()
         backend = wizard.select_backend_page.get_backend()
         config = wizard.configure_params_page.get_config()
+
+        if (
+            self._last_preflight_dataset_raw is not None
+            and str(dataset_path or "").strip() != self._last_preflight_dataset_raw
+        ):
+            self._last_preflight_report = None
+            self._last_preflight_target = None
+            self._last_preflight_dataset_raw = None
+            self._pending_clean_split = None
+            self.preflight_label.setText("")
+            self.preflight_label.setVisible(False)
+            self.fix_split_leakage_btn.setVisible(False)
+            self.fix_split_leakage_btn.setEnabled(False)
+            self.use_clean_split_btn.setVisible(False)
+            self.use_clean_split_btn.setEnabled(False)
 
         dark = is_dark_theme(self)
         card_bg = "#0D1218" if dark else "#F6F8FA"

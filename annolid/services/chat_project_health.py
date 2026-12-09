@@ -19,6 +19,10 @@ from annolid.services.annotation_ops import (
     merge_annotation_runs,
     restore_annotation_snapshot,
 )
+from annolid.services.dataset_split import (
+    format_split_result,
+    split_dataset_by_group,
+)
 from annolid.services.project_doctor import run_project_doctor
 
 __all__ = [
@@ -28,6 +32,7 @@ __all__ = [
     "run_chat_materialize_slash_tool",
     "run_chat_merge_slash_tool",
     "run_chat_snapshot_slash_tool",
+    "run_chat_split_slash_tool",
 ]
 
 
@@ -112,6 +117,23 @@ def _enforce_path_policy(
     return resolved
 
 
+def _effective_read_roots(
+    allowed_dir: Optional[Path],
+    allowed_read_roots: Optional[Sequence[str | Path]],
+) -> Optional[list[Path]]:
+    roots: list[Path] = []
+    if allowed_dir is not None:
+        roots.append(Path(allowed_dir).expanduser().resolve())
+    if allowed_read_roots:
+        for raw in allowed_read_roots:
+            txt = str(raw or "").strip()
+            if txt:
+                cand = Path(txt).expanduser().resolve()
+                if cand not in roots:
+                    roots.append(cand)
+    return roots or None
+
+
 def run_chat_doctor_slash_tool(
     *,
     path: str = "",
@@ -145,8 +167,9 @@ def run_chat_doctor_slash_tool(
             compact=bool(compact),
             dry_run=bool(dry_run),
             training_ready=bool(training_ready),
+            allowed_read_roots=_effective_read_roots(allowed_dir, allowed_read_roots),
         )
-    except (PermissionError, AnnotationStoreError, OSError) as exc:
+    except (PermissionError, AnnotationStoreError, ValueError, OSError) as exc:
         return {"ok": False, "error": str(exc)}
     return {
         "ok": True,
@@ -503,4 +526,63 @@ def run_chat_snapshot_slash_tool(
         "action": "restore",
         "result": restore_res.to_dict(),
         "summary_text": format_restore_result(restore_res),
+    }
+
+
+def run_chat_split_slash_tool(
+    *,
+    source: str = "",
+    output: str = "",
+    val_ratio: float = 0.2,
+    test_ratio: float = 0.0,
+    seed: int = 42,
+    link_mode: str = "copy",
+    group_regex: str = "",
+    dry_run: bool = True,
+    default_source: Optional[Path] = None,
+    allowed_dir: Optional[Path] = None,
+    allowed_read_roots: Optional[Sequence[str | Path]] = None,
+) -> Dict[str, Any]:
+    src = _resolve_target_path(source, default_source=default_source)
+    out_raw = _normalize_workspace_alias(output)
+    out_path = Path(out_raw).expanduser() if out_raw else None
+    if src is None or out_path is None:
+        return {
+            "ok": False,
+            "error": (
+                "Usage: /split <source> output=<dest_dir> "
+                "[val_ratio=0.2] [test_ratio=0.0] [seed=42] "
+                "[mode=copy|hardlink|symlink] [group_regex=<pattern>] [--apply]"
+            ),
+        }
+    try:
+        res_src = _enforce_path_policy(
+            src,
+            write=False,
+            allowed_dir=allowed_dir,
+            allowed_read_roots=allowed_read_roots,
+        )
+        res_out = _enforce_path_policy(
+            out_path,
+            write=True,
+            allowed_dir=allowed_dir,
+            allowed_read_roots=allowed_read_roots,
+        )
+        result = split_dataset_by_group(
+            res_src,
+            res_out,
+            val_ratio=float(val_ratio),
+            test_ratio=float(test_ratio),
+            seed=int(seed),
+            link_mode=str(link_mode or "copy"),
+            dry_run=bool(dry_run),
+            group_regex=str(group_regex or "").strip() or None,
+            allowed_read_roots=_effective_read_roots(allowed_dir, allowed_read_roots),
+        )
+    except (PermissionError, FileNotFoundError, ValueError, OSError) as exc:
+        return {"ok": False, "error": str(exc)}
+    return {
+        "ok": True,
+        "result": result.to_dict(),
+        "summary_text": format_split_result(result),
     }

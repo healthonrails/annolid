@@ -699,6 +699,7 @@ class StreamingChatToolRunnerMixin:
             "materialize_slash": self._tool_gui_materialize_slash,
             "merge_slash": self._tool_gui_merge_slash,
             "snapshot_slash": self._tool_gui_snapshot_slash,
+            "split_slash": self._tool_gui_split_slash,
         }
 
     def _resolve_default_analysis_source(self) -> Optional[Path]:
@@ -944,6 +945,40 @@ class StreamingChatToolRunnerMixin:
             output=output,
             recursive=recursive,
             overwrite=overwrite,
+            dry_run=dry_run,
+            default_source=self._resolve_default_analysis_source(),
+            allowed_dir=(
+                self._get_workspace()
+                if hasattr(self, "_get_workspace")
+                else Path(self.workspace)
+            ),
+            allowed_read_roots=getattr(self, "_allowed_read_roots", []) or [],
+        )
+
+    def _tool_gui_split_slash(
+        self,
+        *,
+        source: str = "",
+        output: str = "",
+        val_ratio: float = 0.2,
+        test_ratio: float = 0.0,
+        seed: int = 42,
+        link_mode: str = "copy",
+        group_regex: str = "",
+        dry_run: bool = True,
+    ) -> Dict[str, Any]:
+        from annolid.services.chat_project_health import (
+            run_chat_split_slash_tool as gui_run_chat_split_slash_tool,
+        )
+
+        return gui_run_chat_split_slash_tool(
+            source=source,
+            output=output,
+            val_ratio=val_ratio,
+            test_ratio=test_ratio,
+            seed=seed,
+            link_mode=link_mode,
+            group_regex=group_regex,
             dry_run=dry_run,
             default_source=self._resolve_default_analysis_source(),
             allowed_dir=(

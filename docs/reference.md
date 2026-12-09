@@ -66,6 +66,7 @@ annolid-run annotations merge ./rater_a/ ./rater_b/ --output ./merged_results/ -
 annolid-run annotations relabel ./session_results/ --from mouse_old --to mouse_1 --dry-run
 annolid-run annotations snapshot ./my_project/ --output ./backups/session1_snapshot.zip
 annolid-run annotations restore ./backups/session1_snapshot.zip --output ./my_project/ --dry-run
+annolid-run annotations split ./my_yolo/data.yaml --output ./my_yolo_clean/ --val-ratio 0.2 --seed 42 --dry-run
 ```
 
 Security-focused agent commands:

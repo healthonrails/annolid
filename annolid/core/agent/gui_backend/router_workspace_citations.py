@@ -586,6 +586,30 @@ async def _handle_snapshot_slash(
     return str(payload.get("error") or "Failed to run annotation snapshot command.")
 
 
+async def _handle_split_slash(
+    args: Dict[str, Any], handlers: HandlerMap, run: RunCallable
+) -> str:
+    split_slash = handlers.get("split_slash")
+    if split_slash is None:
+        return "Direct `/split` command is unavailable in this runtime."
+    payload = await run(
+        split_slash,
+        source=str(args.get("source") or ""),
+        output=str(args.get("output") or ""),
+        val_ratio=float(args.get("val_ratio", 0.2)),
+        test_ratio=float(args.get("test_ratio", 0.0)),
+        seed=int(args.get("seed", 42)),
+        link_mode=str(args.get("link_mode") or "copy"),
+        group_regex=str(args.get("group_regex") or ""),
+        dry_run=bool(args.get("dry_run", True)),
+    )
+    if payload.get("ok"):
+        return str(
+            payload.get("summary_text") or "Group-aware dataset split completed."
+        )
+    return str(payload.get("error") or "Failed to split dataset by source group.")
+
+
 WORKSPACE_CITATIONS_HANDLERS: Dict[str, CommandHandler] = {
     "clawhub_search_skills": _handle_clawhub_search_skills,
     "clawhub_install_skill": _handle_clawhub_install_skill,
@@ -612,4 +636,5 @@ WORKSPACE_CITATIONS_HANDLERS: Dict[str, CommandHandler] = {
     "materialize_slash": _handle_materialize_slash,
     "merge_slash": _handle_merge_slash,
     "snapshot_slash": _handle_snapshot_slash,
+    "split_slash": _handle_split_slash,
 }
