@@ -61,7 +61,12 @@ from .paths import (
     resolve_pdf_path_for_roots,
     resolve_video_path_for_roots,
 )
-from .router import execute_direct_gui_command
+from .router import (
+    DirectCommandHandlers,
+    DirectCommandResult,
+    dispatch_direct_gui_command,
+    execute_direct_gui_command,
+)
 from .runtime_flow import emit_agent_loop_result, maybe_handle_ollama_plain_mode
 from .tool_registration import register_chat_gui_tools
 from .tool_handlers_web_pdf import (
@@ -345,5 +350,8 @@ __all__ = [
     "log_agent_result",
     "wrap_tool_callback",
     "run_awaitable_sync",
+    "DirectCommandHandlers",
+    "DirectCommandResult",
+    "dispatch_direct_gui_command",
     "execute_direct_gui_command_flow",
 ]

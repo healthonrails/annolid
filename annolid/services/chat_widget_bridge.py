@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from annolid.core.agent.gui_backend.direct_commands import (
@@ -9,6 +10,9 @@ from annolid.core.agent.gui_backend.direct_commands import (
     run_awaitable_sync as gui_run_awaitable_sync,
 )
 from annolid.core.agent.gui_backend.router import (
+    DirectCommandHandlers,
+    DirectCommandResult,
+    dispatch_direct_gui_command as gui_dispatch_direct_gui_command,
     execute_direct_gui_command as gui_route_direct_gui_command,
 )
 from annolid.core.agent.gui_backend.widget_bridge import (
@@ -39,11 +43,23 @@ def run_chat_awaitable_sync(awaitable: Any) -> Any:
     return gui_run_awaitable_sync(awaitable)
 
 
+async def dispatch_chat_direct_gui_command(
+    *,
+    prompt: str,
+    parse_direct_gui_command: Any,
+    handlers: DirectCommandHandlers | Mapping[str, Any],
+) -> DirectCommandResult:
+    command = parse_direct_gui_command(prompt)
+    if not command:
+        return DirectCommandResult()
+    return await gui_dispatch_direct_gui_command(command, handlers)
+
+
 async def execute_chat_direct_gui_command(
     *,
     prompt: str,
     parse_direct_gui_command: Any,
-    handlers: dict[str, Any],
+    handlers: DirectCommandHandlers | Mapping[str, Any],
 ) -> dict[str, Any]:
     return await gui_execute_direct_gui_command(
         prompt=prompt,
@@ -54,7 +70,10 @@ async def execute_chat_direct_gui_command(
 
 
 __all__ = [
+    "DirectCommandHandlers",
+    "DirectCommandResult",
     "build_chat_gui_context_payload",
+    "dispatch_chat_direct_gui_command",
     "execute_chat_direct_gui_command",
     "get_chat_widget_action_result",
     "invoke_chat_widget_json_slot",
