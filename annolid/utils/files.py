@@ -670,19 +670,17 @@ def get_freezing_results(results_dir, video_name):
     return filtered_results
 
 
-def create_cluster_folders(cluster_labels, dest_dir="/data/video_embidings"):
-    """create a subfolder for each cluster
+def create_cluster_folders(cluster_labels, dest_dir="/data/video_embeddings"):
+    """Create a subfolder for each cluster.
 
     Args:
         cluster_labels (list): unique cluster labels
-        dest_dir (str, optional): root dir for clusters. Defaults to '/data/video_embidings'.
+        dest_dir (str, optional): root dir for clusters. Defaults to '/data/video_embeddings'.
     """
-    if not os.path.exists(dest_dir):
-        os.makedirs(dest_dir)
+    os.makedirs(dest_dir, exist_ok=True)
     for label in cluster_labels:
         label_folder = os.path.join(dest_dir, f"cluster_{label}")
-        if not os.path.exists(label_folder):
-            os.makedirs(label_folder)
+        os.makedirs(label_folder, exist_ok=True)
 
 
 def create_video_from_images(

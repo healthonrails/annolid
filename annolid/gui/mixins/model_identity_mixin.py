@@ -1,89 +1,55 @@
+"""Thin window mixin delegating model identity resolution to ModelIdentityController."""
+
 from __future__ import annotations
 
-import logging
-from pathlib import Path
 from typing import Optional
 
+from annolid.gui.controllers.model_identity_controller import (
+    ModelIdentityController,
+)
 from annolid.gui.models_registry import infer_model_family
 from annolid.utils.runs import find_latest_checkpoint
-
-logger = logging.getLogger(__name__)
 
 
 class ModelIdentityMixin:
     """Helpers for resolving current model identity and type checks."""
 
+    @property
+    def model_identity_controller(self) -> ModelIdentityController:
+        controller = getattr(self, "_model_identity_controller", None)
+        if controller is None:
+            controller = ModelIdentityController(self)
+            self._model_identity_controller = controller
+        return controller
+
     def _get_current_model_config(self):
         """Return the ModelConfig for the currently selected model, if any."""
-        return self.ai_model_manager.get_current_model()
+        return self.model_identity_controller.get_current_model_config()
 
     def get_current_model_weight_file(self) -> str:
         """
         Returns the weight file associated with the currently selected model.
         If no matching model is found, returns a default fallback weight file.
         """
-        return self.ai_model_manager.get_current_weight()
+        return self.model_identity_controller.get_current_model_weight_file()
 
     def _resolve_model_identity(self):
-        model_config = self._get_current_model_config()
-        identifier = model_config.identifier if model_config else None
-        weight = model_config.weight_file if model_config else None
-        if identifier is None and weight is None:
-            fallback = self.get_current_model_weight_file()
-            identifier = fallback
-            weight = fallback
-        return model_config, identifier or "", weight or ""
+        return self.model_identity_controller.resolve_model_identity(
+            get_config=self._get_current_model_config,
+            get_weight=self.get_current_model_weight_file,
+        )
 
     def _resolve_model_family(self) -> str:
         """Return the canonical family name for the currently selected AI model."""
-        model_config, identifier, weight = self._resolve_model_identity()
-        return infer_model_family(identifier, weight, config=model_config)
+        return self.model_identity_controller.resolve_model_family(
+            resolve_identity=self._resolve_model_identity,
+        )
 
     def _resolve_dino_kpseg_weight(self, model_weight: str) -> Optional[str]:
-        raw = str(model_weight or "").strip()
-        if raw:
-            try:
-                p = Path(raw).expanduser()
-                if p.is_absolute() and p.exists():
-                    return str(p.resolve())
-                if not p.is_absolute():
-                    resolved = p.resolve()
-                    if resolved.exists():
-                        return str(resolved)
-            except (OSError, RuntimeError, ValueError, TypeError):
-                logger.debug(
-                    "Failed to resolve explicit DINO kpseg weight path %r",
-                    raw,
-                    exc_info=True,
-                )
-
-        try:
-            saved = self.settings.value("ai/dino_kpseg_last_best", "", type=str)
-        except Exception:
-            saved = ""
-        if saved:
-            try:
-                p = Path(saved).expanduser().resolve()
-                if p.exists():
-                    return str(p)
-            except (OSError, RuntimeError, ValueError, TypeError):
-                logger.debug(
-                    "Failed to resolve saved DINO kpseg weight path %r",
-                    saved,
-                    exc_info=True,
-                )
-
-        try:
-            latest = find_latest_checkpoint(task="dino_kpseg", model="train")
-            if latest is not None:
-                return str(latest)
-        except (OSError, RuntimeError, ValueError, TypeError):
-            logger.debug(
-                "Failed to probe latest DINO kpseg checkpoint",
-                exc_info=True,
-            )
-
-        return None
+        return self.model_identity_controller.resolve_dino_kpseg_weight(
+            model_weight,
+            find_latest_checkpoint_fn=find_latest_checkpoint,
+        )
 
     @staticmethod
     def _is_cotracker_model(identifier: str, weight: str) -> bool:

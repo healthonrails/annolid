@@ -27,6 +27,14 @@ _EXPORTS = {
         "annolid.gui.controllers.tracking_data",
         "TrackingDataController",
     ),
+    "TrackingSegmentController": (
+        "annolid.gui.controllers.tracking_segment_controller",
+        "TrackingSegmentController",
+    ),
+    "ModelIdentityController": (
+        "annolid.gui.controllers.model_identity_controller",
+        "ModelIdentityController",
+    ),
 }
 
 __all__ = list(_EXPORTS)

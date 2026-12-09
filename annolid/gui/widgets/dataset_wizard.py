@@ -185,6 +185,9 @@ class _FormatCard(QtWidgets.QFrame):
 class _TonedLabelsWizardPage(QtWidgets.QWizardPage):
     """QWizardPage base that refreshes themed status labels on palette/style changes."""
 
+    def _refresh_theme_styles(self) -> None:
+        _refresh_toned_labels(self)
+
     def changeEvent(self, event: QtCore.QEvent) -> None:
         super().changeEvent(event)
         if getattr(self, "_refreshing_theme_styles", False):
@@ -196,7 +199,7 @@ class _TonedLabelsWizardPage(QtWidgets.QWizardPage):
         ):
             self._refreshing_theme_styles = True
             try:
-                _refresh_toned_labels(self)
+                self._refresh_theme_styles()
             finally:
                 self._refreshing_theme_styles = False
 
@@ -543,7 +546,7 @@ class SelectAnnotationsPage(_TonedLabelsWizardPage):
         return self._detected_labels
 
 
-class SelectFormatPage(QtWidgets.QWizardPage):
+class SelectFormatPage(_TonedLabelsWizardPage):
     """Page 2: Choose export format."""
 
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
@@ -634,22 +637,10 @@ class SelectFormatPage(QtWidgets.QWizardPage):
         for card, radio in self._format_cards:
             card.set_selected(radio.isChecked())
 
-    def changeEvent(self, event: QtCore.QEvent) -> None:
-        super().changeEvent(event)
-        if getattr(self, "_refreshing_theme_styles", False):
-            return
-        if event is not None and event.type() in (
-            QtCore.QEvent.PaletteChange,
-            QtCore.QEvent.ApplicationPaletteChange,
-            QtCore.QEvent.StyleChange,
-        ):
-            self._refreshing_theme_styles = True
-            try:
-                for card, _radio in getattr(self, "_format_cards", ()):
-                    card.refresh_style()
-                _refresh_toned_labels(self)
-            finally:
-                self._refreshing_theme_styles = False
+    def _refresh_theme_styles(self) -> None:
+        for card, _radio in getattr(self, "_format_cards", ()):
+            card.refresh_style()
+        super()._refresh_theme_styles()
 
     def get_format(self) -> str:
         checked = self.format_group.checkedButton()
