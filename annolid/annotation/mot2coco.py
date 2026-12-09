@@ -1,3 +1,8 @@
+"""Convert MOT-17 CSV annotations to a deterministic COCO dictionary."""
+
+from __future__ import annotations
+
+
 def mot_to_coco(mot_anno_file, image_dir):
     """Convert the MOT-17 annotation file to the COCO format.
 
@@ -8,34 +13,36 @@ def mot_to_coco(mot_anno_file, image_dir):
     Returns:
     - coco_format (dict): A dictionary in the COCO format, containing the annotations and meta information.
     """
+    _ = image_dir
     coco_format = {"images": [], "categories": [], "annotations": []}
 
-    # Load the MOT-17 annotation file
-    with open(mot_anno_file, "r") as f:
+    with open(mot_anno_file, "r", encoding="utf-8") as f:
         anno_data = f.readlines()
 
-    # Split the data into annotations (skip the first row header)
-    annotations = anno_data[1:]
+    parsed_rows = []
+    for raw_line in anno_data[1:]:
+        line = raw_line.strip()
+        if not line:
+            continue
+        cols = line.split(",")
+        if len(cols) < 6:
+            continue
+        parsed_rows.append(cols)
 
-    # Get the unique image names and add them to the images list
-    image_names = list(set([x.strip().split(",")[0] for x in annotations]))
-    for idx, image_name in enumerate(image_names):
+    image_names = sorted({cols[0] for cols in parsed_rows})
+    image_name_to_id = {name: idx + 1 for idx, name in enumerate(image_names)}
+    for image_name, image_id in image_name_to_id.items():
         coco_format["images"].append(
-            {"id": idx + 1, "file_name": image_name, "width": None, "height": None}
+            {"id": image_id, "file_name": image_name, "width": None, "height": None}
         )
 
-    # Add the categories
     coco_format["categories"].append(
         {"id": 1, "name": "person", "supercategory": "person"}
     )
 
-    # Add the annotations
-    for idx, annotation in enumerate(annotations):
-        anno_data = annotation.strip().split(",")
-        image_id = image_names.index(anno_data[0]) + 1
-        xmin, ymin, w, h = map(
-            float, [anno_data[2], anno_data[3], anno_data[4], anno_data[5]]
-        )
+    for idx, cols in enumerate(parsed_rows):
+        image_id = image_name_to_id[cols[0]]
+        xmin, ymin, w, h = map(float, [cols[2], cols[3], cols[4], cols[5]])
 
         coco_format["annotations"].append(
             {

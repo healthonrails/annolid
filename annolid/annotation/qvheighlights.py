@@ -4,13 +4,13 @@ from annolid.annotation.timestamps import (
     convert_timestamp_to_seconds,
     convert_time_to_frame_number,
 )
+from annolid.utils.atomic_io import atomic_write_text
 
 
 def write_jsonl_file(dataset, output_file):
-    with open(output_file, "w") as file:
-        for annotation in dataset:
-            json.dump(annotation, file)
-            file.write("\n")
+    lines = [json.dumps(annotation) for annotation in dataset]
+    content = ("\n".join(lines) + "\n") if lines else ""
+    atomic_write_text(output_file, content, encoding="utf-8")
 
 
 def convert_csv_to_json(csv_file, query=None, output_file_path="output.jsonl"):
@@ -48,23 +48,29 @@ def convert_csv_to_json(csv_file, query=None, output_file_path="output.jsonl"):
         }
     """
     dataset = []
-    with open(csv_file, "r") as file:
+    with open(csv_file, "r", encoding="utf-8") as file:
         reader = csv.reader(file)
-        next(reader)  # Read and skip header line
-        clip_id = 0
+        next(reader, None)  # Read and skip header line
+        qid = None
+        start_frame_id = None
+        event_start = None
         for row in reader:
-            timestamp, frame_number = row
+            if len(row) < 2:
+                continue
+            timestamp, frame_number = row[0], row[1]
             frame_number = frame_number.strip()
             if frame_number.endswith("'event_start')"):
                 qid = int(frame_number.split(",")[0].strip("("))
                 start_frame_id = convert_time_to_frame_number(timestamp)
                 event_start = convert_timestamp_to_seconds(timestamp)
             elif frame_number.endswith("'event_end')"):
+                if qid is None or start_frame_id is None or event_start is None:
+                    continue
                 event_end = convert_timestamp_to_seconds(timestamp)
                 end_frame_id = convert_time_to_frame_number(timestamp)
                 vid = f"{qid}_{event_start}_{event_end}"
                 relevant_windows = [[start_frame_id, end_frame_id]]
-                duration = end_frame_id - start_frame_id + 1
+                duration = max(0, end_frame_id - start_frame_id + 1)
                 relevant_clip_ids = [i for i in range(duration // 2)]
                 saliency_scores = [[4] * 3 for _ in relevant_clip_ids]
 
@@ -78,8 +84,9 @@ def convert_csv_to_json(csv_file, query=None, output_file_path="output.jsonl"):
                     "saliency_scores": saliency_scores,
                 }
                 dataset.append(annotation)
-
-                clip_id += 1
+                qid = None
+                start_frame_id = None
+                event_start = None
 
     # Write the dataset to a JSONL file
     write_jsonl_file(dataset, output_file_path)
