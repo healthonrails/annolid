@@ -42,6 +42,7 @@ Annolid brings image and video annotation, instance segmentation, multi-animal t
 | Follow body parts | Propagate named keypoints with DINOv3, TAPNext ONNX, or CoWTracker workflows. |
 | Score and analyze behavior | Record events with Timeline and Flags; export time budgets, bout counts, and zone metrics. |
 | Run reproducible model jobs | Train, predict, and evaluate through model plugins with `annolid-run`. |
+| Audit, diff, merge & back up projects | Run Project Health Doctor, compare runs with canvas ghost overlays, sync/merge dual-storage annotations, and create SHA-256 verified snapshots. |
 | Work with large images | Use optional tiled TIFF backends and atlas overlays. |
 | Use an assistant in the GUI | Open Annolid Bot for multimodal assistance, model execution, and optional tool integrations. |
 
@@ -203,6 +204,7 @@ See the [labeling guide](docs/labeling_guide.md) (what to label, shape choices, 
 | Workflow | Guide |
 | --- | --- |
 | Pretrained models by behavioral paradigm & few-shot fine-tuning | [Pretrained Model Zoo](docs/model_zoo.md) |
+| Project health doctor, run diff, sync/merge & checksummed snapshots | [Project Health & Annotation Ops](docs/project_health_and_annotation_ops.md) |
 | Behavior events, Timeline, and Flags | [Behavior labeling](docs/tutorials/behavior_timeline_flags_bot.md) |
 | Unsupervised behavioral syllables (Keypoint-MoSeq) | [Keypoint-MoSeq Studio](docs/keypoint_moseq.md), [Step-by-Step Tutorial](docs/tutorials/keypoint_moseq_studio_tutorial.md) |
 | Zones and assay summaries | [Zone Analysis](docs/zone_analysis.md) |

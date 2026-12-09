@@ -51,7 +51,7 @@ annolid-run behavior-irr rater_1.csv rater_2.csv --schema project.annolid.json -
 annolid-run behavior-cohort ./scored_csvs/ --metadata-csv unblind_key.csv --summary-csv cohort_summary.csv --transitions-csv cohort_transitions.csv
 ```
 
-Project health diagnostics, NDJSON annotation store compaction, dual-storage sync/merge, and run-comparison diff commands:
+Project health diagnostics, NDJSON annotation store compaction, dual-storage sync/merge, run-comparison diff, and checksummed snapshot/restore commands (see [Project Health, Diff, Merge, and Annotation Operations](project_health_and_annotation_ops.md)):
 
 ```bash
 annolid-run doctor ./my_project/ --training-ready
@@ -64,6 +64,8 @@ annolid-run annotations materialize ./session_results/ --to-json --output ./expo
 annolid-run annotations materialize ./exported_json/ --to-ndjson --output ./session_results/
 annolid-run annotations merge ./rater_a/ ./rater_b/ --output ./merged_results/ --strategy union --dry-run
 annolid-run annotations relabel ./session_results/ --from mouse_old --to mouse_1 --dry-run
+annolid-run annotations snapshot ./my_project/ --output ./backups/session1_snapshot.zip
+annolid-run annotations restore ./backups/session1_snapshot.zip --output ./my_project/ --dry-run
 ```
 
 Security-focused agent commands:
@@ -121,6 +123,7 @@ For full precedence rules, CLI `--run-config` templates, environment variables, 
 - [uv Setup](install_with_uv.md)
 - [One-Line Installer](one_line_install_choices.md)
 - [Workflows](workflows.md)
+- [Project Health, Diff, Merge & Snapshots](project_health_and_annotation_ops.md)
 - [Featured Walkthrough (`mouse083_task1_annotator1`)](tutorials/mouse083_resident_intruder_showcase.md)
 - [Reporting and Statistics](reporting_and_statistics.md)
 - [Two-Mouse 3D Simulation](two_mice_simulation.md)

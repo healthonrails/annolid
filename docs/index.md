@@ -17,6 +17,7 @@
     <a href="getting_started/">Getting Started in 20 minutes</a>
     <a href="installation/">Install Annolid</a>
     <a href="workflows/">Follow core workflows</a>
+    <a href="project_health_and_annotation_ops/">Project Health, Diff, Merge &amp; Snapshots</a>
     <a href="model_zoo/">Pretrained Model Zoo</a>
     <a href="reporting_and_statistics/">Analysis &amp; Reporting Studio</a>
     <a href="two_mice_simulation/">Two-Mouse &amp; Fly-Brain 3D Simulation</a>
@@ -104,6 +105,11 @@
     <h3>Workflow Execution</h3>
     <p>Run GUI and CLI tasks with explicit command patterns that can be repeated.</p>
     <a href="workflows/">Open workflows</a>
+  </article>
+  <article class="ann-card">
+    <h3>Project Health &amp; Annotation Ops</h3>
+    <p>Run health diagnostics, diff runs with ghost overlays, sync/merge dual storage, and snapshot/restore with SHA-256 verification.</p>
+    <a href="project_health_and_annotation_ops/">Open project health &amp; ops guide</a>
   </article>
   <article class="ann-card">
     <h3>Zone Analysis</h3>
