@@ -339,6 +339,7 @@ class CanvasPaintingMixin:
                         image_height=image_height,
                     )
 
+            self._draw_diff_ghost_overlay(p)
             self._draw_selected_explicit_landmark_pair_points(p)
             if self.current:
                 self.current.paint(p)
@@ -380,3 +381,80 @@ class CanvasPaintingMixin:
         if self.pixmap is not None and not self.pixmap.isNull():
             return self.scale * self.pixmap.size()
         return super().minimumSizeHint()
+
+    def _draw_diff_ghost_overlay(self, p: QtGui.QPainter) -> None:
+        """Draw non-destructive Run-B ghost shapes on top of canvas annotations."""
+        ghosts = getattr(self, "_diff_ghost_shapes", None)
+        if not ghosts:
+            return
+        source_tag = str(getattr(self, "_diff_ghost_source_label", "Run B") or "Run B")
+        scale = max(0.05, float(getattr(self, "scale", 1.0) or 1.0))
+        pen_width = max(1.2, 2.0 / scale)
+        stroke_color = QtGui.QColor(0, 220, 255, 225)
+        fill_color = QtGui.QColor(0, 220, 255, 42)
+        tag_bg = QtGui.QColor(12, 24, 36, 185)
+        tag_fg = QtGui.QColor(180, 245, 255, 240)
+
+        p.save()
+        try:
+            pen = QtGui.QPen(stroke_color, pen_width, QtCore.Qt.DashLine)
+            pen.setCosmetic(False)
+            p.setPen(pen)
+            p.setBrush(QtGui.QBrush(fill_color))
+
+            font = QtGui.QFont(p.font())
+            font.setPointSizeF(max(7.0, 10.0 / scale))
+            p.setFont(font)
+
+            for item in ghosts:
+                pts_raw = item.get("points") or []
+                qpts = [
+                    QtCore.QPointF(float(pt[0]), float(pt[1]))
+                    for pt in pts_raw
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2
+                ]
+                if not qpts:
+                    continue
+                shape_type = str(item.get("shape_type") or "polygon").lower()
+                label = str(item.get("label") or "").strip()
+
+                if shape_type in {"point", "points"} or len(qpts) == 1:
+                    r = max(3.0, 5.0 / scale)
+                    p.setBrush(QtGui.QBrush(stroke_color))
+                    for pt in qpts:
+                        p.drawEllipse(pt, r, r)
+                    p.setBrush(QtGui.QBrush(fill_color))
+                elif shape_type == "rectangle" and len(qpts) >= 2:
+                    rect = QtCore.QRectF(qpts[0], qpts[1]).normalized()
+                    p.drawRect(rect)
+                elif shape_type == "circle" and len(qpts) >= 2:
+                    center = qpts[0]
+                    edge = qpts[1]
+                    radius = (
+                        (edge.x() - center.x()) ** 2 + (edge.y() - center.y()) ** 2
+                    ) ** 0.5
+                    p.drawEllipse(center, radius, radius)
+                elif shape_type in {"line", "linestrip"}:
+                    p.setBrush(QtCore.Qt.NoBrush)
+                    p.drawPolyline(QtGui.QPolygonF(qpts))
+                    p.setBrush(QtGui.QBrush(fill_color))
+                else:
+                    p.drawPolygon(QtGui.QPolygonF(qpts))
+
+                if label:
+                    tag = f"[{source_tag}] {label}"
+                    anchor = qpts[0]
+                    fm = QtGui.QFontMetricsF(font)
+                    pad = max(2.0, 3.0 / scale)
+                    tw = fm.horizontalAdvance(tag) + 2 * pad
+                    th = fm.height() + pad
+                    box = QtCore.QRectF(anchor.x(), anchor.y() - th, tw, th)
+                    p.save()
+                    p.setPen(QtCore.Qt.NoPen)
+                    p.setBrush(QtGui.QBrush(tag_bg))
+                    p.drawRoundedRect(box, 2.0, 2.0)
+                    p.setPen(QtGui.QPen(tag_fg))
+                    p.drawText(box, QtCore.Qt.AlignCenter, tag)
+                    p.restore()
+        finally:
+            p.restore()

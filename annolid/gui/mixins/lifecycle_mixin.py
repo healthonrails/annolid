@@ -144,6 +144,26 @@ class LifecycleMixin:
                     "Failed stopping tracking sidecar worker during cleanup: %s", exc
                 )
 
+        dino_controller = getattr(self, "dino_controller", None)
+        if dino_controller is not None and callable(
+            getattr(dino_controller, "close", None)
+        ):
+            try:
+                dino_controller.close()
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug(
+                    "Failed stopping DINO background workers during cleanup: %s", exc
+                )
+
+        bg_tasks = getattr(self, "_background_task_manager", None)
+        if bg_tasks is not None and callable(getattr(bg_tasks, "shutdown", None)):
+            try:
+                bg_tasks.shutdown(wait_ms=1000)
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug(
+                    "Failed stopping background task manager during cleanup: %s", exc
+                )
+
         release_audio_loader = getattr(self, "_release_audio_loader", None)
         if callable(release_audio_loader):
             try:
@@ -162,7 +182,12 @@ class LifecycleMixin:
                 )
 
         self._stop_frame_loader()
-        self._stop_csv_worker()
+        stop_csv_worker = getattr(self, "_stop_csv_worker", None)
+        if callable(stop_csv_worker):
+            try:
+                stop_csv_worker()
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug("Failed stopping CSV worker during cleanup: %s", exc)
         cancel_dir_scan = getattr(self, "_cancel_import_dir_scan", None)
         if callable(cancel_dir_scan):
             try:
@@ -196,8 +221,8 @@ class LifecycleMixin:
                     "Failed cancelling agent analysis during cleanup: %s",
                     exc,
                 )
-        quit_and_wait(self.frame_worker, "Thank you!")
-        quit_and_wait(self.seg_train_thread, "See you next time!")
+        quit_and_wait(getattr(self, "frame_worker", None), "Thank you!")
+        quit_and_wait(getattr(self, "seg_train_thread", None), "See you next time!")
         startup_update_worker = getattr(self, "_startup_update_worker", None)
         if startup_update_worker is not None:
             try:
@@ -223,7 +248,7 @@ class LifecycleMixin:
                     req_interrupt()
                 except RuntimeError:
                     pass
-        quit_and_wait(self.seg_pred_thread, "Bye!")
+        quit_and_wait(getattr(self, "seg_pred_thread", None), "Bye!")
         if hasattr(self, "yolo_training_manager") and self.yolo_training_manager:
             self.yolo_training_manager.cleanup()
         if (
@@ -236,13 +261,18 @@ class LifecycleMixin:
                 self.ai_chat_manager.cleanup()
             except (AttributeError, RuntimeError, TypeError) as exc:
                 logger.debug("Failed cleaning up AI chat manager: %s", exc)
-        for dialog_attr in ("_training_dashboard_dialog", "_analysis_studio_dialog"):
+        for dialog_attr in (
+            "_training_dashboard_dialog",
+            "_analysis_studio_dialog",
+            "_annotation_diff_dialog",
+        ):
             try:
                 dialog = getattr(self, dialog_attr, None)
                 if dialog is not None:
                     dialog.close()
             except (AttributeError, RuntimeError, TypeError) as exc:
                 logger.debug("Failed closing %s during cleanup: %s", dialog_attr, exc)
+        self._active_diff_ghost_overlay = None
         try:
             from annolid.gui.tensorboard import stop_tensorboard
 

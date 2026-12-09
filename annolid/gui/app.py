@@ -436,6 +436,10 @@ class AnnolidWindow(AnnolidWindowMixinBundle, AnnolidWindowBase):
         self._setup_open_pdf_action()
         self._setup_label_collection_action()
         self._setup_log_manager_action()
+        self._setup_project_doctor_action()
+        self._setup_annotation_diff_action()
+        self._setup_compact_annotations_action()
+        self.setup_background_tasks_dock()
 
         self.populateModeActions()
 

@@ -258,6 +258,8 @@ class Canvas(
         self._pca_map_pixmap = None
         self._depth_preview_pixmap = None
         self._flow_preview_pixmap = None
+        self._diff_ghost_shapes: list[dict] = []
+        self._diff_ghost_source_label: str = "Run B"
         self._pose_schema: PoseSchema | None = None
         self._show_pose_edges: bool = False
         self._show_pose_bboxes: bool = True
@@ -1192,6 +1194,7 @@ class Canvas(
         self._pca_map_pixmap = None
         self._depth_preview_pixmap = None
         self._flow_preview_pixmap = None
+        self._diff_ghost_shapes = []
         self._is_negative_frame = False
         if clear_trails:
             self._pose_trail_history = {}
@@ -1212,3 +1215,38 @@ class Canvas(
 
     def _resolve_polygon_shape_conflicts_fn(self):
         return resolve_polygon_shape_conflicts
+
+    def setDiffGhostShapes(
+        self,
+        shapes,
+        *,
+        source_label: str = "Run B",
+    ) -> None:
+        """Render non-destructive candidate-run shapes without mutating ``self.shapes``."""
+        normalized: list[dict] = []
+        for item in shapes or ():
+            if isinstance(item, dict):
+                pts = item.get("points")
+                if isinstance(pts, list) and pts:
+                    normalized.append(
+                        {
+                            "label": str(item.get("label") or ""),
+                            "shape_type": str(
+                                item.get("shape_type") or "polygon"
+                            ).lower(),
+                            "points": [list(pt) for pt in pts if len(pt) >= 2],
+                        }
+                    )
+        self._diff_ghost_shapes = normalized
+        self._diff_ghost_source_label = str(source_label or "Run B")
+        self.update()
+
+    def clearDiffGhostShapes(self) -> None:
+        """Clear any non-destructive diff ghost overlay shapes."""
+        if self._diff_ghost_shapes:
+            self._diff_ghost_shapes = []
+            self.update()
+
+    def diffGhostShapes(self) -> list[dict]:
+        """Return a shallow copy of the current non-destructive diff ghost shapes."""
+        return [dict(item) for item in self._diff_ghost_shapes]

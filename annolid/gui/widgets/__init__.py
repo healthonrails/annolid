@@ -88,6 +88,22 @@ _LAZY_EXPORTS = {
         "annolid.gui.widgets.embedding_search_widget",
         "EmbeddingSearchWidget",
     ),
+    "BackgroundTasksDock": (
+        "annolid.gui.widgets.background_tasks_dock",
+        "BackgroundTasksDock",
+    ),
+    "BackgroundTasksWidget": (
+        "annolid.gui.widgets.background_tasks_dock",
+        "BackgroundTasksWidget",
+    ),
+    "AnnotationDiffDialog": (
+        "annolid.gui.widgets.annotation_diff_dialog",
+        "AnnotationDiffDialog",
+    ),
+    "ProjectDoctorDialog": (
+        "annolid.gui.widgets.project_doctor_dialog",
+        "ProjectDoctorDialog",
+    ),
     "BatchRelabelDialog": (
         "annolid.gui.widgets.batch_relabel_dialog",
         "BatchRelabelDialog",
@@ -159,6 +175,9 @@ def __getattr__(name: str):
 __all__ = [
     "AgentRunDialog",
     "AnnolidLabelDialog",
+    "AnnotationDiffDialog",
+    "BackgroundTasksDock",
+    "BackgroundTasksWidget",
     "BatchRelabelDialog",
     "CanvasScreenshotWidget",
     "ConvertCOCO2LabelMeDialog",
@@ -185,6 +204,7 @@ __all__ = [
     "LogManagerDialog",
     "PreferencesDialog",
     "ProgressingWindow",
+    "ProjectDoctorDialog",
     "ProjectWizard",
     "QualityControlDialog",
     "RealtimeControlWidget",

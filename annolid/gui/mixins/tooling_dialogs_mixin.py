@@ -6,23 +6,30 @@ from pathlib import Path
 
 from qtpy import QtCore, QtGui, QtWidgets
 
-from annolid.annotation.pose_schema import PoseSchema, find_pose_schema_in_dir
-from annolid.domain import (
-    DEFAULT_SCHEMA_FILENAME,
-    default_behavior_spec,
-    save_behavior_spec,
-)
-from annolid.gui.keypoint_catalog import (
-    extract_labels_from_uniq_label_list,
-    merge_keypoint_lists,
-)
+from annolid.annotation.pose_schema import PoseSchema
+from annolid.gui.controllers._binding import resolve_window_controller
+from annolid.gui.controllers.studio_dialogs_controller import StudioDialogsController
 from annolid.gui.cursor_utils import set_widget_busy_cursor
 from annolid.gui.window_base import newAction
 from annolid.utils.logger import logger
 
 
+def _studio_dialogs_controller_for(host: object) -> StudioDialogsController:
+    return resolve_window_controller(
+        host,
+        mixin_cls=ToolingDialogsMixin,
+        prop_name="studio_dialogs_controller",
+        cache_attr="_studio_dialogs_controller",
+        factory=StudioDialogsController,
+    )
+
+
 class ToolingDialogsMixin:
     """UI actions and utility dialogs for tools, conversion, and schemas."""
+
+    @property
+    def studio_dialogs_controller(self) -> StudioDialogsController:
+        return _studio_dialogs_controller_for(self)
 
     def _setup_canvas_screenshot_action(self):
         action = functools.partial(newAction, self)
@@ -87,6 +94,269 @@ class ToolingDialogsMixin:
         file_menu = getattr(self.menus, "file", None)
         if file_menu is not None:
             file_menu.addAction(self.manage_logs_action)
+
+    def ensure_background_task_manager(self):
+        manager = getattr(self, "_background_task_manager", None)
+        if manager is None:
+            from annolid.gui.background_tasks import BackgroundTaskManager
+
+            parent_obj = self if isinstance(self, QtCore.QObject) else None
+            manager = BackgroundTaskManager(parent=parent_obj)
+            self._background_task_manager = manager
+        return manager
+
+    @property
+    def background_task_manager(self):
+        return self.ensure_background_task_manager()
+
+    def setup_background_tasks_dock(self) -> None:
+        if getattr(self, "background_tasks_dock", None) is not None:
+            return
+        from annolid.gui.widgets.background_tasks_dock import BackgroundTasksDock
+
+        manager = self.ensure_background_task_manager()
+        parent_widget = self if isinstance(self, QtWidgets.QWidget) else None
+        dock = BackgroundTasksDock(manager, parent=parent_widget)
+        dock.hide()
+        self.background_tasks_dock = dock
+        add_dock = getattr(self, "addDockWidget", None)
+        if callable(add_dock):
+            add_dock(QtCore.Qt.BottomDockWidgetArea, dock)
+        view_menu = getattr(getattr(self, "menus", None), "view", None)
+        if view_menu is not None:
+            view_menu.addAction(dock.toggleViewAction())
+
+    def show_background_tasks_dock(self) -> None:
+        if getattr(self, "background_tasks_dock", None) is None:
+            self.setup_background_tasks_dock()
+        dock = getattr(self, "background_tasks_dock", None)
+        if dock is not None:
+            try:
+                dock.show()
+                dock.raise_()
+            except RuntimeError:
+                logger.debug(
+                    "Ignored showing BackgroundTasksDock after teardown.",
+                    exc_info=True,
+                )
+
+    def _apply_diff_ghost_overlay(self, frame_number: int, shapes: list) -> None:
+        self._active_diff_ghost_overlay = (int(frame_number), list(shapes or []))
+        canvas = getattr(self, "canvas", None)
+        if canvas is None or not callable(getattr(canvas, "setDiffGhostShapes", None)):
+            return
+        current_frame = getattr(self, "frame_number", None)
+        try:
+            if current_frame is not None and int(current_frame) == int(frame_number):
+                canvas.setDiffGhostShapes(self._active_diff_ghost_overlay[1])
+        except (TypeError, ValueError, RuntimeError):
+            logger.debug(
+                "Failed applying immediate diff ghost overlay for frame %s",
+                frame_number,
+                exc_info=True,
+            )
+
+    def _clear_diff_ghost_overlay(self) -> None:
+        self._active_diff_ghost_overlay = None
+        canvas = getattr(self, "canvas", None)
+        if canvas is not None and callable(
+            getattr(canvas, "clearDiffGhostShapes", None)
+        ):
+            try:
+                canvas.clearDiffGhostShapes()
+            except RuntimeError:
+                logger.debug(
+                    "Ignored clearing diff ghost overlay after canvas teardown.",
+                    exc_info=True,
+                )
+
+    def _setup_project_doctor_action(self) -> None:
+        action = functools.partial(newAction, self)
+        self.project_doctor_action = action(
+            self.tr("Project && Storage &Health Doctor..."),
+            self._open_project_doctor_dialog,
+            None,
+            "open",
+            self.tr(
+                "Audit project/results dual-storage integrity (.json and *_annotations.ndjson) and run safe atomic repair."
+            ),
+            enabled=True,
+        )
+        file_menu = getattr(self.menus, "file", None)
+        if file_menu is not None:
+            file_menu.addAction(self.project_doctor_action)
+
+    def _open_project_doctor_dialog(self) -> None:
+        from annolid.gui.widgets.project_doctor_dialog import ProjectDoctorDialog
+
+        initial = (
+            getattr(self, "video_results_folder", None)
+            or getattr(self, "lastOpenDir", None)
+            or None
+        )
+        manager = self.ensure_background_task_manager()
+        parent_widget = self if isinstance(self, QtWidgets.QWidget) else None
+        dlg = ProjectDoctorDialog(
+            initial_path=initial,
+            task_manager=manager,
+            parent=parent_widget,
+        )
+        dlg.exec_()
+
+    def _setup_annotation_diff_action(self) -> None:
+        action = functools.partial(newAction, self)
+        self.annotation_diff_action = action(
+            self.tr("Compare Annotation &Runs (Diff)..."),
+            self._open_annotation_diff_dialog,
+            None,
+            "open",
+            self.tr(
+                "Compare two dual-storage annotation or tracking runs (IoU, OKS, and top divergent frames)."
+            ),
+            enabled=True,
+        )
+        file_menu = getattr(self.menus, "file", None)
+        if file_menu is not None:
+            file_menu.addAction(self.annotation_diff_action)
+
+    def _open_annotation_diff_dialog(self) -> None:
+        from annolid.gui.widgets.annotation_diff_dialog import AnnotationDiffDialog
+
+        existing = getattr(self, "_annotation_diff_dialog", None)
+        if existing is not None:
+            try:
+                existing.show()
+                existing.raise_()
+                existing.activateWindow()
+                return
+            except RuntimeError:
+                self._annotation_diff_dialog = None
+
+        initial_a = (
+            getattr(self, "video_results_folder", None)
+            or getattr(self, "lastOpenDir", None)
+            or None
+        )
+        manager = self.ensure_background_task_manager()
+        parent_widget = self if isinstance(self, QtWidgets.QWidget) else None
+        dlg = AnnotationDiffDialog(
+            initial_run_a=initial_a,
+            task_manager=manager,
+            parent=parent_widget,
+        )
+        dlg.setModal(False)
+        dlg.diff_ghost_requested.connect(self._apply_diff_ghost_overlay)
+        dlg.diff_ghost_cleared.connect(self._clear_diff_ghost_overlay)
+        set_frame = getattr(self, "set_frame_number", None)
+        if callable(set_frame):
+            dlg.frame_jump_requested.connect(set_frame)
+
+        def _clear_dialog_ref(_result: int = 0, target=dlg) -> None:
+            if getattr(self, "_annotation_diff_dialog", None) is target:
+                self._annotation_diff_dialog = None
+
+        dlg.finished.connect(_clear_dialog_ref)
+        self._annotation_diff_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _setup_compact_annotations_action(self) -> None:
+        action = functools.partial(newAction, self)
+        self.compact_annotations_action = action(
+            self.tr("Compact Annotation &Stores..."),
+            self.compact_annotation_stores_in_background,
+            None,
+            "open",
+            self.tr(
+                "Atomically compact superseded rows in *_annotations.ndjson stores in the background."
+            ),
+            enabled=True,
+        )
+        file_menu = getattr(self.menus, "file", None)
+        if file_menu is not None:
+            file_menu.addAction(self.compact_annotations_action)
+
+    def compact_annotation_stores_in_background(
+        self,
+        target_dir: str | Path | None = None,
+        *,
+        backup: bool = True,
+    ) -> str | None:
+        """Compact ``*_annotations.ndjson`` stores asynchronously via BackgroundTaskManager."""
+        if not target_dir or isinstance(target_dir, bool):
+            default_dir = str(
+                getattr(self, "video_results_folder", None)
+                or getattr(self, "lastOpenDir", None)
+                or Path.home()
+            )
+            parent_widget = self if isinstance(self, QtWidgets.QWidget) else None
+            selected = QtWidgets.QFileDialog.getExistingDirectory(
+                parent_widget,
+                self.tr("Select Folder to Compact *_annotations.ndjson Stores"),
+                default_dir,
+            )
+            if not selected:
+                return None
+            target = Path(selected)
+        else:
+            target = Path(target_dir)
+
+        from annolid.services.annotation_ops import compact_annotation_stores
+
+        manager = self.ensure_background_task_manager()
+        self.show_background_tasks_dock()
+
+        def _worker(cancel_event, report_progress):
+            return compact_annotation_stores(
+                target,
+                dry_run=False,
+                backup=backup,
+                sort_by_frame=True,
+                recursive=True,
+                cancel_check=cancel_event.is_set,
+                progress_cb=report_progress,
+            )
+
+        def _on_result(results) -> None:
+            removed = sum(item.redundant_lines_removed for item in results)
+            saved = sum(item.bytes_saved for item in results)
+            msg = (
+                f"Compacted {len(results)} store(s): "
+                f"removed {removed} redundant row(s), saved {saved} bytes."
+            )
+            status_bar_fn = getattr(self, "statusBar", None)
+            if callable(status_bar_fn):
+                try:
+                    sb = status_bar_fn()
+                    if sb is not None:
+                        sb.showMessage(msg, 6000)
+                except RuntimeError:
+                    logger.debug(
+                        "Ignored statusBar update after teardown during compaction.",
+                        exc_info=True,
+                    )
+
+        def _on_error(err: str) -> None:
+            status_bar_fn = getattr(self, "statusBar", None)
+            if callable(status_bar_fn):
+                try:
+                    sb = status_bar_fn()
+                    if sb is not None:
+                        sb.showMessage(f"Annotation compaction failed: {err}", 8000)
+                except RuntimeError:
+                    logger.debug(
+                        "Ignored statusBar error update after teardown.",
+                        exc_info=True,
+                    )
+
+        return manager.submit(
+            f"Compact NDJSON ({target.name})",
+            _worker,
+            category="storage",
+            on_result=_on_result,
+            on_error=_on_error,
+        )
 
     def _open_label_collection_dialog(self) -> None:
         from annolid.gui.widgets.label_collection_dialog import LabelCollectionDialog
@@ -770,56 +1040,9 @@ class ToolingDialogsMixin:
 
     def open_pose_workbench(self, *, initial_tab: str = "eval") -> None:
         """Open the non-modal Pose Estimation Workbench (Eval, Filter, Outliers, Kinematics, Video/Swap)."""
-        try:
-            from annolid.gui.widgets.pose_workbench_dialog import PoseWorkbenchDialog
-
-            dialog = getattr(self, "_pose_workbench_dialog", None)
-            if dialog is None:
-                dialog = PoseWorkbenchDialog(
-                    owner_window=self,
-                    initial_tab=initial_tab,
-                    parent=self,
-                )
-                jump_fn = getattr(self, "_jump_to_frame_from_log", None)
-                if callable(jump_fn):
-                    dialog.jumpToFrameRequested.connect(jump_fn)
-                open_dir_fn = getattr(self, "importDirImages", None)
-                if callable(open_dir_fn):
-                    dialog.openDirectoryRequested.connect(open_dir_fn)
-                queue_fn = getattr(self, "_queue_frames_for_labeling", None)
-                if callable(queue_fn) and hasattr(dialog, "queueFramesRequested"):
-                    dialog.queueFramesRequested.connect(
-                        lambda indices, vpath, reasons: queue_fn(
-                            indices,
-                            video_path=vpath,
-                            task="pose",
-                            algo="pose_outliers",
-                            feature_backend="pose_metrics",
-                            reasons_by_frame=reasons,
-                            role="pose_outlier",
-                        )
-                    )
-                if hasattr(dialog, "correctionApplied"):
-                    dialog.correctionApplied.connect(
-                        self._on_identity_governor_repair_applied
-                    )
-                dialog.finished.connect(
-                    lambda *_: setattr(self, "_pose_workbench_dialog", None)
-                )
-                dialog.destroyed.connect(
-                    lambda *_: setattr(self, "_pose_workbench_dialog", None)
-                )
-                self._pose_workbench_dialog = dialog
-            else:
-                dialog.workbench.apply_owner_context()
-                dialog.workbench.select_tab(initial_tab)
-
-            dialog.show()
-            dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
-            dialog.raise_()
-            dialog.activateWindow()
-        except Exception as exc:
-            logger.debug("Could not open Pose Estimation Workbench: %s", exc)
+        _studio_dialogs_controller_for(self).open_pose_workbench(
+            initial_tab=initial_tab
+        )
 
     def open_fastpose_studio(
         self,
@@ -829,440 +1052,32 @@ class ToolingDialogsMixin:
         initial_weights: str | None = None,
     ) -> None:
         """Open the non-modal FastPose Studio (Train, Infer, Export/Process, Benchmark & Reports)."""
-        try:
-            from annolid.gui.widgets.fastpose_studio_dialog import FastPoseStudioDialog
-
-            dialog = getattr(self, "_fastpose_studio_dialog", None)
-            if dialog is None:
-                dialog = FastPoseStudioDialog(
-                    owner_window=self,
-                    initial_tab=initial_tab,
-                    parent=self,
-                )
-                open_dir_fn = getattr(self, "importDirImages", None)
-                if callable(open_dir_fn):
-                    dialog.openDirectoryRequested.connect(open_dir_fn)
-                open_wb_fn = getattr(self, "open_pose_workbench", None)
-                if callable(open_wb_fn):
-                    dialog.openPoseWorkbenchRequested.connect(
-                        lambda tab: open_wb_fn(initial_tab=str(tab or "eval"))
-                    )
-                dialog.finished.connect(
-                    lambda *_: setattr(self, "_fastpose_studio_dialog", None)
-                )
-                dialog.destroyed.connect(
-                    lambda *_: setattr(self, "_fastpose_studio_dialog", None)
-                )
-                self._fastpose_studio_dialog = dialog
-            else:
-                dialog.studio.apply_owner_context()
-                dialog.studio.refresh_discovered_models()
-                dialog.studio.select_tab(initial_tab)
-
-            if initial_data_source and hasattr(dialog.studio, "set_train_source"):
-                dialog.studio.set_train_source(str(initial_data_source))
-            if initial_weights and hasattr(dialog.studio, "set_infer_weights"):
-                dialog.studio.set_infer_weights(str(initial_weights))
-
-            dialog.show()
-            dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
-            dialog.raise_()
-            dialog.activateWindow()
-        except Exception as exc:
-            logger.debug("Could not open FastPose Studio: %s", exc)
+        _studio_dialogs_controller_for(self).open_fastpose_studio(
+            initial_tab=initial_tab,
+            initial_data_source=initial_data_source,
+            initial_weights=initial_weights,
+        )
 
     def open_keypoint_moseq_studio(self, *, initial_tab: str = "setup") -> None:
         """Open the non-modal Keypoint-MoSeq Studio (PCA, Kappa Scan, Student-t SLDS, Syllables & Stats)."""
-        try:
-            from annolid.gui.widgets.keypoint_moseq_dialog import (
-                KeypointMoSeqStudioDialog,
-            )
-
-            dialog = getattr(self, "_keypoint_moseq_dialog", None)
-            if dialog is None:
-                dialog = KeypointMoSeqStudioDialog(
-                    owner_window=self,
-                    initial_tab=initial_tab,
-                    parent=self,
-                )
-                jump_fn = getattr(self, "_jump_to_frame_from_log", None)
-                if callable(jump_fn):
-                    dialog.jumpToFrameRequested.connect(jump_fn)
-                replay_fn = getattr(self, "_replay_frame_range", None)
-                if callable(replay_fn):
-                    dialog.replayBoutRequested.connect(replay_fn)
-                open_dir_fn = getattr(self, "importDirImages", None)
-                if callable(open_dir_fn):
-                    dialog.openDirectoryRequested.connect(open_dir_fn)
-                dialog.finished.connect(
-                    lambda *_: setattr(self, "_keypoint_moseq_dialog", None)
-                )
-                dialog.destroyed.connect(
-                    lambda *_: setattr(self, "_keypoint_moseq_dialog", None)
-                )
-                self._keypoint_moseq_dialog = dialog
-            else:
-                dialog.studio.apply_owner_context()
-                dialog.studio.select_tab(initial_tab)
-
-            dialog.show()
-            dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
-            dialog.raise_()
-            dialog.activateWindow()
-        except Exception as exc:
-            logger.debug("Could not open Keypoint-MoSeq Studio: %s", exc)
+        _studio_dialogs_controller_for(self).open_keypoint_moseq_studio(
+            initial_tab=initial_tab
+        )
 
     def open_model_zoo(self) -> None:
         """Open the non-modal Pretrained Model Zoo browser (~/.annolid/models)."""
-        try:
-            from annolid.gui.widgets.model_zoo_dialog import ModelZooDialog
-
-            dialog = getattr(self, "_model_zoo_dialog", None)
-            if dialog is None:
-                dialog = ModelZooDialog(parent=self)
-                ai_mgr = getattr(self, "ai_model_manager", None)
-                if ai_mgr is not None and hasattr(ai_mgr, "select_or_add_custom_model"):
-                    dialog.useModelRequested.connect(
-                        lambda weight_path,
-                        display_name: ai_mgr.select_or_add_custom_model(
-                            weight_path, display_name=display_name
-                        )
-                    )
-                open_infer = getattr(self, "open_inference_wizard", None)
-                if callable(open_infer):
-                    dialog.runInferenceRequested.connect(
-                        lambda weight_path: open_infer(model_path=weight_path)
-                    )
-                open_train = getattr(self, "open_training_wizard", None)
-                if callable(open_train):
-                    dialog.fineTuneRequested.connect(
-                        lambda weight_path, backend: open_train(
-                            initial_weights=weight_path,
-                            initial_backend=backend,
-                        )
-                    )
-                dialog.finished.connect(
-                    lambda *_: setattr(self, "_model_zoo_dialog", None)
-                )
-                dialog.destroyed.connect(
-                    lambda *_: setattr(self, "_model_zoo_dialog", None)
-                )
-                self._model_zoo_dialog = dialog
-            else:
-                dialog.refresh_catalog()
-
-            dialog.show()
-            dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
-            dialog.raise_()
-            dialog.activateWindow()
-        except Exception as exc:
-            logger.debug("Could not open Pretrained Model Zoo: %s", exc)
+        _studio_dialogs_controller_for(self).open_model_zoo()
 
     def open_voice_studio(self, *, initial_tab: str = "voice") -> None:
         """Open the non-modal Voice & Narration Studio (TTS, Profiles, Audio Export, Batch SRT)."""
-        try:
-            from annolid.gui.widgets.voice_studio_dialog import VoiceStudioDialog
-
-            dialog = getattr(self, "_voice_studio_dialog", None)
-            if dialog is None:
-                dialog = VoiceStudioDialog(
-                    initial_tab=initial_tab,
-                    parent=self,
-                )
-
-                def _sync_pdf_tts(_settings=None) -> None:
-                    pdf_mgr = getattr(self, "pdf_manager", None)
-                    controls = getattr(pdf_mgr, "pdf_tts_controls", None)
-                    if controls is not None and callable(
-                        getattr(controls, "reload_from_disk", None)
-                    ):
-                        controls.reload_from_disk()
-
-                dialog.studio.tts_controls.settingsChanged.connect(_sync_pdf_tts)
-                dialog.studio.tts_controls.profilesChanged.connect(_sync_pdf_tts)
-                dialog.finished.connect(
-                    lambda *_: setattr(self, "_voice_studio_dialog", None)
-                )
-                dialog.destroyed.connect(
-                    lambda *_: setattr(self, "_voice_studio_dialog", None)
-                )
-                self._voice_studio_dialog = dialog
-            else:
-                dialog.studio.refresh()
-                dialog.studio.select_tab(initial_tab)
-
-            dialog.show()
-            dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
-            dialog.raise_()
-            dialog.activateWindow()
-        except Exception as exc:
-            logger.debug("Could not open Voice & Narration Studio: %s", exc)
+        _studio_dialogs_controller_for(self).open_voice_studio(initial_tab=initial_tab)
 
     def open_ocr_studio(self, *, initial_tab: str = "frame") -> None:
         """Open the non-modal OCR Studio powered by ``llamaindex/OCRia-nano-1``."""
-        try:
-            from annolid.gui.shape import Shape
-            from annolid.gui.widgets.ocr_studio_dialog import OcrStudioDialog
-
-            def _get_current_image():
-                getter = getattr(self, "_get_pil_image_from_state", None)
-                return getter() if callable(getter) else None
-
-            def _get_selected_roi() -> tuple[int, int, int, int] | None:
-                canvas = getattr(self, "canvas", None)
-                selected = list(getattr(canvas, "selectedShapes", None) or [])
-                if not selected:
-                    return None
-                pts = list(getattr(selected[0], "points", None) or [])
-                if len(pts) < 2:
-                    return None
-                xs = [float(p.x()) for p in pts]
-                ys = [float(p.y()) for p in pts]
-                x1, y1 = max(0, int(round(min(xs)))), max(0, int(round(min(ys))))
-                x2, y2 = int(round(max(xs))), int(round(max(ys)))
-                if x2 <= x1 or y2 <= y1:
-                    return None
-                return (x1, y1, x2, y2)
-
-            def _get_current_pdf() -> str | None:
-                pdf_mgr = getattr(self, "pdf_manager", None)
-                viewer = (
-                    pdf_mgr.pdf_widget()
-                    if pdf_mgr is not None
-                    and callable(getattr(pdf_mgr, "pdf_widget", None))
-                    else None
-                )
-                if viewer is not None and callable(
-                    getattr(viewer, "current_pdf_path", None)
-                ):
-                    raw = str(viewer.current_pdf_path() or "").strip()
-                    return raw or None
-                return None
-
-            def _apply_ocr_shapes(shape_dicts, replace_existing: bool) -> int:
-                canvas = getattr(self, "canvas", None)
-                if canvas is None:
-                    return 0
-                new_shapes: list[Shape] = []
-                for sd in shape_dicts:
-                    shape_type = str(sd.get("shape_type") or "polygon")
-                    shp = Shape(
-                        label=str(sd.get("label") or "ocr_text"),
-                        shape_type=shape_type,
-                        flags=dict(sd.get("flags") or {"ocr": True}),
-                        group_id=sd.get("group_id"),
-                        description=str(sd.get("description") or ""),
-                    )
-                    shp.points = [
-                        QtCore.QPointF(float(pt[0]), float(pt[1]))
-                        for pt in (sd.get("points") or [])
-                    ]
-                    other_meta = {
-                        k: v
-                        for k, v in sd.items()
-                        if k
-                        not in {
-                            "label",
-                            "points",
-                            "shape_type",
-                            "flags",
-                            "group_id",
-                            "description",
-                            "visible",
-                        }
-                    }
-                    if other_meta:
-                        shp.other_data = other_meta
-                    if hasattr(shp, "close"):
-                        shp.close()
-                    new_shapes.append(shp)
-
-                if replace_existing:
-                    preserved = [
-                        s.copy()
-                        for s in canvas.shapes
-                        if not (
-                            bool((getattr(s, "flags", None) or {}).get("ocr"))
-                            or bool(
-                                (getattr(s, "other_data", None) or {}).get("ocr_model")
-                            )
-                        )
-                    ]
-                    self.loadShapes(preserved + new_shapes, replace=True)
-                elif new_shapes:
-                    self.loadShapes(new_shapes, replace=False)
-
-                if new_shapes or replace_existing:
-                    self.setDirty()
-                    bar = self.statusBar() if hasattr(self, "statusBar") else None
-                    if bar is not None:
-                        bar.showMessage(
-                            self.tr("OCRia-nano-1 added %d shape(s).")
-                            % len(new_shapes),
-                            5000,
-                        )
-                return len(new_shapes)
-
-            def _jump_to_frame(frame_idx: int) -> None:
-                setter = getattr(self, "set_frame_number", None)
-                if callable(setter):
-                    num_frames = int(getattr(self, "num_frames", 0) or 0)
-                    if num_frames <= 0 or 0 <= int(frame_idx) < num_frames:
-                        setter(int(frame_idx))
-
-            def _get_current_frame_token() -> tuple[object, object, object]:
-                return (
-                    getattr(self, "filename", None),
-                    getattr(self, "video_file", None),
-                    getattr(
-                        self,
-                        "current_frame_index",
-                        getattr(self, "frame_index", None),
-                    ),
-                )
-
-            dialog = getattr(self, "_ocr_studio_dialog", None)
-            if dialog is None:
-                dialog = OcrStudioDialog(
-                    initial_tab=initial_tab,
-                    current_image_getter=_get_current_image,
-                    current_roi_getter=_get_selected_roi,
-                    current_video_getter=lambda: getattr(self, "video_file", None),
-                    current_pdf_getter=_get_current_pdf,
-                    frame_token_getter=_get_current_frame_token,
-                    apply_shapes_callback=_apply_ocr_shapes,
-                    parent=self,
-                )
-                dialog.studio.jumpToFrameRequested.connect(_jump_to_frame)
-                dialog.finished.connect(
-                    lambda *_: setattr(self, "_ocr_studio_dialog", None)
-                )
-                dialog.destroyed.connect(
-                    lambda *_: setattr(self, "_ocr_studio_dialog", None)
-                )
-                self._ocr_studio_dialog = dialog
-            else:
-                dialog.studio.refresh()
-                dialog.studio.select_tab(initial_tab)
-
-            dialog.show()
-            dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
-            dialog.raise_()
-            dialog.activateWindow()
-        except Exception as exc:
-            logger.debug("Could not open OCR Studio: %s", exc)
+        _studio_dialogs_controller_for(self).open_ocr_studio(initial_tab=initial_tab)
 
     def _add_real_time_stamps(self):
-        existing_thread = getattr(self, "_timestamp_annotator_thread", None)
-        if existing_thread is not None and existing_thread.isRunning():
-            QtWidgets.QMessageBox.information(
-                self,
-                self.tr("Busy"),
-                self.tr("Timestamp annotation is already running."),
-            )
-            return
-
-        start_dir = (
-            str(Path(self.video_file).parent)
-            if getattr(self, "video_file", None)
-            else getattr(self, "lastOpenDir", None) or str(Path.home())
-        )
-        folder = QtWidgets.QFileDialog.getExistingDirectory(
-            self, self.tr("Select folder to annotate"), start_dir
-        )
-        if not folder:
-            return
-
-        class _TimestampAnnotatorWorker(QtCore.QObject):
-            finished = QtCore.Signal(dict)
-            failed = QtCore.Signal(str)
-
-            def __init__(self, target_folder: str) -> None:
-                super().__init__()
-                self._target_folder = target_folder
-
-            @QtCore.Slot()
-            def run(self) -> None:
-                try:
-                    from annolid.postprocessing.video_timestamp_annotator import (
-                        process_directory,
-                    )
-
-                    stats = process_directory(Path(self._target_folder))
-                    self.finished.emit(dict(stats or {}))
-                except Exception as exc:
-                    self.failed.emit(str(exc))
-
-        from annolid.gui.qt_threads import attach_worker_to_thread
-
-        worker = _TimestampAnnotatorWorker(folder)
-
-        def _cleanup() -> None:
-            if getattr(self, "_timestamp_annotator_thread", None) is thread:
-                self._timestamp_annotator_thread = None
-                self._timestamp_annotator_worker = None
-                self._timestamp_annotator_bridge = None
-
-        thread, bridge = attach_worker_to_thread(
-            worker,
-            owner=self,
-            on_thread_finished=_cleanup,
-        )
-
-        def _on_finished(stats: dict) -> None:
-            updated = int(stats.get("updated", 0))
-            csvs_found = int(stats.get("csvs_found", 0))
-            skipped = int(stats.get("skipped", 0))
-            unmatched = int(stats.get("unmatched", 0))
-            if hasattr(self, "status"):
-                self.status(
-                    f"Real-time timestamps updated for {updated}/{csvs_found} CSV(s)."
-                )
-            if csvs_found == 0:
-                QtWidgets.QMessageBox.warning(
-                    self,
-                    self.tr("No CSV Files Found"),
-                    f"{self.tr('No CSV files were found in:')}\n{folder}",
-                )
-            elif updated == 0:
-                QtWidgets.QMessageBox.warning(
-                    self,
-                    self.tr("No CSVs Updated"),
-                    (
-                        f"{self.tr('No CSVs were updated in:')}\n{folder}\n\n"
-                        f"CSVs found: {csvs_found}, skipped: {skipped}, unmatched: {unmatched}"
-                    ),
-                )
-            else:
-                QtWidgets.QMessageBox.information(
-                    self,
-                    self.tr("Done"),
-                    (
-                        f"{self.tr('Timestamp annotation complete in:')}\n{folder}\n\n"
-                        f"Updated: {updated}/{csvs_found} CSV(s) "
-                        f"(skipped: {skipped}, unmatched: {unmatched})"
-                    ),
-                )
-
-        def _on_failed(err_text: str) -> None:
-            QtWidgets.QMessageBox.critical(
-                self,
-                self.tr("Error"),
-                f"{self.tr('Failed to add real-time stamps:')}\n{err_text}",
-            )
-
-        thread.started.connect(worker.run)
-        bridge.connect(worker.finished, _on_finished, arity=1)
-        bridge.connect(worker.failed, _on_failed, arity=1)
-        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
-        worker.failed.connect(thread.quit, QtCore.Qt.DirectConnection)
-
-        self._timestamp_annotator_thread = thread
-        self._timestamp_annotator_worker = worker
-        self._timestamp_annotator_bridge = bridge
-        if hasattr(self, "status"):
-            self.status(f"Annotating real-time timestamps in {folder}...")
-        thread.start()
+        _studio_dialogs_controller_for(self).add_real_time_stamps()
 
     def convert_sleap_h5_to_labelme(self):
         from annolid.gui.widgets.convert_sleap_dialog import ConvertSleapDialog
@@ -1307,234 +1122,27 @@ class ToolingDialogsMixin:
     def open_identity_governor_dialog(
         self, *, annotation_dir: str | Path | None = None
     ) -> None:
-        from annolid.gui.widgets.identity_governor_dialog import (
-            IdentityGovernorDialog,
+        _studio_dialogs_controller_for(self).open_identity_governor_dialog(
+            annotation_dir=annotation_dir
         )
-
-        try:
-            dialog = getattr(self, "_identity_governor_dialog", None)
-            if dialog is None:
-                initial_root = None
-                if annotation_dir and str(annotation_dir).strip():
-                    initial_root = Path(str(annotation_dir)).expanduser().resolve()
-                elif getattr(self, "video_results_folder", None):
-                    initial_root = Path(self.video_results_folder).resolve()
-                elif getattr(self, "annotation_dir", None):
-                    initial_root = Path(self.annotation_dir).resolve()
-                elif getattr(self, "lastOpenDir", None):
-                    initial_root = Path(str(self.lastOpenDir)).resolve()
-                else:
-                    initial_root = Path.cwd()
-
-                dialog = IdentityGovernorDialog(
-                    initial_annotation_dir=initial_root,
-                    parent=self,
-                )
-                dialog.jump_to_frame_requested.connect(
-                    self._on_identity_governor_jump_to_frame
-                )
-                dialog.repair_applied.connect(self._on_identity_governor_repair_applied)
-                dialog.finished.connect(
-                    lambda *_: setattr(self, "_identity_governor_dialog", None)
-                )
-                dialog.destroyed.connect(
-                    lambda *_: setattr(self, "_identity_governor_dialog", None)
-                )
-                self._identity_governor_dialog = dialog
-            elif annotation_dir and str(annotation_dir).strip():
-                resolved_target = str(Path(str(annotation_dir)).expanduser().resolve())
-                if hasattr(dialog, "annotation_dir_edit"):
-                    dialog.annotation_dir_edit.setText(resolved_target)
-                    inspect_fn = getattr(dialog, "_inspect_current_folder", None)
-                    if callable(inspect_fn):
-                        inspect_fn(quiet=True)
-
-            dialog.show()
-            dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
-            dialog.raise_()
-            dialog.activateWindow()
-            QtWidgets.QApplication.processEvents()
-        except Exception as exc:
-            logger.debug("Could not open identity governor dialog: %s", exc)
 
     def _on_identity_governor_jump_to_frame(self, frame_number: int) -> None:
-        try:
-            if hasattr(self, "set_frame_number"):
-                self.set_frame_number(int(frame_number))
-        except Exception:
-            logger.debug(
-                "Failed to jump to frame %s from Identity Governor.",
-                frame_number,
-                exc_info=True,
-            )
+        _studio_dialogs_controller_for(self).on_identity_governor_jump_to_frame(
+            frame_number
+        )
 
     def _on_identity_governor_repair_applied(self, result: object) -> None:
-        from annolid.infrastructure import AnnotationStore
-
-        try:
-            AnnotationStore.invalidate_cache()
-        except Exception:
-            logger.debug(
-                "Failed to invalidate AnnotationStore cache after identity repair.",
-                exc_info=True,
-            )
-
-        try:
-            repaired_dir = (
-                getattr(result, "annotation_dir", None)
-                or getattr(result, "output_path", None)
-                or getattr(result, "pose_source", None)
-            )
-            active_dir = getattr(self, "video_results_folder", None) or getattr(
-                self, "annotation_dir", None
-            )
-            same_folder = False
-            if repaired_dir and active_dir:
-                same_folder = (
-                    Path(repaired_dir).expanduser().resolve()
-                    == Path(active_dir).expanduser().resolve()
-                )
-            if (
-                same_folder
-                and not bool(getattr(self, "dirty", False))
-                and hasattr(self, "set_frame_number")
-                and getattr(self, "frame_number", None) is not None
-            ):
-                self.set_frame_number(int(self.frame_number))
-        except Exception:
-            logger.debug(
-                "Failed to reload active frame after identity repair.", exc_info=True
-            )
-
-        try:
-            dashboard_dialog = getattr(
-                self, "_labeling_progress_dashboard_dialog", None
-            )
-            dashboard = getattr(dashboard_dialog, "dashboard", None)
-            if dashboard is not None:
-                dashboard.refresh_stats()
-        except Exception:
-            logger.debug(
-                "Failed to refresh dashboard after identity repair.", exc_info=True
-            )
+        _studio_dialogs_controller_for(self).on_identity_governor_repair_applied(result)
 
     def open_pose_schema_dialog(self):
-        point_labels = [
-            getattr(shape, "label", None)
-            for shape in getattr(self.canvas, "shapes", []) or []
-            if str(getattr(shape, "shape_type", "")).lower() == "point"
-            and getattr(shape, "label", None)
-        ]
-        uniq_labels = extract_labels_from_uniq_label_list(
-            getattr(self, "uniqLabelList", None)
-        )
-        seq_labels = []
-        try:
-            widget = getattr(self, "keypoint_sequence_widget", None)
-            if widget is not None:
-                seq_labels = list(getattr(widget, "keypoint_order", lambda: [])() or [])
-        except Exception:
-            seq_labels = []
-        keypoints = merge_keypoint_lists(seq_labels, point_labels, uniq_labels)
-
-        start_dir = (
-            str(self.video_results_folder)
-            if getattr(self, "video_results_folder", None)
-            else getattr(self, "outputDir", None)
-            or getattr(self, "lastOpenDir", None)
-            or str(Path.home())
-        )
-
-        found_schema = find_pose_schema_in_dir(start_dir)
-        default_path = (
-            str(found_schema)
-            if found_schema is not None
-            else str(Path(start_dir) / "pose_schema.json")
-        )
-        widget = getattr(self, "keypoint_sequence_widget", None)
-        dock = getattr(self, "keypoint_sequence_dock", None)
-        if widget is None:
-            QtWidgets.QMessageBox.warning(
-                self,
-                "Pose Manager Unavailable",
-                "Keypoint sequencer dock is not available in this window.",
-            )
-            return
-
-        schema = self._pose_schema
-        if (
-            schema is None
-            and self.project_schema
-            and getattr(self.project_schema, "pose_schema", None)
-        ):
-            try:
-                schema = PoseSchema.from_dict(self.project_schema.pose_schema)  # type: ignore[arg-type]
-            except Exception:
-                schema = None
-
-        schema_path = getattr(self, "_pose_schema_path", None) or default_path
-        loaded_from_disk = False
-        if schema is None and schema_path and Path(schema_path).expanduser().is_file():
-            try:
-                loaded_from_disk = bool(
-                    widget.load_schema_from_path(str(schema_path), quiet=True)
-                )
-            except Exception:
-                loaded_from_disk = False
-
-        if not loaded_from_disk:
-            widget.set_pose_schema(schema, schema_path)
-            if schema is None:
-                widget.load_keypoints_from_labels(keypoints)
-            elif point_labels:
-                # Only merge observed point keypoint labels into an existing schema
-                # so non-keypoint polygon/zone labels do not pollute the skeleton.
-                widget.load_keypoints_from_labels(point_labels)
-
-        if dock is not None:
-            try:
-                dock.show()
-                dock.raise_()
-            except (RuntimeError, AttributeError, TypeError):
-                logger.debug(
-                    "Failed to show or raise pose schema dock",
-                    exc_info=True,
-                )
+        _studio_dialogs_controller_for(self).open_pose_schema_dialog()
 
     def _persist_pose_schema_to_project_schema(
         self, schema: PoseSchema, schema_path: str
     ) -> None:
-        project_schema = self.project_schema or default_behavior_spec()
-        project_path = self.project_schema_path
-        if project_path is None:
-            if self.video_file:
-                project_path = (
-                    Path(self.video_file).with_suffix("") / DEFAULT_SCHEMA_FILENAME
-                )
-            else:
-                project_path = Path.cwd() / DEFAULT_SCHEMA_FILENAME
-
-        try:
-            project_path.parent.mkdir(parents=True, exist_ok=True)
-            stored_path = schema_path
-            try:
-                stored_path = str(
-                    Path(schema_path)
-                    .resolve()
-                    .relative_to(project_path.parent.resolve())
-                )
-            except Exception:
-                stored_path = schema_path
-
-            project_schema.pose_schema_path = stored_path
-            project_schema.pose_schema = schema.to_dict()
-            save_behavior_spec(project_schema, project_path)
-            self.project_schema = project_schema
-            self.project_schema_path = project_path
-        except Exception:
-            logger.debug(
-                "Failed to persist pose schema into project schema.", exc_info=True
-            )
+        _studio_dialogs_controller_for(self).persist_pose_schema_to_project_schema(
+            schema, schema_path
+        )
 
     def extract_and_save_shape_keypoints(self):
         from annolid.gui.widgets.extract_keypoints_dialog import (

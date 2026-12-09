@@ -2,12 +2,20 @@ from __future__ import annotations
 
 import os
 import shutil
-import threading
 from pathlib import Path
+from typing import Any
 
 from qtpy import QtCore, QtWidgets
 
 from annolid.annotation import coco2labelme, labelme2coco
+from annolid.gui.controllers._binding import resolve_window_controller
+from annolid.gui.controllers.export_workflow_controller import (
+    ExportWorkflowController,
+    _Glitter2ExportBridge,
+    _Glitter2ExportWorker,
+    _QualityControlExportBridge,
+    _QualityControlExportWorker,
+)
 from annolid.gui.widgets.progressing_dialog import ProgressingWindow
 from annolid.gui.widgets.training_dashboard import TrainingDashboardDialog
 from annolid.gui.widgets.convert_coco_dialog import ConvertCOODialog
@@ -15,158 +23,31 @@ from annolid.gui.widgets.convert_coco2labelme_dialog import ConvertCOCO2LabelMeD
 from annolid.gui.widgets.glitter2_dialog import Glitter2Dialog
 from annolid.utils.logger import logger
 
-
-class _QualityControlExportWorker(QtCore.QObject):
-    """Background worker exporting tracking CSV frames to LabelMe JSON without blocking UI."""
-
-    progress = QtCore.Signal(int, str)
-    finished = QtCore.Signal(int, bool, str)
-
-    def __init__(
-        self,
-        *,
-        video_file: str,
-        tracking_results: str,
-        output_dir: str,
-        skip_frames: int = 30,
-        keypoint_area_threshold: int = 265,
-        key_frames: bool = False,
-        swap_left_right: bool = False,
-        score_threshold: float = 0.01,
-    ) -> None:
-        super().__init__()
-        self._video_file = str(video_file)
-        self._tracking_results = str(tracking_results)
-        self._output_dir = str(output_dir)
-        self._skip_frames = max(1, int(skip_frames or 1))
-        self._keypoint_area_threshold = int(keypoint_area_threshold)
-        self._key_frames = bool(key_frames)
-        self._swap_left_right = bool(swap_left_right)
-        self._score_threshold = float(score_threshold)
-        self._cancel_event = threading.Event()
-
-    def cancel(self) -> None:
-        self._cancel_event.set()
-
-    def is_cancelled(self) -> bool:
-        return self._cancel_event.is_set()
-
-    @QtCore.Slot()
-    def run(self) -> None:
-        from annolid.postprocessing.quality_control import TracksResults
-
-        exported_count = 0
-        error_message = ""
-        cancelled = False
-        try:
-            with TracksResults(self._video_file, self._tracking_results) as trs:
-                for pct, msg in trs.to_labelme_json(
-                    self._output_dir,
-                    keypoint_area_threshold=self._keypoint_area_threshold,
-                    key_frames=self._key_frames,
-                    skip_frames=self._skip_frames,
-                    swap_left_right_by_arena_half=self._swap_left_right,
-                    score_threshold=self._score_threshold,
-                    cancel_check=self._cancel_event.is_set,
-                ):
-                    msg_str = str(msg or "")
-                    if msg_str.endswith(".json"):
-                        exported_count += 1
-                    elif msg_str == "Cancelled":
-                        cancelled = True
-                        break
-                    self.progress.emit(int(round(float(pct))), msg_str)
-                    if self._cancel_event.is_set():
-                        trs.stop()
-                        cancelled = True
-                        break
-        except Exception as exc:
-            logger.exception("Quality Control LabelMe conversion failed")
-            error_message = str(exc) or exc.__class__.__name__
-        finally:
-            self.finished.emit(
-                exported_count,
-                bool(cancelled or self._cancel_event.is_set()),
-                error_message,
-            )
+__all__ = [
+    "WorkflowActionsMixin",
+    "_Glitter2ExportBridge",
+    "_Glitter2ExportWorker",
+    "_QualityControlExportBridge",
+    "_QualityControlExportWorker",
+]
 
 
-class _QualityControlExportBridge(QtCore.QObject):
-    """Main-thread QObject receiver ensuring Qt widgets are updated on the GUI thread."""
-
-    def __init__(self, on_progress, on_finished, parent=None) -> None:
-        super().__init__(parent)
-        self._on_progress = on_progress
-        self._on_finished = on_finished
-
-    @QtCore.Slot(int, str)
-    def handle_progress(self, pct: int, label: str) -> None:
-        self._on_progress(pct, label)
-
-    @QtCore.Slot(int, bool, str)
-    def handle_finished(
-        self, exported_count: int, cancelled: bool, error_message: str
-    ) -> None:
-        self._on_finished(exported_count, cancelled, error_message)
-
-
-class _Glitter2ExportWorker(QtCore.QObject):
-    """Background worker executing Glitter2 NIX export without blocking the UI thread."""
-
-    progress = QtCore.Signal(int, int, str)
-    finished = QtCore.Signal(object, str)
-
-    def __init__(self, export_kwargs: dict[str, object]) -> None:
-        super().__init__()
-        self._export_kwargs = dict(export_kwargs)
-        self._cancel_event = threading.Event()
-
-    def cancel(self) -> None:
-        self._cancel_event.set()
-
-    def is_cancelled(self) -> bool:
-        return self._cancel_event.is_set()
-
-    @QtCore.Slot()
-    def run(self) -> None:
-        from annolid.services.export import export_glitter2_nix
-
-        result = None
-        error_message = ""
-        try:
-            result = export_glitter2_nix(
-                **self._export_kwargs,
-                progress_callback=lambda done, total, msg: self.progress.emit(
-                    int(done), int(total), str(msg)
-                ),
-                cancel_check=self._cancel_event.is_set,
-            )
-        except Exception as exc:
-            logger.exception("Glitter2 NIX export failed")
-            error_message = str(exc) or exc.__class__.__name__
-        finally:
-            self.finished.emit(result, error_message)
-
-
-class _Glitter2ExportBridge(QtCore.QObject):
-    """Main-thread QObject receiver ensuring Qt widgets are only touched on the UI thread."""
-
-    def __init__(self, on_progress, on_finished, parent=None) -> None:
-        super().__init__(parent)
-        self._on_progress = on_progress
-        self._on_finished = on_finished
-
-    @QtCore.Slot(int, int, str)
-    def handle_progress(self, done: int, total: int, label: str) -> None:
-        self._on_progress(done, total, label)
-
-    @QtCore.Slot(object, str)
-    def handle_finished(self, result: object, error_message: str) -> None:
-        self._on_finished(result, error_message)
+def _export_workflow_controller_for(window: object) -> ExportWorkflowController:
+    return resolve_window_controller(
+        window,
+        mixin_cls=WorkflowActionsMixin,
+        prop_name="export_workflow_controller",
+        cache_attr="_export_workflow_controller",
+        factory=ExportWorkflowController,
+    )
 
 
 class WorkflowActionsMixin:
     """Dataset/training/post-processing action helpers."""
+
+    @property
+    def export_workflow_controller(self) -> ExportWorkflowController:
+        return _export_workflow_controller_for(self)
 
     def coco(self):
         """Convert Labelme annotations to COCO format."""
@@ -202,6 +83,18 @@ class WorkflowActionsMixin:
         else:
             export_dir = Path(output_dir)
         self.output_dir = str(export_dir)
+
+        ensure_mgr = getattr(self, "ensure_background_task_manager", None)
+        if callable(ensure_mgr):
+            self._start_coco_export_background_task(
+                input_anno_dir=str(input_anno_dir),
+                export_dir=export_dir,
+                labels_file=labels_file,
+                num_train_frames=num_train_frames,
+                output_mode=output_mode,
+                pose_schema_path=pose_schema_path,
+            )
+            return
 
         label_gen = labelme2coco.convert(
             str(input_anno_dir),
@@ -244,6 +137,111 @@ class WorkflowActionsMixin:
             logger.warning(
                 "Failed to create COCO zip archive for %s: %s", export_dir, exc
             )
+
+    def _start_coco_export_background_task(
+        self,
+        *,
+        input_anno_dir: str,
+        export_dir: Path,
+        labels_file: Any,
+        num_train_frames: float,
+        output_mode: str,
+        pose_schema_path: Any,
+    ) -> str:
+        """Run COCO conversion and zip archival asynchronously in BackgroundTaskManager."""
+        manager = self.ensure_background_task_manager()
+        show_dock = getattr(self, "show_background_tasks_dock", None)
+        if callable(show_dock):
+            show_dock()
+
+        status_bar_fn = getattr(self, "statusBar", None)
+        if callable(status_bar_fn):
+            try:
+                sb = status_bar_fn()
+                if sb is not None:
+                    sb.showMessage(self.tr("%s ...") % "converting")
+            except RuntimeError:
+                logger.debug(
+                    "Ignored statusBar update starting COCO export.", exc_info=True
+                )
+
+        def _worker(cancel_event, report_progress) -> dict[str, Any]:
+            label_gen = labelme2coco.convert(
+                str(input_anno_dir),
+                output_annotated_dir=str(export_dir),
+                labels_file=labels_file,
+                train_valid_split=num_train_frames,
+                output_mode=output_mode,
+                pose_schema_path=pose_schema_path,
+            )
+            steps = 0
+            for pct, msg in label_gen:
+                if cancel_event.is_set():
+                    return {"cancelled": True, "steps": steps}
+                steps += 1
+                scaled_pct = min(95, max(0, int(int(pct) * 0.95)))
+                report_progress(scaled_pct, str(msg))
+            if cancel_event.is_set():
+                return {"cancelled": True, "steps": steps}
+            report_progress(97, f"Archiving {export_dir.name}.zip...")
+            zip_path = None
+            try:
+                zip_path = shutil.make_archive(
+                    str(export_dir),
+                    "zip",
+                    str(export_dir.parent),
+                    export_dir.name,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to create COCO zip archive for %s: %s", export_dir, exc
+                )
+            report_progress(100, f"COCO export finished: {export_dir.name}")
+            return {
+                "cancelled": False,
+                "steps": steps,
+                "export_dir": str(export_dir),
+                "zip_path": zip_path,
+            }
+
+        def _on_result(payload: dict[str, Any]) -> None:
+            if payload.get("cancelled"):
+                return
+            sb_fn = getattr(self, "statusBar", None)
+            if callable(sb_fn):
+                try:
+                    sb = sb_fn()
+                    if sb is not None:
+                        sb.showMessage(
+                            f"COCO export finished: {export_dir}",
+                            6000,
+                        )
+                except RuntimeError:
+                    logger.debug(
+                        "Ignored statusBar update after COCO export teardown.",
+                        exc_info=True,
+                    )
+
+        def _on_error(err: str) -> None:
+            sb_fn = getattr(self, "statusBar", None)
+            if callable(sb_fn):
+                try:
+                    sb = sb_fn()
+                    if sb is not None:
+                        sb.showMessage(f"COCO export failed: {err}", 8000)
+                except RuntimeError:
+                    logger.debug(
+                        "Ignored statusBar error update after COCO export teardown.",
+                        exc_info=True,
+                    )
+
+        return manager.submit(
+            f"COCO Export ({export_dir.name})",
+            _worker,
+            category="export",
+            on_result=_on_result,
+            on_error=_on_error,
+        )
 
     def coco_to_labelme(self):
         """Convert a COCO annotations directory into a LabelMe dataset."""
@@ -636,189 +634,9 @@ class WorkflowActionsMixin:
         return len(new_shapes)
 
     def quality_control(self, *, async_export: bool = True):
-        from annolid.gui.widgets.quality_control_dialog import QualityControlDialog
-        from annolid.postprocessing.quality_control import TracksResults
-
-        existing_thread = getattr(self, "_qc_export_thread", None)
-        if existing_thread is not None:
-            try:
-                if existing_thread.isRunning():
-                    QtWidgets.QMessageBox.information(
-                        self,
-                        "Quality Control Export",
-                        "A Quality Control conversion is already in progress.",
-                    )
-                    return False
-            except RuntimeError:
-                self._qc_export_thread = None
-
-        initial_video = None
-        raw_video = str(getattr(self, "video_file", "") or "").strip()
-        if raw_video and Path(raw_video).is_file():
-            initial_video = raw_video
-        suffix = str(
-            getattr(self, "_pred_res_folder_suffix", "_pred_res") or "_pred_res"
+        return _export_workflow_controller_for(self).quality_control(
+            async_export=async_export
         )
-
-        try:
-            qc_dialog = QualityControlDialog(
-                parent=self,
-                initial_video_file=initial_video,
-                default_output_suffix=suffix,
-            )
-        except TypeError:
-            qc_dialog = QualityControlDialog()
-
-        if not qc_dialog.exec_():
-            return False
-
-        video_file = str(getattr(qc_dialog, "video_file", "") or "").strip() or None
-        tracking_results = (
-            str(getattr(qc_dialog, "tracking_results", "") or "").strip() or None
-        )
-        skip_num_frames = max(1, int(getattr(qc_dialog, "skip_num_frames", 30) or 30))
-        score_threshold = float(getattr(qc_dialog, "score_threshold", 0.01))
-        keypoint_area_threshold = int(
-            getattr(qc_dialog, "keypoint_area_threshold", 265)
-        )
-        key_frames = bool(getattr(qc_dialog, "key_frames", False))
-        swap_left_right = bool(getattr(qc_dialog, "swap_left_right", False))
-        explicit_out = str(getattr(qc_dialog, "output_dir", "") or "").strip() or None
-
-        if video_file is None or tracking_results is None:
-            QtWidgets.QMessageBox.about(
-                self,
-                "No input video or tracking results",
-                "Please select both a video file and tracking results first.",
-            )
-            return False
-
-        out_dir = (
-            Path(explicit_out).expanduser()
-            if explicit_out
-            else Path(f"{str(Path(video_file).with_suffix(''))}{suffix}")
-        )
-        out_dir.mkdir(exist_ok=True, parents=True)
-
-        if not async_export:
-            exported_count = 0
-            try:
-                with TracksResults(video_file, tracking_results) as trs:
-                    for _pct, msg in trs.to_labelme_json(
-                        str(out_dir),
-                        keypoint_area_threshold=keypoint_area_threshold,
-                        key_frames=key_frames,
-                        skip_frames=skip_num_frames,
-                        swap_left_right_by_arena_half=swap_left_right,
-                        score_threshold=score_threshold,
-                    ):
-                        if str(msg or "").endswith(".json"):
-                            exported_count += 1
-            except Exception as exc:
-                self._handle_qc_export_result(
-                    out_dir, 0, cancelled=False, error_message=str(exc)
-                )
-                return False
-            self._handle_qc_export_result(
-                out_dir, exported_count, cancelled=False, error_message=""
-            )
-            return exported_count > 0
-
-        worker = _QualityControlExportWorker(
-            video_file=video_file,
-            tracking_results=tracking_results,
-            output_dir=str(out_dir),
-            skip_frames=skip_num_frames,
-            keypoint_area_threshold=keypoint_area_threshold,
-            key_frames=key_frames,
-            swap_left_right=swap_left_right,
-            score_threshold=score_threshold,
-        )
-        thread = QtCore.QThread(self)
-        worker.moveToThread(thread)
-
-        progress = QtWidgets.QProgressDialog(
-            "Converting tracking results to LabelMe frames…",
-            "Cancel",
-            0,
-            100,
-            self,
-        )
-        progress.setWindowTitle("Quality Control Export")
-        progress.setWindowModality(QtCore.Qt.WindowModal)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        progress.setMinimumDuration(0)
-        progress.canceled.connect(worker.cancel, QtCore.Qt.DirectConnection)
-
-        def _on_progress(pct: int, label: str) -> None:
-            if getattr(self, "_qc_export_progress", None) is not progress:
-                return
-            try:
-                progress.setValue(max(0, min(100, int(pct))))
-                if label:
-                    progress.setLabelText(f"Exporting for QC: {label}")
-            except RuntimeError:
-                pass
-
-        def _on_finished(
-            exported_count: int, cancelled: bool, error_message: str
-        ) -> None:
-            if getattr(self, "_qc_export_progress", None) is progress:
-                self._qc_export_progress = None
-            try:
-                progress.canceled.disconnect()
-            except (RuntimeError, TypeError, AttributeError):
-                logger.debug(
-                    "QC export progress canceled signal already disconnected",
-                    exc_info=True,
-                )
-            try:
-                progress.close()
-                progress.deleteLater()
-            except RuntimeError:
-                pass
-
-            if getattr(self, "_qc_export_thread", None) is thread:
-                self._qc_export_thread = None
-            if getattr(self, "_qc_export_worker", None) is worker:
-                self._qc_export_worker = None
-            if getattr(self, "_qc_export_bridge", None) is bridge:
-                self._qc_export_bridge = None
-            try:
-                thread.quit()
-                thread.wait(2000)
-                thread.deleteLater()
-            except RuntimeError:
-                pass
-            try:
-                worker.deleteLater()
-            except RuntimeError:
-                pass
-            try:
-                bridge.deleteLater()
-            except RuntimeError:
-                pass
-
-            self._handle_qc_export_result(
-                out_dir,
-                exported_count,
-                cancelled=cancelled,
-                error_message=error_message,
-            )
-
-        bridge = _QualityControlExportBridge(_on_progress, _on_finished, parent=self)
-        worker.progress.connect(bridge.handle_progress, QtCore.Qt.QueuedConnection)
-        worker.finished.connect(bridge.handle_finished, QtCore.Qt.QueuedConnection)
-        thread.started.connect(worker.run)
-
-        self._qc_export_worker = worker
-        self._qc_export_thread = thread
-        self._qc_export_bridge = bridge
-        self._qc_export_progress = progress
-        progress.show()
-        thread.start()
-        return True
 
     def _handle_qc_export_result(
         self,
@@ -828,225 +646,18 @@ class WorkflowActionsMixin:
         cancelled: bool = False,
         error_message: str = "",
     ) -> None:
-        status_bar = self.statusBar() if hasattr(self, "statusBar") else None
-        if cancelled:
-            if status_bar is not None:
-                status_bar.showMessage("Quality Control export cancelled.", 4000)
-            return
-        if error_message:
-            if status_bar is not None:
-                status_bar.showMessage("Quality Control export failed.", 4000)
-            QtWidgets.QMessageBox.critical(
-                self,
-                "Quality Control Export Failed",
-                f"Failed to convert tracking results to LabelMe:\n{error_message}",
-            )
-            return
-        if exported_count <= 0:
-            if status_bar is not None:
-                status_bar.showMessage(
-                    "Quality Control export produced 0 frames.", 4000
-                )
-            QtWidgets.QMessageBox.information(
-                self,
-                "Quality Control Export",
-                "No frames matched the selected sampling interval and confidence threshold.",
-            )
-            return
-        if status_bar is not None:
-            status_bar.showMessage(
-                f"Exported {exported_count} frame(s) to {out_dir}.", 5000
-            )
-        self.importDirImages(str(out_dir))
+        _export_workflow_controller_for(self).handle_qc_export_result(
+            out_dir,
+            exported_count,
+            cancelled=cancelled,
+            error_message=error_message,
+        )
 
     def glitter2(self, *, async_export: bool = True):
-        """
-        Overlay predicted masks and bboxes on the inference video
-        and convert to Glitter2 NIX CSV format:
-        https://github.com/matham/glitter2
-        """
-        existing_thread = getattr(self, "_glitter2_export_thread", None)
-        if existing_thread is not None:
-            try:
-                if existing_thread.isRunning():
-                    QtWidgets.QMessageBox.information(
-                        self,
-                        "Glitter2 Export",
-                        "A Glitter2 export is already in progress.",
-                    )
-                    return False
-            except RuntimeError:
-                self._glitter2_export_thread = None
-
-        initial_video = None
-        raw_video = str(getattr(self, "video_file", "") or "").strip()
-        if raw_video and Path(raw_video).is_file():
-            initial_video = raw_video
-
-        try:
-            g_dialog = Glitter2Dialog(parent=self, initial_video_file=initial_video)
-        except TypeError:
-            g_dialog = Glitter2Dialog()
-
-        if not g_dialog.exec_():
-            return False
-
-        video_file = str(getattr(g_dialog, "video_file", "") or "").strip() or None
-        tracking_results = (
-            str(getattr(g_dialog, "tracking_results", "") or "").strip() or None
+        return _export_workflow_controller_for(self).glitter2(
+            async_export=async_export,
+            glitter2_dialog_cls=Glitter2Dialog,
         )
-        out_nix_csv_file = (
-            str(getattr(g_dialog, "out_nix_csv_file", "") or "").strip() or None
-        )
-        zone_info_json = (
-            str(getattr(g_dialog, "zone_info_json", "") or "").strip() or None
-        )
-        score_threshold = getattr(g_dialog, "score_threshold", None)
-        motion_threshold = getattr(g_dialog, "motion_threshold", None)
-        pretrained_model = (
-            str(getattr(g_dialog, "pretrained_model", "") or "").strip() or None
-        )
-        subject_names = getattr(g_dialog, "subject_names", None)
-        behavior_names = getattr(g_dialog, "behaviors", None)
-        overlay_mask = bool(getattr(g_dialog, "overlay_mask", True))
-        write_video = bool(getattr(g_dialog, "write_video", True))
-        swap_left_right = bool(getattr(g_dialog, "swap_left_right", True))
-
-        if video_file is None or tracking_results is None:
-            QtWidgets.QMessageBox.about(
-                self,
-                "No input video or tracking results",
-                "Please select both a video file and tracking results first.",
-            )
-            return False
-
-        from annolid.services.export import (
-            default_glitter2_nix_csv_path,
-            export_glitter2_nix,
-        )
-
-        if out_nix_csv_file is None:
-            out_nix_csv_file = str(default_glitter2_nix_csv_path(tracking_results))
-
-        export_kwargs: dict[str, object] = {
-            "video_file": video_file,
-            "tracking_results": tracking_results,
-            "out_nix_csv_file": out_nix_csv_file,
-            "zone_info": zone_info_json,
-            "overlay_mask": overlay_mask,
-            "score_threshold": score_threshold,
-            "motion_threshold": motion_threshold,
-            "pretrained_model": pretrained_model,
-            "subject_names": subject_names,
-            "behavior_names": behavior_names,
-            "write_video": write_video,
-            "show_window": False,
-            "swap_left_right": swap_left_right,
-        }
-
-        if not async_export:
-            try:
-                result = export_glitter2_nix(**export_kwargs)
-            except Exception as exc:
-                logger.exception("Glitter2 NIX export failed")
-                QtWidgets.QMessageBox.critical(
-                    self,
-                    "Glitter2 Export Failed",
-                    f"Glitter2 export failed:\n{exc}",
-                )
-                return False
-            self._handle_glitter2_export_result(result, error_message="")
-            return not bool(getattr(result, "cancelled", False))
-
-        worker = _Glitter2ExportWorker(export_kwargs)
-        thread = QtCore.QThread(self)
-        worker.moveToThread(thread)
-
-        progress = QtWidgets.QProgressDialog(
-            "Preparing Glitter2 NIX export…",
-            "Cancel",
-            0,
-            0,
-            self,
-        )
-        progress.setWindowTitle("Glitter2 Export")
-        progress.setWindowModality(QtCore.Qt.WindowModal)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        progress.setMinimumDuration(0)
-        progress.canceled.connect(worker.cancel, QtCore.Qt.DirectConnection)
-
-        def _on_progress(done: int, total: int, label: str) -> None:
-            if getattr(self, "_glitter2_export_progress", None) is not progress:
-                return
-            try:
-                if total > 0:
-                    if progress.maximum() != total:
-                        progress.setRange(0, total)
-                    progress.setValue(min(done, total))
-                if label:
-                    progress.setLabelText(label)
-            except RuntimeError:
-                pass
-
-        def _on_finished(result: object, error_message: str) -> None:
-            cancelled = worker.is_cancelled() or bool(
-                getattr(result, "cancelled", False)
-            )
-            if getattr(self, "_glitter2_export_progress", None) is progress:
-                self._glitter2_export_progress = None
-            try:
-                progress.canceled.disconnect()
-            except (RuntimeError, TypeError, AttributeError):
-                logger.debug(
-                    "Glitter2 export progress canceled signal already disconnected",
-                    exc_info=True,
-                )
-            try:
-                progress.close()
-                progress.deleteLater()
-            except RuntimeError:
-                pass
-
-            if getattr(self, "_glitter2_export_thread", None) is thread:
-                self._glitter2_export_thread = None
-            if getattr(self, "_glitter2_export_worker", None) is worker:
-                self._glitter2_export_worker = None
-            if getattr(self, "_glitter2_export_bridge", None) is bridge:
-                self._glitter2_export_bridge = None
-            try:
-                thread.quit()
-                thread.wait(2000)
-                thread.deleteLater()
-            except RuntimeError:
-                pass
-            try:
-                worker.deleteLater()
-            except RuntimeError:
-                pass
-            try:
-                bridge.deleteLater()
-            except RuntimeError:
-                pass
-
-            self._handle_glitter2_export_result(
-                result,
-                error_message=error_message,
-                cancelled=cancelled,
-            )
-
-        bridge = _Glitter2ExportBridge(_on_progress, _on_finished, parent=self)
-        worker.progress.connect(bridge.handle_progress, QtCore.Qt.QueuedConnection)
-        worker.finished.connect(bridge.handle_finished, QtCore.Qt.QueuedConnection)
-        thread.started.connect(worker.run)
-
-        self._glitter2_export_worker = worker
-        self._glitter2_export_thread = thread
-        self._glitter2_export_bridge = bridge
-        self._glitter2_export_progress = progress
-        progress.show()
-        thread.start()
-        return True
 
     def _handle_glitter2_export_result(
         self,
@@ -1055,49 +666,10 @@ class WorkflowActionsMixin:
         error_message: str = "",
         cancelled: bool = False,
     ) -> None:
-        status_bar = self.statusBar() if hasattr(self, "statusBar") else None
-        if cancelled or bool(getattr(result, "cancelled", False)):
-            if status_bar is not None:
-                status_bar.showMessage("Glitter2 export cancelled.", 4000)
-            return
-
-        if error_message:
-            if status_bar is not None:
-                status_bar.showMessage("Glitter2 export failed.", 4000)
-            QtWidgets.QMessageBox.critical(
-                self,
-                "Glitter2 Export Failed",
-                f"Glitter2 export failed:\n{error_message}",
-            )
-            return
-
-        lines = ["Glitter2 export finished."]
-        nix_csv = getattr(result, "nix_csv_path", None)
-        tracked_video = getattr(result, "tracked_video_path", None)
-        motion_csv = getattr(result, "motion_csv_path", None)
-        frames_processed = getattr(result, "frames_processed", None)
-        warnings = list(getattr(result, "warnings", None) or ())
-
-        if nix_csv is not None:
-            lines.append(f"NIX CSV: {nix_csv}")
-        if tracked_video is not None:
-            lines.append(f"Tracked video: {tracked_video}")
-        if motion_csv is not None:
-            lines.append(f"Motion CSV: {motion_csv}")
-        if frames_processed is not None:
-            lines.append(f"Frames processed: {frames_processed}")
-        if warnings:
-            lines.append("")
-            lines.append("Warnings:")
-            for warning in warnings:
-                lines.append(f"- {warning}")
-
-        if status_bar is not None:
-            status_bar.showMessage("Glitter2 export completed.", 4000)
-        QtWidgets.QMessageBox.information(
-            self,
-            "Glitter2 Export Finished",
-            "\n".join(lines),
+        _export_workflow_controller_for(self).handle_glitter2_export_result(
+            result,
+            error_message=error_message,
+            cancelled=cancelled,
         )
 
     def run_sam3d_reconstruction(self):
