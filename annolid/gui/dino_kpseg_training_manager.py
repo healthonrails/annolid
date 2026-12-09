@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 from qtpy import QtCore, QtGui, QtWidgets
@@ -214,7 +214,7 @@ class DinoKPSEGTrainingManager(BaseTrainingManager):
             return entry
 
         for split in ("train", "val", "test"):
-            if split in data_cfg and data_cfg[split]:
+            if data_cfg.get(split):
                 data_cfg[split] = resolve_entry(data_cfg[split])
 
         if data_format_norm in {"yolo", "labelme"} and not data_cfg.get("kpt_shape"):
@@ -331,6 +331,435 @@ class DinoKPSEGTrainingManager(BaseTrainingManager):
             return None
         return flip_idx
 
+    @staticmethod
+    def _tail_log_text(path: Path, *, max_lines: int = 80) -> str:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            return ""
+        lines = text.splitlines()
+        tail = lines[-max(1, int(max_lines)) :]
+        return "\n".join(tail)
+
+    def _validate_and_prepare_start_training(
+        self,
+        *,
+        data_config_path: str,
+        data_format: str,
+        model_name: str,
+        augment: bool,
+        device: Optional[str],
+        epochs: int,
+    ) -> Optional[str]:
+        if not data_config_path:
+            QtWidgets.QMessageBox.warning(
+                self._window,
+                "Invalid Dataset",
+                "Please select a pose dataset YAML or COCO folder before starting training.",
+            )
+            return None
+
+        raw_cfg_path = Path(data_config_path).expanduser().resolve()
+        if raw_cfg_path not in self._temp_configs:
+            prepared_cfg = self.prepare_data_config(
+                str(raw_cfg_path),
+                data_format=str(data_format or "auto"),
+            )
+            if not prepared_cfg:
+                return None
+            resolved_cfg_path = prepared_cfg
+        else:
+            resolved_cfg_path = str(raw_cfg_path)
+
+        if self._training_running:
+            QtWidgets.QMessageBox.warning(
+                self._window,
+                "Training In Progress",
+                "A DinoKPSEG training job is already running in the background.",
+            )
+            self._release_temp_config(resolved_cfg_path)
+            return None
+
+        if not self._preflight_ok(
+            data_config_path=resolved_cfg_path,
+            data_format=data_format,
+            augment=augment,
+            device=device,
+            epochs=epochs,
+        ):
+            self._release_temp_config(resolved_cfg_path)
+            return None
+
+        try:
+            import transformers  # noqa: F401
+        except Exception as exc:
+            QtWidgets.QMessageBox.critical(
+                self._window,
+                "Missing Dependency",
+                "DinoKPSEG training requires the optional dependency 'transformers'.\n\n"
+                f"Import error: {exc}\n\n"
+                "Install it with:\n  pip install 'transformers>=4.39'",
+            )
+            self._release_temp_config(resolved_cfg_path)
+            return None
+
+        if not str(model_name or "").strip():
+            QtWidgets.QMessageBox.warning(
+                self._window,
+                "Missing Model Name",
+                "Please select a DINO backbone model name before starting training.",
+            )
+            self._release_temp_config(resolved_cfg_path)
+            return None
+
+        return resolved_cfg_path
+
+    def _build_training_cli_cmd(
+        self,
+        *,
+        data_path: Path,
+        data_format: str,
+        output_dir: Path,
+        model_name: str,
+        short_side: int,
+        layers: str,
+        radius_px: float,
+        mask_type: str,
+        heatmap_sigma: Optional[float],
+        instance_mode: str,
+        bbox_scale: float,
+        hidden_dim: int,
+        lr: float,
+        epochs: int,
+        batch_size: int,
+        workers: int,
+        max_cpu_threads: int,
+        max_interop_threads: int,
+        threshold: float,
+        bce_type: str,
+        focal_alpha: float,
+        focal_gamma: float,
+        coord_warmup_epochs: int,
+        radius_schedule: str,
+        radius_start_px: float,
+        radius_end_px: float,
+        overfit_n: int,
+        device: Optional[str],
+        cache_features: bool,
+        head_type: str,
+        attn_heads: int,
+        attn_layers: int,
+        lr_pair_loss_weight: float,
+        lr_pair_margin_px: float,
+        lr_side_loss_weight: float,
+        lr_side_loss_margin: float,
+        obj_loss_weight: float,
+        box_loss_weight: float,
+        inst_loss_weight: float,
+        multitask_aux_warmup_epochs: int,
+        early_stop_patience: int,
+        early_stop_min_delta: float,
+        early_stop_min_epochs: int,
+        best_metric: str,
+        early_stop_metric: str,
+        pck_weighted_weights: str,
+        augment: bool,
+        hflip: float,
+        degrees: float,
+        translate: float,
+        scale: float,
+        brightness: float,
+        contrast: float,
+        saturation: float,
+        seed: Optional[int],
+        tb_add_graph: bool,
+        tb_projector: bool,
+        tb_projector_split: str,
+        tb_projector_max_images: int,
+        tb_projector_max_patches: int,
+        tb_projector_per_image_per_keypoint: int,
+        tb_projector_pos_threshold: float,
+        tb_projector_crop_px: int,
+        tb_projector_sprite_border_px: int,
+        tb_projector_add_negatives: bool,
+        tb_projector_neg_threshold: float,
+        tb_projector_negatives_per_image: int,
+        auto_safe_mode: bool,
+        freeze_bn: Optional[bool],
+    ) -> list[str]:
+        layer_tuple = self._parse_layers(layers)
+        layers_arg = ",".join(str(int(x)) for x in layer_tuple)
+        cmd: list[str] = [
+            sys.executable,
+            "-m",
+            "annolid.segmentation.dino_kpseg.train",
+            "--data",
+            str(data_path),
+            "--data-format",
+            str(data_format or "auto"),
+            "--output",
+            str(output_dir),
+            "--model-name",
+            str(model_name),
+            "--short-side",
+            str(int(short_side)),
+            f"--layers={layers_arg}",
+            "--radius-px",
+            str(float(radius_px)),
+            "--mask-type",
+            str(mask_type or dino_defaults.MASK_TYPE),
+            "--instance-mode",
+            str(instance_mode or dino_defaults.INSTANCE_MODE),
+            "--bbox-scale",
+            str(float(bbox_scale)),
+            "--hidden-dim",
+            str(int(hidden_dim)),
+            "--lr",
+            str(float(lr)),
+            "--epochs",
+            str(int(epochs)),
+            "--batch",
+            str(int(batch_size)),
+            "--workers",
+            str(int(workers)),
+            "--max-cpu-threads",
+            str(int(max_cpu_threads)),
+            "--max-interop-threads",
+            str(int(max_interop_threads)),
+            "--threshold",
+            str(float(threshold)),
+            "--bce-type",
+            str(bce_type or dino_defaults.BCE_TYPE),
+            "--focal-alpha",
+            str(float(focal_alpha)),
+            "--focal-gamma",
+            str(float(focal_gamma)),
+            "--coord-warmup-epochs",
+            str(int(coord_warmup_epochs)),
+            "--radius-schedule",
+            str(radius_schedule or dino_defaults.RADIUS_SCHEDULE),
+            "--radius-start-px",
+            str(float(radius_start_px)),
+            "--radius-end-px",
+            str(float(radius_end_px)),
+            "--overfit-n",
+            str(int(overfit_n)),
+            "--head-type",
+            str(head_type or dino_defaults.HEAD_TYPE),
+            "--relational-heads",
+            str(int(attn_heads)),
+            "--relational-layers",
+            str(int(attn_layers)),
+            "--lr-pair-loss-weight",
+            str(float(lr_pair_loss_weight)),
+            "--lr-pair-margin-px",
+            str(float(lr_pair_margin_px)),
+            "--lr-side-loss-weight",
+            str(float(lr_side_loss_weight)),
+            "--lr-side-loss-margin",
+            str(float(lr_side_loss_margin)),
+            "--obj-loss-weight",
+            str(float(obj_loss_weight)),
+            "--box-loss-weight",
+            str(float(box_loss_weight)),
+            "--inst-loss-weight",
+            str(float(inst_loss_weight)),
+            "--multitask-aux-warmup-epochs",
+            str(int(multitask_aux_warmup_epochs)),
+            "--early-stop-patience",
+            str(int(early_stop_patience)),
+            "--early-stop-min-delta",
+            str(float(early_stop_min_delta)),
+            "--early-stop-min-epochs",
+            str(int(early_stop_min_epochs)),
+            "--best-metric",
+            str(best_metric or dino_defaults.BEST_METRIC),
+            "--early-stop-metric",
+            str(early_stop_metric or dino_defaults.EARLY_STOP_METRIC),
+            "--pck-weighted-weights",
+            str(pck_weighted_weights or dino_defaults.PCK_WEIGHTED_WEIGHTS),
+        ]
+        if bool(tb_add_graph):
+            cmd.append("--tb-add-graph")
+        if bool(tb_projector):
+            cmd.append("--tb-projector")
+            cmd += [
+                "--tb-projector-split",
+                str(tb_projector_split or dino_defaults.TB_PROJECTOR_SPLIT),
+            ]
+            cmd += ["--tb-projector-max-images", str(int(tb_projector_max_images))]
+            cmd += ["--tb-projector-max-patches", str(int(tb_projector_max_patches))]
+            cmd += [
+                "--tb-projector-per-image-per-keypoint",
+                str(int(tb_projector_per_image_per_keypoint)),
+            ]
+            cmd += [
+                "--tb-projector-pos-threshold",
+                str(float(tb_projector_pos_threshold)),
+            ]
+            cmd += ["--tb-projector-crop-px", str(int(tb_projector_crop_px))]
+            cmd += [
+                "--tb-projector-sprite-border-px",
+                str(int(tb_projector_sprite_border_px)),
+            ]
+            if bool(tb_projector_add_negatives):
+                cmd.append("--tb-projector-add-negatives")
+            cmd += [
+                "--tb-projector-neg-threshold",
+                str(float(tb_projector_neg_threshold)),
+            ]
+            cmd += [
+                "--tb-projector-negatives-per-image",
+                str(int(tb_projector_negatives_per_image)),
+            ]
+        if device:
+            cmd += ["--device", str(device).strip()]
+        if not bool(cache_features):
+            cmd.append("--no-cache")
+        if heatmap_sigma is not None:
+            cmd += ["--heatmap-sigma", str(float(heatmap_sigma))]
+        if bool(augment):
+            cmd.append("--augment")
+            cmd += ["--hflip", str(float(hflip))]
+            cmd += ["--degrees", str(float(degrees))]
+            cmd += ["--translate", str(float(translate))]
+            cmd += ["--scale", str(float(scale))]
+            cmd += ["--brightness", str(float(brightness))]
+            cmd += ["--contrast", str(float(contrast))]
+            cmd += ["--saturation", str(float(saturation))]
+        if seed is not None:
+            cmd += ["--seed", str(int(seed))]
+        if bool(auto_safe_mode):
+            cmd.append("--auto-safe-mode")
+        if freeze_bn is True:
+            cmd.append("--freeze-bn")
+        elif freeze_bn is False:
+            cmd.append("--no-freeze-bn")
+        return cmd
+
+    def _stream_training_subprocess(
+        self,
+        *,
+        cmd: Sequence[str],
+        output_dir: Path,
+        log_path: Path,
+        stop_event: Any,
+    ) -> int:
+        env = dict(os.environ)
+        env.setdefault("PYTHONUNBUFFERED", "1")
+        env.setdefault("TOKENIZERS_PARALLELISM", "false")
+        env.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
+        cmd_line = shlex.join(str(tok) for tok in cmd)
+        try:
+            (output_dir / "command.txt").write_text(cmd_line + "\n", encoding="utf-8")
+        except OSError as exc:
+            logger.debug(
+                "Failed writing DINO kpseg command.txt in %s: %s",
+                output_dir,
+                exc,
+            )
+
+        with log_path.open("w", encoding="utf-8") as fh:
+            fh.write("Command:\n")
+            fh.write(cmd_line + "\n\n")
+            fh.flush()
+
+            creationflags = 0
+            kwargs: Dict[str, Any] = {}
+            if platform.system().lower() == "windows":
+                creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                kwargs["start_new_session"] = True
+
+            proc = subprocess.Popen(
+                list(cmd),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                creationflags=creationflags,
+                **kwargs,
+            )
+            self._set_active_process(proc)
+            output_q: "queue.Queue[Optional[str]]" = queue.Queue()
+
+            def reader() -> None:
+                try:
+                    stream = proc.stdout
+                    if stream is None:
+                        output_q.put(None)
+                        return
+                    for line in stream:
+                        output_q.put(line)
+                except (OSError, ValueError) as exc:
+                    logger.debug("DINO kpseg stdout reader stopped: %s", exc)
+                finally:
+                    output_q.put(None)
+
+            reader_thread = threading.Thread(
+                target=reader, name="annolid-dino-kpseg-log", daemon=True
+            )
+            reader_thread.start()
+            try:
+                while True:
+                    if (
+                        stop_event is not None
+                        and getattr(stop_event, "is_set", None)
+                        and stop_event.is_set()
+                    ):
+                        self._terminate_process(proc)
+                        raise _TrainingCancelled("DinoKPSEG training was cancelled.")
+                    drained = 0
+                    while drained < 200:
+                        try:
+                            line = output_q.get_nowait()
+                        except queue.Empty:
+                            break
+                        if line is None:
+                            drained = 10_000
+                            break
+                        drained += 1
+                        if line:
+                            fh.write(line)
+                            fh.flush()
+                            logger.info("[dino_kpseg] %s", line.rstrip("\n"))
+
+                    if proc.poll() is not None:
+                        # Drain remaining lines (up to a cap) after process exit.
+                        for _ in range(10_000):
+                            try:
+                                line = output_q.get_nowait()
+                            except queue.Empty:
+                                break
+                            if line is None:
+                                break
+                            if line:
+                                fh.write(line)
+                                fh.flush()
+                        break
+
+                    if stop_event is not None:
+                        stop_event.wait(0.2)
+                    else:
+                        time.sleep(0.2)
+            finally:
+                try:
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                except (OSError, ValueError) as exc:
+                    logger.debug("Failed closing DINO kpseg stdout stream: %s", exc)
+                try:
+                    reader_thread.join(timeout=1.0)
+                except RuntimeError as exc:
+                    logger.debug(
+                        "Failed joining DINO kpseg stdout reader thread: %s", exc
+                    )
+                self._clear_active_process(proc)
+
+        return int(proc.returncode or 0)
+
     def start_training(
         self,
         *,
@@ -410,66 +839,17 @@ class DinoKPSEGTrainingManager(BaseTrainingManager):
         auto_report_paper: bool = True,
         freeze_bn: Optional[bool] = None,
     ) -> bool:
-        if not data_config_path:
-            QtWidgets.QMessageBox.warning(
-                self._window,
-                "Invalid Dataset",
-                "Please select a pose dataset YAML or COCO folder before starting training.",
-            )
-            return False
-
-        raw_cfg_path = Path(data_config_path).expanduser().resolve()
-        if raw_cfg_path not in self._temp_configs:
-            prepared_cfg = self.prepare_data_config(
-                str(raw_cfg_path),
-                data_format=str(data_format or "auto"),
-            )
-            if not prepared_cfg:
-                return False
-            data_config_path = prepared_cfg
-        else:
-            data_config_path = str(raw_cfg_path)
-
-        if self._training_running:
-            QtWidgets.QMessageBox.warning(
-                self._window,
-                "Training In Progress",
-                "A DinoKPSEG training job is already running in the background.",
-            )
-            self._release_temp_config(data_config_path)
-            return False
-
-        if not self._preflight_ok(
+        prepared_cfg = self._validate_and_prepare_start_training(
             data_config_path=data_config_path,
             data_format=data_format,
+            model_name=model_name,
             augment=augment,
             device=device,
             epochs=epochs,
-        ):
-            self._release_temp_config(data_config_path)
+        )
+        if not prepared_cfg:
             return False
-
-        try:
-            import transformers  # noqa: F401
-        except Exception as exc:
-            QtWidgets.QMessageBox.critical(
-                self._window,
-                "Missing Dependency",
-                "DinoKPSEG training requires the optional dependency 'transformers'.\n\n"
-                f"Import error: {exc}\n\n"
-                "Install it with:\n  pip install 'transformers>=4.39'",
-            )
-            self._release_temp_config(data_config_path)
-            return False
-
-        if not str(model_name or "").strip():
-            QtWidgets.QMessageBox.warning(
-                self._window,
-                "Missing Model Name",
-                "Please select a DINO backbone model name before starting training.",
-            )
-            self._release_temp_config(data_config_path)
-            return False
+        data_config_path = prepared_cfg
 
         output_dir = self._resolve_output_dir(
             out_dir=out_dir,
@@ -477,17 +857,7 @@ class DinoKPSEGTrainingManager(BaseTrainingManager):
             data_config_path=data_config_path,
         )
 
-        def _tail_text(path: Path, *, max_lines: int = 80) -> str:
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except Exception:
-                return ""
-            lines = text.splitlines()
-            tail = lines[-max(1, int(max_lines)) :]
-            return "\n".join(tail)
-
         def train_task(*, stop_event=None):
-            layer_tuple = self._parse_layers(layers)
             data_path = Path(data_config_path).expanduser().resolve()
             log_path = output_dir / "train.log"
             try:
@@ -496,293 +866,100 @@ class DinoKPSEGTrainingManager(BaseTrainingManager):
                 logger.debug(
                     "Failed creating DINO kpseg output dir %s: %s", output_dir, exc
                 )
-            layers_arg = ",".join(str(int(x)) for x in layer_tuple)
-            cmd: list[str] = [
-                sys.executable,
-                "-m",
-                "annolid.segmentation.dino_kpseg.train",
-                "--data",
-                str(data_path),
-                "--data-format",
-                str(data_format or "auto"),
-                "--output",
-                str(output_dir),
-                "--model-name",
-                str(model_name),
-                "--short-side",
-                str(int(short_side)),
-                f"--layers={layers_arg}",
-                "--radius-px",
-                str(float(radius_px)),
-                "--mask-type",
-                str(mask_type or dino_defaults.MASK_TYPE),
-                "--instance-mode",
-                str(instance_mode or dino_defaults.INSTANCE_MODE),
-                "--bbox-scale",
-                str(float(bbox_scale)),
-                "--hidden-dim",
-                str(int(hidden_dim)),
-                "--lr",
-                str(float(lr)),
-                "--epochs",
-                str(int(epochs)),
-                "--batch",
-                str(int(batch_size)),
-                "--workers",
-                str(int(workers)),
-                "--max-cpu-threads",
-                str(int(max_cpu_threads)),
-                "--max-interop-threads",
-                str(int(max_interop_threads)),
-                "--threshold",
-                str(float(threshold)),
-                "--bce-type",
-                str(bce_type or dino_defaults.BCE_TYPE),
-                "--focal-alpha",
-                str(float(focal_alpha)),
-                "--focal-gamma",
-                str(float(focal_gamma)),
-                "--coord-warmup-epochs",
-                str(int(coord_warmup_epochs)),
-                "--radius-schedule",
-                str(radius_schedule or dino_defaults.RADIUS_SCHEDULE),
-                "--radius-start-px",
-                str(float(radius_start_px)),
-                "--radius-end-px",
-                str(float(radius_end_px)),
-                "--overfit-n",
-                str(int(overfit_n)),
-                "--head-type",
-                str(head_type or dino_defaults.HEAD_TYPE),
-                "--relational-heads",
-                str(int(attn_heads)),
-                "--relational-layers",
-                str(int(attn_layers)),
-                "--lr-pair-loss-weight",
-                str(float(lr_pair_loss_weight)),
-                "--lr-pair-margin-px",
-                str(float(lr_pair_margin_px)),
-                "--lr-side-loss-weight",
-                str(float(lr_side_loss_weight)),
-                "--lr-side-loss-margin",
-                str(float(lr_side_loss_margin)),
-                "--obj-loss-weight",
-                str(float(obj_loss_weight)),
-                "--box-loss-weight",
-                str(float(box_loss_weight)),
-                "--inst-loss-weight",
-                str(float(inst_loss_weight)),
-                "--multitask-aux-warmup-epochs",
-                str(int(multitask_aux_warmup_epochs)),
-                "--early-stop-patience",
-                str(int(early_stop_patience)),
-                "--early-stop-min-delta",
-                str(float(early_stop_min_delta)),
-                "--early-stop-min-epochs",
-                str(int(early_stop_min_epochs)),
-                "--best-metric",
-                str(best_metric or dino_defaults.BEST_METRIC),
-                "--early-stop-metric",
-                str(early_stop_metric or dino_defaults.EARLY_STOP_METRIC),
-                "--pck-weighted-weights",
-                str(pck_weighted_weights or dino_defaults.PCK_WEIGHTED_WEIGHTS),
-            ]
-            if bool(tb_add_graph):
-                cmd.append("--tb-add-graph")
-            if bool(tb_projector):
-                cmd.append("--tb-projector")
-                cmd += [
-                    "--tb-projector-split",
-                    str(tb_projector_split or dino_defaults.TB_PROJECTOR_SPLIT),
-                ]
-                cmd += ["--tb-projector-max-images", str(int(tb_projector_max_images))]
-                cmd += [
-                    "--tb-projector-max-patches",
-                    str(int(tb_projector_max_patches)),
-                ]
-                cmd += [
-                    "--tb-projector-per-image-per-keypoint",
-                    str(int(tb_projector_per_image_per_keypoint)),
-                ]
-                cmd += [
-                    "--tb-projector-pos-threshold",
-                    str(float(tb_projector_pos_threshold)),
-                ]
-                cmd += ["--tb-projector-crop-px", str(int(tb_projector_crop_px))]
-                cmd += [
-                    "--tb-projector-sprite-border-px",
-                    str(int(tb_projector_sprite_border_px)),
-                ]
-                if bool(tb_projector_add_negatives):
-                    cmd.append("--tb-projector-add-negatives")
-                cmd += [
-                    "--tb-projector-neg-threshold",
-                    str(float(tb_projector_neg_threshold)),
-                ]
-                cmd += [
-                    "--tb-projector-negatives-per-image",
-                    str(int(tb_projector_negatives_per_image)),
-                ]
-            if device:
-                cmd += ["--device", str(device).strip()]
-            if not bool(cache_features):
-                cmd.append("--no-cache")
-            if heatmap_sigma is not None:
-                cmd += ["--heatmap-sigma", str(float(heatmap_sigma))]
-            if bool(augment):
-                cmd.append("--augment")
-                cmd += ["--hflip", str(float(hflip))]
-                cmd += ["--degrees", str(float(degrees))]
-                cmd += ["--translate", str(float(translate))]
-                cmd += ["--scale", str(float(scale))]
-                cmd += ["--brightness", str(float(brightness))]
-                cmd += ["--contrast", str(float(contrast))]
-                cmd += ["--saturation", str(float(saturation))]
-            if seed is not None:
-                cmd += ["--seed", str(int(seed))]
-            if bool(auto_safe_mode):
-                cmd.append("--auto-safe-mode")
-            if freeze_bn is True:
-                cmd.append("--freeze-bn")
-            elif freeze_bn is False:
-                cmd.append("--no-freeze-bn")
-
-            env = dict(os.environ)
-            env.setdefault("PYTHONUNBUFFERED", "1")
-            env.setdefault("TOKENIZERS_PARALLELISM", "false")
-            env.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
-
-            cmd_line = shlex.join(str(tok) for tok in cmd)
-            try:
-                (output_dir / "command.txt").write_text(
-                    cmd_line + "\n", encoding="utf-8"
-                )
-            except OSError as exc:
-                logger.debug(
-                    "Failed writing DINO kpseg command.txt in %s: %s",
-                    output_dir,
-                    exc,
-                )
-
-            with log_path.open("w", encoding="utf-8") as fh:
-                fh.write("Command:\n")
-                fh.write(cmd_line + "\n\n")
-                fh.flush()
-
-                creationflags = 0
-                kwargs: Dict[str, Any] = {}
-                if platform.system().lower() == "windows":
-                    creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                else:
-                    kwargs["start_new_session"] = True
-
-                proc = subprocess.Popen(
-                    cmd,
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                    creationflags=creationflags,
-                    **kwargs,
-                )
-                self._set_active_process(proc)
-                output_q: "queue.Queue[Optional[str]]" = queue.Queue()
-
-                def reader() -> None:
-                    try:
-                        stream = proc.stdout
-                        if stream is None:
-                            output_q.put(None)
-                            return
-                        for line in stream:
-                            output_q.put(line)
-                    except (OSError, ValueError) as exc:
-                        logger.debug("DINO kpseg stdout reader stopped: %s", exc)
-                    finally:
-                        output_q.put(None)
-
-                reader_thread = threading.Thread(
-                    target=reader, name="annolid-dino-kpseg-log", daemon=True
-                )
-                reader_thread.start()
-                try:
-                    while True:
-                        if (
-                            stop_event is not None
-                            and getattr(stop_event, "is_set", None)
-                            and stop_event.is_set()
-                        ):
-                            self._terminate_process(proc)
-                            raise _TrainingCancelled(
-                                "DinoKPSEG training was cancelled."
-                            )
-                        drained = 0
-                        while drained < 200:
-                            try:
-                                line = output_q.get_nowait()
-                            except queue.Empty:
-                                break
-                            if line is None:
-                                drained = 10_000
-                                break
-                            drained += 1
-                            if line:
-                                fh.write(line)
-                                fh.flush()
-                                logger.info("[dino_kpseg] %s", line.rstrip("\n"))
-
-                        if proc.poll() is not None:
-                            # Drain remaining lines (up to a cap) after process exit.
-                            for _ in range(10_000):
-                                try:
-                                    line = output_q.get_nowait()
-                                except queue.Empty:
-                                    break
-                                if line is None:
-                                    break
-                                if line:
-                                    fh.write(line)
-                                    fh.flush()
-                            break
-
-                        if stop_event is not None:
-                            stop_event.wait(0.2)
-                        else:
-                            time.sleep(0.2)
-                finally:
-                    try:
-                        if proc.stdout is not None:
-                            proc.stdout.close()
-                    except (OSError, ValueError) as exc:
-                        logger.debug("Failed closing DINO kpseg stdout stream: %s", exc)
-                    try:
-                        reader_thread.join(timeout=1.0)
-                    except RuntimeError as exc:
-                        logger.debug(
-                            "Failed joining DINO kpseg stdout reader thread: %s", exc
-                        )
-                    self._clear_active_process(proc)
-
-            completed_rc = proc.returncode
-
+            cmd = self._build_training_cli_cmd(
+                data_path=data_path,
+                data_format=data_format,
+                output_dir=output_dir,
+                model_name=model_name,
+                short_side=short_side,
+                layers=layers,
+                radius_px=radius_px,
+                mask_type=mask_type,
+                heatmap_sigma=heatmap_sigma,
+                instance_mode=instance_mode,
+                bbox_scale=bbox_scale,
+                hidden_dim=hidden_dim,
+                lr=lr,
+                epochs=epochs,
+                batch_size=batch_size,
+                workers=workers,
+                max_cpu_threads=max_cpu_threads,
+                max_interop_threads=max_interop_threads,
+                threshold=threshold,
+                bce_type=bce_type,
+                focal_alpha=focal_alpha,
+                focal_gamma=focal_gamma,
+                coord_warmup_epochs=coord_warmup_epochs,
+                radius_schedule=radius_schedule,
+                radius_start_px=radius_start_px,
+                radius_end_px=radius_end_px,
+                overfit_n=overfit_n,
+                device=device,
+                cache_features=cache_features,
+                head_type=head_type,
+                attn_heads=attn_heads,
+                attn_layers=attn_layers,
+                lr_pair_loss_weight=lr_pair_loss_weight,
+                lr_pair_margin_px=lr_pair_margin_px,
+                lr_side_loss_weight=lr_side_loss_weight,
+                lr_side_loss_margin=lr_side_loss_margin,
+                obj_loss_weight=obj_loss_weight,
+                box_loss_weight=box_loss_weight,
+                inst_loss_weight=inst_loss_weight,
+                multitask_aux_warmup_epochs=multitask_aux_warmup_epochs,
+                early_stop_patience=early_stop_patience,
+                early_stop_min_delta=early_stop_min_delta,
+                early_stop_min_epochs=early_stop_min_epochs,
+                best_metric=best_metric,
+                early_stop_metric=early_stop_metric,
+                pck_weighted_weights=pck_weighted_weights,
+                augment=augment,
+                hflip=hflip,
+                degrees=degrees,
+                translate=translate,
+                scale=scale,
+                brightness=brightness,
+                contrast=contrast,
+                saturation=saturation,
+                seed=seed,
+                tb_add_graph=tb_add_graph,
+                tb_projector=tb_projector,
+                tb_projector_split=tb_projector_split,
+                tb_projector_max_images=tb_projector_max_images,
+                tb_projector_max_patches=tb_projector_max_patches,
+                tb_projector_per_image_per_keypoint=tb_projector_per_image_per_keypoint,
+                tb_projector_pos_threshold=tb_projector_pos_threshold,
+                tb_projector_crop_px=tb_projector_crop_px,
+                tb_projector_sprite_border_px=tb_projector_sprite_border_px,
+                tb_projector_add_negatives=tb_projector_add_negatives,
+                tb_projector_neg_threshold=tb_projector_neg_threshold,
+                tb_projector_negatives_per_image=tb_projector_negatives_per_image,
+                auto_safe_mode=auto_safe_mode,
+                freeze_bn=freeze_bn,
+            )
+            completed_rc = self._stream_training_subprocess(
+                cmd=cmd,
+                output_dir=output_dir,
+                log_path=log_path,
+                stop_event=stop_event,
+            )
             if completed_rc != 0:
                 if completed_rc < 0:
                     sig = -int(completed_rc)
                     raise RuntimeError(
                         f"DinoKPSEG training crashed (signal {sig}).\n\n"
-                        f"Log: {log_path}\n\n{_tail_text(log_path)}"
+                        f"Log: {log_path}\n\n{self._tail_log_text(log_path)}"
                     )
                 raise RuntimeError(
                     f"DinoKPSEG training failed (exit code {completed_rc}).\n\n"
-                    f"Log: {log_path}\n\n{_tail_text(log_path)}"
+                    f"Log: {log_path}\n\n{self._tail_log_text(log_path)}"
                 )
 
             best_path = output_dir / "weights" / "best.pt"
             if not best_path.exists():
                 raise RuntimeError(
                     f"DinoKPSEG training completed but best checkpoint was not found:\n{best_path}\n\n"
-                    f"Log: {log_path}\n\n{_tail_text(log_path)}"
+                    f"Log: {log_path}\n\n{self._tail_log_text(log_path)}"
                 )
 
             post_training_report = None

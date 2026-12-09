@@ -28,20 +28,43 @@ class DinoController(QtCore.QObject):
     """Encapsulate patch similarity and PCA map tooling built on DINO embeddings."""
 
     def __init__(self, window: "AnnolidWindow") -> None:
-        super().__init__(window)
+        parent_obj = window if isinstance(window, QtCore.QObject) else None
+        super().__init__(parent_obj)
         self._window = window
 
-        self.patch_similarity_service = DinoPatchSimilarityService(window)
+        self.patch_similarity_service = DinoPatchSimilarityService(parent_obj)
         self.patch_similarity_service.started.connect(self._on_patch_similarity_started)
         self.patch_similarity_service.finished.connect(
             self._on_patch_similarity_finished
         )
         self.patch_similarity_service.error.connect(self._on_patch_similarity_error)
 
-        self.pca_map_service = DinoPCAMapService(window)
+        self.pca_map_service = DinoPCAMapService(parent_obj)
         self.pca_map_service.started.connect(self._on_pca_map_started)
         self.pca_map_service.finished.connect(self._on_pca_map_finished)
         self.pca_map_service.error.connect(self._on_pca_map_error)
+
+    def _tr(self, text: str) -> str:
+        tr_fn = getattr(self._window, "tr", None)
+        return str(tr_fn(text)) if callable(tr_fn) else text
+
+    def _parent_widget(self) -> Optional[QtWidgets.QWidget]:
+        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
+
+    def close(self) -> None:
+        """Retire active background DINO patch-similarity and PCA worker threads."""
+        for svc_attr in ("patch_similarity_service", "pca_map_service"):
+            svc = getattr(self, svc_attr, None)
+            close_fn = getattr(svc, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except (AttributeError, RuntimeError, TypeError) as exc:
+                    logger.debug(
+                        "Failed closing %s during DinoController shutdown: %s",
+                        svc_attr,
+                        exc,
+                    )
 
     # ------------------------------------------------------------------ #
     # Initialization helpers
@@ -92,9 +115,9 @@ class DinoController(QtCore.QObject):
 
         if window.canvas.pixmap is None or window.canvas.pixmap.isNull():
             QtWidgets.QMessageBox.information(
-                window,
-                window.tr("Patch Similarity"),
-                window.tr(
+                self._parent_widget(),
+                self._tr("Patch Similarity"),
+                self._tr(
                     "Load an image or video frame before starting patch similarity."
                 ),
             )
@@ -110,7 +133,7 @@ class DinoController(QtCore.QObject):
         self.deactivate_pca_map()
         window.canvas.enablePatchSimilarityMode(self.request_patch_similarity)
         window.statusBar().showMessage(
-            window.tr("Patch similarity active – click on the frame to query patches."),
+            self._tr("Patch similarity active – click on the frame to query patches."),
             5000,
         )
 
@@ -127,16 +150,16 @@ class DinoController(QtCore.QObject):
         service = self.patch_similarity_service
         if service.is_busy():
             window.statusBar().showMessage(
-                window.tr("Patch similarity is already running…"), 2000
+                self._tr("Patch similarity is already running…"), 2000
             )
             return
 
         pil_image = self._grab_current_frame_image()
         if pil_image is None:
             QtWidgets.QMessageBox.warning(
-                window,
-                window.tr("Patch Similarity"),
-                window.tr("Failed to access the current frame."),
+                self._parent_widget(),
+                self._tr("Patch Similarity"),
+                self._tr("Failed to access the current frame."),
             )
             self.deactivate_patch_similarity()
             return
@@ -152,15 +175,15 @@ class DinoController(QtCore.QObject):
         )
         if not service.request(request):
             window.statusBar().showMessage(
-                window.tr("Patch similarity is already running…"), 2000
+                self._tr("Patch similarity is already running…"), 2000
             )
 
     def open_patch_similarity_settings(self) -> None:
         from annolid.gui.qt_compat import configure_compact_combo
 
         window = self._window
-        dialog = QtWidgets.QDialog(window)
-        dialog.setWindowTitle(window.tr("Patch Similarity Settings"))
+        dialog = QtWidgets.QDialog(self._parent_widget())
+        dialog.setWindowTitle(self._tr("Patch Similarity Settings"))
         dialog.setMinimumWidth(420)
         layout = QtWidgets.QFormLayout(dialog)
 
@@ -178,11 +201,11 @@ class DinoController(QtCore.QObject):
         alpha_spin.setDecimals(2)
         alpha_spin.setValue(float(window.patch_similarity_alpha))
         alpha_spin.setToolTip(
-            window.tr("Opacity of the patch similarity heatmap overlay (0.05–1.00).")
+            self._tr("Opacity of the patch similarity heatmap overlay (0.05–1.00).")
         )
 
-        layout.addRow(window.tr("Model:"), model_combo)
-        layout.addRow(window.tr("Overlay opacity:"), alpha_spin)
+        layout.addRow(self._tr("Model:"), model_combo)
+        layout.addRow(self._tr("Overlay opacity:"), alpha_spin)
 
         buttons = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.RestoreDefaults
@@ -217,7 +240,7 @@ class DinoController(QtCore.QObject):
                 "patch_similarity/alpha", window.patch_similarity_alpha
             )
             window.statusBar().showMessage(
-                window.tr("Patch similarity preferences updated."),
+                self._tr("Patch similarity preferences updated."),
                 3000,
             )
 
@@ -225,8 +248,8 @@ class DinoController(QtCore.QObject):
         from annolid.gui.qt_compat import configure_compact_combo
 
         window = self._window
-        dialog = QtWidgets.QDialog(window)
-        dialog.setWindowTitle(window.tr("PCA Feature Map Settings"))
+        dialog = QtWidgets.QDialog(self._parent_widget())
+        dialog.setWindowTitle(self._tr("PCA Feature Map Settings"))
         dialog.setMinimumWidth(420)
         layout = QtWidgets.QFormLayout(dialog)
 
@@ -244,20 +267,20 @@ class DinoController(QtCore.QObject):
         alpha_spin.setDecimals(2)
         alpha_spin.setValue(float(window.pca_map_alpha))
         alpha_spin.setToolTip(
-            window.tr("Opacity of the PCA feature map overlay (0.05–1.00).")
+            self._tr("Opacity of the PCA feature map overlay (0.05–1.00).")
         )
 
         cluster_spin = QtWidgets.QSpinBox(dialog)
         cluster_spin.setRange(0, 32)
-        cluster_spin.setSpecialValueText(window.tr("Continuous PCA (0)"))
+        cluster_spin.setSpecialValueText(self._tr("Continuous PCA (0)"))
         cluster_spin.setValue(max(0, int(getattr(window, "pca_map_clusters", 0))))
         cluster_spin.setToolTip(
-            window.tr("0 = continuous RGB PCA coloring; >0 = k-means cluster count.")
+            self._tr("0 = continuous RGB PCA coloring; >0 = k-means cluster count.")
         )
 
-        layout.addRow(window.tr("Model:"), model_combo)
-        layout.addRow(window.tr("Overlay opacity:"), alpha_spin)
-        layout.addRow(window.tr("Cluster count:"), cluster_spin)
+        layout.addRow(self._tr("Model:"), model_combo)
+        layout.addRow(self._tr("Overlay opacity:"), alpha_spin)
+        layout.addRow(self._tr("Cluster count:"), cluster_spin)
 
         buttons = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.RestoreDefaults
@@ -291,7 +314,7 @@ class DinoController(QtCore.QObject):
             window.settings.setValue("pca_map/alpha", window.pca_map_alpha)
             window.settings.setValue("pca_map/clusters", window.pca_map_clusters)
             window.statusBar().showMessage(
-                window.tr("PCA feature map preferences updated."),
+                self._tr("PCA feature map preferences updated."),
                 3000,
             )
             pca_action = getattr(window, "pca_map_action", None)
@@ -314,9 +337,9 @@ class DinoController(QtCore.QObject):
 
         if window.canvas.pixmap is None or window.canvas.pixmap.isNull():
             QtWidgets.QMessageBox.information(
-                window,
-                window.tr("PCA Feature Map"),
-                window.tr("Load an image or video frame before generating a PCA map."),
+                self._parent_widget(),
+                self._tr("PCA Feature Map"),
+                self._tr("Load an image or video frame before generating a PCA map."),
             )
             window.pca_map_action.setChecked(False)
             return
@@ -341,7 +364,7 @@ class DinoController(QtCore.QObject):
         service = self.pca_map_service
         if service.is_busy():
             window.statusBar().showMessage(
-                window.tr("PCA map is already running…"), 2000
+                self._tr("PCA map is already running…"), 2000
             )
             return
 
@@ -349,9 +372,9 @@ class DinoController(QtCore.QObject):
         pil_image = self._grab_current_frame_image()
         if pil_image is None:
             QtWidgets.QMessageBox.warning(
-                window,
-                window.tr("PCA Feature Map"),
-                window.tr("Failed to access the current frame."),
+                self._parent_widget(),
+                self._tr("PCA Feature Map"),
+                self._tr("Failed to access the current frame."),
             )
             self.deactivate_pca_map()
             return
@@ -387,52 +410,48 @@ class DinoController(QtCore.QObject):
         )
         if not service.request(request):
             window.statusBar().showMessage(
-                window.tr("PCA map is already running…"), 2000
+                self._tr("PCA map is already running…"), 2000
             )
 
     # ------------------------------------------------------------------ #
     # Service callbacks
     # ------------------------------------------------------------------ #
     def _on_patch_similarity_started(self):
-        self._window.statusBar().showMessage(
-            self._window.tr("Computing patch similarity…")
-        )
+        self._window.statusBar().showMessage(self._tr("Computing patch similarity…"))
 
     def _on_patch_similarity_finished(self, payload: dict) -> None:
         overlay = payload.get("overlay_rgba")
         self._window.canvas.setPatchSimilarityOverlay(overlay)
         self._window.statusBar().showMessage(
-            self._window.tr("Patch similarity ready."),
+            self._tr("Patch similarity ready."),
             4000,
         )
 
     def _on_patch_similarity_error(self, message: str) -> None:
         self._window.canvas.setPatchSimilarityOverlay(None)
         QtWidgets.QMessageBox.warning(
-            self._window,
-            self._window.tr("Patch Similarity"),
+            self._parent_widget(),
+            self._tr("Patch Similarity"),
             message,
         )
         self.deactivate_patch_similarity()
 
     def _on_pca_map_started(self):
-        self._window.statusBar().showMessage(
-            self._window.tr("Generating PCA feature map…")
-        )
+        self._window.statusBar().showMessage(self._tr("Generating PCA feature map…"))
 
     def _on_pca_map_finished(self, payload: dict) -> None:
         overlay = payload.get("overlay_rgba")
         self._window.canvas.setPCAMapOverlay(overlay)
         self._window.statusBar().showMessage(
-            self._window.tr("PCA feature map ready."),
+            self._tr("PCA feature map ready."),
             4000,
         )
 
     def _on_pca_map_error(self, message: str) -> None:
         self._window.canvas.setPCAMapOverlay(None)
         QtWidgets.QMessageBox.warning(
-            self._window,
-            self._window.tr("PCA Feature Map"),
+            self._parent_widget(),
+            self._tr("PCA Feature Map"),
             message,
         )
         self.deactivate_pca_map()

@@ -1,25 +1,40 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import Qt
-import warnings
 
 from annolid.annotation.keypoint_visibility import (
     KeypointVisibility,
     keypoint_visibility_from_shape_object,
     set_keypoint_visibility_on_shape_object,
 )
-from annolid.gui.polygon_tools import is_collapsed_polygon
-from annolid.gui.polygon_tools import restore_polygon_shape
+from annolid.gui.controllers._binding import resolve_window_controller
+from annolid.gui.controllers.label_visibility_list_controller import (
+    LabelVisibilityListController,
+)
 from annolid.gui.shape import Shape
 from annolid.gui.window_base import AnnolidLabelListItem
 from annolid.utils.logger import logger
 
 
+def _label_visibility_list_controller_for(
+    host: object,
+) -> LabelVisibilityListController:
+    return resolve_window_controller(
+        host,
+        mixin_cls=LabelPanelMixin,
+        prop_name="label_visibility_list_controller",
+        cache_attr="_label_visibility_list_controller",
+        factory=LabelVisibilityListController,
+    )
+
+
 class LabelPanelMixin:
     """Label/file list synchronization and keypoint visibility controls."""
+
+    @property
+    def label_visibility_list_controller(self) -> LabelVisibilityListController:
+        return _label_visibility_list_controller_for(self)
 
     def _refresh_shape_views(self) -> None:
         canvas = getattr(self, "canvas", None)
@@ -214,608 +229,49 @@ class LabelPanelMixin:
 
     def _cancel_pending_shape_visibility_apply(self) -> None:
         """Stop any queued deferred shape visibility timer and drop stale updates."""
-        timer = getattr(self, "_shape_visibility_timer", None)
-        if timer is not None:
-            try:
-                timer.stop()
-            except (AttributeError, RuntimeError) as exc:
-                logger.debug("Failed stopping shape visibility timer: %s", exc)
-        self._shape_visibility_apply_pending = False
-        self._pending_shape_visibility = {}
+        _label_visibility_list_controller_for(
+            self
+        ).cancel_pending_shape_visibility_apply()
 
     def _schedule_shape_visibility_apply(self) -> None:
         """Coalesce repeated shape visibility changes into one cancellable deferred apply."""
-        if getattr(self, "_shape_visibility_apply_pending", False):
-            return
-        self._shape_visibility_apply_pending = True
-        timer = getattr(self, "_shape_visibility_timer", None)
-        if timer is None:
-            parent = self if isinstance(self, QtCore.QObject) else None
-            timer = QtCore.QTimer(parent)
-            timer.setSingleShot(True)
-            timer.setInterval(0)
-            timer.timeout.connect(self._apply_pending_shape_visibility_changes)
-            self._shape_visibility_timer = timer
-        timer.start(0)
+        _label_visibility_list_controller_for(self).schedule_shape_visibility_apply()
 
     def _apply_pending_shape_visibility_changes(self) -> None:
         """Apply queued visibility changes after the current event loop turn."""
-        self._shape_visibility_apply_pending = False
-        pending = getattr(self, "_pending_shape_visibility", None) or {}
-        self._pending_shape_visibility = {}
-        if not pending:
-            return
-        self._shape_visibility_apply_in_progress = True
-
-        canvas = getattr(self, "canvas", None)
-        large_view = getattr(self, "large_image_view", None)
-        tiled_hide_applied = False
-
-        try:
-            for key, entry in list(pending.items()):
-                if isinstance(entry, tuple) and len(entry) == 2:
-                    shape, visible_flag = entry
-                elif (
-                    isinstance(entry, bool)
-                    and key is not None
-                    and not isinstance(key, int)
-                ):
-                    shape, visible_flag = key, entry
-                else:
-                    continue
-                if shape is None:
-                    continue
-
-                visible_flag = bool(visible_flag)
-
-                try:
-                    shape.visible = visible_flag
-                except (AttributeError, RuntimeError) as exc:
-                    logger.debug("Failed setting shape.visible in batch apply: %s", exc)
-
-                # Clear selection before hiding to avoid stale selected handles/items.
-                if not visible_flag and canvas is not None:
-                    try:
-                        selected = list(getattr(canvas, "selectedShapes", []) or [])
-                        if any(s is shape for s in selected):
-                            selected = [s for s in selected if s is not shape]
-                            if (
-                                str(getattr(self, "_active_image_view", "canvas"))
-                                == "tiled"
-                            ):
-                                # Avoid cross-view selection signal loops while
-                                # handling a label-list visibility toggle.
-                                canvas.selectedShapes = selected
-                                selected_ids = {id(s) for s in selected}
-                                for canvas_shape in list(
-                                    getattr(canvas, "shapes", []) or []
-                                ):
-                                    try:
-                                        canvas_shape.selected = (
-                                            id(canvas_shape) in selected_ids
-                                        )
-                                    except (AttributeError, RuntimeError):
-                                        continue
-                                if hasattr(canvas, "update"):
-                                    canvas.update()
-                            else:
-                                canvas.selectShapes(selected)
-                    except Exception as exc:
-                        logger.debug(
-                            "Failed clearing canvas selection for hidden shape: %s", exc
-                        )
-
-                try:
-                    if canvas is not None and hasattr(canvas, "setShapeVisible"):
-                        canvas.setShapeVisible(shape, visible_flag)
-                except Exception as exc:
-                    logger.debug("Failed syncing shape visibility to canvas: %s", exc)
-
-                try:
-                    if large_view is not None and hasattr(
-                        large_view, "setShapeVisible"
-                    ):
-                        large_view.setShapeVisible(
-                            shape,
-                            visible_flag,
-                            emit_selection=False,
-                        )
-                        if (
-                            not visible_flag
-                            and str(getattr(self, "_active_image_view", "canvas"))
-                            == "tiled"
-                        ):
-                            tiled_hide_applied = True
-                except Exception as exc:
-                    logger.debug(
-                        "Failed syncing shape visibility to tiled view: %s", exc
-                    )
-
-                # Keep label-list checkbox/data consistent with the final applied state.
-                try:
-                    item = self._label_list_item_for_shape(shape)
-                    if item is not None:
-                        role = getattr(
-                            self.labelList,
-                            "VISIBILITY_STATE_ROLE",
-                            int(Qt.UserRole) + 10,
-                        )
-                        with QtCore.QSignalBlocker(self.labelList):
-                            item.setCheckState(
-                                Qt.Checked if visible_flag else Qt.Unchecked
-                            )
-                            item.setData(role, visible_flag)
-                except (AttributeError, RuntimeError, TypeError) as exc:
-                    logger.debug(
-                        "Failed syncing label-list checkbox visibility state: %s", exc
-                    )
-        finally:
-            self._shape_visibility_apply_in_progress = False
-
-        if tiled_hide_applied:
-            try:
-                if canvas is not None and hasattr(canvas, "update"):
-                    canvas.update()
-            except (AttributeError, RuntimeError) as exc:
-                logger.debug("Failed updating canvas after tiled hide: %s", exc)
-            try:
-                if large_view is not None and hasattr(large_view, "update"):
-                    large_view.update()
-            except (AttributeError, RuntimeError) as exc:
-                logger.debug("Failed updating tiled view after tiled hide: %s", exc)
-        else:
-            try:
-                self._refresh_shape_views()
-            except Exception as exc:
-                logger.debug(
-                    "Failed refreshing shape views after visibility toggle: %s", exc
-                )
-
-        try:
-            if hasattr(self, "_update_polygon_tool_action_state"):
-                self._update_polygon_tool_action_state()
-        except Exception as exc:
-            logger.debug("Failed updating polygon tool action state: %s", exc)
-
-        # Refresh the overlay dock in the same apply pass so tests and UI state
-        # stay consistent after a single event-loop flush. The visibility change
-        # itself is already deferred/coalesced, which is the important safety
-        # boundary for the crash.
-        try:
-            if hasattr(self, "_refreshVectorOverlayDock"):
-                self._refreshVectorOverlayDock()
-        except Exception as exc:
-            logger.debug(
-                "Failed refreshing vector overlay dock after visibility toggle: %s", exc
-            )
-
-        try:
-            self.setDirty()
-        except Exception as exc:
-            logger.debug("Failed marking window dirty after visibility toggle: %s", exc)
+        _label_visibility_list_controller_for(
+            self
+        ).apply_pending_shape_visibility_changes()
 
     def _setup_label_list_connections(self) -> None:
-        if getattr(self, "_label_list_connections_setup", False):
-            return
-        self._label_list_connections_setup = True
-        # Hosts may use plain Qt lists without drag-reordering support.
-        for widget, handler in (
-            (self.labelList, self._on_shape_list_order_changed),
-            (self.uniqLabelList, self._on_unique_label_order_changed),
-        ):
-            order_changed = getattr(widget, "orderChanged", None)
-            if order_changed is not None:
-                order_changed.connect(handler)
-
-        def on_selection_changed() -> None:
-            if getattr(self, "_noSelectionSlot", False):
-                return
-            shapes = []
-            for it in self.labelList.selectedItems():
-                try:
-                    shape = it.shape()
-                except Exception:
-                    shape = None
-                if shape is not None:
-                    shapes.append(shape)
-            try:
-                self._noSelectionSlot = True
-                self.canvas.selectShapes(shapes)
-            finally:
-                self._noSelectionSlot = False
-
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                category=RuntimeWarning,
-                message=r".*Failed to disconnect.*",
-            )
-            try:
-                self.labelList.itemSelectionChanged.disconnect()
-            except (AttributeError, RuntimeError, TypeError) as exc:
-                logger.debug(
-                    "labelList.itemSelectionChanged had no prior connection: %s", exc
-                )
-        self.labelList.itemSelectionChanged.connect(on_selection_changed)
-
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                category=RuntimeWarning,
-                message=r".*Failed to disconnect.*",
-            )
-            try:
-                self.labelList.itemDoubleClicked.disconnect()
-            except (AttributeError, RuntimeError, TypeError) as exc:
-                logger.debug(
-                    "labelList.itemDoubleClicked had no prior connection: %s", exc
-                )
-        self.labelList.itemDoubleClicked.connect(self.editLabel)
-
-        def on_shape_visibility_changed(shape: Shape, visible: bool) -> None:
-            if shape is None:
-                return
-
-            visible_flag = bool(visible)
-            canvas_obj = getattr(self, "canvas", None)
-            if (
-                canvas_obj is not None
-                and hasattr(canvas_obj, "instanceFocusMode")
-                and canvas_obj.instanceFocusMode() != "manual"
-            ):
-                canvas_obj.setInstanceFocusMode("manual")
-
-            if visible_flag and is_collapsed_polygon(shape):
-                try:
-                    restore_polygon_shape(shape)
-                except Exception as exc:
-                    logger.debug("Failed restoring collapsed polygon on show: %s", exc)
-
-            if not hasattr(self, "_pending_shape_visibility"):
-                self._pending_shape_visibility = {}
-
-            self._pending_shape_visibility[id(shape)] = (shape, visible_flag)
-            self._schedule_shape_visibility_apply()
-
-        def _select_shapes_and_run(shapes: list[Shape], callback) -> None:
-            shape_list = [s for s in (shapes or []) if s is not None]
-            if not shape_list:
-                return
-            try:
-                self._noSelectionSlot = True
-                self.canvas.selectShapes(shape_list)
-                selected_ids = {id(s) for s in shape_list}
-                with QtCore.QSignalBlocker(self.labelList):
-                    for idx in range(self.labelList.count()):
-                        it = self.labelList.item(idx)
-                        try:
-                            s_obj = (
-                                it.shape()
-                                if isinstance(it, AnnolidLabelListItem)
-                                else None
-                            )
-                            it.setSelected(
-                                s_obj is not None and id(s_obj) in selected_ids
-                            )
-                        except Exception:
-                            continue
-            finally:
-                self._noSelectionSlot = False
-            try:
-                callback()
-            except Exception as exc:
-                logger.debug("Failed running label-list action callback: %s", exc)
-
-        def on_shape_delete_requested(shape: Shape) -> None:
-            if shape is not None:
-                _select_shapes_and_run([shape], self.deleteSelectedShapes)
-
-        def on_shapes_delete_requested(shapes: list[Shape]) -> None:
-            _select_shapes_and_run(shapes, self.deleteSelectedShapes)
-
-        def on_shapes_switch_requested(shapes: list[Shape]) -> None:
-            shape_list = [s for s in (shapes or []) if s is not None]
-            if len(shape_list) == 2:
-                _select_shapes_and_run(shape_list, self.switchSelectedShapeLabels)
-
-        def on_shape_edit_label_requested(shape: Shape) -> None:
-            if shape is not None:
-                _select_shapes_and_run([shape], self.editLabel)
-
-        def on_shapes_lock_toggle_requested(shapes: list[Shape]) -> None:
-            if hasattr(self, "toggleLockSelectedShapes"):
-                _select_shapes_and_run(shapes, self.toggleLockSelectedShapes)
-
-        def on_shapes_fit_requested(shapes: list[Shape]) -> None:
-            if hasattr(self, "fitSelection"):
-                _select_shapes_and_run(shapes, self.fitSelection)
-
-        def on_shapes_copy_requested(shapes: list[Shape]) -> None:
-            if hasattr(self, "copySelectedShapes"):
-                _select_shapes_and_run(shapes, self.copySelectedShapes)
-
-        def on_shapes_duplicate_requested(shapes: list[Shape]) -> None:
-            if hasattr(self, "duplicateSelectedShapes"):
-                _select_shapes_and_run(shapes, self.duplicateSelectedShapes)
-
-        def on_shapes_merge_requested(shapes: list[Shape]) -> None:
-            if hasattr(self, "mergeSelectedShapes"):
-                _select_shapes_and_run(shapes, self.mergeSelectedShapes)
-
-        def on_shapes_view_only_requested(shapes: list[Shape]) -> None:
-            if hasattr(self, "viewOnlyShapes"):
-                self.viewOnlyShapes(shapes)
-
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                category=RuntimeWarning,
-                message=r".*Failed to disconnect.*",
-            )
-            for sig_name in (
-                "shapeVisibilityChanged",
-                "shapeDeleteRequested",
-                "shapesDeleteRequested",
-                "shapesSwitchRequested",
-                "shapeEditLabelRequested",
-                "shapesLockToggleRequested",
-                "shapesFitRequested",
-                "shapesCopyRequested",
-                "shapesDuplicateRequested",
-                "shapesMergeRequested",
-                "shapesViewOnlyRequested",
-                "labelColorChangeRequested",
-                "labelColorResetRequested",
-            ):
-                sig = getattr(self.labelList, sig_name, None)
-                if sig is not None:
-                    try:
-                        sig.disconnect()
-                    except (AttributeError, RuntimeError, TypeError) as exc:
-                        logger.debug(
-                            "labelList.%s disconnect skipped: %s", sig_name, exc
-                        )
-            for sig_name in ("labelColorChangeRequested", "labelColorResetRequested"):
-                sig = getattr(self.uniqLabelList, sig_name, None)
-                if sig is not None:
-                    try:
-                        sig.disconnect()
-                    except (AttributeError, RuntimeError, TypeError) as exc:
-                        logger.debug(
-                            "uniqLabelList.%s disconnect skipped: %s", sig_name, exc
-                        )
-
-        signal_bindings = (
-            (self.labelList, "shapeVisibilityChanged", on_shape_visibility_changed),
-            (self.labelList, "shapeDeleteRequested", on_shape_delete_requested),
-            (self.labelList, "shapesDeleteRequested", on_shapes_delete_requested),
-            (self.labelList, "shapesSwitchRequested", on_shapes_switch_requested),
-            (self.labelList, "shapeEditLabelRequested", on_shape_edit_label_requested),
-            (
-                self.labelList,
-                "shapesLockToggleRequested",
-                on_shapes_lock_toggle_requested,
-            ),
-            (self.labelList, "shapesFitRequested", on_shapes_fit_requested),
-            (self.labelList, "shapesCopyRequested", on_shapes_copy_requested),
-            (
-                self.labelList,
-                "shapesDuplicateRequested",
-                on_shapes_duplicate_requested,
-            ),
-            (self.labelList, "shapesMergeRequested", on_shapes_merge_requested),
-            (self.labelList, "shapesViewOnlyRequested", on_shapes_view_only_requested),
-            (self.labelList, "labelColorChangeRequested", self._choose_label_color),
-            (self.labelList, "labelColorResetRequested", self._reset_label_color),
-            (
-                self.uniqLabelList,
-                "labelColorChangeRequested",
-                self._choose_label_color,
-            ),
-            (self.uniqLabelList, "labelColorResetRequested", self._reset_label_color),
-        )
-        for widget, sig_name, handler in signal_bindings:
-            sig = getattr(widget, sig_name, None)
-            if sig is not None:
-                try:
-                    sig.connect(handler)
-                except (AttributeError, RuntimeError, TypeError) as exc:
-                    logger.debug("Failed connecting %s signal: %s", sig_name, exc)
-
-        if not getattr(self, "_label_list_shortcuts_setup", False):
-            self._label_list_shortcuts_setup = True
-            self._label_list_shortcuts = []
-
-            def _delete_selected_from_label_list() -> None:
-                if self.labelList.selectedItems():
-                    self.deleteSelectedShapes()
-
-            delete_seqs = (
-                QtGui.QKeySequence(Qt.Key_Delete),
-                QtGui.QKeySequence(Qt.Key_Backspace),
-                QtGui.QKeySequence("Meta+Backspace"),
-            )
-            for seq in delete_seqs:
-                shortcut = QtWidgets.QShortcut(seq, self.labelList)
-                shortcut.setContext(Qt.WidgetWithChildrenShortcut)
-                shortcut.activated.connect(_delete_selected_from_label_list)
-                self._label_list_shortcuts.append(shortcut)
-
-            select_all = QtWidgets.QShortcut(
-                QtGui.QKeySequence.SelectAll, self.labelList
-            )
-            select_all.setContext(Qt.WidgetWithChildrenShortcut)
-            select_all.activated.connect(self.labelList.selectAll)
-            self._label_list_shortcuts.append(select_all)
+        _label_visibility_list_controller_for(self).setup_label_list_connections()
 
     def _setup_file_list_connections(self) -> None:
-        if getattr(self, "_file_list_connections_setup", False):
-            return
-        self._file_list_connections_setup = True
-
-        self.fileListWidget.currentItemChanged.connect(
-            self._on_file_list_current_item_changed
-        )
-        self.fileListWidget.itemChanged.connect(self._on_file_list_item_changed)
+        _label_visibility_list_controller_for(self).setup_file_list_connections()
 
     def _checked_file_paths(self) -> list[str]:
-        checked: list[str] = []
-        for idx in range(self.fileListWidget.count()):
-            item = self.fileListWidget.item(idx)
-            if item is None:
-                continue
-            if item.isHidden():
-                continue
-            if item.checkState() != Qt.Unchecked:
-                checked.append(item.text())
-        return checked
+        return _label_visibility_list_controller_for(self).checked_file_paths()
 
     def _try_open_pdf_from_file_list_path(self, path_text: str) -> bool:
-        path = Path(str(path_text or "").strip())
-        if str(path.suffix or "").lower() != ".pdf":
-            return False
-        try:
-            manager = self._resolve_pdf_manager()
-            if manager is not None:
-                manager.show_pdf_in_viewer(str(path))
-                return True
-        except Exception:
-            return False
-        return False
+        return _label_visibility_list_controller_for(
+            self
+        ).try_open_pdf_from_file_list_path(path_text)
 
     def _set_current_file_item(self, path: str) -> None:
-        if not path:
-            return
-        matches = self.fileListWidget.findItems(path, Qt.MatchExactly)
-        if not matches:
-            return
-        current = self.fileListWidget.currentItem()
-        if current is matches[0]:
-            return
-        blocker = QtCore.QSignalBlocker(self.fileListWidget)
-        try:
-            self.fileListWidget.setCurrentItem(matches[0])
-            self.fileListWidget.scrollToItem(
-                matches[0], QtWidgets.QAbstractItemView.PositionAtCenter
-            )
-        finally:
-            del blocker
-        try:
-            if hasattr(self, "_update_file_selection_counter"):
-                self._update_file_selection_counter()
-        except Exception as exc:
-            logger.debug(
-                "Failed updating file selection counter after refresh: %s", exc
-            )
+        _label_visibility_list_controller_for(self).set_current_file_item(path)
 
     def _nearest_checked_file_path(self, row: int) -> str | None:
-        count = self.fileListWidget.count()
-        if count <= 0:
-            return None
-
-        for idx in range(max(0, row), count):
-            it = self.fileListWidget.item(idx)
-            if it is not None and not it.isHidden() and it.checkState() != Qt.Unchecked:
-                return it.text()
-        for idx in range(min(row - 1, count - 1), -1, -1):
-            it = self.fileListWidget.item(idx)
-            if it is not None and not it.isHidden() and it.checkState() != Qt.Unchecked:
-                return it.text()
-        return None
+        return _label_visibility_list_controller_for(self).nearest_checked_file_path(
+            row
+        )
 
     def _on_file_list_current_item_changed(self, current, previous) -> None:
-        try:
-            if hasattr(self, "_update_file_selection_counter"):
-                self._update_file_selection_counter()
-        except Exception as exc:
-            logger.debug(
-                "Failed updating file selection counter on current item change: %s", exc
-            )
-        if current is None:
-            return
-        if self.video_loader is not None:
-            return
-
-        path = current.text()
-        if not path:
-            return
-        if current.checkState() == Qt.Unchecked:
-            if self.filename is not None and not self.mayContinue():
-                blocker = QtCore.QSignalBlocker(self.fileListWidget)
-                try:
-                    self.fileListWidget.setCurrentItem(previous)
-                finally:
-                    del blocker
-                return
-            self.resetState()
-            self.setWindowTitle("Annolid")
-            return
-        if self.filename == path:
-            return
-
-        if not self.mayContinue():
-            blocker = QtCore.QSignalBlocker(self.fileListWidget)
-            try:
-                self.fileListWidget.setCurrentItem(previous)
-            finally:
-                del blocker
-            return
-
-        if self._try_open_pdf_from_file_list_path(path):
-            return
-        self.loadFile(path)
-        if self.caption_widget is not None:
-            self.caption_widget.set_image_path(self.filename)
-        self._update_frame_display_and_emit_update()
+        _label_visibility_list_controller_for(self).on_file_list_current_item_changed(
+            current, previous
+        )
 
     def _on_file_list_item_changed(self, item) -> None:
-        if item is None:
-            return
-        if self.video_loader is not None:
-            return
-        path = item.text()
-        if not path:
-            return
-
-        if item.checkState() == Qt.Unchecked:
-            if self.filename == path:
-                if not self.mayContinue():
-                    with QtCore.QSignalBlocker(self.fileListWidget):
-                        item.setCheckState(Qt.Checked)
-                    return
-                fallback_path = self._nearest_checked_file_path(
-                    self.fileListWidget.row(item)
-                )
-                if fallback_path:
-                    self._set_current_file_item(fallback_path)
-                    if not self._try_open_pdf_from_file_list_path(fallback_path):
-                        self.loadFile(fallback_path)
-                        if self.caption_widget is not None:
-                            self.caption_widget.set_image_path(self.filename)
-                        self._update_frame_display_and_emit_update()
-                else:
-                    self.resetState()
-                    self.setWindowTitle("Annolid")
-            return
-
-        if (
-            item.checkState() != Qt.Unchecked
-            and self.fileListWidget.currentItem() is item
-        ):
-            active_filename = str(getattr(self, "filename", "") or "")
-            active_image_path = str(getattr(self, "imagePath", "") or "")
-            if path and (active_filename == path or active_image_path == path):
-                return
-            if not self.mayContinue():
-                with QtCore.QSignalBlocker(self.fileListWidget):
-                    item.setCheckState(Qt.Unchecked)
-                return
-            if self._try_open_pdf_from_file_list_path(path):
-                return
-            self.loadFile(path)
-            if self.caption_widget is not None:
-                self.caption_widget.set_image_path(self.filename)
-            self._update_frame_display_and_emit_update()
+        _label_visibility_list_controller_for(self).on_file_list_item_changed(item)
 
     def _set_label_list_item_text(
         self,

@@ -475,34 +475,21 @@ class FileAuditDialog(QtWidgets.QDialog):
         self.scan_directory(folder)
 
     def cancel_scan(self, *, wait_ms: int = 2000) -> None:
+        from annolid.gui.qt_threads import retire_thread
+
         self._scan_token += 1
         worker = self._scan_worker
         thread = self._scan_thread
         if worker is not None:
             try:
                 worker.cancel()
-            except RuntimeError:
-                pass
-        if thread is not None:
-            try:
-                if thread.isRunning() and wait_ms > 0:
-                    thread.quit()
-                    thread.wait(wait_ms)
-            except RuntimeError:
-                pass
+            except RuntimeError as exc:
+                logger.debug("Audit scan worker already deleted on cancel: %s", exc)
         if wait_ms > 0:
-            if worker is not None:
-                try:
-                    worker.deleteLater()
-                except RuntimeError:
-                    pass
-            if thread is not None:
-                try:
-                    thread.deleteLater()
-                except RuntimeError:
-                    pass
             self._scan_worker = None
             self._scan_thread = None
+            if thread is not None:
+                retire_thread(thread, worker, wait_ms=wait_ms, delete_later=True)
             self.scan_btn.setText("Scan")
 
     def scan_directory(
@@ -551,15 +538,22 @@ class FileAuditDialog(QtWidgets.QDialog):
         self.scan_btn.setText("Cancel")
         self.browse_btn.setEnabled(False)
 
+        from annolid.gui.qt_threads import (
+            anchor_thread,
+            configure_worker_thread_stack,
+        )
+
         worker = _AnnotationAuditScanWorker(
             token=token,
             root_dir=target,
             recursive=use_recursive,
             project_config=self._project_config,
         )
-        thread = QtCore.QThread(self)
+        thread = configure_worker_thread_stack(QtCore.QThread())
         worker.moveToThread(thread)
+        anchor_thread(thread, worker)
         worker.finished.connect(self._on_scan_finished, QtCore.Qt.QueuedConnection)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
         thread.started.connect(worker.run)
 
         self._scan_worker = worker
@@ -568,22 +562,14 @@ class FileAuditDialog(QtWidgets.QDialog):
 
     @QtCore.Slot(int, object, str)
     def _on_scan_finished(self, token: int, result: object, error_msg: str) -> None:
+        from annolid.gui.qt_threads import retire_thread
+
         thread = self._scan_thread
         worker = self._scan_worker
         self._scan_thread = None
         self._scan_worker = None
         if thread is not None:
-            try:
-                thread.quit()
-                thread.wait(2000)
-                thread.deleteLater()
-            except RuntimeError:
-                pass
-        if worker is not None:
-            try:
-                worker.deleteLater()
-            except RuntimeError:
-                pass
+            retire_thread(thread, worker, wait_ms=2000, delete_later=True)
         self.scan_btn.setText("Scan")
         self.scan_btn.setEnabled(True)
         self.browse_btn.setEnabled(True)

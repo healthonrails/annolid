@@ -987,6 +987,13 @@ class MenuViewAnalysisMixin:
             agent_config=getattr(self._window, "_agent_config", None)
         )
 
+    def _parent_widget(self) -> QtWidgets.QWidget | None:
+        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
+
+    def _tr(self, text: str) -> str:
+        tr_fn = getattr(self._window, "tr", None)
+        return str(tr_fn(text)) if callable(tr_fn) else text
+
     def _open_update_dialog(self, *, auto_prompt_update: bool = False):
         from annolid.gui.widgets.update_dialog import AnnolidUpdateDialog
 
@@ -994,7 +1001,7 @@ class MenuViewAnalysisMixin:
             self._resolve_auto_update_runtime_options()
         )
         dialog = AnnolidUpdateDialog(
-            self._window,
+            self._parent_widget(),
             project="annolid",
             channel=channel,
             timeout_s=timeout_s,
@@ -1020,9 +1027,9 @@ class MenuViewAnalysisMixin:
             apply_profile_for_workflow(self._window, workflow, panel_label)
         except Exception as exc:
             QtWidgets.QMessageBox.warning(
-                self._window,
-                self._window.tr("Apply settings profile"),
-                self._window.tr("Failed to apply profile: %s") % str(exc),
+                self._parent_widget(),
+                self._tr("Apply settings profile"),
+                self._tr("Failed to apply profile: %s") % str(exc),
             )
 
     def _save_settings_profile(self, workflow: str, panel_label: str) -> None:
@@ -1034,9 +1041,9 @@ class MenuViewAnalysisMixin:
             save_current_profile_for_workflow(self._window, workflow, panel_label)
         except Exception as exc:
             QtWidgets.QMessageBox.warning(
-                self._window,
-                self._window.tr("Save settings profile"),
-                self._window.tr("Failed to save profile: %s") % str(exc),
+                self._parent_widget(),
+                self._tr("Save settings profile"),
+                self._tr("Failed to save profile: %s") % str(exc),
             )
 
     def _close_3d_viewer(self) -> None:
@@ -1317,11 +1324,9 @@ class MenuViewAnalysisMixin:
                 manager = None
         if manager is None:
             QtWidgets.QMessageBox.warning(
-                self._window,
-                self._window.tr("3D Viewer Not Available"),
-                self._window.tr(
-                    "The Three.js 3D viewer is not available in this session."
-                ),
+                self._parent_widget(),
+                self._tr("3D Viewer Not Available"),
+                self._tr("The Three.js 3D viewer is not available in this session."),
             )
             return
 
@@ -1330,12 +1335,12 @@ class MenuViewAnalysisMixin:
             source_path = pick_source()
         else:
             start_dir = getattr(self._window, "lastOpenDir", str(Path.home()))
-            filters = self._window.tr(
+            filters = self._tr(
                 "3D sources (*.ply *.csv *.xyz *.stl *.STL *.obj *.OBJ *.glb *.gltf *.zarr *.tif *.tiff *.json *.jpg *.jpeg *.png *.webp *.bmp *.gif);;All files (*.*)"
             )
             source_path, _ = QtWidgets.QFileDialog.getOpenFileName(
-                self._window,
-                self._window.tr("Open 3D Model/Simulation Source"),
+                self._parent_widget(),
+                self._tr("Open 3D Model/Simulation Source"),
                 start_dir,
                 filters,
             )
@@ -1350,11 +1355,9 @@ class MenuViewAnalysisMixin:
             success = manager.show_model_in_viewer(source_path)
         if not success:
             QtWidgets.QMessageBox.warning(
-                self._window,
-                self._window.tr("Load Error"),
-                self._window.tr("Failed to load the 3D source: %1").replace(
-                    "%1", path.name
-                ),
+                self._parent_widget(),
+                self._tr("Load Error"),
+                self._tr("Failed to load the 3D source: %1").replace("%1", path.name),
             )
 
     def _populate_recent_menu(self) -> None:

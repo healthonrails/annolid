@@ -667,20 +667,25 @@ class ProjectHubDialog(QtWidgets.QDialog):
         self.batch_progress_bar.setVisible(True)
         self.status_label.setText("Running resumable batch study queue…")
 
-        thread = QtCore.QThread(self)
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         worker = _StudyBatchWorker(
             self._study_manifest_path, runner, retry_failed=retry_failed
         )
-        worker.moveToThread(thread)
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
         thread.started.connect(worker.run)
-        worker.progressChanged.connect(self._on_batch_progress)
-        worker.batchCompleted.connect(self._on_batch_completed)
-        worker.errorOccurred.connect(
-            lambda msg: self.status_label.setText(f"Batch queue failed: {msg}")
+        bridge.connect(worker.progressChanged, self._on_batch_progress, arity=3)
+        bridge.connect(worker.batchCompleted, self._on_batch_completed, arity=1)
+        bridge.connect(
+            worker.errorOccurred,
+            lambda msg: self.status_label.setText(f"Batch queue failed: {msg}"),
+            arity=1,
         )
-        worker.finished.connect(self._cleanup_batch_thread)
+        bridge.connect(worker.finished, self._cleanup_batch_thread, arity=0)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
         self._batch_thread = thread
         self._batch_worker = worker
+        self._batch_bridge = bridge
         thread.start()
         return True
 
@@ -699,10 +704,15 @@ class ProjectHubDialog(QtWidgets.QDialog):
         )
 
     def _cleanup_batch_thread(self) -> None:
+        from annolid.gui.qt_threads import retire_thread
+
         self.run_batch_btn.setEnabled(True)
         self.batch_progress_bar.setVisible(False)
-        if self._batch_thread is not None:
-            self._batch_thread.quit()
-            self._batch_thread.wait(2000)
-            self._batch_thread = None
+        thread = self._batch_thread
+        worker = self._batch_worker
+        bridge = getattr(self, "_batch_bridge", None)
+        self._batch_thread = None
         self._batch_worker = None
+        self._batch_bridge = None
+        if thread is not None:
+            retire_thread(thread, worker, bridge=bridge, wait_ms=2000)

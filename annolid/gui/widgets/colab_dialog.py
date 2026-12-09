@@ -166,9 +166,15 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         self._set_busy(True, status_text)
         self._append_log(f"--- {status_text} ---")
 
-        thread = QtCore.QThread(self)
+        from annolid.gui.qt_threads import (
+            anchor_thread,
+            configure_worker_thread_stack,
+        )
+
+        thread = configure_worker_thread_stack(QtCore.QThread())
         worker = _ColabTaskWorker(task_name, fn, cancel_event=self._cancel_event)
         worker.moveToThread(thread)
+        anchor_thread(thread, worker)
 
         thread.started.connect(worker.run)
         worker.log_emitted.connect(self._append_log)
@@ -177,10 +183,9 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         worker.finished_ok.connect(self._on_worker_ok)
         worker.finished_auth_required.connect(self._on_worker_auth_required)
         worker.finished_error.connect(self._on_worker_error)
-        worker.finished_ok.connect(thread.quit)
-        worker.finished_auth_required.connect(thread.quit)
-        worker.finished_error.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
+        worker.finished_ok.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.finished_auth_required.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.finished_error.connect(thread.quit, QtCore.Qt.DirectConnection)
         thread.finished.connect(self._on_thread_cleaned)
 
         self._worker = worker
@@ -364,11 +369,8 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
 
     @QtCore.Slot()
     def _on_thread_cleaned(self) -> None:
-        thread = self._worker_thread
         self._worker = None
         self._worker_thread = None
-        if thread is not None:
-            thread.deleteLater()
         if self._run_pending_after_cleanup and self._pending_after_cleanup is not None:
             pending = self._pending_after_cleanup
             self._pending_after_cleanup = None

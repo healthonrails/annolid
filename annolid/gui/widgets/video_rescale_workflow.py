@@ -476,10 +476,11 @@ class VideoRescaleWorkflow(QtCore.QObject):
         worker = self._worker
         self._thread = None
         self._worker = None
-        if worker is not None:
-            worker.deleteLater()
-        if thread is not None:
-            thread.deleteLater()
+        if not isinstance(thread, QtCore.QThread):
+            if worker is not None:
+                worker.deleteLater()
+            if thread is not None:
+                thread.deleteLater()
 
     @QtCore.Slot(dict)
     def _handle_finished(self, result: dict) -> None:
@@ -525,17 +526,23 @@ class VideoRescaleWorkflow(QtCore.QObject):
             )
             return
 
-        self._thread = QtCore.QThread(self.dialog)
+        from annolid.gui.qt_threads import (
+            anchor_thread,
+            configure_worker_thread_stack,
+        )
+
+        self._thread = configure_worker_thread_stack(QtCore.QThread())
         self._worker = VideoRescaleWorker(job)
         self._worker.moveToThread(self._thread)
+        anchor_thread(self._thread, self._worker)
         self._thread.started.connect(self._worker.run)
         self._worker.progress.connect(self._handle_progress)
         self._worker.finished.connect(self._handle_finished)
         self._worker.failed.connect(self._handle_failed)
         self._worker.canceled.connect(self._handle_canceled)
-        self._worker.finished.connect(self._thread.quit)
-        self._worker.failed.connect(self._thread.quit)
-        self._worker.canceled.connect(self._thread.quit)
+        self._worker.finished.connect(self._thread.quit, QtCore.Qt.DirectConnection)
+        self._worker.failed.connect(self._thread.quit, QtCore.Qt.DirectConnection)
+        self._worker.canceled.connect(self._thread.quit, QtCore.Qt.DirectConnection)
         self._thread.finished.connect(self._cleanup_thread)
         self._set_run_busy(True)
         self._thread.start()

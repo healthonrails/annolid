@@ -4,6 +4,7 @@ from collections.abc import Callable
 import inspect
 import logging
 from typing import Any, TypeVar
+import weakref
 
 from qtpy import QtCore
 
@@ -326,6 +327,7 @@ def retire_thread(
     bridge: GuiThreadBridge | None = None,
     wait_ms: int = 0,
     delete_later: bool = True,
+    error_context: str = "Failed stopping worker thread",
 ) -> bool:
     """Cooperatively stop a background QThread without premature deletion.
 
@@ -348,40 +350,58 @@ def retire_thread(
         obj for obj in (*objects, bridge) if obj is not None and obj is not thread
     )
 
+    is_running_fn = getattr(thread, "isRunning", None)
     try:
-        is_running = bool(thread.isRunning())
+        is_running = bool(is_running_fn()) if callable(is_running_fn) else True
     except RuntimeError:
+        logger.debug("%s", error_context, exc_info=True)
         return True
 
     if is_running:
-        # Ensure thread/worker/bridge stay anchored until thread.finished even if
+        # Ensure real QThreads stay anchored until thread.finished even if
         # the caller drops its attributes before the thread exits.
-        anchor_thread(thread, *all_objects, delete_later=delete_later)
-        try:
-            thread.requestInterruption()
-        except RuntimeError:
-            pass
-        try:
-            thread.quit()
-        except RuntimeError:
-            pass
-        if wait_ms > 0 and QtCore.QThread.currentThread() != thread:
+        is_qt_thread = isinstance(thread, QtCore.QObject) and isinstance(
+            thread, QtCore.QThread
+        )
+        if is_qt_thread:
+            anchor_thread(thread, *all_objects, delete_later=delete_later)
+        req_int = getattr(thread, "requestInterruption", None)
+        if callable(req_int):
             try:
-                thread.wait(int(wait_ms))
+                req_int()
             except RuntimeError:
-                return True
+                logger.debug("%s", error_context, exc_info=True)
+        quit_fn = getattr(thread, "quit", None)
+        if callable(quit_fn):
+            try:
+                quit_fn()
+            except RuntimeError:
+                logger.debug("%s", error_context, exc_info=True)
+        if wait_ms > 0 and QtCore.QThread.currentThread() != thread:
+            wait_fn = getattr(thread, "wait", None)
+            if callable(wait_fn):
+                try:
+                    wait_fn(int(wait_ms))
+                except RuntimeError:
+                    logger.debug("%s", error_context, exc_info=True)
+                    return True
         try:
-            if thread.isRunning():
+            still_running = bool(is_running_fn()) if callable(is_running_fn) else False
+            if still_running:
+                if not is_qt_thread and delete_later:
+                    _safe_delete_later(thread)
                 return False
         except RuntimeError:
+            logger.debug("%s", error_context, exc_info=True)
             return True
 
     # Thread is not running: if it was anchored, let its queued finished cleanup
     # handle deletion if it ran, or clean up now if it never started.
     existing = _ANCHORED_BY_ID.get(id(thread))
     if existing is not None and not existing._cleaned:
+        is_finished = getattr(thread, "isFinished", None)
         try:
-            finished = bool(thread.isFinished())
+            finished = bool(is_finished()) if callable(is_finished) else True
         except RuntimeError:
             finished = True
         if not finished:
@@ -395,6 +415,50 @@ def retire_thread(
     return True
 
 
+def safe_single_shot(
+    owner: Any,
+    delay_ms: int,
+    callback: Callable[[], None],
+) -> None:
+    """Schedule a single-shot Qt timer that skips execution if ``owner`` was destroyed."""
+    if owner is None:
+        return
+
+    is_qobject = isinstance(owner, QtCore.QObject)
+    destroyed = False
+
+    def _on_destroyed(*_args: Any) -> None:
+        nonlocal destroyed
+        destroyed = True
+
+    if is_qobject:
+        try:
+            owner.objectName()
+            owner.destroyed.connect(_on_destroyed)
+        except RuntimeError:
+            return
+
+    try:
+        owner_ref: Any = weakref.ref(owner)
+    except TypeError:
+        owner_ref = None
+
+    def _guarded() -> None:
+        if destroyed:
+            return
+        target = owner_ref() if owner_ref is not None else owner
+        if target is None:
+            return
+        if is_qobject:
+            try:
+                target.objectName()
+            except RuntimeError:
+                return
+        callback()
+
+    QtCore.QTimer.singleShot(max(0, int(delay_ms)), _guarded)
+
+
 __all__ = [
     "DEFAULT_WORKER_THREAD_STACK_SIZE",
     "GuiThreadBridge",
@@ -402,4 +466,5 @@ __all__ = [
     "attach_worker_to_thread",
     "configure_worker_thread_stack",
     "retire_thread",
+    "safe_single_shot",
 ]

@@ -18,6 +18,16 @@ class CsvConversionController:
     def __init__(self, window: Any) -> None:
         self._window = window
 
+    def _parent_widget(self) -> QtWidgets.QWidget | None:
+        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
+
+    def _parent_qobject(self) -> QtCore.QObject | None:
+        return self._window if isinstance(self._window, QtCore.QObject) else None
+
+    def _win_method(self, name: str, fallback: Any) -> Any:
+        fn = getattr(self._window, name, None)
+        return fn if callable(fn) else fallback
+
     def _show_status_message(self, message: str, timeout_ms: int = 3000) -> None:
         status_bar_fn = getattr(self._window, "statusBar", None)
         if not callable(status_bar_fn):
@@ -38,7 +48,7 @@ class CsvConversionController:
         out_folder = getattr(self._window, "video_results_folder", None)
         if not out_folder or not Path(out_folder).exists():
             QtWidgets.QMessageBox.warning(
-                self._window,
+                self._parent_widget(),
                 "No Predictions Found",
                 "Help Annolid achieve precise predictions by labeling a frame. Your input is valuable!",
             )
@@ -77,13 +87,17 @@ class CsvConversionController:
         force_rewrite_tracking_csv: bool = False,
     ) -> None:
         """Kick off a background CSV conversion job for the given folder."""
-        self._window._initialize_progress_bar(owner="csv_conversion")
+        init_progress = getattr(self._window, "_initialize_progress_bar", None)
+        if callable(init_progress):
+            init_progress(owner="csv_conversion")
         self._window._last_tracking_csv_path = str(csv_output_path)
         self._show_status_message(
             f"Generating tracking CSV: {csv_output_path.name}", 3000
         )
 
         try:
+            from annolid.gui.qt_threads import attach_worker_to_thread
+
             tracked_csv_path = out_folder.parent / f"{out_folder.name}_tracked.csv"
             worker = FlexibleWorker(
                 task_function=labelme2csv.convert_json_to_csv,
@@ -92,17 +106,22 @@ class CsvConversionController:
                 tracked_csv_file=(
                     str(tracked_csv_path) if include_tracked_output else None
                 ),
-                fps=self._window.fps,
+                fps=getattr(self._window, "fps", 30.0),
                 force_rewrite_tracking_csv=bool(force_rewrite_tracking_csv),
-                progress_callback=self._window._csv_worker_progress_proxy,
+                progress_callback=getattr(
+                    self._window, "_csv_worker_progress_proxy", None
+                ),
+            )
+            thread, bridge = attach_worker_to_thread(
+                worker, owner=self._parent_qobject()
             )
             self._window.csv_worker = worker
-            self._window.csv_thread = QtCore.QThread()
+            self._window.csv_thread = thread
+            self._window._csv_bridge = bridge
 
-            worker.moveToThread(self._window.csv_thread)
             self.connect_worker_signals()
 
-            self._window.csv_thread.start()
+            thread.start()
 
             def _emit_start(expected_worker: Any = worker) -> None:
                 if getattr(self._window, "csv_worker", None) is expected_worker:
@@ -116,14 +135,27 @@ class CsvConversionController:
 
             QtCore.QTimer.singleShot(0, _emit_start)
         except Exception as exc:
+            from annolid.gui.qt_threads import retire_thread
+
             QtWidgets.QMessageBox.critical(
-                self._window, "Error", f"An unexpected error occurred: {exc}"
+                self._parent_widget(), "Error", f"An unexpected error occurred: {exc}"
             )
             self._hide_progress_bar_safely(
                 "Failed to hide progress bar after CSV conversion start error"
             )
+            started_thread = getattr(self._window, "csv_thread", None)
+            started_worker = getattr(self._window, "csv_worker", None)
+            started_bridge = getattr(self._window, "_csv_bridge", None)
             self._window.csv_worker = None
             self._window.csv_thread = None
+            self._window._csv_bridge = None
+            if isinstance(started_thread, QtCore.QThread):
+                retire_thread(
+                    started_thread,
+                    started_worker,
+                    bridge=started_bridge,
+                    wait_ms=2000,
+                )
             self._window._last_tracking_csv_path = None
             self._drain_next_queued_job()
 
@@ -157,14 +189,16 @@ class CsvConversionController:
             return
 
         if isinstance(result, str) and result.startswith("No annotation"):
-            QtWidgets.QMessageBox.information(self._window, "Tracking CSV", result)
+            QtWidgets.QMessageBox.information(
+                self._parent_widget(), "Tracking CSV", result
+            )
             self._window._last_tracking_csv_path = None
             self.cleanup_csv_worker()
             return
 
         if isinstance(result, Exception):
             QtWidgets.QMessageBox.critical(
-                self._window,
+                self._parent_widget(),
                 "Tracking CSV Error",
                 f"Failed to generate tracking CSV:\n{result}",
             )
@@ -176,13 +210,13 @@ class CsvConversionController:
             path_obj = Path(csv_path)
             if path_obj.exists():
                 QtWidgets.QMessageBox.information(
-                    self._window,
+                    self._parent_widget(),
                     "Tracking Complete",
                     f"Review the file at:\n{csv_path}",
                 )
             else:
                 QtWidgets.QMessageBox.warning(
-                    self._window,
+                    self._parent_widget(),
                     "Tracking CSV Missing",
                     f"Expected tracking file was not found:\n{csv_path}\n"
                     "Please try saving again.",
@@ -192,18 +226,40 @@ class CsvConversionController:
 
     def connect_worker_signals(self) -> None:
         """Connect worker signals to their respective slots safely."""
-        worker = self._window.csv_worker
-        thread = self._window.csv_thread
+        worker = getattr(self._window, "csv_worker", None)
+        thread = getattr(self._window, "csv_thread", None)
+        if worker is None or thread is None:
+            return
 
         worker.start_signal.connect(worker.run)
 
-        worker.finished_signal.connect(self._window._on_csv_conversion_finished)
-        worker.finished_signal.connect(thread.quit)
-        worker.finished_signal.connect(worker.deleteLater)
-        thread.finished.connect(self._window._cleanup_csv_worker)
-        thread.finished.connect(thread.deleteLater)
+        on_finished = self._win_method(
+            "_on_csv_conversion_finished", self.on_csv_conversion_finished
+        )
+        on_cleanup = self._win_method("_cleanup_csv_worker", self.cleanup_csv_worker)
+        update_progress = getattr(self._window, "_update_progress_bar", None)
 
-        worker.progress_signal.connect(self._window._update_progress_bar)
+        if isinstance(thread, QtCore.QThread):
+            from annolid.gui.qt_threads import GuiThreadBridge, anchor_thread
+
+            bridge = getattr(self._window, "_csv_bridge", None)
+            if not isinstance(bridge, GuiThreadBridge):
+                bridge = GuiThreadBridge(owner=self._parent_qobject())
+                self._window._csv_bridge = bridge
+            anchor_thread(thread, worker, bridge)
+            bridge.connect(worker.finished_signal, on_finished, arity=1)
+            if callable(update_progress):
+                bridge.connect(worker.progress_signal, update_progress, arity=1)
+            bridge.set_finished_callback(on_cleanup)
+            worker.finished_signal.connect(thread.quit, QtCore.Qt.DirectConnection)
+        else:
+            worker.finished_signal.connect(on_finished)
+            worker.finished_signal.connect(thread.quit)
+            thread.finished.connect(on_cleanup)
+            thread.finished.connect(thread.deleteLater)
+            if callable(update_progress):
+                worker.progress_signal.connect(update_progress)
+
         seekbar = getattr(self._window, "seekbar", None)
         if seekbar is not None:
             seekbar.removeMarksByType("predicted")
@@ -223,6 +279,7 @@ class CsvConversionController:
             )
         self._window.csv_thread = None
         self._window.csv_worker = None
+        self._window._csv_bridge = None
         self._drain_next_queued_job()
 
     def stop_csv_worker(self) -> None:
@@ -239,6 +296,22 @@ class CsvConversionController:
                 logger.debug("CSV worker already deleted.", exc_info=True)
 
         thread = getattr(self._window, "csv_thread", None)
+        bridge = getattr(self._window, "_csv_bridge", None)
+        if isinstance(thread, QtCore.QThread):
+            from annolid.gui.qt_threads import retire_thread
+
+            self._window.csv_thread = None
+            self._window.csv_worker = None
+            self._window._csv_bridge = None
+            retire_thread(
+                thread,
+                worker,
+                bridge=bridge,
+                wait_ms=2000,
+                delete_later=True,
+            )
+            self._drain_next_queued_job()
+            return
         if thread is not None:
             try:
                 thread.quit()

@@ -394,14 +394,18 @@ class TrackingStatsDashboardWidget(QtWidgets.QWidget):
         self.run_btn.setEnabled(False)
         self.status_label.setText(f"Scanning {root_dir} in background...")
 
-        thread = QtCore.QThread(self)
+        from annolid.gui.qt_threads import (
+            anchor_thread,
+            configure_worker_thread_stack,
+        )
+
+        thread = configure_worker_thread_stack(QtCore.QThread())
         worker = _TrackingStatsWorker(root_dir=root_dir, output_dir=output_dir)
         worker.moveToThread(thread)
+        anchor_thread(thread, worker)
         thread.started.connect(worker.run)
         worker.finished.connect(self._on_async_finished)
-        worker.finished.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
         thread.finished.connect(self._clear_worker_refs)
         self._worker_thread = thread
         self._worker = worker
@@ -413,8 +417,12 @@ class TrackingStatsDashboardWidget(QtWidgets.QWidget):
 
     def shutdown(self, wait_ms: int = 5000) -> None:
         """Stop and clean up any active background worker thread before close."""
+        from annolid.gui.qt_threads import retire_thread
+
         worker = self._worker
         thread = self._worker_thread
+        self._worker_thread = None
+        self._worker = None
         if worker is not None:
             try:
                 worker.finished.disconnect(self._on_async_finished)
@@ -425,14 +433,9 @@ class TrackingStatsDashboardWidget(QtWidgets.QWidget):
                 thread.finished.disconnect(self._clear_worker_refs)
             except (RuntimeError, TypeError):
                 pass
-            try:
-                if thread.isRunning():
-                    thread.quit()
-                    thread.wait(max(0, int(wait_ms)))
-            except RuntimeError:
-                pass
-        self._worker_thread = None
-        self._worker = None
+            retire_thread(
+                thread, worker, wait_ms=max(0, int(wait_ms)), delete_later=True
+            )
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
         self.shutdown()

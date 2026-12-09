@@ -157,12 +157,17 @@ class VideoTimingGuardDialog(QtWidgets.QDialog):
         self.convert_cfr_btn.setEnabled(not busy)
 
     def _cleanup_thread(self) -> None:
+        from annolid.gui.qt_threads import retire_thread
+
         self._set_busy(False)
-        if self._worker_thread is not None:
-            self._worker_thread.quit()
-            self._worker_thread.wait(2000)
-            self._worker_thread = None
+        thread = self._worker_thread
+        worker = self._worker
+        bridge = getattr(self, "_worker_bridge", None)
+        self._worker_thread = None
         self._worker = None
+        self._worker_bridge = None
+        if thread is not None:
+            retire_thread(thread, worker, bridge=bridge, wait_ms=2000)
 
     def apply_timing_report(self, report: VideoTimingReport) -> None:
         self._last_report = report
@@ -200,17 +205,22 @@ class VideoTimingGuardDialog(QtWidgets.QDialog):
             return
         self._set_busy(True)
         self.status_label.setText("Probing video timing in background…")
-        thread = QtCore.QThread(self)
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         worker = _TimingProbeWorker(vpath)
-        worker.moveToThread(thread)
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
         thread.started.connect(worker.run)
-        worker.resultReady.connect(self.apply_timing_report)
-        worker.errorOccurred.connect(
-            lambda msg: self.status_label.setText(f"Timing probe failed: {msg}")
+        bridge.connect(worker.resultReady, self.apply_timing_report, arity=1)
+        bridge.connect(
+            worker.errorOccurred,
+            lambda msg: self.status_label.setText(f"Timing probe failed: {msg}"),
+            arity=1,
         )
-        worker.finished.connect(self._cleanup_thread)
+        bridge.connect(worker.finished, self._cleanup_thread, arity=0)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
         self._worker_thread = thread
         self._worker = worker
+        self._worker_bridge = bridge
         thread.start()
 
     def _convert_to_cfr_dialog(self) -> None:
@@ -228,17 +238,22 @@ class VideoTimingGuardDialog(QtWidgets.QDialog):
         tfps = float(self.target_fps_spin.value())
         self._set_busy(True)
         self.status_label.setText("Converting video to Constant Frame Rate (CFR)…")
-        thread = QtCore.QThread(self)
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         worker = _CfrConvertWorker(src, dst, target_fps=tfps if tfps > 0.0 else None)
-        worker.moveToThread(thread)
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
         thread.started.connect(worker.run)
-        worker.resultReady.connect(self._on_cfr_ready)
-        worker.errorOccurred.connect(
-            lambda msg: self.status_label.setText(f"CFR conversion failed: {msg}")
+        bridge.connect(worker.resultReady, self._on_cfr_ready, arity=1)
+        bridge.connect(
+            worker.errorOccurred,
+            lambda msg: self.status_label.setText(f"CFR conversion failed: {msg}"),
+            arity=1,
         )
-        worker.finished.connect(self._cleanup_thread)
+        bridge.connect(worker.finished, self._cleanup_thread, arity=0)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
         self._worker_thread = thread
         self._worker = worker
+        self._worker_bridge = bridge
         thread.start()
 
     def _on_cfr_ready(self, out_path: str) -> None:

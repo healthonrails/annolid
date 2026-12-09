@@ -649,22 +649,22 @@ class ConvertDLCDialog(QtWidgets.QDialog):
         self._start_worker(export_task)
 
     def _start_worker(self, fn) -> None:
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         self._set_running(True)
         set_widget_busy_cursor(self, True)
 
-        thread = QtCore.QThread(self)
         worker = _ConversionWorker(fn)
-        worker.moveToThread(thread)
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
         thread.started.connect(worker.run)
-        worker.finished.connect(self._on_finished)
-        worker.failed.connect(self._on_failed)
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        bridge.connect(worker.finished, self._on_finished, arity=1)
+        bridge.connect(worker.failed, self._on_failed, arity=1)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.failed.connect(thread.quit, QtCore.Qt.DirectConnection)
 
         self._thread = thread
         self._worker = worker
+        self._bridge = bridge
         try:
             thread.start()
         except Exception:
@@ -683,6 +683,8 @@ class ConvertDLCDialog(QtWidgets.QDialog):
         QtWidgets.QMessageBox.critical(self, "Error", f"Conversion failed:\n{message}")
 
     def _cleanup_worker(self) -> None:
+        from annolid.gui.qt_threads import retire_thread
+
         try:
             set_widget_busy_cursor(self, False)
         except (RuntimeError, AttributeError, TypeError):
@@ -690,8 +692,14 @@ class ConvertDLCDialog(QtWidgets.QDialog):
                 "Could not restore cursor during ConvertDLCDialog cleanup",
                 exc_info=True,
             )
+        thread = getattr(self, "_thread", None)
+        worker = getattr(self, "_worker", None)
+        bridge = getattr(self, "_bridge", None)
         self._thread = None
         self._worker = None
+        self._bridge = None
+        if thread is not None:
+            retire_thread(thread, worker, bridge=bridge, wait_ms=2000)
         self._set_running(False)
         self._update_enabled_state()
 

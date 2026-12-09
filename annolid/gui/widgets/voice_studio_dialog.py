@@ -480,18 +480,18 @@ class VoiceStudioWidget(QtWidgets.QWidget):
         self.progress_bar.setRange(0, 0)
         self.status_label.setText("Running voice synthesis…")
 
-        thread = QtCore.QThread(self)
-        configure_worker_thread_stack(thread)
+        from annolid.gui.qt_threads import anchor_thread
+
+        thread = configure_worker_thread_stack(QtCore.QThread())
         worker = _VoiceJobWorker(fn)
         worker.moveToThread(thread)
+        anchor_thread(thread, worker)
         thread.started.connect(worker.run)
         worker.progress.connect(self._on_job_progress)
         worker.succeeded.connect(self._on_job_succeeded)
         worker.failed.connect(self._on_job_failed)
         worker.finished.connect(self._on_job_finished)
-        worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
 
         self._job_thread = thread
         self._job_worker = worker
@@ -499,6 +499,8 @@ class VoiceStudioWidget(QtWidgets.QWidget):
 
     def shutdown_workers(self, timeout_ms: int = 2000) -> None:
         """Stop audio playback and cleanly wait for or detach active background threads."""
+        from annolid.gui.qt_threads import retire_thread
+
         with contextlib.suppress(Exception):
             self.tts_controls.shutdown_workers(timeout_ms=timeout_ms)
         if self._job_worker is not None:
@@ -520,18 +522,10 @@ class VoiceStudioWidget(QtWidgets.QWidget):
             ):
                 with contextlib.suppress(Exception):
                     sig.disconnect(slot)
-        if thread is not None and thread.isRunning():
-            thread.quit()
-            if not thread.wait(timeout_ms):
-                thread.setParent(None)
-                _RETIRING_VOICE_THREADS.append(thread)
-
-                def _drop(t=thread) -> None:
-                    with contextlib.suppress(ValueError):
-                        _RETIRING_VOICE_THREADS.remove(t)
-
-                with contextlib.suppress(Exception):
-                    thread.finished.connect(_drop)
+        if thread is not None:
+            retire_thread(
+                thread, worker, wait_ms=max(0, int(timeout_ms)), delete_later=True
+            )
 
     def _cancel_active_job(self) -> None:
         if self._job_worker is not None:

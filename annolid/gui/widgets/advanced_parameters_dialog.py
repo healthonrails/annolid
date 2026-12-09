@@ -609,10 +609,21 @@ class AdvancedParametersDialog(QDialog):
                 tab,
             )
         )
+        tracker_layout.addWidget(self._build_tracker_backbone_section(tab))
+        tracker_layout.addWidget(self._build_tracker_refinement_section(tab))
+        tracker_layout.addWidget(self._build_tracker_dino_matching_section(tab))
+        tracker_layout.addWidget(self._build_tracker_mask_enforcement_section(tab))
+        tracker_layout.addWidget(self._build_tracker_motion_section(tab))
+        tracker_layout.addWidget(self._build_tracker_videomt_section(tab))
+        tracker_layout.addStretch(1)
 
-        # -- Preset & Backbone --
+        self._wire_tracker_tab_signals()
+        self._update_dino_model_runtime_status()
+        return tab
+
+    def _build_tracker_backbone_section(self, parent: QWidget) -> QWidget:
         backbone_group, backbone_form = make_section_group(
-            "Preset && Feature Backbone", tab, label_align_right=True
+            "Preset && Feature Backbone", parent, label_align_right=True
         )
         self.tracker_preset_combo = QComboBox()
         presets = list(CutieDinoTrackerConfig.available_presets())
@@ -687,11 +698,11 @@ class AdvancedParametersDialog(QDialog):
                 "Optional prefix dimension (e.g. 256/128 for EmbeddingGemma 2) to cut matching memory and latency.",
             ),
         )
-        tracker_layout.addWidget(backbone_group)
+        return backbone_group
 
-        # -- Region Descriptors & Refinement --
+    def _build_tracker_refinement_section(self, parent: QWidget) -> QWidget:
         refine_group, refine_form = make_section_group(
-            "Region Descriptors && Keypoint Refinement", tab, label_align_right=True
+            "Region Descriptors && Keypoint Refinement", parent, label_align_right=True
         )
         self.region_descriptor_radius_spinbox = QSpinBox()
         self.region_descriptor_radius_spinbox.setRange(0, 4)
@@ -789,11 +800,11 @@ class AdvancedParametersDialog(QDialog):
                 "Softmax temperature over candidate scores (lower = sharper peak).",
             ),
         )
-        tracker_layout.addWidget(refine_group)
+        return refine_group
 
-        # -- DINOv3 Debias / Consistency / Coherent Peak --
+    def _build_tracker_dino_matching_section(self, parent: QWidget) -> QWidget:
         dino_match_group, dino_match_form = make_section_group(
-            "DINOv3 Matching && Peak Aggregation", tab, label_align_right=True
+            "DINOv3 Matching && Peak Aggregation", parent, label_align_right=True
         )
         self.dinov3_positional_debias_checkbox = QCheckBox("DINOv3 positional debias")
         self.dinov3_positional_debias_checkbox.setChecked(
@@ -904,11 +915,11 @@ class AdvancedParametersDialog(QDialog):
                 "Maximum score drop from the seed patch kept in the connected peak.",
             ),
         )
-        tracker_layout.addWidget(dino_match_group)
+        return dino_match_group
 
-        # -- Mask Enforcement --
+    def _build_tracker_mask_enforcement_section(self, parent: QWidget) -> QWidget:
         mask_group, mask_form = make_section_group(
-            "Mask Enforcement", tab, label_align_right=True
+            "Mask Enforcement", parent, label_align_right=True
         )
         self.mask_enforce_checkbox = QCheckBox("Clamp keypoints to instance mask")
         self.mask_enforce_checkbox.setChecked(
@@ -943,11 +954,11 @@ class AdvancedParametersDialog(QDialog):
                 "Discard updates that fall outside of the mask.",
             )
         )
-        tracker_layout.addWidget(mask_group)
+        return mask_group
 
-        # -- Motion Search & Prior --
+    def _build_tracker_motion_section(self, parent: QWidget) -> QWidget:
         motion_group, motion_form = make_section_group(
-            "Motion Search && Prior", tab, label_align_right=True
+            "Motion Search && Prior", parent, label_align_right=True
         )
         self.motion_search_tighten_spinbox = QDoubleSpinBox()
         self.motion_search_tighten_spinbox.setRange(0.1, 2.0)
@@ -1103,11 +1114,11 @@ class AdvancedParametersDialog(QDialog):
                 "Penalty relief driven by optical flow confidence.",
             ),
         )
-        tracker_layout.addWidget(motion_group)
+        return motion_group
 
-        # -- VideoMT ONNX Runtime --
+    def _build_tracker_videomt_section(self, parent: QWidget) -> QWidget:
         videomt_group, videomt_form = make_section_group(
-            "VideoMT ONNX Runtime", tab, label_align_right=True
+            "VideoMT ONNX Runtime", parent, label_align_right=True
         )
         self.videomt_mask_threshold_spinbox = QDoubleSpinBox()
         self.videomt_mask_threshold_spinbox.setRange(0.01, 0.99)
@@ -1182,9 +1193,9 @@ class AdvancedParametersDialog(QDialog):
                 "Force resize width before inference. Keep auto unless required by the model.",
             ),
         )
-        tracker_layout.addWidget(videomt_group)
-        tracker_layout.addStretch(1)
+        return videomt_group
 
+    def _wire_tracker_tab_signals(self) -> None:
         self.tracker_preset_combo.currentTextChanged.connect(self._apply_tracker_preset)
         self.dino_model_combo.currentIndexChanged.connect(
             self._update_dino_model_runtime_status
@@ -1205,8 +1216,6 @@ class AdvancedParametersDialog(QDialog):
         self.keypoint_cluster_refine_checkbox.toggled.connect(
             self._update_dependent_controls
         )
-        self._update_dino_model_runtime_status()
-        return tab
 
     def _wire_tracker_preset_dirty_signals(self) -> None:
         preset_spinboxes = (

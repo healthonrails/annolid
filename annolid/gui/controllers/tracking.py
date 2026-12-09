@@ -15,11 +15,14 @@ class TrackingController(QtCore.QObject):
     """Encapsulate tracking worker lifecycle and UI signal wiring."""
 
     def __init__(self, window: "AnnolidWindow") -> None:
-        super().__init__(window)
+        super().__init__(window if isinstance(window, QtCore.QObject) else None)
         self._window = window
         self._active_worker: Optional["TrackingWorker"] = None
         self._previous_connected_worker: Optional["TrackingWorker"] = None
         self._track_all_worker: Optional[TrackAllWorker] = None
+
+    def _parent_widget(self) -> Optional[QtWidgets.QWidget]:
+        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
 
     @property
     def active_worker(self) -> Optional["TrackingWorker"]:
@@ -46,7 +49,7 @@ class TrackingController(QtCore.QObject):
     ) -> None:
         if self.is_tracking_busy():
             QtWidgets.QMessageBox.warning(
-                self._window,
+                self._parent_widget(),
                 "Tracking Busy",
                 "Another tracking job is already active. Please wait.",
             )
@@ -84,7 +87,7 @@ class TrackingController(QtCore.QObject):
     @QtCore.Slot(str)
     def _on_tracking_job_finished(self, completion_message: str) -> None:
         QtWidgets.QMessageBox.information(
-            self._window, "Tracking Job Complete", completion_message
+            self._parent_widget(), "Tracking Job Complete", completion_message
         )
         self._window.statusBar().showMessage(completion_message, 5000)
         self._window.set_tracking_ui_state(is_tracking=False)
@@ -113,7 +116,7 @@ class TrackingController(QtCore.QObject):
             return
         if self._active_worker and self._active_worker.isRunning():
             QtWidgets.QMessageBox.warning(
-                self._window,
+                self._parent_widget(),
                 "Tracking Busy",
                 "Single-video tracking is currently running. Please wait before starting Track All.",
             )
@@ -164,7 +167,7 @@ class TrackingController(QtCore.QObject):
     @QtCore.Slot(str)
     def _on_tracking_job_error(self, error_message: str) -> None:
         QtWidgets.QMessageBox.critical(
-            self._window, "Tracking Job Error", error_message
+            self._parent_widget(), "Tracking Job Error", error_message
         )
         self._window.statusBar().showMessage(f"Error: {error_message}", 0)
         self._window.set_tracking_ui_state(is_tracking=False)
@@ -317,7 +320,9 @@ class TrackingController(QtCore.QObject):
 
     @QtCore.Slot(str)
     def _on_track_all_error(self, error_message: str) -> None:
-        QtWidgets.QMessageBox.critical(self._window, "Track All Error", error_message)
+        QtWidgets.QMessageBox.critical(
+            self._parent_widget(), "Track All Error", error_message
+        )
         self._window.statusBar().showMessage(f"Error: {error_message}", 0)
         worker = self._track_all_worker
         if worker:

@@ -22,6 +22,9 @@ class DepthSamProxyController:
         tr_fn = getattr(self._window, "tr", None)
         return str(tr_fn(text)) if callable(tr_fn) else text
 
+    def _parent_widget(self) -> QtWidgets.QWidget | None:
+        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
+
     def _ensure_manager(self, attr_name: str, ensure_method: str) -> Any:
         manager = getattr(self._window, attr_name, None)
         if manager is None and hasattr(self._window, ensure_method):
@@ -88,7 +91,7 @@ class DepthSamProxyController:
             getattr(self._window, "_prediction_session_is_active", lambda: False)()
         ):
             QtWidgets.QMessageBox.warning(
-                self._window,
+                self._parent_widget(),
                 self._tr("SAM3 Session Busy"),
                 self._tr("Stop active prediction before closing SAM3 session."),
             )
@@ -97,13 +100,13 @@ class DepthSamProxyController:
         manager.close_session()
         if had_session:
             QtWidgets.QMessageBox.information(
-                self._window,
+                self._parent_widget(),
                 self._tr("SAM3 Session"),
                 self._tr("SAM3 session has been closed."),
             )
         else:
             QtWidgets.QMessageBox.information(
-                self._window,
+                self._parent_widget(),
                 self._tr("SAM3 Session"),
                 self._tr("No active SAM3 session to close."),
             )
@@ -116,7 +119,7 @@ class DepthSamProxyController:
             getattr(self._window, "_prediction_session_is_active", lambda: False)()
         ):
             QtWidgets.QMessageBox.warning(
-                self._window,
+                self._parent_widget(),
                 self._tr("SAM3 Session Busy"),
                 self._tr("Stop active prediction before resetting SAM3 session."),
             )
@@ -124,13 +127,13 @@ class DepthSamProxyController:
         ok = manager.reset_active_session()
         if ok:
             QtWidgets.QMessageBox.information(
-                self._window,
+                self._parent_widget(),
                 self._tr("SAM3 Session"),
                 self._tr("SAM3 session state has been reset."),
             )
         else:
             QtWidgets.QMessageBox.information(
-                self._window,
+                self._parent_widget(),
                 self._tr("SAM3 Session"),
                 self._tr("No active SAM3 session to reset."),
             )
@@ -143,13 +146,13 @@ class DepthSamProxyController:
             getattr(self._window, "_prediction_session_is_active", lambda: False)()
         ):
             QtWidgets.QMessageBox.warning(
-                self._window,
+                self._parent_widget(),
                 self._tr("SAM3 Session Busy"),
                 self._tr("Stop active prediction before removing a SAM3 object."),
             )
             return
         obj_id, accepted = QtWidgets.QInputDialog.getInt(
-            self._window,
+            self._parent_widget(),
             self._tr("Remove SAM3 Object"),
             self._tr("Object ID to remove:"),
             int(self.default_sam3_obj_id_from_selection()),
@@ -165,7 +168,7 @@ class DepthSamProxyController:
         )
         if not ok:
             QtWidgets.QMessageBox.information(
-                self._window,
+                self._parent_widget(),
                 self._tr("SAM3 Session"),
                 self._tr("No active SAM3 session/object available to remove."),
             )
@@ -182,7 +185,7 @@ class DepthSamProxyController:
                 exc_info=True,
             )
         QtWidgets.QMessageBox.information(
-            self._window,
+            self._parent_widget(),
             self._tr("SAM3 Session"),
             self._tr("Removed SAM3 object ID %s at frame %s.")
             % (int(obj_id), int(frame_idx)),

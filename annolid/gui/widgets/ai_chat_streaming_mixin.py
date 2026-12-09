@@ -11,6 +11,7 @@ from typing import List, Optional
 
 from qtpy import QtCore, QtWidgets
 
+from annolid.gui.qt_threads import safe_single_shot
 from annolid.gui.widgets.ai_chat_backend import StreamingChatTask
 from annolid.gui.widgets.ai_chat_slash_mixin import _extract_slash_selection_state
 from annolid.services.chat_backend_support import (
@@ -59,8 +60,8 @@ class AIChatStreamingMixin:
             "\n".join(lines),
             in_progress=True,
         )
-        QtCore.QTimer.singleShot(0, lambda b=bubble: self._reflow_single_bubble(b))
-        QtCore.QTimer.singleShot(0, self._scroll_to_bottom_if_following)
+        safe_single_shot(self, 0, lambda b=bubble: self._reflow_single_bubble(b))
+        safe_single_shot(self, 0, self._scroll_to_bottom_if_following)
 
     def _append_thinking_progress_line(
         self,
@@ -459,8 +460,8 @@ class AIChatStreamingMixin:
             self._current_response_bubble.set_text("")
         bubble = self._current_response_bubble
         bubble.append_text(chunk)
-        QtCore.QTimer.singleShot(0, lambda b=bubble: self._reflow_single_bubble(b))
-        QtCore.QTimer.singleShot(0, self._scroll_to_bottom_if_following)
+        safe_single_shot(self, 0, lambda b=bubble: self._reflow_single_bubble(b))
+        safe_single_shot(self, 0, self._scroll_to_bottom_if_following)
 
     @QtCore.Slot(str)
     def stream_chat_progress(self, update: str) -> None:
@@ -551,14 +552,14 @@ class AIChatStreamingMixin:
         self._last_final_message_text = text.strip()
         self._last_final_message_is_error = bool(is_error)
         self._last_final_message_ts = now
-        QtCore.QTimer.singleShot(
-            0, lambda b=finished_bubble: self._reflow_single_bubble(b)
+        safe_single_shot(
+            self, 0, lambda b=finished_bubble: self._reflow_single_bubble(b)
         )
-        QtCore.QTimer.singleShot(0, self._scroll_to_bottom_if_following)
+        safe_single_shot(self, 0, self._scroll_to_bottom_if_following)
         if self._chat_message_bus.inbound.qsize() > 0:
             if not self._chat_inbound_bus_timer.isActive():
                 self._chat_inbound_bus_timer.start()
-            QtCore.QTimer.singleShot(0, self._drain_inbound_bus_messages)
+            safe_single_shot(self, 0, self._drain_inbound_bus_messages)
 
     def _stop_running_response(self) -> None:
         if not self._chat_task_active and not self.is_streaming_chat:

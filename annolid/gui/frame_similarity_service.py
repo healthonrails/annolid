@@ -11,7 +11,11 @@ from typing import Any, Dict, Optional, Tuple
 
 from qtpy import QtCore
 
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.qt_threads import (
+    anchor_thread,
+    configure_worker_thread_stack,
+    retire_thread,
+)
 from annolid.infrastructure import AnnotationStore  # noqa: F401
 from annolid.infrastructure import load_labelme_json  # noqa: F401
 from annolid.services.embedding_search import (
@@ -336,9 +340,10 @@ class FrameSimilarityService(QtCore.QObject):
         # Shared thread-safe stop event so stop() immediately interrupts an active
         # run() loop even while the worker thread's Qt event loop is busy.
         self._stop_event = threading.Event()
-        self._thread = configure_worker_thread_stack(QtCore.QThread(self))
+        self._thread = configure_worker_thread_stack(QtCore.QThread())
         self._worker = _FrameSimilarityWorker(stop_event=self._stop_event)
         self._worker.moveToThread(self._thread)
+        anchor_thread(self._thread, self._worker)
         self._request_run.connect(self._worker.run)
         self._request_clear_cache.connect(self._worker.clear_cache)
         self._request_close_backend.connect(self._worker.close_backend)
@@ -349,8 +354,12 @@ class FrameSimilarityService(QtCore.QObject):
         self._worker.error.connect(self._handle_error)
         self._worker.progress.connect(self.progress)
         self._worker.matchFound.connect(self.matchFound)
+        self.destroyed.connect(self._retire_on_destroyed)
         self._thread.start()
         self._busy = False
+
+    def _retire_on_destroyed(self, *_args: object) -> None:
+        self.close()
 
     def is_busy(self) -> bool:
         return bool(self._busy)
@@ -391,13 +400,17 @@ class FrameSimilarityService(QtCore.QObject):
                 "Failed signaling frame similarity worker shutdown",
                 exc_info=True,
             )
-        try:
-            self._thread.quit()
-            self._thread.wait(2000)
-        except (RuntimeError, TypeError, AttributeError):
-            logger.debug(
-                "Failed stopping frame similarity worker thread",
-                exc_info=True,
+        thread = getattr(self, "_thread", None)
+        worker = getattr(self, "_worker", None)
+        self._thread = None
+        self._worker = None
+        if thread is not None:
+            retire_thread(
+                thread,
+                worker,
+                wait_ms=2000,
+                delete_later=True,
+                error_context="Failed stopping frame similarity worker thread",
             )
 
 

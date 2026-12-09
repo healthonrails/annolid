@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 
 from qtpy import QtCore
 
+from annolid.gui.qt_threads import anchor_thread, configure_worker_thread_stack
 from annolid.gui.workers import FlexibleWorker
 
 logger = logging.getLogger(__name__)
@@ -137,7 +138,7 @@ def _launch_behavior_segment_worker_thread(
     resumed_skipped_predictions: List[Dict[str, Any]],
     evaluated_segments: int,
 ) -> None:
-    thread = QtCore.QThread()
+    thread = configure_worker_thread_stack(QtCore.QThread())
     worker = FlexibleWorker(
         widget._run_behavior_segment_vlm_worker,
         video_path=str(resolved_video_path),
@@ -167,9 +168,11 @@ def _launch_behavior_segment_worker_thread(
         widget._on_behavior_label_finished, QtCore.Qt.QueuedConnection
     )
     worker.finished_signal.connect(thread.quit, QtCore.Qt.QueuedConnection)
-    worker.finished_signal.connect(worker.deleteLater, QtCore.Qt.QueuedConnection)
-    thread.finished.connect(widget._clear_behavior_label_thread_refs)
-    thread.finished.connect(thread.deleteLater)
+    anchor_thread(
+        thread,
+        worker,
+        on_finished=widget._clear_behavior_label_thread_refs,
+    )
 
     widget._behavior_label_worker = worker
     widget._behavior_label_thread = thread

@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from typing import Any, Dict, Optional
 
-from qtpy.QtCore import QObject, QThread, Signal, Slot
+from qtpy.QtCore import QObject, Qt, QThread, Signal, Slot
 from qtpy.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -676,18 +676,22 @@ class ConvertSleapDialog(QDialog):
         self._append_log("[ui] Starting conversion…")
         self._refresh_buttons()
 
-        self._thread = QThread(self)
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         self._worker = _Worker(job)
-        self._worker.moveToThread(self._thread)
+        self._thread, self._bridge = attach_worker_to_thread(
+            self._worker,
+            owner=self,
+            on_thread_finished=self._cleanup_thread,
+        )
 
         self._thread.started.connect(self._worker.run)
-        self._worker.log.connect(self._append_log)
-        self._worker.finished.connect(self._on_finished)
-        self._worker.error.connect(self._on_error)
+        self._bridge.connect(self._worker.log, self._append_log, arity=1)
+        self._bridge.connect(self._worker.finished, self._on_finished, arity=1)
+        self._bridge.connect(self._worker.error, self._on_error, arity=1)
 
-        self._worker.finished.connect(self._thread.quit)
-        self._worker.error.connect(self._thread.quit)
-        self._thread.finished.connect(self._cleanup_thread)
+        self._worker.finished.connect(self._thread.quit, Qt.DirectConnection)
+        self._worker.error.connect(self._thread.quit, Qt.DirectConnection)
 
         self._thread.start()
         self._refresh_buttons()
@@ -706,12 +710,9 @@ class ConvertSleapDialog(QDialog):
         self._refresh_buttons()
 
     def _cleanup_thread(self) -> None:
-        if self._worker is not None:
-            self._worker.deleteLater()
-        if self._thread is not None:
-            self._thread.deleteLater()
         self._worker = None
         self._thread = None
+        self._bridge = None
         self._refresh_buttons()
 
     def open_output_folder(self) -> None:

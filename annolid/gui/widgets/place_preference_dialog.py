@@ -1586,22 +1586,24 @@ class TrackingAnalyzerDialog(QDialog):
             QtWidgets.QMessageBox.warning(self, f"{status_prefix} failed", str(exc))
             return
 
-        thread = QtCore.QThread(self)
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         worker = _ZoneExportWorker(job=job)
-        worker.moveToThread(thread)
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
         thread.started.connect(worker.run)
-        worker.finished.connect(self._on_export_finished)
-        worker.failed.connect(self._on_export_failed)
-        worker.canceled.connect(self._on_export_canceled)
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.canceled.connect(thread.quit)
-        thread.finished.connect(lambda t=thread: self._on_export_thread_finished(t))
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        bridge.connect(worker.finished, self._on_export_finished, arity=2)
+        bridge.connect(worker.failed, self._on_export_failed, arity=1)
+        bridge.connect(worker.canceled, self._on_export_canceled, arity=0)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.failed.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.canceled.connect(thread.quit, QtCore.Qt.DirectConnection)
+        bridge.set_finished_callback(
+            lambda t=thread: self._on_export_thread_finished(t)
+        )
 
         self._export_thread = thread
         self._export_worker = worker
+        self._export_bridge = bridge
         self._active_status_prefix = status_prefix
         self._active_export_started = time.monotonic()
         self._cancel_requested = False

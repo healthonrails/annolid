@@ -981,13 +981,22 @@ class LabelCollectionDialog(QtWidgets.QDialog):
         self.progress.setValue(0)
         self._set_running(True)
 
+        from annolid.gui.qt_threads import (
+            anchor_thread,
+            configure_worker_thread_stack,
+        )
+
         self._worker = FlexibleWorker(_run_index_job, job)
-        self._thread = QtCore.QThread(self)
+        self._thread = configure_worker_thread_stack(QtCore.QThread())
         self._worker.moveToThread(self._thread)
+        anchor_thread(self._thread, self._worker)
 
         self._worker.progress_signal.connect(self.progress.setValue)
         self._worker.preview_signal.connect(self._on_preview)
         self._worker.finished_signal.connect(self._on_finished)
+        self._worker.finished_signal.connect(
+            self._thread.quit, QtCore.Qt.DirectConnection
+        )
 
         self._thread.started.connect(self._worker.run)
         self._thread.start()
@@ -1061,12 +1070,21 @@ class LabelCollectionDialog(QtWidgets.QDialog):
                 stop_event=stop_event,
             )
 
+        from annolid.gui.qt_threads import (
+            anchor_thread,
+            configure_worker_thread_stack,
+        )
+
         self._worker = FlexibleWorker(task_function=task)
-        self._thread = QtCore.QThread(self)
+        self._thread = configure_worker_thread_stack(QtCore.QThread())
         self._worker.moveToThread(self._thread)
+        anchor_thread(self._thread, self._worker)
 
         self._worker.progress_signal.connect(self.progress.setValue)
         self._worker.finished_signal.connect(self._on_finished)
+        self._worker.finished_signal.connect(
+            self._thread.quit, QtCore.Qt.DirectConnection
+        )
 
         self._thread.started.connect(self._worker.run)
         self._thread.start()
@@ -1137,16 +1155,15 @@ class LabelCollectionDialog(QtWidgets.QDialog):
                         self._append_log(f"LabelMe spec: {result.get('spec_path')}")
                 self._refresh_index_preview()
         finally:
+            from annolid.gui.qt_threads import retire_thread
+
             self._set_running(False)
-            if self._thread is not None:
-                self._thread.quit()
-                self._thread.wait(2000)
-            if self._worker is not None:
-                self._worker.deleteLater()
-            if self._thread is not None:
-                self._thread.deleteLater()
+            thread = self._thread
+            worker = self._worker
             self._worker = None
             self._thread = None
+            if thread is not None:
+                retire_thread(thread, worker, wait_ms=2000, delete_later=True)
 
     def _copy_last_report_to_clipboard(self) -> None:
         payload = _build_bot_report_payload(self._last_result)

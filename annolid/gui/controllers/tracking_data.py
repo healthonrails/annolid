@@ -360,8 +360,11 @@ class TrackingDataController:
                         continue
                     candidates.append(candidate)
                     seen_paths.add(candidate)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug(
+                "Skipping unreadable directory while scanning behavior CSVs: %s",
+                exc,
+            )
         return sorted(candidates)
 
     def _build_tracking_context(

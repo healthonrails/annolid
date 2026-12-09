@@ -11,7 +11,11 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 from qtpy import QtCore, QtWidgets
 
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.qt_threads import (
+    anchor_thread,
+    configure_worker_thread_stack,
+    retire_thread,
+)
 from annolid.gui.widgets.optical_flow_dialog import FlowOptionsDialog
 from annolid.gui.workers import FlexibleWorker
 from annolid.motion.flow_runner import (
@@ -97,10 +101,12 @@ class OpticalFlowTool(QtCore.QObject):
                 worker.request_stop()
             except Exception:
                 logger.debug("Failed to request optical-flow stop.", exc_info=True)
-        if worker_thread is not None and worker_thread.isRunning():
-            worker_thread.quit()
-            if QtCore.QThread.currentThread() is not worker_thread:
-                worker_thread.wait(int(timeout_ms))
+        if worker_thread is not None:
+            self._worker = None
+            self._worker_thread = None
+            retire_thread(
+                worker_thread, worker, wait_ms=int(timeout_ms), delete_later=True
+            )
 
     def is_live_running(self) -> bool:
         return bool(self._live_running)
@@ -677,10 +683,11 @@ class OpticalFlowTool(QtCore.QObject):
             QtCore.Qt.QueuedConnection,
         )
 
-        worker_thread = configure_worker_thread_stack(QtCore.QThread(w))
+        worker_thread = configure_worker_thread_stack(QtCore.QThread())
         worker.moveToThread(worker_thread)
+        if isinstance(worker_thread, QtCore.QObject):
+            anchor_thread(worker_thread, worker)
         worker.finished_signal.connect(worker_thread.quit, QtCore.Qt.QueuedConnection)
-        worker_thread.finished.connect(worker.deleteLater)
         worker_thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
         worker_thread.start()
 
@@ -817,20 +824,13 @@ class OpticalFlowTool(QtCore.QObject):
         )
         self._stop_requested = False
         ndjson_path = self._active_ndjson_path
+        worker = self._worker
         worker_thread = self._worker_thread
-
-        if worker_thread is not None:
-            # Avoid waiting on the current thread; this can happen if callbacks run
-            # off-thread and would trigger "QThread::wait: Thread tried to wait on itself".
-            if worker_thread.isRunning():
-                worker_thread.quit()
-            if QtCore.QThread.currentThread() is not worker_thread:
-                worker_thread.wait(3000)
-            worker_thread.deleteLater()
-
         self._worker = None
         self._worker_thread = None
         self._active_ndjson_path = None
+        if worker_thread is not None:
+            retire_thread(worker_thread, worker, wait_ms=3000, delete_later=True)
 
         if is_stale_run:
             return

@@ -15,7 +15,6 @@ from typing import Any, ClassVar, Dict, List, Optional
 from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import Qt, Signal
 
-from annolid.gui.qt_threads import configure_worker_thread_stack
 from annolid.gui.widgets.yolo_training_ui_shared import (
     infer_yolo_task,
     parse_yolo_weight_spec,
@@ -1322,21 +1321,32 @@ class InferenceProgressPage(QtWidgets.QWizardPage):
         self._cleanup_worker()
         self._running = True
 
-        self._worker_thread = configure_worker_thread_stack(QtCore.QThread(self))
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         self._worker = InferenceWorker(config)
-        self._worker.moveToThread(self._worker_thread)
+        self._worker_thread, self._worker_bridge = attach_worker_to_thread(
+            self._worker, owner=self
+        )
 
         self._worker_thread.started.connect(self._worker.run)
         self._worker.progress.connect(self.progress_bar.setValue)
-        self._worker.frame_progress.connect(self._on_frame_progress)
-        self._worker.log.connect(self._log)
-        self._worker.error.connect(self._on_error)
-        self._worker.video_started.connect(self._on_video_started)
-        self._worker.video_finished.connect(self._on_video_finished)
-        self._worker.finished.connect(self._on_worker_finished)
-        self._worker.finished.connect(self._worker_thread.quit)
-        self._worker.finished.connect(self._worker.deleteLater)
-        self._worker_thread.finished.connect(self._worker_thread.deleteLater)
+        self._worker_bridge.connect(
+            self._worker.frame_progress, self._on_frame_progress, arity=2
+        )
+        self._worker_bridge.connect(self._worker.log, self._log, arity=1)
+        self._worker_bridge.connect(self._worker.error, self._on_error, arity=1)
+        self._worker_bridge.connect(
+            self._worker.video_started, self._on_video_started, arity=3
+        )
+        self._worker_bridge.connect(
+            self._worker.video_finished, self._on_video_finished, arity=2
+        )
+        self._worker_bridge.connect(
+            self._worker.finished, self._on_worker_finished, arity=1
+        )
+        self._worker.finished.connect(
+            self._worker_thread.quit, QtCore.Qt.DirectConnection
+        )
 
         self._worker_thread.start()
 
@@ -1420,11 +1430,16 @@ class InferenceProgressPage(QtWidgets.QWizardPage):
         self.frame_label.setText(f"Frame {current}/{total}")
 
     def _cleanup_worker(self) -> None:
-        if self._worker_thread and self._worker_thread.isRunning():
-            self._worker_thread.quit()
-            self._worker_thread.wait(2000)
+        from annolid.gui.qt_threads import retire_thread
+
+        thread = self._worker_thread
+        worker = self._worker
+        bridge = getattr(self, "_worker_bridge", None)
         self._worker = None
         self._worker_thread = None
+        self._worker_bridge = None
+        if thread is not None:
+            retire_thread(thread, worker, bridge=bridge, wait_ms=2000)
 
     def request_stop(self) -> None:
         if self._worker:

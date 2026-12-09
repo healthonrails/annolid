@@ -664,12 +664,18 @@ class ShapePropagationDialog(QtWidgets.QDialog):
         progress.setAutoClose(False)
         progress.setAutoReset(False)
 
-        thread = QtCore.QThread(thread_parent)
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         worker = FlexibleWorker(task)
-        worker.moveToThread(thread)
+        thread, bridge = attach_worker_to_thread(
+            worker,
+            owner=thread_parent,
+            on_thread_finished=self._clear_shape_action_worker,
+        )
 
         self._shape_action_thread = thread
         self._shape_action_worker = worker
+        self._shape_action_bridge = bridge
         self._shape_action_progress = progress
         self._shape_action_cancel_button = cancel_button
         self._pending_shape_action = {
@@ -687,15 +693,8 @@ class ShapePropagationDialog(QtWidgets.QDialog):
 
         thread.started.connect(worker.run)
         progress.canceled.connect(self._cancel_shape_action)
-        worker.finished_signal.connect(
-            self._on_shape_action_finished, QtCore.Qt.QueuedConnection
-        )
-        worker.finished_signal.connect(thread.quit, QtCore.Qt.QueuedConnection)
-        thread.finished.connect(worker.deleteLater, QtCore.Qt.QueuedConnection)
-        thread.finished.connect(thread.deleteLater, QtCore.Qt.QueuedConnection)
-        thread.finished.connect(
-            self._clear_shape_action_worker, QtCore.Qt.QueuedConnection
-        )
+        bridge.connect(worker.finished_signal, self._on_shape_action_finished, arity=1)
+        worker.finished_signal.connect(thread.quit, QtCore.Qt.DirectConnection)
 
         progress.show()
         if hasattr(self.main_window, "statusBar"):

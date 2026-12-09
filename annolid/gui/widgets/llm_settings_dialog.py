@@ -283,11 +283,25 @@ class LLMSettingsDialog(QtWidgets.QDialog):
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._closing = True
+        self._retire_tts_preview_thread()
         super().closeEvent(event)
 
     def reject(self) -> None:  # type: ignore[override]
         self._closing = True
+        self._retire_tts_preview_thread()
         super().reject()
+
+    def _retire_tts_preview_thread(self) -> None:
+        from annolid.gui.qt_threads import retire_thread
+
+        thread = getattr(self, "_tts_preview_thread", None)
+        worker = getattr(self, "_tts_preview_worker", None)
+        bridge = getattr(self, "_tts_preview_bridge", None)
+        self._tts_preview_thread = None
+        self._tts_preview_worker = None
+        self._tts_preview_bridge = None
+        if thread is not None:
+            retire_thread(thread, worker, bridge=bridge, wait_ms=1000)
 
     # ------------------------------------------------------------------ #
     # Tab builders
@@ -650,17 +664,19 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         self.tts_test_voice_button.setEnabled(False)
         apply_status_label_tone(self.tts_status_label, "muted", font_size_px=11)
         self.tts_status_label.setText("Synthesizing voice preview…")
-        thread = QtCore.QThread(self)
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         worker = _VoicePreviewWorker(
             text=DEFAULT_TEST_SAMPLE_TEXT,
             settings=self._collect_current_tts_form(),
         )
-        worker.moveToThread(thread)
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
         thread.started.connect(worker.run)
 
         def _done(status: str, error: str) -> None:
             self._tts_preview_thread = None
             self._tts_preview_worker = None
+            self._tts_preview_bridge = None
             if getattr(self, "_closing", False):
                 return
             try:
@@ -676,12 +692,11 @@ class LLMSettingsDialog(QtWidgets.QDialog):
             except RuntimeError:
                 return
 
-        worker.finished.connect(_done)
-        worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        bridge.connect(worker.finished, _done, arity=2)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
         self._tts_preview_thread = thread
         self._tts_preview_worker = worker
+        self._tts_preview_bridge = bridge
         thread.start()
 
     def _open_voice_studio_from_dialog(self) -> None:

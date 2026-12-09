@@ -14,7 +14,10 @@ from annolid.gui.managers.settings_manager import (
     read_qsettings_json_dict,
     write_qsettings_json_dict,
 )
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.qt_threads import (
+    attach_worker_to_thread,
+    retire_thread,
+)
 from annolid.gui.workers import FlexibleWorker
 from annolid.gui.widgets.sam3d_settings_dialog import Sam3DSettingsDialog
 from annolid.three_d import sam3d_client
@@ -208,19 +211,24 @@ class Sam3DManager(QtCore.QObject):
             else sam3d_client.run_inprocess
         )
         worker = FlexibleWorker(runner, cfg, job)
-        worker_thread = configure_worker_thread_stack(QtCore.QThread(w))
-        worker.moveToThread(worker_thread)
-        worker.finished_signal.connect(
-            functools.partial(self._handle_sam3d_finished, worker_thread=worker_thread),
-            QtCore.Qt.QueuedConnection,
+        owner = w if isinstance(w, QtCore.QObject) else None
+        worker_thread, bridge = attach_worker_to_thread(worker, owner=owner)
+        bridge.connect(
+            worker.finished_signal,
+            functools.partial(
+                self._handle_sam3d_finished,
+                worker_thread=worker_thread,
+                worker=worker,
+                bridge=bridge,
+            ),
+            arity=1,
         )
-        worker.finished_signal.connect(worker_thread.quit)
-        worker_thread.finished.connect(worker.deleteLater)
-        worker_thread.finished.connect(worker_thread.deleteLater)
+        worker.finished_signal.connect(worker_thread.quit, QtCore.Qt.DirectConnection)
         worker_thread.started.connect(worker.run)
         worker_thread.start()
         self._sam3d_worker = worker
         self._sam3d_worker_thread = worker_thread
+        self._sam3d_bridge = bridge
         w.statusBar().showMessage(w.tr("SAM 3D reconstruction started..."), 5000)
 
     # ------------------------------------------------------------------ internals
@@ -234,14 +242,21 @@ class Sam3DManager(QtCore.QObject):
         except Exception:
             return None
 
-    def _handle_sam3d_finished(self, result, *, worker_thread: QtCore.QThread):
-        with contextlib.suppress(Exception):
-            worker_thread.quit()
-            if QtCore.QThread.currentThread() is not worker_thread:
-                worker_thread.wait(5000)
+    def _handle_sam3d_finished(
+        self,
+        result,
+        *,
+        worker_thread: QtCore.QThread,
+        worker: object = None,
+        bridge: object = None,
+    ):
         if self._sam3d_worker_thread is worker_thread:
             self._sam3d_worker = None
             self._sam3d_worker_thread = None
+            self._sam3d_bridge = None
+        retire_thread(
+            worker_thread, worker, bridge=bridge, wait_ms=5000, delete_later=True
+        )
 
         if isinstance(result, Sam3DBackendError):
             msg = str(result)

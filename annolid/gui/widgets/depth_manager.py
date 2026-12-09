@@ -19,7 +19,11 @@ from annolid.gui.managers.settings_manager import (
     read_qsettings_json_dict,
     write_qsettings_json_dict,
 )
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.qt_threads import (
+    anchor_thread,
+    configure_worker_thread_stack,
+    retire_thread,
+)
 from annolid.gui.workers import FlexibleWorker
 from annolid.gui.widgets.depth_settings_dialog import DepthSettingsDialog
 from annolid.utils.logger import logger
@@ -162,17 +166,17 @@ class DepthManager(QtCore.QObject):
                 QtCore.Qt.QueuedConnection,
             )
 
-        worker_thread = configure_worker_thread_stack(QtCore.QThread(w))
+        worker_thread = configure_worker_thread_stack(QtCore.QThread())
         worker.moveToThread(worker_thread)
+        anchor_thread(worker_thread, worker)
         worker.finished_signal.connect(
             self._on_video_depth_finished,
             QtCore.Qt.QueuedConnection,
         )
         worker.finished_signal.connect(
             worker_thread.quit,
-            QtCore.Qt.QueuedConnection,
+            QtCore.Qt.DirectConnection,
         )
-        worker_thread.finished.connect(worker.deleteLater)
         worker_thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
         worker_thread.start()
 
@@ -221,10 +225,12 @@ class DepthManager(QtCore.QObject):
         if worker is not None:
             with contextlib.suppress(Exception):
                 worker.request_stop()
-        if worker_thread is not None and worker_thread.isRunning():
-            worker_thread.quit()
-            if QtCore.QThread.currentThread() is not worker_thread:
-                worker_thread.wait(int(timeout_ms))
+        if worker_thread is not None:
+            self._video_depth_worker = None
+            self._video_depth_worker_thread = None
+            retire_thread(
+                worker_thread, worker, wait_ms=int(timeout_ms), delete_later=True
+            )
 
     def clear(self) -> None:
         """Stop active depth processing and clear indexed records, caches, and canvas overlay."""
@@ -681,14 +687,11 @@ class DepthManager(QtCore.QObject):
         with contextlib.suppress(Exception):
             if self.window.canvas:
                 self.window.canvas.setDepthPreviewOverlay(None)
-        if worker_thread is not None:
-            if worker_thread.isRunning():
-                worker_thread.quit()
-            if QtCore.QThread.currentThread() is not worker_thread:
-                worker_thread.wait(3000)
-            worker_thread.deleteLater()
+        worker = self._video_depth_worker
         self._video_depth_worker = None
         self._video_depth_worker_thread = None
+        if worker_thread is not None:
+            retire_thread(worker_thread, worker, wait_ms=3000, delete_later=True)
         self._depth_preview_active = False
 
         if isinstance(result, Exception):

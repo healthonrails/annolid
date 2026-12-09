@@ -81,6 +81,9 @@ class BehaviorTimeBudgetController:
         tr_fn = getattr(self._window, "tr", None)
         return str(tr_fn(text)) if callable(tr_fn) else text
 
+    def _parent_widget(self) -> QtWidgets.QWidget | None:
+        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
+
     def _show_status_message(self, message: str, timeout_ms: int = 4000) -> None:
         status_bar_fn = getattr(self._window, "statusBar", None)
         if not callable(status_bar_fn):
@@ -89,31 +92,38 @@ class BehaviorTimeBudgetController:
         if bar is not None:
             bar.showMessage(message, timeout_ms)
 
+    def _estimate_time(self, frame_number: Any) -> Optional[float]:
+        fn = getattr(self._window, "_estimate_recording_time", None)
+        if callable(fn):
+            return fn(frame_number)
+        if frame_number is None:
+            return None
+        fps = getattr(self._window, "fps", None)
+        if fps and fps > 0:
+            return float(frame_number) / float(fps)
+        return float(frame_number) / 29.97
+
     def show_dialog(self) -> None:
         """Summarise recorded behavior events using the time-budget report."""
         behavior_controller = getattr(self._window, "behavior_controller", None)
         if behavior_controller is None:
             QtWidgets.QMessageBox.information(
-                self._window,
+                self._parent_widget(),
                 self._tr("Behavior Time Budget"),
                 self._tr("No behavior events are available to summarise."),
             )
             return
         if hasattr(behavior_controller, "export_detailed_rows"):
             rows = behavior_controller.export_detailed_rows(
-                timestamp_fallback=lambda evt: self._window._estimate_recording_time(
-                    evt.frame
-                )
+                timestamp_fallback=lambda evt: self._estimate_time(evt.frame)
             )
         else:
             rows = behavior_controller.export_rows(
-                timestamp_fallback=lambda evt: self._window._estimate_recording_time(
-                    evt.frame
-                )
+                timestamp_fallback=lambda evt: self._estimate_time(evt.frame)
             )
         if not rows:
             QtWidgets.QMessageBox.information(
-                self._window,
+                self._parent_widget(),
                 self._tr("Behavior Time Budget"),
                 self._tr("No behavior events are available to summarise."),
             )
@@ -127,7 +137,7 @@ class BehaviorTimeBudgetController:
             )
         except TimeBudgetComputationError as exc:
             QtWidgets.QMessageBox.critical(
-                self._window,
+                self._parent_widget(),
                 self._tr("Behavior Time Budget"),
                 self._tr("Unable to compute the time budget:\n%s") % exc,
             )
@@ -146,13 +156,13 @@ class BehaviorTimeBudgetController:
             if warnings:
                 message += "\n\n" + self._tr("Warnings:\n") + "\n".join(warnings)
             QtWidgets.QMessageBox.information(
-                self._window,
+                self._parent_widget(),
                 self._tr("Behavior Time Budget"),
                 message,
             )
             return
 
-        dialog = QtWidgets.QDialog(self._window)
+        dialog = QtWidgets.QDialog(self._parent_widget())
         dialog.setWindowTitle(self._tr("Behavior Time Budget"))
         layout = QtWidgets.QVBoxLayout(dialog)
 
@@ -262,7 +272,7 @@ class BehaviorTimeBudgetController:
                 else default_name
             )
             path_str, _ = QtWidgets.QFileDialog.getSaveFileName(
-                self._window,
+                self._parent_widget(),
                 self._tr("Save Time-Budget CSV"),
                 default_path,
                 self._tr("CSV files (*.csv)"),
@@ -276,7 +286,7 @@ class BehaviorTimeBudgetController:
                 )
             except OSError as exc:
                 QtWidgets.QMessageBox.critical(
-                    self._window,
+                    self._parent_widget(),
                     self._tr("Behavior Time Budget"),
                     self._tr("Failed to save CSV:\n%s") % exc,
                 )
@@ -294,7 +304,7 @@ class BehaviorTimeBudgetController:
                 else default_name
             )
             path_str, _ = QtWidgets.QFileDialog.getSaveFileName(
-                self._window,
+                self._parent_widget(),
                 self._tr("Save Time-Budget JSON"),
                 default_path,
                 self._tr("JSON files (*.json)"),
@@ -306,7 +316,7 @@ class BehaviorTimeBudgetController:
                 atomic_write_json(Path(path_str), payload, indent=2, ensure_ascii=False)
             except OSError as exc:
                 QtWidgets.QMessageBox.critical(
-                    self._window,
+                    self._parent_widget(),
                     self._tr("Behavior Time Budget"),
                     self._tr("Failed to save JSON:\n%s") % exc,
                 )

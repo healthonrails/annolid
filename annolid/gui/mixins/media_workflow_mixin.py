@@ -10,7 +10,11 @@ from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import Qt
 
 from annolid.data.audios import AudioLoader
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.qt_threads import (
+    anchor_thread,
+    configure_worker_thread_stack,
+    retire_thread,
+)
 from annolid.utils.logger import logger
 
 
@@ -198,14 +202,8 @@ class MediaWorkflowMixin:
         thread = getattr(self, "_audio_loader_thread", None)
         setattr(self, "_audio_loader_worker", None)
         setattr(self, "_audio_loader_thread", None)
-        with contextlib.suppress(Exception):
-            if thread is not None:
-                thread.quit()
-                if QtCore.QThread.currentThread() is not thread:
-                    thread.wait(200)
-        with contextlib.suppress(Exception):
-            if worker is not None:
-                worker.deleteLater()
+        if thread is not None:
+            retire_thread(thread, worker, wait_ms=200, delete_later=True)
 
     def _ensure_audio_loader_async(self) -> None:
         """Start lazy audio decoding without blocking the UI thread."""
@@ -241,9 +239,10 @@ class MediaWorkflowMixin:
                     return
                 self.loaded.emit(loader, self._token)
 
-        thread = configure_worker_thread_stack(QtCore.QThread(self))
+        thread = configure_worker_thread_stack(QtCore.QThread())
         worker = _AudioLoaderWorker(pending_video, pending_fps, request_token)
         worker.moveToThread(thread)
+        anchor_thread(thread, worker)
         thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
         worker.loaded.connect(
             self._on_audio_loader_async_ready, QtCore.Qt.QueuedConnection
@@ -251,10 +250,8 @@ class MediaWorkflowMixin:
         worker.failed.connect(
             self._on_audio_loader_async_failed, QtCore.Qt.QueuedConnection
         )
-        worker.loaded.connect(thread.quit, QtCore.Qt.QueuedConnection)
-        worker.failed.connect(thread.quit, QtCore.Qt.QueuedConnection)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        worker.loaded.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.failed.connect(thread.quit, QtCore.Qt.DirectConnection)
         setattr(self, "_audio_loader_worker", worker)
         setattr(self, "_audio_loader_thread", thread)
         thread.start()

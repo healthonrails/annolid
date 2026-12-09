@@ -11,6 +11,7 @@ from typing import Dict, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
 
+from annolid.gui.qt_threads import safe_single_shot
 from annolid.gui.widgets.bot_explain import (
     explain_image_with_annolid_bot,
     explain_selection_with_annolid_bot,
@@ -707,10 +708,10 @@ class WebViewerWidget(QtWidgets.QWidget):
         self._web_view.urlChanged.connect(self._on_url_changed)
         self._web_view.loadFinished.connect(self._on_load_finished)
         self._web_view.loadStarted.connect(
-            lambda: QtCore.QTimer.singleShot(0, self._update_nav_buttons)
+            lambda: safe_single_shot(self, 0, self._update_nav_buttons)
         )
         self._web_view.loadFinished.connect(
-            lambda _ok=False: QtCore.QTimer.singleShot(0, self._update_nav_buttons)
+            lambda _ok=False: safe_single_shot(self, 0, self._update_nav_buttons)
         )
         self._web_view.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self._web_view.customContextMenuRequested.connect(self._show_context_menu)
@@ -771,7 +772,7 @@ class WebViewerWidget(QtWidgets.QWidget):
         history = self._web_view.history()
         if history.canGoBack():
             self._web_view.back()
-            QtCore.QTimer.singleShot(0, self._update_nav_buttons)
+            safe_single_shot(self, 0, self._update_nav_buttons)
             return
         self.status_changed.emit("No previous page.")
         self._update_nav_buttons()
@@ -782,7 +783,7 @@ class WebViewerWidget(QtWidgets.QWidget):
         history = self._web_view.history()
         if history.canGoForward():
             self._web_view.forward()
-            QtCore.QTimer.singleShot(0, self._update_nav_buttons)
+            safe_single_shot(self, 0, self._update_nav_buttons)
             return
         self.status_changed.emit("No next page.")
         self._update_nav_buttons()
@@ -791,7 +792,7 @@ class WebViewerWidget(QtWidgets.QWidget):
         if self._web_view is None:
             return
         self._web_view.reload()
-        QtCore.QTimer.singleShot(0, self._update_nav_buttons)
+        safe_single_shot(self, 0, self._update_nav_buttons)
 
     def _setup_shortcuts(self) -> None:
         if self._web_view is None:

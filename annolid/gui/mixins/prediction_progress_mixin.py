@@ -2,20 +2,38 @@ from __future__ import annotations
 
 import json
 import os
-import os.path as osp
-import re
-import time
 from pathlib import Path
 
 from qtpy import QtCore
 
+from annolid.gui.controllers._binding import resolve_window_controller
+from annolid.gui.controllers.prediction_folder_monitor_controller import (
+    PredictionFolderMonitorController,
+)
 from annolid.gui.widgets.video_slider import VideoSliderMark
-from annolid.infrastructure import AnnotationStore
 from annolid.utils.logger import logger
+
+
+def _prediction_folder_monitor_controller_for(
+    window: object,
+) -> PredictionFolderMonitorController:
+    return resolve_window_controller(
+        window,
+        mixin_cls=PredictionProgressMixin,
+        prop_name="prediction_folder_monitor_controller",
+        cache_attr="_prediction_folder_monitor_controller",
+        factory=PredictionFolderMonitorController,
+    )
 
 
 class PredictionProgressMixin:
     """Prediction stop/progress/watcher helpers."""
+
+    @property
+    def prediction_folder_monitor_controller(
+        self,
+    ) -> PredictionFolderMonitorController:
+        return _prediction_folder_monitor_controller_for(self)
 
     def _is_gui_thread(self) -> bool:
         app = QtCore.QCoreApplication.instance()
@@ -385,596 +403,66 @@ class PredictionProgressMixin:
             self.seekbar.update()
 
     def stop_prediction(self):
-        worker = getattr(self, "pred_worker", None)
-        thread = getattr(self, "seg_pred_thread", None)
-
-        self._prediction_stop_requested = True
-        self.stop_prediction_flag = False
-        try:
-            self.stepSizeWidget.predict_button.setText("Stopping...")
-            self.stepSizeWidget.predict_button.setStyleSheet(
-                "background-color: orange; color: white;"
-            )
-            self.stepSizeWidget.predict_button.setEnabled(False)
-        except (RuntimeError, TypeError, AttributeError):
-            logger.debug(
-                "Failed updating predict button state while stopping prediction",
-                exc_info=True,
-            )
-
-        if worker is None:
-            self._finalize_prediction_progress("Stop requested (no worker).")
-            return
-
-        try:
-            if hasattr(worker, "request_stop"):
-                worker.request_stop()
-            else:
-                worker.stop_signal.emit()
-        except Exception:
-            logger.debug("Failed to signal prediction worker stop.", exc_info=True)
-
-        try:
-            if thread is not None and hasattr(thread, "requestInterruption"):
-                thread.requestInterruption()
-        except (RuntimeError, AttributeError):
-            logger.debug(
-                "Failed requesting interruption on prediction thread", exc_info=True
-            )
-
-        try:
-            if thread is not None:
-                thread.quit()
-        except (RuntimeError, AttributeError):
-            logger.debug("Failed calling quit() on prediction thread", exc_info=True)
-
-        self._force_stop_attempts = 0
-        self._force_stop_thread_ref = thread
-        QtCore.QTimer.singleShot(8000, self._force_stop_prediction_thread)
-        logger.info("Prediction stop requested.")
+        return _prediction_folder_monitor_controller_for(self).stop_prediction()
 
     def _force_stop_prediction_thread(self):
-        """Last-resort termination for stuck prediction threads."""
-        thread = getattr(self, "seg_pred_thread", None)
-        if getattr(self, "_force_stop_thread_ref", None) is not thread:
-            return
-        worker = getattr(self, "pred_worker", None)
-        if thread is None or not isinstance(thread, QtCore.QThread):
-            return
-        if not thread.isRunning():
-            return
-
-        attempts = int(getattr(self, "_force_stop_attempts", 0))
-        worker_stop_event = getattr(worker, "stop_event", None)
-        worker_requested_stop = (
-            bool(getattr(worker, "is_stopped", lambda: False)())
-            if worker is not None
-            else False
-        )
-        if attempts < 3 and (
-            getattr(self, "_prediction_stop_requested", False)
-            or worker_requested_stop
-            or (worker_stop_event is not None and worker_stop_event.is_set())
-        ):
-            self._force_stop_attempts = attempts + 1
-            logger.warning(
-                "Prediction thread is still stopping cooperatively; waiting longer before terminate (%s/3).",
-                self._force_stop_attempts,
-            )
-            QtCore.QTimer.singleShot(5000, self._force_stop_prediction_thread)
-            return
-
-        allows_force_terminate = True
-        if worker is not None:
-            policy = getattr(worker, "allows_force_terminate", None)
-            if callable(policy):
-                try:
-                    allows_force_terminate = bool(policy())
-                except Exception:
-                    logger.debug(
-                        "Failed to query prediction worker termination policy.",
-                        exc_info=True,
-                    )
-        if not allows_force_terminate:
-            self._force_stop_attempts = attempts + 1
-            logger.warning(
-                "Prediction worker is not safe to terminate; continuing cooperative stop wait (%s).",
-                self._force_stop_attempts,
-            )
-            QtCore.QTimer.singleShot(5000, self._force_stop_prediction_thread)
-            return
-
-        logger.warning(
-            "Prediction thread did not stop in time; terminating as a last resort."
-        )
-        try:
-            thread.terminate()
-            thread.wait(2000)
-        except Exception:
-            logger.debug("Failed to terminate prediction thread.", exc_info=True)
-        try:
-            if worker is not None:
-                worker.deleteLater()
-        except (RuntimeError, AttributeError):
-            logger.debug(
-                "Failed scheduling deletion for force-stopped prediction worker",
-                exc_info=True,
-            )
-        try:
-            thread.deleteLater()
-        except (RuntimeError, AttributeError):
-            logger.debug(
-                "Failed scheduling deletion for force-stopped prediction thread",
-                exc_info=True,
-            )
-        self.pred_worker = None
-        self.seg_pred_thread = None
-        self._force_stop_thread_ref = None
-        self._force_stop_attempts = 0
-        self._finalize_prediction_progress("Prediction force-stopped.")
+        return _prediction_folder_monitor_controller_for(
+            self
+        ).force_stop_prediction_thread()
 
     def _cleanup_prediction_worker(self):
-        """Clear references once the prediction thread has fully finished."""
-        try:
-            thread = getattr(self, "seg_pred_thread", None)
-            if isinstance(thread, QtCore.QThread) and thread.isRunning():
-                return
-        except (RuntimeError, TypeError, AttributeError):
-            logger.debug(
-                "Failed checking prediction thread running state during cleanup",
-                exc_info=True,
-            )
-        self.pred_worker = None
-        self.seg_pred_thread = None
-        self._force_stop_thread_ref = None
-        self._force_stop_attempts = 0
+        return _prediction_folder_monitor_controller_for(
+            self
+        ).cleanup_prediction_worker()
 
     def _initialize_progress_bar(self, *, owner: str = "prediction") -> None:
-        """Initialize progress state without rendering a status-bar widget."""
-        self._progress_bar_owner = str(owner or "prediction")
-        if not hasattr(self, "progress_bar"):
-            return
-        self.progress_bar.setValue(0)
-        self.progress_bar.setVisible(False)
+        _prediction_folder_monitor_controller_for(self).initialize_progress_bar(
+            owner=owner
+        )
 
     def _hide_progress_bar(self) -> None:
-        if not hasattr(self, "progress_bar"):
-            return
-        try:
-            if self.progress_bar.parent() is self.statusBar():
-                self.statusBar().removeWidget(self.progress_bar)
-            self.progress_bar.setVisible(False)
-            self.progress_bar.setValue(0)
-        except Exception:
-            logger.debug("Failed to hide progress bar.", exc_info=True)
+        _prediction_folder_monitor_controller_for(self).hide_progress_bar()
 
     def _csv_worker_progress_proxy(self, progress):
-        """Route worker progress updates through thread-safe signal emission."""
-        worker = getattr(self, "csv_worker", None)
-        if worker is not None:
-            try:
-                worker.report_progress(progress)
-            except RuntimeError:
-                logger.debug(
-                    "CSV progress update skipped (worker deleted).",
-                    exc_info=True,
-                )
+        _prediction_folder_monitor_controller_for(self).csv_worker_progress_proxy(
+            progress
+        )
 
     def _update_progress_bar(self, progress):
-        """Update the progress bar's value."""
-        self.progress_bar.setValue(progress)
+        _prediction_folder_monitor_controller_for(self).update_progress_bar(progress)
 
     def _sync_prediction_progress_frame(self, frame_number: int) -> None:
-        """Move playback/frame state to progress frame regardless of timeline dock visibility."""
-        if self.num_frames is None:
-            return
-        frame = int(frame_number)
-        if frame < 0 or frame >= int(self.num_frames):
-            return
-
-        try:
-            if self.frame_number != frame:
-                self.set_frame_number(frame)
-        except Exception:
-            logger.debug("Failed to set frame number from prediction progress.")
-
-        if self.seekbar is None:
-            return
-        try:
-            blocker = QtCore.QSignalBlocker(self.seekbar)
-            self.seekbar.setValue(frame)
-            del blocker
-        except Exception:
-            try:
-                self.seekbar.setValue(frame)
-            except Exception:
-                logger.debug("Failed to move seekbar from prediction progress.")
+        _prediction_folder_monitor_controller_for(self).sync_prediction_progress_frame(
+            frame_number
+        )
 
     def _finalize_prediction_progress(self, message=""):
-        if self._dispatch_to_gui_thread(
-            lambda msg=str(message or ""): self._finalize_prediction_progress(msg)
-        ):
-            logger.debug("Queued prediction finalization to GUI thread.")
-            return
-        logger.info(f"Prediction finalization: {message}")
-        prediction_folder = None
-        try:
-            prediction_folder = getattr(self, "video_results_folder", None)
-        except Exception:
-            prediction_folder = None
-        if getattr(self, "_progress_bar_owner", None) in (
-            None,
-            "prediction",
-        ) and hasattr(self, "progress_bar"):
-            self._hide_progress_bar()
-            self._progress_bar_owner = None
-        self._stop_prediction_folder_watcher()
-        if self.seekbar:
-            self.seekbar.removeMarksByType("predicted")
-            self.seekbar.removeMarksByType("predicted_existing")
-            self._clear_prediction_progress_mark()
-            self._prediction_marks_signature = None
-            # Rebuild completed-frame marks from existing prediction outputs.
-            if prediction_folder:
-                try:
-                    self._scan_prediction_folder(str(prediction_folder))
-                except Exception:
-                    logger.debug(
-                        "Failed to rebuild completed prediction marks.",
-                        exc_info=True,
-                    )
-
-        self.stepSizeWidget.predict_button.setText("Pred")
-        self.stepSizeWidget.predict_button.setStyleSheet(
-            "background-color: green; color: white;"
+        _prediction_folder_monitor_controller_for(self).finalize_prediction_progress(
+            message
         )
-        self.stepSizeWidget.predict_button.setEnabled(True)
-        self.stop_prediction_flag = False
 
     def _setup_prediction_folder_watcher(
         self, folder_path_to_watch, *, start_frame: int | None = None
     ):
-        if self._dispatch_to_gui_thread(
-            lambda path=str(folder_path_to_watch),
-            frame=start_frame: self._setup_prediction_folder_watcher(  # noqa: E501
-                path,
-                start_frame=frame,
-            )
-        ):
-            logger.debug("Queued prediction watcher setup to GUI thread.")
-            return
-        if self.prediction_progress_watcher is None:
-            self.prediction_progress_watcher = QtCore.QTimer(self)
-            self.prediction_progress_watcher.timeout.connect(
-                self._handle_prediction_folder_change
-            )
-
-        if osp.isdir(folder_path_to_watch):
-            self._set_prediction_session_active(True)
-            self._prediction_marks_signature = None
-            self.prediction_progress_folder = folder_path_to_watch
-            self.prediction_start_timestamp = time.time()
-            if start_frame is None:
-                start_frame = (
-                    int(self.frame_number) if self.frame_number is not None else 0
-                )
-            self._prediction_start_frame = max(0, int(start_frame))
-            self._prediction_existing_store_frames = set()
-            self._prediction_existing_json_frames = set()
-            path = Path(folder_path_to_watch)
-            prefixed_pattern = re.compile(r"_(\d{9,})\.json$")
-            bare_pattern = re.compile(r"^(\d{9,})\.json$")
-            try:
-                for f_name in os.listdir(path):
-                    if not f_name.endswith(".json"):
-                        continue
-                    match = None
-                    if path.name in f_name:
-                        match = prefixed_pattern.search(f_name)
-                    if match is None:
-                        match = bare_pattern.match(f_name)
-                    if match:
-                        try:
-                            frame_num = int(float(match.group(1)))
-                            self._prediction_existing_json_frames.add(frame_num)
-                        except (ValueError, IndexError):
-                            continue
-            except OSError as exc:
-                logger.debug(
-                    "Failed to read existing prediction JSONs in %s: %s",
-                    path,
-                    exc,
-                )
-            try:
-                store = AnnotationStore.for_frame_path(
-                    path / f"{path.name}_000000000.json"
-                )
-                if store.store_path.exists():
-                    self._prediction_existing_store_frames = set(
-                        store.iter_frame_numbers_fast()
-                    )
-                self._prediction_store_path = store.store_path
-                try:
-                    self._prediction_store_baseline_size = int(
-                        store.store_path.stat().st_size
-                    )
-                except OSError:
-                    self._prediction_store_baseline_size = 0
-                self._prediction_appended_frames = set()
-            except Exception:
-                self._prediction_existing_store_frames = set()
-                self._prediction_store_path = None
-                self._prediction_store_baseline_size = 0
-                self._prediction_appended_frames = set()
-            existing_for_display = set(self._prediction_existing_json_frames)
-            existing_for_display.update(self._prediction_existing_store_frames)
-            self._prediction_existing_frame_intervals = self._frames_to_intervals(
-                existing_for_display
-            )
-            self.prediction_progress_watcher.start(1000)
-            logger.info(
-                f"Prediction progress watcher started for: {folder_path_to_watch}"
-            )
-            self._scan_prediction_folder(folder_path_to_watch)
-        else:
-            logger.warning(f"Cannot watch non-existent folder: {folder_path_to_watch}")
+        _prediction_folder_monitor_controller_for(self).setup_prediction_folder_watcher(
+            folder_path_to_watch, start_frame=start_frame
+        )
 
     def _scan_prediction_store_updates(self) -> set[int]:
-        """Return frame indices appended to the annotation store since watcher start."""
-        existing: set[int] = set(
-            int(frame)
-            for frame in getattr(self, "_prediction_appended_frames", set()) or set()
-        )
-        store_path = getattr(self, "_prediction_store_path", None)
-        if not store_path:
-            return existing
-        path = Path(store_path)
-        if not path.exists():
-            return existing
-
-        baseline_size = int(getattr(self, "_prediction_store_baseline_size", 0) or 0)
-        try:
-            current_size = int(path.stat().st_size)
-        except OSError:
-            return existing
-        if current_size < baseline_size or baseline_size < 0:
-            # Store was pruned, compacted, or rewritten smaller: rescan from start.
-            baseline_size = 0
-            existing.clear()
-        elif current_size == baseline_size:
-            return existing
-
-        new_offset = baseline_size
-        try:
-            with path.open("rb") as fh:
-                fh.seek(baseline_size)
-                while True:
-                    line_start = int(fh.tell())
-                    raw_line = fh.readline()
-                    if not raw_line:
-                        break
-                    if not raw_line.endswith(b"\n"):
-                        # Avoid advancing past a mid-write partial line.
-                        new_offset = line_start
-                        break
-                    new_offset = int(fh.tell())
-                    frame_num = AnnotationStore._frame_number_from_raw_bytes(raw_line)
-                    if frame_num is not None:
-                        existing.add(int(frame_num))
-        except OSError:
-            return existing
-
-        self._prediction_store_baseline_size = int(new_offset)
-        self._prediction_appended_frames = set(existing)
-        return existing
+        return _prediction_folder_monitor_controller_for(
+            self
+        ).scan_prediction_store_updates()
 
     def _scan_prediction_folder(self, folder_path):
-        if not self.seekbar:
-            return
-        if not self.video_loader or self.num_frames is None or self.num_frames == 0:
-            self._clear_prediction_progress_mark()
-            return
-        self._refresh_manual_seed_slider_marks(folder_path)
-        self._refresh_negative_frame_slider_marks(folder_path)
-        self._refresh_missing_instance_slider_marks_from_tracking_stats(folder_path)
-
-        try:
-            path = Path(folder_path)
-            prefixed_pattern = re.compile(r"_(\d{9,})\.json$")
-            bare_pattern = re.compile(r"^(\d{9,})\.json$")
-            prediction_active = self._prediction_session_is_active()
-            if not prediction_active:
-                self._clear_prediction_progress_mark()
-
-            json_frame_nums_set: set[int] = set()
-            for f_name in os.listdir(path):
-                if not f_name.endswith(".json"):
-                    continue
-                match = None
-                if path.name in f_name:
-                    match = prefixed_pattern.search(f_name)
-                if match is None:
-                    match = bare_pattern.match(f_name)
-                if match is None:
-                    continue
-                try:
-                    frame_num = int(float(match.group(1)))
-                    json_frame_nums_set.add(frame_num)
-                except (ValueError, IndexError):
-                    continue
-
-            store_frame_nums_set: set[int] = set()
-            appended_store_frames: set[int] = set()
-            if prediction_active:
-                appended_store_frames.update(self._scan_prediction_store_updates())
-                store_frame_nums_set.update(appended_store_frames)
-            else:
-                try:
-                    store = AnnotationStore.for_frame_path(
-                        path / f"{path.name}_000000000.json"
-                    )
-                    if store.store_path.exists():
-                        for frame in store.iter_frame_numbers_fast():
-                            try:
-                                store_frame_nums_set.add(int(frame))
-                            except (TypeError, ValueError):
-                                continue
-                except Exception:
-                    logger.debug(
-                        "Failed to read annotation store frames for slider marks.",
-                        exc_info=True,
-                    )
-
-            if prediction_active:
-                baseline_json_frames = {
-                    int(frame)
-                    for frame in getattr(
-                        self, "_prediction_existing_json_frames", set()
-                    )
-                }
-                current_frame_set = set(json_frame_nums_set - baseline_json_frames)
-                current_frame_set.update(appended_store_frames)
-            else:
-                current_frame_set = set(json_frame_nums_set)
-                current_frame_set.update(store_frame_nums_set)
-
-            # Keep completed sections visible while prediction is running:
-            # - existing frames: already present before this run started
-            # - predicted frames: newly produced during this run
-            if prediction_active:
-                existing_frame_nums = list(
-                    getattr(self, "_prediction_existing_frame_intervals", [])
-                )
-                all_frame_nums = sorted(current_frame_set)
-            else:
-                existing_frame_nums = []
-                all_frame_nums = sorted(current_frame_set)
-
-            frames_to_mark = list(all_frame_nums)
-            existing_frames_to_mark = list(existing_frame_nums)
-
-            self._render_prediction_sections(
-                existing_frames=existing_frames_to_mark,
-                predicted_frames=frames_to_mark,
-            )
-
-            if not current_frame_set:
-                if prediction_active and self._prediction_start_frame is not None:
-                    start_frame = self._prediction_start_frame
-                    if 0 <= start_frame < self.num_frames:
-                        self._clear_prediction_progress_mark()
-                        progress_mark = VideoSliderMark(
-                            mark_type="prediction_progress", val=start_frame
-                        )
-                        self.seekbar.addMark(progress_mark)
-                        self._prediction_progress_mark = progress_mark
-                        # Keep the viewport on the user's current frame until
-                        # the first prediction result is actually produced.
-                        self._update_progress_bar(0)
-                else:
-                    self._clear_prediction_progress_mark()
-                return
-
-            latest_completed_frames = sorted(current_frame_set)
-            progress_frame: int | None = None
-            if prediction_active:
-                run_completed_frames = sorted(all_frame_nums)
-                if run_completed_frames:
-                    progress_frame = int(run_completed_frames[-1])
-                else:
-                    # No new frame ids yet in this run. CUTIE may still be actively
-                    # replaying/warming from an earlier seed and rewriting already
-                    # existing frames. In that case, use appended store frames to
-                    # indicate forward activity instead of appearing stuck at 0%.
-                    appended_frames = sorted(
-                        int(frame)
-                        for frame in getattr(self, "_prediction_appended_frames", set())
-                        if frame is not None
-                    )
-                    if appended_frames:
-                        progress_frame = int(appended_frames[-1])
-                    else:
-                        self._update_progress_bar(0)
-                        if self._prediction_start_frame is not None:
-                            start_frame = int(self._prediction_start_frame)
-                            if 0 <= start_frame < self.num_frames:
-                                self._clear_prediction_progress_mark()
-                                progress_mark = VideoSliderMark(
-                                    mark_type="prediction_progress", val=start_frame
-                                )
-                                self.seekbar.addMark(progress_mark)
-                                self._prediction_progress_mark = progress_mark
-                        else:
-                            self._clear_prediction_progress_mark()
-                        return
-            elif latest_completed_frames:
-                progress_frame = int(latest_completed_frames[-1])
-
-            if progress_frame is None:
-                self._clear_prediction_progress_mark()
-                return
-
-            if prediction_active:
-                self.last_known_predicted_frame = int(progress_frame)
-            else:
-                self.last_known_predicted_frame = max(
-                    self.last_known_predicted_frame, int(progress_frame)
-                )
-
-            if self.num_frames > 0:
-                progress = int(
-                    (self.last_known_predicted_frame / self.num_frames) * 100
-                )
-                self._update_progress_bar(progress)
-
-            if prediction_active and 0 <= int(progress_frame) < self.num_frames:
-                self._clear_prediction_progress_mark()
-                progress_mark = VideoSliderMark(
-                    mark_type="prediction_progress", val=int(progress_frame)
-                )
-                self.seekbar.addMark(progress_mark)
-                self._prediction_progress_mark = progress_mark
-                if bool(getattr(self, "_follow_prediction_progress", False)):
-                    self._sync_prediction_progress_frame(int(progress_frame))
-            else:
-                self._clear_prediction_progress_mark()
-
-        except Exception as e:
-            logger.error(
-                f"Error scanning prediction folder for slider marks: {e}", exc_info=True
-            )
+        _prediction_folder_monitor_controller_for(self).scan_prediction_folder(
+            folder_path
+        )
 
     @QtCore.Slot()
     def _handle_prediction_folder_change(self):
-        path = self.video_results_folder
-        if path:
-            if not self._prediction_session_is_active():
-                self._clear_prediction_progress_mark()
-                if (
-                    self.prediction_progress_watcher
-                    and self.prediction_progress_watcher.isActive()
-                ):
-                    self.prediction_progress_watcher.stop()
-                return
-            logger.debug(f"Scanning prediction folder: {path}.")
-            self._scan_prediction_folder(str(path))
+        _prediction_folder_monitor_controller_for(
+            self
+        ).handle_prediction_folder_change()
 
     def _stop_prediction_folder_watcher(self):
-        if self._dispatch_to_gui_thread(self._stop_prediction_folder_watcher):
-            logger.debug("Queued prediction watcher stop to GUI thread.")
-            return
-        self._set_prediction_session_active(False)
-        if self.prediction_progress_watcher:
-            self.prediction_progress_watcher.stop()
-            logger.info("Prediction progress watcher stopped.")
-        self.prediction_progress_folder = None
-        self.last_known_predicted_frame = -1
-        self.prediction_start_timestamp = 0.0
-        self._prediction_start_frame = None
-        self._prediction_existing_store_frames = set()
-        self._prediction_existing_json_frames = set()
-        self._prediction_store_path = None
-        self._prediction_store_baseline_size = 0
-        self._prediction_appended_frames = set()
-        self._prediction_marks_signature = None
-        self._clear_prediction_progress_mark()
+        _prediction_folder_monitor_controller_for(self).stop_prediction_folder_watcher()

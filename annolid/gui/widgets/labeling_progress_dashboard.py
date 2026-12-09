@@ -712,14 +712,20 @@ class LabelingProgressDashboardWidget(QtWidgets.QWidget):
         annotation_root: Path,
         index_file: Path | None,
     ) -> None:
+        from annolid.gui.qt_threads import (
+            anchor_thread,
+            configure_worker_thread_stack,
+            retire_thread,
+        )
+
         old_thread = self._refresh_thread
-        if old_thread is not None and old_thread.isRunning():
-            old_thread.quit()
-            old_thread.wait(200)
+        old_worker = self._refresh_worker
         self._refresh_thread = None
         self._refresh_worker = None
+        if old_thread is not None:
+            retire_thread(old_thread, old_worker, wait_ms=200, delete_later=True)
 
-        thread = QtCore.QThread(self)
+        thread = configure_worker_thread_stack(QtCore.QThread())
         worker = _DashboardRefreshWorker(
             token=token,
             project_root=project_root,
@@ -727,11 +733,10 @@ class LabelingProgressDashboardWidget(QtWidgets.QWidget):
             index_file=index_file,
         )
         worker.moveToThread(thread)
+        anchor_thread(thread, worker)
         worker.finished.connect(self._on_refresh_finished)
-        worker.finished.connect(thread.quit)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
         thread.started.connect(worker.run)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._on_refresh_thread_finished)
         self._refresh_thread = thread
         self._refresh_worker = worker

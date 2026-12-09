@@ -18,6 +18,18 @@ _EXPORTS = {
         "annolid.gui.controllers.behavior_time_budget_controller",
         "BehaviorTimeBudgetController",
     ),
+    "BorisSyncController": (
+        "annolid.gui.controllers.boris_sync_controller",
+        "BorisSyncController",
+    ),
+    "Brain3dReconstructionController": (
+        "annolid.gui.controllers.brain3d_reconstruction_controller",
+        "Brain3dReconstructionController",
+    ),
+    "CanvasEnrichmentController": (
+        "annolid.gui.controllers.canvas_enrichment_controller",
+        "CanvasEnrichmentController",
+    ),
     "ColorTimelineController": (
         "annolid.gui.controllers.color_timeline_controller",
         "ColorTimelineController",
@@ -31,27 +43,75 @@ _EXPORTS = {
         "DepthSamProxyController",
     ),
     "DinoController": ("annolid.gui.controllers.dino", "DinoController"),
+    "ExportWorkflowController": (
+        "annolid.gui.controllers.export_workflow_controller",
+        "ExportWorkflowController",
+    ),
     "FlagsController": ("annolid.gui.controllers.flags", "FlagsController"),
+    "FrameAnnotationCacheController": (
+        "annolid.gui.controllers.frame_annotation_cache_controller",
+        "FrameAnnotationCacheController",
+    ),
+    "FramePlaybackController": (
+        "annolid.gui.controllers.frame_playback_controller",
+        "FramePlaybackController",
+    ),
     "InferenceController": (
         "annolid.gui.controllers.inference_controller",
         "InferenceController",
+    ),
+    "LabelVisibilityListController": (
+        "annolid.gui.controllers.label_visibility_list_controller",
+        "LabelVisibilityListController",
     ),
     "MenuController": ("annolid.gui.controllers.menu", "MenuController"),
     "ModelIdentityController": (
         "annolid.gui.controllers.model_identity_controller",
         "ModelIdentityController",
     ),
+    "PredictionFolderMonitorController": (
+        "annolid.gui.controllers.prediction_folder_monitor_controller",
+        "PredictionFolderMonitorController",
+    ),
     "PredictionProcessorController": (
         "annolid.gui.controllers.prediction_processor_controller",
         "PredictionProcessorController",
+    ),
+    "PredictionPruningController": (
+        "annolid.gui.controllers.prediction_pruning_controller",
+        "PredictionPruningController",
+    ),
+    "PredictionRunController": (
+        "annolid.gui.controllers.prediction_run_controller",
+        "PredictionRunController",
     ),
     "ProjectController": (
         "annolid.gui.controllers.project_controller",
         "ProjectController",
     ),
+    "ProjectLifecycleController": (
+        "annolid.gui.controllers.project_lifecycle_controller",
+        "ProjectLifecycleController",
+    ),
+    "RasterLayerController": (
+        "annolid.gui.controllers.raster_layer_controller",
+        "RasterLayerController",
+    ),
     "SchemaBehaviorLoaderController": (
         "annolid.gui.controllers.schema_behavior_loader_controller",
         "SchemaBehaviorLoaderController",
+    ),
+    "ShapeCreationController": (
+        "annolid.gui.controllers.shape_creation_controller",
+        "ShapeCreationController",
+    ),
+    "SimulationViewerController": (
+        "annolid.gui.controllers.simulation_viewer_controller",
+        "SimulationViewerController",
+    ),
+    "StudioDialogsController": (
+        "annolid.gui.controllers.studio_dialogs_controller",
+        "StudioDialogsController",
     ),
     "TrackingController": ("annolid.gui.controllers.tracking", "TrackingController"),
     "TrackingDataController": (
@@ -62,9 +122,21 @@ _EXPORTS = {
         "annolid.gui.controllers.tracking_segment_controller",
         "TrackingSegmentController",
     ),
+    "TrainingLauncherController": (
+        "annolid.gui.controllers.training_launcher_controller",
+        "TrainingLauncherController",
+    ),
     "TrainingWizardController": (
         "annolid.gui.controllers.training_wizard_controller",
         "TrainingWizardController",
+    ),
+    "VectorOverlayDockController": (
+        "annolid.gui.controllers.vector_overlay_dock_controller",
+        "VectorOverlayDockController",
+    ),
+    "VideoBackgroundWorkersController": (
+        "annolid.gui.controllers.video_background_workers_controller",
+        "VideoBackgroundWorkersController",
     ),
     "VideoController": ("annolid.gui.controllers.video_controller", "VideoController"),
 }

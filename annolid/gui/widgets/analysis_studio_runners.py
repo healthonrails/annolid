@@ -637,18 +637,22 @@ class AnalysisStudioRunnersMixin:
                 self.status_label.setText(f"{task_name} failed: {exc}")
             return
 
+        from annolid.gui.qt_threads import (
+            anchor_thread,
+            configure_worker_thread_stack,
+        )
+
         self._shutting_down = False
         self.busy_bar.setVisible(True)
         self.status_label.setText(f"Running {task_name} in background…")
         worker_cls = self._resolve_studio_symbol("_CallableWorker", _CallableWorker)
-        thread = QtCore.QThread(self)
+        thread = configure_worker_thread_stack(QtCore.QThread())
         worker = worker_cls(task_name, job_fn)
         worker.moveToThread(thread)
+        anchor_thread(thread, worker)
         thread.started.connect(worker.run)
         worker.finished.connect(self._on_worker_finished)
-        worker.finished.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
         thread.finished.connect(self._clear_worker)
         self._active_thread = thread
         self._active_worker = worker
@@ -660,9 +664,13 @@ class AnalysisStudioRunnersMixin:
 
     def shutdown(self, wait_ms: int = 5000) -> None:
         """Disconnect and wait for any active background worker thread before close."""
+        from annolid.gui.qt_threads import retire_thread
+
         self._shutting_down = True
         worker = self._active_worker
         thread = self._active_thread
+        self._active_thread = None
+        self._active_worker = None
         if worker is not None:
             try:
                 worker.finished.disconnect(self._on_worker_finished)
@@ -679,14 +687,9 @@ class AnalysisStudioRunnersMixin:
                     "Failed disconnecting AnalysisStudio thread finished signal: %s",
                     exc,
                 )
-            try:
-                if thread.isRunning():
-                    thread.quit()
-                    thread.wait(max(0, int(wait_ms)))
-            except RuntimeError as exc:
-                logger.debug("Failed waiting for AnalysisStudio worker thread: %s", exc)
-        self._active_thread = None
-        self._active_worker = None
+            retire_thread(
+                thread, worker, wait_ms=max(0, int(wait_ms)), delete_later=True
+            )
 
     # ------------------------------------------------------------------
     # Export & Open Helpers

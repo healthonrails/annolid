@@ -18,7 +18,12 @@ import numpy as np
 from PIL import Image
 from qtpy import QtCore
 
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.qt_threads import (
+    GuiThreadBridge,
+    anchor_thread,
+    attach_worker_to_thread,
+    retire_thread,
+)
 
 if TYPE_CHECKING:
     from annolid.features import Dinov3FeatureExtractor
@@ -203,9 +208,17 @@ class DinoPatchSimilarityService(QtCore.QObject):
         super().__init__(parent)
         self._thread: Optional[QtCore.QThread] = None
         self._worker: Optional[_DinoPatchWorker] = None
+        self._bridge: Optional[GuiThreadBridge] = None
+        self._busy: bool = False
 
     def is_busy(self) -> bool:
-        return self._thread is not None and self._thread.isRunning()
+        if not self._busy:
+            return False
+        try:
+            return self._thread is not None and self._thread.isRunning()
+        except RuntimeError:
+            self._busy = False
+            return False
 
     def request(self, request: DinoPatchRequest) -> bool:
         """Queue a new similarity computation.
@@ -218,35 +231,78 @@ class DinoPatchSimilarityService(QtCore.QObject):
         if self.is_busy():
             return False
 
-        self._thread = configure_worker_thread_stack(QtCore.QThread())
-        self._worker = _DinoPatchWorker(request)
-        self._worker.moveToThread(self._thread)
-        self._thread.started.connect(self._worker.run)
-        self._worker.finished.connect(self._handle_finished)
-        self._worker.error.connect(self._handle_error)
-        self._worker.finished.connect(self._cleanup)
-        self._worker.error.connect(self._cleanup)
-        self._thread.start()
+        worker = _DinoPatchWorker(request)
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
+        self._thread = thread
+        self._worker = worker
+        self._bridge = bridge
+        self._busy = True
+
+        anchor_thread(
+            thread,
+            worker,
+            bridge,
+            on_finished=lambda t=thread: self._clear_thread_refs(t),
+        )
+        thread.started.connect(worker.run)
+        bridge.connect(
+            worker.finished,
+            lambda payload, t=thread: self._handle_finished(payload, t),
+            arity=1,
+        )
+        bridge.connect(
+            worker.error,
+            lambda message, t=thread: self._handle_error(message, t),
+            arity=1,
+        )
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.error.connect(thread.quit, QtCore.Qt.DirectConnection)
+        thread.start()
         self.started.emit()
         return True
 
     @QtCore.Slot(dict)
-    def _handle_finished(self, payload: dict) -> None:
+    def _handle_finished(
+        self, payload: dict, source_thread: Optional[QtCore.QThread] = None
+    ) -> None:
+        if source_thread is None or self._thread is source_thread:
+            self._busy = False
         self.finished.emit(payload)
 
     @QtCore.Slot(str)
-    def _handle_error(self, message: str) -> None:
+    def _handle_error(
+        self, message: str, source_thread: Optional[QtCore.QThread] = None
+    ) -> None:
+        if source_thread is None or self._thread is source_thread:
+            self._busy = False
         self.error.emit(message)
 
-    def _cleanup(self) -> None:
-        if self._worker is not None:
-            self._worker.deleteLater()
-            self._worker = None
-        if self._thread is not None:
-            self._thread.quit()
-            self._thread.wait()
-            self._thread.deleteLater()
+    def _clear_thread_refs(self, target_thread: QtCore.QThread) -> None:
+        if self._thread is target_thread:
+            self._busy = False
             self._thread = None
+            self._worker = None
+            self._bridge = None
+
+    def close(self) -> None:
+        thread = self._thread
+        worker = self._worker
+        bridge = self._bridge
+        self._busy = False
+        self._thread = None
+        self._worker = None
+        self._bridge = None
+        retire_thread(
+            thread,
+            worker,
+            bridge=bridge,
+            wait_ms=2000,
+            delete_later=True,
+            error_context="Failed stopping DINO patch similarity worker thread",
+        )
+
+    def _cleanup(self) -> None:
+        self.close()
 
 
 @dataclass
@@ -339,40 +395,91 @@ class DinoPCAMapService(QtCore.QObject):
         super().__init__(parent)
         self._thread: Optional[QtCore.QThread] = None
         self._worker: Optional[_DinoPCAWorker] = None
+        self._bridge: Optional[GuiThreadBridge] = None
+        self._busy: bool = False
 
     def is_busy(self) -> bool:
-        return self._thread is not None and self._thread.isRunning()
+        if not self._busy:
+            return False
+        try:
+            return self._thread is not None and self._thread.isRunning()
+        except RuntimeError:
+            self._busy = False
+            return False
 
     def request(self, request: DinoPCARequest) -> bool:
         if self.is_busy():
             return False
 
-        self._thread = configure_worker_thread_stack(QtCore.QThread())
-        self._worker = _DinoPCAWorker(request)
-        self._worker.moveToThread(self._thread)
-        self._thread.started.connect(self._worker.run)
-        self._worker.finished.connect(self._handle_finished)
-        self._worker.error.connect(self._handle_error)
-        self._worker.finished.connect(self._cleanup)
-        self._worker.error.connect(self._cleanup)
-        self._thread.start()
+        worker = _DinoPCAWorker(request)
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
+        self._thread = thread
+        self._worker = worker
+        self._bridge = bridge
+        self._busy = True
+
+        anchor_thread(
+            thread,
+            worker,
+            bridge,
+            on_finished=lambda t=thread: self._clear_thread_refs(t),
+        )
+        thread.started.connect(worker.run)
+        bridge.connect(
+            worker.finished,
+            lambda payload, t=thread: self._handle_finished(payload, t),
+            arity=1,
+        )
+        bridge.connect(
+            worker.error,
+            lambda message, t=thread: self._handle_error(message, t),
+            arity=1,
+        )
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.error.connect(thread.quit, QtCore.Qt.DirectConnection)
+        thread.start()
         self.started.emit()
         return True
 
     @QtCore.Slot(dict)
-    def _handle_finished(self, payload: dict) -> None:
+    def _handle_finished(
+        self, payload: dict, source_thread: Optional[QtCore.QThread] = None
+    ) -> None:
+        if source_thread is None or self._thread is source_thread:
+            self._busy = False
         self.finished.emit(payload)
 
     @QtCore.Slot(str)
-    def _handle_error(self, message: str) -> None:
+    def _handle_error(
+        self, message: str, source_thread: Optional[QtCore.QThread] = None
+    ) -> None:
+        if source_thread is None or self._thread is source_thread:
+            self._busy = False
         self.error.emit(message)
 
-    def _cleanup(self) -> None:
-        if self._worker is not None:
-            self._worker.deleteLater()
-            self._worker = None
-        if self._thread is not None:
-            self._thread.quit()
-            self._thread.wait()
-            self._thread.deleteLater()
+    def _clear_thread_refs(self, target_thread: QtCore.QThread) -> None:
+        if self._thread is target_thread:
+            self._busy = False
             self._thread = None
+            self._worker = None
+            self._bridge = None
+
+    def close(self) -> None:
+        thread = self._thread
+        worker = self._worker
+        bridge = self._bridge
+        self._busy = False
+        self._thread = None
+        self._worker = None
+        self._bridge = None
+        retire_thread(
+            thread,
+            worker,
+            bridge=bridge,
+            wait_ms=2000,
+            delete_later=True,
+            error_context="Failed stopping DINO PCA map worker thread",
+        )
+
+    def _cleanup(self) -> None:
+        self.close()

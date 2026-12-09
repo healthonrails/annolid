@@ -1,11 +1,15 @@
 from __future__ import annotations
 
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
 from qtpy import QtCore
 
+from annolid.gui.controllers._binding import resolve_window_controller
+from annolid.gui.controllers.frame_annotation_cache_controller import (
+    FrameAnnotationCacheController,
+)
 from annolid.gui.label_file import LabelFile, LabelFileError
 from annolid.gui.mixins.annotation_brain3d_mixin import AnnotationBrain3DMixin
 from annolid.gui.mixins.annotation_shape_loader import (
@@ -30,8 +34,24 @@ from annolid.postprocessing.quality_control import pred_dict_to_labelme
 from annolid.utils.logger import logger
 
 
+def _frame_annotation_cache_controller_for(
+    host: object,
+) -> FrameAnnotationCacheController:
+    return resolve_window_controller(
+        host,
+        mixin_cls=AnnotationLoadingMixin,
+        prop_name="frame_annotation_cache_controller",
+        cache_attr="_frame_annotation_cache_controller",
+        factory=FrameAnnotationCacheController,
+    )
+
+
 class AnnotationLoadingMixin(AnnotationZoneOverlayMixin, AnnotationBrain3DMixin):
     """Annotation/label loading workflow for frames and images."""
+
+    @property
+    def frame_annotation_cache_controller(self) -> FrameAnnotationCacheController:
+        return _frame_annotation_cache_controller_for(self)
 
     _FRAME_LABEL_CACHE_KEY = "_frame_label_cache"
     _FRAME_LABEL_CACHE_MAX_ENTRIES = 48
@@ -702,15 +722,9 @@ class AnnotationLoadingMixin(AnnotationZoneOverlayMixin, AnnotationBrain3DMixin)
             return None
 
     def _frame_label_index_cache_get(self, cache_key: tuple, signature: tuple):
-        cache = getattr(self, self._FRAME_LABEL_SOURCE_INDEX_CACHE_KEY, None)
-        if not isinstance(cache, dict):
-            return None
-        cached = cache.get(cache_key)
-        if not isinstance(cached, dict):
-            return None
-        if cached.get("signature") != signature:
-            return None
-        return cached.get("value")
+        return _frame_annotation_cache_controller_for(self).frame_label_index_cache_get(
+            cache_key, signature
+        )
 
     def _frame_label_index_cache_set(
         self,
@@ -718,71 +732,19 @@ class AnnotationLoadingMixin(AnnotationZoneOverlayMixin, AnnotationBrain3DMixin)
         signature: tuple,
         value,
     ) -> None:
-        cache = getattr(self, self._FRAME_LABEL_SOURCE_INDEX_CACHE_KEY, None)
-        if not isinstance(cache, dict):
-            cache = {}
-            setattr(self, self._FRAME_LABEL_SOURCE_INDEX_CACHE_KEY, cache)
-        cache[cache_key] = {
-            "signature": signature,
-            "value": value,
-        }
+        _frame_annotation_cache_controller_for(self).frame_label_index_cache_set(
+            cache_key, signature, value
+        )
 
     def _manual_label_frames_for_dir(self, directory: Path) -> dict[int, Path]:
-        try:
-            stat_result = directory.stat()
-            signature = (
-                int(getattr(stat_result, "st_mtime_ns", 0)),
-                int(getattr(stat_result, "st_size", 0)),
-            )
-        except OSError:
-            return {}
-
-        cache_key = ("manual_dir", str(directory))
-        cached = self._frame_label_index_cache_get(cache_key, signature)
-        if isinstance(cached, dict):
-            return dict(cached)
-
-        frame_map: dict[int, Path] = {}
-        for entry in self._manual_pair_json_paths_for_dir(directory):
-            frame_number = AnnotationStore.frame_number_from_path(entry)
-            if frame_number is None:
-                continue
-            frame_map[int(frame_number)] = entry
-
-        self._frame_label_index_cache_set(cache_key, signature, dict(frame_map))
-        return frame_map
+        return _frame_annotation_cache_controller_for(self).manual_label_frames_for_dir(
+            directory
+        )
 
     def _annotation_store_frames_for_candidate(self, candidate: Path) -> list[int]:
-        try:
-            store = AnnotationStore.for_frame_path(candidate)
-            store_path = Path(store.store_path)
-            if not store_path.exists():
-                return []
-            stat_result = store_path.stat()
-            signature = (
-                int(getattr(stat_result, "st_mtime_ns", 0)),
-                int(getattr(stat_result, "st_size", 0)),
-            )
-        except OSError:
-            return []
-
-        cache_key = ("store_frames", str(store_path))
-        cached = self._frame_label_index_cache_get(cache_key, signature)
-        if isinstance(cached, list):
-            return [int(frame) for frame in cached]
-
-        try:
-            frames = sorted(int(frame) for frame in store.iter_frame_numbers_fast())
-        except Exception:
-            logger.debug(
-                "Failed to index annotation store frames for %s.",
-                store_path,
-                exc_info=True,
-            )
-            return []
-
-        self._frame_label_index_cache_set(cache_key, signature, list(frames))
-        return frames
+        return _frame_annotation_cache_controller_for(
+            self
+        ).annotation_store_frames_for_candidate(candidate)
 
     @staticmethod
     def _nearest_frame_at_or_before(
@@ -801,205 +763,47 @@ class AnnotationLoadingMixin(AnnotationZoneOverlayMixin, AnnotationBrain3DMixin)
         frame_path: Optional[Path],
         label_candidates: list[Path],
     ) -> Optional[Path]:
-        unique_candidates: list[Path] = []
-        seen_candidates: set[Path] = set()
-        for candidate in list(label_candidates or []):
-            try:
-                normalized = Path(candidate)
-            except (TypeError, ValueError) as exc:
-                logger.debug(
-                    "Skipping invalid sparse frame label candidate %r: %s",
-                    candidate,
-                    exc,
-                )
-                continue
-            if normalized in seen_candidates:
-                continue
-            seen_candidates.add(normalized)
-            unique_candidates.append(normalized)
-
-        directories: list[Path] = []
-        seen_dirs: set[Path] = set()
-        for candidate in unique_candidates:
-            directory = candidate.parent
-            if directory in seen_dirs:
-                continue
-            seen_dirs.add(directory)
-            directories.append(directory)
-        if frame_path is not None:
-            frame_dir = Path(frame_path).parent
-            if frame_dir not in seen_dirs:
-                directories.append(frame_dir)
-
-        best_manual_frame: Optional[int] = None
-        best_manual_candidate: Optional[Path] = None
-        for directory in directories:
-            frame_map = self._manual_label_frames_for_dir(directory)
-            resolved_frame = self._nearest_frame_at_or_before(
-                frame_number,
-                sorted(frame_map.keys()),
-            )
-            if resolved_frame is None:
-                continue
-            if best_manual_frame is None or int(resolved_frame) > int(
-                best_manual_frame
-            ):
-                best_manual_frame = int(resolved_frame)
-                best_manual_candidate = frame_map.get(int(resolved_frame))
-        if best_manual_candidate is not None:
-            return best_manual_candidate
-
-        best_store_frame: Optional[int] = None
-        best_store_dir: Optional[Path] = None
-        seen_store_dirs: set[Path] = set()
-        for candidate in unique_candidates:
-            directory = candidate.parent
-            if directory in seen_store_dirs:
-                continue
-            seen_store_dirs.add(directory)
-            resolved_frame = self._nearest_frame_at_or_before(
-                frame_number,
-                self._annotation_store_frames_for_candidate(candidate),
-            )
-            if resolved_frame is None:
-                continue
-            if best_store_frame is None or int(resolved_frame) > int(best_store_frame):
-                best_store_frame = int(resolved_frame)
-                best_store_dir = directory
-        if best_store_dir is not None and best_store_frame is not None:
-            return self._generated_store_candidate_path(
-                best_store_dir,
-                int(best_store_frame),
-            )
-        return None
+        return _frame_annotation_cache_controller_for(
+            self
+        ).resolve_sparse_frame_label_candidate(
+            frame_number, frame_path, label_candidates
+        )
 
     def _label_file_cache_get(self, candidate: Path, token: tuple):
-        cache = getattr(self, self._FRAME_LABEL_CACHE_KEY, None)
-        if not isinstance(cache, OrderedDict):
-            return None
-        key = str(candidate)
-        cached = cache.get(key)
-        if not isinstance(cached, dict):
-            return None
-        if cached.get("token") != token:
-            return None
-        cache.move_to_end(key)
-        return cached.get("label_file")
+        return _frame_annotation_cache_controller_for(self).label_file_cache_get(
+            candidate, token
+        )
 
     def _label_file_cache_set(self, candidate: Path, token: tuple, label_file) -> None:
-        cache = getattr(self, self._FRAME_LABEL_CACHE_KEY, None)
-        if not isinstance(cache, OrderedDict):
-            cache = OrderedDict()
-            setattr(self, self._FRAME_LABEL_CACHE_KEY, cache)
-        key = str(candidate)
-        cache[key] = {"token": token, "label_file": label_file}
-        cache.move_to_end(key)
-        while len(cache) > int(self._FRAME_LABEL_CACHE_MAX_ENTRIES):
-            cache.popitem(last=False)
+        _frame_annotation_cache_controller_for(self).label_file_cache_set(
+            candidate, token, label_file
+        )
 
     def _clear_frame_annotation_caches(self) -> None:
-        for cache_key in (
-            self._FRAME_LABEL_CACHE_KEY,
-            self._FRAME_STORE_HAS_FRAME_CACHE_KEY,
-            self._FRAME_STORE_PROBED_RECORD_CACHE_KEY,
-            self._FRAME_LABEL_SOURCE_INDEX_CACHE_KEY,
-            self._TRACKING_SHAPE_CACHE_KEY,
-            self._ZONE_OVERLAY_FILE_CACHE_KEY,
-            self._ZONE_OVERLAY_DIR_CACHE_KEY,
-            self._FRAME_LABEL_PREFETCH_QUEUE_KEY,
-        ):
-            cache = getattr(self, cache_key, None)
-            if hasattr(cache, "clear"):
-                try:
-                    cache.clear()
-                except Exception:
-                    setattr(self, cache_key, None)
-            else:
-                setattr(self, cache_key, None)
-        setattr(self, self._FRAME_LABEL_PREFETCH_ACTIVE_KEY, False)
+        _frame_annotation_cache_controller_for(self).clear_frame_annotation_caches()
 
     def _enqueue_neighbor_label_prefetch(
         self, frame_number: int, frame_path: Optional[Path]
     ) -> None:
-        active_video = str(getattr(self, "video_file", "") or "")
-        if not active_video:
-            return
-        total_frames = int(getattr(self, "num_frames", 0) or 0)
-        if total_frames <= 0:
-            return
-        queue = getattr(self, self._FRAME_LABEL_PREFETCH_QUEUE_KEY, None)
-        if not isinstance(queue, deque):
-            queue = deque()
-            setattr(self, self._FRAME_LABEL_PREFETCH_QUEUE_KEY, queue)
-        window = int(self._FRAME_LABEL_PREFETCH_WINDOW)
-        try:
-            frame_idx = int(frame_number)
-        except Exception:
-            return
-        for offset in range(1, max(window, 1) + 1):
-            neighbor = frame_idx + offset
-            if neighbor < 0 or neighbor >= total_frames:
-                continue
-            if neighbor not in queue:
-                queue.append(neighbor)
-        if not bool(getattr(self, self._FRAME_LABEL_PREFETCH_ACTIVE_KEY, False)):
-            setattr(self, self._FRAME_LABEL_PREFETCH_ACTIVE_KEY, True)
-            QtCore.QTimer.singleShot(
-                0,
-                lambda v=active_video, p=frame_path: self._drain_label_prefetch_queue(
-                    p, video_token=v
-                ),
-            )
+        _frame_annotation_cache_controller_for(self).enqueue_neighbor_label_prefetch(
+            frame_number, frame_path
+        )
 
     def _frame_path_for_index(
         self, frame_index: int, fallback_path: Optional[Path]
     ) -> Optional[Path]:
-        if (
-            frame_index == int(getattr(self, "frame_number", 0) or 0)
-            and fallback_path is not None
-        ):
-            return fallback_path
-        resolver = getattr(self, "_frame_image_path", None)
-        if callable(resolver):
-            try:
-                return Path(resolver(int(frame_index)))
-            except Exception:
-                return fallback_path
-        return fallback_path
+        return _frame_annotation_cache_controller_for(self).frame_path_for_index(
+            frame_index, fallback_path
+        )
 
     def _prefetch_label_for_frame(
         self, frame_index: int, fallback_path: Optional[Path]
     ) -> None:
-        frame_path = self._frame_path_for_index(frame_index, fallback_path)
-        candidates = self._iter_frame_label_candidates(int(frame_index), frame_path)
-        seen: set[Path] = set()
-        for candidate in candidates:
-            if candidate in seen:
-                continue
-            seen.add(candidate)
-            token = self._label_candidate_cache_token(candidate)
-            if token is None:
-                continue
-            if self._label_file_cache_get(candidate, token) is not None:
-                break
-            try:
-                token_kind = str(token[0]) if token else ""
-                if token_kind in {"store_preferred", "store"}:
-                    label_file = self._load_store_backed_label_file(candidate)
-                    if label_file is None:
-                        continue
-                else:
-                    label_file = LabelFile(str(candidate), is_video_frame=True)
-                self._label_file_cache_set(candidate, token, label_file)
-            except Exception as exc:
-                logger.debug(
-                    "Failed prefetching label candidate %s for frame %s: %s",
-                    candidate,
-                    frame_index,
-                    exc,
-                )
-                continue
-            break
+        _frame_annotation_cache_controller_for(self).prefetch_label_for_frame(
+            frame_index,
+            fallback_path,
+            label_file_cls=LabelFile,
+        )
 
     def _drain_label_prefetch_queue(
         self,
@@ -1007,263 +811,55 @@ class AnnotationLoadingMixin(AnnotationZoneOverlayMixin, AnnotationBrain3DMixin)
         *,
         video_token: Optional[str] = None,
     ) -> None:
-        if video_token is not None:
-            current_video = str(getattr(self, "video_file", "") or "")
-            if current_video != video_token:
-                setattr(self, self._FRAME_LABEL_PREFETCH_ACTIVE_KEY, False)
-                return
-        queue = getattr(self, self._FRAME_LABEL_PREFETCH_QUEUE_KEY, None)
-        if not isinstance(queue, deque):
-            setattr(self, self._FRAME_LABEL_PREFETCH_ACTIVE_KEY, False)
-            return
-        should_defer_cold = getattr(self, "_should_defer_cold_store_enrichment", None)
-        if callable(should_defer_cold):
-            try:
-                if should_defer_cold(frame_number=0, filename=None):
-                    queue.clear()
-                    setattr(self, self._FRAME_LABEL_PREFETCH_ACTIVE_KEY, False)
-                    return
-            except Exception as exc:
-                logger.debug(
-                    "Failed checking cold-store deferral in label prefetch queue: %s",
-                    exc,
-                )
-        budget = int(self._FRAME_LABEL_PREFETCH_BUDGET)
-        processed = 0
-        while queue and processed < max(1, budget):
-            frame_index = queue.popleft()
-            self._prefetch_label_for_frame(int(frame_index), fallback_path)
-            processed += 1
-        if queue:
-            QtCore.QTimer.singleShot(
-                0,
-                lambda v=video_token, p=fallback_path: self._drain_label_prefetch_queue(
-                    p, video_token=v
-                ),
-            )
-            return
-        setattr(self, self._FRAME_LABEL_PREFETCH_ACTIVE_KEY, False)
+        _frame_annotation_cache_controller_for(self).drain_label_prefetch_queue(
+            fallback_path, video_token=video_token
+        )
 
     def _annotation_store_frame_count(self) -> int:
         """Return the number of frames currently stored in the annotation store."""
-        if not self.video_results_folder:
-            return 0
-        try:
-            store = AnnotationStore.for_frame_path(
-                self.video_results_folder
-                / f"{self.video_results_folder.name}_000000000.json"
-            )
-            if not store.store_path.exists():
-                return 0
-            return len(list(store.iter_frames()))
-        except Exception:
-            return 0
+        return _frame_annotation_cache_controller_for(
+            self
+        ).annotation_store_frame_count()
 
     def _tracking_rows_for_frame(self, frame_number: int) -> list[dict]:
         """Return tracking CSV rows for a frame without scanning the whole table."""
-        controller = getattr(self, "tracking_data_controller", None)
-        if controller is not None and hasattr(controller, "tracking_rows_for_frame"):
-            try:
-                return controller.tracking_rows_for_frame(frame_number)
-            except Exception:
-                logger.debug(
-                    "Tracking controller frame lookup failed for frame %s.",
-                    frame_number,
-                    exc_info=True,
-                )
-
-        df = getattr(self, "_df", None)
-        if df is None or getattr(df, "empty", True):
-            return []
-
-        frame_index = getattr(self, "_tracking_frame_indices", None)
-        try:
-            frame_key = int(frame_number)
-        except (TypeError, ValueError):
-            return []
-
-        if isinstance(frame_index, dict):
-            indices = frame_index.get(frame_key)
-            if indices:
-                try:
-                    return df.iloc[list(indices)].to_dict(orient="records")
-                except Exception:
-                    logger.debug(
-                        "Cached tracking frame lookup failed for frame %s.",
-                        frame_number,
-                        exc_info=True,
-                    )
-
-        try:
-            return df[df.frame_number == frame_key].to_dict(orient="records")
-        except Exception:
-            logger.debug(
-                "Fallback tracking lookup failed for frame %s.",
-                frame_number,
-                exc_info=True,
-            )
-            return []
+        return _frame_annotation_cache_controller_for(self).tracking_rows_for_frame(
+            frame_number
+        )
 
     def _tracking_shape_cache_token(self):
-        controller = getattr(self, "tracking_data_controller", None)
-        csv_path = getattr(controller, "_tracking_csv_path", None)
-        if csv_path:
-            return str(csv_path)
-        video_file = getattr(self, "video_file", None)
-        if video_file:
-            return f"video:{video_file}"
-        df = getattr(self, "_df", None)
-        if df is not None:
-            return f"df:{id(df)}"
-        return "none"
+        return _frame_annotation_cache_controller_for(self).tracking_shape_cache_token()
 
     def _tracking_shape_cache_get(
         self, frame_number: int, *, decode_segmentation: bool
     ) -> Optional[list[Shape]]:
-        cache = getattr(self, self._TRACKING_SHAPE_CACHE_KEY, None)
-        if not isinstance(cache, OrderedDict):
-            return None
-        key = (
-            self._tracking_shape_cache_token(),
-            int(frame_number),
-            bool(decode_segmentation),
+        return _frame_annotation_cache_controller_for(self).tracking_shape_cache_get(
+            frame_number, decode_segmentation=decode_segmentation
         )
-        cached = cache.get(key)
-        if not isinstance(cached, list):
-            return None
-        cache.move_to_end(key)
-        return [
-            shape.copy() if hasattr(shape, "copy") else shape for shape in list(cached)
-        ]
 
     def _tracking_shape_cache_set(
         self, frame_number: int, *, decode_segmentation: bool, shapes: list[Shape]
     ) -> None:
-        cache = getattr(self, self._TRACKING_SHAPE_CACHE_KEY, None)
-        if not isinstance(cache, OrderedDict):
-            cache = OrderedDict()
-            setattr(self, self._TRACKING_SHAPE_CACHE_KEY, cache)
-        key = (
-            self._tracking_shape_cache_token(),
-            int(frame_number),
-            bool(decode_segmentation),
+        _frame_annotation_cache_controller_for(self).tracking_shape_cache_set(
+            frame_number, decode_segmentation=decode_segmentation, shapes=shapes
         )
-        cache[key] = [
-            shape.copy() if hasattr(shape, "copy") else shape
-            for shape in list(shapes or [])
-        ]
-        cache.move_to_end(key)
-        while len(cache) > int(self._TRACKING_SHAPE_CACHE_MAX_ENTRIES):
-            cache.popitem(last=False)
 
     def _tracking_shapes_for_frame(
         self, frame_number: int, *, decode_segmentation: bool
     ) -> list[Shape]:
-        cached = self._tracking_shape_cache_get(
-            frame_number, decode_segmentation=decode_segmentation
-        )
-        if cached is not None:
-            return cached
-
-        frame_rows = self._tracking_rows_for_frame(frame_number)
-        if not frame_rows:
-            self._tracking_shape_cache_set(
-                frame_number, decode_segmentation=decode_segmentation, shapes=[]
-            )
-            return []
-
-        frame_label_list: list[Shape] = []
-        for raw_row in frame_rows:
-            row = normalize_tracking_row(raw_row)
-            if not decode_segmentation:
-                # Fast playback path: avoid expensive mask decoding but still render
-                # robust per-instance overlays from bbox coordinates.
-                rect_shape = build_fast_tracking_bbox_shape(row)
-                if rect_shape is not None:
-                    frame_label_list.append(rect_shape)
-                continue
-            frame_label_list.extend(
-                pred_dict_to_labelme(
-                    row,
-                    keypoint_area_threshold=int(
-                        getattr(self, "_TRACKING_KEYPOINT_AREA_THRESHOLD", 16)
-                    ),
-                    decode_segmentation=decode_segmentation,
-                )
-            )
-        self._tracking_shape_cache_set(
+        return _frame_annotation_cache_controller_for(self).tracking_shapes_for_frame(
             frame_number,
             decode_segmentation=decode_segmentation,
-            shapes=frame_label_list,
+            pred_dict_to_labelme_fn=pred_dict_to_labelme,
         )
-        return frame_label_list
 
     def _iter_frame_label_candidates(
         self, frame_number: int, frame_path: Optional[Path]
     ) -> list[Path]:
         """Return possible annotation paths for a given frame."""
-        candidates: list[Path] = []
-
-        def _append_candidate(path: Optional[Path]) -> None:
-            if path is None:
-                return
-            if path not in candidates:
-                candidates.append(path)
-
-        if hasattr(self, "_has_large_image_page_navigation") and bool(
-            self._has_large_image_page_navigation()
-        ):
-            resolver = getattr(self, "_large_image_stack_label_path", None)
-            if callable(resolver):
-                stack_label_path = resolver(page_index=frame_number)
-                if stack_label_path:
-                    _append_candidate(Path(stack_label_path))
-
-        if frame_path is not None:
-            frame_path = Path(frame_path)
-            if frame_path.suffix.lower() == ".json":
-                _append_candidate(frame_path)
-            else:
-                _append_candidate(frame_path.with_suffix(".json"))
-
-            stem = frame_path.stem
-            if "_" in stem:
-                alt_name = f"{stem.split('_')[-1]}.json"
-                _append_candidate(frame_path.parent / alt_name)
-
-        frame_tag = f"{int(frame_number):09}"
-        base_dir: Optional[Path] = None
-        if frame_path is not None:
-            base_dir = frame_path.parent
-        if self.video_results_folder:
-            base_dir = self.video_results_folder
-
-        if base_dir is not None:
-            if self.video_results_folder:
-                stem_name = self.video_results_folder.name
-            elif frame_path is not None:
-                stem_name = frame_path.stem.rsplit("_", 1)[0]
-            else:
-                stem_name = base_dir.name
-
-            if stem_name:
-                _append_candidate(base_dir / f"{stem_name}_{frame_tag}.json")
-            _append_candidate(base_dir / f"{frame_tag}.json")
-
-        if self.video_results_folder:
-            pred_dir = self.video_results_folder / self._pred_res_folder_suffix
-            if pred_dir.exists():
-                stem_name = self.video_results_folder.name
-                _append_candidate(pred_dir / f"{stem_name}_{frame_tag}.json")
-                _append_candidate(pred_dir / f"{frame_tag}.json")
-
-        if self.annotation_dir:
-            annot_dir = Path(self.annotation_dir)
-            stem_name = annot_dir.name
-            _append_candidate(annot_dir / f"{stem_name}_{frame_tag}.json")
-            _append_candidate(annot_dir / f"{frame_tag}.json")
-
-        return candidates
+        return _frame_annotation_cache_controller_for(self).iter_frame_label_candidates(
+            frame_number, frame_path
+        )
 
     def loadPredictShapes(self, frame_number, filename):
         if self.caption_widget is not None:

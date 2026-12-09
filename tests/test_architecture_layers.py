@@ -440,15 +440,19 @@ def test_execution_paths_use_layer_imports() -> None:
     ).read_text(encoding="utf-8")
     assert "from annolid.domain import (" in schema_loader
 
-    project_workflow = (
-        repo_root / "annolid" / "gui" / "mixins" / "project_workflow_mixin.py"
+    project_lifecycle = (
+        repo_root
+        / "annolid"
+        / "gui"
+        / "controllers"
+        / "project_lifecycle_controller.py"
     ).read_text(encoding="utf-8")
-    assert "from annolid.domain import (" in project_workflow
+    assert "from annolid.domain import (" in project_lifecycle
 
-    tooling_dialogs = (
-        repo_root / "annolid" / "gui" / "mixins" / "tooling_dialogs_mixin.py"
+    studio_dialogs = (
+        repo_root / "annolid" / "gui" / "controllers" / "studio_dialogs_controller.py"
     ).read_text(encoding="utf-8")
-    assert "from annolid.domain import (" in tooling_dialogs
+    assert "from annolid.domain import (" in studio_dialogs
 
     behavior_interaction = (
         repo_root / "annolid" / "gui" / "mixins" / "behavior_interaction_mixin.py"
@@ -463,21 +467,37 @@ def test_execution_paths_use_layer_imports() -> None:
         persistence_lifecycle, "annolid.infrastructure", "AnnotationStore"
     )
     assert _imports_symbol_from(
-        persistence_lifecycle, "annolid.infrastructure", "atomic_write_json"
-    )
-    assert _imports_symbol_from(
         persistence_lifecycle, "annolid.infrastructure", "atomic_write_text"
     )
+    prediction_pruning = (
+        repo_root
+        / "annolid"
+        / "gui"
+        / "controllers"
+        / "prediction_pruning_controller.py"
+    ).read_text(encoding="utf-8")
     assert _imports_symbol_from(
-        persistence_lifecycle,
+        prediction_pruning, "annolid.infrastructure", "AnnotationStore"
+    )
+    assert _imports_symbol_from(
+        prediction_pruning, "annolid.infrastructure", "atomic_write_json"
+    )
+    assert _imports_symbol_from(
+        prediction_pruning,
         "annolid.infrastructure.filesystem",
         "get_frame_number_from_json",
     )
 
-    prediction_progress = (
-        repo_root / "annolid" / "gui" / "mixins" / "prediction_progress_mixin.py"
+    prediction_folder_monitor = (
+        repo_root
+        / "annolid"
+        / "gui"
+        / "controllers"
+        / "prediction_folder_monitor_controller.py"
     ).read_text(encoding="utf-8")
-    assert "from annolid.infrastructure import AnnotationStore" in prediction_progress
+    assert _imports_symbol_from(
+        prediction_folder_monitor, "annolid.infrastructure", "AnnotationStore"
+    )
 
     annotation_loading = (
         repo_root / "annolid" / "gui" / "mixins" / "annotation_loading_mixin.py"
@@ -488,8 +508,11 @@ def test_execution_paths_use_layer_imports() -> None:
         repo_root / "annolid" / "gui" / "mixins" / "prediction_execution_mixin.py"
     ).read_text(encoding="utf-8")
     assert "from annolid.infrastructure import AnnotationStore" in prediction_execution
+    prediction_run = (
+        repo_root / "annolid" / "gui" / "controllers" / "prediction_run_controller.py"
+    ).read_text(encoding="utf-8")
     assert _imports_symbol_from(
-        prediction_execution,
+        prediction_run,
         "annolid.infrastructure.filesystem",
         "should_start_predictions_from_frame0",
     )

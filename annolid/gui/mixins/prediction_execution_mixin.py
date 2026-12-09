@@ -13,6 +13,9 @@ from annolid.gui.controllers._binding import resolve_window_controller
 from annolid.gui.controllers.prediction_processor_controller import (
     PredictionProcessorController,
 )
+from annolid.gui.controllers.prediction_run_controller import (
+    PredictionRunController,
+)
 from annolid.gui.models_registry import (
     PATCH_SIMILARITY_DEFAULT_MODEL,
     infer_model_family,
@@ -21,7 +24,6 @@ from annolid.gui.prediction_adapters import (
     OcriaPredictionAdapter,
     PredictionContext,
     PredictionPlan,
-    resolve_prediction_adapter,
 )
 from annolid.gui.qt_threads import (
     DEFAULT_WORKER_THREAD_STACK_SIZE,
@@ -30,7 +32,6 @@ from annolid.gui.qt_threads import (
 from annolid.gui.workers import FlexibleWorker
 from annolid.infrastructure import AnnotationStore
 from annolid.infrastructure.persistence import atomic_write_json
-from annolid.infrastructure.filesystem import should_start_predictions_from_frame0
 from annolid.utils.image_adjustments import normalize_brightness_contrast_value
 from annolid.utils.logger import logger
 from annolid.utils.qt2cv import convert_cv_image_to_qt_image
@@ -49,12 +50,26 @@ def _prediction_processor_controller_for(host: object) -> PredictionProcessorCon
     )
 
 
+def _prediction_run_controller_for(host: object) -> PredictionRunController:
+    return resolve_window_controller(
+        host,
+        mixin_cls=PredictionExecutionMixin,
+        prop_name="prediction_run_controller",
+        cache_attr="_prediction_run_controller",
+        factory=PredictionRunController,
+    )
+
+
 class PredictionExecutionMixin:
     """Prediction worker setup and completion handling."""
 
     @property
     def prediction_processor_controller(self) -> PredictionProcessorController:
         return _prediction_processor_controller_for(self)
+
+    @property
+    def prediction_run_controller(self) -> PredictionRunController:
+        return _prediction_run_controller_for(self)
 
     @staticmethod
     def _resolve_cutie_start_frame_from_seed_state(
@@ -728,15 +743,15 @@ class PredictionExecutionMixin:
         self.pred_worker.finished_signal.connect(
             self.seg_pred_thread.quit, QtCore.Qt.QueuedConnection
         )
-        self.pred_worker.finished_signal.connect(
-            self.pred_worker.deleteLater, QtCore.Qt.QueuedConnection
-        )
         self.seg_pred_thread.finished.connect(
             lambda pair=anchor_pair: _ANCHORED_PREDICTION_WORKERS.discard(pair),
             QtCore.Qt.QueuedConnection,
         )
         self.seg_pred_thread.finished.connect(
             self._cleanup_prediction_worker, QtCore.Qt.QueuedConnection
+        )
+        self.seg_pred_thread.finished.connect(
+            self.pred_worker.deleteLater, QtCore.Qt.QueuedConnection
         )
         self.seg_pred_thread.finished.connect(
             self.seg_pred_thread.deleteLater, QtCore.Qt.QueuedConnection
@@ -905,151 +920,17 @@ class PredictionExecutionMixin:
     def _resolve_legacy_video_start_frame(
         self, model_name, model_weight
     ) -> tuple[int, int | None, bool]:
-        inference_start_frame = max(0, int(self.frame_number or 0) + 1)
-        forced_start_frame = getattr(self, "_prediction_forced_start_frame", None)
-        forced_end_frame = getattr(self, "_prediction_forced_end_frame", None)
-        has_forced_start = forced_start_frame is not None
-        has_forced_end = forced_end_frame is not None
-        if has_forced_start:
-            try:
-                inference_start_frame = max(0, int(forced_start_frame))
-            except Exception:
-                has_forced_start = False
-        if has_forced_end:
-            try:
-                forced_end_frame = max(0, int(forced_end_frame))
-            except Exception:
-                forced_end_frame = None
-                has_forced_end = False
-
-        is_point_tracking_model = bool(
-            self._is_cotracker_model(model_name, model_weight)
-            or self._is_cowtracker_model(model_name, model_weight)
-            or self._is_tapnext_model(model_name, model_weight)
-            or self._is_dino_kpseg_tracker_model(model_name, model_weight)
-            or self._is_dino_keypoint_model(model_name, model_weight)
+        return _prediction_run_controller_for(self).resolve_legacy_video_start_frame(
+            model_name, model_weight
         )
-        if self.video_results_folder and not has_forced_start:
-            try:
-                results_folder = Path(self.video_results_folder)
-                max_valid_frame = (
-                    int(self.num_frames) - 1 if int(self.num_frames or 0) > 0 else None
-                )
-                # Refresh existing predicted marks before a restarted run so users
-                # can see completed sections immediately.
-                self._scan_prediction_folder(str(results_folder))
-                manual_seed_max = -1
-                manual_seed_first = -1
-                try:
-                    discover = getattr(self, "_discover_manual_seed_frames", None)
-                    seed_frames = (
-                        set(discover(results_folder)) if callable(discover) else set()
-                    )
-                    if seed_frames:
-                        seed_frames_sorted = sorted(int(frame) for frame in seed_frames)
-                        manual_seed_first = int(seed_frames_sorted[0])
-                        manual_seed_max = int(seed_frames_sorted[-1])
-                except Exception:
-                    manual_seed_max = -1
-                    manual_seed_first = -1
-
-                persist_json = bool(
-                    getattr(
-                        getattr(self, "tracker_runtime_config", None),
-                        "persist_labelme_json",
-                        False,
-                    )
-                )
-                max_existing = self._max_predicted_frame_index(
-                    results_folder,
-                    include_store=not persist_json,
-                    max_valid_frame=max_valid_frame,
-                )
-                if self._is_cutie_tracking_model(model_name):
-                    # CUTIE should not scan/predict before the first manual seed.
-                    # Restart from existing predictions when available, otherwise
-                    # continue after the latest manual seed (multi-seed safe).
-                    inference_start_frame = (
-                        self._resolve_cutie_start_frame_from_seed_state(
-                            int(inference_start_frame),
-                            int(max_existing),
-                            int(manual_seed_max),
-                        )
-                    )
-                elif self.sam3_manager.is_sam3_model(model_name, model_weight):
-                    inference_start_frame = (
-                        self._resolve_sam3_start_frame_from_seed_state(
-                            int(inference_start_frame),
-                            int(manual_seed_first),
-                        )
-                    )
-                elif self._is_body_part_seg_model(model_name, model_weight):
-                    # Second-pass intra-instance body-part segmentation runs across
-                    # already-tracked frames starting from frame 0 unless forced.
-                    inference_start_frame = 0
-                elif manual_seed_max >= 0:
-                    inference_start_frame = max(
-                        int(inference_start_frame), int(manual_seed_max) + 1
-                    )
-                elif (
-                    not is_point_tracking_model
-                    and should_start_predictions_from_frame0(results_folder)
-                ):
-                    inference_start_frame = 0
-                elif max_existing >= int(inference_start_frame):
-                    inference_start_frame = int(max_existing) + 1
-            except Exception as exc:
-                logger.debug(
-                    "Failed resolving prediction start frame from existing outputs: %s",
-                    exc,
-                    exc_info=True,
-                )
-        elif has_forced_start:
-            logger.info(
-                "Prediction restart forced from seed frame: %s",
-                int(inference_start_frame),
-            )
-        return int(inference_start_frame), forced_end_frame, has_forced_end
 
     def _ensure_cutie_restart_seed_available(
         self, model_name, inference_start_frame: int
     ) -> bool:
         """Ensure CUTIE has a real seed at ``inference_start_frame - 1`` before restart."""
-        if not (
-            self._is_cutie_tracking_model(model_name) and int(inference_start_frame) > 1
-        ):
-            return True
-        restart_seed_frame = int(inference_start_frame) - 1
-        if not self._has_cutie_seed_frame(restart_seed_frame):
-            # Try to auto-materialize the seed from stored predictions.
-            _ = self._materialize_prediction_seed(restart_seed_frame)
-        if not self._has_cutie_seed_frame(restart_seed_frame):
-            answer = QtWidgets.QMessageBox.question(
-                self,
-                self.tr("Missing Restart Seed"),
-                self.tr(
-                    "To restart from frame {start}, CUTIE needs a seed at frame {seed}, "
-                    "but only older seeds are available.\n\n"
-                    "Do you want to jump to frame {seed} now, review/edit, save, and continue?"
-                ).format(
-                    start=int(inference_start_frame),
-                    seed=int(restart_seed_frame),
-                ),
-                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                QtWidgets.QMessageBox.Yes,
-            )
-            if answer == QtWidgets.QMessageBox.Yes:
-                try:
-                    self._show_frame_on_canvas(int(restart_seed_frame))
-                except Exception as exc:
-                    logger.debug(
-                        "Failed jumping to restart seed frame %s: %s",
-                        restart_seed_frame,
-                        exc,
-                        exc_info=True,
-                    )
-                return False
-        return True
+        return _prediction_run_controller_for(self).ensure_cutie_restart_seed_available(
+            model_name, inference_start_frame
+        )
 
     def _resolve_legacy_video_end_frame(
         self,
@@ -1060,44 +941,14 @@ class PredictionExecutionMixin:
         forced_end_frame: int | None,
         has_forced_end: bool,
     ) -> int:
-        if self.step_size < 0:
-            end_frame = self.num_frames + self.step_size
-        else:
-            end_frame = (int(inference_start_frame) - 1) + to_frame * self.step_size
-        if self._is_cutie_tracking_model(model_name):
-            # CUTIE processes seed-defined segments sequentially inside a
-            # single run. Run to video end by default so the tracking CSV is
-            # produced only after full-video completion; explicit repair
-            # actions may provide a tighter forced end.
-            end_frame = self._resolve_cutie_end_frame_for_run(
-                int(end_frame),
-                int(self.num_frames),
-                int(forced_end_frame) if has_forced_end else None,
-            )
-        if self._is_cotracker_model(model_name, model_weight) or self._is_tapnext_model(
-            model_name, model_weight
-        ):
-            # Online point trackers can stream efficiently to the end.
-            end_frame = self.num_frames - 1
-        if end_frame >= self.num_frames:
-            end_frame = self.num_frames - 1
-        self._prediction_run_start_frame = int(inference_start_frame)
-        if (
-            self._is_cotracker_model(model_name, model_weight)
-            or self._is_cowtracker_model(model_name, model_weight)
-            or self._is_tapnext_model(model_name, model_weight)
-        ):
-            # For point trackers, continue launching chunks until prediction reaches
-            # the true last frame.
-            self._prediction_auto_continue_to_end = True
-            self._prediction_target_end_frame = int(self.num_frames) - 1
-        elif self._is_cutie_tracking_model(model_name):
-            # CUTIE runs to the target end in a single worker run.
-            self._prediction_auto_continue_to_end = False
-            self._prediction_target_end_frame = int(end_frame)
-        else:
-            self._prediction_target_end_frame = int(end_frame)
-        return int(end_frame)
+        return _prediction_run_controller_for(self).resolve_legacy_video_end_frame(
+            model_name,
+            model_weight,
+            inference_start_frame,
+            to_frame,
+            forced_end_frame,
+            has_forced_end,
+        )
 
     def _build_legacy_video_prediction_worker(
         self,
@@ -1108,230 +959,9 @@ class PredictionExecutionMixin:
         visual_prompts: dict,
         has_occlusion: bool,
     ) -> tuple[FlexibleWorker, int]:
-        inference_step = 1
-        inference_end_frame = None
-        inference_skip_existing = True
-        if self._is_dino_kpseg_tracker_model(
-            model_name, model_weight
-        ) or self._is_dino_keypoint_model(model_name, model_weight):
-            end_frame = self.num_frames - 1
-            self.pred_worker = FlexibleWorker(
-                task_function=self.video_processor.process_video,
-                start_frame=int(inference_start_frame),
-                end_frame=end_frame,
-                step=1,
-                pred_worker=None,
-            )
-            self.video_processor.set_pred_worker(self.pred_worker)
-            self.pred_worker._kwargs["pred_worker"] = self.pred_worker
-            return self.pred_worker, int(inference_start_frame)
-        if self._is_body_part_seg_model(model_name, model_weight):
-            end_frame = self.num_frames - 1
-            self._prediction_target_end_frame = int(end_frame)
-            self.pred_worker = FlexibleWorker(
-                task_function=self.video_processor.process_video_frames,
-                start_frame=int(inference_start_frame),
-                end_frame=end_frame,
-                step=max(1, int(self.step_size)),
-                pred_worker=None,
-            )
-            self.video_processor.set_pred_worker(self.pred_worker)
-            self.pred_worker._kwargs["pred_worker"] = self.pred_worker
-            return self.pred_worker, int(inference_start_frame)
-        if self._is_efficienttam_model(model_name, model_weight) or (
-            not self._is_cutie_tracking_model(model_name)
-            and self.sam2_manager.is_sam2_model(model_name, model_weight)
-        ):
-            frame_idx = max(int(inference_start_frame), 0)
-            self.pred_worker = FlexibleWorker(
-                task_function=self.video_processor,
-                frame_idx=frame_idx,
-            )
-            return self.pred_worker, int(frame_idx)
-        if not self._is_cutie_tracking_model(
-            model_name
-        ) and self.sam3_manager.is_sam3_model(model_name, model_weight):
-            self.pred_worker = FlexibleWorker(
-                task_function=self.video_processor,
-            )
-            return self.pred_worker, int(self.frame_number or 0)
-        if self._is_dino_kpseg_model(model_name, model_weight):
-            # Second-pass keypoint enrichment should update existing polygon-only
-            # annotations instead of skipping already-labeled frames.
-            try:
-                if self.video_results_folder:
-                    max_valid_frame = (
-                        int(self.num_frames) - 1
-                        if int(self.num_frames or 0) > 0
-                        else None
-                    )
-                    existing_max = self._max_predicted_frame_index(
-                        Path(self.video_results_folder),
-                        max_valid_frame=max_valid_frame,
-                    )
-                    if int(existing_max) >= 0:
-                        inference_start_frame = 0
-                        inference_skip_existing = False
-            except Exception as exc:
-                logger.debug(
-                    "Failed checking existing outputs for DinoKPSEG second-pass enrichment: %s",
-                    exc,
-                    exc_info=True,
-                )
-            self.pred_worker = FlexibleWorker(
-                task_function=self.video_processor.run_inference,
-                source=self.video_file,
-                start_frame=int(inference_start_frame),
-                end_frame=inference_end_frame,
-                step=int(inference_step),
-                skip_existing=bool(inference_skip_existing),
-                save_pose_bbox=self._save_pose_bbox,
-            )
-            return self.pred_worker, int(inference_start_frame)
-        if self._is_yolo_model(model_name, model_weight):
-            self.pred_worker = FlexibleWorker(
-                task_function=self.video_processor.run_inference,
-                source=self.video_file,
-                visual_prompts=visual_prompts if visual_prompts else None,
-                start_frame=int(inference_start_frame),
-                end_frame=inference_end_frame,
-                step=int(inference_step),
-                skip_existing=True,
-                output_directory=(
-                    Path(self.video_results_folder)
-                    if self.video_results_folder
-                    else None
-                ),
-                save_pose_bbox=self._save_pose_bbox,
-            )
-            return self.pred_worker, int(inference_start_frame)
-        is_online_point_tracker = bool(
-            self._is_cotracker_model(model_name, model_weight)
-            or self._is_cowtracker_model(model_name, model_weight)
-            or self._is_tapnext_model(model_name, model_weight)
-        )
-        self.pred_worker = FlexibleWorker(
-            task_function=self.video_processor.process_video_frames,
-            start_frame=int(inference_start_frame),
-            end_frame=end_frame,
-            step=self.step_size,
-            is_cutie=not is_online_point_tracker,
-            mem_every=self.step_size,
-            point_tracking=is_online_point_tracker,
-            has_occlusion=has_occlusion,
-        )
-        self.video_processor.set_pred_worker(self.pred_worker)
-        return self.pred_worker, int(inference_start_frame)
-
-    def predict_from_next_frame(self, to_frame=60):
-        model_config, model_identifier, model_weight = self._resolve_model_identity()
-        model_name = model_identifier or model_weight
-        text_prompt = self._current_text_prompt()
-        self._active_prediction_model_name = str(model_name or "")
-        self._active_prediction_adapter_run = None
-        self._skip_tracking_csv_overwrite_for_keypoint_round = bool(
-            self._is_dino_keypoint_model(model_name, model_weight)
-            or self._is_dino_kpseg_model(model_name, model_weight)
-        )
-        if self.pred_worker and self.stop_prediction_flag:
-            self.stop_prediction()
-            return
-
-        ctx = self._build_prediction_context(
-            model_config=model_config,
-            model_identifier=model_name,
-            model_weight=model_weight,
-            text_prompt=text_prompt,
-            to_frame=int(to_frame),
-        )
-        adapter = resolve_prediction_adapter(ctx)
-        if adapter is not None:
-            self._run_adapter_prediction(adapter, ctx, int(to_frame))
-            return
-
-        if len(self.canvas.shapes) <= 0 and self._requires_legacy_seed_shapes(
-            model_config, model_name, model_weight, text_prompt
-        ):
-            QtWidgets.QMessageBox.about(
-                self, "No Shapes or Labeled Frames", "Please label this frame"
-            )
-            return
-
-        if not self.video_file:
-            return
-
-        self._auto_save_dirty_canvas_before_prediction()
-        self._prediction_stop_requested = False
-        self._prediction_auto_continue_to_end = False
-        self._prediction_target_end_frame = None
-        self._prediction_chunk_to_frame = int(to_frame)
-        self._prediction_run_start_frame = None
-
-        ok, visual_prompts = self._prepare_legacy_video_processor(
-            model_name, model_weight, text_prompt
-        )
-        if not ok:
-            return
-
-        if getattr(self, "seg_pred_thread", None) is not None:
-            try:
-                if self.seg_pred_thread.isRunning():
-                    logger.warning(
-                        "Prediction thread already running; stop it before starting a new run."
-                    )
-                    self.stop_prediction()
-                    return
-            except RuntimeError:
-                self.seg_pred_thread = None
-
-        has_occlusion = self.stepSizeWidget.occclusion_checkbox.isChecked()
-        inference_start_frame, forced_end_frame, has_forced_end = (
-            self._resolve_legacy_video_start_frame(model_name, model_weight)
-        )
-        if self.num_frames and int(inference_start_frame) >= int(self.num_frames):
-            try:
-                self.frame_number = int(self.num_frames) - 1
-            except (AttributeError, TypeError, ValueError) as exc:
-                logger.debug(
-                    "Failed clamping frame_number to last frame: %s",
-                    exc,
-                    exc_info=True,
-                )
-            QtWidgets.QMessageBox.information(
-                self,
-                self.tr("Prediction Complete"),
-                self.tr(
-                    "All frames already have predictions. Delete or prune later "
-                    "predictions if you want to rerun from an earlier frame."
-                ),
-            )
-            return
-
-        if not self._ensure_cutie_restart_seed_available(
-            model_name, inference_start_frame
-        ):
-            return
-
-        if not self._confirm_or_jump_on_ambiguous_keypoint_seeds(
-            model_name, model_weight
-        ):
-            if isinstance(getattr(self, "seg_pred_thread", None), QtCore.QThread):
-                try:
-                    self.seg_pred_thread.deleteLater()
-                except RuntimeError:
-                    pass
-                self.seg_pred_thread = None
-            return
-
-        end_frame = self._resolve_legacy_video_end_frame(
-            model_name,
-            model_weight,
-            inference_start_frame,
-            int(to_frame),
-            forced_end_frame,
-            has_forced_end,
-        )
-        pred_worker, watch_start_frame = self._build_legacy_video_prediction_worker(
+        return _prediction_run_controller_for(
+            self
+        ).build_legacy_video_prediction_worker(
             model_name,
             model_weight,
             inference_start_frame,
@@ -1339,371 +969,29 @@ class PredictionExecutionMixin:
             visual_prompts,
             has_occlusion,
         )
-        self._launch_prediction_worker(
-            pred_worker,
-            watch_start_frame=int(watch_start_frame),
-            is_video=True,
-            use_annotation_store_session=True,
-            connect_tracking_signals=True,
-        )
+
+    def predict_from_next_frame(self, to_frame=60):
+        _prediction_run_controller_for(self).predict_from_next_frame(to_frame=to_frame)
 
     def lost_tracking_instance(self, message):
-        if message is None:
-            return
-        message, stalled_frame = (
-            PredictionExecutionMixin._parse_tracking_message_with_frame(
-                message,
-                fallback_frame=int(self.frame_number or 0),
-            )
+        _prediction_run_controller_for(self).lost_tracking_instance(
+            message,
+            parse_message_fn=PredictionExecutionMixin._parse_tracking_message_with_frame,
+            is_cutie_missing_fn=PredictionExecutionMixin._is_cutie_missing_instance_message,
         )
-        if PredictionExecutionMixin._is_cutie_missing_instance_message(message):
-            try:
-                mark_missing = getattr(self, "_mark_missing_instance_frame", None)
-                if callable(mark_missing):
-                    mark_missing(int(stalled_frame))
-            except Exception:
-                logger.debug(
-                    "Failed to add missing-instance slider mark at frame %s.",
-                    stalled_frame,
-                    exc_info=True,
-                )
-            if self._is_cutie_tracking_model():
-                if bool(getattr(self, "automatic_pause_enabled", False)):
-                    try:
-                        self._pending_prediction_restart_frame = None
-                        self._pending_prediction_pause_frame = int(stalled_frame)
-                    except (AttributeError, TypeError, ValueError) as exc:
-                        logger.debug(
-                            "Failed recording pending prediction pause frame %s: %s",
-                            stalled_frame,
-                            exc,
-                            exc_info=True,
-                        )
-                    QtWidgets.QMessageBox.information(
-                        self,
-                        "Prediction paused",
-                        (
-                            f"{message}\n\n"
-                            f"Prediction paused at frame {stalled_frame} so you can "
-                            "correct the missing instance(s) before continuing."
-                        ),
-                    )
-                else:
-                    logger.info(
-                        "CUTIE missing-instance stop reported at frame %s while automatic pause is disabled; leaving occlusion handling unchanged.",
-                        stalled_frame,
-                    )
-            else:
-                QtWidgets.QMessageBox.information(self, "Stop early", message)
-        self.stepSizeWidget.predict_button.setText("Pred")
-        self.stepSizeWidget.predict_button.setStyleSheet(
-            "background-color: green; color: white;"
-        )
-        self.stepSizeWidget.predict_button.setEnabled(True)
-        self.stop_prediction_flag = False
 
     def _handle_prediction_preview(self, payload) -> None:
         """Handle non-terminal prediction updates from the worker thread."""
-        if not isinstance(payload, dict):
-            return
-        if str(payload.get("event") or "").strip().lower() != "missing_instance":
-            return
-        frame = payload.get("frame", self.frame_number)
-        try:
-            frame_idx = int(frame)
-        except Exception:
-            return
-        mark_missing = getattr(self, "_mark_missing_instance_frame", None)
-        if callable(mark_missing):
-            try:
-                mark_missing(frame_idx)
-            except Exception:
-                logger.debug(
-                    "Failed to add missing-instance slider mark from preview payload.",
-                    exc_info=True,
-                )
+        _prediction_run_controller_for(self).handle_prediction_preview(payload)
 
     def predict_is_ready(self, message):
-        pending_restart_frame = getattr(self, "_pending_prediction_restart_frame", None)
-        pending_pause_frame = getattr(self, "_pending_prediction_pause_frame", None)
-        active_adapter_run = getattr(self, "_active_prediction_adapter_run", None)
-        self._active_prediction_adapter_run = None
-        queue_point_tracker_restart = False
-        self.stepSizeWidget.predict_button.setText("Pred")
-        self.stepSizeWidget.predict_button.setStyleSheet(
-            "background-color: green; color: white;"
+        _prediction_run_controller_for(self).predict_is_ready(
+            message,
+            is_cutie_missing_fn=PredictionExecutionMixin._is_cutie_missing_instance_message,
         )
-        self.stepSizeWidget.predict_button.setEnabled(True)
-        self.stop_prediction_flag = False
-        try:
-            if isinstance(message, Exception):
-                logger.exception("Prediction worker failed", exc_info=message)
-                if active_adapter_run is not None:
-                    _, _, active_plan = active_adapter_run
-                    if active_plan.is_video:
-                        self._finalize_prediction_progress(active_plan.failure_message)
-                else:
-                    self._finalize_prediction_progress("Prediction failed.")
-                QtWidgets.QMessageBox.warning(
-                    self,
-                    "Prediction failed",
-                    f"Prediction failed with error:\n{message}",
-                )
-                self._prediction_stop_requested = False
-                self._skip_tracking_csv_overwrite_for_keypoint_round = False
-                return
-
-            message_text = ""
-            stop_from_message = False
-            if isinstance(message, tuple):
-                if message:
-                    message_text = str(message[0])
-                if len(message) > 1 and isinstance(message[1], bool):
-                    stop_from_message = message[1]
-            elif message is not None:
-                message_text = str(message)
-
-            if message_text.startswith(
-                "Stopped"
-            ) or PredictionExecutionMixin._is_cutie_missing_instance_message(
-                message_text
-            ):
-                stop_from_message = True
-
-            if active_adapter_run is not None:
-                active_adapter, active_ctx, active_plan = active_adapter_run
-                was_stopped = bool(
-                    getattr(self, "_prediction_stop_requested", False)
-                    or stop_from_message
-                )
-                try:
-                    if active_plan.is_video:
-                        if active_plan.clear_caches_on_finish:
-                            clear_caches = getattr(
-                                self, "_clear_frame_annotation_caches", None
-                            )
-                            if callable(clear_caches):
-                                try:
-                                    clear_caches()
-                                except Exception:
-                                    logger.debug(
-                                        "Failed to clear frame annotation caches after prediction.",
-                                        exc_info=True,
-                                    )
-                        self.reset_predict_button()
-                        self._finalize_prediction_progress(active_plan.finalize_message)
-                        if active_plan.reload_canvas_on_finish:
-                            reload_frame = getattr(self, "frame_number", None)
-                            if reload_frame is None:
-                                reload_frame = (
-                                    getattr(self, "_prediction_run_start_frame", 0) or 0
-                                )
-                            try:
-                                self._show_frame_on_canvas(max(0, int(reload_frame)))
-                            except Exception:
-                                logger.debug(
-                                    "Failed to reload current frame onto canvas after prediction.",
-                                    exc_info=True,
-                                )
-                        try:
-                            active_adapter.on_completed(
-                                active_ctx,
-                                active_plan,
-                                message,
-                                stopped=was_stopped,
-                            )
-                        except Exception as callback_exc:
-                            logger.exception(
-                                "Prediction adapter on_completed hook failed."
-                            )
-                            QtWidgets.QMessageBox.warning(
-                                self,
-                                "Prediction post-processing failed",
-                                f"Prediction completed, but post-processing failed:\n{callback_exc}",
-                            )
-                    else:
-                        try:
-                            active_adapter.on_completed(
-                                active_ctx,
-                                active_plan,
-                                message,
-                                stopped=was_stopped,
-                            )
-                        except Exception as callback_exc:
-                            logger.exception(
-                                "Prediction adapter on_completed hook failed."
-                            )
-                            QtWidgets.QMessageBox.warning(
-                                self,
-                                "Prediction post-processing failed",
-                                f"Prediction completed, but applying results failed:\n{callback_exc}",
-                            )
-                        self.reset_predict_button()
-                finally:
-                    self._prediction_stop_requested = False
-                    self._skip_tracking_csv_overwrite_for_keypoint_round = False
-                return
-
-            if message_text and "last frame" in message_text:
-                stop_from_message = True
-                QtWidgets.QMessageBox.information(self, "Stop early", message_text)
-            if self._prediction_stop_requested or stop_from_message:
-                logger.info(
-                    "Prediction stopped early; skipping tracking CSV conversion."
-                )
-            else:
-                if self.video_loader is not None:
-                    max_predicted = -1
-                    try:
-                        if self.video_results_folder:
-                            max_valid_frame = (
-                                int(self.num_frames) - 1
-                                if int(self.num_frames or 0) > 0
-                                else None
-                            )
-                            max_predicted = self._max_predicted_frame_index(
-                                Path(self.video_results_folder),
-                                max_valid_frame=max_valid_frame,
-                            )
-                    except Exception:
-                        max_predicted = -1
-                    expected_end_frame = int(
-                        getattr(self, "_prediction_target_end_frame", -1)
-                    )
-                    if expected_end_frame < 0:
-                        expected_end_frame = int(self.num_frames or 0) - 1
-                    logger.info(
-                        "Predicted frames available: max_frame=%s of end_frame=%s",
-                        int(max_predicted),
-                        int(expected_end_frame),
-                    )
-                    auto_continue_to_end = bool(
-                        getattr(self, "_prediction_auto_continue_to_end", False)
-                    )
-                    run_start_frame = int(
-                        getattr(self, "_prediction_run_start_frame", -1)
-                    )
-                    if (
-                        expected_end_frame >= 0
-                        and int(max_predicted) >= int(expected_end_frame)
-                        and int(max_predicted) >= 0
-                    ):
-                        skip_csv = bool(
-                            getattr(
-                                self,
-                                "_skip_tracking_csv_overwrite_for_keypoint_round",
-                                False,
-                            )
-                        )
-                        if skip_csv:
-                            logger.info(
-                                "Keypoint round completed; refreshing tracking CSV only (skip tracked CSV write)."
-                            )
-                            self.convert_json_to_tracked_csv(
-                                include_tracked_output=False,
-                                force_rewrite_tracking_csv=True,
-                            )
-                        else:
-                            self.convert_json_to_tracked_csv()
-                    else:
-                        if (
-                            auto_continue_to_end
-                            and expected_end_frame >= 0
-                            and int(max_predicted) >= 0
-                            and int(max_predicted) < int(expected_end_frame)
-                        ):
-                            # Keep advancing point-tracker inference in chunks
-                            # until the true end frame is reached.
-                            if (
-                                run_start_frame >= 0
-                                and int(max_predicted) < run_start_frame
-                            ):
-                                logger.warning(
-                                    "Prediction made no forward progress (max=%d, start=%d); stopping auto-continue.",
-                                    int(max_predicted),
-                                    int(run_start_frame),
-                                )
-                            else:
-                                try:
-                                    self.frame_number = int(max_predicted)
-                                except (AttributeError, TypeError, ValueError) as exc:
-                                    logger.debug(
-                                        "Failed advancing frame_number to %s for point-tracker continuation: %s",
-                                        max_predicted,
-                                        exc,
-                                        exc_info=True,
-                                    )
-                                queue_point_tracker_restart = True
-                        logger.info("Prediction has not reached target end frame yet.")
-        except RuntimeError as e:
-            print(f"RuntimeError occurred: {e}")
-        self.reset_predict_button()
-        self._finalize_prediction_progress("Manual prediction worker finished.")
-        if queue_point_tracker_restart and not self._prediction_stop_requested:
-            chunk_to_frame = int(getattr(self, "_prediction_chunk_to_frame", 60))
-            QtCore.QTimer.singleShot(
-                0, lambda: self.predict_from_next_frame(to_frame=chunk_to_frame)
-            )
-            self._prediction_stop_requested = False
-            return
-        if pending_pause_frame is not None:
-            try:
-                self._pending_prediction_pause_frame = None
-            except AttributeError as exc:
-                logger.debug(
-                    "Failed clearing pending prediction pause frame: %s",
-                    exc,
-                    exc_info=True,
-                )
-            if self._is_cutie_tracking_model() and bool(
-                getattr(self, "automatic_pause_enabled", False)
-            ):
-                self._show_frame_on_canvas(int(pending_pause_frame))
-        if pending_restart_frame is not None:
-            try:
-                self._pending_prediction_restart_frame = None
-            except AttributeError as exc:
-                logger.debug(
-                    "Failed clearing pending prediction restart frame: %s",
-                    exc,
-                    exc_info=True,
-                )
-            should_restart = (
-                (not self._prediction_stop_requested)
-                and self.stop_prediction_flag is False
-                and self._is_cutie_tracking_model()
-            )
-            if should_restart:
-                if self._materialize_prediction_seed(int(pending_restart_frame)):
-                    try:
-                        self.frame_number = int(pending_restart_frame)
-                    except (AttributeError, TypeError, ValueError) as exc:
-                        logger.debug(
-                            "Failed setting frame_number to pending restart frame %s: %s",
-                            pending_restart_frame,
-                            exc,
-                            exc_info=True,
-                        )
-                    QtCore.QTimer.singleShot(
-                        0, lambda: self.predict_from_next_frame(to_frame=60)
-                    )
-                else:
-                    QtWidgets.QMessageBox.warning(
-                        self,
-                        self.tr("Restart Failed"),
-                        self.tr(
-                            "Could not save a seed at frame {frame}. "
-                            "Please save that frame manually, then run prediction again."
-                        ).format(frame=int(pending_restart_frame)),
-                    )
-        self._prediction_stop_requested = False
-        self._skip_tracking_csv_overwrite_for_keypoint_round = False
 
     def reset_predict_button(self):
-        self.stepSizeWidget.predict_button.setText("Pred")
-        self.stepSizeWidget.predict_button.setStyleSheet(
-            "background-color: green; color: white;"
-        )
+        _prediction_run_controller_for(self).reset_predict_button()
 
     def _apply_pose_schema_to_tracker_config(self, tracker_config: object) -> None:
         """Propagate loaded PoseSchema symmetry pairs into runtime tracker config."""

@@ -16,7 +16,6 @@ import numpy as np
 from PIL import Image
 from qtpy import QtCore, QtGui, QtWidgets
 
-from annolid.gui.qt_threads import configure_worker_thread_stack
 from annolid.gui.workers import FlexibleWorker
 from annolid.image_editing.errors import ImageEditingError
 from annolid.image_editing.factory import (
@@ -926,11 +925,17 @@ class ImageEditingDockWidget(QtWidgets.QDockWidget):
         self.editor_widget.cancel_button.setEnabled(True)
         self.editor_widget.status_label.setText(f"Running ({cfg.backend})…")
 
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
         self._worker = FlexibleWorker(self._prepare_and_run_backend, cfg, request)
-        self._thread = configure_worker_thread_stack(QtCore.QThread(self))
-        self._worker.moveToThread(self._thread)
+        self._thread, self._bridge = attach_worker_to_thread(self._worker, owner=self)
         self._thread.started.connect(self._worker.run)
-        self._worker.finished_signal.connect(self._handle_finished)
+        self._bridge.connect(
+            self._worker.finished_signal, self._handle_finished, arity=1
+        )
+        self._worker.finished_signal.connect(
+            self._thread.quit, QtCore.Qt.DirectConnection
+        )
         self._thread.start()
 
     def _build_request(self, cfg: ImageEditingConfig) -> ImageEditRequest:
@@ -1095,11 +1100,16 @@ class ImageEditingDockWidget(QtWidgets.QDockWidget):
         with self._cache_lock:
             self._active_backend = None
 
-        if self._thread is not None:
-            self._thread.quit()
-            self._thread.wait(2000)
+        from annolid.gui.qt_threads import retire_thread
+
+        thread = self._thread
+        worker = self._worker
+        bridge = getattr(self, "_bridge", None)
         self._thread = None
         self._worker = None
+        self._bridge = None
+        if thread is not None:
+            retire_thread(thread, worker, bridge=bridge, wait_ms=2000)
 
         if isinstance(payload, Exception):
             self.editor_widget.status_label.setText("Failed.")

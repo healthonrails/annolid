@@ -929,7 +929,8 @@ class MenuAiToolsMixin:
         if dialog is None:
             from annolid.gui.widgets.memory_manager_dialog import MemoryManagerDialog
 
-            dialog = MemoryManagerDialog(w)
+            parent = w if isinstance(w, QtWidgets.QWidget) else None
+            dialog = MemoryManagerDialog(parent)
             w._memory_manager_dialog = dialog
         dialog.show()
         dialog.raise_()
@@ -943,7 +944,8 @@ class MenuAiToolsMixin:
                 AgentWorkspaceOnboardingDialog,
             )
 
-            dialog = AgentWorkspaceOnboardingDialog(w)
+            parent = w if isinstance(w, QtWidgets.QWidget) else None
+            dialog = AgentWorkspaceOnboardingDialog(parent)
             w._agent_workspace_onboarding_dialog = dialog
         dialog.show()
         dialog.raise_()
@@ -957,7 +959,8 @@ class MenuAiToolsMixin:
                 AgentCapabilitiesDialog,
             )
 
-            dialog = AgentCapabilitiesDialog(w)
+            parent = w if isinstance(w, QtWidgets.QWidget) else None
+            dialog = AgentCapabilitiesDialog(parent)
             w._agent_capabilities_dialog = dialog
         dialog.show()
         dialog.raise_()

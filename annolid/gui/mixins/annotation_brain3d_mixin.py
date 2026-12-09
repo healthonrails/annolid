@@ -1,34 +1,47 @@
 from __future__ import annotations
 
 import hashlib
-import os
-import tempfile
 import time
 from numbers import Number
-from pathlib import Path
 
-from qtpy import QtCore, QtWidgets
+from qtpy import QtCore
 
 from annolid.gui.brain_3d_model import (
     Brain3DConfig,
-    apply_coronal_polygon_edit,
     brain_model_from_other_data,
-    build_brain_3d_model,
-    export_brain_model_mesh_obj,
     materialize_coronal_plane_shapes,
     reslice_brain_model,
     set_region_presence_on_plane,
     store_brain_model_in_other_data,
 )
+from annolid.gui.controllers._binding import resolve_window_controller
+from annolid.gui.controllers.brain3d_reconstruction_controller import (
+    Brain3dReconstructionController,
+)
 from annolid.gui.label_file import LabelFile as _DefaultLabelFile
-from annolid.gui.polygon_tools import polygon_identity_key
 from annolid.gui.status import post_window_status
 from annolid.gui.widgets.brain_3d_dock import Brain3DSessionDockWidget
 from annolid.utils.logger import logger
 
 
+def _brain3d_reconstruction_controller_for(
+    host: object,
+) -> Brain3dReconstructionController:
+    return resolve_window_controller(
+        host,
+        mixin_cls=AnnotationBrain3DMixin,
+        prop_name="brain3d_reconstruction_controller",
+        cache_attr="_brain3d_reconstruction_controller",
+        factory=Brain3dReconstructionController,
+    )
+
+
 class AnnotationBrain3DMixin:
     """Brain 3D reconstruction session, coronal reslicing, and region highlight sync."""
+
+    @property
+    def brain3d_reconstruction_controller(self) -> Brain3dReconstructionController:
+        return _brain3d_reconstruction_controller_for(self)
 
     def _resolve_label_file_cls(self):
         return _DefaultLabelFile
@@ -571,347 +584,31 @@ class AnnotationBrain3DMixin:
         self._clearBrain3DRegionHighlight()
 
     def openBrain3DMeshPreview(self, _value=False) -> bool:
-        model = brain_model_from_other_data(getattr(self, "otherData", None))
-        if model is None:
-            post_window_status(
-                self, self.tr("No Brain 3D model found. Build the model first."), 5000
-            )
-            return False
-        manager = getattr(self, "threejs_manager", None)
-        if manager is None:
-            post_window_status(self, self.tr("Three.js viewer is not available."), 5000)
-            return False
-        try:
-            export_dir = Path(tempfile.gettempdir()) / "annolid_brain3d_preview"
-            export_dir.mkdir(parents=True, exist_ok=True)
-            filename = f"brain3d_preview_{int(time.time() * 1000)}.obj"
-            mesh_path, object_region_map = export_brain_model_mesh_obj(
-                model,
-                export_dir / filename,
-            )
-        except Exception as exc:
-            post_window_status(
-                self,
-                self.tr("Failed to export Brain 3D mesh preview: %s") % str(exc),
-                5000,
-            )
-            return False
-        try:
-            opened = bool(
-                manager.show_model_in_viewer(
-                    str(mesh_path),
-                    pick_mode="brain3d_region",
-                    object_region_map=object_region_map,
-                )
-            )
-        except Exception:
-            opened = False
-        if not opened:
-            post_window_status(
-                self,
-                self.tr("Unable to open Brain 3D mesh preview in Three.js viewer."),
-                5000,
-            )
-            return False
-        post_window_status(
-            self,
-            self.tr("Opened Brain 3D mesh preview: %s") % str(mesh_path.name),
-            4000,
-        )
-        return True
+        return _brain3d_reconstruction_controller_for(self).open_mesh_preview(_value)
 
     def _onBrain3DMeshRegionPicked(self, region_id: str) -> None:
-        target = str(region_id or "")
-        if not target:
-            return
-        setattr(self, self._BRAIN3D_PENDING_REGION_KEY, target)
-        dock = getattr(self, "brain3d_session_dock", None)
-        if isinstance(dock, Brain3DSessionDockWidget):
-            if not dock.select_region(target, emit_signal=True):
-                self._onBrain3DRegionSelectionChanged(target)
-        else:
-            self._onBrain3DRegionSelectionChanged(target)
+        _brain3d_reconstruction_controller_for(self).on_mesh_region_picked(region_id)
 
     def _collect_brain3d_sagittal_pages(self) -> list[dict[str, object]]:
-        pages: list[dict[str, object]] = []
-        if bool(getattr(self, "_has_large_image_page_navigation", lambda: False)()):
-            backend = getattr(self, "large_image_backend", None)
-            page_count = int(getattr(backend, "get_page_count", lambda: 1)() or 1)
-            current_page = int(getattr(self, "frame_number", 0) or 0)
-            for page_index in range(page_count):
-                page = self._large_image_page_label_file(page_index)
-                if page is not None:
-                    _, label_file = page
-                    shapes = self._materialize_label_shapes(
-                        list(getattr(label_file, "shapes", []) or [])
-                    )
-                elif page_index == current_page:
-                    shapes = list(getattr(self.canvas, "shapes", []) or [])
-                else:
-                    continue
-                if not shapes:
-                    continue
-                pages.append({"page_index": int(page_index), "shapes": list(shapes)})
-            return pages
-        shapes = list(getattr(self.canvas, "shapes", []) or [])
-        if shapes:
-            pages.append({"page_index": 0, "shapes": shapes})
-        return pages
+        return _brain3d_reconstruction_controller_for(self).collect_sagittal_pages()
 
     def _brain3d_config_from_overrides(
         self,
         overrides: dict[str, object] | None = None,
     ) -> Brain3DConfig:
-        point_count = int(
-            (
-                (self._config or {}).get("brain3d_point_count")
-                if isinstance(getattr(self, "_config", None), dict)
-                else 64
-            )
-            or 64
-        )
-        interpolation_density = int(
-            (
-                (self._config or {}).get("brain3d_interpolation_density")
-                if isinstance(getattr(self, "_config", None), dict)
-                else 1
-            )
-            or 1
-        )
-        spacing = (
-            (self._config or {}).get("brain3d_coronal_spacing")
-            if isinstance(getattr(self, "_config", None), dict)
-            else 1.0
-        )
-        plane_count = (
-            (self._config or {}).get("brain3d_coronal_plane_count")
-            if isinstance(getattr(self, "_config", None), dict)
-            else None
-        )
-        smoothing_longitudinal = (
-            (self._config or {}).get("brain3d_smoothing_longitudinal")
-            if isinstance(getattr(self, "_config", None), dict)
-            else 0.0
-        )
-        smoothing_inplane = (
-            (self._config or {}).get("brain3d_smoothing_inplane")
-            if isinstance(getattr(self, "_config", None), dict)
-            else 0.0
-        )
-        snapping_enabled = bool(
-            (self._config or {}).get("brain3d_snapping_enabled", False)
-            if isinstance(getattr(self, "_config", None), dict)
-            else False
-        )
-        snapping_strength = (
-            (self._config or {}).get("brain3d_snapping_strength")
-            if isinstance(getattr(self, "_config", None), dict)
-            else 0.0
-        )
-        snapping_max_distance = (
-            (self._config or {}).get("brain3d_snapping_max_distance")
-            if isinstance(getattr(self, "_config", None), dict)
-            else 8.0
-        )
-        if isinstance(overrides, dict):
-            point_count = int(overrides.get("point_count", point_count) or point_count)
-            interpolation_density = int(
-                overrides.get("interpolation_density", interpolation_density)
-                or interpolation_density
-            )
-            spacing = overrides.get("coronal_spacing", spacing)
-            plane_count = overrides.get("coronal_plane_count", plane_count)
-            smoothing_longitudinal = overrides.get(
-                "smoothing_longitudinal", smoothing_longitudinal
-            )
-            smoothing_inplane = overrides.get("smoothing_inplane", smoothing_inplane)
-            snapping_enabled = bool(overrides.get("snapping_enabled", snapping_enabled))
-            snapping_strength = overrides.get("snapping_strength", snapping_strength)
-            snapping_max_distance = overrides.get(
-                "snapping_max_distance", snapping_max_distance
-            )
-        return Brain3DConfig(
-            point_count=max(3, int(point_count)),
-            interpolation_density=max(1, int(interpolation_density)),
-            coronal_spacing=(None if spacing is None else float(spacing)),
-            coronal_plane_count=(
-                None if plane_count in (None, "") else int(plane_count)
-            ),
-            smoothing_longitudinal=float(smoothing_longitudinal or 0.0),
-            smoothing_inplane=float(smoothing_inplane or 0.0),
-            snapping_enabled=bool(snapping_enabled),
-            snapping_strength=float(snapping_strength or 0.0),
-            snapping_max_distance=max(0.1, float(snapping_max_distance or 8.0)),
+        return _brain3d_reconstruction_controller_for(self).config_from_overrides(
+            overrides
         )
 
     def _promptBrain3DReconstructionConfig(self) -> dict[str, object] | None:
-        dialog = QtWidgets.QDialog(self)
-        dialog.setWindowTitle(self.tr("Build Brain 3D Reconstruction"))
-        form = QtWidgets.QFormLayout(dialog)
-
-        mode_combo = QtWidgets.QComboBox(dialog)
-        mode_combo.addItem(self.tr("By spacing"), "spacing")
-        mode_combo.addItem(self.tr("By plane count"), "count")
-
-        spacing_spin = QtWidgets.QDoubleSpinBox(dialog)
-        spacing_spin.setRange(0.1, 10000.0)
-        spacing_spin.setDecimals(3)
-        spacing_spin.setValue(
-            float(
-                ((self._config or {}).get("brain3d_coronal_spacing", 1.0))
-                if isinstance(getattr(self, "_config", None), dict)
-                else 1.0
-            )
-        )
-
-        plane_count_spin = QtWidgets.QSpinBox(dialog)
-        plane_count_spin.setRange(0, 20000)
-        plane_count_spin.setValue(
-            int(
-                ((self._config or {}).get("brain3d_coronal_plane_count", 0))
-                if isinstance(getattr(self, "_config", None), dict)
-                else 0
-            )
-        )
-
-        point_count_spin = QtWidgets.QSpinBox(dialog)
-        point_count_spin.setRange(3, 4096)
-        point_count_spin.setValue(
-            int(
-                ((self._config or {}).get("brain3d_point_count", 64))
-                if isinstance(getattr(self, "_config", None), dict)
-                else 64
-            )
-        )
-        interpolation_density_spin = QtWidgets.QSpinBox(dialog)
-        interpolation_density_spin.setRange(1, 32)
-        interpolation_density_spin.setValue(
-            int(
-                ((self._config or {}).get("brain3d_interpolation_density", 1))
-                if isinstance(getattr(self, "_config", None), dict)
-                else 1
-            )
-        )
-
-        smooth_long_spin = QtWidgets.QDoubleSpinBox(dialog)
-        smooth_long_spin.setRange(0.0, 1.0)
-        smooth_long_spin.setDecimals(3)
-        smooth_long_spin.setSingleStep(0.05)
-        smooth_long_spin.setValue(
-            float(
-                ((self._config or {}).get("brain3d_smoothing_longitudinal", 0.0))
-                if isinstance(getattr(self, "_config", None), dict)
-                else 0.0
-            )
-        )
-
-        smooth_plane_spin = QtWidgets.QDoubleSpinBox(dialog)
-        smooth_plane_spin.setRange(0.0, 1.0)
-        smooth_plane_spin.setDecimals(3)
-        smooth_plane_spin.setSingleStep(0.05)
-        smooth_plane_spin.setValue(
-            float(
-                ((self._config or {}).get("brain3d_smoothing_inplane", 0.0))
-                if isinstance(getattr(self, "_config", None), dict)
-                else 0.0
-            )
-        )
-        snapping_enabled_check = QtWidgets.QCheckBox(dialog)
-        snapping_enabled_check.setChecked(
-            bool(
-                ((self._config or {}).get("brain3d_snapping_enabled", False))
-                if isinstance(getattr(self, "_config", None), dict)
-                else False
-            )
-        )
-        snapping_strength_spin = QtWidgets.QDoubleSpinBox(dialog)
-        snapping_strength_spin.setRange(0.0, 1.0)
-        snapping_strength_spin.setDecimals(3)
-        snapping_strength_spin.setSingleStep(0.05)
-        snapping_strength_spin.setValue(
-            float(
-                ((self._config or {}).get("brain3d_snapping_strength", 0.0))
-                if isinstance(getattr(self, "_config", None), dict)
-                else 0.0
-            )
-        )
-        snapping_distance_spin = QtWidgets.QDoubleSpinBox(dialog)
-        snapping_distance_spin.setRange(0.1, 1000.0)
-        snapping_distance_spin.setDecimals(2)
-        snapping_distance_spin.setSingleStep(0.5)
-        snapping_distance_spin.setValue(
-            float(
-                ((self._config or {}).get("brain3d_snapping_max_distance", 8.0))
-                if isinstance(getattr(self, "_config", None), dict)
-                else 8.0
-            )
-        )
-
-        form.addRow(self.tr("Coronal output"), mode_combo)
-        form.addRow(self.tr("Coronal spacing"), spacing_spin)
-        form.addRow(self.tr("Coronal plane count"), plane_count_spin)
-        form.addRow(self.tr("Contour point count"), point_count_spin)
-        form.addRow(self.tr("Interpolation density"), interpolation_density_spin)
-        form.addRow(self.tr("Longitudinal smoothing"), smooth_long_spin)
-        form.addRow(self.tr("Coronal in-plane smoothing"), smooth_plane_spin)
-        form.addRow(self.tr("Enable reference snapping"), snapping_enabled_check)
-        form.addRow(self.tr("Snapping strength"), snapping_strength_spin)
-        form.addRow(self.tr("Snapping max distance"), snapping_distance_spin)
-
-        buttons = QtWidgets.QDialogButtonBox(
-            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel,
-            parent=dialog,
-        )
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        form.addRow(buttons)
-
-        if dialog.exec_() != QtWidgets.QDialog.Accepted:
-            return None
-
-        mode = str(mode_combo.currentData() or "spacing")
-        return {
-            "point_count": int(point_count_spin.value()),
-            "interpolation_density": int(interpolation_density_spin.value()),
-            "coronal_spacing": float(spacing_spin.value())
-            if mode == "spacing"
-            else None,
-            "coronal_plane_count": (
-                int(plane_count_spin.value()) if mode == "count" else None
-            ),
-            "smoothing_longitudinal": float(smooth_long_spin.value()),
-            "smoothing_inplane": float(smooth_plane_spin.value()),
-            "snapping_enabled": bool(snapping_enabled_check.isChecked()),
-            "snapping_strength": float(snapping_strength_spin.value()),
-            "snapping_max_distance": float(snapping_distance_spin.value()),
-        }
+        return _brain3d_reconstruction_controller_for(
+            self
+        ).prompt_reconstruction_config()
 
     def startBrain3DReconstructionWorkflow(self, _value=False) -> bool:
-        config_overrides = self._promptBrain3DReconstructionConfig()
-        if config_overrides is None:
-            return False
-        if not self.buildBrain3DModelFromSagittalPages(
-            _value=False, config_overrides=config_overrides
-        ):
-            return False
-        self.openBrain3DSession()
-        self.regenerateBrain3DCoronalPlanes()
-        self.openBrain3DMeshPreview()
-        detect_source = getattr(self, "_detect_existing_3d_source", None)
-        open_viewer = getattr(self, "_open_3d_volume_viewer", None)
-        if callable(detect_source) and callable(open_viewer):
-            try:
-                source_path = detect_source()
-            except Exception:
-                source_path = None
-            if source_path:
-                try:
-                    open_viewer(source_path)
-                except Exception as exc:
-                    logger.debug(
-                        "Failed opening Brain 3D viewer for %s: %s", source_path, exc
-                    )
-        return True
+        return _brain3d_reconstruction_controller_for(
+            self
+        ).start_reconstruction_workflow(_value)
 
     def buildBrain3DModelFromSagittalPages(
         self,
@@ -919,248 +616,49 @@ class AnnotationBrain3DMixin:
         *,
         config_overrides: dict[str, object] | None = None,
     ) -> bool:
-        pages = self._collect_brain3d_sagittal_pages()
-        if not pages:
-            post_window_status(
-                self,
-                self.tr("No sagittal polygon pages found for 3D reconstruction."),
-                5000,
-            )
-            return False
-
-        config = self._brain3d_config_from_overrides(config_overrides)
-        model = build_brain_3d_model(pages, config)
-        if not isinstance(getattr(self, "otherData", None), dict):
-            self.otherData = {}
-        self.otherData = store_brain_model_in_other_data(self.otherData, model)
-        self._set_dirty_with_brain3d_internal_guard()
-        post_window_status(
-            self,
-            self.tr("Built Brain 3D model from %d sagittal page(s).") % len(pages),
-            5000,
-        )
-        self._refreshBrain3DSessionDock()
-        return True
+        return _brain3d_reconstruction_controller_for(
+            self
+        ).build_model_from_sagittal_pages(_value, config_overrides=config_overrides)
 
     @staticmethod
     def _brain3d_shape_to_labelme(shape) -> dict[str, object]:
-        other = dict(getattr(shape, "other_data", {}) or {})
-        return {
-            "label": str(getattr(shape, "label", "") or ""),
-            "points": [(float(p.x()), float(p.y())) for p in (shape.points or [])],
-            "group_id": getattr(shape, "group_id", None),
-            "shape_type": "polygon",
-            "flags": dict(getattr(shape, "flags", {}) or {}),
-            "description": str(getattr(shape, "description", "") or ""),
-            "mask": None,
-            "visible": bool(getattr(shape, "visible", True)),
-            "shared_vertex_ids": list(getattr(shape, "shared_vertex_ids", []) or []),
-            "shared_edge_ids": list(getattr(shape, "shared_edge_ids", []) or []),
-            **other,
-        }
+        return Brain3dReconstructionController.shape_to_labelme(shape)
 
-    def _brain3d_target_planes_for_local_regeneration(
-        self,
-        model,
-    ) -> set[int]:
-        requests = list(model.metadata.get("local_regeneration_requests") or [])
-        target_indices: set[int] = set()
-        for request in requests:
-            if not isinstance(request, dict):
-                continue
-            plane_index = int(request.get("plane_index", -1) or -1)
-            if plane_index < 0:
-                continue
-            radius = max(0, int(request.get("radius", 1) or 1))
-            for idx in range(plane_index - radius, plane_index + radius + 1):
-                if idx >= 0:
-                    target_indices.add(int(idx))
-        if not target_indices:
-            fallback_plane = int(getattr(self, "frame_number", 0) or 0)
-            target_indices.add(fallback_plane)
-        model.metadata["local_regeneration_requests"] = []
-        return target_indices
+    def _brain3d_target_planes_for_local_regeneration(self, model) -> set[int]:
+        return _brain3d_reconstruction_controller_for(
+            self
+        ).target_planes_for_local_regeneration(model)
 
     def _is_threejs_view_active_for_brain3d(self) -> bool:
-        try:
-            manager = getattr(self, "threejs_manager", None)
-            viewer_stack = getattr(self, "viewer_stack", None)
-            if manager is None or viewer_stack is None:
-                return False
-            viewer = manager.viewer_widget()
-            if viewer is None:
-                return False
-            return viewer_stack.currentWidget() is viewer
-        except Exception:
-            return False
+        return _brain3d_reconstruction_controller_for(self).is_threejs_view_active()
 
     def regenerateBrain3DCoronalPlanes(self, _value=False, *, local_only=False) -> int:
-        model = brain_model_from_other_data(getattr(self, "otherData", None))
-        if model is None and not self.buildBrain3DModelFromSagittalPages():
-            return 0
-        model = brain_model_from_other_data(getattr(self, "otherData", None))
-        if model is None:
-            return 0
-
-        planes = reslice_brain_model(
-            model,
-            orientation="coronal",
-            spacing=model.config.coronal_spacing,
-            plane_count=model.config.coronal_plane_count,
+        return _brain3d_reconstruction_controller_for(self).regenerate_coronal_planes(
+            _value, local_only=local_only
         )
-        resolver = getattr(self, "_large_image_stack_label_path", None)
-        write_pages = callable(resolver)
-        written = 0
-        image_path = str(getattr(self, "imagePath", "") or "")
-        image_name = os.path.basename(image_path) if image_path else "image.png"
-        image = getattr(self, "image", None)
-        image_width = int(image.width()) if image is not None else 0
-        image_height = int(image.height()) if image is not None else 0
-        if model.image_shape is not None:
-            image_width = max(image_width, int(model.image_shape[0] or 0))
-            image_height = max(image_height, int(model.image_shape[1] or 0))
-        target_plane_indices = (
-            self._brain3d_target_planes_for_local_regeneration(model)
-            if bool(local_only)
-            else None
-        )
-        label_file_cls = self._resolve_label_file_cls()
-
-        for plane in planes:
-            if (
-                target_plane_indices is not None
-                and int(plane.plane_index) not in target_plane_indices
-            ):
-                continue
-            shapes = materialize_coronal_plane_shapes(plane, include_hidden=False)
-            shape_payload = [
-                self._brain3d_shape_to_labelme(shape) for shape in list(shapes or [])
-            ]
-            if write_pages:
-                raw_label_path = str(
-                    resolver(page_index=int(plane.plane_index)) or ""
-                ).strip()
-                if raw_label_path:
-                    label_path = Path(raw_label_path)
-                    label_path.parent.mkdir(parents=True, exist_ok=True)
-                    page_other_data = dict(getattr(self, "otherData", {}) or {})
-                    page_other_data = store_brain_model_in_other_data(
-                        page_other_data, model
-                    )
-                    page_other_data["large_image_page"] = {
-                        "page_index": int(plane.plane_index),
-                        "brain3d_generated": True,
-                        "brain3d_orientation": "coronal",
-                        "brain3d_plane_position": float(plane.plane_position),
-                    }
-                    label_file_cls().save(
-                        filename=str(label_path),
-                        shapes=shape_payload,
-                        imagePath=image_name,
-                        imageData=None,
-                        imageHeight=max(1, int(image_height or 1)),
-                        imageWidth=max(1, int(image_width or 1)),
-                        otherData=page_other_data,
-                        flags={},
-                        caption=None,
-                    )
-                    written += 1
-
-            if int(plane.plane_index) == int(getattr(self, "frame_number", 0) or 0):
-                self.loadShapes(list(shapes), replace=True)
-
-        if not isinstance(getattr(self, "otherData", None), dict):
-            self.otherData = {}
-        self.otherData = store_brain_model_in_other_data(self.otherData, model)
-        self._set_dirty_with_brain3d_internal_guard()
-        post_window_status(
-            self,
-            self.tr("Regenerated %d coronal plane annotation page(s).") % int(written),
-            5000,
-        )
-        if bool(local_only) and self._is_threejs_view_active_for_brain3d():
-            try:
-                self.openBrain3DMeshPreview()
-            except Exception as exc:
-                logger.debug(
-                    "Failed refreshing Brain 3D mesh preview after coronal regeneration: %s",
-                    exc,
-                )
-        self._refreshBrain3DSessionDock()
-        return int(written)
 
     def applyCurrentCoronalEditsToBrain3DModel(self, _value=False) -> bool:
-        model = brain_model_from_other_data(getattr(self, "otherData", None))
-        if model is None:
-            post_window_status(
-                self,
-                self.tr("No Brain 3D model found. Build the model first."),
-                5000,
-            )
-            return False
-        plane_index = int(getattr(self, "frame_number", 0) or 0)
-        shapes = list(getattr(self.canvas, "shapes", []) or [])
-        updated = 0
-        for shape in shapes:
-            if str(getattr(shape, "shape_type", "") or "").lower() != "polygon":
-                continue
-            other = dict(getattr(shape, "other_data", {}) or {})
-            region_id = str(other.get("region_id", "") or "")
-            if not region_id:
-                label, group_id, description = polygon_identity_key(shape)
-                region_id = f"{label}|{group_id}|{description}"
-            snap_strength = (
-                float(model.config.snapping_strength or 0.0)
-                if bool(getattr(model.config, "snapping_enabled", False))
-                else 0.0
-            )
-            apply_coronal_polygon_edit(
-                model,
-                plane_index,
-                region_id,
-                shape,
-                snapping_strength=snap_strength,
-                snapping_max_distance=float(
-                    getattr(model.config, "snapping_max_distance", 8.0) or 8.0
-                ),
-            )
-            updated += 1
-        if updated <= 0:
-            post_window_status(self, self.tr("No polygon edits to apply."), 3000)
-            return False
-        self.otherData = store_brain_model_in_other_data(self.otherData, model)
-        self._set_dirty_with_brain3d_internal_guard()
-        regenerated = self.regenerateBrain3DCoronalPlanes(local_only=True)
-        post_window_status(
-            self,
-            self.tr(
-                "Applied %d coronal polygon edit(s) to Brain 3D model; regenerated %d nearby plane(s)."
-            )
-            % (updated, int(regenerated)),
-            5000,
+        return _brain3d_reconstruction_controller_for(self).apply_current_coronal_edits(
+            _value
         )
-        self._refreshBrain3DSessionDock()
-        return True
 
     def _applyBrain3DSelectedRegionState(self, state: str) -> bool:
-        dock = getattr(self, "brain3d_session_dock", None)
-        if not isinstance(dock, Brain3DSessionDockWidget):
-            return False
-        region_id = str(dock.selected_region_id() or "")
-        if not region_id:
-            return False
-        plane_index = int(dock.plane_spin.value())
-        self._onBrain3DRegionStateRequested(plane_index, region_id, str(state))
-        return True
+        return _brain3d_reconstruction_controller_for(self).apply_selected_region_state(
+            state
+        )
 
     def createBrain3DRegionOnPlane(self, _value=False) -> bool:
-        return self._applyBrain3DSelectedRegionState("created")
+        return _brain3d_reconstruction_controller_for(self).create_region_on_plane(
+            _value
+        )
 
     def hideBrain3DRegionOnPlane(self, _value=False) -> bool:
-        return self._applyBrain3DSelectedRegionState("hidden")
+        return _brain3d_reconstruction_controller_for(self).hide_region_on_plane(_value)
 
     def restoreBrain3DRegionOnPlane(self, _value=False) -> bool:
-        return self._applyBrain3DSelectedRegionState("present")
+        return _brain3d_reconstruction_controller_for(self).restore_region_on_plane(
+            _value
+        )
 
 
 __all__ = [

@@ -4,16 +4,15 @@ import copy
 import logging
 import math
 from pathlib import Path
-from types import SimpleNamespace
 from typing import ClassVar
-from uuid import uuid4
 
 import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
 
-from annolid.gui.affine import (
-    apply_affine_to_shape_points,
-    solve_affine_from_landmarks,
+from annolid.gui.affine import apply_affine_to_shape_points
+from annolid.gui.controllers._binding import resolve_window_controller
+from annolid.gui.controllers.vector_overlay_dock_controller import (
+    VectorOverlayDockController,
 )
 from annolid.gui.overlay import (
     OverlayDocument,
@@ -27,7 +26,6 @@ from annolid.gui.overlay import (
     overlay_record_to_dict,
     overlay_transform_from_dict,
     overlay_transform_to_dict,
-    points_bounds_center,
 )
 from annolid.gui.viewer_layers import (
     AnnotationLayer,
@@ -37,19 +35,28 @@ from annolid.gui.viewer_layers import (
     vector_overlay_layer_from_record,
 )
 from annolid.gui.status import post_window_status
-from annolid.io.vector import (
-    export_overlay_document_json,
-    export_overlay_document_labelme,
-    export_overlay_document_svg,
-)
 from annolid.gui.svg_overlay import import_vector_shapes
 from annolid.gui.widgets.vector_overlay_dock import VectorOverlayDockWidget
 
 logger = logging.getLogger(__name__)
 
 
+def _vector_overlay_dock_controller_for(host: object) -> VectorOverlayDockController:
+    return resolve_window_controller(
+        host,
+        mixin_cls=VectorOverlayMixin,
+        prop_name="vector_overlay_dock_controller",
+        cache_attr="_vector_overlay_dock_controller",
+        factory=VectorOverlayDockController,
+    )
+
+
 class VectorOverlayMixin:
     """Import external vector overlays as standard editable Annolid shapes."""
+
+    @property
+    def vector_overlay_dock_controller(self) -> VectorOverlayDockController:
+        return _vector_overlay_dock_controller_for(self)
 
     _OVERLAY_IMPORT_FIT_MODES: ClassVar[set[str]] = {"auto", "document", "shape"}
     _OVERLAY_AUTO_REFIT_KEY = "auto_refit_on_fit_window"
@@ -685,152 +692,25 @@ class VectorOverlayMixin:
             )
 
     def setupVectorOverlayDock(self) -> None:
-        if not hasattr(self, "_selected_overlay_landmark_pair_id"):
-            self._selected_overlay_landmark_pair_id = None
-        if not hasattr(self, "_selected_overlay_landmark_overlay_id"):
-            self._selected_overlay_landmark_overlay_id = None
-        if not hasattr(self, "_vector_overlay_pair_sync_in_progress"):
-            self._vector_overlay_pair_sync_in_progress = False
-        dock = getattr(self, "vector_overlay_dock", None)
-        if isinstance(dock, VectorOverlayDockWidget):
-            self._refreshVectorOverlayDock()
-            return
-        dock = VectorOverlayDockWidget(self)
-        dock.overlayApplyRequested.connect(self._applyVectorOverlayFromDock)
-        dock.overlayResetRequested.connect(self._resetVectorOverlayFromDock)
-        dock.overlayPairSelectedRequested.connect(self._pairVectorOverlayFromDock)
-        dock.overlayPairSelectionChanged.connect(self._selectVectorOverlayPairFromDock)
-        dock.overlayRemovePairRequested.connect(self._removeVectorOverlayPairFromDock)
-        dock.overlayClearPairsRequested.connect(self._clearVectorOverlayPairsFromDock)
-        dock.overlayLandmarkAlignRequested.connect(self._alignVectorOverlayFromDock)
-        dock.overlayImportFitModeChanged.connect(self._setVectorOverlayImportFitMode)
-        dock.overlayImportFitMarginChanged.connect(
-            self._setVectorOverlayImportFitMargin
-        )
-        dock.overlayRefitRequested.connect(self._refitVectorOverlayFromDock)
-        dock.set_import_fit_mode(self._vectorOverlayImportFitMode())
-        dock.set_import_fit_margin(self._vectorOverlayImportFitMargin())
-        self.addDockWidget(QtCore.Qt.RightDockWidgetArea, dock)
-        self.vector_overlay_dock = dock
-        dock.hide()
-        if hasattr(self, "shape_dock"):
-            try:
-                self.tabifyDockWidget(self.shape_dock, dock)
-            except (RuntimeError, TypeError, AttributeError):
-                logger.debug(
-                    "Failed tabifying vector overlay dock with shape dock",
-                    exc_info=True,
-                )
-        canvas = getattr(self, "canvas", None)
-        if canvas is not None and hasattr(canvas, "selectionChanged"):
-            try:
-                canvas.selectionChanged.connect(
-                    self._onVectorOverlayCanvasSelectionChanged
-                )
-            except (RuntimeError, TypeError, AttributeError):
-                logger.debug(
-                    "Failed connecting canvas selectionChanged to vector overlay dock",
-                    exc_info=True,
-                )
-        if canvas is not None and hasattr(canvas, "overlayLandmarkPairSelected"):
-            try:
-                canvas.overlayLandmarkPairSelected.connect(
-                    lambda pair_id: self._selectCurrentVectorOverlayPair(str(pair_id))
-                )
-            except (RuntimeError, TypeError, AttributeError):
-                logger.debug(
-                    "Failed connecting canvas overlayLandmarkPairSelected signal",
-                    exc_info=True,
-                )
-        large_image_view = getattr(self, "large_image_view", None)
-        if large_image_view is not None and hasattr(
-            large_image_view, "overlayLandmarkPairSelected"
-        ):
-            try:
-                large_image_view.overlayLandmarkPairSelected.connect(
-                    lambda pair_id: self._selectCurrentVectorOverlayPair(str(pair_id))
-                )
-            except (RuntimeError, TypeError, AttributeError):
-                logger.debug(
-                    "Failed connecting large image view overlayLandmarkPairSelected signal",
-                    exc_info=True,
-                )
-        self._refreshVectorOverlayDock()
+        _vector_overlay_dock_controller_for(self).setup_dock()
 
     def _onVectorOverlayCanvasSelectionChanged(self, shapes) -> None:
-        self._refreshVectorOverlayDock()
-        if getattr(self, "_vector_overlay_pair_sync_in_progress", False):
-            if hasattr(self, "_syncLargeImageDocument"):
-                self._syncLargeImageDocument()
-            return
-        self._syncSelectedVectorOverlayPairFromShapes(shapes)
-        if hasattr(self, "_syncLargeImageDocument"):
-            self._syncLargeImageDocument()
+        _vector_overlay_dock_controller_for(self).on_canvas_selection_changed(shapes)
 
     def _refreshVectorOverlayDock(self) -> None:
-        dock = getattr(self, "vector_overlay_dock", None)
-        self._syncVectorOverlayActionState()
-        if isinstance(dock, VectorOverlayDockWidget):
-            overlays = self.listVectorOverlays()
-            dock.set_overlays(overlays)
-            dock.set_import_fit_mode(self._vectorOverlayImportFitMode())
-            dock.set_import_fit_margin(self._vectorOverlayImportFitMargin())
-            overlay_id = dock._selected_overlay_id()
-            self._applySelectedVectorOverlayPairHighlight(
-                overlay_id, getattr(self, "_selected_overlay_landmark_pair_id", None)
-            )
+        _vector_overlay_dock_controller_for(self).refresh_dock()
 
     def _applyVectorOverlayFromDock(self, overlay_id: str, payload: dict) -> None:
-        self.setVectorOverlayTransform(
-            overlay_id,
-            refresh_dock=False,
-            **dict(payload or {}),
-        )
+        _vector_overlay_dock_controller_for(self).apply_from_dock(overlay_id, payload)
 
     def _resetVectorOverlayFromDock(self, overlay_id: str) -> None:
-        self.setVectorOverlayTransform(
-            overlay_id,
-            tx=0.0,
-            ty=0.0,
-            sx=1.0,
-            sy=1.0,
-            rotation_deg=0.0,
-            opacity=0.5,
-            visible=True,
-            z_order=0,
-        )
+        _vector_overlay_dock_controller_for(self).reset_from_dock(overlay_id)
 
     def _alignVectorOverlayFromDock(self, overlay_id: str) -> None:
-        try:
-            pair_count = self.alignVectorOverlayFromLandmarks(overlay_id)
-        except Exception as exc:
-            if hasattr(self, "errorMessage"):
-                self.errorMessage(
-                    self.tr("Landmark Alignment"),
-                    self.tr("Failed to align overlay landmarks: %s") % str(exc),
-                )
-            return
-        self._postVectorOverlayStatus(
-            self.tr("Aligned overlay from %d landmark pairs") % int(pair_count)
-        )
+        _vector_overlay_dock_controller_for(self).align_from_dock(overlay_id)
 
     def _refitVectorOverlayFromDock(self, overlay_id: str) -> None:
-        dock = getattr(self, "vector_overlay_dock", None)
-        if isinstance(dock, VectorOverlayDockWidget):
-            self._setVectorOverlayImportFitMargin(dock.import_fit_margin())
-        changed = self._refitVectorOverlay(
-            overlay_id,
-            fit_mode=None,
-            fit_margin=None,
-            sync_mode_from_dock=True,
-            mark_dirty=True,
-            sync_large_image=True,
-            refresh_dock=True,
-        )
-        if changed:
-            self._postVectorOverlayStatus(self.tr("Re-fit overlay to current image"))
-        else:
-            self._postVectorOverlayStatus(self.tr("Overlay already fits current image"))
+        _vector_overlay_dock_controller_for(self).refit_from_dock(overlay_id)
 
     def _refitVectorOverlay(
         self,
@@ -843,292 +723,66 @@ class VectorOverlayMixin:
         sync_large_image: bool,
         refresh_dock: bool,
     ) -> bool:
-        record_index, record = self._overlay_record_model(overlay_id)
-        if record_index is None or record is None:
-            return False
-        overlay_shapes = list(self._iter_overlay_shapes(overlay_id))
-        if not overlay_shapes:
-            return False
-        mode = self._vectorOverlayImportFitMode() if fit_mode is None else str(fit_mode)
-        margin = (
-            self._vectorOverlayImportFitMargin()
-            if fit_margin is None
-            else max(0.1, min(1.0, float(fit_margin)))
+        return _vector_overlay_dock_controller_for(self).refit_overlay(
+            overlay_id,
+            fit_mode=fit_mode,
+            fit_margin=fit_margin,
+            sync_mode_from_dock=sync_mode_from_dock,
+            mark_dirty=mark_dirty,
+            sync_large_image=sync_large_image,
+            refresh_dock=refresh_dock,
         )
-        dock = getattr(self, "vector_overlay_dock", None)
-        if sync_mode_from_dock and isinstance(dock, VectorOverlayDockWidget):
-            mode = dock.import_fit_mode()
-            margin = dock.import_fit_margin()
-            self._setVectorOverlayImportFitMode(mode)
-            self._setVectorOverlayImportFitMargin(margin)
-        snapshot_before = [
-            [
-                (float(point.x()), float(point.y()))
-                for point in list(getattr(shape, "points", []) or [])
-            ]
-            for shape in overlay_shapes
-        ]
-        metadata = dict(record.metadata or {})
-        metadata.setdefault("source_kind", str(record.source_kind or "svg"))
-        result = SimpleNamespace(shapes=overlay_shapes, metadata=metadata)
-        self._fitImportedOverlayToImage(result, fit_mode=mode, fit_margin=margin)
-        snapshot_after = [
-            [
-                (float(point.x()), float(point.y()))
-                for point in list(getattr(shape, "points", []) or [])
-            ]
-            for shape in overlay_shapes
-        ]
-        changed = snapshot_before != snapshot_after
-        if not changed:
-            return False
-        records = self._overlay_records()
-        updated = record
-        updated.transform = overlay_transform_from_dict(
-            result.metadata.get("transform"), default=record.transform
-        )
-        updated.metadata = dict(result.metadata or {})
-        updated.editable_shapes = [
-            self._editable_shape_vector(shape) for shape in list(overlay_shapes)
-        ]
-        records[record_index] = updated
-        self._set_overlay_records(records)
-        canvas = getattr(self, "canvas", None)
-        if canvas is not None and hasattr(canvas, "update"):
-            canvas.update()
-        if refresh_dock:
-            self._refreshVectorOverlayDock()
-        if mark_dirty:
-            self.setDirty()
-        if sync_large_image:
-            self._queueVectorOverlayLargeImageRefresh(sync_document=True)
-        return True
 
     def _onFitModeApplied(self, mode: str) -> None:
-        if str(mode or "") not in {"fit_window", "fit_width"}:
-            return
-        records = self._overlay_records()
-        if not records:
-            return
-        changed = False
-        fit_mode = self._vectorOverlayImportFitMode()
-        fit_margin = self._vectorOverlayImportFitMargin()
-        for record in records:
-            metadata = dict(record.metadata or {})
-            if not bool(metadata.get(self._OVERLAY_AUTO_REFIT_KEY, False)):
-                continue
-            changed = (
-                self._refitVectorOverlay(
-                    str(record.id or ""),
-                    fit_mode=fit_mode,
-                    fit_margin=fit_margin,
-                    sync_mode_from_dock=False,
-                    mark_dirty=False,
-                    sync_large_image=False,
-                    refresh_dock=False,
-                )
-                or changed
-            )
-        if not changed:
-            return
-        canvas = getattr(self, "canvas", None)
-        if canvas is not None and hasattr(canvas, "update"):
-            canvas.update()
-        self._refreshVectorOverlayDock()
-        self._queueVectorOverlayLargeImageRefresh(sync_document=True)
-        self.setDirty()
+        _vector_overlay_dock_controller_for(self).on_fit_mode_applied(mode)
 
     def _pairVectorOverlayFromDock(self, overlay_id: str) -> None:
-        try:
-            self.pairSelectedVectorOverlayLandmarks(overlay_id)
-        except Exception as exc:
-            if hasattr(self, "errorMessage"):
-                self.errorMessage(
-                    self.tr("Landmark Pairing"),
-                    self.tr("Failed to pair selected landmarks: %s") % str(exc),
-                )
-            return
-        self._postVectorOverlayStatus(
-            self.tr("Paired selected overlay/image landmarks")
-        )
+        _vector_overlay_dock_controller_for(self).pair_from_dock(overlay_id)
 
     def _removeVectorOverlayPairFromDock(self, overlay_id: str, pair_id: str) -> None:
-        removed = self.removeVectorOverlayLandmarkPair(overlay_id, pair_id)
-        if removed:
-            self._postVectorOverlayStatus(self.tr("Removed selected landmark pair"))
+        _vector_overlay_dock_controller_for(self).remove_pair_from_dock(
+            overlay_id, pair_id
+        )
 
     def _clearVectorOverlayPairsFromDock(self, overlay_id: str) -> None:
-        removed = self.clearVectorOverlayLandmarkPairs(overlay_id)
-        if removed:
-            self._postVectorOverlayStatus(
-                self.tr("Cleared %d explicit landmark pair(s)") % int(removed)
-            )
+        _vector_overlay_dock_controller_for(self).clear_pairs_from_dock(overlay_id)
 
     def _selectVectorOverlayPairFromDock(self, overlay_id: str, pair_id: str) -> None:
-        self._applySelectedVectorOverlayPairHighlight(overlay_id, pair_id or None)
+        _vector_overlay_dock_controller_for(self).select_pair_from_dock(
+            overlay_id, pair_id
+        )
 
     def _selectCurrentVectorOverlayPair(self, pair_id: str | None) -> None:
-        overlay_id = self._currentVectorOverlayId()
-        self._applySelectedVectorOverlayPairHighlight(overlay_id, pair_id or None)
+        _vector_overlay_dock_controller_for(self).select_current_pair(pair_id)
 
     def _setSelectedVectorOverlayLandmarkPair(self, pair_id: str | None) -> None:
-        normalized = str(pair_id or "") or None
-        if normalized is None:
-            self._applySelectedVectorOverlayPairHighlight(None, None)
-            return
-        self._selectCurrentVectorOverlayPair(normalized)
+        _vector_overlay_dock_controller_for(self).set_selected_landmark_pair(pair_id)
 
     def _overlay_id_for_pair_id(self, pair_id: str) -> str:
-        target_pair_id = str(pair_id or "")
-        if not target_pair_id:
-            return ""
-        for overlay in self.listVectorOverlays():
-            overlay_id = str((overlay or {}).get("id") or "")
-            landmark_summary = dict((overlay or {}).get("landmark_summary") or {})
-            for pair in list(landmark_summary.get("explicit_pairs") or []):
-                if str((pair or {}).get("pair_id") or "") == target_pair_id:
-                    return overlay_id
-        return ""
+        return _vector_overlay_dock_controller_for(self).overlay_id_for_pair_id(pair_id)
 
     def _selectedVectorOverlayPairFromShapes(self, shapes) -> tuple[str, str] | None:
-        selected = list(shapes or [])
-        point_shapes = [
-            shape
-            for shape in selected
-            if str(getattr(shape, "shape_type", "") or "").lower() == "point"
-            and getattr(shape, "points", None)
-        ]
-        if not point_shapes:
-            return None
-        pair_ids = set()
-        overlay_ids = set()
-        for shape in point_shapes:
-            other = dict(getattr(shape, "other_data", {}) or {})
-            pair_id = str(other.get("overlay_landmark_pair_id") or "")
-            if not pair_id:
-                continue
-            pair_ids.add(pair_id)
-            overlay_id = str(other.get("overlay_id") or "")
-            if overlay_id:
-                overlay_ids.add(overlay_id)
-        if len(pair_ids) != 1:
-            return None
-        pair_id = next(iter(pair_ids))
-        overlay_id = next(iter(overlay_ids), "")
-        if not overlay_id:
-            overlay_id = self._overlay_id_for_pair_id(pair_id)
-        if not overlay_id:
-            return None
-        return overlay_id, pair_id
+        return _vector_overlay_dock_controller_for(self).selected_pair_from_shapes(
+            shapes
+        )
 
     def _syncSelectedVectorOverlayPairFromShapes(self, shapes) -> None:
-        pair = self._selectedVectorOverlayPairFromShapes(shapes)
-        if pair is None:
-            if getattr(self, "_selected_overlay_landmark_pair_id", None):
-                self._applySelectedVectorOverlayPairHighlight(None, None)
-            return
-        overlay_id, pair_id = pair
-        if str(getattr(self, "_selected_overlay_landmark_overlay_id", "") or "") == str(
-            overlay_id
-        ) and str(getattr(self, "_selected_overlay_landmark_pair_id", "") or "") == str(
-            pair_id
-        ):
-            return
-        self._applySelectedVectorOverlayPairHighlight(overlay_id, pair_id)
+        _vector_overlay_dock_controller_for(self).sync_selected_pair_from_shapes(shapes)
 
     def _applySelectedVectorOverlayPairHighlight(
         self, overlay_id: str | None, pair_id: str | None
     ) -> None:
-        selected_overlay_id = str(overlay_id or "")
-        selected_pair_id = str(pair_id or "")
-        if not selected_overlay_id or not selected_pair_id:
-            selected_pair_id = ""
-        else:
-            valid_pair_ids = {
-                str(pair.get("pair_id") or "")
-                for overlay in self.listVectorOverlays()
-                if str((overlay or {}).get("id") or "") == selected_overlay_id
-                for pair in list(
-                    dict((overlay or {}).get("landmark_summary") or {}).get(
-                        "explicit_pairs"
-                    )
-                    or []
-                )
-            }
-            if selected_pair_id not in valid_pair_ids:
-                selected_pair_id = ""
-        current_overlay_id = str(
-            getattr(self, "_selected_overlay_landmark_overlay_id", "") or ""
+        _vector_overlay_dock_controller_for(self).apply_selected_pair_highlight(
+            overlay_id, pair_id
         )
-        current_pair_id = str(
-            getattr(self, "_selected_overlay_landmark_pair_id", "") or ""
-        )
-        canvas = getattr(self, "canvas", None)
-        large_image_view = getattr(self, "large_image_view", None)
-        dock = getattr(self, "vector_overlay_dock", None)
-        if (
-            current_overlay_id == selected_overlay_id
-            and current_pair_id == selected_pair_id
-        ):
-            if canvas is not None and hasattr(canvas, "setSelectedOverlayLandmarkPair"):
-                canvas.setSelectedOverlayLandmarkPair(selected_pair_id)
-            if large_image_view is not None and hasattr(
-                large_image_view, "set_selected_landmark_pair"
-            ):
-                large_image_view.set_selected_landmark_pair(selected_pair_id)
-            if isinstance(dock, VectorOverlayDockWidget):
-                dock.set_selected_pair(
-                    selected_overlay_id or current_overlay_id, selected_pair_id
-                )
-            return
-        self._selected_overlay_landmark_overlay_id = selected_overlay_id or None
-        self._selected_overlay_landmark_pair_id = selected_pair_id or None
-        if canvas is not None and hasattr(canvas, "setSelectedOverlayLandmarkPair"):
-            canvas.setSelectedOverlayLandmarkPair(selected_pair_id)
-        if selected_overlay_id and selected_pair_id:
-            self._selectVectorOverlayPairShapes(selected_overlay_id, selected_pair_id)
-        if large_image_view is not None and hasattr(
-            large_image_view, "set_selected_landmark_pair"
-        ):
-            large_image_view.set_selected_landmark_pair(selected_pair_id)
-        if isinstance(dock, VectorOverlayDockWidget):
-            dock.set_selected_pair(
-                selected_overlay_id or current_overlay_id, selected_pair_id
-            )
 
     def _selectVectorOverlayPairShapes(self, overlay_id: str, pair_id: str) -> None:
-        overlay_shape = None
-        for shape in self._iter_overlay_shapes(overlay_id):
-            other = dict(getattr(shape, "other_data", {}) or {})
-            if str(other.get("overlay_landmark_pair_id") or "") == str(pair_id):
-                overlay_shape = shape
-                break
-        image_shape = self._find_image_landmark_pair_shape(pair_id)
-        selected_shapes = [
-            shape for shape in (overlay_shape, image_shape) if shape is not None
-        ]
-        if len(selected_shapes) != 2:
-            return
-        canvas = getattr(self, "canvas", None)
-        self._vector_overlay_pair_sync_in_progress = True
-        try:
-            if canvas is not None and hasattr(canvas, "selectShapes"):
-                canvas.selectShapes(selected_shapes)
-            elif canvas is not None:
-                canvas.selectedShapes = list(selected_shapes)
-            if hasattr(self, "shapeSelectionChanged"):
-                self.shapeSelectionChanged(selected_shapes)
-        finally:
-            self._vector_overlay_pair_sync_in_progress = False
+        _vector_overlay_dock_controller_for(self).select_pair_shapes(
+            overlay_id, pair_id
+        )
 
     def _currentVectorOverlayId(self) -> str | None:
-        dock = getattr(self, "vector_overlay_dock", None)
-        if isinstance(dock, VectorOverlayDockWidget):
-            return dock._selected_overlay_id()
-        overlays = self.listVectorOverlays()
-        if len(overlays) == 1:
-            return str((overlays[0] or {}).get("id") or "")
-        return None
+        return _vector_overlay_dock_controller_for(self).current_overlay_id()
 
     def importSvgOverlay(self, _value: bool = False) -> None:
         if self.image is None or self.image.isNull():
@@ -1570,105 +1224,25 @@ class VectorOverlayMixin:
         )
 
     def _overlay_bounds_center(self, overlay_id: str) -> tuple[float, float]:
-        points = []
-        for shape in self._iter_overlay_shapes(overlay_id):
-            points.extend(
-                [
-                    (float(point.x()), float(point.y()))
-                    for point in getattr(shape, "points", [])
-                ]
-            )
-        return points_bounds_center(points)
+        return _vector_overlay_dock_controller_for(self).overlay_bounds_center(
+            overlay_id
+        )
 
     def _sync_overlay_visibility_items(self, overlay_id: str, visible: bool) -> None:
-        label_list = getattr(self, "labelList", None)
-        if label_list is None:
-            return
-        with QtCore.QSignalBlocker(label_list):
-            for index in range(label_list.count()):
-                item = label_list.item(index)
-                shape = item.shape() if hasattr(item, "shape") else None
-                other = dict(getattr(shape, "other_data", {}) or {})
-                if other.get("overlay_id") != overlay_id:
-                    continue
-                item.setCheckState(
-                    QtCore.Qt.Checked if visible else QtCore.Qt.Unchecked
-                )
+        _vector_overlay_dock_controller_for(self).sync_overlay_visibility_items(
+            overlay_id, visible
+        )
 
     def setAllVectorOverlaysVisible(self, visible: bool) -> int:
-        if not isinstance(getattr(self, "otherData", None), dict):
-            return 0
-        overlays = list(self.otherData.get("svg_overlays") or [])
-        if not overlays:
-            self._syncVectorOverlayActionState()
-            return 0
-
-        visible_flag = bool(visible)
-        changed = 0
-        for idx, overlay in enumerate(overlays):
-            current = dict(overlay or {})
-            overlay_id = str(current.get("id") or "")
-            transform = overlay_transform_from_dict(current.get("transform"))
-            if transform.visible == visible_flag:
-                continue
-            target_transform = OverlayTransform(
-                tx=transform.tx,
-                ty=transform.ty,
-                sx=transform.sx,
-                sy=transform.sy,
-                rotation_deg=transform.rotation_deg,
-                opacity=transform.opacity,
-                visible=visible_flag,
-                z_order=transform.z_order,
-            )
-            current["transform"] = overlay_transform_to_dict(target_transform)
-            metadata = dict(current.get("metadata") or {})
-            metadata["transform"] = dict(current["transform"])
-            current["metadata"] = metadata
-            overlays[idx] = current
-            for shape in self._iter_overlay_shapes(overlay_id):
-                other = dict(getattr(shape, "other_data", {}) or {})
-                other["overlay_visible"] = visible_flag
-                other["overlay_document_transform"] = overlay_transform_to_dict(
-                    target_transform
-                )
-                shape.other_data = other
-                shape.visible = visible_flag
-            self._sync_overlay_visibility_items(overlay_id, visible_flag)
-            changed += 1
-
-        if changed <= 0:
-            self._syncVectorOverlayActionState()
-            return 0
-
-        self.otherData["svg_overlays"] = overlays
-        canvas = getattr(self, "canvas", None)
-        if canvas is not None:
-            canvas.update()
-        self._queueVectorOverlayLargeImageRefresh(sync_document=True)
-        self._refreshVectorOverlayDock()
-        self._syncVectorOverlayActionState()
-        if hasattr(self, "setDirty"):
-            self.setDirty()
-        return changed
+        return _vector_overlay_dock_controller_for(self).set_all_overlays_visible(
+            visible
+        )
 
     def toggleVectorOverlaysVisible(self, value: bool = False) -> None:
-        self.setAllVectorOverlaysVisible(bool(value))
+        _vector_overlay_dock_controller_for(self).toggle_overlays_visible(value)
 
     def _syncVectorOverlayActionState(self) -> None:
-        actions = getattr(self, "actions", None)
-        action = getattr(actions, "toggle_vector_overlays_visible", None)
-        if action is None:
-            return
-        overlays = self.listVectorOverlays()
-        enabled = bool(overlays)
-        checked = enabled and all(
-            bool(dict(overlay.get("transform") or {}).get("visible", True))
-            for overlay in overlays
-        )
-        with QtCore.QSignalBlocker(action):
-            action.setEnabled(enabled)
-            action.setChecked(bool(checked))
+        _vector_overlay_dock_controller_for(self).sync_action_state()
 
     def setVectorOverlayTransform(
         self,
@@ -1684,198 +1258,38 @@ class VectorOverlayMixin:
         z_order: int | None = None,
         refresh_dock: bool = True,
     ) -> bool:
-        overlay_index, current_record = self._overlay_record_model(overlay_id)
-        if overlay_index is None or current_record is None:
-            return False
-
-        current_transform = current_record.transform
-        target_transform = OverlayTransform(
-            tx=current_transform.tx if tx is None else float(tx),
-            ty=current_transform.ty if ty is None else float(ty),
-            sx=current_transform.sx if sx is None else float(sx),
-            sy=current_transform.sy if sy is None else float(sy),
-            rotation_deg=(
-                current_transform.rotation_deg
-                if rotation_deg is None
-                else float(rotation_deg)
-            ),
-            opacity=current_transform.opacity if opacity is None else float(opacity),
-            visible=current_transform.visible if visible is None else bool(visible),
-            z_order=current_transform.z_order if z_order is None else int(z_order),
+        return _vector_overlay_dock_controller_for(self).set_overlay_transform(
+            overlay_id,
+            tx=tx,
+            ty=ty,
+            sx=sx,
+            sy=sy,
+            rotation_deg=rotation_deg,
+            opacity=opacity,
+            visible=visible,
+            z_order=z_order,
+            refresh_dock=refresh_dock,
         )
-        if abs(target_transform.sx) < 1e-8 or abs(target_transform.sy) < 1e-8:
-            raise ValueError("Overlay scale must be non-zero")
-
-        pivot = self._overlay_bounds_center(overlay_id)
-        affine_delta = overlay_delta_matrix(
-            current_transform, target_transform, pivot=pivot
-        )
-        has_geometry_delta = not (
-            current_transform.tx == target_transform.tx
-            and current_transform.ty == target_transform.ty
-            and current_transform.sx == target_transform.sx
-            and current_transform.sy == target_transform.sy
-            and current_transform.rotation_deg == target_transform.rotation_deg
-        )
-        for shape in self._iter_overlay_shapes(overlay_id):
-            if has_geometry_delta:
-                apply_affine_to_shape_points(shape, affine_delta)
-            other = dict(getattr(shape, "other_data", {}) or {})
-            other["overlay_visible"] = target_transform.visible
-            other["overlay_opacity"] = target_transform.opacity
-            other["overlay_z_order"] = target_transform.z_order
-            other["overlay_document_transform"] = overlay_transform_to_dict(
-                target_transform
-            )
-            shape.other_data = other
-            shape.visible = bool(target_transform.visible)
-
-        records = self._overlay_records()
-        current_record.transform = target_transform
-        metadata = dict(current_record.metadata or {})
-        metadata["transform"] = overlay_transform_to_dict(target_transform)
-        current_record.metadata = metadata
-        current_record.editable_shapes = [
-            self._editable_shape_vector(shape)
-            for shape in self._iter_overlay_shapes(overlay_id)
-        ]
-        records[overlay_index] = current_record
-        self._set_overlay_records(records)
-
-        canvas = getattr(self, "canvas", None)
-        if canvas is not None:
-            canvas.update()
-        self._queueVectorOverlayLargeImageRefresh(sync_document=True)
-        self._applySelectedVectorOverlayPairHighlight(
-            overlay_id, getattr(self, "_selected_overlay_landmark_pair_id", None)
-        )
-        self._sync_overlay_visibility_items(overlay_id, target_transform.visible)
-        if refresh_dock:
-            self._refreshVectorOverlayDock()
-        self._syncVectorOverlayActionState()
-        if hasattr(self, "setDirty"):
-            self.setDirty()
-        return True
 
     def alignVectorOverlayFromLandmarks(self, overlay_id: str) -> int:
-        overlay_index, current_record = self._overlay_record_model(overlay_id)
-        if overlay_index is None or current_record is None:
-            return 0
-
-        pairs = self._collect_overlay_landmark_pairs(overlay_id)
-        if len(pairs) < 3:
-            raise ValueError(
-                "Need at least 3 matching point landmarks shared by label/group_id"
-            )
-
-        source = [src for src, _dst, _key in pairs]
-        target = [dst for _src, dst, _key in pairs]
-        matrix = solve_affine_from_landmarks(source, target)
-
-        for shape in self._iter_overlay_shapes(overlay_id):
-            apply_affine_to_shape_points(shape, matrix)
-            other = dict(getattr(shape, "other_data", {}) or {})
-            other["overlay_landmark_alignment_matrix"] = matrix.tolist()
-            other["overlay_landmark_pair_count"] = len(pairs)
-            shape.other_data = other
-
-        current_transform = current_record.transform
-        reset_transform = OverlayTransform(
-            opacity=current_transform.opacity,
-            visible=current_transform.visible,
-            z_order=current_transform.z_order,
+        return _vector_overlay_dock_controller_for(self).align_from_landmarks(
+            overlay_id
         )
-        metadata = dict(current_record.metadata or {})
-        metadata["transform"] = overlay_transform_to_dict(reset_transform)
-        metadata["landmark_alignment"] = {
-            "affine_matrix": np.asarray(matrix, dtype=float).tolist(),
-            "pair_count": len(pairs),
-            "keys": [list(key) for _src, _dst, key in pairs],
-        }
-        records = self._overlay_records()
-        current_record.transform = reset_transform
-        current_record.metadata = metadata
-        current_record.editable_shapes = [
-            self._editable_shape_vector(shape)
-            for shape in self._iter_overlay_shapes(overlay_id)
-        ]
-        records[overlay_index] = current_record
-        self._set_overlay_records(records)
-        self._sync_overlay_record_landmark_pairs(overlay_id)
-
-        canvas = getattr(self, "canvas", None)
-        if canvas is not None:
-            canvas.update()
-        self._queueVectorOverlayLargeImageRefresh(sync_document=True)
-        self._applySelectedVectorOverlayPairHighlight(
-            overlay_id, getattr(self, "_selected_overlay_landmark_pair_id", None)
-        )
-        self._refreshVectorOverlayDock()
-        if hasattr(self, "setDirty"):
-            self.setDirty()
-        return len(pairs)
 
     def pairSelectedVectorOverlayLandmarks(self, overlay_id: str) -> str:
-        candidate = self._selected_point_pair_candidate(overlay_id)
-        if candidate is None:
-            raise ValueError(
-                "Select exactly two point shapes: one overlay point and one image point."
-            )
-        overlay_shape, image_shape = candidate
-        pair_id = f"overlay_pair_{uuid4().hex}"
-        for shape in (overlay_shape, image_shape):
-            other = dict(getattr(shape, "other_data", {}) or {})
-            other["overlay_landmark_pair_id"] = pair_id
-            shape.other_data = other
-        canvas = getattr(self, "canvas", None)
-        if canvas is not None:
-            canvas.update()
-        self._sync_overlay_record_landmark_pairs(overlay_id)
-        self._queueVectorOverlayLargeImageRefresh(sync_document=True)
-        self._applySelectedVectorOverlayPairHighlight(overlay_id, pair_id)
-        self._refreshVectorOverlayDock()
-        if hasattr(self, "setDirty"):
-            self.setDirty()
-        return pair_id
+        return _vector_overlay_dock_controller_for(self).pair_selected_landmarks(
+            overlay_id
+        )
 
     def removeVectorOverlayLandmarkPair(self, overlay_id: str, pair_id: str) -> bool:
-        removed = False
-        for shape in list(self._iter_overlay_shapes(overlay_id)) + list(
-            self._iter_non_overlay_shapes()
-        ):
-            other = dict(getattr(shape, "other_data", {}) or {})
-            if str(other.get("overlay_landmark_pair_id") or "") != str(pair_id):
-                continue
-            other.pop("overlay_landmark_pair_id", None)
-            shape.other_data = other
-            removed = True
-        if removed:
-            canvas = getattr(self, "canvas", None)
-            if canvas is not None:
-                canvas.update()
-            self._sync_overlay_record_landmark_pairs(overlay_id)
-            self._queueVectorOverlayLargeImageRefresh(sync_document=True)
-            if str(
-                getattr(self, "_selected_overlay_landmark_pair_id", "") or ""
-            ) == str(pair_id):
-                self._applySelectedVectorOverlayPairHighlight(overlay_id, None)
-            self._refreshVectorOverlayDock()
-            if hasattr(self, "setDirty"):
-                self.setDirty()
-        return removed
+        return _vector_overlay_dock_controller_for(self).remove_landmark_pair(
+            overlay_id, pair_id
+        )
 
     def clearVectorOverlayLandmarkPairs(self, overlay_id: str) -> int:
-        pair_ids = set()
-        for shape in self._iter_overlay_shapes(overlay_id):
-            other = dict(getattr(shape, "other_data", {}) or {})
-            pair_id = str(other.get("overlay_landmark_pair_id") or "")
-            if pair_id:
-                pair_ids.add(pair_id)
-        removed = 0
-        for pair_id in pair_ids:
-            if self.removeVectorOverlayLandmarkPair(overlay_id, pair_id):
-                removed += 1
-        return removed
+        return _vector_overlay_dock_controller_for(self).clear_landmark_pairs(
+            overlay_id
+        )
 
     def exportVectorOverlay(
         self,
@@ -1884,49 +1298,8 @@ class VectorOverlayMixin:
         overlay_id: str | None = None,
         output_path: str | None = None,
     ) -> str | None:
-        resolved_overlay_id = str(overlay_id or self._currentVectorOverlayId() or "")
-        if not resolved_overlay_id:
-            if hasattr(self, "errorMessage"):
-                self.errorMessage(
-                    self.tr("Export Vector Overlay"),
-                    self.tr("Select or import an overlay before exporting."),
-                )
-            return None
-        document = self.buildVectorOverlayDocument(resolved_overlay_id)
-        if document is None:
-            if hasattr(self, "errorMessage"):
-                self.errorMessage(
-                    self.tr("Export Vector Overlay"),
-                    self.tr(
-                        "Could not find the selected overlay in the current project."
-                    ),
-                )
-            return None
-
-        target = output_path
-        if not target:
-            suggested = f"{Path(document.source_path or 'overlay').stem}_corrected.svg"
-            target, _ = QtWidgets.QFileDialog.getSaveFileName(
-                self,
-                self.tr("Export Vector Overlay"),
-                str(Path(self.lastOpenDir or Path.home()) / suggested),
-                self.tr(
-                    "SVG files (*.svg);;Overlay JSON files (*.json);;LabelMe JSON files (*.labelme.json)"
-                ),
-            )
-        if not target:
-            return None
-
-        suffix = Path(target).suffix.lower()
-        target_name = Path(target).name.lower()
-        if target_name.endswith(".labelme.json"):
-            exported = export_overlay_document_labelme(document, target)
-        elif suffix == ".json":
-            exported = export_overlay_document_json(document, target)
-        else:
-            exported = export_overlay_document_svg(document, target)
-        self.lastOpenDir = str(exported.parent)
-        self._postVectorOverlayStatus(
-            self.tr("Exported corrected overlay to %s") % str(exported.name)
+        return _vector_overlay_dock_controller_for(self).export_overlay(
+            _value,
+            overlay_id=overlay_id,
+            output_path=output_path,
         )
-        return str(exported)

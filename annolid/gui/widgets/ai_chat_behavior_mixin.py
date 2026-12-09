@@ -38,6 +38,7 @@ from annolid.gui.widgets.ai_chat_behavior_helpers import (
     _merge_fallback_behavior_predictions,
     _resolve_video_metadata_for_behavior,
 )
+from annolid.gui.qt_threads import anchor_thread, configure_worker_thread_stack
 from annolid.gui.widgets.behavior_slash_dialog import BehaviorSlashDialog
 from annolid.gui.workers import FlexibleWorker
 from annolid.services.behavior_labeling import (
@@ -1152,7 +1153,7 @@ class AIChatBehaviorMixin:
                 on_progress=_on_progress,
             )
 
-        thread = QtCore.QThread()
+        thread = configure_worker_thread_stack(QtCore.QThread())
         worker = FlexibleWorker(_worker_fn)
         worker.moveToThread(thread)
         thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
@@ -1166,9 +1167,11 @@ class AIChatBehaviorMixin:
             self._on_behavior_describe_finished, QtCore.Qt.QueuedConnection
         )
         worker.finished_signal.connect(thread.quit, QtCore.Qt.QueuedConnection)
-        worker.finished_signal.connect(worker.deleteLater, QtCore.Qt.QueuedConnection)
-        thread.finished.connect(self._clear_behavior_label_thread_refs)
-        thread.finished.connect(thread.deleteLater)
+        anchor_thread(
+            thread,
+            worker,
+            on_finished=self._clear_behavior_label_thread_refs,
+        )
 
         self._behavior_label_worker = worker
         self._behavior_label_thread = thread

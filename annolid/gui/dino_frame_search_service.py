@@ -11,7 +11,11 @@ from PIL import Image
 from qtpy import QtCore
 
 from annolid.features import Dinov3Config, Dinov3FeatureExtractor
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.qt_threads import (
+    anchor_thread,
+    configure_worker_thread_stack,
+    retire_thread,
+)
 from annolid.infrastructure import AnnotationStore
 
 logger = logging.getLogger(__name__)
@@ -168,15 +172,20 @@ class DinoFrameSearchService(QtCore.QObject):
     def __init__(self, parent: Optional[QtCore.QObject] = None) -> None:
         super().__init__(parent)
         self._settings = getattr(parent, "settings", None)
-        self._thread = configure_worker_thread_stack(QtCore.QThread(self))
+        self._thread = configure_worker_thread_stack(QtCore.QThread())
         self._worker = _DinoFrameSearchWorker()
         self._worker.moveToThread(self._thread)
+        anchor_thread(self._thread, self._worker)
         self._request_search.connect(self._worker.search)
         self._worker.finished.connect(self._handle_finished)
         self._worker.error.connect(self._handle_error)
         self._worker.progress.connect(self.progress)
+        self.destroyed.connect(self._retire_on_destroyed)
         self._thread.start()
         self._busy = False
+
+    def _retire_on_destroyed(self, *_args: object) -> None:
+        self.close()
 
     def is_busy(self) -> bool:
         return bool(self._busy)
@@ -221,11 +230,9 @@ class DinoFrameSearchService(QtCore.QObject):
         self.error.emit(message)
 
     def close(self) -> None:
-        try:
-            self._thread.quit()
-            self._thread.wait(2000)
-        except (AttributeError, RuntimeError, TypeError):
-            logger.debug(
-                "Failed to stop DinoFrameSearchService worker thread cleanly",
-                exc_info=True,
-            )
+        thread = getattr(self, "_thread", None)
+        worker = getattr(self, "_worker", None)
+        self._thread = None
+        self._worker = None
+        if thread is not None:
+            retire_thread(thread, worker, wait_ms=2000, delete_later=True)

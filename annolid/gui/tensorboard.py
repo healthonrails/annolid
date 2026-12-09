@@ -860,25 +860,11 @@ class TensorBoardEmbedWidget(QtWidgets.QWidget):
                 worker.cancelled.disconnect(self._on_worker_cancelled)
             with contextlib.suppress(Exception):
                 worker.request_cancel()
-        still_running = False
         if thread is not None:
-            with contextlib.suppress(Exception):
-                if thread.isRunning():
-                    thread.quit()
-                    thread.wait(3000)
-                still_running = bool(thread.isRunning())
-            if still_running:
-                # Defer QThread/worker destruction until the thread finishes so Qt
-                # never aborts with "QThread: Destroyed while thread is still running".
-                with contextlib.suppress(Exception):
-                    thread.finished.connect(thread.deleteLater)
-                if worker is not None:
-                    with contextlib.suppress(Exception):
-                        thread.finished.connect(worker.deleteLater)
-            else:
-                with contextlib.suppress(Exception):
-                    thread.deleteLater()
-        if worker is not None and not still_running:
+            from annolid.gui.qt_threads import retire_thread
+
+            retire_thread(thread, worker, wait_ms=3000, delete_later=True)
+        elif worker is not None:
             with contextlib.suppress(Exception):
                 worker.deleteLater()
 
@@ -932,6 +918,11 @@ class TensorBoardEmbedWidget(QtWidgets.QWidget):
         self.placeholder_browser_btn.setVisible(False)
         self._set_state("starting", self.tr("Starting TensorBoard…"))
 
+        from annolid.gui.qt_threads import (
+            anchor_thread,
+            configure_worker_thread_stack,
+        )
+
         worker = TensorBoardLaunchWorker(
             generation=generation,
             log_dir=log_dir,
@@ -940,15 +931,16 @@ class TensorBoardEmbedWidget(QtWidgets.QWidget):
             host=host,
             ensure_runtime=False,
         )
-        thread = QtCore.QThread(self)
+        thread = configure_worker_thread_stack(QtCore.QThread())
         worker.moveToThread(thread)
+        anchor_thread(thread, worker)
         thread.started.connect(worker.run)
         worker.launched.connect(self._on_worker_launched)
         worker.failed.connect(self._on_worker_failed)
         worker.cancelled.connect(self._on_worker_cancelled)
-        worker.launched.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.cancelled.connect(thread.quit)
+        worker.launched.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.failed.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.cancelled.connect(thread.quit, QtCore.Qt.DirectConnection)
         thread.finished.connect(self._on_worker_thread_finished)
 
         self._worker = worker
@@ -959,15 +951,8 @@ class TensorBoardEmbedWidget(QtWidgets.QWidget):
     def _on_worker_thread_finished(self) -> None:
         thread = self.sender()
         if thread is self._worker_thread:
-            worker = self._worker
             self._worker = None
             self._worker_thread = None
-            if worker is not None:
-                with contextlib.suppress(Exception):
-                    worker.deleteLater()
-        if thread is not None:
-            with contextlib.suppress(Exception):
-                thread.deleteLater()
 
     def _target_url_for_session(self, session: TensorBoardSession) -> str:
         if self._pending_initial_plugin:
