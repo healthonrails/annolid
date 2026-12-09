@@ -15,13 +15,9 @@ def _default_resolve_handler() -> Callable[[str], Callable[..., Any]]:
     return _make_handler_resolver()
 
 
-def register_behavior_subparsers(
-    sub: Any,
-    resolve_handler: Optional[Callable[[str], Callable[..., Any]]] = None,
+def _register_behavior_analytics_subparsers(
+    sub: Any, resolve: Callable[[str], Callable[..., Any]]
 ) -> None:
-    """Register behavior analytics, BORIS, Glitter2, and unified report subparsers."""
-    resolve = resolve_handler or _default_resolve_handler()
-
     time_budget_p = sub.add_parser(
         "time-budget",
         help="Compute behavior time-budget and bout summaries from an event CSV.",
@@ -701,6 +697,10 @@ def register_behavior_subparsers(
     )
     bsearch_p.set_defaults(_handler=resolve("_cmd_behavior_search"))
 
+
+def _register_boris_glitter_report_subparsers(
+    sub: Any, resolve: Callable[[str], Callable[..., Any]]
+) -> None:
     boris_import_p = sub.add_parser(
         "boris-import",
         help="Import a BORIS (.boris) project into Annolid schema, event CSVs, and cohort manifest.",
@@ -1052,6 +1052,10 @@ def register_behavior_subparsers(
     )
     report_p.set_defaults(_handler=resolve("_cmd_unified_report"))
 
+
+def _register_study_blinding_social_subparsers(
+    sub: Any, resolve: Callable[[str], Callable[..., Any]]
+) -> None:
     timing_p = sub.add_parser(
         "check-timing",
         help="Audit a video for Variable Frame Rate (VFR) drift or dropped frames, with optional CFR export.",
@@ -1260,6 +1264,10 @@ def register_behavior_subparsers(
     study_status.set_defaults(_handler=resolve("_cmd_study"))
     study_p.set_defaults(_handler=resolve("_cmd_study"))
 
+
+def _register_motif_sync_moseq_subparsers(
+    sub: Any, resolve: Callable[[str], Callable[..., Any]]
+) -> None:
     motif_p = sub.add_parser(
         "discover-motifs",
         help="Discover unsupervised behavioral motifs (PCA + k-means++ + Markov transitions) from tracking CSV.",
@@ -1468,3 +1476,15 @@ def register_behavior_subparsers(
         "--json", action="store_true", help="Print structured JSON output."
     )
     kpms_p.set_defaults(_handler=resolve("_cmd_keypoint_moseq"))
+
+
+def register_behavior_subparsers(
+    sub: Any,
+    resolve_handler: Optional[Callable[[str], Callable[..., Any]]] = None,
+) -> None:
+    """Register behavior analytics, BORIS, Glitter2, and unified report subparsers."""
+    resolve = resolve_handler or _default_resolve_handler()
+    _register_behavior_analytics_subparsers(sub, resolve)
+    _register_boris_glitter_report_subparsers(sub, resolve)
+    _register_study_blinding_social_subparsers(sub, resolve)
+    _register_motif_sync_moseq_subparsers(sub, resolve)

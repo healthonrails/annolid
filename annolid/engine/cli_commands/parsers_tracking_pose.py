@@ -15,13 +15,9 @@ def _default_resolve_handler() -> Callable[[str], Callable[..., Any]]:
     return _make_handler_resolver()
 
 
-def register_tracking_pose_subparsers(
-    sub: Any,
-    resolve_handler: Optional[Callable[[str], Callable[..., Any]]] = None,
+def _register_trajectory_export_subparsers(
+    sub: Any, resolve: Callable[[str], Callable[..., Any]]
 ) -> None:
-    """Register tracking QC, kinematics, zone, body-part, and pose analytics subparsers."""
-    resolve = resolve_handler or _default_resolve_handler()
-
     kinematics_p = sub.add_parser(
         "kinematics",
         help="Compute calibrated trajectory kinematics, freezing bouts, and pairwise inter-animal metrics.",
@@ -279,6 +275,10 @@ def register_tracking_pose_subparsers(
     nwb_p.add_argument("--json", action="store_true", help="Print JSON summary.")
     nwb_p.set_defaults(_handler=resolve("_cmd_export_nwb"))
 
+
+def _register_zone_and_qc_subparsers(
+    sub: Any, resolve: Callable[[str], Callable[..., Any]]
+) -> None:
     zone_p = sub.add_parser(
         "zone-analysis",
         help="Compute ROI zone occupancy, entries, latencies, place preference, and social proximity summaries.",
@@ -673,6 +673,10 @@ def register_tracking_pose_subparsers(
     )
     repair_tracks_p.set_defaults(_handler=resolve("_cmd_repair_tracks"))
 
+
+def _register_body_part_subparsers(
+    sub: Any, resolve: Callable[[str], Callable[..., Any]]
+) -> None:
     seg_parts_p = sub.add_parser(
         "segment-body-parts",
         help="Segment anatomical body parts strictly inside tracked whole-animal instances.",
@@ -1108,6 +1112,10 @@ def register_tracking_pose_subparsers(
     bench_bp_p.add_argument("--json", action="store_true")
     bench_bp_p.set_defaults(_handler=resolve("_cmd_benchmark_body_parts"))
 
+
+def _register_pose_processing_subparsers(
+    sub: Any, resolve: Callable[[str], Callable[..., Any]]
+) -> None:
     eval_pose_p = sub.add_parser(
         "eval-pose",
         help="Evaluate pose predictions vs ground truth (DLC RMSE/p-cutoff, SLEAP percentiles, PCK, OKS mAP, L/R swaps).",
@@ -1573,6 +1581,10 @@ def register_tracking_pose_subparsers(
     )
     pose_kin_p.set_defaults(_handler=resolve("_cmd_pose_kinematics"))
 
+
+def _register_pose_render_bench_3d_subparsers(
+    sub: Any, resolve: Callable[[str], Callable[..., Any]]
+) -> None:
     render_pose_p = sub.add_parser(
         "render-pose-video",
         help="Render an offline labeled skeleton video (with color modes, p-cutoff, motion trails, and comparison overlay).",
@@ -2037,3 +2049,16 @@ def register_tracking_pose_subparsers(
     )
     tri3d_p.add_argument("--json", action="store_true", help="Print JSON output.")
     tri3d_p.set_defaults(_handler=resolve("_cmd_triangulate_3d"))
+
+
+def register_tracking_pose_subparsers(
+    sub: Any,
+    resolve_handler: Optional[Callable[[str], Callable[..., Any]]] = None,
+) -> None:
+    """Register tracking QC, kinematics, zone, body-part, and pose analytics subparsers."""
+    resolve = resolve_handler or _default_resolve_handler()
+    _register_trajectory_export_subparsers(sub, resolve)
+    _register_zone_and_qc_subparsers(sub, resolve)
+    _register_body_part_subparsers(sub, resolve)
+    _register_pose_processing_subparsers(sub, resolve)
+    _register_pose_render_bench_3d_subparsers(sub, resolve)

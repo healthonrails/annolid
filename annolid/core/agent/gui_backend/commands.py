@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from annolid.core.agent.web_intents import LIVE_WEB_INTENT_HINTS
 from annolid.core.agent.gui_backend.command_registry import (
@@ -629,16 +629,9 @@ def _extract_tutorial_level(text: str) -> str:
     return "intermediate"
 
 
-def parse_direct_gui_command(prompt: str) -> Dict[str, Any]:
-    text = str(prompt or "").strip()
-    if not text:
-        return {}
-    lower = text.lower()
-
-    slash_command = parse_direct_slash_command(text)
-    if slash_command:
-        return slash_command
-
+def _parse_image_model_tutorial_rename_command(
+    text: str, lower: str
+) -> Optional[Dict[str, Any]]:
     image_path = _extract_image_path_candidate(text)
     if image_path and re.search(
         r"\b(?:describe|caption|explain|analy[sz]e|inspect|find|look\s+at)\b",
@@ -750,6 +743,10 @@ def parse_direct_gui_command(prompt: str) -> Dict[str, Any]:
             args["new_path"] = ""
         return {"name": "rename_file", "args": args}
 
+    return None
+
+
+def _parse_citation_command(text: str, lower: str) -> Optional[Dict[str, Any]]:
     add_bibtex_match = re.search(
         r"\b(?:add|save|store|insert|append|import)\b[\s\S]*@[a-zA-Z][a-zA-Z0-9_-]*\s*[\{\(]",
         text,
@@ -880,6 +877,10 @@ def parse_direct_gui_command(prompt: str) -> Dict[str, Any]:
             },
         }
 
+    return None
+
+
+def _parse_video_behavior_command(text: str, lower: str) -> Optional[Dict[str, Any]]:
     workflow_match = re.search(
         r"\b(segment|track)\b\s+(?P<prompt>.+?)\s+(?:in|on)\s+(?P<path>.+)",
         text,
@@ -1167,6 +1168,11 @@ def parse_direct_gui_command(prompt: str) -> Dict[str, Any]:
             },
         }
 
+    return None
+
+
+def _parse_pdf_and_clawhub_command(text: str, lower: str) -> Optional[Dict[str, Any]]:
+    _ = text
     list_pdfs_match = re.search(
         r"\b(?:list|show|find|search)\b\s+(?:all\s+)?(?:the\s+)?(?:local\s+)?pdfs?\b",
         lower,
@@ -1239,6 +1245,12 @@ def parse_direct_gui_command(prompt: str) -> Dict[str, Any]:
             "args": {"query": query, "limit": 5},
         }
 
+    return None
+
+
+def _parse_schedule_dream_cron_command(
+    text: str, lower: str
+) -> Optional[Dict[str, Any]]:
     stop_stream_match = re.search(
         r"\b(?:stop|end|close)\b\s+(?:realtime|real[-\s]?time|stream)\b",
         lower,
@@ -1420,6 +1432,10 @@ def parse_direct_gui_command(prompt: str) -> Dict[str, Any]:
             },
         }
 
+    return None
+
+
+def _parse_realtime_stream_command(text: str, lower: str) -> Optional[Dict[str, Any]]:
     check_stream_health_match = re.search(
         r"\b(?:check|test|probe|verify|take|get|send|show)\b.*\b(?:camera|wireless\s+camera|stream(?:ing)?|rtsp|rtp|snapshot|photo|image|frame)\b",
         lower,
@@ -1582,6 +1598,12 @@ def parse_direct_gui_command(prompt: str) -> Dict[str, Any]:
                 },
             }
 
+    return None
+
+
+def _parse_navigation_and_open_command(
+    text: str, lower: str
+) -> Optional[Dict[str, Any]]:
     track_match = re.search(
         r"(?:track|predict)(?:\s+from\s+current)?\s+"
         r"(?:to|until)?\s*frame\s+(\d+)",
@@ -1823,6 +1845,12 @@ def parse_direct_gui_command(prompt: str) -> Dict[str, Any]:
     )
     if open_local_markdown_hint:
         return {"name": "open_url", "args": {"url": text}}
+    return None
+
+
+def _parse_fs_shell_update_vcs_command(
+    text: str, lower: str
+) -> Optional[Dict[str, Any]]:
     list_dir_match = re.match(
         r"\s*(?:list\s+directory|ls|dir)\s+(?P<path>[^\n]+?)\s*$",
         text,
@@ -2062,6 +2090,33 @@ def parse_direct_gui_command(prompt: str) -> Dict[str, Any]:
     ):
         return {"name": "github_pr_checks", "args": {}}
 
+    return None
+
+
+_DIRECT_GUI_COMMAND_PARSERS = (
+    _parse_image_model_tutorial_rename_command,
+    _parse_citation_command,
+    _parse_video_behavior_command,
+    _parse_pdf_and_clawhub_command,
+    _parse_schedule_dream_cron_command,
+    _parse_realtime_stream_command,
+    _parse_navigation_and_open_command,
+    _parse_fs_shell_update_vcs_command,
+)
+
+
+def parse_direct_gui_command(prompt: str) -> Dict[str, Any]:
+    text = str(prompt or "").strip()
+    if not text:
+        return {}
+    slash_command = parse_direct_slash_command(text)
+    if slash_command:
+        return slash_command
+    lower = text.lower()
+    for parser in _DIRECT_GUI_COMMAND_PARSERS:
+        parsed = parser(text, lower)
+        if parsed is not None:
+            return parsed
     return {}
 
 
