@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 import json
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional, Set, Tuple
+import shutil
+from typing import Any, Callable, Dict, Optional, Set, Tuple
 
 from annolid.utils.annotation_store import AnnotationStore
 from annolid.utils.atomic_io import atomic_write_json
@@ -22,12 +24,46 @@ class BatchRelabelResult:
     store_files_updated: int
     shapes_renamed: int
     records_updated: int
+    cancelled: bool = False
+    backups_created: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = asdict(self)
+        data["root"] = str(self.root)
+        return data
+
+
+def format_batch_relabel_result(summary: BatchRelabelResult) -> str:
+    tag = (
+        "CANCELLED"
+        if summary.cancelled
+        else ("DRY-RUN" if summary.dry_run else "RELABELED")
+    )
+    return (
+        f"[{tag}] {summary.root}: '{summary.old_label}' -> '{summary.new_label}'\n"
+        f"Shapes renamed: {summary.shapes_renamed} | "
+        f"JSON updated: {summary.json_files_updated}/{summary.json_files_scanned} | "
+        f"NDJSON stores updated: {summary.store_files_updated}/{summary.store_files_scanned} "
+        f"(records={summary.records_updated}, backups={summary.backups_created})"
+    )
+
+
+def _create_backup(path: Path) -> Path:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    candidate = path.with_name(f"{path.name}.{stamp}.bak")
+    counter = 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}.{stamp}.{counter}.bak")
+        counter += 1
+    shutil.copy2(path, candidate)
+    return candidate
 
 
 def _is_non_annotation_json(path: Path) -> bool:
     name = path.name.lower()
     return (
         name == "project.annolid.json"
+        or name.endswith(".idx.json")
         or name.endswith("_zones.json")
         or name.endswith("_tracking_stats.json")
     )
@@ -86,25 +122,29 @@ def _is_store_stub(payload: Dict[str, Any]) -> bool:
 
 
 def _process_labelme_json(
-    path: Path, old: str, new: str, *, dry_run: bool
-) -> Tuple[int, bool, Optional[int]]:
+    path: Path, old: str, new: str, *, dry_run: bool, backup: bool = False
+) -> Tuple[int, bool, Optional[int], bool]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
-        return 0, False, None
+        return 0, False, None, False
     if not isinstance(payload, dict):
-        return 0, False, None
+        return 0, False, None, False
     # Do not rewrite annotation-store stubs that only reference NDJSON.
     if _is_store_stub(payload):
-        return 0, False, None
+        return 0, False, None, False
 
     frame_num = AnnotationStore.frame_number_from_path(path)
     changed_shapes = _rename_shapes_in_payload(payload, old, new)
     if changed_shapes <= 0:
-        return 0, False, frame_num
+        return 0, False, frame_num, False
+    backed_up = False
     if not dry_run:
+        if backup:
+            _create_backup(path)
+            backed_up = True
         _write_json_atomic(path, payload)
-    return changed_shapes, True, frame_num
+    return changed_shapes, True, frame_num, backed_up
 
 
 def _process_annotation_store(
@@ -113,13 +153,14 @@ def _process_annotation_store(
     new: str,
     *,
     dry_run: bool,
+    backup: bool = False,
     skip_frames: Optional[Set[int]] = None,
-) -> Tuple[int, int, bool]:
+) -> Tuple[int, int, bool, bool]:
     store = AnnotationStore(path)
     try:
         records = store.iter_records()
     except Exception:
-        return 0, 0, False
+        return 0, 0, False, False
 
     changed_shapes = 0
     changed_records = 0
@@ -142,11 +183,15 @@ def _process_annotation_store(
             updates[frame_int] = candidate
 
     if changed_records <= 0:
-        return 0, 0, False
+        return 0, 0, False, False
 
+    backed_up = False
     if not dry_run:
+        if backup:
+            _create_backup(path)
+            backed_up = True
         store.update_frames(updates)
-    return changed_shapes, changed_records, True
+    return changed_shapes, changed_records, True, backed_up
 
 
 def collect_label_counts(
@@ -226,6 +271,9 @@ def run_batch_relabel(
     include_json_files: bool = True,
     include_annotation_stores: bool = True,
     dry_run: bool = False,
+    backup: bool = False,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> BatchRelabelResult:
     root_path = Path(root).expanduser().resolve()
     old = str(old_label or "").strip()
@@ -243,15 +291,29 @@ def run_batch_relabel(
     store_updated = 0
     shapes_renamed = 0
     records_updated = 0
+    backups_created = 0
     disk_frames_by_dir: Dict[Path, Set[int]] = {}
 
     if include_json_files:
-        for path in root_path.rglob("*.json"):
-            if not path.is_file() or _is_non_annotation_json(path):
-                continue
+        json_candidates = [
+            p
+            for p in sorted(root_path.rglob("*.json"))
+            if p.is_file() and not _is_non_annotation_json(p)
+        ]
+        total_j = len(json_candidates)
+        for idx, path in enumerate(json_candidates, start=1):
+            if cancel_check is not None and cancel_check():
+                break
+            if progress_cb is not None and (
+                idx == 1 or idx % 50 == 0 or idx == total_j
+            ):
+                progress_cb(
+                    int((idx / max(1, total_j)) * 50),
+                    f"Scanning JSON files ({idx}/{total_j})...",
+                )
             json_scanned += 1
-            changed_shapes, changed_file, frame_num = _process_labelme_json(
-                path, old, new, dry_run=dry_run
+            changed_shapes, changed_file, frame_num, backed_up = _process_labelme_json(
+                path, old, new, dry_run=dry_run, backup=backup
             )
             if frame_num is not None:
                 disk_frames_by_dir.setdefault(path.parent.resolve(), set()).add(
@@ -260,25 +322,43 @@ def run_batch_relabel(
             shapes_renamed += int(changed_shapes)
             if changed_file:
                 json_updated += 1
+            if backed_up:
+                backups_created += 1
 
-    if include_annotation_stores:
+    if include_annotation_stores and not (cancel_check is not None and cancel_check()):
         pattern = f"*{AnnotationStore.STORE_SUFFIX}"
-        for path in root_path.rglob(pattern):
-            if not path.is_file():
-                continue
+        store_candidates = [p for p in sorted(root_path.rglob(pattern)) if p.is_file()]
+        total_s = len(store_candidates)
+        for idx, path in enumerate(store_candidates, start=1):
+            if cancel_check is not None and cancel_check():
+                break
+            if progress_cb is not None:
+                progress_cb(
+                    50 + int((idx / max(1, total_s)) * 45),
+                    f"Scanning NDJSON store {path.name} ({idx}/{total_s})...",
+                )
             store_scanned += 1
             skip_frames = disk_frames_by_dir.get(path.parent.resolve())
-            changed_shapes, changed_rows, changed_file = _process_annotation_store(
-                path,
-                old,
-                new,
-                dry_run=dry_run,
-                skip_frames=skip_frames,
+            changed_shapes, changed_rows, changed_file, backed_up = (
+                _process_annotation_store(
+                    path,
+                    old,
+                    new,
+                    dry_run=dry_run,
+                    backup=backup,
+                    skip_frames=skip_frames,
+                )
             )
             shapes_renamed += int(changed_shapes)
             records_updated += int(changed_rows)
             if changed_file:
                 store_updated += 1
+            if backed_up:
+                backups_created += 1
+
+    cancelled = bool(cancel_check is not None and cancel_check())
+    if progress_cb is not None:
+        progress_cb(100, f"Renamed {shapes_renamed} shape(s).")
 
     return BatchRelabelResult(
         root=root_path,
@@ -291,4 +371,6 @@ def run_batch_relabel(
         store_files_updated=int(store_updated),
         shapes_renamed=int(shapes_renamed),
         records_updated=int(records_updated),
+        cancelled=cancelled,
+        backups_created=int(backups_created),
     )

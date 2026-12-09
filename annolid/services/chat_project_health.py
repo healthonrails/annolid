@@ -10,6 +10,10 @@ from annolid.services.annotation_ops import (
     compact_annotation_stores,
     diff_annotation_runs,
     format_compaction_results,
+    format_materialize_result,
+    format_merge_result,
+    materialize_annotation_store,
+    merge_annotation_runs,
 )
 from annolid.services.project_doctor import run_project_doctor
 
@@ -17,6 +21,8 @@ __all__ = [
     "run_chat_compact_slash_tool",
     "run_chat_diff_slash_tool",
     "run_chat_doctor_slash_tool",
+    "run_chat_materialize_slash_tool",
+    "run_chat_merge_slash_tool",
 ]
 
 
@@ -106,6 +112,8 @@ def run_chat_doctor_slash_tool(
     path: str = "",
     fix: bool = False,
     compact: bool = False,
+    dry_run: bool = False,
+    training_ready: bool = False,
     default_source: Optional[Path] = None,
     allowed_dir: Optional[Path] = None,
     allowed_read_roots: Optional[Sequence[str | Path]] = None,
@@ -114,16 +122,25 @@ def run_chat_doctor_slash_tool(
     if target is None:
         return {
             "ok": False,
-            "error": "No target folder found. Usage: /doctor /path/to/project [fix=true] [compact=true]",
+            "error": (
+                "No target folder found. Usage: /doctor /path/to/project "
+                "[fix=true] [compact=true] [dry_run=true] [training_ready=true]"
+            ),
         }
     try:
         resolved = _enforce_path_policy(
             target,
-            write=bool(fix or compact),
+            write=bool((fix or compact) and not dry_run),
             allowed_dir=allowed_dir,
             allowed_read_roots=allowed_read_roots,
         )
-        report = run_project_doctor(resolved, fix=bool(fix), compact=bool(compact))
+        report = run_project_doctor(
+            resolved,
+            fix=bool(fix),
+            compact=bool(compact),
+            dry_run=bool(dry_run),
+            training_ready=bool(training_ready),
+        )
     except (PermissionError, AnnotationStoreError, OSError) as exc:
         return {"ok": False, "error": str(exc)}
     return {
@@ -218,4 +235,138 @@ def run_chat_diff_slash_tool(
         "ok": True,
         "report": report.to_dict(),
         "summary_text": report.format_text(),
+    }
+
+
+def run_chat_materialize_slash_tool(
+    *,
+    source: str = "",
+    direction: str = "to-json",
+    output: str = "",
+    overwrite: bool = False,
+    dry_run: bool = True,
+    default_source: Optional[Path] = None,
+    allowed_dir: Optional[Path] = None,
+    allowed_read_roots: Optional[Sequence[str | Path]] = None,
+) -> Dict[str, Any]:
+    src = _resolve_target_path(source, default_source=default_source)
+    if src is None:
+        return {
+            "ok": False,
+            "error": (
+                "No source folder found. Usage: /materialize /path/to/results "
+                "[--to-json|--to-ndjson] [output=/path/to/out] [--apply] [--overwrite]"
+            ),
+        }
+    out_raw = _normalize_workspace_alias(output)
+    out_path = Path(out_raw).expanduser() if out_raw else None
+    try:
+        res_src = _enforce_path_policy(
+            src,
+            write=bool((not dry_run) and out_path is None),
+            allowed_dir=allowed_dir,
+            allowed_read_roots=allowed_read_roots,
+        )
+        res_out = (
+            _enforce_path_policy(
+                out_path,
+                write=not bool(dry_run),
+                allowed_dir=allowed_dir,
+                allowed_read_roots=allowed_read_roots,
+            )
+            if out_path is not None
+            else None
+        )
+        result = materialize_annotation_store(
+            res_src,
+            direction=str(direction or "to-json"),
+            output_path=res_out,
+            overwrite=bool(overwrite),
+            dry_run=bool(dry_run),
+        )
+    except (
+        PermissionError,
+        AnnotationStoreError,
+        FileNotFoundError,
+        ValueError,
+        OSError,
+    ) as exc:
+        return {"ok": False, "error": str(exc)}
+    return {
+        "ok": True,
+        "result": result.to_dict(),
+        "summary_text": format_materialize_result(result),
+    }
+
+
+def run_chat_merge_slash_tool(
+    *,
+    run_a: str = "",
+    run_b: str = "",
+    output: str = "",
+    strategy: str = "prefer-a",
+    output_format: str = "auto",
+    labels: str = "",
+    dry_run: bool = True,
+    default_source: Optional[Path] = None,
+    allowed_dir: Optional[Path] = None,
+    allowed_read_roots: Optional[Sequence[str | Path]] = None,
+) -> Dict[str, Any]:
+    path_a = _resolve_target_path(run_a, default_source=default_source)
+    path_b = _resolve_target_path(run_b, default_source=None)
+    out_raw = _normalize_workspace_alias(output)
+    out_path = Path(out_raw).expanduser() if out_raw else None
+    if path_a is None or path_b is None or out_path is None:
+        return {
+            "ok": False,
+            "error": (
+                "Usage: /merge <run_a> <run_b> output=<path> "
+                "[strategy=prefer-a|prefer-b|union] [format=ndjson|json] [--apply]"
+            ),
+        }
+    label_list = (
+        [tok.strip() for tok in str(labels).split(",") if tok.strip()]
+        if str(labels or "").strip()
+        else None
+    )
+    try:
+        res_a = _enforce_path_policy(
+            path_a,
+            write=False,
+            allowed_dir=allowed_dir,
+            allowed_read_roots=allowed_read_roots,
+        )
+        res_b = _enforce_path_policy(
+            path_b,
+            write=False,
+            allowed_dir=allowed_dir,
+            allowed_read_roots=allowed_read_roots,
+        )
+        res_out = _enforce_path_policy(
+            out_path,
+            write=not bool(dry_run),
+            allowed_dir=allowed_dir,
+            allowed_read_roots=allowed_read_roots,
+        )
+        result = merge_annotation_runs(
+            res_a,
+            res_b,
+            res_out,
+            strategy=str(strategy or "prefer-a"),
+            output_format=str(output_format or "auto"),
+            labels=label_list,
+            dry_run=bool(dry_run),
+        )
+    except (
+        PermissionError,
+        AnnotationStoreError,
+        FileNotFoundError,
+        ValueError,
+        OSError,
+    ) as exc:
+        return {"ok": False, "error": str(exc)}
+    return {
+        "ok": True,
+        "result": result.to_dict(),
+        "summary_text": format_merge_result(result),
     }

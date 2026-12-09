@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import html
 import json
 import math
 import os
@@ -26,6 +27,7 @@ from typing import (
 from annolid.infrastructure import (
     AnnotationStore,
     AnnotationStoreError,
+    atomic_write_json,
     atomic_write_text,
     iter_dual_source_frame_records,
 )
@@ -41,13 +43,21 @@ __all__ = [
     "CompactionResult",
     "FrameDiffSummary",
     "LabelDiffMetrics",
+    "MaterializeResult",
+    "MergeConflict",
+    "MergeResult",
     "compact_annotation_stores",
     "diff_annotation_runs",
     "discover_annotation_stores",
     "format_annotation_diff_report",
     "format_compaction_results",
+    "format_materialize_result",
+    "format_merge_result",
     "load_run_frame_shapes",
+    "materialize_annotation_store",
+    "merge_annotation_runs",
     "salvage_and_compact_store",
+    "write_diff_report_html",
     "write_diff_review_csv",
 ]
 
@@ -548,13 +558,23 @@ def load_run_frame_shapes(
         points = _extract_points(shape)
         if not points:
             continue
-        out.append(
-            {
-                "label": label,
-                "shape_type": str(shape.get("shape_type") or "polygon").strip().lower(),
-                "points": [[x, y] for x, y in points],
-            }
-        )
+        entry: Dict[str, Any] = {
+            "label": label,
+            "shape_type": str(shape.get("shape_type") or "polygon").strip().lower(),
+            "points": [[x, y] for x, y in points],
+        }
+        for opt_key in (
+            "group_id",
+            "flags",
+            "description",
+            "point_labels",
+            "mask",
+            "other_data",
+            "score",
+        ):
+            if opt_key in shape and shape[opt_key] is not None:
+                entry[opt_key] = shape[opt_key]
+        out.append(entry)
     return out
 
 
@@ -1108,6 +1128,597 @@ def write_diff_review_csv(
     out.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(out, buf.getvalue())
     return out
+
+
+def _fmt_html_metric(value: Optional[float], *, digits: int = 3) -> str:
+    if value is None:
+        return "&mdash;"
+    return f"{float(value):.{digits}f}"
+
+
+def write_diff_report_html(
+    report: AnnotationDiffReport, output_path: str | Path
+) -> Path:
+    """Write a self-contained offline HTML report for an ``AnnotationDiffReport``."""
+    s = report.summary
+    esc = html.escape
+    label_rows = "\n".join(
+        f"<tr><td>{esc(row.label)}</td>"
+        f"<td>{row.frames_in_a} / {row.frames_in_b}</td>"
+        f"<td>{row.matched_pairs}</td>"
+        f"<td>{row.unmatched_in_a} / {row.unmatched_in_b}</td>"
+        f"<td>{_fmt_html_metric(row.mean_bbox_iou)}</td>"
+        f"<td>{_fmt_html_metric(row.mean_mask_iou)}</td>"
+        f"<td>{_fmt_html_metric(row.mean_keypoint_distance_px, digits=2)}</td>"
+        f"<td>{_fmt_html_metric(row.mean_keypoint_oks)}</td></tr>"
+        for row in report.per_label
+    )
+    frame_rows = "\n".join(
+        f"<tr><td>{row.frame}</td>"
+        f"<td><span class='badge {esc(row.status)}'>{esc(row.status)}</span></td>"
+        f"<td>{row.divergence_score:.3f}</td>"
+        f"<td>{row.shapes_a} / {row.shapes_b}</td>"
+        f"<td>{_fmt_html_metric(row.mean_bbox_iou)}</td>"
+        f"<td>{_fmt_html_metric(row.mean_mask_iou)}</td>"
+        f"<td>{_fmt_html_metric(row.mean_keypoint_distance_px, digits=2)}</td>"
+        f"<td>{esc(', '.join(row.missing_labels) or '-')}</td>"
+        f"<td>{esc(', '.join(row.extra_labels) or '-')}</td></tr>"
+        for row in report.top_divergent_frames
+    )
+    doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Annolid Annotation Diff Report</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 24px; color: #1f2937; background: #f9fafb; }}
+  h1, h2 {{ color: #111827; }}
+  .meta {{ font-size: 0.92rem; color: #4b5563; margin-bottom: 16px; }}
+  .cards {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 20px; }}
+  .card {{ background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; }}
+  .card .k {{ font-size: 0.78rem; color: #6b7280; text-transform: uppercase; }}
+  .card .v {{ font-size: 1.3rem; font-weight: 600; margin-top: 4px; }}
+  table {{ width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #e5e7eb; margin-bottom: 24px; }}
+  th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid #e5e7eb; font-size: 0.9rem; }}
+  th {{ background: #f3f4f6; font-weight: 600; }}
+  .badge {{ display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 0.78rem; background: #e5e7eb; }}
+  .badge.divergent {{ background: #fee2e2; color: #991b1b; }}
+  .badge.only_in_a, .badge.only_in_b {{ background: #fef3c7; color: #92400e; }}
+</style>
+</head>
+<body>
+  <h1>Annolid Annotation Diff Report</h1>
+  <div class="meta">
+    <div><strong>Run A (Baseline):</strong> <code>{esc(report.run_a)}</code></div>
+    <div><strong>Run B (Candidate):</strong> <code>{esc(report.run_b)}</code></div>
+    <div><strong>IoU Threshold:</strong> {report.iou_threshold:.2f}</div>
+  </div>
+  <div class="cards">
+    <div class="card"><div class="k">Frames A / B</div><div class="v">{s.get("frames_in_a", 0)} / {s.get("frames_in_b", 0)}</div></div>
+    <div class="card"><div class="k">Matched Frames</div><div class="v">{s.get("matched_frames", 0)}</div></div>
+    <div class="card"><div class="k">Divergent Frames</div><div class="v">{s.get("divergent_frames", 0)}</div></div>
+    <div class="card"><div class="k">Mean BBox IoU</div><div class="v">{_fmt_html_metric(s.get("mean_bbox_iou"))}</div></div>
+    <div class="card"><div class="k">Mean Mask IoU</div><div class="v">{_fmt_html_metric(s.get("mean_mask_iou"))}</div></div>
+    <div class="card"><div class="k">Mean KP OKS</div><div class="v">{_fmt_html_metric(s.get("mean_keypoint_oks"))}</div></div>
+  </div>
+  <h2>Per-Label Agreement ({len(report.per_label)})</h2>
+  <table>
+    <thead><tr><th>Label</th><th>Frames A/B</th><th>Matched</th><th>Unmatched A/B</th><th>BBox IoU</th><th>Mask IoU</th><th>KP Dist (px)</th><th>KP OKS</th></tr></thead>
+    <tbody>{label_rows or "<tr><td colspan='8'>No labels found.</td></tr>"}</tbody>
+  </table>
+  <h2>Top Divergent Frames ({len(report.top_divergent_frames)})</h2>
+  <table>
+    <thead><tr><th>Frame</th><th>Status</th><th>Divergence</th><th>Shapes A/B</th><th>BBox IoU</th><th>Mask IoU</th><th>KP Dist (px)</th><th>Missing Labels</th><th>Extra Labels</th></tr></thead>
+    <tbody>{frame_rows or "<tr><td colspan='9'>No divergent frames found.</td></tr>"}</tbody>
+  </table>
+</body>
+</html>
+"""
+    out = Path(output_path).expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(out, doc)
+    return out
+
+
+@dataclass
+class MaterializeResult:
+    """Outcome summary for lossless dual-storage NDJSON <-> per-frame JSON sync."""
+
+    direction: str
+    source_path: str
+    output_path: str
+    dry_run: bool
+    frames_seen: int = 0
+    frames_written: int = 0
+    frames_skipped: int = 0
+    backup_path: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def _resolve_store_for_materialize(source: Path) -> Path:
+    if source.is_file() and (
+        source.name.endswith(STORE_SUFFIX) or source.suffix.lower() == ".ndjson"
+    ):
+        return source
+    if source.is_dir():
+        canonical = source / f"{source.name}{STORE_SUFFIX}"
+        if canonical.is_file():
+            return canonical
+        stores = discover_annotation_stores(source, recursive=False)
+        if stores:
+            return stores[0]
+    raise FileNotFoundError(f"No *_annotations.ndjson store found at {source}.")
+
+
+def materialize_annotation_store(
+    source: str | Path,
+    *,
+    direction: str = "to-json",
+    output_path: Optional[str | Path] = None,
+    overwrite: bool = False,
+    dry_run: bool = False,
+    backup: bool = True,
+    sort_by_frame: bool = True,
+    frames: Optional[Sequence[int]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> MaterializeResult:
+    """Losslessly sync between ``*_annotations.ndjson`` and per-frame LabelMe ``.json`` files."""
+    mode = str(direction or "to-json").strip().lower()
+    if mode not in {"to-json", "to-ndjson"}:
+        raise ValueError(
+            f"Unsupported materialize direction {direction!r}; expected 'to-json' or 'to-ndjson'."
+        )
+    src = Path(source).expanduser()
+    if not src.exists():
+        raise FileNotFoundError(f"Source path does not exist: {src}")
+    frame_filter = {int(f) for f in frames} if frames is not None else None
+
+    if mode == "to-json":
+        store_path = _resolve_store_for_materialize(src)
+        out_dir = (
+            Path(output_path).expanduser()
+            if output_path is not None
+            else store_path.parent
+        )
+        prefix = store_path.name
+        if prefix.endswith(STORE_SUFFIX):
+            prefix = prefix[: -len(STORE_SUFFIX)]
+        elif prefix.endswith(".ndjson"):
+            prefix = prefix[: -len(".ndjson")]
+        prefix = prefix or out_dir.name
+
+        store = AnnotationStore(store_path)
+        records = store.iter_records()
+        items = list(records.items()) if isinstance(records, Mapping) else list(records)
+        ordered: List[Tuple[int, Dict[str, Any]]] = []
+        for frame_key, payload in items:
+            try:
+                fnum = int(frame_key)
+            except (TypeError, ValueError):
+                continue
+            if frame_filter is not None and fnum not in frame_filter:
+                continue
+            if isinstance(payload, dict):
+                ordered.append((fnum, payload))
+        if sort_by_frame:
+            ordered.sort(key=lambda pair: pair[0])
+
+        written = 0
+        skipped = 0
+        total = len(ordered)
+        if not dry_run:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        for idx, (fnum, payload) in enumerate(ordered, start=1):
+            if cancel_check is not None and cancel_check():
+                break
+            if progress_cb is not None and (idx == 1 or idx % 50 == 0 or idx == total):
+                progress_cb(
+                    int((idx / max(1, total)) * 100),
+                    f"Materializing frame {fnum} ({idx}/{total})...",
+                )
+            dest_file = out_dir / f"{prefix}_{fnum:09d}.json"
+            if dest_file.exists() and not overwrite:
+                skipped += 1
+                continue
+            if not dry_run:
+                atomic_write_json(dest_file, payload)
+            written += 1
+        if progress_cb is not None:
+            progress_cb(100, f"Materialized {written} JSON frame(s).")
+        return MaterializeResult(
+            direction="to-json",
+            source_path=str(store_path),
+            output_path=str(out_dir),
+            dry_run=dry_run,
+            frames_seen=len(ordered),
+            frames_written=written,
+            frames_skipped=skipped,
+        )
+
+    # direction == "to-ndjson"
+    if not src.is_dir():
+        raise ValueError(
+            "direction='to-ndjson' requires a directory of per-frame JSON files."
+        )
+    if output_path is not None:
+        out = Path(output_path).expanduser()
+        if out.suffix.lower() == ".ndjson" or out.name.endswith(STORE_SUFFIX):
+            target_store = out
+        else:
+            target_store = out / f"{out.name or src.name}{STORE_SUFFIX}"
+    else:
+        target_store = src / f"{src.name}{STORE_SUFFIX}"
+
+    disk_frames: Dict[int, Dict[str, Any]] = {}
+    for json_path in sorted(src.glob("*.json")):
+        if cancel_check is not None and cancel_check():
+            break
+        if json_path.name.endswith(".idx.json") or json_path.name in {
+            "project.annolid.json",
+            "manifest.json",
+            "metadata.json",
+            "config.json",
+        }:
+            continue
+        fnum = AnnotationStore.frame_number_from_path(json_path)
+        if fnum is None:
+            continue
+        if frame_filter is not None and int(fnum) not in frame_filter:
+            continue
+        try:
+            raw = json.loads(json_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        if isinstance(raw.get("annotation_store"), str) and "frame" in raw:
+            continue
+        disk_frames[int(fnum)] = raw
+
+    existing_frames: set[int] = set()
+    if target_store.is_file():
+        existing_store = AnnotationStore(target_store)
+        existing_records = existing_store.iter_records()
+        existing_keys = (
+            existing_records.keys()
+            if isinstance(existing_records, Mapping)
+            else (k for k, _ in existing_records)
+        )
+        for k in existing_keys:
+            try:
+                existing_frames.add(int(k))
+            except (TypeError, ValueError):
+                continue
+
+    to_write: List[Tuple[int, Dict[str, Any]]] = []
+    skipped = 0
+    for fnum in sorted(disk_frames.keys()):
+        if fnum in existing_frames and not overwrite:
+            skipped += 1
+            continue
+        to_write.append((fnum, disk_frames[fnum]))
+
+    backup_path: Optional[Path] = None
+    if not dry_run and to_write:
+        target_store.parent.mkdir(parents=True, exist_ok=True)
+        if backup and target_store.is_file():
+            backup_path = _create_timestamped_backup(target_store)
+        store = AnnotationStore(target_store)
+        total = len(to_write)
+        for idx, (fnum, payload) in enumerate(to_write, start=1):
+            if cancel_check is not None and cancel_check():
+                break
+            if progress_cb is not None and (idx == 1 or idx % 50 == 0 or idx == total):
+                progress_cb(
+                    int((idx / max(1, total)) * 90),
+                    f"Writing frame {fnum} to NDJSON ({idx}/{total})...",
+                )
+            store.put_frame(fnum, payload)
+        AnnotationStore.flush_active_buffers(target_store)
+        if sort_by_frame:
+            store.compact(
+                min_redundant_lines=0,
+                min_redundant_ratio=0.0,
+                sort_by_frame=True,
+            )
+    if progress_cb is not None:
+        progress_cb(100, f"Synced {len(to_write)} frame(s) into NDJSON store.")
+    return MaterializeResult(
+        direction="to-ndjson",
+        source_path=str(src),
+        output_path=str(target_store),
+        dry_run=dry_run,
+        frames_seen=len(disk_frames),
+        frames_written=len(to_write),
+        frames_skipped=skipped,
+        backup_path=str(backup_path) if backup_path is not None else None,
+    )
+
+
+def format_materialize_result(result: MaterializeResult) -> str:
+    tag = "DRY-RUN" if result.dry_run else "MATERIALIZED"
+    lines = [
+        f"[{tag}] {result.direction}: {result.source_path} -> {result.output_path}",
+        f"Frames: seen={result.frames_seen}, written={result.frames_written}, skipped={result.frames_skipped}",
+    ]
+    if result.backup_path:
+        lines.append(f"Backup: {result.backup_path}")
+    return "\n".join(lines)
+
+
+@dataclass
+class MergeConflict:
+    """Single overlapping-frame conflict encountered during multi-annotator merge."""
+
+    frame: int
+    shapes_a: int
+    shapes_b: int
+    resolution: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class MergeResult:
+    """Summary of merging two dual-storage annotation runs."""
+
+    run_a: str
+    run_b: str
+    output_path: str
+    strategy: str
+    output_format: str
+    dry_run: bool
+    frames_in_a: int = 0
+    frames_in_b: int = 0
+    frames_only_a: int = 0
+    frames_only_b: int = 0
+    frames_overlapping: int = 0
+    frames_conflicted: int = 0
+    frames_written: int = 0
+    backup_path: Optional[str] = None
+    conflicts: List[MergeConflict] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "run_a": self.run_a,
+            "run_b": self.run_b,
+            "output_path": self.output_path,
+            "strategy": self.strategy,
+            "output_format": self.output_format,
+            "dry_run": self.dry_run,
+            "frames_in_a": self.frames_in_a,
+            "frames_in_b": self.frames_in_b,
+            "frames_only_a": self.frames_only_a,
+            "frames_only_b": self.frames_only_b,
+            "frames_overlapping": self.frames_overlapping,
+            "frames_conflicted": self.frames_conflicted,
+            "frames_written": self.frames_written,
+            "backup_path": self.backup_path,
+            "conflicts": [c.to_dict() for c in self.conflicts],
+        }
+
+
+def _merge_shape_signature(shape: Mapping[str, Any]) -> Tuple[Any, ...]:
+    label = str(shape.get("label") or "").strip()
+    shape_type = str(shape.get("shape_type") or "polygon").strip().lower()
+    group_id = shape.get("group_id")
+    pts = tuple((round(x, 3), round(y, 3)) for x, y in _extract_points(shape))
+    return (label, shape_type, group_id, pts)
+
+
+def _filter_payload_shapes(
+    payload: Mapping[str, Any], allowed_labels: Optional[set[str]]
+) -> Dict[str, Any]:
+    copied = dict(payload)
+    raw_shapes = payload.get("shapes")
+    if not isinstance(raw_shapes, list):
+        copied["shapes"] = []
+        return copied
+    if allowed_labels is None:
+        copied["shapes"] = [dict(s) for s in raw_shapes if isinstance(s, Mapping)]
+    else:
+        copied["shapes"] = [
+            dict(s)
+            for s in raw_shapes
+            if isinstance(s, Mapping)
+            and str(s.get("label") or "").strip() in allowed_labels
+        ]
+    return copied
+
+
+def merge_annotation_runs(
+    run_a: str | Path,
+    run_b: str | Path,
+    output_path: str | Path,
+    *,
+    strategy: str = "prefer-a",
+    output_format: str = "auto",
+    labels: Optional[Sequence[str]] = None,
+    dry_run: bool = False,
+    backup: bool = True,
+    max_conflicts: int = 200,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> MergeResult:
+    """Merge two dual-storage annotation runs with explicit conflict resolution."""
+    merge_strategy = str(strategy or "prefer-a").strip().lower()
+    if merge_strategy not in {"prefer-a", "prefer-b", "union"}:
+        raise ValueError(
+            f"Unsupported merge strategy {strategy!r}; expected 'prefer-a', 'prefer-b', or 'union'."
+        )
+    out = Path(output_path).expanduser()
+    fmt = str(output_format or "auto").strip().lower()
+    if fmt == "auto":
+        fmt = "ndjson"
+    if fmt not in {"ndjson", "json"}:
+        raise ValueError(
+            f"Unsupported output_format {output_format!r}; expected 'ndjson' or 'json'."
+        )
+
+    if progress_cb is not None:
+        progress_cb(10, "Loading run A annotations...")
+    frames_a = _load_run_frames(run_a, cancel_check=cancel_check)
+    if progress_cb is not None:
+        progress_cb(30, "Loading run B annotations...")
+    frames_b = _load_run_frames(run_b, cancel_check=cancel_check)
+
+    allowed_labels = (
+        {str(lbl).strip() for lbl in labels if str(lbl).strip()} if labels else None
+    )
+    all_frames = sorted(set(frames_a.keys()) | set(frames_b.keys()))
+    merged_frames: Dict[int, Dict[str, Any]] = {}
+    conflicts: List[MergeConflict] = []
+    only_a = 0
+    only_b = 0
+    overlapping = 0
+    conflicted = 0
+
+    for frame in all_frames:
+        if cancel_check is not None and cancel_check():
+            break
+        in_a = frame in frames_a
+        in_b = frame in frames_b
+        if in_a and not in_b:
+            only_a += 1
+            merged_frames[frame] = _filter_payload_shapes(
+                frames_a[frame], allowed_labels
+            )
+            continue
+        if in_b and not in_a:
+            only_b += 1
+            merged_frames[frame] = _filter_payload_shapes(
+                frames_b[frame], allowed_labels
+            )
+            continue
+
+        overlapping += 1
+        pa = _filter_payload_shapes(frames_a[frame], allowed_labels)
+        pb = _filter_payload_shapes(frames_b[frame], allowed_labels)
+        sigs_a = {_merge_shape_signature(s) for s in pa["shapes"]}
+        sigs_b = {_merge_shape_signature(s) for s in pb["shapes"]}
+        differs = sigs_a != sigs_b
+        if differs:
+            conflicted += 1
+            if len(conflicts) < max(1, int(max_conflicts)):
+                conflicts.append(
+                    MergeConflict(
+                        frame=frame,
+                        shapes_a=len(pa["shapes"]),
+                        shapes_b=len(pb["shapes"]),
+                        resolution=merge_strategy,
+                    )
+                )
+        if merge_strategy == "prefer-a":
+            merged_frames[frame] = pa
+        elif merge_strategy == "prefer-b":
+            merged_frames[frame] = pb
+        else:
+            combined = dict(pa)
+            seen = set(sigs_a)
+            merged_shapes = list(pa["shapes"])
+            for shp in pb["shapes"]:
+                sig = _merge_shape_signature(shp)
+                if sig not in seen:
+                    seen.add(sig)
+                    merged_shapes.append(shp)
+            combined["shapes"] = merged_shapes
+            merged_frames[frame] = combined
+
+    if fmt == "ndjson":
+        target_path = (
+            out
+            if (out.suffix.lower() == ".ndjson" or out.name.endswith(STORE_SUFFIX))
+            else out / f"{out.name or 'merged'}{STORE_SUFFIX}"
+        )
+    else:
+        target_path = out
+
+    backup_path: Optional[Path] = None
+    written = len(merged_frames)
+    if not dry_run:
+        if fmt == "ndjson":
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            if backup and target_path.is_file():
+                backup_path = _create_timestamped_backup(target_path)
+            store = AnnotationStore(target_path)
+            total = len(merged_frames)
+            for idx, (fnum, payload) in enumerate(
+                sorted(merged_frames.items()), start=1
+            ):
+                if cancel_check is not None and cancel_check():
+                    break
+                if progress_cb is not None and (
+                    idx == 1 or idx % 50 == 0 or idx == total
+                ):
+                    progress_cb(
+                        40 + int((idx / max(1, total)) * 55),
+                        f"Writing merged frame {fnum} ({idx}/{total})...",
+                    )
+                store.put_frame(fnum, payload)
+            AnnotationStore.flush_active_buffers(target_path)
+            store.compact(
+                min_redundant_lines=0,
+                min_redundant_ratio=0.0,
+                sort_by_frame=True,
+            )
+        else:
+            target_path.mkdir(parents=True, exist_ok=True)
+            prefix = target_path.name or "frame"
+            total = len(merged_frames)
+            for idx, (fnum, payload) in enumerate(
+                sorted(merged_frames.items()), start=1
+            ):
+                if cancel_check is not None and cancel_check():
+                    break
+                if progress_cb is not None and (
+                    idx == 1 or idx % 50 == 0 or idx == total
+                ):
+                    progress_cb(
+                        40 + int((idx / max(1, total)) * 55),
+                        f"Writing merged JSON frame {fnum} ({idx}/{total})...",
+                    )
+                atomic_write_json(target_path / f"{prefix}_{fnum:09d}.json", payload)
+
+    if progress_cb is not None:
+        progress_cb(100, f"Merged {written} frame(s) ({conflicted} conflict(s)).")
+
+    return MergeResult(
+        run_a=str(Path(run_a).expanduser()),
+        run_b=str(Path(run_b).expanduser()),
+        output_path=str(target_path),
+        strategy=merge_strategy,
+        output_format=fmt,
+        dry_run=dry_run,
+        frames_in_a=len(frames_a),
+        frames_in_b=len(frames_b),
+        frames_only_a=only_a,
+        frames_only_b=only_b,
+        frames_overlapping=overlapping,
+        frames_conflicted=conflicted,
+        frames_written=written,
+        backup_path=str(backup_path) if backup_path is not None else None,
+        conflicts=conflicts,
+    )
+
+
+def format_merge_result(result: MergeResult) -> str:
+    tag = "DRY-RUN" if result.dry_run else "MERGED"
+    lines = [
+        f"[{tag}] ({result.strategy}, {result.output_format}) {result.run_a} + {result.run_b} -> {result.output_path}",
+        (
+            f"Frames: A={result.frames_in_a}, B={result.frames_in_b}, "
+            f"only_A={result.frames_only_a}, only_B={result.frames_only_b}, "
+            f"overlap={result.frames_overlapping}, conflicts={result.frames_conflicted}, "
+            f"total_merged={result.frames_written}"
+        ),
+    ]
+    if result.backup_path:
+        lines.append(f"Backup: {result.backup_path}")
+    return "\n".join(lines)
 
 
 def format_compaction_results(results: Sequence[CompactionResult]) -> str:

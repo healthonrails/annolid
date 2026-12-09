@@ -894,6 +894,11 @@ def _register_annotation_ops_subparsers(
         help="Optional path to export top divergent frames as a review-queue CSV.",
     )
     diff_p.add_argument(
+        "--report-html",
+        default=None,
+        help="Optional path to write a self-contained offline HTML diff report.",
+    )
+    diff_p.add_argument(
         "--output",
         default=None,
         help="Optional path to write full diff report JSON atomically.",
@@ -904,6 +909,156 @@ def _register_annotation_ops_subparsers(
         help="Print structured diff JSON to stdout.",
     )
     diff_p.set_defaults(_handler=resolve("_cmd_annotations_diff"))
+
+    mat_p = anno_sub.add_parser(
+        "materialize",
+        help="Losslessly sync between *_annotations.ndjson stores and per-frame LabelMe .json files.",
+    )
+    mat_p.add_argument(
+        "source",
+        help="NDJSON store / results directory (for --to-json) or directory of per-frame .json files (for --to-ndjson).",
+    )
+    dir_grp = mat_p.add_mutually_exclusive_group()
+    dir_grp.add_argument(
+        "--to-json",
+        dest="direction",
+        action="store_const",
+        const="to-json",
+        help="Materialize NDJSON records into per-frame LabelMe .json files (default).",
+    )
+    dir_grp.add_argument(
+        "--to-ndjson",
+        dest="direction",
+        action="store_const",
+        const="to-ndjson",
+        help="Sync per-frame LabelMe .json files into a canonical *_annotations.ndjson store.",
+    )
+    mat_p.set_defaults(direction="to-json")
+    mat_p.add_argument(
+        "--output",
+        "-o",
+        default=None,
+        help="Optional destination directory (for --to-json) or target store/directory (for --to-ndjson).",
+    )
+    mat_p.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Overwrite existing destination frame files/records (default: preserve existing seeds).",
+    )
+    mat_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview how many frames would be written/skipped without modifying files.",
+    )
+    mat_p.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="Skip creating a timestamped .bak backup before updating an existing NDJSON store.",
+    )
+    mat_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit materialize summary as JSON.",
+    )
+    mat_p.set_defaults(_handler=resolve("_cmd_annotations_materialize"))
+
+    merge_p = anno_sub.add_parser(
+        "merge",
+        help="Merge two dual-storage annotation runs with explicit conflict resolution.",
+    )
+    merge_p.add_argument(
+        "run_a", help="First (baseline) run directory or NDJSON store."
+    )
+    merge_p.add_argument(
+        "run_b", help="Second (candidate) run directory or NDJSON store."
+    )
+    merge_p.add_argument(
+        "--output",
+        "-o",
+        required=True,
+        help="Destination directory or *_annotations.ndjson store path.",
+    )
+    merge_p.add_argument(
+        "--strategy",
+        choices=("prefer-a", "prefer-b", "union"),
+        default="prefer-a",
+        help="Conflict resolution strategy for overlapping frames (default: prefer-a).",
+    )
+    merge_p.add_argument(
+        "--format",
+        dest="output_format",
+        choices=("auto", "ndjson", "json"),
+        default="auto",
+        help="Output storage format (default: auto -> ndjson).",
+    )
+    merge_p.add_argument(
+        "--labels",
+        default=None,
+        help="Optional comma-separated subset of labels to include.",
+    )
+    merge_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview merged frame and conflict counts without writing output.",
+    )
+    merge_p.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="Skip creating a timestamped .bak copy if the target NDJSON store already exists.",
+    )
+    merge_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit merge summary as JSON.",
+    )
+    merge_p.set_defaults(_handler=resolve("_cmd_annotations_merge"))
+
+    relabel_p = anno_sub.add_parser(
+        "relabel",
+        help="Atomically rename a shape label across LabelMe .json and *_annotations.ndjson stores.",
+    )
+    relabel_p.add_argument(
+        "path",
+        help="Root directory containing LabelMe .json and/or *_annotations.ndjson stores.",
+    )
+    relabel_p.add_argument(
+        "--from",
+        dest="old_label",
+        required=True,
+        help="Source label to rename (also updates compound '<old>:<part>' labels and parent_instance flags).",
+    )
+    relabel_p.add_argument(
+        "--to",
+        dest="new_label",
+        required=True,
+        help="Target replacement label.",
+    )
+    relabel_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview matching counts without modifying files.",
+    )
+    relabel_p.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="Skip creating timestamped .bak backups before modifying files.",
+    )
+    relabel_p.add_argument(
+        "--no-json",
+        action="store_true",
+        help="Skip updating standalone LabelMe .json files.",
+    )
+    relabel_p.add_argument(
+        "--no-store",
+        action="store_true",
+        help="Skip updating *_annotations.ndjson stores.",
+    )
+    relabel_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit relabel summary as JSON.",
+    )
+    relabel_p.set_defaults(_handler=resolve("_cmd_annotations_relabel"))
 
 
 def register_data_io_subparsers(

@@ -250,10 +250,14 @@ def test_router_dispatch_registry_handles_empty_and_unknown_commands() -> None:
             "exec_process",
         )
     }
-    assert len(gui_router._COMMAND_DISPATCH) == 65
-    assert {"doctor_slash", "compact_slash", "diff_slash"}.issubset(
-        gui_router._COMMAND_DISPATCH
-    )
+    assert len(gui_router._COMMAND_DISPATCH) == 67
+    assert {
+        "doctor_slash",
+        "compact_slash",
+        "diff_slash",
+        "materialize_slash",
+        "merge_slash",
+    }.issubset(gui_router._COMMAND_DISPATCH)
     assert asyncio.run(gui_router.execute_direct_gui_command({}, **kwargs)) == {
         "message": "",
         "payload": {},

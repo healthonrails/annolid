@@ -563,11 +563,20 @@ def _parse_doctor_command(text: str) -> Dict[str, Any]:
     positionals, kv, flags = _tokenize_slash_args(rest)
     fix = _parse_bool_flag(kv.get("fix"), default="--fix" in flags)
     compact = _parse_bool_flag(kv.get("compact"), default="--compact" in flags)
+    dry_run = _parse_bool_flag(
+        kv.get("dry_run") or kv.get("dry-run"), default="--dry-run" in flags
+    )
+    training_ready = _parse_bool_flag(
+        kv.get("training_ready") or kv.get("training-ready"),
+        default="--training-ready" in flags,
+    )
     path_val = str(kv.get("path") or (positionals[0] if positionals else "")).strip()
-    return {
-        "name": "doctor_slash",
-        "args": {"path": path_val, "fix": fix, "compact": compact},
-    }
+    args: Dict[str, Any] = {"path": path_val, "fix": fix, "compact": compact}
+    if dry_run:
+        args["dry_run"] = True
+    if training_ready:
+        args["training_ready"] = True
+    return {"name": "doctor_slash", "args": args}
 
 
 def _parse_compact_command(text: str) -> Dict[str, Any]:
@@ -641,6 +650,90 @@ def _parse_diff_command(text: str) -> Dict[str, Any]:
         except ValueError:
             pass
     return {"name": "diff_slash", "args": args}
+
+
+def _parse_materialize_command(text: str) -> Dict[str, Any]:
+    trimmed = str(text or "").strip()
+    lowered = trimmed.lower()
+    if lowered != "/materialize" and not lowered.startswith("/materialize "):
+        return {}
+    rest = trimmed[len("/materialize") :].strip()
+    positionals, kv, flags = _tokenize_slash_args(rest)
+    direction = str(kv.get("direction") or "").strip().lower()
+    if not direction:
+        if "--to-ndjson" in flags:
+            direction = "to-ndjson"
+        else:
+            direction = "to-json"
+    apply_flag = _parse_bool_flag(kv.get("apply"), default="--apply" in flags)
+    if "dry_run" in kv or "dry-run" in kv:
+        dry_run = _parse_bool_flag(kv.get("dry_run") or kv.get("dry-run"), default=True)
+    elif "--dry-run" in flags:
+        dry_run = True
+    else:
+        dry_run = not apply_flag
+    overwrite = _parse_bool_flag(kv.get("overwrite"), default="--overwrite" in flags)
+    source = str(
+        kv.get("source") or kv.get("path") or (positionals[0] if positionals else "")
+    ).strip()
+    output = str(
+        kv.get("output")
+        or kv.get("out")
+        or (positionals[1] if len(positionals) >= 2 else "")
+    ).strip()
+    return {
+        "name": "materialize_slash",
+        "args": {
+            "source": source,
+            "direction": direction,
+            "output": output,
+            "overwrite": overwrite,
+            "dry_run": dry_run,
+        },
+    }
+
+
+def _parse_merge_command(text: str) -> Dict[str, Any]:
+    trimmed = str(text or "").strip()
+    lowered = trimmed.lower()
+    if lowered != "/merge" and not lowered.startswith("/merge "):
+        return {}
+    rest = trimmed[len("/merge") :].strip()
+    positionals, kv, flags = _tokenize_slash_args(rest)
+    run_a = str(
+        kv.get("run_a") or (positionals[0] if len(positionals) >= 1 else "")
+    ).strip()
+    run_b = str(
+        kv.get("run_b") or (positionals[1] if len(positionals) >= 2 else "")
+    ).strip()
+    output = str(
+        kv.get("output")
+        or kv.get("out")
+        or (positionals[2] if len(positionals) >= 3 else "")
+    ).strip()
+    merge_strategy = str(kv.get("strategy") or "prefer-a").strip().lower()
+    output_format = (
+        str(kv.get("format") or kv.get("output_format") or "auto").strip().lower()
+    )
+    apply_flag = _parse_bool_flag(kv.get("apply"), default="--apply" in flags)
+    if "dry_run" in kv or "dry-run" in kv:
+        dry_run = _parse_bool_flag(kv.get("dry_run") or kv.get("dry-run"), default=True)
+    elif "--dry-run" in flags:
+        dry_run = True
+    else:
+        dry_run = not apply_flag
+    return {
+        "name": "merge_slash",
+        "args": {
+            "run_a": run_a,
+            "run_b": run_b,
+            "output": output,
+            "strategy": merge_strategy,
+            "output_format": output_format,
+            "labels": str(kv.get("labels") or "").strip(),
+            "dry_run": dry_run,
+        },
+    }
 
 
 DIRECT_SLASH_COMMAND_SPECS: Tuple[SlashCommandSpec, ...] = (
@@ -882,6 +975,30 @@ DIRECT_SLASH_COMMAND_SPECS: Tuple[SlashCommandSpec, ...] = (
             "'/diff /path/to/candidate iou=0.5 top_k=10'",
         ),
         parser=_parse_diff_command,
+    ),
+    SlashCommandSpec(
+        name="materialize",
+        aliases=("materialize",),
+        display="/materialize",
+        description="Losslessly sync between *_annotations.ndjson and per-frame LabelMe .json files",
+        insert="/materialize ",
+        examples=(
+            "'/materialize /path/to/results --to-json --apply'",
+            "'/materialize /path/to/json_dir --to-ndjson --apply'",
+        ),
+        parser=_parse_materialize_command,
+    ),
+    SlashCommandSpec(
+        name="merge",
+        aliases=("merge",),
+        display="/merge",
+        description="Merge two dual-storage annotation runs with conflict resolution (prefer-a/prefer-b/union)",
+        insert="/merge ",
+        examples=(
+            "'/merge /path/to/run_a /path/to/run_b output=/path/to/merged strategy=union'",
+            "'/merge /path/to/run_a /path/to/run_b output=/path/to/merged --apply'",
+        ),
+        parser=_parse_merge_command,
     ),
     SlashCommandSpec(
         name="capabilities",

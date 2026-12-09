@@ -100,7 +100,10 @@ from .paper_reporting import AnnolidPaperRunReportTool
 from .project_health import (
     AnnolidCompactAnnotationsTool,
     AnnolidDiffAnnotationRunsTool,
+    AnnolidMaterializeAnnotationsTool,
+    AnnolidMergeAnnotationsTool,
     AnnolidProjectDoctorTool,
+    AnnolidRelabelAnnotationsTool,
 )
 from .training import (
     AnnolidTrainHelpTool,
@@ -340,6 +343,9 @@ def _register_annolid_analysis_and_research_tools(
         AnnolidProjectDoctorTool,
         AnnolidCompactAnnotationsTool,
         AnnolidDiffAnnotationRunsTool,
+        AnnolidMaterializeAnnotationsTool,
+        AnnolidMergeAnnotationsTool,
+        AnnolidRelabelAnnotationsTool,
     ):
         register_tool(
             analytics_cls(

@@ -800,10 +800,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         args.path,
         fix=bool(getattr(args, "fix", False)),
         compact=bool(getattr(args, "compact", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
         backup=not bool(getattr(args, "no_backup", False)),
         recursive=not bool(getattr(args, "no_recursive", False)),
         max_issues=int(getattr(args, "max_issues", 500)),
         check_images=not bool(getattr(args, "skip_image_check", False)),
+        training_ready=bool(getattr(args, "training_ready", False)),
+        min_class_examples=int(getattr(args, "min_class_examples", 5)),
     )
     output_path = getattr(args, "output", None)
     if output_path:
@@ -861,6 +864,7 @@ def _cmd_annotations_diff(args: argparse.Namespace) -> int:
     from annolid.infrastructure import AnnotationStoreError, atomic_write_json
     from annolid.services.annotation_ops import (
         diff_annotation_runs,
+        write_diff_report_html,
         write_diff_review_csv,
     )
 
@@ -891,9 +895,103 @@ def _cmd_annotations_diff(args: argparse.Namespace) -> int:
     review_csv = getattr(args, "review_csv", None)
     if review_csv:
         write_diff_review_csv(report, review_csv)
+    report_html = getattr(args, "report_html", None)
+    if report_html:
+        write_diff_report_html(report, report_html)
 
     if bool(getattr(args, "json", False)):
         print(json.dumps(report.to_dict(), indent=2))
     else:
         print(report.format_text())
+    return 0
+
+
+def _cmd_annotations_materialize(args: argparse.Namespace) -> int:
+    from annolid.infrastructure import AnnotationStoreError
+    from annolid.services.annotation_ops import (
+        format_materialize_result,
+        materialize_annotation_store,
+    )
+
+    try:
+        result = materialize_annotation_store(
+            args.source,
+            direction=str(getattr(args, "direction", "to-json") or "to-json"),
+            output_path=getattr(args, "output", None),
+            overwrite=bool(getattr(args, "overwrite", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            backup=not bool(getattr(args, "no_backup", False)),
+        )
+    except (AnnotationStoreError, FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(result.to_dict(), indent=2))
+    else:
+        print(format_materialize_result(result))
+    return 0
+
+
+def _cmd_annotations_merge(args: argparse.Namespace) -> int:
+    from annolid.infrastructure import AnnotationStoreError
+    from annolid.services.annotation_ops import (
+        format_merge_result,
+        merge_annotation_runs,
+    )
+
+    raw_labels = getattr(args, "labels", None)
+    labels = (
+        [tok.strip() for tok in str(raw_labels).split(",") if tok.strip()]
+        if raw_labels
+        else None
+    )
+    try:
+        result = merge_annotation_runs(
+            args.run_a,
+            args.run_b,
+            args.output,
+            strategy=str(getattr(args, "strategy", "prefer-a") or "prefer-a"),
+            output_format=str(getattr(args, "output_format", "auto") or "auto"),
+            labels=labels,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            backup=not bool(getattr(args, "no_backup", False)),
+        )
+    except (AnnotationStoreError, FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(result.to_dict(), indent=2))
+    else:
+        print(format_merge_result(result))
+    return 0
+
+
+def _cmd_annotations_relabel(args: argparse.Namespace) -> int:
+    from annolid.annotation.batch_relabel import (
+        format_batch_relabel_result,
+        run_batch_relabel,
+    )
+    from annolid.infrastructure import AnnotationStoreError
+
+    target = Path(args.path).expanduser()
+    if not target.exists():
+        print(f"Error: Target path does not exist: {target}", file=sys.stderr)
+        return 1
+    try:
+        result = run_batch_relabel(
+            root=target,
+            old_label=str(args.old_label),
+            new_label=str(args.new_label),
+            include_json_files=not bool(getattr(args, "no_json", False)),
+            include_annotation_stores=not bool(getattr(args, "no_store", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            backup=not bool(getattr(args, "no_backup", False)),
+        )
+    except (AnnotationStoreError, FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(result.to_dict(), indent=2))
+    else:
+        print(format_batch_relabel_result(result))
     return 0

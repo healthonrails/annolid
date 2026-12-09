@@ -51,14 +51,19 @@ annolid-run behavior-irr rater_1.csv rater_2.csv --schema project.annolid.json -
 annolid-run behavior-cohort ./scored_csvs/ --metadata-csv unblind_key.csv --summary-csv cohort_summary.csv --transitions-csv cohort_transitions.csv
 ```
 
-Project health diagnostics, NDJSON annotation store compaction, and run-comparison diff commands:
+Project health diagnostics, NDJSON annotation store compaction, dual-storage sync/merge, and run-comparison diff commands:
 
 ```bash
-annolid-run doctor ./my_project/
+annolid-run doctor ./my_project/ --training-ready
+annolid-run doctor ./my_project/ --fix --compact --dry-run
 annolid-run doctor ./my_project/ --fix --compact --output doctor_report.json
 annolid-run annotations compact ./session_results/ --dry-run
 annolid-run annotations compact ./session_results/ --salvage-corrupt
-annolid-run annotations diff ./baseline_results/ ./candidate_results/ --iou-threshold 0.5 --review-csv divergent_frames.csv --output diff_report.json
+annolid-run annotations diff ./baseline_results/ ./candidate_results/ --iou-threshold 0.5 --review-csv divergent_frames.csv --report-html diff_report.html --output diff_report.json
+annolid-run annotations materialize ./session_results/ --to-json --output ./exported_json/
+annolid-run annotations materialize ./exported_json/ --to-ndjson --output ./session_results/
+annolid-run annotations merge ./rater_a/ ./rater_b/ --output ./merged_results/ --strategy union --dry-run
+annolid-run annotations relabel ./session_results/ --from mouse_old --to mouse_1 --dry-run
 ```
 
 Security-focused agent commands:

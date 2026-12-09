@@ -696,6 +696,8 @@ class StreamingChatToolRunnerMixin:
             "doctor_slash": self._tool_gui_doctor_slash,
             "compact_slash": self._tool_gui_compact_slash,
             "diff_slash": self._tool_gui_diff_slash,
+            "materialize_slash": self._tool_gui_materialize_slash,
+            "merge_slash": self._tool_gui_merge_slash,
         }
 
     def _resolve_default_analysis_source(self) -> Optional[Path]:
@@ -787,6 +789,8 @@ class StreamingChatToolRunnerMixin:
         path: str = "",
         fix: bool = False,
         compact: bool = False,
+        dry_run: bool = False,
+        training_ready: bool = False,
     ) -> Dict[str, Any]:
         from annolid.services.chat_project_health import (
             run_chat_doctor_slash_tool as gui_run_chat_doctor_slash_tool,
@@ -796,6 +800,8 @@ class StreamingChatToolRunnerMixin:
             path=path,
             fix=fix,
             compact=compact,
+            dry_run=dry_run,
+            training_ready=training_ready,
             default_source=self._resolve_default_analysis_source(),
             allowed_dir=(
                 self._get_workspace()
@@ -848,6 +854,66 @@ class StreamingChatToolRunnerMixin:
             iou_threshold=iou_threshold,
             top_k=top_k,
             labels=labels,
+            default_source=self._resolve_default_analysis_source(),
+            allowed_dir=(
+                self._get_workspace()
+                if hasattr(self, "_get_workspace")
+                else Path(self.workspace)
+            ),
+            allowed_read_roots=getattr(self, "_allowed_read_roots", []) or [],
+        )
+
+    def _tool_gui_materialize_slash(
+        self,
+        *,
+        source: str = "",
+        direction: str = "to-json",
+        output: str = "",
+        overwrite: bool = False,
+        dry_run: bool = True,
+    ) -> Dict[str, Any]:
+        from annolid.services.chat_project_health import (
+            run_chat_materialize_slash_tool as gui_run_chat_materialize_slash_tool,
+        )
+
+        return gui_run_chat_materialize_slash_tool(
+            source=source,
+            direction=direction,
+            output=output,
+            overwrite=overwrite,
+            dry_run=dry_run,
+            default_source=self._resolve_default_analysis_source(),
+            allowed_dir=(
+                self._get_workspace()
+                if hasattr(self, "_get_workspace")
+                else Path(self.workspace)
+            ),
+            allowed_read_roots=getattr(self, "_allowed_read_roots", []) or [],
+        )
+
+    def _tool_gui_merge_slash(
+        self,
+        *,
+        run_a: str = "",
+        run_b: str = "",
+        output: str = "",
+        strategy: str = "prefer-a",
+        output_format: str = "auto",
+        labels: str = "",
+        dry_run: bool = True,
+    ) -> Dict[str, Any]:
+        from annolid.services.chat_project_health import (
+            run_chat_merge_slash_tool as gui_run_chat_merge_slash_tool,
+        )
+
+        return gui_run_chat_merge_slash_tool(
+            run_a=run_a,
+            run_b=run_b,
+            output=output,
+            strategy=strategy,
+            output_format=output_format,
+            labels=labels,
+            dry_run=dry_run,
             default_source=self._resolve_default_analysis_source(),
             allowed_dir=(
                 self._get_workspace()

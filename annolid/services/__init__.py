@@ -100,6 +100,8 @@ _EXPORTS = {
     "run_chat_compact_slash_tool": "annolid.services.chat_project_health",
     "run_chat_diff_slash_tool": "annolid.services.chat_project_health",
     "run_chat_doctor_slash_tool": "annolid.services.chat_project_health",
+    "run_chat_materialize_slash_tool": "annolid.services.chat_project_health",
+    "run_chat_merge_slash_tool": "annolid.services.chat_project_health",
     "build_gui_compact_system_prompt": "annolid.services.chat_backend_support",
     "build_root_slash_completion_entries": "annolid.services.chat_backend_support",
     "capture_chat_web_screenshot": "annolid.services.chat_web_pdf",

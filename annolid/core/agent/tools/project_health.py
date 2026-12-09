@@ -16,7 +16,10 @@ from annolid.core.agent.tools.function_base import FunctionTool
 __all__ = [
     "AnnolidCompactAnnotationsTool",
     "AnnolidDiffAnnotationRunsTool",
+    "AnnolidMaterializeAnnotationsTool",
+    "AnnolidMergeAnnotationsTool",
     "AnnolidProjectDoctorTool",
+    "AnnolidRelabelAnnotationsTool",
 ]
 
 
@@ -61,6 +64,19 @@ class AnnolidProjectDoctorTool(FunctionTool):
                     "type": "boolean",
                     "description": "Compact redundant superseded rows in *_annotations.ndjson stores.",
                 },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "Preview planned fixes without modifying files when fix or compact is true (default: false).",
+                },
+                "training_ready": {
+                    "type": "boolean",
+                    "description": "Run pre-training dataset readiness checks (class imbalance, rare classes, source-group leakage).",
+                },
+                "min_class_examples": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Minimum examples per class for training_ready warnings (default: 5).",
+                },
                 "backup": {
                     "type": "boolean",
                     "description": "Create timestamped .bak backups before modifying NDJSON stores (default: true).",
@@ -93,9 +109,12 @@ class AnnolidProjectDoctorTool(FunctionTool):
             return json.dumps({"ok": False, "error": "A non-empty path is required."})
         fix = bool(kwargs.get("fix", False))
         compact = bool(kwargs.get("compact", False))
+        dry_run = bool(kwargs.get("dry_run", False))
         backup = bool(kwargs.get("backup", True))
         recursive = bool(kwargs.get("recursive", True))
         check_images = bool(kwargs.get("check_images", True))
+        training_ready = bool(kwargs.get("training_ready", False))
+        min_class_examples = max(1, int(kwargs.get("min_class_examples", 5)))
         max_issues = max(1, min(2000, int(kwargs.get("max_issues", 100))))
         raw_output = str(kwargs.get("output") or "").strip()
 
@@ -105,7 +124,7 @@ class AnnolidProjectDoctorTool(FunctionTool):
                 allowed_dir=self._allowed_dir,
                 allowed_read_roots=self._allowed_read_roots,
             )
-            if fix or compact:
+            if (fix or compact) and not dry_run:
                 target = _resolve_write_path(str(target), allowed_dir=self._allowed_dir)
             output_path = (
                 _resolve_write_path(raw_output, allowed_dir=self._allowed_dir)
@@ -123,10 +142,13 @@ class AnnolidProjectDoctorTool(FunctionTool):
             target,
             fix=fix,
             compact=compact,
+            dry_run=dry_run,
             backup=backup,
             recursive=recursive,
             max_issues=max_issues,
             check_images=check_images,
+            training_ready=training_ready,
+            min_class_examples=min_class_examples,
         )
         if output_path is not None:
             output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -323,6 +345,10 @@ class AnnolidDiffAnnotationRunsTool(FunctionTool):
                     "type": "string",
                     "description": "Optional CSV path within the writable workspace for top divergent frames.",
                 },
+                "report_html": {
+                    "type": "string",
+                    "description": "Optional HTML report path within the writable workspace.",
+                },
                 "output": {
                     "type": "string",
                     "description": "Optional JSON report path within the writable workspace.",
@@ -349,6 +375,7 @@ class AnnolidDiffAnnotationRunsTool(FunctionTool):
         )
         bbox_only = bool(kwargs.get("bbox_only", False))
         raw_review_csv = str(kwargs.get("review_csv") or "").strip()
+        raw_report_html = str(kwargs.get("report_html") or "").strip()
         raw_output = str(kwargs.get("output") or "").strip()
 
         try:
@@ -367,6 +394,11 @@ class AnnolidDiffAnnotationRunsTool(FunctionTool):
                 if raw_review_csv
                 else None
             )
+            report_html_path = (
+                _resolve_write_path(raw_report_html, allowed_dir=self._allowed_dir)
+                if raw_report_html
+                else None
+            )
             output_path = (
                 _resolve_write_path(raw_output, allowed_dir=self._allowed_dir)
                 if raw_output
@@ -378,6 +410,7 @@ class AnnolidDiffAnnotationRunsTool(FunctionTool):
         from annolid.infrastructure import AnnotationStoreError, atomic_write_json
         from annolid.services.annotation_ops import (
             diff_annotation_runs,
+            write_diff_report_html,
             write_diff_review_csv,
         )
 
@@ -397,6 +430,8 @@ class AnnolidDiffAnnotationRunsTool(FunctionTool):
 
         if review_csv_path is not None:
             await asyncio.to_thread(write_diff_review_csv, report, review_csv_path)
+        if report_html_path is not None:
+            await asyncio.to_thread(write_diff_report_html, report, report_html_path)
         if output_path is not None:
             output_path.parent.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(atomic_write_json, output_path, report.to_dict())
@@ -409,7 +444,361 @@ class AnnolidDiffAnnotationRunsTool(FunctionTool):
                 "review_csv_path": (
                     str(review_csv_path) if review_csv_path is not None else None
                 ),
+                "report_html_path": (
+                    str(report_html_path) if report_html_path is not None else None
+                ),
                 "output_path": str(output_path) if output_path is not None else None,
+            },
+            indent=2,
+        )
+
+
+class AnnolidMaterializeAnnotationsTool(FunctionTool):
+    """Losslessly sync between *_annotations.ndjson and per-frame LabelMe .json files."""
+
+    def __init__(
+        self,
+        *,
+        allowed_dir: Path | None = None,
+        allowed_read_roots: Sequence[str | Path] | None = None,
+    ) -> None:
+        self._allowed_dir = allowed_dir
+        self._allowed_read_roots = allowed_read_roots
+
+    @property
+    def name(self) -> str:
+        return "materialize_annotations"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Losslessly sync between *_annotations.ndjson stores and per-frame LabelMe .json "
+            "files (defaults to dry_run=true for safety)."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "description": "Source NDJSON store or folder of LabelMe JSON files.",
+                },
+                "direction": {
+                    "type": "string",
+                    "enum": ["to-json", "to-ndjson"],
+                    "description": "Sync direction: 'to-json' or 'to-ndjson' (default: 'to-json').",
+                },
+                "output": {
+                    "type": "string",
+                    "description": "Optional destination directory or NDJSON file within the writable workspace.",
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "Overwrite existing frame files/records (default: false).",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "Preview frame counts without modifying files (default: true).",
+                },
+                "backup": {
+                    "type": "boolean",
+                    "description": "Create timestamped .bak copy before modifying an existing NDJSON store (default: true).",
+                },
+            },
+            "required": ["source"],
+        }
+
+    async def execute(self, **kwargs: Any) -> str:
+        raw_source = str(kwargs.get("source") or "").strip()
+        if not raw_source:
+            return json.dumps(
+                {"ok": False, "error": "A non-empty source path is required."}
+            )
+        direction = str(kwargs.get("direction") or "to-json").strip().lower()
+        raw_output = str(kwargs.get("output") or "").strip()
+        overwrite = bool(kwargs.get("overwrite", False))
+        dry_run = bool(kwargs.get("dry_run", True))
+        backup = bool(kwargs.get("backup", True))
+
+        try:
+            src_path = _resolve_read_path(
+                raw_source,
+                allowed_dir=self._allowed_dir,
+                allowed_read_roots=self._allowed_read_roots,
+            )
+            out_path: Path | None = None
+            if raw_output:
+                out_path = _resolve_write_path(
+                    raw_output, allowed_dir=self._allowed_dir
+                )
+            elif not dry_run:
+                _resolve_write_path(str(src_path), allowed_dir=self._allowed_dir)
+        except PermissionError as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+        from annolid.infrastructure import AnnotationStoreError
+        from annolid.services.annotation_ops import (
+            format_materialize_result,
+            materialize_annotation_store,
+        )
+
+        try:
+            result = await asyncio.to_thread(
+                materialize_annotation_store,
+                src_path,
+                direction=direction,
+                output_path=out_path,
+                overwrite=overwrite,
+                dry_run=dry_run,
+                backup=backup,
+            )
+        except (AnnotationStoreError, FileNotFoundError, ValueError, OSError) as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+        return json.dumps(
+            {
+                "ok": True,
+                "result": result.to_dict(),
+                "summary_text": format_materialize_result(result),
+            },
+            indent=2,
+        )
+
+
+class AnnolidMergeAnnotationsTool(FunctionTool):
+    """Merge two dual-storage annotation runs with explicit conflict resolution."""
+
+    def __init__(
+        self,
+        *,
+        allowed_dir: Path | None = None,
+        allowed_read_roots: Sequence[str | Path] | None = None,
+    ) -> None:
+        self._allowed_dir = allowed_dir
+        self._allowed_read_roots = allowed_read_roots
+
+    @property
+    def name(self) -> str:
+        return "merge_annotation_runs"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Merge two dual-storage annotation runs (folders or *_annotations.ndjson) with "
+            "strategy prefer-a, prefer-b, or union (defaults to dry_run=true for safety)."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "run_a": {"type": "string", "description": "Baseline run path."},
+                "run_b": {"type": "string", "description": "Candidate run path."},
+                "output": {
+                    "type": "string",
+                    "description": "Destination directory or *_annotations.ndjson path inside the writable workspace.",
+                },
+                "strategy": {
+                    "type": "string",
+                    "enum": ["prefer-a", "prefer-b", "union"],
+                    "description": "Conflict resolution strategy (default: 'prefer-a').",
+                },
+                "output_format": {
+                    "type": "string",
+                    "enum": ["auto", "ndjson", "json"],
+                    "description": "Destination storage format (default: 'auto').",
+                },
+                "labels": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional subset of labels to merge.",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "Preview merge counts and conflicts without writing output (default: true).",
+                },
+                "backup": {
+                    "type": "boolean",
+                    "description": "Create .bak backup if target NDJSON store exists (default: true).",
+                },
+            },
+            "required": ["run_a", "run_b", "output"],
+        }
+
+    async def execute(self, **kwargs: Any) -> str:
+        raw_a = str(kwargs.get("run_a") or "").strip()
+        raw_b = str(kwargs.get("run_b") or "").strip()
+        raw_out = str(kwargs.get("output") or "").strip()
+        if not raw_a or not raw_b or not raw_out:
+            return json.dumps(
+                {"ok": False, "error": "run_a, run_b, and output are required."}
+            )
+        strategy = str(kwargs.get("strategy") or "prefer-a").strip().lower()
+        output_format = str(kwargs.get("output_format") or "auto").strip().lower()
+        raw_labels = kwargs.get("labels")
+        labels = (
+            [str(lbl).strip() for lbl in raw_labels if str(lbl).strip()]
+            if isinstance(raw_labels, list)
+            else None
+        )
+        dry_run = bool(kwargs.get("dry_run", True))
+        backup = bool(kwargs.get("backup", True))
+
+        try:
+            path_a = _resolve_read_path(
+                raw_a,
+                allowed_dir=self._allowed_dir,
+                allowed_read_roots=self._allowed_read_roots,
+            )
+            path_b = _resolve_read_path(
+                raw_b,
+                allowed_dir=self._allowed_dir,
+                allowed_read_roots=self._allowed_read_roots,
+            )
+            out_path = _resolve_write_path(raw_out, allowed_dir=self._allowed_dir)
+        except PermissionError as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+        from annolid.infrastructure import AnnotationStoreError
+        from annolid.services.annotation_ops import (
+            format_merge_result,
+            merge_annotation_runs,
+        )
+
+        try:
+            result = await asyncio.to_thread(
+                merge_annotation_runs,
+                path_a,
+                path_b,
+                out_path,
+                strategy=strategy,
+                output_format=output_format,
+                labels=labels,
+                dry_run=dry_run,
+                backup=backup,
+            )
+        except (AnnotationStoreError, FileNotFoundError, ValueError, OSError) as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+        return json.dumps(
+            {
+                "ok": True,
+                "result": result.to_dict(),
+                "summary_text": format_merge_result(result),
+            },
+            indent=2,
+        )
+
+
+class AnnolidRelabelAnnotationsTool(FunctionTool):
+    """Atomically rename a shape label across LabelMe .json and *_annotations.ndjson stores."""
+
+    def __init__(
+        self,
+        *,
+        allowed_dir: Path | None = None,
+        allowed_read_roots: Sequence[str | Path] | None = None,
+    ) -> None:
+        self._allowed_dir = allowed_dir
+        self._allowed_read_roots = allowed_read_roots
+
+    @property
+    def name(self) -> str:
+        return "relabel_annotations"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Preview or atomically rename a shape label across LabelMe .json and "
+            "*_annotations.ndjson files (defaults to dry_run=true for safety)."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Root folder containing LabelMe .json and/or *_annotations.ndjson stores.",
+                },
+                "old_label": {
+                    "type": "string",
+                    "description": "Source label name to rename.",
+                },
+                "new_label": {"type": "string", "description": "Target label name."},
+                "include_json_files": {
+                    "type": "boolean",
+                    "description": "Update standalone LabelMe .json files (default: true).",
+                },
+                "include_annotation_stores": {
+                    "type": "boolean",
+                    "description": "Update *_annotations.ndjson stores (default: true).",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "Preview matching counts without modifying files (default: true).",
+                },
+                "backup": {
+                    "type": "boolean",
+                    "description": "Create timestamped .bak backups before modifying files (default: true).",
+                },
+            },
+            "required": ["path", "old_label", "new_label"],
+        }
+
+    async def execute(self, **kwargs: Any) -> str:
+        raw_path = str(kwargs.get("path") or "").strip()
+        old_label = str(kwargs.get("old_label") or "").strip()
+        new_label = str(kwargs.get("new_label") or "").strip()
+        if not raw_path or not old_label or not new_label:
+            return json.dumps(
+                {"ok": False, "error": "path, old_label, and new_label are required."}
+            )
+        dry_run = bool(kwargs.get("dry_run", True))
+        backup = bool(kwargs.get("backup", True))
+        include_json = bool(kwargs.get("include_json_files", True))
+        include_store = bool(kwargs.get("include_annotation_stores", True))
+
+        try:
+            target = _resolve_read_path(
+                raw_path,
+                allowed_dir=self._allowed_dir,
+                allowed_read_roots=self._allowed_read_roots,
+            )
+            if not dry_run:
+                target = _resolve_write_path(str(target), allowed_dir=self._allowed_dir)
+        except PermissionError as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+        from annolid.annotation.batch_relabel import (
+            format_batch_relabel_result,
+            run_batch_relabel,
+        )
+        from annolid.infrastructure import AnnotationStoreError
+
+        try:
+            result = await asyncio.to_thread(
+                run_batch_relabel,
+                root=target,
+                old_label=old_label,
+                new_label=new_label,
+                include_json_files=include_json,
+                include_annotation_stores=include_store,
+                dry_run=dry_run,
+                backup=backup,
+            )
+        except (AnnotationStoreError, FileNotFoundError, ValueError, OSError) as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+        return json.dumps(
+            {
+                "ok": True,
+                "result": result.to_dict(),
+                "summary_text": format_batch_relabel_result(result),
             },
             indent=2,
         )

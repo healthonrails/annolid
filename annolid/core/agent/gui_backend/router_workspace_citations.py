@@ -482,6 +482,8 @@ async def _handle_doctor_slash(
         path=str(args.get("path") or ""),
         fix=bool(args.get("fix", False)),
         compact=bool(args.get("compact", False)),
+        dry_run=bool(args.get("dry_run", False)),
+        training_ready=bool(args.get("training_ready", False)),
     )
     if payload.get("ok"):
         return str(payload.get("summary_text") or "Project doctor completed.")
@@ -524,6 +526,46 @@ async def _handle_diff_slash(
     return str(payload.get("error") or "Failed to diff annotation runs.")
 
 
+async def _handle_materialize_slash(
+    args: Dict[str, Any], handlers: HandlerMap, run: RunCallable
+) -> str:
+    materialize_slash = handlers.get("materialize_slash")
+    if materialize_slash is None:
+        return "Direct `/materialize` command is unavailable in this runtime."
+    payload = await run(
+        materialize_slash,
+        source=str(args.get("source") or ""),
+        direction=str(args.get("direction") or "to-json"),
+        output=str(args.get("output") or ""),
+        overwrite=bool(args.get("overwrite", False)),
+        dry_run=bool(args.get("dry_run", True)),
+    )
+    if payload.get("ok"):
+        return str(payload.get("summary_text") or "Annotation sync completed.")
+    return str(payload.get("error") or "Failed to sync annotation store.")
+
+
+async def _handle_merge_slash(
+    args: Dict[str, Any], handlers: HandlerMap, run: RunCallable
+) -> str:
+    merge_slash = handlers.get("merge_slash")
+    if merge_slash is None:
+        return "Direct `/merge` command is unavailable in this runtime."
+    payload = await run(
+        merge_slash,
+        run_a=str(args.get("run_a") or ""),
+        run_b=str(args.get("run_b") or ""),
+        output=str(args.get("output") or ""),
+        strategy=str(args.get("strategy") or "prefer-a"),
+        output_format=str(args.get("output_format") or "auto"),
+        labels=str(args.get("labels") or ""),
+        dry_run=bool(args.get("dry_run", True)),
+    )
+    if payload.get("ok"):
+        return str(payload.get("summary_text") or "Annotation merge completed.")
+    return str(payload.get("error") or "Failed to merge annotation runs.")
+
+
 WORKSPACE_CITATIONS_HANDLERS: Dict[str, CommandHandler] = {
     "clawhub_search_skills": _handle_clawhub_search_skills,
     "clawhub_install_skill": _handle_clawhub_install_skill,
@@ -547,4 +589,6 @@ WORKSPACE_CITATIONS_HANDLERS: Dict[str, CommandHandler] = {
     "doctor_slash": _handle_doctor_slash,
     "compact_slash": _handle_compact_slash,
     "diff_slash": _handle_diff_slash,
+    "materialize_slash": _handle_materialize_slash,
+    "merge_slash": _handle_merge_slash,
 }

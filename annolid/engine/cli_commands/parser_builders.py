@@ -724,6 +724,22 @@ def register_utility_subparsers(
         help="Compact redundant rows in *_annotations.ndjson stores atomically.",
     )
     doctor_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview repairs when combined with --fix or --compact without modifying files.",
+    )
+    doctor_p.add_argument(
+        "--training-ready",
+        action="store_true",
+        help="Run pre-training dataset readiness checks (class counts, imbalance, source-group leakage).",
+    )
+    doctor_p.add_argument(
+        "--min-class-examples",
+        type=int,
+        default=5,
+        help="Minimum valid examples per class for --training-ready warnings (default: 5).",
+    )
+    doctor_p.add_argument(
         "--no-backup",
         action="store_true",
         help="Do not create timestamped .bak backups before modifying NDJSON stores.",
