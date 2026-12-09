@@ -566,6 +566,26 @@ async def _handle_merge_slash(
     return str(payload.get("error") or "Failed to merge annotation runs.")
 
 
+async def _handle_snapshot_slash(
+    args: Dict[str, Any], handlers: HandlerMap, run: RunCallable
+) -> str:
+    snapshot_slash = handlers.get("snapshot_slash")
+    if snapshot_slash is None:
+        return "Direct `/snapshot` command is unavailable in this runtime."
+    payload = await run(
+        snapshot_slash,
+        action=str(args.get("action") or "create"),
+        source=str(args.get("source") or ""),
+        output=str(args.get("output") or ""),
+        recursive=bool(args.get("recursive", True)),
+        overwrite=bool(args.get("overwrite", False)),
+        dry_run=bool(args.get("dry_run", True)),
+    )
+    if payload.get("ok"):
+        return str(payload.get("summary_text") or "Annotation snapshot completed.")
+    return str(payload.get("error") or "Failed to run annotation snapshot command.")
+
+
 WORKSPACE_CITATIONS_HANDLERS: Dict[str, CommandHandler] = {
     "clawhub_search_skills": _handle_clawhub_search_skills,
     "clawhub_install_skill": _handle_clawhub_install_skill,
@@ -591,4 +611,5 @@ WORKSPACE_CITATIONS_HANDLERS: Dict[str, CommandHandler] = {
     "diff_slash": _handle_diff_slash,
     "materialize_slash": _handle_materialize_slash,
     "merge_slash": _handle_merge_slash,
+    "snapshot_slash": _handle_snapshot_slash,
 }

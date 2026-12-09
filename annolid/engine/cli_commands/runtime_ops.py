@@ -995,3 +995,60 @@ def _cmd_annotations_relabel(args: argparse.Namespace) -> int:
     else:
         print(format_batch_relabel_result(result))
     return 0
+
+
+def _cmd_annotations_snapshot(args: argparse.Namespace) -> int:
+    from annolid.infrastructure import AnnotationStoreError
+    from annolid.services.annotation_snapshots import (
+        create_annotation_snapshot,
+        format_snapshot_result,
+    )
+
+    try:
+        result = create_annotation_snapshot(
+            args.source,
+            output_path=getattr(args, "output", None),
+            recursive=not bool(getattr(args, "no_recursive", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+    except (AnnotationStoreError, FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(result.to_dict(), indent=2))
+    else:
+        print(format_snapshot_result(result))
+    return 0
+
+
+def _cmd_annotations_restore(args: argparse.Namespace) -> int:
+    from annolid.infrastructure import AnnotationStoreError
+    from annolid.services.annotation_snapshots import (
+        format_restore_result,
+        restore_annotation_snapshot,
+    )
+    import zipfile
+
+    try:
+        result = restore_annotation_snapshot(
+            args.archive,
+            args.output,
+            overwrite=bool(getattr(args, "overwrite", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            backup=not bool(getattr(args, "no_backup", False)),
+            verify_checksums=True,
+        )
+    except (
+        AnnotationStoreError,
+        FileNotFoundError,
+        ValueError,
+        OSError,
+        zipfile.BadZipFile,
+    ) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(result.to_dict(), indent=2))
+    else:
+        print(format_restore_result(result))
+    return 0

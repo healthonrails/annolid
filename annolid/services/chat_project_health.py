@@ -8,12 +8,16 @@ from typing import Any, Dict, Optional, Sequence
 from annolid.infrastructure import AnnotationStoreError
 from annolid.services.annotation_ops import (
     compact_annotation_stores,
+    create_annotation_snapshot,
     diff_annotation_runs,
     format_compaction_results,
     format_materialize_result,
     format_merge_result,
+    format_restore_result,
+    format_snapshot_result,
     materialize_annotation_store,
     merge_annotation_runs,
+    restore_annotation_snapshot,
 )
 from annolid.services.project_doctor import run_project_doctor
 
@@ -23,6 +27,7 @@ __all__ = [
     "run_chat_doctor_slash_tool",
     "run_chat_materialize_slash_tool",
     "run_chat_merge_slash_tool",
+    "run_chat_snapshot_slash_tool",
 ]
 
 
@@ -369,4 +374,133 @@ def run_chat_merge_slash_tool(
         "ok": True,
         "result": result.to_dict(),
         "summary_text": format_merge_result(result),
+    }
+
+
+def run_chat_snapshot_slash_tool(
+    *,
+    action: str = "create",
+    source: str = "",
+    output: str = "",
+    recursive: bool = True,
+    overwrite: bool = False,
+    dry_run: bool = True,
+    default_source: Optional[Path] = None,
+    allowed_dir: Optional[Path] = None,
+    allowed_read_roots: Optional[Sequence[str | Path]] = None,
+) -> Dict[str, Any]:
+    import zipfile
+
+    normalized_action = str(action or "create").strip().lower()
+    if normalized_action not in {"create", "restore"}:
+        return {
+            "ok": False,
+            "error": (
+                f"Unsupported snapshot action {normalized_action!r}. "
+                "Use '/snapshot [source] [output=/path/to/snap.zip] [--apply]' or "
+                "'/snapshot restore <archive.zip> output=/path/to/dest [--overwrite] [--apply]'."
+            ),
+        }
+
+    if normalized_action == "create":
+        src = _resolve_target_path(source, default_source=default_source)
+        if src is None:
+            return {
+                "ok": False,
+                "error": (
+                    "No source path found. Usage: /snapshot /path/to/project "
+                    "[output=/path/to/backup.zip] [--apply]"
+                ),
+            }
+        out_raw = _normalize_workspace_alias(output)
+        out_path = Path(out_raw).expanduser() if out_raw else None
+        try:
+            res_src = _enforce_path_policy(
+                src,
+                write=bool((not dry_run) and out_path is None),
+                allowed_dir=allowed_dir,
+                allowed_read_roots=allowed_read_roots,
+            )
+            res_out = (
+                _enforce_path_policy(
+                    out_path,
+                    write=not bool(dry_run),
+                    allowed_dir=allowed_dir,
+                    allowed_read_roots=allowed_read_roots,
+                )
+                if out_path is not None
+                else None
+            )
+            result = create_annotation_snapshot(
+                res_src,
+                output_path=res_out,
+                recursive=bool(recursive),
+                dry_run=bool(dry_run),
+            )
+        except (
+            PermissionError,
+            AnnotationStoreError,
+            FileNotFoundError,
+            ValueError,
+            OSError,
+        ) as exc:
+            return {"ok": False, "error": str(exc)}
+        return {
+            "ok": True,
+            "action": "create",
+            "result": result.to_dict(),
+            "summary_text": format_snapshot_result(result),
+        }
+
+    # normalized_action == "restore"
+    archive_path = _resolve_target_path(source, default_source=None)
+    out_raw = _normalize_workspace_alias(output)
+    dest_path = (
+        Path(out_raw).expanduser()
+        if out_raw
+        else (Path(default_source).expanduser() if default_source is not None else None)
+    )
+    if archive_path is None or dest_path is None:
+        return {
+            "ok": False,
+            "error": (
+                "Usage: /snapshot restore <archive.zip> output=/path/to/dest "
+                "[--overwrite] [--apply]"
+            ),
+        }
+    try:
+        res_archive = _enforce_path_policy(
+            archive_path,
+            write=False,
+            allowed_dir=allowed_dir,
+            allowed_read_roots=allowed_read_roots,
+        )
+        res_dest = _enforce_path_policy(
+            dest_path,
+            write=True,
+            allowed_dir=allowed_dir,
+            allowed_read_roots=allowed_read_roots,
+        )
+        restore_res = restore_annotation_snapshot(
+            res_archive,
+            res_dest,
+            overwrite=bool(overwrite),
+            dry_run=bool(dry_run),
+            backup=True,
+            verify_checksums=True,
+        )
+    except (
+        PermissionError,
+        AnnotationStoreError,
+        FileNotFoundError,
+        ValueError,
+        OSError,
+        zipfile.BadZipFile,
+    ) as exc:
+        return {"ok": False, "error": str(exc)}
+    return {
+        "ok": True,
+        "action": "restore",
+        "result": restore_res.to_dict(),
+        "summary_text": format_restore_result(restore_res),
     }

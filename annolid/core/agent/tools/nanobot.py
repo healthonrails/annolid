@@ -104,6 +104,8 @@ from .project_health import (
     AnnolidMergeAnnotationsTool,
     AnnolidProjectDoctorTool,
     AnnolidRelabelAnnotationsTool,
+    AnnolidRestoreAnnotationsTool,
+    AnnolidSnapshotAnnotationsTool,
 )
 from .training import (
     AnnolidTrainHelpTool,
@@ -346,6 +348,8 @@ def _register_annolid_analysis_and_research_tools(
         AnnolidMaterializeAnnotationsTool,
         AnnolidMergeAnnotationsTool,
         AnnolidRelabelAnnotationsTool,
+        AnnolidSnapshotAnnotationsTool,
+        AnnolidRestoreAnnotationsTool,
     ):
         register_tool(
             analytics_cls(

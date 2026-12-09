@@ -802,3 +802,214 @@ class AnnolidRelabelAnnotationsTool(FunctionTool):
             },
             indent=2,
         )
+
+
+class AnnolidSnapshotAnnotationsTool(FunctionTool):
+    """Create a SHA-256 checksummed zip snapshot of project annotations."""
+
+    def __init__(
+        self,
+        *,
+        allowed_dir: Path | None = None,
+        allowed_read_roots: Sequence[str | Path] | None = None,
+    ) -> None:
+        self._allowed_dir = allowed_dir
+        self._allowed_read_roots = allowed_read_roots
+
+    @property
+    def name(self) -> str:
+        return "snapshot_annotations"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Create a SHA-256 checksummed zip snapshot of LabelMe .json files, "
+            "*_annotations.ndjson stores, and project.annolid.json manifests."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "description": "Project folder, LabelMe .json file, or *_annotations.ndjson store.",
+                },
+                "output": {
+                    "type": "string",
+                    "description": "Optional destination .zip path inside the writable workspace.",
+                },
+                "recursive": {
+                    "type": "boolean",
+                    "description": "Include nested folders (default: true).",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "Preview matched files without writing the zip archive (default: false).",
+                },
+            },
+            "required": ["source"],
+        }
+
+    async def execute(self, **kwargs: Any) -> str:
+        raw_source = str(kwargs.get("source") or "").strip()
+        if not raw_source:
+            return json.dumps({"ok": False, "error": "source path is required."})
+        raw_output = str(kwargs.get("output") or "").strip()
+        recursive = bool(kwargs.get("recursive", True))
+        dry_run = bool(kwargs.get("dry_run", False))
+
+        try:
+            source_path = _resolve_read_path(
+                raw_source,
+                allowed_dir=self._allowed_dir,
+                allowed_read_roots=self._allowed_read_roots,
+            )
+            if raw_output:
+                output_path: Path | None = _resolve_write_path(
+                    raw_output, allowed_dir=self._allowed_dir
+                )
+            else:
+                if not dry_run:
+                    _resolve_write_path(str(source_path), allowed_dir=self._allowed_dir)
+                output_path = None
+        except PermissionError as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+        from annolid.infrastructure import AnnotationStoreError
+        from annolid.services.annotation_snapshots import (
+            create_annotation_snapshot,
+            format_snapshot_result,
+        )
+
+        try:
+            result = await asyncio.to_thread(
+                create_annotation_snapshot,
+                source_path,
+                output_path=output_path,
+                recursive=recursive,
+                dry_run=dry_run,
+            )
+        except (AnnotationStoreError, FileNotFoundError, ValueError, OSError) as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+        return json.dumps(
+            {
+                "ok": True,
+                "result": result.to_dict(),
+                "summary_text": format_snapshot_result(result),
+            },
+            indent=2,
+        )
+
+
+class AnnolidRestoreAnnotationsTool(FunctionTool):
+    """Verify SHA-256 checksums and atomically restore an annotation snapshot zip."""
+
+    def __init__(
+        self,
+        *,
+        allowed_dir: Path | None = None,
+        allowed_read_roots: Sequence[str | Path] | None = None,
+    ) -> None:
+        self._allowed_dir = allowed_dir
+        self._allowed_read_roots = allowed_read_roots
+
+    @property
+    def name(self) -> str:
+        return "restore_annotations"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Verify SHA-256 checksums and restore an annotation snapshot archive into a "
+            "workspace directory (defaults to dry_run=true and overwrite=false for safety)."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "archive": {
+                    "type": "string",
+                    "description": "Path to the snapshot .zip archive.",
+                },
+                "output_dir": {
+                    "type": "string",
+                    "description": "Destination directory inside the writable workspace.",
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "Overwrite existing files (default: false).",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "Verify checksums and preview restored/skipped files without writing (default: true).",
+                },
+                "backup": {
+                    "type": "boolean",
+                    "description": "Create timestamped .bak backups when overwriting existing files (default: true).",
+                },
+            },
+            "required": ["archive", "output_dir"],
+        }
+
+    async def execute(self, **kwargs: Any) -> str:
+        raw_archive = str(kwargs.get("archive") or "").strip()
+        raw_output_dir = str(kwargs.get("output_dir") or "").strip()
+        if not raw_archive or not raw_output_dir:
+            return json.dumps(
+                {"ok": False, "error": "archive and output_dir are required."}
+            )
+        overwrite = bool(kwargs.get("overwrite", False))
+        dry_run = bool(kwargs.get("dry_run", True))
+        backup = bool(kwargs.get("backup", True))
+
+        try:
+            archive_path = _resolve_read_path(
+                raw_archive,
+                allowed_dir=self._allowed_dir,
+                allowed_read_roots=self._allowed_read_roots,
+            )
+            output_dir = _resolve_write_path(
+                raw_output_dir, allowed_dir=self._allowed_dir
+            )
+        except PermissionError as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+        from annolid.infrastructure import AnnotationStoreError
+        from annolid.services.annotation_snapshots import (
+            format_restore_result,
+            restore_annotation_snapshot,
+        )
+        import zipfile
+
+        try:
+            result = await asyncio.to_thread(
+                restore_annotation_snapshot,
+                archive_path,
+                output_dir,
+                overwrite=overwrite,
+                dry_run=dry_run,
+                backup=backup,
+                verify_checksums=True,
+            )
+        except (
+            AnnotationStoreError,
+            FileNotFoundError,
+            ValueError,
+            OSError,
+            zipfile.BadZipFile,
+        ) as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+        return json.dumps(
+            {
+                "ok": True,
+                "result": result.to_dict(),
+                "summary_text": format_restore_result(result),
+            },
+            indent=2,
+        )

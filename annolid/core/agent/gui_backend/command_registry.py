@@ -736,6 +736,63 @@ def _parse_merge_command(text: str) -> Dict[str, Any]:
     }
 
 
+def _parse_snapshot_command(text: str) -> Dict[str, Any]:
+    trimmed = str(text or "").strip()
+    lowered = trimmed.lower()
+    if lowered != "/snapshot" and not lowered.startswith("/snapshot "):
+        return {}
+    rest = trimmed[len("/snapshot") :].strip()
+    positionals, kv, flags = _tokenize_slash_args(rest)
+    action = str(kv.get("action") or "").strip().lower()
+    if (
+        not action
+        and positionals
+        and positionals[0].strip().lower()
+        in {
+            "create",
+            "restore",
+        }
+    ):
+        action = positionals[0].strip().lower()
+        positionals = positionals[1:]
+    if not action:
+        action = "create"
+    apply_flag = _parse_bool_flag(kv.get("apply"), default="--apply" in flags)
+    if "dry_run" in kv or "dry-run" in kv:
+        dry_run = _parse_bool_flag(kv.get("dry_run") or kv.get("dry-run"), default=True)
+    elif "--dry-run" in flags:
+        dry_run = True
+    else:
+        dry_run = not apply_flag
+    recursive = _parse_bool_flag(
+        kv.get("recursive"), default="--no-recursive" not in flags
+    )
+    overwrite = _parse_bool_flag(kv.get("overwrite"), default="--overwrite" in flags)
+    source = str(
+        kv.get("source")
+        or kv.get("archive")
+        or kv.get("path")
+        or (positionals[0] if len(positionals) >= 1 else "")
+    ).strip()
+    output = str(
+        kv.get("output")
+        or kv.get("out")
+        or kv.get("output_dir")
+        or (positionals[1] if len(positionals) >= 2 else "")
+    ).strip()
+    return {
+        "name": "snapshot_slash",
+        "args": {
+            "action": action,
+            "source": source,
+            "output": output,
+            "recursive": recursive,
+            "overwrite": overwrite,
+            "dry_run": dry_run,
+        },
+    }
+
+
 DIRECT_SLASH_COMMAND_SPECS: Tuple[SlashCommandSpec, ...] = (
     SlashCommandSpec(
         name="behavior",
@@ -999,6 +1056,18 @@ DIRECT_SLASH_COMMAND_SPECS: Tuple[SlashCommandSpec, ...] = (
             "'/merge /path/to/run_a /path/to/run_b output=/path/to/merged --apply'",
         ),
         parser=_parse_merge_command,
+    ),
+    SlashCommandSpec(
+        name="snapshot",
+        aliases=("snapshot",),
+        display="/snapshot",
+        description="Create or restore a SHA-256 checksummed annotation snapshot (.zip)",
+        insert="/snapshot ",
+        examples=(
+            "'/snapshot /path/to/project output=/path/to/backup.zip --apply'",
+            "'/snapshot restore /path/to/backup.zip output=/path/to/project'",
+        ),
+        parser=_parse_snapshot_command,
     ),
     SlashCommandSpec(
         name="capabilities",

@@ -96,6 +96,7 @@ _KNOWN_HANDLER_KEYS: tuple[str, ...] = (
     "diff_slash",
     "materialize_slash",
     "merge_slash",
+    "snapshot_slash",
 )
 
 
@@ -265,6 +266,7 @@ async def execute_direct_gui_command(
     diff_slash: Callable[..., Any] | None = None,
     materialize_slash: Callable[..., Any] | None = None,
     merge_slash: Callable[..., Any] | None = None,
+    snapshot_slash: Callable[..., Any] | None = None,
 ) -> str | Dict[str, Any]:
     """Dispatch a parsed direct GUI command through the domain handler registry.
 
@@ -348,6 +350,7 @@ async def execute_direct_gui_command(
             "diff_slash": diff_slash,
             "materialize_slash": materialize_slash,
             "merge_slash": merge_slash,
+            "snapshot_slash": snapshot_slash,
         },
     )
     return await handler_fn(args, merged_handlers, _run_handler)

@@ -800,7 +800,7 @@ def _register_annotation_ops_subparsers(
 ) -> None:
     anno_p = sub.add_parser(
         "annotations",
-        help="Compact *_annotations.ndjson stores or diff two annotation/tracking runs.",
+        help="Compact, diff, materialize, merge, relabel, snapshot, or restore project annotations.",
     )
     anno_sub = anno_p.add_subparsers(dest="annotations_command", required=True)
 
@@ -1059,6 +1059,73 @@ def _register_annotation_ops_subparsers(
         help="Emit relabel summary as JSON.",
     )
     relabel_p.set_defaults(_handler=resolve("_cmd_annotations_relabel"))
+
+    snap_p = anno_sub.add_parser(
+        "snapshot",
+        help="Create a SHA-256 checksummed zip backup of LabelMe .json, *_annotations.ndjson, and project manifests.",
+    )
+    snap_p.add_argument(
+        "source",
+        help="Project folder, LabelMe .json file, or *_annotations.ndjson store to snapshot.",
+    )
+    snap_p.add_argument(
+        "--output",
+        "-o",
+        default=None,
+        help="Optional output .zip archive path (defaults to a timestamped zip next to source).",
+    )
+    snap_p.add_argument(
+        "--no-recursive",
+        action="store_true",
+        help="Only include top-level files in the source directory.",
+    )
+    snap_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="List files and sizes that would be archived without writing the zip.",
+    )
+    snap_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit snapshot summary as JSON.",
+    )
+    snap_p.set_defaults(_handler=resolve("_cmd_annotations_snapshot"))
+
+    restore_p = anno_sub.add_parser(
+        "restore",
+        help="Verify SHA-256 checksums and atomically restore an annotation snapshot zip.",
+    )
+    restore_p.add_argument(
+        "archive",
+        help="Path to the annotation snapshot .zip archive.",
+    )
+    restore_p.add_argument(
+        "--output",
+        "-o",
+        required=True,
+        help="Destination directory where annotations will be restored.",
+    )
+    restore_p.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Overwrite existing files (default: preserve existing files and skip them).",
+    )
+    restore_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Verify archive integrity and preview restored/skipped files without writing.",
+    )
+    restore_p.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="Skip creating timestamped .bak copies when overwriting existing files.",
+    )
+    restore_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit restore summary as JSON.",
+    )
+    restore_p.set_defaults(_handler=resolve("_cmd_annotations_restore"))
 
 
 def register_data_io_subparsers(

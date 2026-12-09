@@ -1,4 +1,4 @@
-"""GUI dialog for dual-storage NDJSON <-> JSON sync (materialize) and multi-annotator run merge."""
+"""GUI dialog for dual-storage NDJSON <-> JSON sync, run merge, and SHA-256 snapshots."""
 
 from __future__ import annotations
 
@@ -11,10 +11,16 @@ from annolid.gui.background_tasks import BackgroundTaskManager
 from annolid.services.annotation_ops import (
     MaterializeResult,
     MergeResult,
+    RestoreResult,
+    SnapshotResult,
+    create_annotation_snapshot,
     format_materialize_result,
     format_merge_result,
+    format_restore_result,
+    format_snapshot_result,
     materialize_annotation_store,
     merge_annotation_runs,
+    restore_annotation_snapshot,
 )
 from annolid.utils.logger import logger
 
@@ -22,7 +28,7 @@ __all__ = ["AnnotationStorageToolsDialog"]
 
 
 class AnnotationStorageToolsDialog(QtWidgets.QDialog):
-    """Non-blocking dual-storage Sync (Materialize) and Multi-Annotator Merge dialog."""
+    """Non-blocking dual-storage Sync, Multi-Annotator Merge, and Snapshot dialog."""
 
     def __init__(
         self,
@@ -33,14 +39,16 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
         parent: Optional[QtWidgets.QWidget] = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Sync & Merge Annotation Stores")
-        self.resize(840, 560)
+        self.setWindowTitle("Annotation Storage Tools (Sync, Merge & Snapshots)")
+        self.resize(860, 600)
 
         self._owns_manager = task_manager is None
         self._task_manager = task_manager or BackgroundTaskManager(self)
         self._active_task_id: Optional[str] = None
         self._last_materialize_result: Optional[MaterializeResult] = None
         self._last_merge_result: Optional[MergeResult] = None
+        self._last_snapshot_result: Optional[SnapshotResult] = None
+        self._last_restore_result: Optional[RestoreResult] = None
         self._last_output_path: Optional[str] = None
         self._closed = False
 
@@ -48,7 +56,8 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
         self.tabs = QtWidgets.QTabWidget(self)
         self._build_materialize_tab(initial_path=initial_path)
         self._build_merge_tab(initial_path=initial_path)
-        self.tabs.setCurrentIndex(max(0, min(1, int(initial_tab))))
+        self._build_snapshot_tab(initial_path=initial_path)
+        self.tabs.setCurrentIndex(max(0, min(2, int(initial_tab))))
         layout.addWidget(self.tabs, 1)
 
         footer = QtWidgets.QHBoxLayout()
@@ -78,6 +87,14 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
     @property
     def last_merge_result(self) -> Optional[MergeResult]:
         return self._last_merge_result
+
+    @property
+    def last_snapshot_result(self) -> Optional[SnapshotResult]:
+        return self._last_snapshot_result
+
+    @property
+    def last_restore_result(self) -> Optional[RestoreResult]:
+        return self._last_restore_result
 
     def _build_materialize_tab(self, *, initial_path: Optional[str | Path]) -> None:
         tab = QtWidgets.QWidget(self)
@@ -260,6 +277,137 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
         vbox.addWidget(self.conflicts_table, 1)
         self.tabs.addTab(tab, "Merge Annotation Runs")
 
+    def _build_snapshot_tab(self, *, initial_path: Optional[str | Path]) -> None:
+        tab = QtWidgets.QWidget(self)
+        vbox = QtWidgets.QVBoxLayout(tab)
+
+        create_group = QtWidgets.QGroupBox("Create Checksummed Snapshot (.zip)", tab)
+        create_layout = QtWidgets.QVBoxLayout(create_group)
+        create_form = QtWidgets.QGridLayout()
+        create_form.addWidget(
+            QtWidgets.QLabel("Project / Annotations:", create_group), 0, 0
+        )
+        self.snap_source_edit = QtWidgets.QLineEdit(
+            str(initial_path) if initial_path else "", create_group
+        )
+        self.snap_source_edit.setPlaceholderText(
+            "Project directory, LabelMe .json, or *_annotations.ndjson"
+        )
+        create_form.addWidget(self.snap_source_edit, 0, 1)
+        self.snap_src_dir_btn = QtWidgets.QPushButton("Folder…", create_group)
+        self.snap_src_dir_btn.clicked.connect(
+            lambda _c=False: self._browse_dir(self.snap_source_edit)
+        )
+        create_form.addWidget(self.snap_src_dir_btn, 0, 2)
+        self.snap_src_file_btn = QtWidgets.QPushButton("NDJSON…", create_group)
+        self.snap_src_file_btn.clicked.connect(
+            lambda _c=False: self._browse_store(self.snap_source_edit)
+        )
+        create_form.addWidget(self.snap_src_file_btn, 0, 3)
+
+        create_form.addWidget(
+            QtWidgets.QLabel("Output .zip (optional):", create_group), 1, 0
+        )
+        self.snap_output_edit = QtWidgets.QLineEdit("", create_group)
+        self.snap_output_edit.setPlaceholderText(
+            "Defaults to timestamped .zip archive inside source folder"
+        )
+        create_form.addWidget(self.snap_output_edit, 1, 1)
+        self.snap_out_btn = QtWidgets.QPushButton("Save Zip…", create_group)
+        self.snap_out_btn.clicked.connect(
+            lambda _c=False: self._browse_save_zip(self.snap_output_edit)
+        )
+        create_form.addWidget(self.snap_out_btn, 1, 2)
+        create_layout.addLayout(create_form)
+
+        create_opts = QtWidgets.QHBoxLayout()
+        self.snap_recursive_cb = QtWidgets.QCheckBox(
+            "Include nested subfolders", create_group
+        )
+        self.snap_recursive_cb.setChecked(True)
+        create_opts.addWidget(self.snap_recursive_cb)
+        create_opts.addStretch(1)
+        self.snap_preview_btn = QtWidgets.QPushButton(
+            "Preview Snapshot (Dry Run)", create_group
+        )
+        self.snap_preview_btn.clicked.connect(
+            lambda _c=False: self.start_snapshot(dry_run=True)
+        )
+        create_opts.addWidget(self.snap_preview_btn)
+        self.snap_create_btn = QtWidgets.QPushButton(
+            "Create Snapshot (.zip)", create_group
+        )
+        self.snap_create_btn.clicked.connect(
+            lambda _c=False: self.start_snapshot(dry_run=False)
+        )
+        create_opts.addWidget(self.snap_create_btn)
+        create_layout.addLayout(create_opts)
+        vbox.addWidget(create_group)
+
+        restore_group = QtWidgets.QGroupBox("Verify SHA-256 & Restore Snapshot", tab)
+        restore_layout = QtWidgets.QVBoxLayout(restore_group)
+        restore_form = QtWidgets.QGridLayout()
+        restore_form.addWidget(
+            QtWidgets.QLabel("Snapshot Archive (.zip):", restore_group), 0, 0
+        )
+        self.restore_archive_edit = QtWidgets.QLineEdit("", restore_group)
+        self.restore_archive_edit.setPlaceholderText("Path to *_snapshot_*.zip")
+        restore_form.addWidget(self.restore_archive_edit, 0, 1)
+        self.restore_zip_btn = QtWidgets.QPushButton("Zip…", restore_group)
+        self.restore_zip_btn.clicked.connect(
+            lambda _c=False: self._browse_open_zip(self.restore_archive_edit)
+        )
+        restore_form.addWidget(self.restore_zip_btn, 0, 2)
+
+        restore_form.addWidget(QtWidgets.QLabel("Restore Folder:", restore_group), 1, 0)
+        self.restore_output_edit = QtWidgets.QLineEdit(
+            str(initial_path) if initial_path else "", restore_group
+        )
+        self.restore_output_edit.setPlaceholderText(
+            "Destination directory for verified annotation restore"
+        )
+        restore_form.addWidget(self.restore_output_edit, 1, 1)
+        self.restore_out_btn = QtWidgets.QPushButton("Folder…", restore_group)
+        self.restore_out_btn.clicked.connect(
+            lambda _c=False: self._browse_dir(self.restore_output_edit)
+        )
+        restore_form.addWidget(self.restore_out_btn, 1, 2)
+        restore_layout.addLayout(restore_form)
+
+        restore_opts = QtWidgets.QHBoxLayout()
+        self.restore_overwrite_cb = QtWidgets.QCheckBox(
+            "Overwrite existing files", restore_group
+        )
+        self.restore_overwrite_cb.setChecked(False)
+        restore_opts.addWidget(self.restore_overwrite_cb)
+        self.restore_backup_cb = QtWidgets.QCheckBox(
+            "Create .bak backups", restore_group
+        )
+        self.restore_backup_cb.setChecked(True)
+        restore_opts.addWidget(self.restore_backup_cb)
+        restore_opts.addStretch(1)
+        self.restore_preview_btn = QtWidgets.QPushButton(
+            "Verify & Preview (Dry Run)", restore_group
+        )
+        self.restore_preview_btn.clicked.connect(
+            lambda _c=False: self.start_restore(dry_run=True)
+        )
+        restore_opts.addWidget(self.restore_preview_btn)
+        self.restore_apply_btn = QtWidgets.QPushButton(
+            "Restore Snapshot", restore_group
+        )
+        self.restore_apply_btn.clicked.connect(
+            lambda _c=False: self.start_restore(dry_run=False)
+        )
+        restore_opts.addWidget(self.restore_apply_btn)
+        restore_layout.addLayout(restore_opts)
+        vbox.addWidget(restore_group)
+
+        self.snapshot_output_view = QtWidgets.QPlainTextEdit(tab)
+        self.snapshot_output_view.setReadOnly(True)
+        vbox.addWidget(self.snapshot_output_view, 1)
+        self.tabs.addTab(tab, "Snapshot & Restore (SHA-256)")
+
     def _browse_dir(self, target_edit: QtWidgets.QLineEdit) -> None:
         start_dir = target_edit.text().strip() or str(Path.home())
         selected = QtWidgets.QFileDialog.getExistingDirectory(
@@ -279,6 +427,30 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
         if selected:
             target_edit.setText(selected)
 
+    def _browse_open_zip(self, target_edit: QtWidgets.QLineEdit) -> None:
+        start_dir = target_edit.text().strip() or str(Path.home())
+        selected, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Select Annotation Snapshot Archive",
+            start_dir,
+            "Snapshot Archives (*.zip);;All Files (*)",
+        )
+        if selected:
+            target_edit.setText(selected)
+
+    def _browse_save_zip(self, target_edit: QtWidgets.QLineEdit) -> None:
+        start_dir = target_edit.text().strip() or str(Path.home())
+        selected, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Save Annotation Snapshot Archive",
+            start_dir,
+            "Snapshot Archives (*.zip);;All Files (*)",
+        )
+        if selected:
+            if not selected.lower().endswith(".zip"):
+                selected = f"{selected}.zip"
+            target_edit.setText(selected)
+
     def _set_running_state(self, running: bool) -> None:
         try:
             for btn in (
@@ -286,6 +458,10 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
                 self.sync_apply_btn,
                 self.merge_preview_btn,
                 self.merge_apply_btn,
+                self.snap_preview_btn,
+                self.snap_create_btn,
+                self.restore_preview_btn,
+                self.restore_apply_btn,
             ):
                 btn.setEnabled(not running)
             self.cancel_btn.setEnabled(running)
@@ -479,6 +655,153 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
             _worker,
             category="storage",
             output_path=out_path if not dry_run else None,
+            on_result=_on_result,
+            on_error=_on_error,
+            on_finished=_on_finished,
+        )
+        return self._active_task_id
+
+    def start_snapshot(self, *, dry_run: bool = False) -> Optional[str]:
+        source = self.snap_source_edit.text().strip()
+        if not source:
+            self.status_label.setText(
+                "Please select a project folder or annotation file to snapshot."
+            )
+            return None
+        raw_out = self.snap_output_edit.text().strip() or None
+        recursive = self.snap_recursive_cb.isChecked()
+        title = (
+            "Preview Annotation Snapshot"
+            if dry_run
+            else "Create Annotation Snapshot (.zip)"
+        )
+
+        self._set_running_state(True)
+        self.status_label.setText(f"Running {title}...")
+
+        def _worker(cancel_event, report_progress) -> SnapshotResult:
+            return create_annotation_snapshot(
+                source,
+                output_path=raw_out,
+                recursive=recursive,
+                dry_run=dry_run,
+                cancel_check=cancel_event.is_set,
+                progress_cb=report_progress,
+            )
+
+        def _on_result(res: SnapshotResult) -> None:
+            if self._closed:
+                return
+            self._last_snapshot_result = res
+            self._last_output_path = res.archive_path if not res.dry_run else None
+            try:
+                self.snapshot_output_view.setPlainText(format_snapshot_result(res))
+                if not res.dry_run and not self.restore_archive_edit.text().strip():
+                    self.restore_archive_edit.setText(res.archive_path)
+                self.status_label.setText(
+                    f"Snapshot {'preview' if res.dry_run else 'complete'}: "
+                    f"{res.file_count} file(s), {res.total_bytes} B raw."
+                )
+                self.open_output_btn.setEnabled(
+                    bool(
+                        self._last_output_path and Path(self._last_output_path).exists()
+                    )
+                )
+            except RuntimeError:
+                logger.debug("Ignored snapshot UI update after teardown.")
+
+        def _on_error(msg: str) -> None:
+            if self._closed:
+                return
+            try:
+                self.status_label.setText(f"Snapshot failed: {msg}")
+            except RuntimeError:
+                logger.debug("Ignored snapshot error update after teardown.")
+
+        def _on_finished(_rec) -> None:
+            self._active_task_id = None
+            if not self._closed:
+                self._set_running_state(False)
+
+        self._active_task_id = self._task_manager.submit(
+            title,
+            _worker,
+            category="storage",
+            output_path=raw_out or source if not dry_run else None,
+            on_result=_on_result,
+            on_error=_on_error,
+            on_finished=_on_finished,
+        )
+        return self._active_task_id
+
+    def start_restore(self, *, dry_run: bool = False) -> Optional[str]:
+        archive = self.restore_archive_edit.text().strip()
+        output_dir = self.restore_output_edit.text().strip()
+        if not archive or not output_dir:
+            self.status_label.setText(
+                "Please select both a snapshot .zip archive and a restore folder."
+            )
+            return None
+        overwrite = self.restore_overwrite_cb.isChecked()
+        backup = self.restore_backup_cb.isChecked()
+        title = (
+            "Verify & Preview Snapshot Restore"
+            if dry_run
+            else "Restore Annotation Snapshot"
+        )
+
+        self._set_running_state(True)
+        self.status_label.setText(f"Running {title}...")
+
+        def _worker(cancel_event, report_progress) -> RestoreResult:
+            return restore_annotation_snapshot(
+                archive,
+                output_dir,
+                overwrite=overwrite,
+                dry_run=dry_run,
+                backup=backup,
+                verify_checksums=True,
+                cancel_check=cancel_event.is_set,
+                progress_cb=report_progress,
+            )
+
+        def _on_result(res: RestoreResult) -> None:
+            if self._closed:
+                return
+            self._last_restore_result = res
+            self._last_output_path = res.output_dir if not res.dry_run else None
+            try:
+                self.snapshot_output_view.setPlainText(format_restore_result(res))
+                self.status_label.setText(
+                    f"Restore {'preview' if res.dry_run else 'complete'} (SHA-256 verified): "
+                    f"restored={res.files_restored}, skipped={res.files_skipped}."
+                )
+                self.open_output_btn.setEnabled(
+                    bool(
+                        self._last_output_path and Path(self._last_output_path).exists()
+                    )
+                )
+            except RuntimeError:
+                logger.debug("Ignored restore UI update after teardown.")
+
+        def _on_error(msg: str) -> None:
+            if self._closed:
+                return
+            try:
+                self.status_label.setText(f"Restore failed: {msg}")
+            except RuntimeError:
+                logger.debug("Ignored restore error update after teardown.")
+
+        def _on_finished(_rec) -> None:
+            self._active_task_id = None
+            if not self._closed:
+                self._set_running_state(False)
+
+        self._active_task_id = self._task_manager.submit(
+            title,
+            _worker,
+            category="storage",
+            output_path=output_dir if not dry_run else None,
             on_result=_on_result,
             on_error=_on_error,
             on_finished=_on_finished,
