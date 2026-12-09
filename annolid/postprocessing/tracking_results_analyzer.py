@@ -447,19 +447,9 @@ class TrackingResultsAnalyzer:
         self.zone_time_dict = {spec.display_label: 0 for spec in self.zone_specs}
 
     def _resolve_xy_columns(self, dataframe):
-        candidates = [
-            ("cx_tracked", "cy_tracked"),
-            ("cx_tracking", "cy_tracking"),
-            ("cx", "cy"),
-            ("x", "y"),
-        ]
-        for x_col, y_col in candidates:
-            if x_col in dataframe.columns and y_col in dataframe.columns:
-                return x_col, y_col
-        raise KeyError(
-            "Could not resolve centroid columns. Expected one of "
-            "cx_tracked/cy_tracked, cx_tracking/cy_tracking, cx/cy, or x/y."
-        )
+        from annolid.postprocessing.zone_analysis_engine import _shape_point_columns
+
+        return _shape_point_columns(dataframe)
 
     def _analysis_dataframe(self):
         if hasattr(self, "merged_df") and self.merged_df is not None:

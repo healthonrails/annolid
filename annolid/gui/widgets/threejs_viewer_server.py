@@ -11,6 +11,9 @@ from typing import Any, Optional
 from urllib.parse import unquote, urlparse
 import json
 
+from annolid.gui.widgets._local_http_security import (
+    allowed_loopback_cors_origin as _allowed_threejs_cors_origin,
+)
 from annolid.utils.logger import logger
 
 _THREEJS_HTTP_SERVER: Optional[ThreadingHTTPServer] = None
@@ -141,33 +144,6 @@ def _prune_threejs_http_tokens(*, now_ts: float | None = None) -> None:
         _THREEJS_HTTP_TOKEN_CREATED_AT.pop(token, None)
         _THREEJS_HTTP_TOKENS.pop(token, None)
         _THREEJS_HTTP_TOKEN_ASSET_ROOTS.pop(token, None)
-
-
-def _allowed_threejs_cors_origin(
-    origin: str, server_port: Optional[int]
-) -> Optional[str]:
-    """Allow CORS only for exact loopback origins matching this local server."""
-    raw = str(origin or "").strip()
-    if not raw:
-        return None
-    try:
-        parsed = urlparse(raw)
-    except Exception:
-        return None
-    if parsed.scheme.lower() != "http":
-        return None
-    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
-        return None
-    host = str(parsed.hostname or "").strip().lower()
-    if host not in {"127.0.0.1", "localhost", "::1"}:
-        return None
-    if server_port is not None and server_port > 0:
-        try:
-            if parsed.port != int(server_port):
-                return None
-        except ValueError:
-            return None
-    return f"{parsed.scheme.lower()}://{parsed.netloc}"
 
 
 def _threejs_asset_path(filename: str) -> Optional[Path]:

@@ -5,8 +5,11 @@ import ipaddress
 from pathlib import Path
 import re
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-from email.utils import parseaddr
 from typing import Any, Callable, Dict, Sequence
+
+from annolid.services.chat_media_probe import (
+    normalize_email_recipient as _normalize_email_recipient,
+)
 
 
 _ALLOWED_STREAM_SCHEMES = frozenset(
@@ -110,22 +113,6 @@ def _redact_camera_source_for_bot_display(source: str) -> str:
     return urlunsplit(
         (parts.scheme, replacement, parts.path, safe_query, parts.fragment)
     )
-
-
-def _normalize_email_recipient(value: str) -> str:
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    _name, addr = parseaddr(text)
-    normalized = str(addr or text).strip()
-    if not normalized or "@" not in normalized:
-        return ""
-    if any(ch.isspace() for ch in normalized):
-        return ""
-    local, _, domain = normalized.rpartition("@")
-    if not local or "." not in domain:
-        return ""
-    return normalized
 
 
 def start_realtime_stream_tool(

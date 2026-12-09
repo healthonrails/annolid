@@ -745,19 +745,11 @@ class DinoKPSEGVideoProcessor:
 
     @staticmethod
     def _normalize_group_id(value: object) -> Optional[int]:
-        if value is None:
-            return None
-        if isinstance(value, bool):  # bool is also int, so check first
-            return int(value)
-        if isinstance(value, int):
-            return int(value)
-        if isinstance(value, float) and np.isfinite(value):
-            return int(value)
-        if isinstance(value, str):
-            raw = value.strip()
-            if raw.isdigit():
-                return int(raw)
-        return None
+        from annolid.segmentation.dino_kpseg.inference_bridge import (
+            normalize_group_id,
+        )
+
+        return normalize_group_id(value)
 
     def _apply_mask_results(
         self,

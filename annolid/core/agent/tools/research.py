@@ -5,7 +5,6 @@ import inspect
 import json
 import logging
 from pathlib import Path
-import re
 from typing import Any, Mapping, Sequence
 
 from annolid.core.agent.swarm_budget import resolve_swarm_turn_budget
@@ -16,6 +15,7 @@ from .common import (
     _normalize_allowed_read_roots,
     _resolve_read_path,
     _resolve_write_path,
+    _sanitize_filename_stem,
 )
 from .function_base import FunctionTool
 
@@ -64,17 +64,7 @@ def _coerce_literature_rows(rows: Sequence[object]) -> list[LiteratureResult]:
 
 
 def _sanitize_export_stem(base_name: str, *, default: str = "paper_draft") -> str:
-    raw = str(base_name or "").strip()
-    if not raw:
-        return default
-    if "/" in raw or "\\" in raw or ".." in raw:
-        raise ValueError(
-            "report_basename must be a plain filename stem without path separators or '..'."
-        )
-    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw).strip("._")
-    if not cleaned:
-        raise ValueError("report_basename must contain alphanumeric characters.")
-    return cleaned
+    return _sanitize_filename_stem(base_name, default=default)
 
 
 async def _search_literature_results(

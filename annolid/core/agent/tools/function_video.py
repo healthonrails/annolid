@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import contextlib
+import json
 import shlex
 import sys
 from pathlib import Path
@@ -19,56 +19,13 @@ from annolid.core.media.video import (
 )
 from annolid.core.agent.tools.sampling import FPSampler, UniformSampler
 
+from .common import (
+    _is_within_root as _is_within_root,
+    _normalize_allowed_read_roots as _normalize_allowed_read_roots,
+    _resolve_read_path,
+    _resolve_write_path,
+)
 from .function_base import FunctionTool
-
-
-def _normalize_allowed_read_roots(
-    allowed_dir: Path | None, allowed_read_roots: Sequence[str | Path] | None
-) -> tuple[Path, ...]:
-    roots: list[Path] = []
-    if allowed_dir is not None:
-        roots.append(Path(allowed_dir).expanduser().resolve())
-    if allowed_read_roots:
-        for raw in allowed_read_roots:
-            text = str(raw).strip()
-            if not text:
-                continue
-            with contextlib.suppress(Exception):
-                candidate = Path(text).expanduser().resolve()
-                if candidate not in roots:
-                    roots.append(candidate)
-    return tuple(roots)
-
-
-def _is_within_root(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
-
-
-def _resolve_read_path(
-    path: str,
-    *,
-    allowed_dir: Path | None = None,
-    allowed_read_roots: Sequence[str | Path] | None = None,
-) -> Path:
-    resolved = Path(path).expanduser().resolve()
-    roots = _normalize_allowed_read_roots(allowed_dir, allowed_read_roots)
-    if roots and not any(_is_within_root(resolved, root) for root in roots):
-        allowed = ", ".join(str(root) for root in roots)
-        raise PermissionError(f"Path {path} is outside allowed read roots: [{allowed}]")
-    return resolved
-
-
-def _resolve_write_path(path: str, *, allowed_dir: Path | None = None) -> Path:
-    resolved = Path(path).expanduser().resolve()
-    if allowed_dir is not None and not _is_within_root(
-        resolved, Path(allowed_dir).expanduser().resolve()
-    ):
-        raise PermissionError(f"Path {path} is outside allowed directory {allowed_dir}")
-    return resolved
 
 
 def _clamp_frame_index(index: int, total_frames: int) -> int:

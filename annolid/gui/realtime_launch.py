@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
-from urllib.parse import parse_qs, urlsplit, urlunsplit
 from typing import Any, Optional, Sequence, Tuple
 
 from annolid.realtime.config import Config as RealtimeConfig
+from annolid.services.chat_media_probe import (
+    _normalize_http_camera_control_url as _normalize_http_camera_control_url,
+)
 
 
 def resolve_realtime_model_weight(model_name: str) -> str:
@@ -35,28 +37,6 @@ def parse_camera_source(camera_source: object) -> object:
         return int(value)
     except Exception:
         return value
-
-
-def _normalize_http_camera_control_url(source: str) -> str:
-    value = str(source or "").strip()
-    if not value:
-        return value
-    lower = value.lower()
-    if not (lower.startswith("http://") or lower.startswith("https://")):
-        return value
-    try:
-        parts = urlsplit(value)
-        path = (parts.path or "").lower()
-        query = parse_qs(parts.query or "", keep_blank_values=True)
-    except Exception:
-        return value
-
-    # Common camera admin page URL that is not a media endpoint.
-    if path.endswith("/img/main.cgi") and (
-        query.get("next_file", [""])[0].lower() == "main.htm" or not parts.query
-    ):
-        return urlunsplit((parts.scheme, parts.netloc, "/img/video.mjpeg", "", ""))
-    return value
 
 
 def _normalize_rtsp_source(source: object, rtsp_transport: str = "auto") -> object:

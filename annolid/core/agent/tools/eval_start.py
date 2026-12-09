@@ -10,34 +10,14 @@ from annolid.yolo.ultralytics_cli import build_yolo_val_command, ensure_parent_d
 
 from .common import (
     _normalize_allowed_read_roots,
+    _resolve_input_path,
     _resolve_read_path,
+    _resolve_weights_arg as _common_resolve_weights_arg,
     _resolve_write_path,
 )
 from .function_base import FunctionTool
 from .shell_sessions import get_shell_session_manager
 from .training import _resolve_training_python
-
-
-def _resolve_input_path(
-    value: str,
-    *,
-    allowed_dir: Path | None,
-    allowed_read_roots: Sequence[str | Path] | None,
-    required: bool = True,
-) -> str:
-    text = str(value or "").strip()
-    if not text:
-        if required:
-            raise ValueError("A non-empty path is required.")
-        return ""
-    resolved = _resolve_read_path(
-        text,
-        allowed_dir=allowed_dir,
-        allowed_read_roots=allowed_read_roots,
-    )
-    if required and not resolved.exists():
-        raise FileNotFoundError(f"Path not found: {text}")
-    return str(resolved)
 
 
 def _resolve_weights_arg(
@@ -46,22 +26,13 @@ def _resolve_weights_arg(
     allowed_dir: Path | None,
     allowed_read_roots: Sequence[str | Path] | None,
 ) -> str:
-    text = str(value or "").strip()
-    if not text:
-        raise ValueError("Weights are required for evaluation.")
-    looks_like_path = any(sep in text for sep in ("/", "\\")) or text.startswith(
-        (".", "~")
-    )
-    if not looks_like_path:
-        return text
-    resolved = _resolve_read_path(
-        text,
+    return _common_resolve_weights_arg(
+        value,
         allowed_dir=allowed_dir,
         allowed_read_roots=allowed_read_roots,
+        required=True,
+        required_message="Weights are required for evaluation.",
     )
-    if not resolved.exists():
-        raise FileNotFoundError(f"Weights path not found: {text}")
-    return str(resolved)
 
 
 def _parse_overrides(items: Sequence[str]) -> dict[str, str]:

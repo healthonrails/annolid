@@ -256,3 +256,45 @@ def tool_names_from_schemas(tools: Sequence[Mapping[str, Any]]) -> Set[str]:
         if name:
             names.add(name)
     return names
+
+
+def extract_tool_calls_from_response(
+    response: Mapping[str, Any],
+) -> List[Dict[str, Any]]:
+    """Extract normalized tool calls from native, legacy function_call, or text markup."""
+    raw_calls = response.get("tool_calls") or []
+    normalized: List[Dict[str, Any]] = []
+    for item in raw_calls:
+        if not isinstance(item, Mapping):
+            continue
+        call_id = str(item.get("id") or "")
+        name = str(item.get("name") or "")
+        args = item.get("arguments", {})
+        if not name:
+            function = item.get("function")
+            if isinstance(function, Mapping):
+                name = str(function.get("name") or "")
+                args = function.get("arguments", args)
+        if not call_id:
+            call_id = f"call_{len(normalized)}"
+        if not name:
+            continue
+        normalized.append({"id": call_id, "name": name, "arguments": args})
+
+    if not normalized:
+        legacy = response.get("function_call")
+        if isinstance(legacy, Mapping):
+            legacy_name = str(legacy.get("name") or "").strip()
+            if legacy_name:
+                normalized.append(
+                    {
+                        "id": "call_0",
+                        "name": legacy_name,
+                        "arguments": legacy.get("arguments", {}),
+                    }
+                )
+
+    if not normalized:
+        content = str(response.get("content") or "")
+        normalized.extend(extract_text_tool_calls(content))
+    return normalized

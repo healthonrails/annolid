@@ -521,22 +521,9 @@ def _decode_labelme_shape_mask(raw_mask: Any) -> Optional[np.ndarray]:
 def _point_in_polygon(
     px: float, py: float, poly: Sequence[Tuple[float, float]]
 ) -> bool:
-    n = len(poly)
-    if n < 3:
-        return False
-    inside = False
-    j = n - 1
-    for i in range(n):
-        xi, yi = poly[i]
-        xj, yj = poly[j]
-        if math.isclose(px, xi, abs_tol=1e-9) and math.isclose(py, yi, abs_tol=1e-9):
-            return True
-        if (yi > py) != (yj > py):
-            x_intersect = (xj - xi) * (py - yi) / (yj - yi) + xi
-            if px <= x_intersect:
-                inside = not inside
-        j = i
-    return inside
+    from annolid.postprocessing._identity_common import _point_in_polygon_xy
+
+    return _point_in_polygon_xy(px, py, poly)
 
 
 def _point_to_segment_distance(

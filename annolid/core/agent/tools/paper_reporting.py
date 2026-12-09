@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-import re
 from typing import Any, Mapping, Sequence
 
 from annolid.utils.atomic_io import atomic_write_text
@@ -12,6 +11,7 @@ from .common import (
     _normalize_allowed_read_roots,
     _resolve_read_path,
     _resolve_write_path,
+    _sanitize_filename_stem,
 )
 from .function_base import FunctionTool
 
@@ -563,17 +563,7 @@ def _build_markdown(
 def _sanitize_report_basename(
     base_name: str, *, default: str = "paper_run_report"
 ) -> str:
-    raw = str(base_name or "").strip()
-    if not raw:
-        return default
-    if "/" in raw or "\\" in raw or ".." in raw:
-        raise ValueError(
-            "report_basename must be a plain filename stem without path separators or '..'."
-        )
-    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw).strip("._")
-    if not cleaned:
-        raise ValueError("report_basename must contain alphanumeric characters.")
-    return cleaned
+    return _sanitize_filename_stem(base_name, default=default)
 
 
 def _extract_draft_quality_summary(payload: Mapping[str, Any]) -> dict[str, Any]:

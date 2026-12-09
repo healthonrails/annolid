@@ -122,6 +122,70 @@ def _resolve_write_path(path: str, *, allowed_dir: Path | None = None) -> Path:
     return resolved
 
 
+def _resolve_input_path(
+    value: str,
+    *,
+    allowed_dir: Path | None,
+    allowed_read_roots: Sequence[str | Path] | None,
+    required: bool = True,
+) -> str:
+    text = str(value or "").strip()
+    if not text:
+        if required:
+            raise ValueError("A non-empty path is required.")
+        return ""
+    resolved = _resolve_read_path(
+        text,
+        allowed_dir=allowed_dir,
+        allowed_read_roots=allowed_read_roots,
+    )
+    if required and not resolved.exists():
+        raise FileNotFoundError(f"Path not found: {text}")
+    return str(resolved)
+
+
+def _resolve_weights_arg(
+    value: str,
+    *,
+    allowed_dir: Path | None,
+    allowed_read_roots: Sequence[str | Path] | None,
+    required: bool = False,
+    required_message: str = "Weights are required.",
+) -> str:
+    text = str(value or "").strip()
+    if not text:
+        if required:
+            raise ValueError(required_message)
+        return ""
+    looks_like_path = any(sep in text for sep in ("/", "\\")) or text.startswith(
+        (".", "~")
+    )
+    if not looks_like_path:
+        return text
+    resolved = _resolve_read_path(
+        text,
+        allowed_dir=allowed_dir,
+        allowed_read_roots=allowed_read_roots,
+    )
+    if not resolved.exists():
+        raise FileNotFoundError(f"Weights path not found: {text}")
+    return str(resolved)
+
+
+def _sanitize_filename_stem(base_name: str, *, default: str = "report") -> str:
+    raw = str(base_name or "").strip()
+    if not raw:
+        return default
+    if "/" in raw or "\\" in raw or ".." in raw:
+        raise ValueError(
+            "report_basename must be a plain filename stem without path separators or '..'."
+        )
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw).strip("._")
+    if not cleaned:
+        raise ValueError("report_basename must contain alphanumeric characters.")
+    return cleaned
+
+
 def _iter_text_files(root: Path, *, include_hidden: bool = False) -> Sequence[Path]:
     files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):

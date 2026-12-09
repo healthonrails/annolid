@@ -16,7 +16,9 @@ from annolid.engine.registry import get_model, list_models, load_builtin_models
 from .annolid_run import AnnolidRunTool
 from .common import (
     _normalize_allowed_read_roots,
+    _resolve_input_path,
     _resolve_read_path,
+    _resolve_weights_arg,
     _resolve_write_path,
 )
 from .function_base import FunctionTool
@@ -234,52 +236,6 @@ def _append_supported_flag(
             argv.append(candidate)
             return True
     return False
-
-
-def _resolve_input_path(
-    value: str,
-    *,
-    allowed_dir: Path | None,
-    allowed_read_roots: Sequence[str | Path] | None,
-    required: bool = True,
-) -> str:
-    text = str(value or "").strip()
-    if not text:
-        if required:
-            raise ValueError("A non-empty path is required.")
-        return ""
-    resolved = _resolve_read_path(
-        text,
-        allowed_dir=allowed_dir,
-        allowed_read_roots=allowed_read_roots,
-    )
-    if required and not resolved.exists():
-        raise FileNotFoundError(f"Path not found: {text}")
-    return str(resolved)
-
-
-def _resolve_weights_arg(
-    value: str,
-    *,
-    allowed_dir: Path | None,
-    allowed_read_roots: Sequence[str | Path] | None,
-) -> str:
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    looks_like_path = any(sep in text for sep in ("/", "\\")) or text.startswith(
-        (".", "~")
-    )
-    if not looks_like_path:
-        return text
-    resolved = _resolve_read_path(
-        text,
-        allowed_dir=allowed_dir,
-        allowed_read_roots=allowed_read_roots,
-    )
-    if not resolved.exists():
-        raise FileNotFoundError(f"Weights path not found: {text}")
-    return str(resolved)
 
 
 class AnnolidTrainModelsTool(FunctionTool):

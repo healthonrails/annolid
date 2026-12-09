@@ -16,7 +16,7 @@ from annolid.utils.logger import logger
 from .memory import AgentMemoryStore
 from .memory_store.flush import append_pre_compaction_flush
 from .tool_call_utils import (
-    extract_text_tool_calls,
+    extract_tool_calls_from_response,
     normalize_tool_arguments,
     sanitize_tool_call_requests,
 )
@@ -171,41 +171,7 @@ def is_valid_memory_update(previous: str, candidate: str) -> bool:
     return True
 
 
-def _default_extract_tool_calls(response: Mapping[str, Any]) -> List[Dict[str, Any]]:
-    raw_calls = response.get("tool_calls") or []
-    normalized: List[Dict[str, Any]] = []
-    for item in raw_calls:
-        if not isinstance(item, Mapping):
-            continue
-        call_id = str(item.get("id") or "")
-        name = str(item.get("name") or "")
-        args = item.get("arguments", {})
-        if not name:
-            function = item.get("function")
-            if isinstance(function, Mapping):
-                name = str(function.get("name") or "")
-                args = function.get("arguments", args)
-        if not call_id:
-            call_id = f"call_{len(normalized)}"
-        if not name:
-            continue
-        normalized.append({"id": call_id, "name": name, "arguments": args})
-    if not normalized:
-        legacy = response.get("function_call")
-        if isinstance(legacy, Mapping):
-            legacy_name = str(legacy.get("name") or "").strip()
-            if legacy_name:
-                normalized.append(
-                    {
-                        "id": "call_0",
-                        "name": legacy_name,
-                        "arguments": legacy.get("arguments", {}),
-                    }
-                )
-    if not normalized:
-        content = str(response.get("content") or "")
-        normalized.extend(extract_text_tool_calls(content))
-    return normalized
+_default_extract_tool_calls = extract_tool_calls_from_response
 
 
 class SessionMemoryConsolidator:

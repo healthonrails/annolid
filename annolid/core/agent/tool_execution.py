@@ -30,7 +30,7 @@ from annolid.utils.logger import logger
 from .observability import emit_governance_event
 from .session_store import AgentToolRun
 from .tool_call_utils import (
-    extract_text_tool_calls,
+    extract_tool_calls_from_response,
     normalize_tool_arguments,
     sanitize_tool_call_id,
     sanitize_tool_call_id_segment,
@@ -269,48 +269,6 @@ def format_tool_hint(tool_calls: Sequence[Mapping[str, Any]]) -> str:
         return name
 
     return ", ".join(_format_call(call) for call in tool_calls if call)
-
-
-def extract_tool_calls_from_response(
-    response: Mapping[str, Any],
-) -> List[Dict[str, Any]]:
-    """Extract normalized tool calls from native, legacy function_call, or text markup."""
-    raw_calls = response.get("tool_calls") or []
-    normalized: List[Dict[str, Any]] = []
-    for item in raw_calls:
-        if not isinstance(item, Mapping):
-            continue
-        call_id = str(item.get("id") or "")
-        name = str(item.get("name") or "")
-        args = item.get("arguments", {})
-        if not name:
-            function = item.get("function")
-            if isinstance(function, Mapping):
-                name = str(function.get("name") or "")
-                args = function.get("arguments", args)
-        if not call_id:
-            call_id = f"call_{len(normalized)}"
-        if not name:
-            continue
-        normalized.append({"id": call_id, "name": name, "arguments": args})
-
-    if not normalized:
-        legacy = response.get("function_call")
-        if isinstance(legacy, Mapping):
-            legacy_name = str(legacy.get("name") or "").strip()
-            if legacy_name:
-                normalized.append(
-                    {
-                        "id": "call_0",
-                        "name": legacy_name,
-                        "arguments": legacy.get("arguments", {}),
-                    }
-                )
-
-    if not normalized:
-        content = str(response.get("content") or "")
-        normalized.extend(extract_text_tool_calls(content))
-    return normalized
 
 
 def format_openai_tool_call(call: Mapping[str, Any]) -> Dict[str, Any]:
@@ -674,7 +632,11 @@ async def execute_tool_cycle(
 
         snapshot_executed = set(executed_tools)
 
-        async def _run_bounded(idx: int) -> Tuple[str, float, bool]:
+        async def _run_bounded(
+            idx: int,
+            *,
+            _snapshot_executed: set[str] = snapshot_executed,
+        ) -> Tuple[str, float, bool]:
             _, item_name, item_canonical, item_args, _ = prepared[idx]
             async with sem:
                 return await run_single_tool_fn(
@@ -683,7 +645,7 @@ async def execute_tool_cycle(
                     name=item_name,
                     canonical_name=item_canonical,
                     args=item_args,
-                    executed_tools=snapshot_executed,
+                    executed_tools=_snapshot_executed,
                     explicit_high_risk_intent=explicit_high_risk_intent,
                 )
 
