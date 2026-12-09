@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import subprocess
-import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -280,21 +279,11 @@ _ORIG_DASHBOARD_SYMBOLS: Dict[str, Any] = {
 }
 
 
-def _resolve_dashboard_symbol(name: str, local_value: Any) -> Any:
-    """Honor monkeypatches applied to either training_dashboard or this module."""
-    orig = _ORIG_DASHBOARD_SYMBOLS.get(name)
-    if local_value is not orig:
-        return local_value
-    mod = sys.modules.get("annolid.gui.widgets.training_dashboard")
-    if mod is not None:
-        mod_val = getattr(mod, name, orig)
-        if mod_val is not orig:
-            return mod_val
-    return local_value
-
-
 class TrainingDashboardChartsMixin:
     """Curves/comparison sync, health banner, telemetry sampling, and async export mixin."""
+
+    def _resolve_dashboard_symbol(self, name: str, local_value: Any) -> Any:
+        return local_value
 
     def _refresh_curves_canvas(self) -> None:
         primary_state = (
@@ -375,7 +364,9 @@ class TrainingDashboardChartsMixin:
             return
         latest_sample = self._telemetry_sampler.latest()
         disk_free = latest_sample.disk_free_gb if latest_sample is not None else None
-        analyze_fn = _resolve_dashboard_symbol("analyze_run_health", analyze_run_health)
+        analyze_fn = self._resolve_dashboard_symbol(
+            "analyze_run_health", analyze_run_health
+        )
         findings: List[RunHealthFinding] = analyze_fn(
             state.discovered, disk_free_gb=disk_free
         )
@@ -399,7 +390,7 @@ class TrainingDashboardChartsMixin:
 
     def _sample_telemetry(self) -> None:
         sample = self._telemetry_sampler.sample_now()
-        fmt_fn = _resolve_dashboard_symbol(
+        fmt_fn = self._resolve_dashboard_symbol(
             "format_telemetry_summary", format_telemetry_summary
         )
         self.telemetry_status_label.setText(fmt_fn(sample))
@@ -474,7 +465,7 @@ class TrainingDashboardChartsMixin:
         self.export_menu_btn.setEnabled(False)
         self.export_menu_btn.setText(f"{label}…")
 
-        worker_cls = _resolve_dashboard_symbol(
+        worker_cls = self._resolve_dashboard_symbol(
             "_DashboardExportWorker", _DashboardExportWorker
         )
         worker = worker_cls(gen, fn)
@@ -516,7 +507,7 @@ class TrainingDashboardChartsMixin:
             return
         out_dir = Path(folder)
         run_count = len(runs)
-        export_fn = _resolve_dashboard_symbol(
+        export_fn = self._resolve_dashboard_symbol(
             "export_training_experiment_report", export_training_experiment_report
         )
 
@@ -568,7 +559,7 @@ class TrainingDashboardChartsMixin:
         )
         if not out_path:
             return
-        export_fn = _resolve_dashboard_symbol(
+        export_fn = self._resolve_dashboard_symbol(
             "export_runs_comparison_csv", export_runs_comparison_csv
         )
         try:
@@ -605,7 +596,7 @@ class TrainingDashboardChartsMixin:
         if not ok or not uri.strip():
             return
         tracking_uri = uri.strip()
-        export_fn = _resolve_dashboard_symbol(
+        export_fn = self._resolve_dashboard_symbol(
             "export_runs_to_mlflow", export_runs_to_mlflow
         )
 
@@ -649,7 +640,7 @@ class TrainingDashboardChartsMixin:
             return
         target_run = runs[0]
         project_name = project.strip()
-        export_fn = _resolve_dashboard_symbol(
+        export_fn = self._resolve_dashboard_symbol(
             "export_run_to_wandb", export_run_to_wandb
         )
 
@@ -696,7 +687,7 @@ class TrainingDashboardChartsMixin:
         if not out_path:
             return
         out_file = Path(out_path)
-        export_fn = _resolve_dashboard_symbol(
+        export_fn = self._resolve_dashboard_symbol(
             "export_run_to_rerun", export_run_to_rerun
         )
 
@@ -716,7 +707,7 @@ class TrainingDashboardChartsMixin:
         )
 
     def _show_trackers_status(self) -> None:
-        detect_fn = _resolve_dashboard_symbol(
+        detect_fn = self._resolve_dashboard_symbol(
             "detect_available_trackers", detect_available_trackers
         )
         trackers = detect_fn()

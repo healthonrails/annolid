@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import json
 from pathlib import Path
-import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from annolid.gui.realtime_launch import build_realtime_launch_payload
@@ -105,13 +104,6 @@ from annolid.utils.citations import (
 from annolid.utils.logger import logger
 
 
-def _backend_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("annolid.gui.widgets.ai_chat_backend")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
-
-
 def _qarg(arg_type: type, value: Any) -> Any:
     from qtpy import QtCore
 
@@ -139,7 +131,7 @@ def resolve_inbound_channel_chat_id(
     """Resolve ``(channel, chat_id)`` from an inbound bus message or defaults."""
     channel = default_channel
     chat_id = default_chat_id
-    cls = bus_message_cls or _backend_attr("BusInboundMessage", BusInboundMessage)
+    cls = bus_message_cls or BusInboundMessage
     if cls is not None and isinstance(inbound, cls):
         channel = str(inbound.channel or channel).strip() or channel
         chat_id = str(inbound.chat_id or chat_id).strip() or chat_id
@@ -226,6 +218,9 @@ def format_direct_gui_command_output(command: Mapping[str, Any], result: Any) ->
 
 class StreamingChatToolRunnerMixin:
     """Mixin encapsulating GUI tool registration, approval gating, and tool dispatch."""
+
+    def _resolve_backend_attr(self, name: str, default: Any) -> Any:
+        return default
 
     def _make_json_slot_invoker(
         self, *arg_types: type
@@ -371,7 +366,7 @@ class StreamingChatToolRunnerMixin:
         """Attempt to execute a direct GUI command if the prompt matches a pattern."""
         if not self.prompt:
             return False
-        log = _backend_attr("logger", logger)
+        log = self._resolve_backend_attr("logger", logger)
         try:
             direct_command_text = await self._execute_direct_gui_command(self.prompt)
         except Exception as exc:
@@ -853,7 +848,7 @@ class StreamingChatToolRunnerMixin:
         sam3_error: str,
     ) -> Dict[str, Any]:
         fallback_model = self._resolve_gui_track_fallback_model_name()
-        _backend_attr("logger", logger).warning(
+        self._resolve_backend_attr("logger", logger).warning(
             "SAM3 agent tracking failed; falling back to GUI video workflow "
             "session=%s model=%s fallback_model=%s error=%s",
             getattr(self, "session_id", ""),
@@ -861,7 +856,7 @@ class StreamingChatToolRunnerMixin:
             fallback_model,
             sam3_error,
         )
-        fallback_payload = _backend_attr(
+        fallback_payload = self._resolve_backend_attr(
             "segment_track_chat_video_tool", segment_track_chat_video_tool
         )(
             path=path,
@@ -953,7 +948,7 @@ class StreamingChatToolRunnerMixin:
         return gui_normalize_citation_key(title, year, fallback=fallback)
 
     def _resolve_bib_output_path(self, bib_file: str) -> Path:
-        workspace = _backend_attr(
+        workspace = self._resolve_backend_attr(
             "get_agent_workspace_path", get_agent_workspace_path
         )()
         return gui_resolve_bib_output_path(bib_file, workspace=workspace)
@@ -981,7 +976,7 @@ class StreamingChatToolRunnerMixin:
         strict_validation: bool = False,
         verify_after_save: bool = False,
     ) -> Dict[str, Any]:
-        validate_meta = _backend_attr(
+        validate_meta = self._resolve_backend_attr(
             "validate_citation_metadata", validate_citation_metadata
         )
         return {
@@ -1013,7 +1008,7 @@ class StreamingChatToolRunnerMixin:
     def _tool_gui_verify_citations(
         self, *, bib_file: str = "", limit: int = 200
     ) -> Dict[str, Any]:
-        validate_meta = _backend_attr(
+        validate_meta = self._resolve_backend_attr(
             "validate_citation_metadata", validate_citation_metadata
         )
         return gui_verify_citations_tool(
@@ -1030,19 +1025,23 @@ class StreamingChatToolRunnerMixin:
         self, query: str, limit: int = 5
     ) -> Dict[str, Any]:
         self._emit_progress(f"ClawHub search: {str(query or '').strip()}")
-        return await _backend_attr("clawhub_search_skills", clawhub_search_skills)(
+        return await self._resolve_backend_attr(
+            "clawhub_search_skills", clawhub_search_skills
+        )(
             str(query or ""),
             limit=int(limit or 5),
-            workspace=_backend_attr(
+            workspace=self._resolve_backend_attr(
                 "get_agent_workspace_path", get_agent_workspace_path
             )(),
         )
 
     async def _tool_clawhub_install_skill(self, slug: str) -> Dict[str, Any]:
         self._emit_progress(f"Installing ClawHub skill: {str(slug or '').strip()}")
-        return await _backend_attr("clawhub_install_skill", clawhub_install_skill)(
+        return await self._resolve_backend_attr(
+            "clawhub_install_skill", clawhub_install_skill
+        )(
             str(slug or ""),
-            workspace=_backend_attr(
+            workspace=self._resolve_backend_attr(
                 "get_agent_workspace_path", get_agent_workspace_path
             )(),
         )
@@ -1245,12 +1244,12 @@ class StreamingChatToolRunnerMixin:
             settings=self.settings,
             session_id=self.session_id,
             provider_dependency_error=self._provider_dependency_error,
-            resolve_provider_kind=_backend_attr(
+            resolve_provider_kind=self._resolve_backend_attr(
                 "resolve_chat_provider_kind", resolve_chat_provider_kind
             ),
             build_ollama_llm_callable=self._build_ollama_llm_callable,
-            run_openai=_backend_attr("run_chat_openai", run_chat_openai),
-            run_gemini=_backend_attr("run_chat_gemini", run_chat_gemini),
+            run_openai=self._resolve_backend_attr("run_chat_openai", run_chat_openai),
+            run_gemini=self._resolve_backend_attr("run_chat_gemini", run_chat_gemini),
             agent_loop_llm_timeout_seconds=self._agent_loop_llm_timeout_seconds,
         )
 
@@ -1291,7 +1290,9 @@ class StreamingChatToolRunnerMixin:
     ) -> Dict[str, Any]:
         channel_name = normalize_self_update_channel(channel)
         if not bool(execute):
-            payload = _backend_attr("check_gui_agent_update", check_gui_agent_update)(
+            payload = self._resolve_backend_attr(
+                "check_gui_agent_update", check_gui_agent_update
+            )(
                 project="annolid",
                 channel=channel_name,
                 timeout_s=max(1.0, float(timeout_s)),
@@ -1304,24 +1305,26 @@ class StreamingChatToolRunnerMixin:
 
         if (
             bool(execute)
-            and _backend_attr(
+            and self._resolve_backend_attr(
                 "bot_update_requires_operator_consent",
                 bot_update_requires_operator_consent,
             )()
         ):
-            if not _backend_attr("has_operator_consent", has_operator_consent)(
-                operator_consent
-            ):
+            if not self._resolve_backend_attr(
+                "has_operator_consent", has_operator_consent
+            )(operator_consent):
                 return {
                     "ok": False,
                     "status": "blocked",
                     "reason": "operator_consent_required",
-                    "required_phrase": _backend_attr(
+                    "required_phrase": self._resolve_backend_attr(
                         "operator_consent_phrase", operator_consent_phrase
                     )(),
                 }
 
-        payload, exit_code = _backend_attr("run_agent_update", run_agent_update)(
+        payload, exit_code = self._resolve_backend_attr(
+            "run_agent_update", run_agent_update
+        )(
             project="annolid",
             channel=channel_name,
             timeout_s=max(1.0, float(timeout_s)),
@@ -1411,7 +1414,7 @@ class StreamingChatToolRunnerMixin:
         working_dir: str = "",
         allow_mutation: bool = False,
     ) -> Dict[str, Any]:
-        return await _backend_attr("chat_annolid_run", chat_annolid_run)(
+        return await self._resolve_backend_attr("chat_annolid_run", chat_annolid_run)(
             command=command,
             working_dir=working_dir,
             allow_mutation=allow_mutation,
@@ -1426,7 +1429,7 @@ class StreamingChatToolRunnerMixin:
         use_active_file: bool = False,
         overwrite: bool = False,
     ) -> Dict[str, Any]:
-        workspace = _backend_attr(
+        workspace = self._resolve_backend_attr(
             "get_agent_workspace_path", get_agent_workspace_path
         )()
         return {

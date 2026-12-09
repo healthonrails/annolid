@@ -5,7 +5,6 @@ from __future__ import annotations
 import csv
 import io
 from pathlib import Path
-import sys
 import tempfile
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
@@ -86,21 +85,11 @@ _ORIG_STUDIO_SYMBOLS: Dict[str, Any] = {
 }
 
 
-def _resolve_studio_symbol(name: str, local_value: Any) -> Any:
-    """Honor monkeypatches applied to either analysis_studio_dialog or this module."""
-    orig = _ORIG_STUDIO_SYMBOLS.get(name)
-    if local_value is not orig:
-        return local_value
-    mod = sys.modules.get("annolid.gui.widgets.analysis_studio_dialog")
-    if mod is not None:
-        mod_val = getattr(mod, name, orig)
-        if mod_val is not orig:
-            return mod_val
-    return local_value
-
-
 class AnalysisStudioRunnersMixin:
     """Job preparation, sync/async dispatch, shutdown, and export mixin for AnalysisStudioWidget."""
+
+    def _resolve_studio_symbol(self, name: str, local_value: Any) -> Any:
+        return local_value
 
     # ------------------------------------------------------------------
     # Parameter Extraction Helpers
@@ -263,7 +252,7 @@ class AnalysisStudioRunnersMixin:
             )
 
             if not is_behavior_events_file(src_path):
-                require_pandas = _resolve_studio_symbol(
+                require_pandas = self._resolve_studio_symbol(
                     "_require_pandas_analytics", _require_pandas_analytics
                 )
                 require_pandas("Unified Report generation")
@@ -413,7 +402,7 @@ class AnalysisStudioRunnersMixin:
         min_freeze_s = float(self.min_freeze_dur_spin.value())
 
         def _job() -> Any:
-            require_pandas = _resolve_studio_symbol(
+            require_pandas = self._resolve_studio_symbol(
                 "_require_pandas_analytics", _require_pandas_analytics
             )
             require_pandas("Kinematics & Freezing analysis")
@@ -651,7 +640,7 @@ class AnalysisStudioRunnersMixin:
         self._shutting_down = False
         self.busy_bar.setVisible(True)
         self.status_label.setText(f"Running {task_name} in background…")
-        worker_cls = _resolve_studio_symbol("_CallableWorker", _CallableWorker)
+        worker_cls = self._resolve_studio_symbol("_CallableWorker", _CallableWorker)
         thread = QtCore.QThread(self)
         worker = worker_cls(task_name, job_fn)
         worker.moveToThread(thread)
@@ -822,7 +811,7 @@ class AnalysisStudioRunnersMixin:
             "CSV Files (*.csv)",
         )
         if chosen:
-            require_pandas = _resolve_studio_symbol(
+            require_pandas = self._resolve_studio_symbol(
                 "_require_pandas_analytics", _require_pandas_analytics
             )
             require_pandas("Kinematics events export")

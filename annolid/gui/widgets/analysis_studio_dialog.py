@@ -9,6 +9,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.gui.widgets._qc_ui_helpers import apply_status_label_style
 from annolid.gui.widgets.analysis_studio_runners import (
+    _ORIG_STUDIO_SYMBOLS,
     AnalysisStudioRunnersMixin,
     _CallableWorker,
     _require_pandas_analytics,
@@ -956,6 +957,13 @@ class AnalysisStudioWidget(
             else:
                 target = str(cand.parent)
         self.openIdentityGovernorRequested.emit(target)
+
+    def _resolve_studio_symbol(self, name: str, local_value: Any) -> Any:
+        orig = _ORIG_STUDIO_SYMBOLS.get(name)
+        if local_value is not orig:
+            return local_value
+        mod_val = globals().get(name, orig)
+        return mod_val if mod_val is not orig else local_value
 
 
 class AnalysisStudioDialog(QtWidgets.QDialog):

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from typing import Iterable
 
@@ -20,14 +19,11 @@ from annolid.io.large_image.base import LargeImageBackendCapabilities
 from annolid.utils.logger import logger
 
 
-def _resolve_is_large_tiff_path():
-    wb = sys.modules.get("annolid.gui.window_base")
-    fn = getattr(wb, "is_large_tiff_path", None) if wb is not None else None
-    return fn if callable(fn) else _default_is_large_tiff_path
-
-
 class WindowStateMixin:
     """Selection, undo/redo, action-state, settings/status, and layer/document state sync."""
+
+    def _resolve_is_large_tiff_path(self):
+        return _default_is_large_tiff_path
 
     def addRecentFile(self, filename: str) -> None:
         if not filename:
@@ -434,7 +430,7 @@ class WindowStateMixin:
 
     def _post_window_status(self, message: str, timeout: int = 4000) -> None:
         image_path = str(getattr(self, "imagePath", "") or "")
-        is_large_tiff_fn = _resolve_is_large_tiff_path()
+        is_large_tiff_fn = self._resolve_is_large_tiff_path()
         if (
             (image_path and bool(is_large_tiff_fn(image_path)))
             or getattr(self, "large_image_backend", None) is not None
@@ -531,7 +527,7 @@ class WindowStateMixin:
     def _syncLargeImageDocument(self) -> LargeImageDocument | None:
         image_path = str(getattr(self, "imagePath", "") or "")
         backend = getattr(self, "large_image_backend", None)
-        is_large_tiff_fn = _resolve_is_large_tiff_path()
+        is_large_tiff_fn = self._resolve_is_large_tiff_path()
         if not image_path or not bool(is_large_tiff_fn(image_path)) or backend is None:
             self.large_image_document = None
             self._updateLargeImageModeWidgets()

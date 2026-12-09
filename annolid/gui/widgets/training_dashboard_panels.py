@@ -18,7 +18,6 @@ from annolid.gui.widgets.training_dashboard_charts import (
     TrainingRunState,
     _format_metric,
     _format_timestamp,
-    _resolve_dashboard_symbol,
     collect_artifact_badges,
     collect_signal_badges,
     format_progress_state,
@@ -1032,7 +1031,12 @@ class TrainingDashboardPanelsMixin:
             self._raw_log_text = ""
             self.log_view.setPlainText("")
             return
-        tail_fn = _resolve_dashboard_symbol("tail_log_text", tail_log_text)
+        resolve_fn = getattr(self, "_resolve_dashboard_symbol", None)
+        tail_fn = (
+            resolve_fn("tail_log_text", tail_log_text)
+            if callable(resolve_fn)
+            else tail_log_text
+        )
         text = tail_fn(state.log_path, max_lines=300)
         if text == self._raw_log_text:
             return

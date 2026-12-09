@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import sys
 import tempfile
 import time
 from numbers import Number
@@ -28,14 +27,11 @@ from annolid.gui.widgets.brain_3d_dock import Brain3DSessionDockWidget
 from annolid.utils.logger import logger
 
 
-def _resolve_label_file_cls():
-    mod = sys.modules.get("annolid.gui.mixins.annotation_loading_mixin")
-    cls = getattr(mod, "LabelFile", None) if mod is not None else None
-    return cls if cls is not None else _DefaultLabelFile
-
-
 class AnnotationBrain3DMixin:
     """Brain 3D reconstruction session, coronal reslicing, and region highlight sync."""
+
+    def _resolve_label_file_cls(self):
+        return _DefaultLabelFile
 
     _BRAIN3D_HIGHLIGHT_STROKE_KEY = "brain3d_overlay_stroke"
     _BRAIN3D_HIGHLIGHT_FILL_KEY = "brain3d_overlay_fill"
@@ -1028,7 +1024,7 @@ class AnnotationBrain3DMixin:
             if bool(local_only)
             else None
         )
-        label_file_cls = _resolve_label_file_cls()
+        label_file_cls = self._resolve_label_file_cls()
 
         for plane in planes:
             if (

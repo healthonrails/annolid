@@ -1473,6 +1473,9 @@ class AnnotationLoadingMixin(AnnotationZoneOverlayMixin, AnnotationBrain3DMixin)
             canvas.setCaption("")
         return False
 
+    def _resolve_label_file_cls(self):
+        return LabelFile
+
 
 __all__ = [
     "AnnotationBrain3DMixin",

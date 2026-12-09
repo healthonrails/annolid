@@ -1710,6 +1710,9 @@ class AnnolidWindowBase(
             file_started_at,
         )
 
+    def _resolve_is_large_tiff_path(self):
+        return is_large_tiff_path
+
     def closeFile(self, _value=False):
         return None
 

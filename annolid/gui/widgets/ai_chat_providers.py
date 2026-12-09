@@ -7,7 +7,6 @@ import contextlib
 from datetime import datetime
 import importlib
 from pathlib import Path
-import sys
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -123,13 +122,6 @@ class _TaskCancelledError(RuntimeError):
     """Raised when a streaming chat task is cancelled by the user."""
 
 
-def _backend_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("annolid.gui.widgets.ai_chat_backend")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
-
-
 def normalize_turn_status(status: str) -> str:
     """Normalize a turn status string to lowercase trimmed form."""
     return str(status or "").strip().lower()
@@ -226,11 +218,16 @@ def format_final_text_with_tool_trace(
 class StreamingChatProvidersMixin:
     """Mixin encapsulating chat lifecycle, provider routing, context build, and fallbacks."""
 
+    def _resolve_backend_attr(self, name: str, default: Any) -> Any:
+        return default
+
     def _build_turn_id(self, *, inbound: Optional[Any] = None) -> str:
         return build_chat_turn_id(
             self.session_id,
             inbound=inbound,
-            bus_message_cls=_backend_attr("BusInboundMessage", BusInboundMessage),
+            bus_message_cls=self._resolve_backend_attr(
+                "BusInboundMessage", BusInboundMessage
+            ),
         )
 
     def _set_turn_status(self, status: str) -> None:
@@ -254,7 +251,7 @@ class StreamingChatProvidersMixin:
             return
         self._cancelled_notice_emitted = True
         self._set_turn_status(TURN_STATUS_CANCELLED)
-        _backend_attr("emit_chat_final", emit_chat_final)(
+        self._resolve_backend_attr("emit_chat_final", emit_chat_final)(
             widget=self.widget,
             message="Stopped by user.",
             is_error=False,
@@ -289,7 +286,7 @@ class StreamingChatProvidersMixin:
 
     def run(self) -> None:
         """Execute the chat task flow."""
-        log = _backend_attr("logger", logger)
+        log = self._resolve_backend_attr("logger", logger)
         log.info(
             "annolid-bot turn start session=%s provider=%s model=%s prompt_chars=%d",
             self.session_id,
@@ -452,7 +449,7 @@ class StreamingChatProvidersMixin:
                 message, is_error=is_error
             ),
             "format_dependency_error": self._format_dependency_error,
-            "logger": _backend_attr("logger", logger),
+            "logger": self._resolve_backend_attr("logger", logger),
         }
 
     def _build_fast_provider_chat_kwargs(
@@ -522,8 +519,10 @@ class StreamingChatProvidersMixin:
         asyncio.run(self._run_agent_loop_async())
 
     async def _run_agent_loop_with_provider_kind(self, provider_kind_name: str) -> bool:
-        log = _backend_attr("logger", logger)
-        emit_result_fn = _backend_attr("emit_agent_loop_result", emit_agent_loop_result)
+        log = self._resolve_backend_attr("logger", logger)
+        emit_result_fn = self._resolve_backend_attr(
+            "emit_agent_loop_result", emit_agent_loop_result
+        )
         if provider_kind_name in {"codex_cli", "antigravity_cli"}:
             self._emit_progress(
                 f"Using {resolve_cli_runtime_label(provider_kind_name)}"
@@ -552,10 +551,10 @@ class StreamingChatProvidersMixin:
             prompt=self.prompt,
             show_tool_trace=self.show_tool_trace,
             prompt_may_need_tools=self._prompt_may_need_tools,
-            plain_mode_remaining=_backend_attr(
+            plain_mode_remaining=self._resolve_backend_attr(
                 "ollama_plain_mode_remaining", ollama_plain_mode_remaining
             ),
-            plain_mode_decrement=_backend_attr(
+            plain_mode_decrement=self._resolve_backend_attr(
                 "ollama_plain_mode_decrement", ollama_plain_mode_decrement
             ),
             recover_with_plain_reply=self._recover_with_plain_ollama_reply,
@@ -637,9 +636,9 @@ class StreamingChatProvidersMixin:
         context: _AgentExecutionContext,
         prompt_needs_tools: bool,
     ) -> Dict[str, Any]:
-        log = _backend_attr("logger", logger)
+        log = self._resolve_backend_attr("logger", logger)
         configured_mcp_servers = resolve_configured_mcp_servers(
-            load_config_fn=_backend_attr("load_config", load_config),
+            load_config_fn=self._resolve_backend_attr("load_config", load_config),
             settings=self.settings,
             logger_obj=log,
         )
@@ -708,7 +707,7 @@ class StreamingChatProvidersMixin:
             "enable_web_tools": self.enable_web_tools,
             "always_disabled_tools": always_disabled_tools,
             "web_tools": web_tools,
-            "resolve_policy": _backend_attr(
+            "resolve_policy": self._resolve_backend_attr(
                 "resolve_allowed_tools", resolve_allowed_tools
             ),
             "default_videos_provider": self._resolve_active_gui_videos,
@@ -721,7 +720,7 @@ class StreamingChatProvidersMixin:
         selected_skill_names: Optional[List[str]] = None,
         selected_tool_names: Optional[List[str]] = None,
     ) -> _AgentExecutionContext:
-        log = _backend_attr("logger", logger)
+        log = self._resolve_backend_attr("logger", logger)
         self._emit_progress("Loading tools and context")
         profile_t0 = time.perf_counter()
         workspace, agent_cfg, allowed_read_roots, t_after_workspace, t_after_config = (
@@ -909,7 +908,7 @@ class StreamingChatProvidersMixin:
             prompt=self.prompt,
             execute_direct_gui_command=self._execute_direct_gui_command,
             looks_like_local_access_refusal=self._looks_like_local_access_refusal,
-            logger=_backend_attr("logger", logger),
+            logger=self._resolve_backend_attr("logger", logger),
             session_id=self.session_id,
             model=self.model,
         )
@@ -964,16 +963,16 @@ class StreamingChatProvidersMixin:
     async def _try_tool_first_live_web_response(
         self, tools: Optional[FunctionToolRegistry]
     ) -> str:
-        log = _backend_attr("logger", logger)
+        log = self._resolve_backend_attr("logger", logger)
         self._web_fallback_results.clear()
         self._live_web_fallback_attempted = False
         self._tool_first_live_web_missed = False
         contextual = contextualize_live_web_prompt(
             self.prompt,
             history_messages=self._load_history_messages(),
-            memory_text=_backend_attr("read_chat_memory_text", read_chat_memory_text)(
-                "MEMORY.md"
-            ),
+            memory_text=self._resolve_backend_attr(
+                "read_chat_memory_text", read_chat_memory_text
+            )("MEMORY.md"),
         )
         if contextual.source:
             log.info(
@@ -1016,7 +1015,7 @@ class StreamingChatProvidersMixin:
         )
 
     def _log_web_fallback_event(self, stage: str, step: str, outcome: str) -> None:
-        log = _backend_attr("logger", logger)
+        log = self._resolve_backend_attr("logger", logger)
         log_fn = log.debug if outcome == "miss" else log.info
         log_fn(
             "annolid-bot web fallback session=%s model=%s stage=%s step=%s outcome=%s",
@@ -1076,7 +1075,7 @@ class StreamingChatProvidersMixin:
             used_direct_gui_fallback=used_direct_gui_fallback,
             direct_gui_text=direct_gui_text,
             recover_with_plain_ollama_reply=self._recover_with_plain_ollama_reply,
-            ollama_mark_plain_mode=_backend_attr(
+            ollama_mark_plain_mode=self._resolve_backend_attr(
                 "ollama_mark_plain_mode", ollama_mark_plain_mode
             ),
         )
@@ -1122,7 +1121,7 @@ class StreamingChatProvidersMixin:
         used_direct_gui_fallback: bool,
     ) -> None:
         gui_log_agent_result(
-            logger=_backend_attr("logger", logger),
+            logger=self._resolve_backend_attr("logger", logger),
             session_id=self.session_id,
             provider=self.provider,
             model=self.model,
@@ -1207,17 +1206,17 @@ class StreamingChatProvidersMixin:
             pdf_path=pdf_path,
             llm_cache=llm_cache,
             provider_dependency_error=self._provider_dependency_error,
-            resolve_provider_kind=_backend_attr(
+            resolve_provider_kind=self._resolve_backend_attr(
                 "resolve_chat_provider_kind", resolve_chat_provider_kind
             ),
             build_source_candidates=build_llm_summary_source_candidates,
             build_ollama_llm_callable=self._build_ollama_llm_callable,
             run_async=self._run_async,
-            run_openai=_backend_attr("run_chat_openai", run_chat_openai),
-            run_gemini=_backend_attr("run_chat_gemini", run_chat_gemini),
+            run_openai=self._resolve_backend_attr("run_chat_openai", run_chat_openai),
+            run_gemini=self._resolve_backend_attr("run_chat_gemini", run_chat_gemini),
             agent_loop_llm_timeout_seconds=self._agent_loop_llm_timeout_seconds,
             looks_like_pdf_read_promise=self._looks_like_pdf_read_promise,
-            logger_obj=_backend_attr("logger", logger),
+            logger_obj=self._resolve_backend_attr("logger", logger),
         )
 
     @staticmethod
@@ -1293,7 +1292,7 @@ class StreamingChatProvidersMixin:
     def _summarize_active_pdf_with_cache(
         self, *, max_pages: int = 80, max_extract_chars: int = 350000
     ) -> str:
-        return _backend_attr(
+        return self._resolve_backend_attr(
             "gui_summarize_active_pdf_with_cache", gui_summarize_active_pdf_with_cache
         )(
             workspace=self.workspace,
@@ -1322,13 +1321,13 @@ class StreamingChatProvidersMixin:
         return upgraded or text
 
     def _recover_with_plain_ollama_reply(self) -> str:
-        importlib_mod = _backend_attr("importlib", importlib)
+        importlib_mod = self._resolve_backend_attr("importlib", importlib)
         return recover_with_plain_ollama_reply(
             prompt=self.prompt,
             image_path=self.image_path,
             model=self.model,
             settings=self.settings,
-            logger=_backend_attr("logger", logger),
+            logger=self._resolve_backend_attr("logger", logger),
             import_module=importlib_mod.import_module,
             first_timeout_s=self._ollama_plain_recovery_timeout_seconds(),
             nudge_timeout_s=self._ollama_plain_recovery_nudge_timeout_seconds(),
@@ -1426,7 +1425,7 @@ class StreamingChatProvidersMixin:
             prompt=self.prompt,
             settings=self.settings,
             prompt_may_need_tools=self._prompt_may_need_tools,
-            logger=_backend_attr("logger", logger),
+            logger=self._resolve_backend_attr("logger", logger),
             tool_request_timeout_s=self._ollama_agent_tool_timeout_seconds(),
             plain_request_timeout_s=self._ollama_agent_plain_timeout_seconds(),
         )

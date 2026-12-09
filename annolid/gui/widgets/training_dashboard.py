@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 import subprocess
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from qtpy import QtCore, QtGui, QtWidgets
 
@@ -32,6 +32,7 @@ from annolid.gui.widgets.training_charts import (
     TrainingMetricsCanvas as TrainingMetricsCanvas,
 )
 from annolid.gui.widgets.training_dashboard_charts import (
+    _ORIG_DASHBOARD_SYMBOLS,
     TrainingDashboardChartsMixin,
     TrainingRunState,
     _DashboardExportWorker,
@@ -984,6 +985,13 @@ class TrainingDashboardWidget(
             return
         _on_success, error_title = entry
         QtWidgets.QMessageBox.warning(self, error_title, error_text)
+
+    def _resolve_dashboard_symbol(self, name: str, local_value: Any) -> Any:
+        orig = _ORIG_DASHBOARD_SYMBOLS.get(name)
+        if local_value is not orig:
+            return local_value
+        mod_val = globals().get(name, orig)
+        return mod_val if mod_val is not orig else local_value
 
 
 class TrainingDashboardDialog(QtWidgets.QDialog):
