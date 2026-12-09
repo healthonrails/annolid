@@ -91,6 +91,12 @@ jobs:
           source .venv/bin/activate
           python scripts/check_environment.py --mode repo
 
+      - name: Verify repository architecture and quality ratchets
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          python scripts/check_quality_ratchet.py
+
   environment:
     name: Environment checks (${{ matrix.os }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}

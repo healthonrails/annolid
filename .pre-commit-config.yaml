@@ -36,3 +36,13 @@ repos:
     rev: v8.30.0
     hooks:
       - id: gitleaks
+
+  # Preventive repository architecture and quality ratchet
+  - repo: local
+    hooks:
+      - id: annolid-quality-ratchet
+        name: Annolid quality & architecture ratchet
+        entry: python scripts/check_quality_ratchet.py
+        language: python
+        pass_filenames: false
+        files: ^annolid/.*\.py$
