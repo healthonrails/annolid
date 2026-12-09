@@ -471,6 +471,59 @@ async def _handle_report_slash(
     return str(payload.get("error") or "Failed to generate unified report.")
 
 
+async def _handle_doctor_slash(
+    args: Dict[str, Any], handlers: HandlerMap, run: RunCallable
+) -> str:
+    doctor_slash = handlers.get("doctor_slash")
+    if doctor_slash is None:
+        return "Direct `/doctor` command is unavailable in this runtime."
+    payload = await run(
+        doctor_slash,
+        path=str(args.get("path") or ""),
+        fix=bool(args.get("fix", False)),
+        compact=bool(args.get("compact", False)),
+    )
+    if payload.get("ok"):
+        return str(payload.get("summary_text") or "Project doctor completed.")
+    return str(payload.get("error") or "Failed to run project doctor.")
+
+
+async def _handle_compact_slash(
+    args: Dict[str, Any], handlers: HandlerMap, run: RunCallable
+) -> str:
+    compact_slash = handlers.get("compact_slash")
+    if compact_slash is None:
+        return "Direct `/compact` command is unavailable in this runtime."
+    payload = await run(
+        compact_slash,
+        path=str(args.get("path") or ""),
+        dry_run=bool(args.get("dry_run", True)),
+        salvage_corrupt=bool(args.get("salvage_corrupt", False)),
+    )
+    if payload.get("ok"):
+        return str(payload.get("summary_text") or "Annotation compaction completed.")
+    return str(payload.get("error") or "Failed to compact annotation stores.")
+
+
+async def _handle_diff_slash(
+    args: Dict[str, Any], handlers: HandlerMap, run: RunCallable
+) -> str:
+    diff_slash = handlers.get("diff_slash")
+    if diff_slash is None:
+        return "Direct `/diff` command is unavailable in this runtime."
+    payload = await run(
+        diff_slash,
+        run_a=str(args.get("run_a") or ""),
+        run_b=str(args.get("run_b") or ""),
+        iou_threshold=float(args.get("iou_threshold", 0.5)),
+        top_k=int(args.get("top_k", 25)),
+        labels=str(args.get("labels") or ""),
+    )
+    if payload.get("ok"):
+        return str(payload.get("summary_text") or "Annotation run diff completed.")
+    return str(payload.get("error") or "Failed to diff annotation runs.")
+
+
 WORKSPACE_CITATIONS_HANDLERS: Dict[str, CommandHandler] = {
     "clawhub_search_skills": _handle_clawhub_search_skills,
     "clawhub_install_skill": _handle_clawhub_install_skill,
@@ -491,4 +544,7 @@ WORKSPACE_CITATIONS_HANDLERS: Dict[str, CommandHandler] = {
     "stats_slash": _handle_stats_slash,
     "qc_slash": _handle_qc_slash,
     "report_slash": _handle_report_slash,
+    "doctor_slash": _handle_doctor_slash,
+    "compact_slash": _handle_compact_slash,
+    "diff_slash": _handle_diff_slash,
 }

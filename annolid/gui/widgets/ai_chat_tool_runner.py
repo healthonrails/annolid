@@ -693,6 +693,9 @@ class StreamingChatToolRunnerMixin:
             "stats_slash": self._tool_gui_stats_slash,
             "qc_slash": self._tool_gui_qc_slash,
             "report_slash": self._tool_gui_report_slash,
+            "doctor_slash": self._tool_gui_doctor_slash,
+            "compact_slash": self._tool_gui_compact_slash,
+            "diff_slash": self._tool_gui_diff_slash,
         }
 
     def _resolve_default_analysis_source(self) -> Optional[Path]:
@@ -776,6 +779,82 @@ class StreamingChatToolRunnerMixin:
             fps=fps,
             px_per_cm=px_per_cm,
             default_source=self._resolve_default_analysis_source(),
+        )
+
+    def _tool_gui_doctor_slash(
+        self,
+        *,
+        path: str = "",
+        fix: bool = False,
+        compact: bool = False,
+    ) -> Dict[str, Any]:
+        from annolid.services.chat_project_health import (
+            run_chat_doctor_slash_tool as gui_run_chat_doctor_slash_tool,
+        )
+
+        return gui_run_chat_doctor_slash_tool(
+            path=path,
+            fix=fix,
+            compact=compact,
+            default_source=self._resolve_default_analysis_source(),
+            allowed_dir=(
+                self._get_workspace()
+                if hasattr(self, "_get_workspace")
+                else Path(self.workspace)
+            ),
+            allowed_read_roots=getattr(self, "_allowed_read_roots", []) or [],
+        )
+
+    def _tool_gui_compact_slash(
+        self,
+        *,
+        path: str = "",
+        dry_run: bool = True,
+        salvage_corrupt: bool = False,
+    ) -> Dict[str, Any]:
+        from annolid.services.chat_project_health import (
+            run_chat_compact_slash_tool as gui_run_chat_compact_slash_tool,
+        )
+
+        return gui_run_chat_compact_slash_tool(
+            path=path,
+            dry_run=dry_run,
+            salvage_corrupt=salvage_corrupt,
+            default_source=self._resolve_default_analysis_source(),
+            allowed_dir=(
+                self._get_workspace()
+                if hasattr(self, "_get_workspace")
+                else Path(self.workspace)
+            ),
+            allowed_read_roots=getattr(self, "_allowed_read_roots", []) or [],
+        )
+
+    def _tool_gui_diff_slash(
+        self,
+        *,
+        run_a: str = "",
+        run_b: str = "",
+        iou_threshold: float = 0.5,
+        top_k: int = 25,
+        labels: str = "",
+    ) -> Dict[str, Any]:
+        from annolid.services.chat_project_health import (
+            run_chat_diff_slash_tool as gui_run_chat_diff_slash_tool,
+        )
+
+        return gui_run_chat_diff_slash_tool(
+            run_a=run_a,
+            run_b=run_b,
+            iou_threshold=iou_threshold,
+            top_k=top_k,
+            labels=labels,
+            default_source=self._resolve_default_analysis_source(),
+            allowed_dir=(
+                self._get_workspace()
+                if hasattr(self, "_get_workspace")
+                else Path(self.workspace)
+            ),
+            allowed_read_roots=getattr(self, "_allowed_read_roots", []) or [],
         )
 
     def _tool_gui_open_agent_capabilities(self) -> Dict[str, Any]:

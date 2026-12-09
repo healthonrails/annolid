@@ -487,7 +487,7 @@ def _parse_kv_and_path_args(raw_rest: str) -> Dict[str, Any]:
     if "schema" in kv or "schema_path" in kv:
         out["schema_path"] = kv.get("schema") or kv.get("schema_path") or ""
     for num_key in ("fps", "px_per_cm"):
-        if num_key in kv and kv[num_key]:
+        if kv.get(num_key):
             try:
                 out[num_key] = float(kv[num_key])
             except ValueError:
@@ -520,6 +520,127 @@ def _parse_report_command(text: str) -> Dict[str, Any]:
         return {}
     rest = trimmed[len("/report") :].strip()
     return {"name": "report_slash", "args": _parse_kv_and_path_args(rest)}
+
+
+def _parse_bool_flag(raw: Any, default: bool = False) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    txt = str(raw or "").strip().lower()
+    if txt in {"1", "true", "yes", "on"}:
+        return True
+    if txt in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def _tokenize_slash_args(rest: str) -> tuple[List[str], Dict[str, str], set[str]]:
+    import shlex
+
+    try:
+        tokens = shlex.split(rest)
+    except ValueError:
+        tokens = rest.split()
+    positionals: List[str] = []
+    kv: Dict[str, str] = {}
+    flags: set[str] = set()
+    for tok in tokens:
+        if tok.startswith("--"):
+            flags.add(tok.lower())
+        elif "=" in tok and not tok.startswith("-"):
+            k, v = tok.split("=", 1)
+            kv[k.strip().lower()] = v.strip()
+        elif not tok.startswith("-"):
+            positionals.append(tok)
+    return positionals, kv, flags
+
+
+def _parse_doctor_command(text: str) -> Dict[str, Any]:
+    trimmed = str(text or "").strip()
+    lowered = trimmed.lower()
+    if lowered != "/doctor" and not lowered.startswith("/doctor "):
+        return {}
+    rest = trimmed[len("/doctor") :].strip()
+    positionals, kv, flags = _tokenize_slash_args(rest)
+    fix = _parse_bool_flag(kv.get("fix"), default="--fix" in flags)
+    compact = _parse_bool_flag(kv.get("compact"), default="--compact" in flags)
+    path_val = str(kv.get("path") or (positionals[0] if positionals else "")).strip()
+    return {
+        "name": "doctor_slash",
+        "args": {"path": path_val, "fix": fix, "compact": compact},
+    }
+
+
+def _parse_compact_command(text: str) -> Dict[str, Any]:
+    trimmed = str(text or "").strip()
+    lowered = trimmed.lower()
+    if lowered != "/compact" and not lowered.startswith("/compact "):
+        return {}
+    rest = trimmed[len("/compact") :].strip()
+    positionals, kv, flags = _tokenize_slash_args(rest)
+    apply_flag = _parse_bool_flag(kv.get("apply"), default="--apply" in flags)
+    if "dry_run" in kv:
+        dry_run = _parse_bool_flag(kv.get("dry_run"), default=not apply_flag)
+    else:
+        dry_run = not apply_flag
+    salvage = _parse_bool_flag(
+        kv.get("salvage_corrupt"),
+        default="--salvage-corrupt" in flags,
+    )
+    path_val = str(kv.get("path") or (positionals[0] if positionals else "")).strip()
+    return {
+        "name": "compact_slash",
+        "args": {
+            "path": path_val,
+            "dry_run": dry_run,
+            "salvage_corrupt": salvage,
+        },
+    }
+
+
+def _parse_diff_command(text: str) -> Dict[str, Any]:
+    import shlex
+
+    trimmed = str(text or "").strip()
+    lowered = trimmed.lower()
+    if lowered != "/diff" and not lowered.startswith("/diff "):
+        return {}
+    rest = trimmed[len("/diff") :].strip()
+    try:
+        tokens = shlex.split(rest)
+    except ValueError:
+        tokens = rest.split()
+    positionals: List[str] = []
+    kv: Dict[str, str] = {}
+    for tok in tokens:
+        if "=" in tok and not tok.startswith("-"):
+            k, v = tok.split("=", 1)
+            kv[k.strip().lower()] = v.strip()
+        elif not tok.startswith("-"):
+            positionals.append(tok)
+    run_a = kv.get("run_a") or (positionals[0] if len(positionals) >= 2 else "")
+    run_b = kv.get("run_b") or (
+        positionals[1]
+        if len(positionals) >= 2
+        else (positionals[0] if len(positionals) == 1 else "")
+    )
+    args: Dict[str, Any] = {
+        "run_a": run_a,
+        "run_b": run_b,
+        "labels": kv.get("labels", ""),
+    }
+    raw_iou = kv.get("iou") or kv.get("iou_threshold")
+    if raw_iou:
+        try:
+            args["iou_threshold"] = float(raw_iou)
+        except ValueError:
+            pass
+    raw_top_k = kv.get("top_k") or kv.get("topk")
+    if raw_top_k:
+        try:
+            args["top_k"] = int(raw_top_k)
+        except ValueError:
+            pass
+    return {"name": "diff_slash", "args": args}
 
 
 DIRECT_SLASH_COMMAND_SPECS: Tuple[SlashCommandSpec, ...] = (
@@ -725,6 +846,42 @@ DIRECT_SLASH_COMMAND_SPECS: Tuple[SlashCommandSpec, ...] = (
             "'/report /path/to/video.mp4 px_per_cm=12.5'",
         ),
         parser=_parse_report_command,
+    ),
+    SlashCommandSpec(
+        name="doctor",
+        aliases=("doctor",),
+        display="/doctor",
+        description="Audit project/results dual-storage integrity (.json + *_annotations.ndjson) with optional safe fix",
+        insert="/doctor ",
+        examples=(
+            "'/doctor'",
+            "'/doctor /path/to/project --fix --compact'",
+        ),
+        parser=_parse_doctor_command,
+    ),
+    SlashCommandSpec(
+        name="compact",
+        aliases=("compact",),
+        display="/compact",
+        description="Preview or atomically compact superseded rows in *_annotations.ndjson stores",
+        insert="/compact ",
+        examples=(
+            "'/compact'",
+            "'/compact /path/to/results --apply'",
+        ),
+        parser=_parse_compact_command,
+    ),
+    SlashCommandSpec(
+        name="diff",
+        aliases=("diff",),
+        display="/diff",
+        description="Compare two dual-storage annotation/tracking runs (IoU, OKS, top divergent frames)",
+        insert="/diff ",
+        examples=(
+            "'/diff /path/to/run_a /path/to/run_b'",
+            "'/diff /path/to/candidate iou=0.5 top_k=10'",
+        ),
+        parser=_parse_diff_command,
     ),
     SlashCommandSpec(
         name="capabilities",

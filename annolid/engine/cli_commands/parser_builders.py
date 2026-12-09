@@ -153,6 +153,7 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "Data",
         (
+            "annotations",
             "collect-labels",
             "extract-frames",
             "extract-outliers",
@@ -169,6 +170,7 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "Utilities",
         (
+            "doctor",
             "runtime",
             "validate-agent-output",
             "validate-agent-tools",
@@ -702,6 +704,62 @@ def register_utility_subparsers(
         help="Preserve original order instead of sorting by key.",
     )
     citations_format_p.set_defaults(_handler=resolve("_cmd_citations_format"))
+
+    doctor_p = sub.add_parser(
+        "doctor",
+        help="Audit project/results dual-storage health (.json + *_annotations.ndjson) with optional safe repair.",
+    )
+    doctor_p.add_argument(
+        "path",
+        help="Project directory, results directory, LabelMe JSON, or *_annotations.ndjson store.",
+    )
+    doctor_p.add_argument(
+        "--fix",
+        action="store_true",
+        help="Apply safe atomic repairs (salvage corrupt NDJSON lines, migrate frameless rows, compact duplicates).",
+    )
+    doctor_p.add_argument(
+        "--compact",
+        action="store_true",
+        help="Compact redundant rows in *_annotations.ndjson stores atomically.",
+    )
+    doctor_p.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="Do not create timestamped .bak backups before modifying NDJSON stores.",
+    )
+    doctor_p.add_argument(
+        "--no-recursive",
+        action="store_true",
+        help="Only inspect the top-level directory without recursing.",
+    )
+    doctor_p.add_argument(
+        "--skip-image-check",
+        action="store_true",
+        help="Skip verifying referenced imagePath files on disk.",
+    )
+    doctor_p.add_argument(
+        "--max-issues",
+        type=int,
+        default=500,
+        help="Maximum number of individual issues to keep in the report (default: 500).",
+    )
+    doctor_p.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero on warnings as well as errors.",
+    )
+    doctor_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON report to stdout.",
+    )
+    doctor_p.add_argument(
+        "--output",
+        default=None,
+        help="Optional path to write the JSON report atomically.",
+    )
+    doctor_p.set_defaults(_handler=resolve("_cmd_doctor"))
 
 
 def build_root_parser(*, cli_module: Any = None) -> argparse.ArgumentParser:

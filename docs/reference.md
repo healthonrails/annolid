@@ -51,6 +51,16 @@ annolid-run behavior-irr rater_1.csv rater_2.csv --schema project.annolid.json -
 annolid-run behavior-cohort ./scored_csvs/ --metadata-csv unblind_key.csv --summary-csv cohort_summary.csv --transitions-csv cohort_transitions.csv
 ```
 
+Project health diagnostics, NDJSON annotation store compaction, and run-comparison diff commands:
+
+```bash
+annolid-run doctor ./my_project/
+annolid-run doctor ./my_project/ --fix --compact --output doctor_report.json
+annolid-run annotations compact ./session_results/ --dry-run
+annolid-run annotations compact ./session_results/ --salvage-corrupt
+annolid-run annotations diff ./baseline_results/ ./candidate_results/ --iou-threshold 0.5 --review-csv divergent_frames.csv --output diff_report.json
+```
+
 Security-focused agent commands:
 
 ```bash

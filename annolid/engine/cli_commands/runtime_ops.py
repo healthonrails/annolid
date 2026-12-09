@@ -13,11 +13,14 @@ from annolid.engine.cli_commands._common import (
 )
 
 __all__ = [
+    "_cmd_annotations_compact",
+    "_cmd_annotations_diff",
     "_cmd_citations_format",
     "_cmd_citations_list",
     "_cmd_citations_remove",
     "_cmd_citations_upsert",
     "_cmd_dinov3_models",
+    "_cmd_doctor",
     "_cmd_list_models",
     "_cmd_runtime_cli",
     "_parse_citation_fields",
@@ -787,3 +790,110 @@ def dispatch_runtime_operator_command(
         return int(tutorial_video_cli_main(rest))
 
     return None
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    from annolid.infrastructure import atomic_write_json
+    from annolid.services.project_doctor import run_project_doctor
+
+    report = run_project_doctor(
+        args.path,
+        fix=bool(getattr(args, "fix", False)),
+        compact=bool(getattr(args, "compact", False)),
+        backup=not bool(getattr(args, "no_backup", False)),
+        recursive=not bool(getattr(args, "no_recursive", False)),
+        max_issues=int(getattr(args, "max_issues", 500)),
+        check_images=not bool(getattr(args, "skip_image_check", False)),
+    )
+    output_path = getattr(args, "output", None)
+    if output_path:
+        out = Path(output_path).expanduser().resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(out, report.to_dict())
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(report.format_text())
+
+    unresolved = int(
+        report.summary.get(
+            "unresolved_error_count", report.summary.get("error_count", 0)
+        )
+    )
+    if unresolved > 0:
+        return 1
+    if (
+        bool(getattr(args, "strict", False))
+        and int(report.summary.get("warning_count", 0)) > 0
+    ):
+        return 1
+    return 0
+
+
+def _cmd_annotations_compact(args: argparse.Namespace) -> int:
+    from annolid.infrastructure import AnnotationStoreError
+    from annolid.services.annotation_ops import (
+        compact_annotation_stores,
+        format_compaction_results,
+    )
+
+    try:
+        results = compact_annotation_stores(
+            args.path,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            backup=not bool(getattr(args, "no_backup", False)),
+            sort_by_frame=not bool(getattr(args, "no_sort", False)),
+            recursive=not bool(getattr(args, "no_recursive", False)),
+            salvage_corrupt=bool(getattr(args, "salvage_corrupt", False)),
+            min_redundant_lines=int(getattr(args, "min_redundant_lines", 1)),
+        )
+    except (AnnotationStoreError, FileNotFoundError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if bool(getattr(args, "json", False)):
+        print(json.dumps([item.to_dict() for item in results], indent=2))
+    else:
+        print(format_compaction_results(results))
+    return 0
+
+
+def _cmd_annotations_diff(args: argparse.Namespace) -> int:
+    from annolid.infrastructure import AnnotationStoreError, atomic_write_json
+    from annolid.services.annotation_ops import (
+        diff_annotation_runs,
+        write_diff_review_csv,
+    )
+
+    raw_labels = getattr(args, "labels", None)
+    labels = (
+        [tok.strip() for tok in str(raw_labels).split(",") if tok.strip()]
+        if raw_labels
+        else None
+    )
+    try:
+        report = diff_annotation_runs(
+            args.run_a,
+            args.run_b,
+            iou_threshold=float(getattr(args, "iou_threshold", 0.5)),
+            keypoint_sigma_px=float(getattr(args, "keypoint_sigma", 10.0)),
+            top_k=int(getattr(args, "top_k", 25)),
+            labels=labels,
+            compute_mask_iou=not bool(getattr(args, "bbox_only", False)),
+        )
+    except (AnnotationStoreError, FileNotFoundError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    output_path = getattr(args, "output", None)
+    if output_path:
+        out = Path(output_path).expanduser().resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(out, report.to_dict())
+    review_csv = getattr(args, "review_csv", None)
+    if review_csv:
+        write_diff_review_csv(report, review_csv)
+
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(report.format_text())
+    return 0

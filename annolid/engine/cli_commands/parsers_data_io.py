@@ -15,13 +15,10 @@ def _default_resolve_handler() -> Callable[[str], Callable[..., Any]]:
     return _make_handler_resolver()
 
 
-def register_data_io_subparsers(
+def _register_dataset_collection_subparsers(
     sub: Any,
-    resolve_handler: Optional[Callable[[str], Callable[..., Any]]] = None,
+    resolve: Callable[[str], Callable[..., Any]],
 ) -> None:
-    """Register dataset collection, conversion, frame sampling, and DINO kpseg data subparsers."""
-    resolve = resolve_handler or _default_resolve_handler()
-
     collect_p = sub.add_parser(
         "collect-labels",
         help="Index LabelMe PNG/JSON pairs by absolute path (no copying).",
@@ -215,6 +212,11 @@ def register_data_io_subparsers(
         write_index=True, _handler=resolve("_cmd_import_deeplabcut_training_data")
     )
 
+
+def _register_pose_interop_subparsers(
+    sub: Any,
+    resolve: Callable[[str], Callable[..., Any]],
+) -> None:
     import_pose_p = sub.add_parser(
         "import-pose",
         help="Import DeepLabCut (CSV/H5/training), Lightning Pose, SLEAP (.slp/.pkg.slp/.analysis.h5), or COCO pose files into LabelMe JSON + PoseSchema.",
@@ -461,6 +463,11 @@ def register_data_io_subparsers(
     )
     export_pose_p.set_defaults(_handler=resolve("_cmd_export_pose"))
 
+
+def _register_frame_extraction_subparsers(
+    sub: Any,
+    resolve: Callable[[str], Callable[..., Any]],
+) -> None:
     extract_frames_p = sub.add_parser(
         "extract-frames",
         help="Select or extract diverse training frames for pose or segmentation using visual or embedding features.",
@@ -685,6 +692,11 @@ def register_data_io_subparsers(
     )
     extract_outliers_p.set_defaults(_handler=resolve("_cmd_extract_outliers"))
 
+
+def _register_dino_kpseg_data_subparsers(
+    sub: Any,
+    resolve: Callable[[str], Callable[..., Any]],
+) -> None:
     tb_p = sub.add_parser(
         "dino-kpseg-embeddings",
         help="Write TensorBoard projector embeddings for DinoKPSEG (DINOv3 patch features).",
@@ -780,3 +792,128 @@ def register_data_io_subparsers(
         "--cache-dtype", choices=("float16", "float32"), default="float16"
     )
     pre_p.set_defaults(_handler=resolve("_cmd_dino_kpseg_precompute"))
+
+
+def _register_annotation_ops_subparsers(
+    sub: Any,
+    resolve: Callable[[str], Callable[..., Any]],
+) -> None:
+    anno_p = sub.add_parser(
+        "annotations",
+        help="Compact *_annotations.ndjson stores or diff two annotation/tracking runs.",
+    )
+    anno_sub = anno_p.add_subparsers(dest="annotations_command", required=True)
+
+    compact_p = anno_sub.add_parser(
+        "compact",
+        help="Atomically compact superseded frame rows in *_annotations.ndjson stores.",
+    )
+    compact_p.add_argument(
+        "path",
+        help="Annotation store file (*_annotations.ndjson) or directory to scan.",
+    )
+    compact_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview compaction savings without modifying files.",
+    )
+    compact_p.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="Skip creating a timestamped .bak copy before rewriting.",
+    )
+    compact_p.add_argument(
+        "--no-sort",
+        action="store_true",
+        help="Keep existing row order instead of sorting by frame number.",
+    )
+    compact_p.add_argument(
+        "--no-recursive",
+        action="store_true",
+        help="Only inspect the top-level directory.",
+    )
+    compact_p.add_argument(
+        "--salvage-corrupt",
+        action="store_true",
+        help="Drop corrupt/truncated JSON lines while compacting valid frame records.",
+    )
+    compact_p.add_argument(
+        "--min-redundant-lines",
+        type=int,
+        default=1,
+        help="Minimum redundant rows required before rewriting (default: 1).",
+    )
+    compact_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit compaction results as JSON.",
+    )
+    compact_p.set_defaults(_handler=resolve("_cmd_annotations_compact"))
+
+    diff_p = anno_sub.add_parser(
+        "diff",
+        help="Compare two dual-storage annotation/tracking runs (IoU, OKS, divergent frames).",
+    )
+    diff_p.add_argument(
+        "run_a", help="Baseline run directory, JSON file, or NDJSON store."
+    )
+    diff_p.add_argument(
+        "run_b", help="Candidate run directory, JSON file, or NDJSON store."
+    )
+    diff_p.add_argument(
+        "--iou-threshold",
+        type=float,
+        default=0.5,
+        help="Spatial agreement threshold below which a frame is flagged divergent (default: 0.5).",
+    )
+    diff_p.add_argument(
+        "--keypoint-sigma",
+        type=float,
+        default=10.0,
+        help="Gaussian sigma in pixels for point/keypoint OKS similarity (default: 10.0).",
+    )
+    diff_p.add_argument(
+        "--top-k",
+        type=int,
+        default=25,
+        help="Maximum number of top divergent frames to include (default: 25).",
+    )
+    diff_p.add_argument(
+        "--labels",
+        default=None,
+        help="Optional comma-separated subset of labels to compare.",
+    )
+    diff_p.add_argument(
+        "--bbox-only",
+        action="store_true",
+        help="Skip polygon mask rasterization and compare bounding-box IoU only.",
+    )
+    diff_p.add_argument(
+        "--review-csv",
+        default=None,
+        help="Optional path to export top divergent frames as a review-queue CSV.",
+    )
+    diff_p.add_argument(
+        "--output",
+        default=None,
+        help="Optional path to write full diff report JSON atomically.",
+    )
+    diff_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured diff JSON to stdout.",
+    )
+    diff_p.set_defaults(_handler=resolve("_cmd_annotations_diff"))
+
+
+def register_data_io_subparsers(
+    sub: Any,
+    resolve_handler: Optional[Callable[[str], Callable[..., Any]]] = None,
+) -> None:
+    """Register dataset collection, conversion, frame sampling, and DINO kpseg data subparsers."""
+    resolve = resolve_handler or _default_resolve_handler()
+    _register_annotation_ops_subparsers(sub, resolve)
+    _register_dataset_collection_subparsers(sub, resolve)
+    _register_pose_interop_subparsers(sub, resolve)
+    _register_frame_extraction_subparsers(sub, resolve)
+    _register_dino_kpseg_data_subparsers(sub, resolve)

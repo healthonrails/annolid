@@ -97,6 +97,11 @@ from .eval_reporting import AnnolidEvalReportTool
 from .eval_start import AnnolidEvalStartTool
 from .novelty import AnnolidNoveltyCheckTool
 from .paper_reporting import AnnolidPaperRunReportTool
+from .project_health import (
+    AnnolidCompactAnnotationsTool,
+    AnnolidDiffAnnotationRunsTool,
+    AnnolidProjectDoctorTool,
+)
 from .training import (
     AnnolidTrainHelpTool,
     AnnolidTrainModelsTool,
@@ -139,48 +144,16 @@ def _normalize_ignored_tool_names(ignored_tools: Sequence[str]) -> set[str]:
     return {str(name).strip().lower() for name in ignored_tools if str(name).strip()}
 
 
-async def register_nanobot_style_tools(
-    registry: FunctionToolRegistry,
+def _register_workspace_and_vcs_tools(
+    register_tool: Callable[[FunctionTool], bool],
     *,
-    allowed_dir: Path | None = None,
-    allowed_read_roots: Sequence[str | Path] | None = None,
-    restrict_runtime_to_workspace: bool = True,
-    exec_cfg: "ExecToolConfig | None" = None,
-    exec_timeout: int | None = None,
-    exec_container_image: str | None = None,
-    cron_store_path: Path | None = None,
-    send_callback: Callable[[str, str, str], Awaitable[None] | None] | None = None,
-    spawn_callback: Callable[[str, str | None], Awaitable[str] | str] | None = None,
-    mcp_servers: dict | None = None,
-    stack: Any | None = None,
-    email_cfg: EmailChannelConfig | None = None,
-    calendar_cfg: CalendarToolConfig | None = None,
-    google_auth_cfg: "GoogleAuthConfig | None" = None,
-    google_drive_enabled: bool = False,
-    google_colab_cfg: "GoogleColabConfig | None" = None,
-    box_cfg: BoxToolConfig | None = None,
-    external_agents_cfg: dict[str, Any] | None = None,
-    task_scheduler: "TaskScheduler | None" = None,
-    default_videos_provider: Callable[[], Sequence[str]] | None = None,
-    ignored_tools: Sequence[str] = (),
+    allowed_dir: Path | None,
+    allowed_read_roots: Sequence[str | Path] | None,
+    restrict_runtime_to_workspace: bool,
+    exec_cfg: "ExecToolConfig | None",
+    exec_timeout: int | None,
+    exec_container_image: str | None,
 ) -> None:
-    """Register a Nanobot-like default tool set.
-
-    ``ignored_tools`` contains exact tool names to omit from this registration pass.
-    """
-
-    ignored_tool_names = _normalize_ignored_tool_names(ignored_tools)
-
-    def should_register_tool(name: str) -> bool:
-        return str(name).strip().lower() not in ignored_tool_names
-
-    def register_tool(tool: FunctionTool) -> bool:
-        if not should_register_tool(tool.name):
-            logger.debug("Skipping ignored Annolid Bot tool: %s", tool.name)
-            return False
-        registry.register(tool)
-        return True
-
     register_tool(
         ReadFileTool(allowed_dir=allowed_dir, allowed_read_roots=allowed_read_roots)
     )
@@ -278,60 +251,33 @@ async def register_nanobot_style_tools(
     register_tool(BibtexRemoveEntryTool(allowed_dir=allowed_dir))
     register_tool(ClawHubSearchSkillsTool(workspace=allowed_dir))
     register_tool(ClawHubInstallSkillTool(workspace=allowed_dir))
-    register_tool(
-        VideoInfoTool(allowed_dir=allowed_dir, allowed_read_roots=allowed_read_roots)
-    )
-    register_tool(
-        VideoSampleFramesTool(
-            allowed_dir=allowed_dir,
-            allowed_read_roots=allowed_read_roots,
+
+
+def _register_media_and_coding_tools(
+    register_tool: Callable[[FunctionTool], bool],
+    *,
+    allowed_dir: Path | None,
+    allowed_read_roots: Sequence[str | Path] | None,
+    external_agents_cfg: dict[str, Any] | None,
+) -> None:
+    for video_cls in (
+        VideoInfoTool,
+        VideoSampleFramesTool,
+        VideoSegmentTool,
+        VideoProcessSegmentsTool,
+        VideoSegmentFrameGridTool,
+        VideoListInferenceModelsTool,
+        VideoRunModelInferenceTool,
+        Sam3AgentVideoTrackTool,
+        VideoFFmpegProcessTool,
+        AnnolidTutorialVideoTool,
+    ):
+        register_tool(
+            video_cls(
+                allowed_dir=allowed_dir,
+                allowed_read_roots=allowed_read_roots,
+            )
         )
-    )
-    register_tool(
-        VideoSegmentTool(allowed_dir=allowed_dir, allowed_read_roots=allowed_read_roots)
-    )
-    register_tool(
-        VideoProcessSegmentsTool(
-            allowed_dir=allowed_dir,
-            allowed_read_roots=allowed_read_roots,
-        )
-    )
-    register_tool(
-        VideoSegmentFrameGridTool(
-            allowed_dir=allowed_dir,
-            allowed_read_roots=allowed_read_roots,
-        )
-    )
-    register_tool(
-        VideoListInferenceModelsTool(
-            allowed_dir=allowed_dir,
-            allowed_read_roots=allowed_read_roots,
-        )
-    )
-    register_tool(
-        VideoRunModelInferenceTool(
-            allowed_dir=allowed_dir,
-            allowed_read_roots=allowed_read_roots,
-        )
-    )
-    register_tool(
-        Sam3AgentVideoTrackTool(
-            allowed_dir=allowed_dir,
-            allowed_read_roots=allowed_read_roots,
-        )
-    )
-    register_tool(
-        VideoFFmpegProcessTool(
-            allowed_dir=allowed_dir,
-            allowed_read_roots=allowed_read_roots,
-        )
-    )
-    register_tool(
-        AnnolidTutorialVideoTool(
-            allowed_dir=allowed_dir,
-            allowed_read_roots=allowed_read_roots,
-        )
-    )
     register_tool(CameraSnapshotTool(allowed_dir=allowed_dir))
     register_tool(
         DelegateToAgentTool(
@@ -347,31 +293,28 @@ async def register_nanobot_style_tools(
             external_agents_cfg=external_agents_cfg,
         )
     )
-    register_tool(
-        CodingSessionSendTool(
-            workspace=allowed_dir, allowed_read_roots=allowed_read_roots
+    for session_cls in (
+        CodingSessionSendTool,
+        CodingSessionPollTool,
+        CodingSessionListTool,
+        CodingSessionAbortTool,
+        CodingSessionCloseTool,
+    ):
+        register_tool(
+            session_cls(
+                workspace=allowed_dir,
+                allowed_read_roots=allowed_read_roots,
+            )
         )
-    )
-    register_tool(
-        CodingSessionPollTool(
-            workspace=allowed_dir, allowed_read_roots=allowed_read_roots
-        )
-    )
-    register_tool(
-        CodingSessionListTool(
-            workspace=allowed_dir, allowed_read_roots=allowed_read_roots
-        )
-    )
-    register_tool(
-        CodingSessionAbortTool(
-            workspace=allowed_dir, allowed_read_roots=allowed_read_roots
-        )
-    )
-    register_tool(
-        CodingSessionCloseTool(
-            workspace=allowed_dir, allowed_read_roots=allowed_read_roots
-        )
-    )
+
+
+def _register_annolid_analysis_and_research_tools(
+    register_tool: Callable[[FunctionTool], bool],
+    *,
+    allowed_dir: Path | None,
+    allowed_read_roots: Sequence[str | Path] | None,
+    task_scheduler: "TaskScheduler | None",
+) -> None:
     register_tool(
         AnnolidRunTool(
             allowed_dir=allowed_dir,
@@ -388,6 +331,15 @@ async def register_nanobot_style_tools(
         AnnolidBehaviorIRRTool,
         AnnolidBehaviorCohortTool,
         AnnolidUnifiedReportTool,
+        AnnolidDatasetInspectTool,
+        AnnolidDatasetPrepareTool,
+        AnnolidEvalReportTool,
+        AnnolidEvalStartTool,
+        AnnolidNoveltyCheckTool,
+        AnnolidPaperRunReportTool,
+        AnnolidProjectDoctorTool,
+        AnnolidCompactAnnotationsTool,
+        AnnolidDiffAnnotationRunsTool,
     ):
         register_tool(
             analytics_cls(
@@ -395,42 +347,6 @@ async def register_nanobot_style_tools(
                 allowed_read_roots=allowed_read_roots,
             )
         )
-    register_tool(
-        AnnolidDatasetInspectTool(
-            allowed_dir=allowed_dir,
-            allowed_read_roots=allowed_read_roots,
-        )
-    )
-    register_tool(
-        AnnolidDatasetPrepareTool(
-            allowed_dir=allowed_dir,
-            allowed_read_roots=allowed_read_roots,
-        )
-    )
-    register_tool(
-        AnnolidEvalReportTool(
-            allowed_dir=allowed_dir,
-            allowed_read_roots=allowed_read_roots,
-        )
-    )
-    register_tool(
-        AnnolidEvalStartTool(
-            allowed_dir=allowed_dir,
-            allowed_read_roots=allowed_read_roots,
-        )
-    )
-    register_tool(
-        AnnolidNoveltyCheckTool(
-            allowed_dir=allowed_dir,
-            allowed_read_roots=allowed_read_roots,
-        )
-    )
-    register_tool(
-        AnnolidPaperRunReportTool(
-            allowed_dir=allowed_dir,
-            allowed_read_roots=allowed_read_roots,
-        )
-    )
     register_tool(AnnolidTrainModelsTool())
     register_tool(
         AnnolidTrainHelpTool(
@@ -454,7 +370,6 @@ async def register_nanobot_style_tools(
         )
     )
     register_tool(AdminUpdateRunTool())
-
     register_tool(LiteratureSearchTool())
     register_tool(ResearchPacketTool())
     register_tool(
@@ -470,6 +385,18 @@ async def register_nanobot_style_tools(
         )
     )
 
+
+def _register_messaging_and_email_tools(
+    register_tool: Callable[[FunctionTool], bool],
+    should_register_tool: Callable[[str], bool],
+    *,
+    allowed_dir: Path | None,
+    allowed_read_roots: Sequence[str | Path] | None,
+    cron_store_path: Path | None,
+    send_callback: Callable[[str, str, str], Awaitable[None] | None] | None,
+    spawn_callback: Callable[[str, str | None], Awaitable[str] | str] | None,
+    email_cfg: EmailChannelConfig | None,
+) -> None:
     register_tool(MessageTool(send_callback=send_callback))
     register_tool(SpawnTool(spawn_callback=spawn_callback))
     register_tool(SpawnBehaviorSubagentTool(spawn_callback=spawn_callback))
@@ -523,6 +450,21 @@ async def register_nanobot_style_tools(
             )
         )
 
+
+def _register_cloud_and_sim2real_tools(
+    register_tool: Callable[[FunctionTool], bool],
+    should_register_tool: Callable[[str], bool],
+    registry: FunctionToolRegistry,
+    *,
+    allowed_dir: Path | None,
+    allowed_read_roots: Sequence[str | Path] | None,
+    calendar_cfg: CalendarToolConfig | None,
+    google_auth_cfg: "GoogleAuthConfig | None",
+    google_drive_enabled: bool,
+    google_colab_cfg: "GoogleColabConfig | None",
+    box_cfg: BoxToolConfig | None,
+    default_videos_provider: Callable[[], Sequence[str]] | None,
+) -> None:
     if (
         calendar_cfg
         and calendar_cfg.enabled
@@ -698,6 +640,93 @@ async def register_nanobot_style_tools(
                 default_videos_provider=default_videos_provider,
             )
         )
+
+
+async def register_nanobot_style_tools(
+    registry: FunctionToolRegistry,
+    *,
+    allowed_dir: Path | None = None,
+    allowed_read_roots: Sequence[str | Path] | None = None,
+    restrict_runtime_to_workspace: bool = True,
+    exec_cfg: "ExecToolConfig | None" = None,
+    exec_timeout: int | None = None,
+    exec_container_image: str | None = None,
+    cron_store_path: Path | None = None,
+    send_callback: Callable[[str, str, str], Awaitable[None] | None] | None = None,
+    spawn_callback: Callable[[str, str | None], Awaitable[str] | str] | None = None,
+    mcp_servers: dict | None = None,
+    stack: Any | None = None,
+    email_cfg: EmailChannelConfig | None = None,
+    calendar_cfg: CalendarToolConfig | None = None,
+    google_auth_cfg: "GoogleAuthConfig | None" = None,
+    google_drive_enabled: bool = False,
+    google_colab_cfg: "GoogleColabConfig | None" = None,
+    box_cfg: BoxToolConfig | None = None,
+    external_agents_cfg: dict[str, Any] | None = None,
+    task_scheduler: "TaskScheduler | None" = None,
+    default_videos_provider: Callable[[], Sequence[str]] | None = None,
+    ignored_tools: Sequence[str] = (),
+) -> None:
+    """Register a Nanobot-like default tool set.
+
+    ``ignored_tools`` contains exact tool names to omit from this registration pass.
+    """
+    ignored_tool_names = _normalize_ignored_tool_names(ignored_tools)
+
+    def should_register_tool(name: str) -> bool:
+        return str(name).strip().lower() not in ignored_tool_names
+
+    def register_tool(tool: FunctionTool) -> bool:
+        if not should_register_tool(tool.name):
+            logger.debug("Skipping ignored Annolid Bot tool: %s", tool.name)
+            return False
+        registry.register(tool)
+        return True
+
+    _register_workspace_and_vcs_tools(
+        register_tool,
+        allowed_dir=allowed_dir,
+        allowed_read_roots=allowed_read_roots,
+        restrict_runtime_to_workspace=restrict_runtime_to_workspace,
+        exec_cfg=exec_cfg,
+        exec_timeout=exec_timeout,
+        exec_container_image=exec_container_image,
+    )
+    _register_media_and_coding_tools(
+        register_tool,
+        allowed_dir=allowed_dir,
+        allowed_read_roots=allowed_read_roots,
+        external_agents_cfg=external_agents_cfg,
+    )
+    _register_annolid_analysis_and_research_tools(
+        register_tool,
+        allowed_dir=allowed_dir,
+        allowed_read_roots=allowed_read_roots,
+        task_scheduler=task_scheduler,
+    )
+    _register_messaging_and_email_tools(
+        register_tool,
+        should_register_tool,
+        allowed_dir=allowed_dir,
+        allowed_read_roots=allowed_read_roots,
+        cron_store_path=cron_store_path,
+        send_callback=send_callback,
+        spawn_callback=spawn_callback,
+        email_cfg=email_cfg,
+    )
+    _register_cloud_and_sim2real_tools(
+        register_tool,
+        should_register_tool,
+        registry,
+        allowed_dir=allowed_dir,
+        allowed_read_roots=allowed_read_roots,
+        calendar_cfg=calendar_cfg,
+        google_auth_cfg=google_auth_cfg,
+        google_drive_enabled=google_drive_enabled,
+        google_colab_cfg=google_colab_cfg,
+        box_cfg=box_cfg,
+        default_videos_provider=default_videos_provider,
+    )
 
     if mcp_servers and stack:
         before_mcp_tool_names = set(registry.tool_names)
