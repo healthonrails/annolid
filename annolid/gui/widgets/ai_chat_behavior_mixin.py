@@ -2,28 +2,16 @@
 
 from __future__ import annotations
 
-import csv
-from datetime import datetime
-import io
 import json
 import logging
 from pathlib import Path
-import re
 import sys
 import time
 from typing import Any, Dict, List, Optional
 
 from qtpy import QtCore, QtWidgets
 
-from annolid.behavior.event_utils import (
-    aggregate_aggression_bout_summary,
-    aggression_sub_event_schema,
-    parse_aggression_sub_event_counts,
-)
-from annolid.behavior.labels import (
-    behavior_label_key,
-    normalize_behavior_label_list,
-)
+from annolid.behavior.labels import normalize_behavior_label_list
 from annolid.behavior.segment_labeling import (
     behavior_grid_output_path,
     behavior_grid_segment_label,
@@ -44,7 +32,19 @@ from annolid.behavior.segment_labeling import (
 )
 from annolid.gui.widgets.behavior_slash_dialog import BehaviorSlashDialog
 from annolid.gui.workers import FlexibleWorker
-from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
+from annolid.services.behavior_labeling import (
+    behavior_ranges_from_events,
+    build_behavior_label_action_payload,
+    build_grid_description_fallback,
+    build_uniform_intervals,
+    filter_resumed_intervals,
+    is_placeholder_behavior_label,
+    normalize_committed_behavior_prediction,
+    save_behavior_segment_labeling_log,
+    save_behavior_timestamps_csv,
+    select_label_by_motion_affinity,
+    uniform_segment_frame_indices,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +56,383 @@ def _widget_module_attr(name: str, default: Any) -> Any:
     return default
 
 
+def _resolve_video_metadata_for_behavior(
+    host: object, video_path: str
+) -> tuple[str, int, float]:
+    open_video = getattr(host, "openVideo", None)
+    video_text = str(video_path or "").strip()
+    if video_text:
+        if not callable(open_video):
+            raise RuntimeError("Video opening is unavailable.")
+        open_video(
+            from_video_list=True,
+            video_path=video_text,
+            programmatic_call=True,
+        )
+    resolved_video_path = str(getattr(host, "video_file", "") or "").strip()
+    if not resolved_video_path:
+        resolved_video_path = video_text
+    if not resolved_video_path:
+        raise RuntimeError("No video is loaded.")
+
+    total_frames = int(getattr(host, "num_frames", 0) or 0)
+    fps = float(getattr(host, "fps", 0.0) or 0.0)
+    if total_frames <= 0 or fps <= 0.0:
+        import cv2  # type: ignore
+
+        cap = cv2.VideoCapture(str(resolved_video_path))
+        try:
+            if total_frames <= 0 and cap.isOpened():
+                total_frames = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+            if fps <= 0.0 and cap.isOpened():
+                fps = max(0.0, float(cap.get(cv2.CAP_PROP_FPS) or 0.0))
+        finally:
+            cap.release()
+    if total_frames <= 0:
+        raise RuntimeError("No video is loaded.")
+    return resolved_video_path, total_frames, fps
+
+
+def _build_behavior_label_run_context(
+    widget: Any,
+    *,
+    host: object,
+    behavior_controller: object,
+    mode: str,
+    labels: List[str],
+    segment_frames: int,
+    segment_seconds: float,
+    sample_frames_per_segment: int,
+    request_interval_seconds: float,
+    evaluated_segments: int,
+    resumed_predictions: List[Dict[str, Any]],
+    resumed_skipped_predictions: List[Dict[str, Any]],
+    use_defined_behavior_list: bool,
+    subject: str,
+    video_description: str,
+    instance_count: Optional[int],
+    experiment_context: str,
+    behavior_definitions: str,
+    focus_points: str,
+    subject_term: str,
+    resume_log_path: str,
+    include_processed_offset: bool = False,
+) -> Dict[str, Any]:
+    processed = int(len(resumed_predictions) + len(resumed_skipped_predictions))
+    ctx: Dict[str, Any] = {
+        "host": host,
+        "behavior_controller": behavior_controller,
+        "mode": mode,
+        "labels": list(labels),
+        "segment_frames": int(segment_frames),
+        "segment_seconds": float(segment_seconds),
+        "sample_frames_per_segment": int(sample_frames_per_segment),
+        "visual_input_mode": "frame_grid",
+        "request_interval_seconds": float(request_interval_seconds),
+        "evaluated_segments": int(evaluated_segments),
+        "processed_segments": processed,
+        "skipped_segments": int(len(resumed_skipped_predictions)),
+        "predictions": list(resumed_predictions),
+        "skipped_predictions": list(resumed_skipped_predictions),
+        "use_defined_behavior_list": bool(use_defined_behavior_list),
+        "default_subject": str(subject or "").strip() or None,
+        "timestamp_provider": widget._behavior_label_timestamp_provider(host),
+        "video_description": str(video_description or "").strip(),
+        "instance_count": instance_count,
+        "experiment_context": str(experiment_context or "").strip(),
+        "behavior_definitions": str(behavior_definitions or "").strip(),
+        "focus_points": str(focus_points or "").strip(),
+        "subject_term": str(subject_term or "").strip(),
+        "resumed_segments": int(len(resumed_predictions)),
+        "resume_log_json": resume_log_path,
+    }
+    if include_processed_offset:
+        ctx["processed_offset"] = processed
+    return ctx
+
+
+def _launch_behavior_segment_worker_thread(
+    widget: Any,
+    *,
+    resolved_video_path: str,
+    intervals: List[Dict[str, Any]],
+    labels: List[str],
+    sample_frames_per_segment: int,
+    llm_profile: str,
+    llm_provider: str,
+    llm_model: str,
+    video_description: str,
+    normalized_instance_count: Optional[int],
+    experiment_context: str,
+    behavior_definitions: str,
+    focus_points: str,
+    subject_term: str,
+    resumed_predictions: List[Dict[str, Any]],
+    resumed_skipped_predictions: List[Dict[str, Any]],
+    evaluated_segments: int,
+) -> None:
+    thread = QtCore.QThread()
+    worker = FlexibleWorker(
+        widget._run_behavior_segment_vlm_worker,
+        video_path=str(resolved_video_path),
+        intervals=list(intervals),
+        labels=list(labels),
+        sample_frames_per_segment=int(sample_frames_per_segment),
+        llm_profile=str(llm_profile or ""),
+        llm_provider=str(llm_provider or ""),
+        llm_model=str(llm_model or ""),
+        video_description=str(video_description or "").strip(),
+        instance_count=normalized_instance_count,
+        experiment_context=str(experiment_context or "").strip(),
+        behavior_definitions=str(behavior_definitions or "").strip(),
+        focus_points=str(focus_points or "").strip(),
+        subject_term=str(subject_term or "").strip(),
+        prior_predictions=list(resumed_predictions),
+    )
+    worker.moveToThread(thread)
+    thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
+    worker.progress_signal.connect(
+        widget._on_behavior_label_progress, QtCore.Qt.QueuedConnection
+    )
+    worker.preview_signal.connect(
+        widget._on_behavior_label_preview, QtCore.Qt.QueuedConnection
+    )
+    worker.finished_signal.connect(
+        widget._on_behavior_label_finished, QtCore.Qt.QueuedConnection
+    )
+    worker.finished_signal.connect(thread.quit, QtCore.Qt.QueuedConnection)
+    worker.finished_signal.connect(worker.deleteLater, QtCore.Qt.QueuedConnection)
+    thread.finished.connect(widget._clear_behavior_label_thread_refs)
+    thread.finished.connect(thread.deleteLater)
+
+    widget._behavior_label_worker = worker
+    widget._behavior_label_thread = thread
+    widget._set_behavior_progress_ui(
+        visible=True,
+        percent=int(
+            ((len(resumed_predictions) + len(resumed_skipped_predictions)) * 100)
+            / max(1, evaluated_segments)
+        ),
+        text=f"Labeling {len(intervals)} segment(s)…",
+    )
+    thread.start()
+
+
+def _handle_active_behavior_preview_stage(
+    widget: Any,
+    context: Dict[str, Any],
+    payload: Dict[str, Any],
+    status: str,
+    evaluated_for_progress: int,
+    progress_value: int,
+) -> None:
+    active_index = int(payload.get("index") or 0)
+    total = int(payload.get("total") or evaluated_for_progress or 0)
+    start_frame = int(payload.get("start_frame") or 0)
+    end_frame = int(payload.get("end_frame") or start_frame)
+    if status == "building_grid":
+        message = (
+            f"Preparing behavior grid {active_index}/{max(1, total)} "
+            f"(frames {start_frame}-{end_frame}); {progress_value}% complete."
+        )
+    else:
+        attempt = str(payload.get("attempt") or "model").strip()
+        message = (
+            f"Labeling behavior grid {active_index}/{max(1, total)} "
+            f"with {attempt}; {progress_value}% complete."
+        )
+    widget._set_behavior_progress_ui(
+        visible=True,
+        percent=progress_value,
+        text=f"Segment {active_index}/{max(1, total)} ({status.replace('_', ' ')})",
+    )
+    widget.status_label.setText(message)
+    widget._set_bot_action_result(
+        "label_behavior_segments",
+        {
+            "ok": True,
+            "queued": False,
+            "in_progress": True,
+            "mode": str(context.get("mode") or "uniform"),
+            "active_status": status,
+            "active_segment": active_index,
+            "active_attempt": str(payload.get("attempt") or ""),
+            "evaluated_segments": int(context.get("evaluated_segments") or 0),
+            "labeled_segments": len(context.get("predictions") or []),
+            "skipped_segments": int(context.get("skipped_segments") or 0),
+            "resumed_segments": int(context.get("resumed_segments") or 0),
+            "remaining_segments": max(
+                0,
+                int(context.get("evaluated_segments") or 0)
+                - int(context.get("resumed_segments") or 0),
+            ),
+            "labels_used": list(context.get("labels") or []),
+        },
+    )
+
+
+def _handle_skipped_behavior_preview(
+    widget: Any,
+    context: Dict[str, Any],
+    payload: Dict[str, Any],
+    status: str,
+    progress_value: int,
+) -> None:
+    context["skipped_segments"] = int(context["skipped_segments"]) + 1
+    if status in {"no_behavior", "unclassified"}:
+        skipped_prediction = payload.get("skipped_prediction")
+        if isinstance(skipped_prediction, dict):
+            widget._commit_behavior_label_skipped_prediction(
+                context, skipped_prediction
+            )
+    if status == "rate_limited":
+        context["rate_limited"] = True
+        context["rate_limit_error"] = str(payload.get("error") or "")
+        widget.status_label.setText(
+            "Behavior labeling paused after provider rate limit; "
+            f"{progress_value}% complete."
+        )
+    elif status == "empty_response":
+        context["empty_response_error"] = str(payload.get("error") or "")
+        widget.status_label.setText(
+            "Behavior labeling received empty model responses; "
+            f"{progress_value}% complete."
+        )
+    elif status == "no_behavior":
+        widget.status_label.setText(
+            f"Segment {context['processed_segments']}/{context.get('evaluated_segments')} has no listed behavior; {progress_value}% complete."
+        )
+    elif status == "unclassified":
+        widget.status_label.setText(
+            f"Segment {context['processed_segments']}/{context.get('evaluated_segments')} returned an unsupported label; saved model description; {progress_value}% complete."
+        )
+    else:
+        widget.status_label.setText(
+            f"Skipped segment {context['processed_segments']}/{context.get('evaluated_segments')}; {progress_value}% complete."
+        )
+    widget._save_behavior_segment_progress(force_timestamps=False)
+
+
+def _merge_fallback_behavior_predictions(
+    widget: Any,
+    context: Dict[str, Any],
+    payload: Dict[str, Any],
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    predictions = list(context.get("predictions") or [])
+    skipped_predictions = list(context.get("skipped_predictions") or [])
+
+    def _range_key(item: Dict[str, Any]) -> tuple[int, int]:
+        try:
+            return (
+                int(item.get("start_frame") or -1),
+                int(item.get("end_frame") or -1),
+            )
+        except Exception:
+            return (-1, -1)
+
+    fallback_predictions = list(payload.get("predictions") or [])
+    if fallback_predictions:
+        existing_ranges = {_range_key(pred) for pred in predictions}
+        for pred in fallback_predictions:
+            pred_range = _range_key(pred)
+            if pred_range not in existing_ranges:
+                normalized = widget._commit_behavior_label_prediction(context, pred)
+                if normalized is not None:
+                    predictions.append(normalized)
+                    existing_ranges.add(pred_range)
+        context["predictions"] = predictions
+
+    fallback_skipped = list(payload.get("skipped_predictions") or [])
+    if fallback_skipped:
+        existing_skipped = {
+            _range_key(pred) for pred in skipped_predictions if isinstance(pred, dict)
+        }
+        for pred in fallback_skipped:
+            pred_range = _range_key(pred)
+            if pred_range not in existing_skipped:
+                normalized = widget._commit_behavior_label_skipped_prediction(
+                    context, pred
+                )
+                if normalized is not None:
+                    skipped_predictions.append(normalized)
+                    existing_skipped.add(pred_range)
+        context["skipped_predictions"] = skipped_predictions
+
+    return predictions, skipped_predictions
+
+
+def _finalize_empty_behavior_predictions(
+    widget: Any,
+    context: Dict[str, Any],
+    payload: Dict[str, Any],
+    skipped_predictions: List[Dict[str, Any]],
+) -> None:
+    if skipped_predictions:
+        context["skipped_segments"] = max(
+            int(context.get("skipped_segments") or 0),
+            int(payload.get("skipped_segments") or 0),
+            len(skipped_predictions),
+        )
+        widget._behavior_label_run_context = context
+        save_result = widget._save_behavior_segment_progress(force_timestamps=True)
+        widget._behavior_label_run_context = {}
+        behavior_log_result = dict(save_result.get("behavior_log_result") or {})
+        widget._set_bot_action_result(
+            "label_behavior_segments",
+            {
+                "ok": True,
+                "queued": False,
+                "in_progress": False,
+                "mode": str(context.get("mode") or "uniform"),
+                "labeled_segments": 0,
+                "evaluated_segments": int(context.get("evaluated_segments") or 0),
+                "skipped_segments": int(context.get("skipped_segments") or 0),
+                "behavior_log_json": str(behavior_log_result.get("path") or ""),
+                "behavior_log_rows": int(behavior_log_result.get("rows") or 0),
+                "behavior_log_skipped_rows": int(
+                    behavior_log_result.get("skipped_rows") or 0
+                ),
+            },
+        )
+        widget.status_label.setText(
+            "Behavior labeling finished with no listed behaviors detected; saved segment log."
+        )
+        return
+    if bool(context.get("rate_limited")):
+        error_text = str(
+            context.get("rate_limit_error") or "Provider rate limit reached."
+        )
+        widget._set_bot_action_result(
+            "label_behavior_segments",
+            {"ok": False, "rate_limited": True, "error": error_text},
+        )
+        widget.status_label.setText(
+            "Behavior labeling paused after provider rate limit."
+        )
+        return
+    if bool(context.get("empty_response_paused")):
+        error_text = str(
+            context.get("empty_response_error")
+            or "Provider returned empty behavior-label responses."
+        )
+        widget._set_bot_action_result(
+            "label_behavior_segments",
+            {"ok": False, "empty_response_paused": True, "error": error_text},
+        )
+        widget.status_label.setText(
+            "Behavior labeling paused after empty model responses."
+        )
+        return
+    widget._set_bot_action_result(
+        "label_behavior_segments",
+        {
+            "ok": False,
+            "error": "Model did not return usable labels for any segment.",
+        },
+    )
+    widget.status_label.setText("Bot action failed: no usable segment labels.")
+
+
 class AIChatBehaviorMixin:
     """Mixin encapsulating VLM behavior labeling and catalog operations."""
 
@@ -63,26 +440,7 @@ class AIChatBehaviorMixin:
     def _normalize_behavior_labels(labels: List[str]) -> List[str]:
         return normalize_behavior_label_list(labels)
 
-    @staticmethod
-    def _is_placeholder_behavior_label(label: str) -> bool:
-        value = str(label or "").strip().lower()
-        if not value:
-            return True
-        key = behavior_label_key(value)
-        if re.fullmatch(r"behavior[_\-\s]?\d+", value):
-            return True
-        if re.fullmatch(r"behavior_\d+", key):
-            return True
-        video_ext_tokens = {"mp4", "avi", "mov", "mkv", "m4v", "wmv", "flv"}
-        if (
-            value.startswith(("behavior in ", "behaviour in "))
-            or key.startswith(("behavior_in_", "behaviour_in_"))
-        ) and (
-            re.search(r"\.(?:mp4|avi|mov|mkv|m4v|wmv|flv)\b", value) is not None
-            or bool(video_ext_tokens.intersection(key.split("_")))
-        ):
-            return True
-        return value in {"behavior", "behaviour", "label", "placeholder"}
+    _is_placeholder_behavior_label = staticmethod(is_placeholder_behavior_label)
 
     def _labels_from_schema_or_flags(self) -> List[str]:
         host = self.host_window_widget or self.window()
@@ -172,57 +530,7 @@ class AIChatBehaviorMixin:
             return defined_labels
         return normalized_explicit
 
-    @staticmethod
-    def _behavior_ranges_from_events(events: List[object]) -> List[Dict[str, Any]]:
-        grouped: Dict[tuple, List[object]] = {}
-        for event in events:
-            behavior = str(getattr(event, "behavior", "") or "").strip()
-            if not behavior:
-                continue
-            subject = getattr(event, "subject", None)
-            key = (behavior, subject)
-            grouped.setdefault(key, []).append(event)
-        ranges: List[Dict[str, Any]] = []
-        for (behavior, subject), group in grouped.items():
-            group_sorted = sorted(
-                group,
-                key=lambda evt: (
-                    int(getattr(evt, "frame", 0)),
-                    str(getattr(evt, "event", "")),
-                ),
-            )
-            open_frame: Optional[int] = None
-            for evt in group_sorted:
-                label = str(getattr(evt, "event", "") or "").strip().lower()
-                frame = int(getattr(evt, "frame", 0))
-                if label == "start":
-                    open_frame = frame
-                elif label == "end":
-                    start = frame if open_frame is None else open_frame
-                    end = frame
-                    if end < start:
-                        start, end = end, start
-                    ranges.append(
-                        {
-                            "start_frame": int(start),
-                            "end_frame": int(end),
-                            "subject": subject,
-                            "seed_behavior": behavior,
-                        }
-                    )
-                    open_frame = None
-            if open_frame is not None:
-                ranges.append(
-                    {
-                        "start_frame": int(open_frame),
-                        "end_frame": int(open_frame),
-                        "subject": subject,
-                        "seed_behavior": behavior,
-                    }
-                )
-        return sorted(
-            ranges, key=lambda item: (int(item["start_frame"]), int(item["end_frame"]))
-        )
+    _behavior_ranges_from_events = staticmethod(behavior_ranges_from_events)
 
     _extract_label_from_model_text = staticmethod(extract_label_from_model_text)
 
@@ -230,24 +538,7 @@ class AIChatBehaviorMixin:
         extract_prediction_from_model_text
     )
 
-    @staticmethod
-    def _uniform_segment_frame_indices(
-        start_frame: int, end_frame: int, sample_count: int
-    ) -> List[int]:
-        start = int(start_frame)
-        end = int(end_frame)
-        if end < start:
-            start, end = end, start
-        if start == end:
-            return [start]
-        count = max(1, int(sample_count))
-        span = end - start + 1
-        count = min(count, span)
-        if count == span:
-            return list(range(start, end + 1))
-        step = (end - start) / float(max(1, count - 1))
-        frames = [int(round(start + (idx * step))) for idx in range(count)]
-        return sorted(set(max(start, min(end, frame)) for frame in frames))
+    _uniform_segment_frame_indices = staticmethod(uniform_segment_frame_indices)
 
     _infer_behavior_subject_term = staticmethod(infer_behavior_subject_term)
 
@@ -261,69 +552,9 @@ class AIChatBehaviorMixin:
 
     _summarize_frame_grid_motion = staticmethod(summarize_frame_grid_motion)
 
-    @staticmethod
-    def _select_label_by_motion_affinity(
-        *,
-        labels: List[str],
-        motion_score: float,
-    ) -> Optional[str]:
-        if not labels:
-            return None
+    _select_label_by_motion_affinity = staticmethod(select_label_by_motion_affinity)
 
-        active_hints = (
-            "walk",
-            "run",
-            "move",
-            "rear",
-            "jump",
-            "climb",
-            "chase",
-            "aggress",
-            "attack",
-            "explor",
-            "travel",
-            "locomot",
-        )
-        passive_hints = (
-            "rest",
-            "sleep",
-            "still",
-            "idle",
-            "freeze",
-            "groom",
-            "sit",
-            "eat",
-            "drink",
-            "sniff",
-        )
-
-        def score(label: str) -> float:
-            text = str(label).strip().lower()
-            active = float(sum(1 for token in active_hints if token in text))
-            passive = float(sum(1 for token in passive_hints if token in text))
-            return active - passive
-
-        ranked = sorted(
-            (str(label), score(str(label))) for label in labels if str(label).strip()
-        )
-        if not ranked:
-            return None
-        motion_threshold = 2.0
-        if motion_score >= motion_threshold:
-            return max(ranked, key=lambda item: item[1])[0]
-        return min(ranked, key=lambda item: item[1])[0]
-
-    @staticmethod
-    def _build_grid_description_fallback(
-        *,
-        segment_text: str,
-        motion_score: float,
-        mean_delta: float,
-    ) -> str:
-        return (
-            f"{segment_text} Observed temporal change across tiles "
-            f"(motion_score={motion_score:.2f}, mean_delta={mean_delta:.2f})."
-        )
+    _build_grid_description_fallback = staticmethod(build_grid_description_fallback)
 
     _is_likely_non_vision_model = staticmethod(is_likely_non_vision_model)
 
@@ -349,29 +580,14 @@ class AIChatBehaviorMixin:
 
     def _save_behavior_timestamps_csv(self, host: object) -> Dict[str, Any]:
         behavior_controller = getattr(host, "behavior_controller", None)
-        if behavior_controller is None:
-            return {"ok": False, "error": "Behavior controller unavailable."}
-        video_file = str(getattr(host, "video_file", "") or "").strip()
-        if not video_file:
-            return {"ok": False, "error": "No video file is loaded."}
-
-        video_path = Path(video_file)
-        output_path = video_path.with_name(f"{video_path.stem}_timestamps.csv")
         estimator = getattr(host, "_estimate_recording_time", None)
         if not callable(estimator):
             estimator = self._behavior_label_timestamp_provider(host)
-        rows = behavior_controller.export_rows(
-            timestamp_fallback=lambda evt: estimator(evt.frame)
+        return save_behavior_timestamps_csv(
+            str(getattr(host, "video_file", "") or ""),
+            behavior_controller,
+            timestamp_estimator=estimator,
         )
-        buf = io.StringIO()
-        writer = csv.writer(buf, lineterminator="\n")
-        writer.writerow(
-            ["Trial time", "Recording time", "Subject", "Behavior", "Event"]
-        )
-        for row in rows:
-            writer.writerow(row)
-        atomic_write_text(output_path, buf.getvalue(), encoding="utf-8")
-        return {"ok": True, "path": str(output_path), "rows": len(rows)}
 
     def _save_behavior_segment_labeling_log(
         self,
@@ -387,56 +603,18 @@ class AIChatBehaviorMixin:
         predictions: List[Dict[str, Any]],
         skipped_predictions: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        video_file = str(getattr(host, "video_file", "") or "").strip()
-        if not video_file:
-            return {"ok": False, "error": "No video file is loaded."}
-        try:
-            video_path = Path(video_file)
-            output_path = video_path.with_name(
-                f"{video_path.stem}_behavior_segment_labels.json"
-            )
-            normalized_predictions = [
-                normalize_behavior_segment_prediction_for_log(pred)
-                for pred in predictions
-            ]
-            normalized_skipped_predictions = [
-                normalize_behavior_segment_prediction_for_log(pred)
-                for pred in list(skipped_predictions or [])
-            ]
-            aggression_summary = aggregate_aggression_bout_summary(
-                normalized_predictions
-            )
-            payload: Dict[str, Any] = {
-                "video_path": str(video_path),
-                "mode": str(mode or "uniform"),
-                "labels_used": list(labels_used),
-                "segment_frames": int(segment_frames),
-                "segment_seconds": float(segment_seconds),
-                "sample_frames_per_segment": int(sample_frames_per_segment),
-                "visual_input_mode": "frame_grid",
-                "evaluated_segments": int(evaluated_segments),
-                "labeled_segments": int(len(normalized_predictions)),
-                "skipped_segments": int(skipped_segments),
-                "predictions": list(normalized_predictions),
-                "skipped_predictions": list(normalized_skipped_predictions),
-                "event_schema": aggression_sub_event_schema(),
-                "aggression_bout_summary": aggression_summary,
-                "generated_at": datetime.now().isoformat(),
-            }
-            atomic_write_json(
-                output_path,
-                payload,
-                indent=2,
-                ensure_ascii=False,
-            )
-            return {
-                "ok": True,
-                "path": str(output_path),
-                "rows": len(normalized_predictions),
-                "skipped_rows": len(normalized_skipped_predictions),
-            }
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+        return save_behavior_segment_labeling_log(
+            str(getattr(host, "video_file", "") or ""),
+            mode=mode,
+            labels_used=labels_used,
+            segment_frames=segment_frames,
+            segment_seconds=segment_seconds,
+            sample_frames_per_segment=sample_frames_per_segment,
+            evaluated_segments=evaluated_segments,
+            skipped_segments=skipped_segments,
+            predictions=predictions,
+            skipped_predictions=skipped_predictions,
+        )
 
     _behavior_segment_labeling_log_path = staticmethod(
         behavior_segment_labeling_log_path
@@ -660,39 +838,10 @@ class AIChatBehaviorMixin:
             timestamp_provider=timestamp_provider,
         )
 
-        normalized_prediction = {
-            "start_frame": int(start_frame),
-            "end_frame": int(end_frame),
-            "subject": resolved_subject,
-            "label": label,
-            "classification": label,
-            "confidence": float(prediction.get("confidence") or 0.0),
-            "description": str(prediction.get("description") or "").strip(),
-            "model_description": str(prediction.get("model_description") or "").strip(),
-            "description_source": str(
-                prediction.get("description_source") or ""
-            ).strip(),
-            "grid_image_path": str(prediction.get("grid_image_path") or "").strip(),
-            "grid_frame_description": str(
-                prediction.get("grid_frame_description") or ""
-            ).strip(),
-            "aggression_sub_events": parse_aggression_sub_event_counts(
-                prediction.get("aggression_sub_events")
-                or prediction.get("sub_events")
-                or prediction.get("subevents")
-            ),
-        }
-        visual_evidence = prediction.get("visual_evidence")
-        if isinstance(visual_evidence, dict):
-            normalized_prediction["visual_evidence"] = dict(visual_evidence)
-            if not normalized_prediction["grid_image_path"]:
-                normalized_prediction["grid_image_path"] = str(
-                    visual_evidence.get("grid_image_path") or ""
-                ).strip()
-            if not normalized_prediction["grid_frame_description"]:
-                normalized_prediction["grid_frame_description"] = str(
-                    visual_evidence.get("grid_frame_description") or ""
-                ).strip()
+        normalized_prediction = normalize_committed_behavior_prediction(
+            prediction,
+            resolved_subject=resolved_subject,
+        )
         context_predictions = list(context.get("predictions") or [])
         context_predictions.append(normalized_prediction)
         context["predictions"] = context_predictions
@@ -883,62 +1032,17 @@ class AIChatBehaviorMixin:
     @QtCore.Slot(object)
     def _on_behavior_label_preview(self, payload: object) -> None:
         context = self._behavior_label_run_context
-        if not context:
+        if not context or not isinstance(payload, dict):
             return
-        if not isinstance(payload, dict):
-            return
-
-        host = context.get("host")
-        behavior_controller = context.get("behavior_controller")
-        if host is None or behavior_controller is None:
+        if context.get("host") is None or context.get("behavior_controller") is None:
             return
 
         status = str(payload.get("status") or "").strip().lower()
         evaluated_for_progress = int(context.get("evaluated_segments") or 0)
         progress_value = max(0, min(100, int(payload.get("progress") or 0)))
         if status in {"building_grid", "model_request"}:
-            active_index = int(payload.get("index") or 0)
-            total = int(payload.get("total") or evaluated_for_progress or 0)
-            start_frame = int(payload.get("start_frame") or 0)
-            end_frame = int(payload.get("end_frame") or start_frame)
-            if status == "building_grid":
-                message = (
-                    f"Preparing behavior grid {active_index}/{max(1, total)} "
-                    f"(frames {start_frame}-{end_frame}); {progress_value}% complete."
-                )
-            else:
-                attempt = str(payload.get("attempt") or "model").strip()
-                message = (
-                    f"Labeling behavior grid {active_index}/{max(1, total)} "
-                    f"with {attempt}; {progress_value}% complete."
-                )
-            self._set_behavior_progress_ui(
-                visible=True,
-                percent=progress_value,
-                text=f"Segment {active_index}/{max(1, total)} ({status.replace('_', ' ')})",
-            )
-            self.status_label.setText(message)
-            self._set_bot_action_result(
-                "label_behavior_segments",
-                {
-                    "ok": True,
-                    "queued": False,
-                    "in_progress": True,
-                    "mode": str(context.get("mode") or "uniform"),
-                    "active_status": status,
-                    "active_segment": active_index,
-                    "active_attempt": str(payload.get("attempt") or ""),
-                    "evaluated_segments": int(context.get("evaluated_segments") or 0),
-                    "labeled_segments": len(context.get("predictions") or []),
-                    "skipped_segments": int(context.get("skipped_segments") or 0),
-                    "resumed_segments": int(context.get("resumed_segments") or 0),
-                    "remaining_segments": max(
-                        0,
-                        int(context.get("evaluated_segments") or 0)
-                        - int(context.get("resumed_segments") or 0),
-                    ),
-                    "labels_used": list(context.get("labels") or []),
-                },
+            _handle_active_behavior_preview_stage(
+                self, context, payload, status, evaluated_for_progress, progress_value
             )
             return
 
@@ -947,13 +1051,16 @@ class AIChatBehaviorMixin:
         )
         context["skipped_segments"] = int(context.get("skipped_segments") or 0)
         if evaluated_for_progress > 0:
-            progress_value = int(
-                (int(context.get("processed_segments") or 0) * 100)
-                / evaluated_for_progress
+            progress_value = max(
+                0,
+                min(
+                    100,
+                    int(
+                        (int(context.get("processed_segments") or 0) * 100)
+                        / evaluated_for_progress
+                    ),
+                ),
             )
-            progress_value = max(0, min(100, progress_value))
-        else:
-            progress_value = max(0, min(100, int(payload.get("progress") or 0)))
         if status in {
             "skipped",
             "no_behavior",
@@ -961,39 +1068,9 @@ class AIChatBehaviorMixin:
             "rate_limited",
             "empty_response",
         }:
-            context["skipped_segments"] = int(context["skipped_segments"]) + 1
-            if status in {"no_behavior", "unclassified"}:
-                skipped_prediction = payload.get("skipped_prediction")
-                if isinstance(skipped_prediction, dict):
-                    self._commit_behavior_label_skipped_prediction(
-                        context, skipped_prediction
-                    )
-            if status == "rate_limited":
-                context["rate_limited"] = True
-                context["rate_limit_error"] = str(payload.get("error") or "")
-                self.status_label.setText(
-                    "Behavior labeling paused after provider rate limit; "
-                    f"{progress_value}% complete."
-                )
-            elif status == "empty_response":
-                context["empty_response_error"] = str(payload.get("error") or "")
-                self.status_label.setText(
-                    "Behavior labeling received empty model responses; "
-                    f"{progress_value}% complete."
-                )
-            elif status == "no_behavior":
-                self.status_label.setText(
-                    f"Segment {context['processed_segments']}/{context.get('evaluated_segments')} has no listed behavior; {progress_value}% complete."
-                )
-            elif status == "unclassified":
-                self.status_label.setText(
-                    f"Segment {context['processed_segments']}/{context.get('evaluated_segments')} returned an unsupported label; saved model description; {progress_value}% complete."
-                )
-            else:
-                self.status_label.setText(
-                    f"Skipped segment {context['processed_segments']}/{context.get('evaluated_segments')}; {progress_value}% complete."
-                )
-            self._save_behavior_segment_progress(force_timestamps=False)
+            _handle_skipped_behavior_preview(
+                self, context, payload, status, progress_value
+            )
             return
 
         prediction = payload.get("prediction")
@@ -1014,40 +1091,12 @@ class AIChatBehaviorMixin:
         )
         self._set_bot_action_result(
             "label_behavior_segments",
-            {
-                "ok": True,
-                "queued": False,
-                "in_progress": True,
-                "mode": str(context.get("mode") or "uniform"),
-                "labeled_segments": len(context.get("predictions") or []),
-                "evaluated_segments": int(context.get("evaluated_segments") or 0),
-                "skipped_segments": int(context.get("skipped_segments") or 0),
-                "resumed_segments": int(context.get("resumed_segments") or 0),
-                "remaining_segments": max(
-                    0,
-                    int(context.get("evaluated_segments") or 0)
-                    - int(context.get("resumed_segments") or 0),
-                ),
-                "segment_frames": int(context.get("segment_frames") or 1),
-                "segment_seconds": float(context.get("segment_seconds") or 0.0),
-                "sample_frames_per_segment": int(
-                    context.get("sample_frames_per_segment") or 4
-                ),
-                "visual_input_mode": str(
-                    context.get("visual_input_mode") or "frame_grid"
-                ),
-                "use_defined_behavior_list": bool(
-                    context.get("use_defined_behavior_list", True)
-                ),
-                "labels_used": list(context.get("labels") or []),
-                "video_description": str(context.get("video_description") or ""),
-                "instance_count": context.get("instance_count"),
-                "experiment_context": str(context.get("experiment_context") or ""),
-                "behavior_definitions": str(context.get("behavior_definitions") or ""),
-                "focus_points": str(context.get("focus_points") or ""),
-                "behavior_log_json": str(behavior_log_result.get("path") or ""),
-                "behavior_log_rows": int(behavior_log_result.get("rows") or 0),
-            },
+            build_behavior_label_action_payload(
+                context,
+                queued=False,
+                in_progress=True,
+                behavior_log_result=behavior_log_result,
+            ),
         )
 
     @QtCore.Slot(object)
@@ -1058,9 +1107,7 @@ class AIChatBehaviorMixin:
         if not context:
             return
 
-        host = context.get("host")
-        behavior_controller = context.get("behavior_controller")
-        if host is None or behavior_controller is None:
+        if context.get("host") is None or context.get("behavior_controller") is None:
             self._set_bot_action_result(
                 "label_behavior_segments",
                 {"ok": False, "error": "Behavior labeling context was lost."},
@@ -1104,6 +1151,7 @@ class AIChatBehaviorMixin:
                 else "Behavior labeling cancelled."
             )
             return
+
         if bool(payload.get("rate_limited")):
             context["rate_limited"] = True
             context["rate_limit_error"] = str(
@@ -1119,129 +1167,13 @@ class AIChatBehaviorMixin:
                 or "Provider returned empty behavior-label responses."
             )
 
-        predictions = list(context.get("predictions") or [])
-        skipped_predictions = list(context.get("skipped_predictions") or [])
-        fallback_predictions = list(payload.get("predictions") or [])
-        if fallback_predictions:
-            existing_ranges = {
-                (
-                    int(pred.get("start_frame") or -1),
-                    int(pred.get("end_frame") or -1),
-                )
-                for pred in predictions
-            }
-            for pred in fallback_predictions:
-                try:
-                    pred_range = (
-                        int(pred.get("start_frame") or -1),
-                        int(pred.get("end_frame") or -1),
-                    )
-                except Exception:
-                    pred_range = (-1, -1)
-                if pred_range not in existing_ranges:
-                    normalized_prediction = self._commit_behavior_label_prediction(
-                        context, pred
-                    )
-                    if normalized_prediction is not None:
-                        predictions.append(normalized_prediction)
-                        existing_ranges.add(pred_range)
-            context["predictions"] = predictions
-        fallback_skipped_predictions = list(payload.get("skipped_predictions") or [])
-        if fallback_skipped_predictions:
-            existing_skipped_ranges = {
-                (
-                    int(pred.get("start_frame") or -1),
-                    int(pred.get("end_frame") or -1),
-                )
-                for pred in skipped_predictions
-                if isinstance(pred, dict)
-            }
-            for pred in fallback_skipped_predictions:
-                try:
-                    pred_range = (
-                        int(pred.get("start_frame") or -1),
-                        int(pred.get("end_frame") or -1),
-                    )
-                except Exception:
-                    pred_range = (-1, -1)
-                if pred_range not in existing_skipped_ranges:
-                    normalized_prediction = (
-                        self._commit_behavior_label_skipped_prediction(context, pred)
-                    )
-                    if normalized_prediction is not None:
-                        skipped_predictions.append(normalized_prediction)
-                        existing_skipped_ranges.add(pred_range)
-            context["skipped_predictions"] = skipped_predictions
-
+        predictions, skipped_predictions = _merge_fallback_behavior_predictions(
+            self, context, payload
+        )
         if not predictions:
-            if skipped_predictions:
-                context["skipped_segments"] = max(
-                    int(context.get("skipped_segments") or 0),
-                    int(payload.get("skipped_segments") or 0),
-                    len(skipped_predictions),
-                )
-                self._behavior_label_run_context = context
-                save_result = self._save_behavior_segment_progress(
-                    force_timestamps=True
-                )
-                self._behavior_label_run_context = {}
-                behavior_log_result = dict(save_result.get("behavior_log_result") or {})
-                self._set_bot_action_result(
-                    "label_behavior_segments",
-                    {
-                        "ok": True,
-                        "queued": False,
-                        "in_progress": False,
-                        "mode": str(context.get("mode") or "uniform"),
-                        "labeled_segments": 0,
-                        "evaluated_segments": int(
-                            context.get("evaluated_segments") or 0
-                        ),
-                        "skipped_segments": int(context.get("skipped_segments") or 0),
-                        "behavior_log_json": str(behavior_log_result.get("path") or ""),
-                        "behavior_log_rows": int(behavior_log_result.get("rows") or 0),
-                        "behavior_log_skipped_rows": int(
-                            behavior_log_result.get("skipped_rows") or 0
-                        ),
-                    },
-                )
-                self.status_label.setText(
-                    "Behavior labeling finished with no listed behaviors detected; saved segment log."
-                )
-                return
-            if bool(context.get("rate_limited")):
-                error_text = str(
-                    context.get("rate_limit_error") or "Provider rate limit reached."
-                )
-                self._set_bot_action_result(
-                    "label_behavior_segments",
-                    {"ok": False, "rate_limited": True, "error": error_text},
-                )
-                self.status_label.setText(
-                    "Behavior labeling paused after provider rate limit."
-                )
-                return
-            if bool(context.get("empty_response_paused")):
-                error_text = str(
-                    context.get("empty_response_error")
-                    or "Provider returned empty behavior-label responses."
-                )
-                self._set_bot_action_result(
-                    "label_behavior_segments",
-                    {"ok": False, "empty_response_paused": True, "error": error_text},
-                )
-                self.status_label.setText(
-                    "Behavior labeling paused after empty model responses."
-                )
-                return
-            self._set_bot_action_result(
-                "label_behavior_segments",
-                {
-                    "ok": False,
-                    "error": "Model did not return usable labels for any segment.",
-                },
+            _finalize_empty_behavior_predictions(
+                self, context, payload, skipped_predictions
             )
-            self.status_label.setText("Bot action failed: no usable segment labels.")
             return
 
         context["skipped_segments"] = max(
@@ -1267,40 +1199,14 @@ class AIChatBehaviorMixin:
             return
 
         behavior_log_result = dict(save_result.get("behavior_log_result") or {})
-        action_payload = {
-            "ok": True,
-            "mode": str(context.get("mode") or "uniform"),
-            "queued": False,
-            "in_progress": False,
-            "labeled_segments": len(predictions),
-            "evaluated_segments": int(context.get("evaluated_segments") or 0),
-            "skipped_segments": int(context.get("skipped_segments") or 0),
-            "resumed_segments": int(context.get("resumed_segments") or 0),
-            "remaining_segments": max(
-                0,
-                int(context.get("evaluated_segments") or 0)
-                - int(context.get("resumed_segments") or 0),
-            ),
-            "segment_frames": int(context.get("segment_frames") or 1),
-            "segment_seconds": float(context.get("segment_seconds") or 0.0),
-            "sample_frames_per_segment": int(
-                context.get("sample_frames_per_segment") or 4
-            ),
-            "visual_input_mode": str(context.get("visual_input_mode") or "frame_grid"),
-            "use_defined_behavior_list": bool(
-                context.get("use_defined_behavior_list", True)
-            ),
-            "labels_used": list(context.get("labels") or []),
-            "video_description": str(context.get("video_description") or ""),
-            "instance_count": context.get("instance_count"),
-            "experiment_context": str(context.get("experiment_context") or ""),
-            "behavior_definitions": str(context.get("behavior_definitions") or ""),
-            "focus_points": str(context.get("focus_points") or ""),
-            "timestamps_csv": str(timestamp_result.get("path") or ""),
-            "timestamps_rows": int(timestamp_result.get("rows") or 0),
-            "behavior_log_json": str(behavior_log_result.get("path") or ""),
-            "behavior_log_rows": int(behavior_log_result.get("rows") or 0),
-        }
+        action_payload = build_behavior_label_action_payload(
+            context,
+            queued=False,
+            in_progress=False,
+            labeled_segments=len(predictions),
+            timestamp_result=timestamp_result,
+            behavior_log_result=behavior_log_result,
+        )
         if bool(context.get("rate_limited")):
             action_payload["rate_limited"] = True
             action_payload["warning"] = str(
@@ -1822,7 +1728,6 @@ class AIChatBehaviorMixin:
         subject_term: str = "",
     ) -> None:
         host = self.host_window_widget or self.window()
-        open_video = getattr(host, "openVideo", None)
         behavior_controller = getattr(host, "behavior_controller", None)
         if behavior_controller is None:
             self._set_bot_action_result(
@@ -1851,37 +1756,9 @@ class AIChatBehaviorMixin:
                 )
                 return
 
-            video_text = str(video_path or "").strip()
-            if video_text:
-                if not callable(open_video):
-                    raise RuntimeError("Video opening is unavailable.")
-                open_video(
-                    from_video_list=True,
-                    video_path=video_text,
-                    programmatic_call=True,
-                )
-            resolved_video_path = str(getattr(host, "video_file", "") or "").strip()
-            if not resolved_video_path:
-                resolved_video_path = video_text
-            if not resolved_video_path:
-                raise RuntimeError("No video is loaded.")
-
-            total_frames = int(getattr(host, "num_frames", 0) or 0)
-            fps = float(getattr(host, "fps", 0.0) or 0.0)
-            if total_frames <= 0 or fps <= 0.0:
-                import cv2  # type: ignore
-
-                cap = cv2.VideoCapture(str(resolved_video_path))
-                try:
-                    if total_frames <= 0 and cap.isOpened():
-                        total_frames = max(
-                            0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-                        )
-                    if fps <= 0.0 and cap.isOpened():
-                        fps = max(0.0, float(cap.get(cv2.CAP_PROP_FPS) or 0.0))
-                finally:
-                    cap.release()
-
+            resolved_video_path, total_frames, fps = (
+                _resolve_video_metadata_for_behavior(host, video_path)
+            )
             explicit_labels = self._normalize_behavior_labels(
                 [
                     p.strip()
@@ -1899,8 +1776,6 @@ class AIChatBehaviorMixin:
                 )
 
             mode = str(segment_mode or "timeline").strip().lower()
-            if total_frames <= 0:
-                raise RuntimeError("No video is loaded.")
             max_segments = max(0, int(max_segments or 0))
             segment_frames = max(1, int(segment_frames))
             segment_seconds = max(0.0, float(segment_seconds or 0.0))
@@ -1921,23 +1796,12 @@ class AIChatBehaviorMixin:
 
             intervals: List[Dict[str, Any]] = []
             if mode == "timeline":
-                events = list(behavior_controller.iter_events())
-                intervals = self._behavior_ranges_from_events(events)
+                intervals = self._behavior_ranges_from_events(
+                    list(behavior_controller.iter_events())
+                )
             if not intervals:
                 mode = "uniform"
-                last = total_frames - 1
-                start = 0
-                while start <= last:
-                    end = min(last, start + segment_frames - 1)
-                    intervals.append(
-                        {
-                            "start_frame": int(start),
-                            "end_frame": int(end),
-                            "subject": None,
-                            "seed_behavior": None,
-                        }
-                    )
-                    start = end + 1
+                intervals = build_uniform_intervals(total_frames, segment_frames)
             if max_segments > 0:
                 intervals = intervals[:max_segments]
             if not intervals:
@@ -1962,38 +1826,14 @@ class AIChatBehaviorMixin:
                         "before retrying; existing progress has not been overwritten."
                     )
                 resume_log_path = str(resume_payload.get("path") or "")
-                resumed_predictions = list(resume_payload.get("predictions") or [])
-                resumed_skipped_predictions = list(
-                    resume_payload.get("skipped_predictions") or []
+                intervals, resumed_predictions, resumed_skipped_predictions = (
+                    filter_resumed_intervals(
+                        intervals,
+                        list(resume_payload.get("predictions") or []),
+                        list(resume_payload.get("skipped_predictions") or []),
+                        default_subject=str(subject or ""),
+                    )
                 )
-                if resumed_predictions or resumed_skipped_predictions:
-                    default_subject = str(subject or "").strip()
-
-                    def resume_key(record):
-                        return behavior_segment_resume_key(
-                            record, default_subject=default_subject
-                        )
-
-                    current_ranges = {resume_key(item) for item in intervals}
-                    resumed_predictions = [
-                        pred
-                        for pred in resumed_predictions
-                        if resume_key(pred) in current_ranges
-                    ]
-                    resumed_skipped_predictions = [
-                        pred
-                        for pred in resumed_skipped_predictions
-                        if resume_key(pred) in current_ranges
-                    ]
-                    existing_ranges = {
-                        resume_key(pred)
-                        for pred in [*resumed_predictions, *resumed_skipped_predictions]
-                    }
-                    intervals = [
-                        item
-                        for item in intervals
-                        if resume_key(item) not in existing_ranges
-                    ]
 
             if bool(overwrite_existing):
                 behavior_controller.clear_behavior_data()
@@ -2009,36 +1849,33 @@ class AIChatBehaviorMixin:
                         "Failed clearing skipped behavior generic marks", exc_info=True
                     )
 
+            run_ctx_kwargs = dict(
+                host=host,
+                behavior_controller=behavior_controller,
+                mode=mode,
+                labels=labels,
+                segment_frames=segment_frames,
+                segment_seconds=segment_seconds,
+                sample_frames_per_segment=sample_frames_per_segment,
+                request_interval_seconds=behavior_request_interval,
+                evaluated_segments=evaluated_segments,
+                resumed_predictions=resumed_predictions,
+                resumed_skipped_predictions=resumed_skipped_predictions,
+                use_defined_behavior_list=bool(use_defined_behavior_list),
+                subject=subject,
+                video_description=video_description,
+                instance_count=normalized_instance_count,
+                experiment_context=experiment_context,
+                behavior_definitions=behavior_definitions,
+                focus_points=focus_points,
+                subject_term=subject_term,
+                resume_log_path=resume_log_path,
+            )
+
             if not intervals and (resumed_predictions or resumed_skipped_predictions):
-                self._behavior_label_run_context = {
-                    "host": host,
-                    "behavior_controller": behavior_controller,
-                    "mode": mode,
-                    "labels": list(labels),
-                    "segment_frames": int(segment_frames),
-                    "segment_seconds": float(segment_seconds),
-                    "sample_frames_per_segment": int(sample_frames_per_segment),
-                    "visual_input_mode": "frame_grid",
-                    "request_interval_seconds": float(behavior_request_interval),
-                    "evaluated_segments": evaluated_segments,
-                    "processed_segments": int(
-                        len(resumed_predictions) + len(resumed_skipped_predictions)
-                    ),
-                    "skipped_segments": int(len(resumed_skipped_predictions)),
-                    "predictions": list(resumed_predictions),
-                    "skipped_predictions": list(resumed_skipped_predictions),
-                    "use_defined_behavior_list": bool(use_defined_behavior_list),
-                    "default_subject": str(subject or "").strip() or None,
-                    "timestamp_provider": self._behavior_label_timestamp_provider(host),
-                    "video_description": str(video_description or "").strip(),
-                    "instance_count": normalized_instance_count,
-                    "experiment_context": str(experiment_context or "").strip(),
-                    "behavior_definitions": str(behavior_definitions or "").strip(),
-                    "focus_points": str(focus_points or "").strip(),
-                    "subject_term": str(subject_term or "").strip(),
-                    "resumed_segments": int(len(resumed_predictions)),
-                    "resume_log_json": resume_log_path,
-                }
+                self._behavior_label_run_context = _build_behavior_label_run_context(
+                    self, **run_ctx_kwargs
+                )
                 self._update_behavior_label_skipped_overlay_records(
                     self._behavior_label_run_context
                 )
@@ -2106,92 +1943,33 @@ class AIChatBehaviorMixin:
                 f"Queued behavior labeling for {len(intervals)} remaining segment(s); skipped {len(resumed_predictions)} existing segment(s)."
             )
 
-            self._behavior_label_run_context = {
-                "host": host,
-                "behavior_controller": behavior_controller,
-                "mode": mode,
-                "labels": list(labels),
-                "segment_frames": int(segment_frames),
-                "segment_seconds": float(segment_seconds),
-                "sample_frames_per_segment": int(sample_frames_per_segment),
-                "visual_input_mode": "frame_grid",
-                "request_interval_seconds": float(behavior_request_interval),
-                "evaluated_segments": evaluated_segments,
-                "processed_segments": int(
-                    len(resumed_predictions) + len(resumed_skipped_predictions)
-                ),
-                "processed_offset": int(
-                    len(resumed_predictions) + len(resumed_skipped_predictions)
-                ),
-                "skipped_segments": int(len(resumed_skipped_predictions)),
-                "predictions": list(resumed_predictions),
-                "skipped_predictions": list(resumed_skipped_predictions),
-                "use_defined_behavior_list": bool(use_defined_behavior_list),
-                "default_subject": str(subject or "").strip() or None,
-                "timestamp_provider": self._behavior_label_timestamp_provider(host),
-                "video_description": str(video_description or "").strip(),
-                "instance_count": normalized_instance_count,
-                "experiment_context": str(experiment_context or "").strip(),
-                "behavior_definitions": str(behavior_definitions or "").strip(),
-                "focus_points": str(focus_points or "").strip(),
-                "subject_term": str(subject_term or "").strip(),
-                "resumed_segments": int(len(resumed_predictions)),
-                "resume_log_json": resume_log_path,
-            }
+            self._behavior_label_run_context = _build_behavior_label_run_context(
+                self,
+                **run_ctx_kwargs,
+                include_processed_offset=True,
+            )
             self._update_behavior_label_skipped_overlay_records(
                 self._behavior_label_run_context
             )
-
-            thread = QtCore.QThread()
-            worker = FlexibleWorker(
-                self._run_behavior_segment_vlm_worker,
-                video_path=str(resolved_video_path),
-                intervals=list(intervals),
-                labels=list(labels),
-                sample_frames_per_segment=int(sample_frames_per_segment),
-                llm_profile=str(llm_profile or ""),
-                llm_provider=str(llm_provider or ""),
-                llm_model=str(llm_model or ""),
-                video_description=str(video_description or "").strip(),
-                instance_count=normalized_instance_count,
-                experiment_context=str(experiment_context or "").strip(),
-                behavior_definitions=str(behavior_definitions or "").strip(),
-                focus_points=str(focus_points or "").strip(),
-                subject_term=str(subject_term or "").strip(),
-                prior_predictions=list(resumed_predictions),
+            _launch_behavior_segment_worker_thread(
+                self,
+                resolved_video_path=resolved_video_path,
+                intervals=intervals,
+                labels=labels,
+                sample_frames_per_segment=sample_frames_per_segment,
+                llm_profile=llm_profile,
+                llm_provider=llm_provider,
+                llm_model=llm_model,
+                video_description=video_description,
+                normalized_instance_count=normalized_instance_count,
+                experiment_context=experiment_context,
+                behavior_definitions=behavior_definitions,
+                focus_points=focus_points,
+                subject_term=subject_term,
+                resumed_predictions=resumed_predictions,
+                resumed_skipped_predictions=resumed_skipped_predictions,
+                evaluated_segments=evaluated_segments,
             )
-            worker.moveToThread(thread)
-            thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
-            worker.progress_signal.connect(
-                self._on_behavior_label_progress, QtCore.Qt.QueuedConnection
-            )
-            worker.preview_signal.connect(
-                self._on_behavior_label_preview, QtCore.Qt.QueuedConnection
-            )
-            worker.finished_signal.connect(
-                self._on_behavior_label_finished, QtCore.Qt.QueuedConnection
-            )
-            worker.finished_signal.connect(thread.quit, QtCore.Qt.QueuedConnection)
-            worker.finished_signal.connect(
-                worker.deleteLater, QtCore.Qt.QueuedConnection
-            )
-            thread.finished.connect(self._clear_behavior_label_thread_refs)
-            thread.finished.connect(thread.deleteLater)
-
-            self._behavior_label_worker = worker
-            self._behavior_label_thread = thread
-            self._set_behavior_progress_ui(
-                visible=True,
-                percent=int(
-                    (
-                        (len(resumed_predictions) + len(resumed_skipped_predictions))
-                        * 100
-                    )
-                    / max(1, evaluated_segments)
-                ),
-                text=f"Labeling {len(intervals)} segment(s)…",
-            )
-            thread.start()
         except Exception as exc:
             self._set_bot_action_result(
                 "label_behavior_segments",

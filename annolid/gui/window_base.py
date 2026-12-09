@@ -1146,43 +1146,21 @@ class AnnolidWindowBase(
             self.canvas.setEditing(True)
         return True
 
-    def loadFile(self, filename: str) -> None:
-        file_started_at = perf_counter()
-        path = Path(filename)
-        if not path.exists():
-            self.errorMessage(
-                self.tr("File Error"), self.tr("Missing file: %s") % filename
-            )
-            return
-
-        cancel_vis = getattr(self, "_cancel_pending_shape_visibility_apply", None)
-        if callable(cancel_vis):
-            cancel_vis()
-
-        if getattr(self, "_pose_schema", None) is None and hasattr(
-            self, "_auto_load_pose_schema_from_dir"
-        ):
-            try:
-                self._auto_load_pose_schema_from_dir(path.parent, overwrite=False)
-            except Exception as exc:
-                logger.debug(
-                    "Failed auto-loading pose schema from %s: %s", path.parent, exc
-                )
-
+    def _resolve_label_file_and_image_path(self, path: Path):
         image_path = path
         shapes = []
         loaded_label_file = None
         deferred_sidecar_label_path: Path | None = None
         self.labelFile = None
         self.otherData = {}
-
         initial_large_image_page = None
+
         if path.suffix.lower() == ".json":
             try:
                 label_file = LabelFile(str(path))
             except LabelFileError as exc:
                 self.errorMessage(self.tr("Load Error"), str(exc))
-                return
+                return False, image_path, shapes, None, None, None
             self.labelFile = label_file
             loaded_label_file = label_file
             self.otherData = dict(getattr(label_file, "otherData", {}) or {})
@@ -1193,6 +1171,11 @@ class AnnolidWindowBase(
                     .get("page_index", 0)
                 )
             except Exception:
+                logger.debug(
+                    "Failed parsing initial large-image page index from %s",
+                    path,
+                    exc_info=True,
+                )
                 initial_large_image_page = None
             shapes = label_file.shapes
             image_rel = label_file.imagePath or ""
@@ -1206,6 +1189,11 @@ class AnnolidWindowBase(
                     if resolved:
                         candidate = Path(str(resolved))
                 except Exception:
+                    logger.debug(
+                        "Failed resolving label file path for %s via _getLabelFile",
+                        path,
+                        exc_info=True,
+                    )
                     candidate = path.with_suffix(".json")
             if candidate.exists():
                 if bool(is_large_tiff_path(path)):
@@ -1220,10 +1208,25 @@ class AnnolidWindowBase(
                         )
                         shapes = label_file.shapes
                     except Exception:
+                        logger.debug(
+                            "Failed loading sidecar LabelFile %s",
+                            candidate,
+                            exc_info=True,
+                        )
                         shapes = []
             if not isinstance(getattr(self, "otherData", None), dict):
                 self.otherData = {}
 
+        return (
+            True,
+            image_path,
+            shapes,
+            loaded_label_file,
+            deferred_sidecar_label_path,
+            initial_large_image_page,
+        )
+
+    def _load_image_for_file(self, image_path: Path, loaded_label_file):
         backend_image_path = image_path
         if bool(is_large_tiff_path(image_path)):
             cached_large_image = resolve_fresh_optimized_large_image_path(image_path)
@@ -1234,30 +1237,42 @@ class AnnolidWindowBase(
         image_result = None
         probed_large_image = None
         large_backend = None
-        open_backend_ms = 0.0
-        backend_load_ms = 0.0
-        fallback_load_ms = 0.0
-        activate_tiled_ms = 0.0
-        sidecar_json_ms = 0.0
-        shape_apply_ms = 0.0
+        timings = {
+            "open_backend_ms": 0.0,
+            "backend_load_ms": 0.0,
+            "fallback_load_ms": 0.0,
+            "activate_tiled_ms": 0.0,
+            "sidecar_json_ms": 0.0,
+            "shape_apply_ms": 0.0,
+        }
         if is_large_tiff and hasattr(self, "large_image_view"):
             try:
                 phase_started = perf_counter()
                 large_backend = open_large_image(backend_image_path)
-                open_backend_ms = (perf_counter() - phase_started) * 1000.0
+                timings["open_backend_ms"] = (perf_counter() - phase_started) * 1000.0
                 phase_started = perf_counter()
                 image_result = large_backend.load()
-                backend_load_ms = (perf_counter() - phase_started) * 1000.0
+                timings["backend_load_ms"] = (perf_counter() - phase_started) * 1000.0
                 probed_large_image = image_result.metadata
             except Exception:
+                logger.debug(
+                    "Failed loading large-image backend for %s",
+                    backend_image_path,
+                    exc_info=True,
+                )
                 image_result = None
                 large_backend = None
         if image_result is None:
             try:
                 phase_started = perf_counter()
                 image_result = load_image_with_backends(backend_image_path)
-                fallback_load_ms = (perf_counter() - phase_started) * 1000.0
+                timings["fallback_load_ms"] = (perf_counter() - phase_started) * 1000.0
             except Exception:
+                logger.debug(
+                    "Fallback image backend failed for %s",
+                    backend_image_path,
+                    exc_info=True,
+                )
                 image_result = None
 
         image = image_result.qimage if image_result is not None else QtGui.QImage()
@@ -1272,234 +1287,267 @@ class AnnolidWindowBase(
                 if not decoded.isNull():
                     image = decoded
             except Exception:
+                logger.debug(
+                    "Failed decoding embedded imageData from LabelFile",
+                    exc_info=True,
+                )
                 image = QtGui.QImage()
-        if image.isNull():
-            self.errorMessage(
-                self.tr("Load Error"),
-                self.tr("Failed to load image: %s") % str(image_path),
-            )
-            return
+        return (
+            image,
+            embedded_image_data,
+            image_result,
+            probed_large_image,
+            large_backend,
+            backend_image_path,
+            is_large_tiff,
+            timings,
+        )
 
-        self.image = image
-        self.filename = str(path)
-        self.imagePath = str(image_path)
-        self.imageData = embedded_image_data if embedded_image_data else image
+    def _apply_large_image_metadata(
+        self,
+        image_path: Path,
+        backend_image_path: Path,
+        image_result,
+        probed_large_image,
+    ) -> None:
         if probed_large_image is None:
             probed_large_image = probe_large_image(backend_image_path)
-        if image_result is not None and image_result.metadata is not None:
-            if not isinstance(self.otherData, dict):
-                self.otherData = {}
-            large_info = image_result.metadata.to_dict()
-            if backend_image_path != image_path:
-                large_info["optimized_cache_path"] = str(backend_image_path)
-                large_info["source_path"] = str(image_path)
-            self.otherData["large_image"] = large_info
-        elif probed_large_image is not None:
-            if not isinstance(self.otherData, dict):
-                self.otherData = {}
-            large_info = probed_large_image.to_dict()
-            if backend_image_path != image_path:
-                large_info["optimized_cache_path"] = str(backend_image_path)
-                large_info["source_path"] = str(image_path)
-            self.otherData["large_image"] = large_info
+        metadata = (
+            image_result.metadata
+            if image_result is not None and image_result.metadata is not None
+            else probed_large_image
+        )
+        if metadata is None:
+            return
+        if not isinstance(self.otherData, dict):
+            self.otherData = {}
+        large_info = metadata.to_dict()
+        if backend_image_path != image_path:
+            large_info["optimized_cache_path"] = str(backend_image_path)
+            large_info["source_path"] = str(image_path)
+        self.otherData["large_image"] = large_info
 
-        if hasattr(self, "canvas") and self.canvas is not None:
-            use_tiled_view = False
-            handled_page_shapes = False
-            if is_large_tiff and hasattr(self, "large_image_view"):
-                try:
-                    preview_image = image if isinstance(image, QtGui.QImage) else None
-                    preview_size: tuple[int, int] | None = None
-                    if (
-                        image_result is not None
-                        and image_result.metadata is not None
-                        and int(image_result.metadata.width or 0) > 0
-                        and int(image_result.metadata.height or 0) > 0
-                    ):
-                        preview_size = (
-                            int(image_result.metadata.width),
-                            int(image_result.metadata.height),
-                        )
-                    phase_started = perf_counter()
-                    use_tiled_view = self._activate_tiled_image_view(
-                        image_path,
-                        backend=large_backend,
-                        preview_image=preview_image,
-                        content_size=preview_size,
-                    )
-                    activate_tiled_ms = (perf_counter() - phase_started) * 1000.0
-                except Exception:
-                    self.large_image_backend = None
-                    use_tiled_view = False
-            if not use_tiled_view:
-                self._clear_large_image_stack_navigation()
-                self.setLargeImageDocksActive(False)
-                self._activate_canvas_image_view(image)
-                if hasattr(self, "_restoreLabelImageOverlayFromState"):
-                    self._restoreLabelImageOverlayFromState()
-                if hasattr(self, "_restoreRasterImageLayersFromState"):
-                    self._restoreRasterImageLayersFromState()
-            elif large_backend is not None:
-                self.setLargeImageDocksActive(True)
+    def _activate_loaded_image_viewer(
+        self,
+        image,
+        image_path: Path,
+        image_result,
+        large_backend,
+        is_large_tiff: bool,
+        initial_large_image_page,
+        shapes,
+    ) -> tuple[bool, bool, float]:
+        use_tiled_view = False
+        handled_page_shapes = False
+        activate_tiled_ms = 0.0
+        if is_large_tiff and hasattr(self, "large_image_view"):
+            try:
+                preview_image = image if isinstance(image, QtGui.QImage) else None
+                preview_size: tuple[int, int] | None = None
                 if (
-                    initial_large_image_page is not None
-                    and self._largeImageSupportsPages(large_backend)
+                    image_result is not None
+                    and image_result.metadata is not None
+                    and int(image_result.metadata.width or 0) > 0
+                    and int(image_result.metadata.height or 0) > 0
                 ):
-                    try:
-                        page_count = int(
-                            getattr(large_backend, "get_page_count", lambda: 1)() or 1
-                        )
-                        if 0 <= int(initial_large_image_page) < page_count:
-                            large_backend.set_page(int(initial_large_image_page))
-                            self.large_image_view.set_backend(large_backend)
-                    except Exception as exc:
-                        logger.debug(
-                            "Failed restoring initial large-image page %s: %s",
-                            initial_large_image_page,
-                            exc,
-                        )
-                self._setup_large_image_stack_navigation(large_backend)
-                if self._largeImageSupportsPages(large_backend) and hasattr(
-                    self, "_loadLargeImagePageAnnotations"
-                ):
-                    handled_page_shapes = True
-                    self.frame_number = int(
-                        getattr(large_backend, "get_current_page", lambda: 0)() or 0
+                    preview_size = (
+                        int(image_result.metadata.width),
+                        int(image_result.metadata.height),
                     )
-                    self.num_frames = int(
-                        getattr(large_backend, "get_page_count", lambda: 1)() or 1
-                    )
-                    self._loadLargeImagePageAnnotations(
-                        self.frame_number,
-                        fallback_shapes=shapes,
-                        fallback_other_data=self.otherData,
-                    )
-            if (
-                deferred_sidecar_label_path is not None
-                and deferred_sidecar_label_path.exists()
-                and not handled_page_shapes
+                phase_started = perf_counter()
+                use_tiled_view = self._activate_tiled_image_view(
+                    image_path,
+                    backend=large_backend,
+                    preview_image=preview_image,
+                    content_size=preview_size,
+                )
+                activate_tiled_ms = (perf_counter() - phase_started) * 1000.0
+            except Exception:
+                logger.debug(
+                    "Failed activating tiled large-image viewer for %s",
+                    image_path,
+                    exc_info=True,
+                )
+                self.large_image_backend = None
+                use_tiled_view = False
+
+        if not use_tiled_view:
+            self._clear_large_image_stack_navigation()
+            self.setLargeImageDocksActive(False)
+            self._activate_canvas_image_view(image)
+            if hasattr(self, "_restoreLabelImageOverlayFromState"):
+                self._restoreLabelImageOverlayFromState()
+            if hasattr(self, "_restoreRasterImageLayersFromState"):
+                self._restoreRasterImageLayersFromState()
+            return use_tiled_view, handled_page_shapes, activate_tiled_ms
+
+        if large_backend is not None:
+            self.setLargeImageDocksActive(True)
+            if initial_large_image_page is not None and self._largeImageSupportsPages(
+                large_backend
             ):
                 try:
-                    phase_started = perf_counter()
-                    label_file = LabelFile(
-                        str(deferred_sidecar_label_path), is_video_frame=True
+                    page_count = int(
+                        getattr(large_backend, "get_page_count", lambda: 1)() or 1
                     )
-                    sidecar_json_ms = (perf_counter() - phase_started) * 1000.0
-                    self.labelFile = label_file
-                    loaded_label_file = label_file
-                    merged_other_data = dict(getattr(self, "otherData", {}) or {})
-                    fresh_large_image = merged_other_data.get("large_image")
-                    merged_other_data.update(
-                        dict(getattr(label_file, "otherData", {}) or {})
+                    if 0 <= int(initial_large_image_page) < page_count:
+                        large_backend.set_page(int(initial_large_image_page))
+                        self.large_image_view.set_backend(large_backend)
+                except Exception as exc:
+                    logger.debug(
+                        "Failed restoring initial large-image page %s: %s",
+                        initial_large_image_page,
+                        exc,
                     )
-                    if fresh_large_image is not None:
-                        merged_other_data["large_image"] = fresh_large_image
-                    self.otherData = merged_other_data
-                    shapes = list(getattr(label_file, "shapes", []) or [])
-                except Exception:
-                    shapes = []
-            if use_tiled_view and large_backend is not None:
-                if hasattr(self, "_restoreLabelImageOverlayFromState"):
-                    self._restoreLabelImageOverlayFromState()
-                if hasattr(self, "_restoreBaseRasterImageVisibilityFromState"):
-                    self._restoreBaseRasterImageVisibilityFromState()
-                if hasattr(self, "_restoreRasterImageLayersFromState"):
-                    self._restoreRasterImageLayersFromState()
-            # AnnolidWindow.loadLabels expects LabelFile JSON dict payloads and
-            # materializes Shape objects before forwarding to loadShapes.
-            if handled_page_shapes:
-                pass
-            elif shapes and isinstance(shapes[0], dict) and hasattr(self, "loadLabels"):
-                phase_started = perf_counter()
-                self.loadLabels(shapes)
-                shape_apply_ms = (perf_counter() - phase_started) * 1000.0
-            elif shapes and hasattr(self, "loadShapes"):
-                phase_started = perf_counter()
-                self.loadShapes(shapes, replace=True)
-                shape_apply_ms = (perf_counter() - phase_started) * 1000.0
-            elif not shapes:
-                phase_started = perf_counter()
-                if hasattr(self, "labelList"):
-                    self.labelList.clear()
-                self.canvas.shapes = []
-                self.canvas.selectedShapes = []
-                if hasattr(self.canvas, "selectedShapesCopy"):
-                    self.canvas.selectedShapesCopy = []
-                if hasattr(self.canvas, "hShape"):
-                    self.canvas.hShape = None
-                self.canvas.shapesBackups = [[]]
-                self.canvas.shapesRedoBackups = []
-                large_view = getattr(self, "large_image_view", None)
-                if large_view is not None:
-                    if hasattr(large_view, "set_shapes"):
-                        large_view.set_shapes([])
-                    if hasattr(large_view, "set_selected_shapes"):
-                        large_view.set_selected_shapes([])
-                if hasattr(self.canvas, "update"):
-                    self.canvas.update()
-                if hasattr(self, "_sync_undo_redo_actions"):
-                    self._sync_undo_redo_actions()
-                shape_apply_ms = (perf_counter() - phase_started) * 1000.0
-            if not handled_page_shapes:
-                if loaded_label_file is not None and hasattr(
-                    self, "update_flags_from_file"
-                ):
-                    self.update_flags_from_file(loaded_label_file)
-                if loaded_label_file is not None:
-                    loaded_caption = ""
-                    if hasattr(loaded_label_file, "get_caption"):
-                        try:
-                            loaded_caption = str(loaded_label_file.get_caption() or "")
-                        except Exception:
-                            loaded_caption = ""
-                    if hasattr(self.canvas, "setCaption"):
-                        self.canvas.setCaption(loaded_caption)
-                    if loaded_caption:
-                        if getattr(self, "caption_widget", None) is None and hasattr(
-                            self, "openCaption"
-                        ):
-                            self.openCaption()
-                        if getattr(self, "caption_widget", None) is not None:
-                            self.caption_widget.set_caption(loaded_caption)
-                            self.caption_widget.set_image_path(
-                                str(
-                                    getattr(self, "imagePath", "")
-                                    or self.filename
-                                    or ""
-                                )
-                            )
-                    elif getattr(self, "caption_widget", None) is not None:
-                        self.caption_widget.set_caption("")
-                        self.caption_widget.set_image_path(
-                            str(getattr(self, "imagePath", "") or self.filename or "")
-                        )
-                else:
-                    if hasattr(self.canvas, "setNegativeFrame"):
-                        self.canvas.setNegativeFrame(False)
-                    if hasattr(self.canvas, "setBehaviorText"):
-                        self.canvas.setBehaviorText(None)
-                    if hasattr(self.canvas, "setCaption"):
-                        self.canvas.setCaption(None)
-                    if getattr(self, "caption_widget", None) is not None:
-                        self.caption_widget.set_caption("")
-                        self.caption_widget.set_image_path(
-                            str(getattr(self, "imagePath", "") or self.filename or "")
-                        )
-                    flags_ctrl = getattr(self, "flags_controller", None)
-                    if (
-                        flags_ctrl is not None
-                        and not getattr(self, "video_loader", None)
-                        and hasattr(flags_ctrl, "pinned_flags")
-                    ):
-                        flags_widget = getattr(self, "flag_widget", None)
-                        for flag_name in list(flags_ctrl.pinned_flags.keys()):
-                            flags_ctrl.pinned_flags[flag_name] = False
-                            if flags_widget is not None and hasattr(
-                                flags_widget, "_update_row_value"
-                            ):
-                                flags_widget._update_row_value(flag_name, False)
-            self._syncLargeImageDocument()
+            self._setup_large_image_stack_navigation(large_backend)
+            if self._largeImageSupportsPages(large_backend) and hasattr(
+                self, "_loadLargeImagePageAnnotations"
+            ):
+                handled_page_shapes = True
+                self.frame_number = int(
+                    getattr(large_backend, "get_current_page", lambda: 0)() or 0
+                )
+                self.num_frames = int(
+                    getattr(large_backend, "get_page_count", lambda: 1)() or 1
+                )
+                self._loadLargeImagePageAnnotations(
+                    self.frame_number,
+                    fallback_shapes=shapes,
+                    fallback_other_data=self.otherData,
+                )
+        return use_tiled_view, handled_page_shapes, activate_tiled_ms
 
+    def _load_deferred_sidecar_label_file(
+        self, deferred_sidecar_label_path: Path
+    ) -> tuple[object | None, list, float]:
+        try:
+            phase_started = perf_counter()
+            label_file = LabelFile(
+                str(deferred_sidecar_label_path), is_video_frame=True
+            )
+            sidecar_json_ms = (perf_counter() - phase_started) * 1000.0
+            self.labelFile = label_file
+            merged_other_data = dict(getattr(self, "otherData", {}) or {})
+            fresh_large_image = merged_other_data.get("large_image")
+            merged_other_data.update(dict(getattr(label_file, "otherData", {}) or {}))
+            if fresh_large_image is not None:
+                merged_other_data["large_image"] = fresh_large_image
+            self.otherData = merged_other_data
+            return (
+                label_file,
+                list(getattr(label_file, "shapes", []) or []),
+                sidecar_json_ms,
+            )
+        except Exception:
+            logger.debug(
+                "Failed loading deferred sidecar LabelFile %s",
+                deferred_sidecar_label_path,
+                exc_info=True,
+            )
+            return None, [], 0.0
+
+    def _apply_loaded_shapes_to_canvas(
+        self, shapes, *, handled_page_shapes: bool
+    ) -> float:
+        # AnnolidWindow.loadLabels expects LabelFile JSON dict payloads and
+        # materializes Shape objects before forwarding to loadShapes.
+        if handled_page_shapes:
+            return 0.0
+        if shapes and isinstance(shapes[0], dict) and hasattr(self, "loadLabels"):
+            phase_started = perf_counter()
+            self.loadLabels(shapes)
+            return (perf_counter() - phase_started) * 1000.0
+        if shapes and hasattr(self, "loadShapes"):
+            phase_started = perf_counter()
+            self.loadShapes(shapes, replace=True)
+            return (perf_counter() - phase_started) * 1000.0
+        if not shapes:
+            phase_started = perf_counter()
+            if hasattr(self, "labelList"):
+                self.labelList.clear()
+            self.canvas.shapes = []
+            self.canvas.selectedShapes = []
+            if hasattr(self.canvas, "selectedShapesCopy"):
+                self.canvas.selectedShapesCopy = []
+            if hasattr(self.canvas, "hShape"):
+                self.canvas.hShape = None
+            self.canvas.shapesBackups = [[]]
+            self.canvas.shapesRedoBackups = []
+            large_view = getattr(self, "large_image_view", None)
+            if large_view is not None:
+                if hasattr(large_view, "set_shapes"):
+                    large_view.set_shapes([])
+                if hasattr(large_view, "set_selected_shapes"):
+                    large_view.set_selected_shapes([])
+            if hasattr(self.canvas, "update"):
+                self.canvas.update()
+            if hasattr(self, "_sync_undo_redo_actions"):
+                self._sync_undo_redo_actions()
+            return (perf_counter() - phase_started) * 1000.0
+        return 0.0
+
+    def _sync_loaded_file_flags_and_caption(self, loaded_label_file) -> None:
+        active_img = str(getattr(self, "imagePath", "") or self.filename or "")
+        if loaded_label_file is not None:
+            if hasattr(self, "update_flags_from_file"):
+                self.update_flags_from_file(loaded_label_file)
+            loaded_caption = ""
+            if hasattr(loaded_label_file, "get_caption"):
+                try:
+                    loaded_caption = str(loaded_label_file.get_caption() or "")
+                except Exception:
+                    logger.debug(
+                        "Failed reading caption from loaded LabelFile",
+                        exc_info=True,
+                    )
+                    loaded_caption = ""
+            if hasattr(self.canvas, "setCaption"):
+                self.canvas.setCaption(loaded_caption)
+            if loaded_caption:
+                if getattr(self, "caption_widget", None) is None and hasattr(
+                    self, "openCaption"
+                ):
+                    self.openCaption()
+                if getattr(self, "caption_widget", None) is not None:
+                    self.caption_widget.set_caption(loaded_caption)
+                    self.caption_widget.set_image_path(active_img)
+            elif getattr(self, "caption_widget", None) is not None:
+                self.caption_widget.set_caption("")
+                self.caption_widget.set_image_path(active_img)
+            return
+
+        if hasattr(self.canvas, "setNegativeFrame"):
+            self.canvas.setNegativeFrame(False)
+        if hasattr(self.canvas, "setBehaviorText"):
+            self.canvas.setBehaviorText(None)
+        if hasattr(self.canvas, "setCaption"):
+            self.canvas.setCaption(None)
+        if getattr(self, "caption_widget", None) is not None:
+            self.caption_widget.set_caption("")
+            self.caption_widget.set_image_path(active_img)
+        flags_ctrl = getattr(self, "flags_controller", None)
+        if (
+            flags_ctrl is not None
+            and not getattr(self, "video_loader", None)
+            and hasattr(flags_ctrl, "pinned_flags")
+        ):
+            flags_widget = getattr(self, "flag_widget", None)
+            for flag_name in list(flags_ctrl.pinned_flags.keys()):
+                flags_ctrl.pinned_flags[flag_name] = False
+                if flags_widget is not None and hasattr(
+                    flags_widget, "_update_row_value"
+                ):
+                    flags_widget._update_row_value(flag_name, False)
+
+    def _finalize_loaded_file_ui(
+        self,
+        image_path: Path,
+        backend_image_path: Path,
+        image_result,
+        is_large_tiff: bool,
+        timings: dict[str, float],
+        file_started_at: float,
+    ) -> None:
         # Ensure image workflows (Open / Open Dir) activate toolbar actions.
         if hasattr(self, "toggleActions"):
             self.toggleActions(True)
@@ -1525,12 +1573,12 @@ class AnnolidWindowBase(
                 "total=%0.1fms",
                 str(image_path),
                 str(backend_image_path),
-                float(open_backend_ms),
-                float(backend_load_ms),
-                float(fallback_load_ms),
-                float(activate_tiled_ms),
-                float(sidecar_json_ms),
-                float(shape_apply_ms),
+                float(timings["open_backend_ms"]),
+                float(timings["backend_load_ms"]),
+                float(timings["fallback_load_ms"]),
+                float(timings["activate_tiled_ms"]),
+                float(timings["sidecar_json_ms"]),
+                float(timings["shape_apply_ms"]),
                 float(total_ms),
             )
 
@@ -1556,6 +1604,111 @@ class AnnolidWindowBase(
         # mark it dirty afterwards.
         if hasattr(self, "setClean"):
             self.setClean()
+
+    def loadFile(self, filename: str) -> None:
+        file_started_at = perf_counter()
+        path = Path(filename)
+        if not path.exists():
+            self.errorMessage(
+                self.tr("File Error"), self.tr("Missing file: %s") % filename
+            )
+            return
+
+        cancel_vis = getattr(self, "_cancel_pending_shape_visibility_apply", None)
+        if callable(cancel_vis):
+            cancel_vis()
+
+        if getattr(self, "_pose_schema", None) is None and hasattr(
+            self, "_auto_load_pose_schema_from_dir"
+        ):
+            try:
+                self._auto_load_pose_schema_from_dir(path.parent, overwrite=False)
+            except Exception as exc:
+                logger.debug(
+                    "Failed auto-loading pose schema from %s: %s", path.parent, exc
+                )
+
+        (
+            ok,
+            image_path,
+            shapes,
+            loaded_label_file,
+            deferred_sidecar_label_path,
+            initial_large_image_page,
+        ) = self._resolve_label_file_and_image_path(path)
+        if not ok:
+            return
+
+        (
+            image,
+            embedded_image_data,
+            image_result,
+            probed_large_image,
+            large_backend,
+            backend_image_path,
+            is_large_tiff,
+            timings,
+        ) = self._load_image_for_file(image_path, loaded_label_file)
+        if image.isNull():
+            self.errorMessage(
+                self.tr("Load Error"),
+                self.tr("Failed to load image: %s") % str(image_path),
+            )
+            return
+
+        self.image = image
+        self.filename = str(path)
+        self.imagePath = str(image_path)
+        self.imageData = embedded_image_data if embedded_image_data else image
+        self._apply_large_image_metadata(
+            image_path, backend_image_path, image_result, probed_large_image
+        )
+
+        if hasattr(self, "canvas") and self.canvas is not None:
+            use_tiled_view, handled_page_shapes, timings["activate_tiled_ms"] = (
+                self._activate_loaded_image_viewer(
+                    image,
+                    image_path,
+                    image_result,
+                    large_backend,
+                    is_large_tiff,
+                    initial_large_image_page,
+                    shapes,
+                )
+            )
+            if (
+                deferred_sidecar_label_path is not None
+                and deferred_sidecar_label_path.exists()
+                and not handled_page_shapes
+            ):
+                loaded_sidecar, shapes, timings["sidecar_json_ms"] = (
+                    self._load_deferred_sidecar_label_file(deferred_sidecar_label_path)
+                )
+                if loaded_sidecar is not None:
+                    loaded_label_file = loaded_sidecar
+            if use_tiled_view and large_backend is not None:
+                if hasattr(self, "_restoreLabelImageOverlayFromState"):
+                    self._restoreLabelImageOverlayFromState()
+                if hasattr(self, "_restoreBaseRasterImageVisibilityFromState"):
+                    self._restoreBaseRasterImageVisibilityFromState()
+                if hasattr(self, "_restoreRasterImageLayersFromState"):
+                    self._restoreRasterImageLayersFromState()
+
+            timings["shape_apply_ms"] = self._apply_loaded_shapes_to_canvas(
+                shapes, handled_page_shapes=handled_page_shapes
+            )
+            if not handled_page_shapes:
+                self._sync_loaded_file_flags_and_caption(loaded_label_file)
+            self._syncLargeImageDocument()
+
+        self._finalize_loaded_file_ui(
+            image_path,
+            backend_image_path,
+            image_result,
+            is_large_tiff,
+            timings,
+            file_started_at,
+        )
 
     def closeFile(self, _value=False):
         return None

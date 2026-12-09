@@ -524,6 +524,729 @@ def summarize_frame_grid_motion(
     }
 
 
+def _normalize_prior_prediction_records(
+    prior_predictions: Optional[List[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    records: List[Dict[str, Any]] = []
+    for pred in list(prior_predictions or []):
+        if not isinstance(pred, dict):
+            continue
+        try:
+            records.append(normalize_behavior_segment_prediction_for_log(pred))
+        except Exception:
+            logger.debug("Skipping malformed prior prediction record.", exc_info=True)
+            continue
+    return records
+
+
+def _open_behavior_labeling_adapter(
+    stack: contextlib.ExitStack,
+    *,
+    route_to_caption_profile: bool,
+    requested_profile: str,
+    requested_provider: str,
+    requested_model: str,
+    llm_reasoning_effort: str,
+) -> tuple[Any, str]:
+    from annolid.core.models.adapters.llm_chat import LLMChatAdapter
+    from annolid.utils.llm_settings import normalize_reasoning_effort
+
+    if route_to_caption_profile:
+        adapter = stack.enter_context(
+            LLMChatAdapter(
+                profile="caption",
+                provider=None,
+                model=None,
+                persist=False,
+            )
+        )
+    else:
+        adapter = stack.enter_context(
+            LLMChatAdapter(
+                profile=requested_profile or None,
+                provider=requested_provider or None,
+                model=requested_model or None,
+                reasoning_effort=str(llm_reasoning_effort or "").strip() or None,
+                persist=False,
+            )
+        )
+    effective_reasoning_effort = normalize_reasoning_effort(llm_reasoning_effort)
+    if not effective_reasoning_effort and not route_to_caption_profile:
+        try:
+            adapter.load()
+            effective_reasoning_effort = normalize_reasoning_effort(
+                getattr(getattr(adapter, "_config", None), "reasoning_effort", "")
+            )
+        except Exception:
+            effective_reasoning_effort = ""
+    return adapter, effective_reasoning_effort
+
+
+class _BehaviorRateLimitedCaller:
+    """Throttle and handle rate-limit/cancellation checks for VLM segment calls."""
+
+    def __init__(
+        self,
+        *,
+        request_interval_seconds: float,
+        stop_event: object,
+        sleep_func: Callable[[object, float], bool],
+    ) -> None:
+        self.request_interval_seconds = float(request_interval_seconds)
+        self.stop_event = stop_event
+        self.sleep_func = sleep_func
+        self.last_request_at = 0.0
+        self.rate_limit_backoffs = 0
+
+    def predict(
+        self,
+        local_adapter: Any,
+        *,
+        attempt_name: str,
+        image_path: Path,
+        text: str,
+        params: Dict[str, Any],
+        start_frame: int,
+        end_frame: int,
+    ) -> Any:
+        from annolid.core.models.base import ModelRequest
+
+        if self.stop_event is not None and bool(self.stop_event.is_set()):
+            raise _BehaviorLabelingCancelled("Behavior labeling cancelled.")
+        elapsed = time.monotonic() - self.last_request_at
+        wait_seconds = max(0.0, self.request_interval_seconds - elapsed)
+        if wait_seconds > 0 and self.sleep_func(self.stop_event, wait_seconds):
+            raise _BehaviorLabelingCancelled("Behavior labeling cancelled.")
+        try:
+            response = local_adapter.predict(
+                ModelRequest(
+                    task="caption",
+                    image_path=str(image_path),
+                    text=str(text or "").strip(),
+                    params=dict(params or {}),
+                )
+            )
+            self.last_request_at = time.monotonic()
+            return response
+        except (BehaviorLabelRateLimitError, _BehaviorLabelingCancelled):
+            raise
+        except Exception as exc:
+            self.last_request_at = time.monotonic()
+            backoff = behavior_label_rate_limit_backoff_seconds(exc)
+            if backoff is None:
+                raise
+            self.rate_limit_backoffs += 1
+            logger.warning(
+                "Behavior segment attempt '%s' hit rate limit for frames %s-%s; backing off %.1fs and pausing the run.",
+                attempt_name,
+                start_frame,
+                end_frame,
+                backoff,
+            )
+            if self.sleep_func(self.stop_event, backoff):
+                raise _BehaviorLabelingCancelled(
+                    "Behavior labeling cancelled."
+                ) from exc
+            raise BehaviorLabelRateLimitError(
+                "Provider rate limit reached while labeling "
+                f"frames {start_frame}-{end_frame}. "
+                "Behavior labeling was paused to avoid repeated "
+                "429 requests; retry later or use a provider/model "
+                "with higher capacity."
+            ) from exc
+
+
+def _report_segment_worker_preview(
+    pred_worker: Any, payload: Dict[str, Any], progress_value: Optional[int] = None
+) -> None:
+    if pred_worker is None:
+        return
+    pred_worker.report_preview(payload)
+    if progress_value is not None:
+        pred_worker.report_progress(progress_value)
+
+
+def _execute_behavior_segment_attempts(
+    *,
+    adapter: Any,
+    stack: contextlib.ExitStack,
+    caption_rescue_adapter: Any,
+    caller: _BehaviorRateLimitedCaller,
+    attempts: List[Dict[str, Any]],
+    retry_prompt: str,
+    image_path: Path,
+    start_frame: int,
+    end_frame: int,
+    idx: int,
+    total: int,
+    active_progress_value: int,
+    labels: List[str],
+    prediction_parser: Callable[[str, List[str]], Dict[str, Any]],
+    route_to_caption_profile: bool,
+    primary_provider: str,
+    pred_worker: Any,
+) -> tuple[str, Dict[str, Any], str, str, str, int, Any]:
+    from annolid.core.models.adapters.llm_chat import LLMChatAdapter
+
+    raw = ""
+    parsed: Dict[str, Any] = {}
+    label = ""
+    used_attempt_name = ""
+    empty_attempts = 0
+    model_description = ""
+
+    for attempt in attempts:
+        attempt_name = str(attempt.get("name") or "").strip()
+        used_attempt_name = attempt_name or used_attempt_name
+        try:
+            _report_segment_worker_preview(
+                pred_worker,
+                {
+                    "index": int(idx),
+                    "total": int(total),
+                    "status": "model_request",
+                    "attempt": attempt_name,
+                    "progress": int(active_progress_value),
+                    "start_frame": int(start_frame),
+                    "end_frame": int(end_frame),
+                },
+            )
+            logger.info(
+                "Behavior segment attempt '%s' started for frames %s-%s.",
+                attempt_name,
+                start_frame,
+                end_frame,
+            )
+            resp = caller.predict(
+                adapter,
+                attempt_name=attempt_name,
+                image_path=image_path,
+                text=str(attempt.get("text") or "").strip(),
+                params=dict(attempt.get("params") or {}),
+                start_frame=start_frame,
+                end_frame=end_frame,
+            )
+        except (BehaviorLabelRateLimitError, _BehaviorLabelingCancelled):
+            raise
+        except Exception as exc:
+            logger.info(
+                "Behavior segment attempt '%s' failed for frames %s-%s: %s",
+                attempt_name,
+                start_frame,
+                end_frame,
+                exc,
+            )
+            continue
+        raw = str(resp.text or (resp.output or {}).get("text") or "").strip()
+        if not raw:
+            empty_attempts += 1
+            logger.info(
+                "Behavior segment attempt '%s' returned empty text for frames %s-%s.",
+                attempt_name,
+                start_frame,
+                end_frame,
+            )
+            continue
+        parsed = prediction_parser(raw, labels)
+        label = str(parsed.get("label") or "").strip()
+        model_description = str(parsed.get("description") or "").strip()
+        if label or bool(parsed.get("no_behavior")):
+            if attempt_name in {
+                "repair_with_image",
+                "local_vlm_retry_with_image",
+                "caption_profile_repair_with_image",
+            }:
+                parsed.setdefault("fallback_reason", "repair_prompt")
+            break
+
+    allow_caption_rescue = (
+        not route_to_caption_profile
+        and not bool(parsed.get("no_behavior"))
+        and not _is_local_llm_provider(primary_provider)
+    )
+    if not label and allow_caption_rescue:
+        if caption_rescue_adapter is None:
+            caption_rescue_adapter = stack.enter_context(
+                LLMChatAdapter(
+                    profile="caption",
+                    provider=None,
+                    model=None,
+                    persist=False,
+                )
+            )
+        rescue_attempt_name = "rescue_caption_profile"
+        used_attempt_name = rescue_attempt_name
+        try:
+            rescue_resp = caller.predict(
+                caption_rescue_adapter,
+                attempt_name=rescue_attempt_name,
+                image_path=image_path,
+                text=behavior_label_prompt_text(
+                    retry_prompt,
+                    provider="",
+                    model="",
+                ),
+                params={
+                    "temperature": 0.0,
+                    "use_annolid_bot_system": False,
+                    "max_tokens": 512,
+                },
+                start_frame=start_frame,
+                end_frame=end_frame,
+            )
+            rescue_raw = str(
+                rescue_resp.text or (rescue_resp.output or {}).get("text") or ""
+            ).strip()
+            if not rescue_raw:
+                empty_attempts += 1
+                logger.info(
+                    "Behavior segment attempt '%s' returned empty text for frames %s-%s.",
+                    rescue_attempt_name,
+                    start_frame,
+                    end_frame,
+                )
+            else:
+                parsed = prediction_parser(rescue_raw, labels)
+                label = str(parsed.get("label") or "").strip()
+                model_description = str(parsed.get("description") or "").strip()
+                if label:
+                    parsed.setdefault("fallback_reason", "caption_profile_rescue")
+        except (BehaviorLabelRateLimitError, _BehaviorLabelingCancelled):
+            raise
+        except Exception as exc:
+            logger.info(
+                "Behavior segment attempt '%s' failed for frames %s-%s: %s",
+                rescue_attempt_name,
+                start_frame,
+                end_frame,
+                exc,
+            )
+
+    return (
+        raw,
+        parsed,
+        label,
+        model_description,
+        used_attempt_name,
+        empty_attempts,
+        caption_rescue_adapter,
+    )
+
+
+def _resolve_adjacent_tail_empty_fallback(
+    *,
+    prior_prediction_records: List[Dict[str, Any]],
+    predictions: List[Dict[str, Any]],
+    start_frame: int,
+    end_frame: int,
+    labels: List[str],
+) -> tuple[Dict[str, Any], str]:
+    adjacent_predictions = [
+        pred
+        for pred in [*prior_prediction_records, *predictions]
+        if isinstance(pred, dict)
+    ]
+    prior_adjacent = None
+    for pred in reversed(adjacent_predictions):
+        try:
+            pred_end = int(pred.get("end_frame"))
+            pred_start = int(pred.get("start_frame"))
+        except Exception:
+            continue
+        if pred_end + 1 == start_frame:
+            prior_adjacent = pred
+            break
+        if end_frame + 1 == pred_start and prior_adjacent is None:
+            prior_adjacent = pred
+    segment_length = int(end_frame) - int(start_frame) + 1
+    adjacent_length = 0
+    if prior_adjacent is not None:
+        try:
+            adjacent_length = (
+                int(prior_adjacent.get("end_frame"))
+                - int(prior_adjacent.get("start_frame"))
+                + 1
+            )
+        except Exception:
+            adjacent_length = 0
+    adjacent_label = str(
+        (prior_adjacent or {}).get("label")
+        or (prior_adjacent or {}).get("classification")
+        or ""
+    ).strip()
+    canonical_adjacent_label = canonicalize_behavior_label(
+        adjacent_label,
+        labels,
+    )
+    is_short_adjacent_segment = (
+        prior_adjacent is not None
+        and segment_length > 0
+        and adjacent_length > 0
+        and segment_length < max(2, int(adjacent_length * 0.5))
+        and bool(canonical_adjacent_label)
+        and canonical_adjacent_label != NO_BEHAVIOR_LABEL
+    )
+    if not is_short_adjacent_segment:
+        raise BehaviorLabelEmptyResponseError(
+            "Provider returned empty text for all behavior-label "
+            f"attempts on frames {start_frame}-{end_frame}."
+        )
+    parsed = {
+        "label": canonical_adjacent_label,
+        "classification": canonical_adjacent_label,
+        "confidence": min(
+            0.5,
+            max(
+                0.0,
+                float((prior_adjacent or {}).get("confidence") or 0.0),
+            ),
+        ),
+        "description": "",
+        "fallback_reason": "empty_response_adjacent_tail",
+    }
+    logger.warning(
+        "Behavior segment frames %s-%s received empty provider text; appending adjacent-tail fallback label %r from frames %s-%s.",
+        start_frame,
+        end_frame,
+        adjacent_label,
+        (prior_adjacent or {}).get("start_frame"),
+        (prior_adjacent or {}).get("end_frame"),
+    )
+    return parsed, canonical_adjacent_label
+
+
+def _build_segment_visual_evidence(
+    *,
+    image_path: Path,
+    segment_text: str,
+    segment_subject_term: str,
+    grid: Any,
+    used_attempt_name: str,
+    empty_attempts: int,
+    description_source: str,
+    request_interval_seconds: float,
+    rate_limit_backoffs: int,
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    evidence: Dict[str, Any] = {
+        "type": "frame_grid",
+        "grid_image_path": str(image_path),
+        "grid_frame_description": segment_text,
+        "subject_term": segment_subject_term,
+        "frame_indices": list(grid.frame_indices),
+        "rows": int(grid.rows),
+        "columns": int(grid.columns),
+        "tile_width": int(grid.tile_width),
+        "tile_height": int(grid.tile_height),
+        "model_attempt": used_attempt_name,
+        "empty_attempts": int(empty_attempts),
+        "description_source": description_source,
+        "request_interval_seconds": float(request_interval_seconds),
+        "rate_limit_backoffs": int(rate_limit_backoffs),
+    }
+    if extra:
+        evidence.update(extra)
+    return evidence
+
+
+def _build_no_behavior_record(
+    *,
+    start_frame: int,
+    end_frame: int,
+    subject: Any,
+    parsed: Dict[str, Any],
+    image_path: Path,
+    segment_text: str,
+    segment_subject_term: str,
+    grid: Any,
+    used_attempt_name: str,
+    empty_attempts: int,
+    request_interval_seconds: float,
+    rate_limit_backoffs: int,
+    motion_summary: Dict[str, Any],
+    motion_score: float,
+) -> Dict[str, Any]:
+    description = str(parsed.get("description") or "").strip()
+    description_source = "model" if description else ""
+    return {
+        "start_frame": start_frame,
+        "end_frame": end_frame,
+        "subject": subject,
+        "label": NO_BEHAVIOR_LABEL,
+        "classification": NO_BEHAVIOR_LABEL,
+        "confidence": float(parsed.get("confidence") or 0.0),
+        "description": description,
+        "model_description": description,
+        "description_source": description_source,
+        "grid_image_path": str(image_path),
+        "grid_frame_description": segment_text,
+        "aggression_sub_events": {},
+        "visual_evidence": _build_segment_visual_evidence(
+            image_path=image_path,
+            segment_text=segment_text,
+            segment_subject_term=segment_subject_term,
+            grid=grid,
+            used_attempt_name=used_attempt_name,
+            empty_attempts=empty_attempts,
+            description_source=description_source,
+            request_interval_seconds=request_interval_seconds,
+            rate_limit_backoffs=rate_limit_backoffs,
+            extra={
+                "skip_reason": NO_BEHAVIOR_LABEL,
+                "model_label": str(
+                    parsed.get("model_label") or NO_BEHAVIOR_LABEL
+                ).strip(),
+                "motion_score": motion_score,
+                "mean_delta": float(motion_summary.get("mean_delta") or 0.0),
+            },
+        ),
+    }
+
+
+def _build_unclassified_record(
+    *,
+    start_frame: int,
+    end_frame: int,
+    subject: Any,
+    parsed: Dict[str, Any],
+    raw: str,
+    raw_preview: str,
+    image_path: Path,
+    segment_text: str,
+    segment_subject_term: str,
+    grid: Any,
+    used_attempt_name: str,
+    empty_attempts: int,
+    request_interval_seconds: float,
+    rate_limit_backoffs: int,
+    motion_summary: Dict[str, Any],
+    motion_score: float,
+) -> tuple[Dict[str, Any], str, str]:
+    unmatched_description = str(
+        parsed.get("description")
+        or parsed.get("unmatched_text")
+        or raw
+        or raw_preview
+        or ""
+    ).strip()
+    unmatched_label = str(
+        parsed.get("unmatched_label") or parsed.get("classification") or ""
+    ).strip()
+    description_source = "model" if unmatched_description else ""
+    record = {
+        "start_frame": start_frame,
+        "end_frame": end_frame,
+        "subject": subject,
+        "label": "unclassified",
+        "classification": "unclassified",
+        "confidence": float(parsed.get("confidence") or 0.0),
+        "description": unmatched_description,
+        "model_description": unmatched_description,
+        "description_source": description_source,
+        "grid_image_path": str(image_path),
+        "grid_frame_description": segment_text,
+        "aggression_sub_events": parse_aggression_sub_event_counts(
+            parsed.get("aggression_sub_events")
+            or parsed.get("sub_events")
+            or parsed.get("subevents")
+        ),
+        "visual_evidence": _build_segment_visual_evidence(
+            image_path=image_path,
+            segment_text=segment_text,
+            segment_subject_term=segment_subject_term,
+            grid=grid,
+            used_attempt_name=used_attempt_name,
+            empty_attempts=empty_attempts,
+            description_source=description_source,
+            request_interval_seconds=request_interval_seconds,
+            rate_limit_backoffs=rate_limit_backoffs,
+            extra={
+                "skip_reason": "unmatched_label",
+                "model_label": unmatched_label,
+                "raw_response_preview": raw_preview,
+                "motion_score": motion_score,
+                "mean_delta": float(motion_summary.get("mean_delta") or 0.0),
+            },
+        ),
+    }
+    return record, unmatched_description, unmatched_label
+
+
+def _build_labeled_prediction_record(
+    *,
+    start_frame: int,
+    end_frame: int,
+    subject: Any,
+    label: str,
+    labels: List[str],
+    parsed: Dict[str, Any],
+    model_description: str,
+    image_path: Path,
+    segment_text: str,
+    segment_subject_term: str,
+    grid: Any,
+    used_attempt_name: str,
+    empty_attempts: int,
+    request_interval_seconds: float,
+    rate_limit_backoffs: int,
+    route_to_caption_profile: bool,
+    requested_provider: str,
+    requested_model: str,
+    motion_summary: Dict[str, Any],
+    motion_score: float,
+) -> Dict[str, Any]:
+    classification_raw = str(
+        parsed.get("classification") or parsed.get("label") or label
+    ).strip()
+    canonical_classification = canonicalize_behavior_label(
+        classification_raw,
+        labels,
+    )
+    parsed["classification"] = canonical_classification or label
+    description = str(parsed.get("description") or "").strip()
+    fallback_reason = str(parsed.get("fallback_reason") or "").strip()
+    if not description:
+        description = behavior_grid_description_fallback(
+            segment_text=segment_text,
+            label=label,
+            motion_score=motion_score,
+            mean_delta=float(motion_summary.get("mean_delta") or 0.0),
+        )
+        fallback_reason = fallback_reason or "description_fallback"
+    if not model_description:
+        model_description = str(parsed.get("description") or "").strip()
+    description_source = "model" if model_description else "fallback"
+    parsed["description"] = description
+    parsed["model_description"] = model_description
+    parsed["description_source"] = description_source
+
+    extra: Dict[str, Any] = {}
+    if route_to_caption_profile:
+        extra["model_routed_profile"] = "caption"
+        if requested_provider:
+            extra["requested_provider"] = requested_provider
+        if requested_model:
+            extra["requested_model"] = requested_model
+    if fallback_reason:
+        extra["fallback_reason"] = fallback_reason
+    if parsed.get("motion_score") is not None:
+        extra["motion_score"] = float(parsed.get("motion_score") or 0.0)
+    elif motion_summary:
+        extra["motion_score"] = motion_score
+    if motion_summary.get("mean_delta") is not None:
+        extra["mean_delta"] = float(motion_summary.get("mean_delta") or 0.0)
+
+    visual_evidence = _build_segment_visual_evidence(
+        image_path=image_path,
+        segment_text=segment_text,
+        segment_subject_term=segment_subject_term,
+        grid=grid,
+        used_attempt_name=used_attempt_name,
+        empty_attempts=empty_attempts,
+        description_source=description_source,
+        request_interval_seconds=request_interval_seconds,
+        rate_limit_backoffs=rate_limit_backoffs,
+        extra=extra,
+    )
+    return {
+        "start_frame": start_frame,
+        "end_frame": end_frame,
+        "subject": subject,
+        "label": label,
+        "classification": str(parsed.get("classification") or label).strip(),
+        "confidence": float(parsed.get("confidence") or 0.0),
+        "description": str(parsed.get("description") or "").strip(),
+        "model_description": str(parsed.get("model_description") or "").strip(),
+        "description_source": str(parsed.get("description_source") or "model").strip(),
+        "grid_image_path": str(image_path),
+        "grid_frame_description": segment_text,
+        "aggression_sub_events": parse_aggression_sub_event_counts(
+            parsed.get("aggression_sub_events")
+            or parsed.get("sub_events")
+            or parsed.get("subevents")
+        ),
+        "visual_evidence": visual_evidence,
+    }
+
+
+def _build_segment_grid_image_and_prompt(
+    *,
+    video_path: str,
+    shared_video: Optional[CV2Video],
+    idx: int,
+    start_frame: int,
+    end_frame: int,
+    sample_frames_per_segment: int,
+    fps: float,
+    labels: List[str],
+    segment_subject_term: str,
+    video_description: str,
+    instance_count: Optional[int],
+    experiment_context: str,
+    behavior_definitions: str,
+    focus_points: str,
+    primary_provider: str,
+    primary_model: str,
+    route_to_caption_profile: bool,
+    effective_reasoning_effort: str,
+) -> tuple[Any, Path, str, str, List[Dict[str, Any]]]:
+    grid_kwargs: Dict[str, Any] = {
+        "start_frame": start_frame,
+        "end_frame": end_frame,
+        "sample_count": max(1, int(sample_frames_per_segment)),
+        "tile_width": 224,
+        "annotate": True,
+        "annotation_position": "header",
+    }
+    if shared_video is not None:
+        grid_kwargs["video"] = shared_video
+    try:
+        grid = build_segment_frame_grid(video_path, **grid_kwargs)
+    except TypeError:
+        grid_kwargs.pop("video", None)
+        grid = build_segment_frame_grid(video_path, **grid_kwargs)
+    image_path = save_rgb_image(
+        grid.image,
+        behavior_grid_output_path(
+            video_path=video_path,
+            segment_index=idx,
+            start_frame=start_frame,
+            end_frame=end_frame,
+        ),
+    )
+    segment_text = behavior_grid_segment_label(
+        start_frame=start_frame,
+        end_frame=end_frame,
+        frame_indices=list(grid.frame_indices),
+        fps=float(fps),
+    )
+    prompt = behavior_prompting.build_behavior_classification_prompt(
+        behavior_labels=labels,
+        segment_label=segment_text,
+        subject_term=segment_subject_term,
+        video_description=video_description,
+        instance_count=instance_count,
+        experiment_context=experiment_context,
+        behavior_definitions=behavior_definitions,
+        focus_points=focus_points,
+    )
+    retry_prompt = behavior_label_retry_prompt(prompt, labels)
+    system_prompt = behavior_grid_system_prompt(
+        labels,
+        allow_reasoning=effective_reasoning_effort in {"medium", "high", "xhigh"},
+    )
+    attempts = behavior_label_attempt_plan(
+        prompt=prompt,
+        retry_prompt=retry_prompt,
+        system_prompt=system_prompt,
+        provider=primary_provider,
+        model=primary_model,
+        routed_to_caption_profile=route_to_caption_profile,
+        reasoning_effort=effective_reasoning_effort,
+    )
+    return grid, image_path, segment_text, retry_prompt, attempts
+
+
 def run_behavior_segment_vlm_worker(
     *,
     video_path: str,
@@ -547,22 +1270,10 @@ def run_behavior_segment_vlm_worker(
     stop_event=None,
     pred_worker=None,
 ) -> Dict[str, Any]:
-    from annolid.core.models.adapters.llm_chat import LLMChatAdapter
-    from annolid.core.models.base import ModelRequest
-
     labels = normalize_behavior_label_list(labels)
     predictions: List[Dict[str, Any]] = []
     skipped_predictions: List[Dict[str, Any]] = []
-    prior_prediction_records: List[Dict[str, Any]] = []
-    for pred in list(prior_predictions or []):
-        if not isinstance(pred, dict):
-            continue
-        try:
-            prior_prediction_records.append(
-                normalize_behavior_segment_prediction_for_log(pred)
-            )
-        except Exception:
-            continue
+    prior_prediction_records = _normalize_prior_prediction_records(prior_predictions)
     skipped_segments = 0
     cancelled = False
     rate_limited = False
@@ -589,8 +1300,11 @@ def run_behavior_segment_vlm_worker(
     )
     primary_provider = "" if route_to_caption_profile else requested_provider
     primary_model = "" if route_to_caption_profile else requested_model
-    last_request_at = 0.0
-    rate_limit_backoffs = 0
+    caller = _BehaviorRateLimitedCaller(
+        request_interval_seconds=request_interval_seconds,
+        stop_event=stop_event,
+        sleep_func=sleep_func,
+    )
     if route_to_caption_profile:
         logger.info(
             "Behavior segment routing to caption profile for image labeling "
@@ -600,6 +1314,16 @@ def run_behavior_segment_vlm_worker(
             requested_model,
         )
 
+    context_text = " ".join(
+        str(value or "")
+        for value in (
+            video_description,
+            experiment_context,
+            behavior_definitions,
+            focus_points,
+        )
+    )
+
     with contextlib.ExitStack() as stack:
         shared_video: Optional[CV2Video] = None
         if video_path and Path(video_path).exists():
@@ -608,37 +1332,15 @@ def run_behavior_segment_vlm_worker(
                 stack.callback(shared_video.release)
             except Exception:
                 shared_video = None
-        if route_to_caption_profile:
-            adapter = stack.enter_context(
-                LLMChatAdapter(
-                    profile="caption",
-                    provider=None,
-                    model=None,
-                    persist=False,
-                )
-            )
-        else:
-            adapter = stack.enter_context(
-                LLMChatAdapter(
-                    profile=requested_profile or None,
-                    provider=requested_provider or None,
-                    model=requested_model or None,
-                    reasoning_effort=str(llm_reasoning_effort or "").strip() or None,
-                    persist=False,
-                )
-            )
-        from annolid.utils.llm_settings import normalize_reasoning_effort
-
-        effective_reasoning_effort = normalize_reasoning_effort(llm_reasoning_effort)
-        if not effective_reasoning_effort and not route_to_caption_profile:
-            try:
-                adapter.load()
-                effective_reasoning_effort = normalize_reasoning_effort(
-                    getattr(getattr(adapter, "_config", None), "reasoning_effort", "")
-                )
-            except Exception:
-                effective_reasoning_effort = ""
-        caption_rescue_adapter: Optional[LLMChatAdapter] = None
+        adapter, effective_reasoning_effort = _open_behavior_labeling_adapter(
+            stack,
+            route_to_caption_profile=route_to_caption_profile,
+            requested_profile=requested_profile,
+            requested_provider=requested_provider,
+            requested_model=requested_model,
+            llm_reasoning_effort=llm_reasoning_effort,
+        )
+        caption_rescue_adapter: Optional[Any] = None
         total = max(1, len(intervals))
         for idx, item in enumerate(intervals, start=1):
             if stop_event is not None and bool(stop_event.is_set()):
@@ -650,274 +1352,71 @@ def run_behavior_segment_vlm_worker(
                 video_path,
                 item.get("subject"),
                 explicit_subject_term=subject_term,
-                context_text=" ".join(
-                    str(value or "")
-                    for value in (
-                        video_description,
-                        experiment_context,
-                        behavior_definitions,
-                        focus_points,
-                    )
-                ),
+                context_text=context_text,
             )
             progress_value = int((idx * 100) / total)
             active_progress_value = int(((idx - 1) * 100) / total)
             try:
-                if pred_worker is not None:
-                    pred_worker.report_preview(
-                        {
-                            "index": int(idx),
-                            "total": int(total),
-                            "status": "building_grid",
-                            "progress": int(active_progress_value),
-                            "start_frame": int(start_frame),
-                            "end_frame": int(end_frame),
-                        }
-                    )
-                grid_kwargs: Dict[str, Any] = {
-                    "start_frame": start_frame,
-                    "end_frame": end_frame,
-                    "sample_count": max(1, int(sample_frames_per_segment)),
-                    "tile_width": 224,
-                    "annotate": True,
-                    "annotation_position": "header",
-                }
-                if shared_video is not None:
-                    grid_kwargs["video"] = shared_video
-                try:
-                    grid = build_segment_frame_grid(video_path, **grid_kwargs)
-                except TypeError:
-                    grid_kwargs.pop("video", None)
-                    grid = build_segment_frame_grid(video_path, **grid_kwargs)
-                image_path = save_rgb_image(
-                    grid.image,
-                    behavior_grid_output_path(
+                _report_segment_worker_preview(
+                    pred_worker,
+                    {
+                        "index": int(idx),
+                        "total": int(total),
+                        "status": "building_grid",
+                        "progress": int(active_progress_value),
+                        "start_frame": int(start_frame),
+                        "end_frame": int(end_frame),
+                    },
+                )
+                grid, image_path, segment_text, retry_prompt, attempts = (
+                    _build_segment_grid_image_and_prompt(
                         video_path=video_path,
-                        segment_index=idx,
+                        shared_video=shared_video,
+                        idx=idx,
                         start_frame=start_frame,
                         end_frame=end_frame,
-                    ),
+                        sample_frames_per_segment=sample_frames_per_segment,
+                        fps=fps,
+                        labels=labels,
+                        segment_subject_term=segment_subject_term,
+                        video_description=video_description,
+                        instance_count=instance_count,
+                        experiment_context=experiment_context,
+                        behavior_definitions=behavior_definitions,
+                        focus_points=focus_points,
+                        primary_provider=primary_provider,
+                        primary_model=primary_model,
+                        route_to_caption_profile=route_to_caption_profile,
+                        effective_reasoning_effort=effective_reasoning_effort,
+                    )
                 )
-                segment_text = behavior_grid_segment_label(
+                (
+                    raw,
+                    parsed,
+                    label,
+                    model_description,
+                    used_attempt_name,
+                    empty_attempts,
+                    caption_rescue_adapter,
+                ) = _execute_behavior_segment_attempts(
+                    adapter=adapter,
+                    stack=stack,
+                    caption_rescue_adapter=caption_rescue_adapter,
+                    caller=caller,
+                    attempts=attempts,
+                    retry_prompt=retry_prompt,
+                    image_path=image_path,
                     start_frame=start_frame,
                     end_frame=end_frame,
-                    frame_indices=list(grid.frame_indices),
-                    fps=float(fps),
+                    idx=idx,
+                    total=total,
+                    active_progress_value=active_progress_value,
+                    labels=labels,
+                    prediction_parser=prediction_parser,
+                    route_to_caption_profile=route_to_caption_profile,
+                    primary_provider=primary_provider,
+                    pred_worker=pred_worker,
                 )
-                prompt = behavior_prompting.build_behavior_classification_prompt(
-                    behavior_labels=labels,
-                    segment_label=segment_text,
-                    subject_term=segment_subject_term,
-                    video_description=video_description,
-                    instance_count=instance_count,
-                    experiment_context=experiment_context,
-                    behavior_definitions=behavior_definitions,
-                    focus_points=focus_points,
-                )
-                retry_prompt = behavior_label_retry_prompt(prompt, labels)
-                system_prompt = behavior_grid_system_prompt(
-                    labels,
-                    allow_reasoning=effective_reasoning_effort
-                    in {"medium", "high", "xhigh"},
-                )
-                attempts = behavior_label_attempt_plan(
-                    prompt=prompt,
-                    retry_prompt=retry_prompt,
-                    system_prompt=system_prompt,
-                    provider=primary_provider,
-                    model=primary_model,
-                    routed_to_caption_profile=route_to_caption_profile,
-                    reasoning_effort=effective_reasoning_effort,
-                )
-
-                def _predict_with_rate_limit(
-                    local_adapter: LLMChatAdapter,
-                    *,
-                    attempt_name: str,
-                    text: str,
-                    params: Dict[str, Any],
-                    _image_path=image_path,
-                    _start_frame=start_frame,
-                    _end_frame=end_frame,
-                ):
-                    nonlocal last_request_at, rate_limit_backoffs
-                    if stop_event is not None and bool(stop_event.is_set()):
-                        raise _BehaviorLabelingCancelled("Behavior labeling cancelled.")
-                    elapsed = time.monotonic() - last_request_at
-                    wait_seconds = max(0.0, float(request_interval_seconds) - elapsed)
-                    if wait_seconds > 0 and sleep_func(stop_event, wait_seconds):
-                        raise _BehaviorLabelingCancelled("Behavior labeling cancelled.")
-                    try:
-                        response = local_adapter.predict(
-                            ModelRequest(
-                                task="caption",
-                                image_path=str(_image_path),
-                                text=str(text or "").strip(),
-                                params=dict(params or {}),
-                            )
-                        )
-                        last_request_at = time.monotonic()
-                        return response
-                    except (BehaviorLabelRateLimitError, _BehaviorLabelingCancelled):
-                        raise
-                    except Exception as exc:
-                        last_request_at = time.monotonic()
-                        backoff = behavior_label_rate_limit_backoff_seconds(exc)
-                        if backoff is None:
-                            raise
-                        rate_limit_backoffs += 1
-                        logger.warning(
-                            "Behavior segment attempt '%s' hit rate limit for frames %s-%s; backing off %.1fs and pausing the run.",
-                            attempt_name,
-                            _start_frame,
-                            _end_frame,
-                            backoff,
-                        )
-                        if sleep_func(stop_event, backoff):
-                            raise _BehaviorLabelingCancelled(
-                                "Behavior labeling cancelled."
-                            ) from exc
-                        raise BehaviorLabelRateLimitError(
-                            "Provider rate limit reached while labeling "
-                            f"frames {_start_frame}-{_end_frame}. "
-                            "Behavior labeling was paused to avoid repeated "
-                            "429 requests; retry later or use a provider/model "
-                            "with higher capacity."
-                        ) from exc
-
-                raw = ""
-                parsed: Dict[str, Any] = {}
-                label = ""
-                used_attempt_name = ""
-                empty_attempts = 0
-                model_description = ""
-                for attempt in attempts:
-                    attempt_name = str(attempt.get("name") or "").strip()
-                    used_attempt_name = attempt_name or used_attempt_name
-                    try:
-                        if pred_worker is not None:
-                            pred_worker.report_preview(
-                                {
-                                    "index": int(idx),
-                                    "total": int(total),
-                                    "status": "model_request",
-                                    "attempt": attempt_name,
-                                    "progress": int(active_progress_value),
-                                    "start_frame": int(start_frame),
-                                    "end_frame": int(end_frame),
-                                }
-                            )
-                        logger.info(
-                            "Behavior segment attempt '%s' started for frames %s-%s.",
-                            attempt_name,
-                            start_frame,
-                            end_frame,
-                        )
-                        resp = _predict_with_rate_limit(
-                            adapter,
-                            attempt_name=attempt_name,
-                            text=str(attempt.get("text") or "").strip(),
-                            params=dict(attempt.get("params") or {}),
-                        )
-                    except (BehaviorLabelRateLimitError, _BehaviorLabelingCancelled):
-                        raise
-                    except Exception as exc:
-                        logger.info(
-                            "Behavior segment attempt '%s' failed for frames %s-%s: %s",
-                            attempt_name,
-                            start_frame,
-                            end_frame,
-                            exc,
-                        )
-                        continue
-                    raw = str(
-                        resp.text or (resp.output or {}).get("text") or ""
-                    ).strip()
-                    if not raw:
-                        empty_attempts += 1
-                        logger.info(
-                            "Behavior segment attempt '%s' returned empty text for frames %s-%s.",
-                            attempt_name,
-                            start_frame,
-                            end_frame,
-                        )
-                        continue
-                    parsed = prediction_parser(raw, labels)
-                    label = str(parsed.get("label") or "").strip()
-                    model_description = str(parsed.get("description") or "").strip()
-                    if label or bool(parsed.get("no_behavior")):
-                        if attempt_name in {
-                            "repair_with_image",
-                            "local_vlm_retry_with_image",
-                            "caption_profile_repair_with_image",
-                        }:
-                            parsed.setdefault("fallback_reason", "repair_prompt")
-                        break
-                allow_caption_rescue = (
-                    not route_to_caption_profile
-                    and not bool(parsed.get("no_behavior"))
-                    and not _is_local_llm_provider(primary_provider)
-                )
-                if not label and allow_caption_rescue:
-                    if caption_rescue_adapter is None:
-                        caption_rescue_adapter = stack.enter_context(
-                            LLMChatAdapter(
-                                profile="caption",
-                                provider=None,
-                                model=None,
-                                persist=False,
-                            )
-                        )
-                    rescue_attempt_name = "rescue_caption_profile"
-                    used_attempt_name = rescue_attempt_name
-                    try:
-                        rescue_resp = _predict_with_rate_limit(
-                            caption_rescue_adapter,
-                            attempt_name=rescue_attempt_name,
-                            text=behavior_label_prompt_text(
-                                retry_prompt,
-                                provider="",
-                                model="",
-                            ),
-                            params={
-                                "temperature": 0.0,
-                                "use_annolid_bot_system": False,
-                                "max_tokens": 512,
-                            },
-                        )
-                        rescue_raw = str(
-                            rescue_resp.text
-                            or (rescue_resp.output or {}).get("text")
-                            or ""
-                        ).strip()
-                        if not rescue_raw:
-                            empty_attempts += 1
-                            logger.info(
-                                "Behavior segment attempt '%s' returned empty text for frames %s-%s.",
-                                rescue_attempt_name,
-                                start_frame,
-                                end_frame,
-                            )
-                        else:
-                            parsed = prediction_parser(rescue_raw, labels)
-                            label = str(parsed.get("label") or "").strip()
-                            model_description = str(
-                                parsed.get("description") or ""
-                            ).strip()
-                            if label:
-                                parsed.setdefault(
-                                    "fallback_reason", "caption_profile_rescue"
-                                )
-                    except (BehaviorLabelRateLimitError, _BehaviorLabelingCancelled):
-                        raise
-                    except Exception as exc:
-                        logger.info(
-                            "Behavior segment attempt '%s' failed for frames %s-%s: %s",
-                            rescue_attempt_name,
-                            start_frame,
-                            end_frame,
-                            exc,
-                        )
                 motion_summary = summarize_frame_grid_motion(
                     grid.image,
                     rows=int(grid.rows),
@@ -930,217 +1429,83 @@ def run_behavior_segment_vlm_worker(
                 if bool(parsed.get("no_behavior")):
                     skipped_segments += 1
                     empty_response_streak = 0
-                    no_behavior_description = str(
-                        parsed.get("description") or ""
-                    ).strip()
-                    no_behavior_record = {
-                        "start_frame": start_frame,
-                        "end_frame": end_frame,
-                        "subject": item.get("subject"),
-                        "label": NO_BEHAVIOR_LABEL,
-                        "classification": NO_BEHAVIOR_LABEL,
-                        "confidence": float(parsed.get("confidence") or 0.0),
-                        "description": no_behavior_description,
-                        "model_description": no_behavior_description,
-                        "description_source": "model"
-                        if no_behavior_description
-                        else "",
-                        "grid_image_path": str(image_path),
-                        "grid_frame_description": segment_text,
-                        "aggression_sub_events": {},
-                        "visual_evidence": {
-                            "type": "frame_grid",
-                            "grid_image_path": str(image_path),
-                            "grid_frame_description": segment_text,
-                            "subject_term": segment_subject_term,
-                            "frame_indices": list(grid.frame_indices),
-                            "rows": int(grid.rows),
-                            "columns": int(grid.columns),
-                            "tile_width": int(grid.tile_width),
-                            "tile_height": int(grid.tile_height),
-                            "model_attempt": used_attempt_name,
-                            "empty_attempts": int(empty_attempts),
-                            "description_source": "model"
-                            if no_behavior_description
-                            else "",
-                            "request_interval_seconds": float(request_interval_seconds),
-                            "rate_limit_backoffs": int(rate_limit_backoffs),
-                            "skip_reason": NO_BEHAVIOR_LABEL,
-                            "model_label": str(
-                                parsed.get("model_label") or NO_BEHAVIOR_LABEL
-                            ).strip(),
-                            "motion_score": motion_score,
-                            "mean_delta": float(
-                                motion_summary.get("mean_delta") or 0.0
-                            ),
-                        },
-                    }
+                    no_behavior_record = _build_no_behavior_record(
+                        start_frame=start_frame,
+                        end_frame=end_frame,
+                        subject=item.get("subject"),
+                        parsed=parsed,
+                        image_path=image_path,
+                        segment_text=segment_text,
+                        segment_subject_term=segment_subject_term,
+                        grid=grid,
+                        used_attempt_name=used_attempt_name,
+                        empty_attempts=empty_attempts,
+                        request_interval_seconds=request_interval_seconds,
+                        rate_limit_backoffs=caller.rate_limit_backoffs,
+                        motion_summary=motion_summary,
+                        motion_score=motion_score,
+                    )
                     skipped_predictions.append(no_behavior_record)
                     logger.info(
                         "Behavior segment grid labeling skipped frames %s-%s: model returned no_behavior.",
                         start_frame,
                         end_frame,
                     )
-                    if pred_worker is not None:
-                        pred_worker.report_preview(
-                            {
-                                "index": int(idx),
-                                "total": int(total),
-                                "start_frame": int(start_frame),
-                                "end_frame": int(end_frame),
-                                "status": "no_behavior",
-                                "progress": int(progress_value),
-                                "description": str(
-                                    parsed.get("description") or ""
-                                ).strip(),
-                                "skipped_prediction": dict(no_behavior_record),
-                            }
-                        )
-                        pred_worker.report_progress(progress_value)
+                    _report_segment_worker_preview(
+                        pred_worker,
+                        {
+                            "index": int(idx),
+                            "total": int(total),
+                            "start_frame": int(start_frame),
+                            "end_frame": int(end_frame),
+                            "status": "no_behavior",
+                            "progress": int(progress_value),
+                            "description": str(parsed.get("description") or "").strip(),
+                            "skipped_prediction": dict(no_behavior_record),
+                        },
+                        progress_value,
+                    )
                     continue
+
                 if not label:
                     raw_preview = raw[:240].replace("\n", " ")
                     if not raw_preview and empty_attempts:
-                        adjacent_predictions = [
-                            pred
-                            for pred in [*prior_prediction_records, *predictions]
-                            if isinstance(pred, dict)
-                        ]
-                        prior_adjacent = None
-                        for pred in reversed(adjacent_predictions):
-                            try:
-                                pred_end = int(pred.get("end_frame"))
-                                pred_start = int(pred.get("start_frame"))
-                            except Exception:
-                                continue
-                            if pred_end + 1 == start_frame:
-                                prior_adjacent = pred
-                                break
-                            if end_frame + 1 == pred_start and prior_adjacent is None:
-                                prior_adjacent = pred
-                        segment_length = int(end_frame) - int(start_frame) + 1
-                        adjacent_length = 0
-                        if prior_adjacent is not None:
-                            try:
-                                adjacent_length = (
-                                    int(prior_adjacent.get("end_frame"))
-                                    - int(prior_adjacent.get("start_frame"))
-                                    + 1
-                                )
-                            except Exception:
-                                adjacent_length = 0
-                        adjacent_label = str(
-                            (prior_adjacent or {}).get("label")
-                            or (prior_adjacent or {}).get("classification")
-                            or ""
-                        ).strip()
-                        canonical_adjacent_label = canonicalize_behavior_label(
-                            adjacent_label,
-                            labels,
+                        parsed, label = _resolve_adjacent_tail_empty_fallback(
+                            prior_prediction_records=prior_prediction_records,
+                            predictions=predictions,
+                            start_frame=start_frame,
+                            end_frame=end_frame,
+                            labels=labels,
                         )
-                        is_short_adjacent_segment = (
-                            prior_adjacent is not None
-                            and segment_length > 0
-                            and adjacent_length > 0
-                            and segment_length < max(2, int(adjacent_length * 0.5))
-                            and bool(canonical_adjacent_label)
-                            and canonical_adjacent_label != NO_BEHAVIOR_LABEL
-                        )
-                        if not is_short_adjacent_segment:
-                            raise BehaviorLabelEmptyResponseError(
-                                "Provider returned empty text for all behavior-label "
-                                f"attempts on frames {start_frame}-{end_frame}."
-                            )
-                        label = canonical_adjacent_label
-                        parsed = {
-                            "label": canonical_adjacent_label,
-                            "classification": canonical_adjacent_label,
-                            "confidence": min(
-                                0.5,
-                                max(
-                                    0.0,
-                                    float(
-                                        (prior_adjacent or {}).get("confidence") or 0.0
-                                    ),
-                                ),
-                            ),
-                            "description": "",
-                            "fallback_reason": "empty_response_adjacent_tail",
-                        }
                         model_description = ""
                         used_attempt_name = (
                             used_attempt_name or "empty_response_adjacent_tail"
                         )
-                        logger.warning(
-                            "Behavior segment frames %s-%s received empty provider text; appending adjacent-tail fallback label %r from frames %s-%s.",
-                            start_frame,
-                            end_frame,
-                            adjacent_label,
-                            (prior_adjacent or {}).get("start_frame"),
-                            (prior_adjacent or {}).get("end_frame"),
-                        )
                     if not label:
-                        unmatched_description = str(
-                            parsed.get("description")
-                            or parsed.get("unmatched_text")
-                            or raw
-                            or raw_preview
-                            or ""
-                        ).strip()
-                        unmatched_label = str(
-                            parsed.get("unmatched_label")
-                            or parsed.get("classification")
-                            or ""
-                        ).strip()
                         skipped_segments += 1
                         empty_response_streak = 0
-                        unclassified_record = {
-                            "start_frame": start_frame,
-                            "end_frame": end_frame,
-                            "subject": item.get("subject"),
-                            "label": "unclassified",
-                            "classification": "unclassified",
-                            "confidence": float(parsed.get("confidence") or 0.0),
-                            "description": unmatched_description,
-                            "model_description": unmatched_description,
-                            "description_source": "model"
-                            if unmatched_description
-                            else "",
-                            "grid_image_path": str(image_path),
-                            "grid_frame_description": segment_text,
-                            "aggression_sub_events": parse_aggression_sub_event_counts(
-                                parsed.get("aggression_sub_events")
-                                or parsed.get("sub_events")
-                                or parsed.get("subevents")
-                            ),
-                            "visual_evidence": {
-                                "type": "frame_grid",
-                                "grid_image_path": str(image_path),
-                                "grid_frame_description": segment_text,
-                                "subject_term": segment_subject_term,
-                                "frame_indices": list(grid.frame_indices),
-                                "rows": int(grid.rows),
-                                "columns": int(grid.columns),
-                                "tile_width": int(grid.tile_width),
-                                "tile_height": int(grid.tile_height),
-                                "model_attempt": used_attempt_name,
-                                "empty_attempts": int(empty_attempts),
-                                "description_source": "model"
-                                if unmatched_description
-                                else "",
-                                "request_interval_seconds": float(
-                                    request_interval_seconds
-                                ),
-                                "rate_limit_backoffs": int(rate_limit_backoffs),
-                                "skip_reason": "unmatched_label",
-                                "model_label": unmatched_label,
-                                "raw_response_preview": raw_preview,
-                                "motion_score": motion_score,
-                                "mean_delta": float(
-                                    motion_summary.get("mean_delta") or 0.0
-                                ),
-                            },
-                        }
+                        (
+                            unclassified_record,
+                            unmatched_description,
+                            unmatched_label,
+                        ) = _build_unclassified_record(
+                            start_frame=start_frame,
+                            end_frame=end_frame,
+                            subject=item.get("subject"),
+                            parsed=parsed,
+                            raw=raw,
+                            raw_preview=raw_preview,
+                            image_path=image_path,
+                            segment_text=segment_text,
+                            segment_subject_term=segment_subject_term,
+                            grid=grid,
+                            used_attempt_name=used_attempt_name,
+                            empty_attempts=empty_attempts,
+                            request_interval_seconds=request_interval_seconds,
+                            rate_limit_backoffs=caller.rate_limit_backoffs,
+                            motion_summary=motion_summary,
+                            motion_score=motion_score,
+                        )
                         skipped_predictions.append(unclassified_record)
                         logger.warning(
                             "Behavior segment grid labeling skipped frames %s-%s: model returned unsupported label %r.",
@@ -1148,117 +1513,56 @@ def run_behavior_segment_vlm_worker(
                             end_frame,
                             unmatched_label or "<missing>",
                         )
-                        if pred_worker is not None:
-                            pred_worker.report_preview(
-                                {
-                                    "index": int(idx),
-                                    "total": int(total),
-                                    "start_frame": int(start_frame),
-                                    "end_frame": int(end_frame),
-                                    "status": "unclassified",
-                                    "progress": int(progress_value),
-                                    "description": unmatched_description,
-                                    "skipped_prediction": dict(unclassified_record),
-                                }
-                            )
-                            pred_worker.report_progress(progress_value)
+                        _report_segment_worker_preview(
+                            pred_worker,
+                            {
+                                "index": int(idx),
+                                "total": int(total),
+                                "start_frame": int(start_frame),
+                                "end_frame": int(end_frame),
+                                "status": "unclassified",
+                                "progress": int(progress_value),
+                                "description": unmatched_description,
+                                "skipped_prediction": dict(unclassified_record),
+                            },
+                            progress_value,
+                        )
                         continue
-                classification_raw = str(
-                    parsed.get("classification") or parsed.get("label") or label
-                ).strip()
-                canonical_classification = canonicalize_behavior_label(
-                    classification_raw,
-                    labels,
+
+                record = _build_labeled_prediction_record(
+                    start_frame=start_frame,
+                    end_frame=end_frame,
+                    subject=item.get("subject"),
+                    label=label,
+                    labels=labels,
+                    parsed=parsed,
+                    model_description=model_description,
+                    image_path=image_path,
+                    segment_text=segment_text,
+                    segment_subject_term=segment_subject_term,
+                    grid=grid,
+                    used_attempt_name=used_attempt_name,
+                    empty_attempts=empty_attempts,
+                    request_interval_seconds=request_interval_seconds,
+                    rate_limit_backoffs=caller.rate_limit_backoffs,
+                    route_to_caption_profile=route_to_caption_profile,
+                    requested_provider=requested_provider,
+                    requested_model=requested_model,
+                    motion_summary=motion_summary,
+                    motion_score=motion_score,
                 )
-                parsed["classification"] = canonical_classification or label
-                description = str(parsed.get("description") or "").strip()
-                fallback_reason = str(parsed.get("fallback_reason") or "").strip()
-                if not description:
-                    description = behavior_grid_description_fallback(
-                        segment_text=segment_text,
-                        label=label,
-                        motion_score=motion_score,
-                        mean_delta=float(motion_summary.get("mean_delta") or 0.0),
-                    )
-                    fallback_reason = fallback_reason or "description_fallback"
-                if not model_description:
-                    model_description = str(parsed.get("description") or "").strip()
-                description_source = "model" if model_description else "fallback"
-                parsed["description"] = description
-                parsed["model_description"] = model_description
-                parsed["description_source"] = description_source
-                visual_evidence = {
-                    "type": "frame_grid",
-                    "grid_image_path": str(image_path),
-                    "grid_frame_description": segment_text,
-                    "subject_term": segment_subject_term,
-                    "frame_indices": list(grid.frame_indices),
-                    "rows": int(grid.rows),
-                    "columns": int(grid.columns),
-                    "tile_width": int(grid.tile_width),
-                    "tile_height": int(grid.tile_height),
-                    "model_attempt": used_attempt_name,
-                    "empty_attempts": int(empty_attempts),
-                    "description_source": description_source,
-                    "request_interval_seconds": float(request_interval_seconds),
-                    "rate_limit_backoffs": int(rate_limit_backoffs),
-                }
-                if route_to_caption_profile:
-                    visual_evidence["model_routed_profile"] = "caption"
-                    if requested_provider:
-                        visual_evidence["requested_provider"] = requested_provider
-                    if requested_model:
-                        visual_evidence["requested_model"] = requested_model
-                if fallback_reason:
-                    visual_evidence["fallback_reason"] = fallback_reason
-                if parsed.get("motion_score") is not None:
-                    visual_evidence["motion_score"] = float(
-                        parsed.get("motion_score") or 0.0
-                    )
-                elif motion_summary:
-                    visual_evidence["motion_score"] = motion_score
-                if motion_summary.get("mean_delta") is not None:
-                    visual_evidence["mean_delta"] = float(
-                        motion_summary.get("mean_delta") or 0.0
-                    )
-                predictions.append(
+                predictions.append(record)
+                _report_segment_worker_preview(
+                    pred_worker,
                     {
-                        "start_frame": start_frame,
-                        "end_frame": end_frame,
-                        "subject": item.get("subject"),
-                        "label": label,
-                        "classification": str(
-                            parsed.get("classification") or label
-                        ).strip(),
-                        "confidence": float(parsed.get("confidence") or 0.0),
-                        "description": str(parsed.get("description") or "").strip(),
-                        "model_description": str(
-                            parsed.get("model_description") or ""
-                        ).strip(),
-                        "description_source": str(
-                            parsed.get("description_source") or "model"
-                        ).strip(),
-                        "grid_image_path": str(image_path),
-                        "grid_frame_description": segment_text,
-                        "aggression_sub_events": parse_aggression_sub_event_counts(
-                            parsed.get("aggression_sub_events")
-                            or parsed.get("sub_events")
-                            or parsed.get("subevents")
-                        ),
-                        "visual_evidence": visual_evidence,
-                    }
+                        "index": int(idx),
+                        "total": int(total),
+                        "status": "labeled",
+                        "progress": int(progress_value),
+                        "prediction": dict(record),
+                    },
+                    progress_value,
                 )
-                if pred_worker is not None:
-                    pred_worker.report_preview(
-                        {
-                            "index": int(idx),
-                            "total": int(total),
-                            "status": "labeled",
-                            "progress": int(progress_value),
-                            "prediction": dict(predictions[-1]),
-                        }
-                    )
-                    pred_worker.report_progress(progress_value)
                 empty_response_streak = 0
             except _BehaviorLabelingCancelled:
                 cancelled = True
@@ -1278,19 +1582,19 @@ def run_behavior_segment_vlm_worker(
                     end_frame,
                     exc,
                 )
-                if pred_worker is not None:
-                    pred_worker.report_preview(
-                        {
-                            "index": int(idx),
-                            "total": int(total),
-                            "start_frame": int(start_frame),
-                            "end_frame": int(end_frame),
-                            "status": "rate_limited",
-                            "progress": int(progress_value),
-                            "error": str(exc),
-                        }
-                    )
-                    pred_worker.report_progress(progress_value)
+                _report_segment_worker_preview(
+                    pred_worker,
+                    {
+                        "index": int(idx),
+                        "total": int(total),
+                        "start_frame": int(start_frame),
+                        "end_frame": int(end_frame),
+                        "status": "rate_limited",
+                        "progress": int(progress_value),
+                        "error": str(exc),
+                    },
+                    progress_value,
+                )
                 break
             except BehaviorLabelEmptyResponseError as exc:
                 skipped_segments += 1
@@ -1303,19 +1607,19 @@ def run_behavior_segment_vlm_worker(
                     max_consecutive_empty_segments,
                     exc,
                 )
-                if pred_worker is not None:
-                    pred_worker.report_preview(
-                        {
-                            "index": int(idx),
-                            "total": int(total),
-                            "start_frame": int(start_frame),
-                            "end_frame": int(end_frame),
-                            "status": "empty_response",
-                            "progress": int(progress_value),
-                            "error": str(exc),
-                        }
-                    )
-                    pred_worker.report_progress(progress_value)
+                _report_segment_worker_preview(
+                    pred_worker,
+                    {
+                        "index": int(idx),
+                        "total": int(total),
+                        "start_frame": int(start_frame),
+                        "end_frame": int(end_frame),
+                        "status": "empty_response",
+                        "progress": int(progress_value),
+                        "error": str(exc),
+                    },
+                    progress_value,
+                )
                 if empty_response_streak >= max_consecutive_empty_segments:
                     empty_response_paused = True
                     empty_response_error = (
@@ -1336,19 +1640,19 @@ def run_behavior_segment_vlm_worker(
                     end_frame,
                     exc,
                 )
-                if pred_worker is not None:
-                    pred_worker.report_preview(
-                        {
-                            "index": int(idx),
-                            "total": int(total),
-                            "start_frame": int(start_frame),
-                            "end_frame": int(end_frame),
-                            "status": "skipped",
-                            "progress": int(progress_value),
-                            "error": str(exc),
-                        }
-                    )
-                    pred_worker.report_progress(progress_value)
+                _report_segment_worker_preview(
+                    pred_worker,
+                    {
+                        "index": int(idx),
+                        "total": int(total),
+                        "start_frame": int(start_frame),
+                        "end_frame": int(end_frame),
+                        "status": "skipped",
+                        "progress": int(progress_value),
+                        "error": str(exc),
+                    },
+                    progress_value,
+                )
 
     return {
         "predictions": predictions,
