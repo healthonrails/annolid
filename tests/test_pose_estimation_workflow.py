@@ -811,6 +811,105 @@ def test_pose_kinematics_calibrated_angles_egocentric_and_dyadic(
         assert Path(bundle[key]).is_file()
 
 
+def test_pose_kinematics_multi_video_isolates_trajectories_and_frames(
+    tmp_path: Path,
+) -> None:
+    import csv
+
+    schema = PoseSchema.from_dict(
+        {
+            "keypoints": ["nose", "neck", "tail_base"],
+            "edges": [["nose", "neck"], ["neck", "tail_base"]],
+        }
+    )
+    frames: list[PoseFrame] = []
+    # Video 0: mouse moves +10 px/frame along +x with 20px nose-neck + 20px neck-tail (180 deg, heading 0 deg).
+    for t in range(3):
+        x0 = 10.0 + 10.0 * t
+        frames.append(
+            PoseFrame(
+                frame_index=t,
+                video_index=0,
+                instances=[
+                    PoseInstance(
+                        instance_name="mouse_1",
+                        keypoints={
+                            "tail_base": PosePoint(x0, 50.0, score=0.95),
+                            "neck": PosePoint(x0 + 20.0, 50.0, score=0.95),
+                            "nose": PosePoint(x0 + 40.0, 50.0, score=0.95),
+                        },
+                    )
+                ],
+            )
+        )
+    # Video 1: same frame indices 0..2 at a distant arena position (500, 500),
+    # moving +10 px/frame along +y with 40px nose-neck + 40px neck-tail (heading 90 deg).
+    for t in range(3):
+        y0 = 500.0 + 10.0 * t
+        frames.append(
+            PoseFrame(
+                frame_index=t,
+                video_index=1,
+                instances=[
+                    PoseInstance(
+                        instance_name="mouse_1",
+                        keypoints={
+                            "tail_base": PosePoint(500.0, y0, score=0.95),
+                            "neck": PosePoint(500.0, y0 + 40.0, score=0.95),
+                            "nose": PosePoint(500.0, y0 + 80.0, score=0.95),
+                        },
+                    )
+                ],
+            )
+        )
+
+    ds = PoseDataset(
+        frames=frames,
+        keypoints=["nose", "neck", "tail_base"],
+        edges=[("nose", "neck"), ("neck", "tail_base")],
+        instances=["mouse_1"],
+        multi_animal=False,
+    )
+    report = analyze_pose_kinematics(ds, pose_schema=schema, fps=10.0)
+    assert report.frames_analyzed == 6
+    assert report.video_count == 2
+    assert report.to_dict()["video_count"] == 2
+    assert "across 2 videos" in format_pose_kinematics_table(report)
+
+    nose_row = [r for r in report.keypoint_rows if r.keypoint == "nose"][0]
+    assert nose_row.observed_frames == 6
+    assert nose_row.coverage_ratio == pytest.approx(1.0)
+    # 20 px in video 0 + 20 px in video 1 (zero cross-video jump).
+    assert nose_row.total_distance_px == pytest.approx(40.0, abs=1e-3)
+    assert nose_row.mean_speed_px_s == pytest.approx(100.0, abs=1e-3)
+
+    bone_row = [b for b in report.bone_rows if {b.kp_a, b.kp_b} == {"nose", "neck"}][0]
+    assert bone_row.count == 6
+    assert bone_row.mean_px == pytest.approx(30.0, abs=1e-3)
+
+    heading_row = report.heading_rows[0]
+    assert heading_row.observed_frames == 6
+    assert heading_row.mean_angular_velocity_deg_s == pytest.approx(0.0, abs=1e-3)
+    assert len(report.egocentric_rows) == 6
+    assert [r["video_index"] for r in report.egocentric_rows] == [0, 0, 0, 1, 1, 1]
+    assert [r["video_index"] for r in report.joint_angles_timeseries] == [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+    ]
+
+    bundle = write_pose_kinematics_bundle(report, tmp_path / "multi_kin_out")
+    with open(bundle["joint_angles_timeseries_csv"], encoding="utf-8") as fh:
+        ja_rows = list(csv.DictReader(fh))
+    assert [int(r["video_index"]) for r in ja_rows] == [0, 0, 0, 1, 1, 1]
+    with open(bundle["egocentric_pose_csv"], encoding="utf-8") as fh:
+        ego_rows = list(csv.DictReader(fh))
+    assert [int(r["video_index"]) for r in ego_rows] == [0, 0, 0, 1, 1, 1]
+
+
 # ---------------------------------------------------------------------------
 # 6. Offline Labeled Skeleton Video Renderer
 # ---------------------------------------------------------------------------

@@ -240,6 +240,7 @@ class PoseKinematicsReport:
         default_factory=list, repr=False
     )
     egocentric_rows: List[Dict[str, Any]] = field(default_factory=list, repr=False)
+    video_count: int = 1
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -250,6 +251,7 @@ class PoseKinematicsReport:
             "frame_min": self.frame_min,
             "frame_max": self.frame_max,
             "frames_analyzed": int(self.frames_analyzed),
+            "video_count": int(self.video_count),
             "keypoints": list(self.keypoints),
             "instances": list(self.instances),
             "keypoint_kinematics": [r.to_dict() for r in self.keypoint_rows],
@@ -387,6 +389,397 @@ def _to_cm_point(
     return None
 
 
+def _compute_keypoint_kinematics_rows(
+    *,
+    inst_set: Sequence[str],
+    keypoints: Sequence[str],
+    video_ids: Sequence[int],
+    kp_tracks: Mapping[Tuple[int, str, str], List[Tuple[int, float, float]]],
+    total_span: int,
+    eff_fps: float,
+    has_cal: bool,
+    eff_ppc: Optional[float],
+    planar_cal: Optional[PlanarCalibration],
+) -> List[KeypointKinematicsRow]:
+    keypoint_rows: List[KeypointKinematicsRow] = []
+    for inst_name in inst_set:
+        for kp in keypoints:
+            observed_frames = 0
+            dist_px = 0.0
+            dist_cm: Optional[float] = 0.0 if has_cal else None
+            speeds_px: List[float] = []
+            speeds_cm: List[float] = []
+            accels_px: List[float] = []
+
+            for vid in video_ids:
+                pts = sorted(
+                    kp_tracks.get((vid, inst_name, kp), []), key=lambda t: t[0]
+                )
+                if not pts:
+                    continue
+                observed_frames += len(pts)
+                vid_speeds_px: List[float] = []
+                vid_step_times: List[float] = []
+                for (f0, x0, y0), (f1, x1, y1) in zip(pts, pts[1:]):
+                    dt_frames = f1 - f0
+                    if dt_frames <= 0:
+                        continue
+                    dt_s = float(dt_frames) / eff_fps
+                    d_px = math.hypot(x1 - x0, y1 - y0)
+                    dist_px += d_px
+                    spd = d_px / dt_s
+                    speeds_px.append(spd)
+                    vid_speeds_px.append(spd)
+                    vid_step_times.append(dt_s)
+                    if has_cal:
+                        p0_cm = _to_cm_point(
+                            x0, y0, px_per_cm=eff_ppc, planar_cal=planar_cal
+                        )
+                        p1_cm = _to_cm_point(
+                            x1, y1, px_per_cm=eff_ppc, planar_cal=planar_cal
+                        )
+                        if p0_cm is not None and p1_cm is not None:
+                            d_cm = math.hypot(p1_cm[0] - p0_cm[0], p1_cm[1] - p0_cm[1])
+                            dist_cm = float(dist_cm or 0.0) + d_cm
+                            speeds_cm.append(d_cm / dt_s)
+
+                for i in range(1, len(vid_speeds_px)):
+                    dt_mid = max(
+                        1e-6, 0.5 * (vid_step_times[i - 1] + vid_step_times[i])
+                    )
+                    accels_px.append(
+                        abs(vid_speeds_px[i] - vid_speeds_px[i - 1]) / dt_mid
+                    )
+
+            if observed_frames == 0:
+                continue
+            sp_arr = (
+                np.asarray(speeds_px, dtype=np.float64) if speeds_px else np.zeros(1)
+            )
+            ac_arr = (
+                np.asarray(accels_px, dtype=np.float64) if accels_px else np.zeros(1)
+            )
+            keypoint_rows.append(
+                KeypointKinematicsRow(
+                    instance=inst_name,
+                    keypoint=kp,
+                    observed_frames=observed_frames,
+                    coverage_ratio=float(observed_frames / float(total_span)),
+                    total_distance_px=dist_px,
+                    total_distance_cm=dist_cm,
+                    mean_speed_px_s=float(np.mean(sp_arr)) if speeds_px else 0.0,
+                    median_speed_px_s=float(np.median(sp_arr)) if speeds_px else 0.0,
+                    p95_speed_px_s=float(np.percentile(sp_arr, 95))
+                    if speeds_px
+                    else 0.0,
+                    max_speed_px_s=float(np.max(sp_arr)) if speeds_px else 0.0,
+                    mean_speed_cm_s=float(np.mean(speeds_cm)) if speeds_cm else None,
+                    max_speed_cm_s=float(np.max(speeds_cm)) if speeds_cm else None,
+                    mean_accel_px_s2=float(np.mean(ac_arr)) if accels_px else 0.0,
+                    max_accel_px_s2=float(np.max(ac_arr)) if accels_px else 0.0,
+                )
+            )
+    return keypoint_rows
+
+
+def _compute_bone_length_rows(
+    *,
+    inst_set: Sequence[str],
+    edges: Sequence[Tuple[str, str]],
+    sorted_frame_keys: Sequence[Tuple[int, int]],
+    frame_inst_kps: Mapping[Tuple[int, int], Dict[str, Dict[str, Tuple[float, float]]]],
+    has_cal: bool,
+    eff_ppc: Optional[float],
+    planar_cal: Optional[PlanarCalibration],
+) -> List[BoneLengthRow]:
+    bone_rows: List[BoneLengthRow] = []
+    for inst_name in inst_set:
+        for kp_a, kp_b in edges:
+            vals_px: List[float] = []
+            vals_cm: List[float] = []
+            for fkey in sorted_frame_keys:
+                kmap = frame_inst_kps[fkey].get(inst_name)
+                if not kmap or kp_a not in kmap or kp_b not in kmap:
+                    continue
+                ax, ay = kmap[kp_a]
+                bx, by = kmap[kp_b]
+                vals_px.append(math.hypot(bx - ax, by - ay))
+                if has_cal:
+                    pa_cm = _to_cm_point(
+                        ax, ay, px_per_cm=eff_ppc, planar_cal=planar_cal
+                    )
+                    pb_cm = _to_cm_point(
+                        bx, by, px_per_cm=eff_ppc, planar_cal=planar_cal
+                    )
+                    if pa_cm is not None and pb_cm is not None:
+                        vals_cm.append(
+                            math.hypot(pb_cm[0] - pa_cm[0], pb_cm[1] - pa_cm[1])
+                        )
+            if not vals_px:
+                continue
+            arr = np.asarray(vals_px, dtype=np.float64)
+            bone_rows.append(
+                BoneLengthRow(
+                    instance=inst_name,
+                    kp_a=kp_a,
+                    kp_b=kp_b,
+                    count=len(vals_px),
+                    mean_px=float(np.mean(arr)),
+                    median_px=float(np.median(arr)),
+                    std_px=float(np.std(arr)),
+                    min_px=float(np.min(arr)),
+                    max_px=float(np.max(arr)),
+                    mean_cm=float(np.mean(vals_cm)) if vals_cm else None,
+                    median_cm=float(np.median(vals_cm)) if vals_cm else None,
+                )
+            )
+    return bone_rows
+
+
+def _compute_joint_angle_rows(
+    *,
+    inst_set: Sequence[str],
+    triplets: Sequence[Tuple[str, str, str]],
+    sorted_frame_keys: Sequence[Tuple[int, int]],
+    frame_inst_kps: Mapping[Tuple[int, int], Dict[str, Dict[str, Tuple[float, float]]]],
+    eff_fps: float,
+) -> Tuple[List[JointAngleRow], List[Dict[str, Any]]]:
+    joint_angle_rows: List[JointAngleRow] = []
+    joint_ts: List[Dict[str, Any]] = []
+    for inst_name in inst_set:
+        for kp_a, vertex, kp_b in triplets:
+            series: List[Tuple[int, int, float]] = []
+            for vid, fidx in sorted_frame_keys:
+                kmap = frame_inst_kps[(vid, fidx)].get(inst_name)
+                if (
+                    not kmap
+                    or kp_a not in kmap
+                    or vertex not in kmap
+                    or kp_b not in kmap
+                ):
+                    continue
+                ang = _angle_deg_3pt(
+                    kmap[kp_a][0],
+                    kmap[kp_a][1],
+                    kmap[vertex][0],
+                    kmap[vertex][1],
+                    kmap[kp_b][0],
+                    kmap[kp_b][1],
+                )
+                if ang is not None:
+                    series.append((vid, fidx, ang))
+                    joint_ts.append(
+                        {
+                            "frame_index": fidx,
+                            "time_s": round(fidx / eff_fps, 6),
+                            "instance": inst_name,
+                            "joint": f"{kp_a}-{vertex}-{kp_b}",
+                            "angle_deg": round(ang, 4),
+                            "video_index": vid,
+                        }
+                    )
+            if not series:
+                continue
+            vals = np.asarray([a for _, _, a in series], dtype=np.float64)
+            ang_vels = [
+                abs(a1 - a0) / (float(f1 - f0) / eff_fps)
+                for (v0, f0, a0), (v1, f1, a1) in zip(series, series[1:])
+                if v0 == v1 and f1 > f0
+            ]
+            joint_angle_rows.append(
+                JointAngleRow(
+                    instance=inst_name,
+                    kp_a=kp_a,
+                    vertex=vertex,
+                    kp_b=kp_b,
+                    count=len(series),
+                    mean_deg=float(np.mean(vals)),
+                    median_deg=float(np.median(vals)),
+                    std_deg=float(np.std(vals)),
+                    min_deg=float(np.min(vals)),
+                    max_deg=float(np.max(vals)),
+                    mean_angular_velocity_deg_s=(
+                        float(np.mean(ang_vels)) if ang_vels else 0.0
+                    ),
+                )
+            )
+    return joint_angle_rows, joint_ts
+
+
+def _compute_body_heading_and_egocentric(
+    *,
+    inst_set: Sequence[str],
+    keypoints: Sequence[str],
+    eff_heading_pair: Optional[Tuple[str, str]],
+    eff_anchor: Optional[str],
+    sorted_frame_keys: Sequence[Tuple[int, int]],
+    frame_inst_kps: Mapping[Tuple[int, int], Dict[str, Dict[str, Tuple[float, float]]]],
+    eff_fps: float,
+) -> Tuple[
+    List[BodyHeadingRow],
+    Dict[Tuple[int, int, str], float],
+    List[Dict[str, Any]],
+]:
+    heading_rows: List[BodyHeadingRow] = []
+    heading_by_frame_inst: Dict[Tuple[int, int, str], float] = {}
+    egocentric_rows: List[Dict[str, Any]] = []
+    if eff_heading_pair is None:
+        return heading_rows, heading_by_frame_inst, egocentric_rows
+
+    post_kp, ant_kp = eff_heading_pair
+    for inst_name in inst_set:
+        h_series: List[Tuple[int, int, float]] = []
+        for vid, fidx in sorted_frame_keys:
+            kmap = frame_inst_kps[(vid, fidx)].get(inst_name)
+            if not kmap or post_kp not in kmap or ant_kp not in kmap:
+                continue
+            dx = kmap[ant_kp][0] - kmap[post_kp][0]
+            dy = kmap[ant_kp][1] - kmap[post_kp][1]
+            if math.hypot(dx, dy) < 1e-6:
+                continue
+            theta_rad = math.atan2(dy, dx)
+            heading_by_frame_inst[(vid, fidx, inst_name)] = theta_rad
+            h_series.append((vid, fidx, theta_rad))
+
+            if eff_anchor and eff_anchor in kmap:
+                ox, oy = kmap[eff_anchor]
+            else:
+                ox = sum(p[0] for p in kmap.values()) / float(len(kmap))
+                oy = sum(p[1] for p in kmap.values()) / float(len(kmap))
+            cos_t = math.cos(-theta_rad)
+            sin_t = math.sin(-theta_rad)
+            ego_rec: Dict[str, Any] = {
+                "frame_index": fidx,
+                "time_s": round(fidx / eff_fps, 6),
+                "instance": inst_name,
+                "heading_deg": round(math.degrees(theta_rad), 4),
+                "anchor_x": round(ox, 4),
+                "anchor_y": round(oy, 4),
+            }
+            for kp in keypoints:
+                if kp in kmap:
+                    rx = kmap[kp][0] - ox
+                    ry = kmap[kp][1] - oy
+                    ex = rx * cos_t - ry * sin_t
+                    ey = rx * sin_t + ry * cos_t
+                    ego_rec[f"{kp}_ego_x"] = round(ex, 4)
+                    ego_rec[f"{kp}_ego_y"] = round(ey, 4)
+                else:
+                    ego_rec[f"{kp}_ego_x"] = ""
+                    ego_rec[f"{kp}_ego_y"] = ""
+            ego_rec["video_index"] = vid
+            egocentric_rows.append(ego_rec)
+
+        if h_series:
+            angles_rad = np.asarray([a for _, _, a in h_series], dtype=np.float64)
+            mean_cos = float(np.mean(np.cos(angles_rad)))
+            mean_sin = float(np.mean(np.sin(angles_rad)))
+            mean_h_deg = math.degrees(math.atan2(mean_sin, mean_cos))
+            resultant = math.hypot(mean_cos, mean_sin)
+            ang_vels = [
+                abs(_wrap_angle_deg(math.degrees(a1 - a0))) / (float(f1 - f0) / eff_fps)
+                for (v0, f0, a0), (v1, f1, a1) in zip(h_series, h_series[1:])
+                if v0 == v1 and f1 > f0
+            ]
+            heading_rows.append(
+                BodyHeadingRow(
+                    instance=inst_name,
+                    posterior_kp=post_kp,
+                    anterior_kp=ant_kp,
+                    observed_frames=len(h_series),
+                    mean_heading_deg=mean_h_deg,
+                    resultant_length=resultant,
+                    mean_angular_velocity_deg_s=(
+                        float(np.mean(ang_vels)) if ang_vels else 0.0
+                    ),
+                    max_angular_velocity_deg_s=(
+                        float(np.max(ang_vels)) if ang_vels else 0.0
+                    ),
+                )
+            )
+    return heading_rows, heading_by_frame_inst, egocentric_rows
+
+
+def _compute_dyadic_keypoint_rows(
+    *,
+    inst_set: Sequence[str],
+    eff_dyadic_pairs: Sequence[Tuple[str, str]],
+    sorted_frame_keys: Sequence[Tuple[int, int]],
+    frame_inst_kps: Mapping[Tuple[int, int], Dict[str, Dict[str, Tuple[float, float]]]],
+    heading_by_frame_inst: Mapping[Tuple[int, int, str], float],
+    eff_fps: float,
+    has_cal: bool,
+    eff_ppc: Optional[float],
+    planar_cal: Optional[PlanarCalibration],
+    close_contact_threshold_px: float,
+    close_contact_threshold_cm: Optional[float],
+) -> List[DyadicKeypointRow]:
+    dyadic_rows: List[DyadicKeypointRow] = []
+    if len(inst_set) < 2 or not eff_dyadic_pairs:
+        return dyadic_rows
+
+    for inst_a, inst_b in combinations(inst_set, 2):
+        for kp_a, kp_b in eff_dyadic_pairs:
+            dists_px: List[float] = []
+            dists_cm: List[float] = []
+            bearings: List[float] = []
+            close_count = 0
+            for vid, fidx in sorted_frame_keys:
+                ka = frame_inst_kps[(vid, fidx)].get(inst_a)
+                kb = frame_inst_kps[(vid, fidx)].get(inst_b)
+                if not ka or not kb or kp_a not in ka or kp_b not in kb:
+                    continue
+                ax, ay = ka[kp_a]
+                bx, by = kb[kp_b]
+                d_px = math.hypot(bx - ax, by - ay)
+                dists_px.append(d_px)
+                d_cm: Optional[float] = None
+                if has_cal:
+                    pa_cm = _to_cm_point(
+                        ax, ay, px_per_cm=eff_ppc, planar_cal=planar_cal
+                    )
+                    pb_cm = _to_cm_point(
+                        bx, by, px_per_cm=eff_ppc, planar_cal=planar_cal
+                    )
+                    if pa_cm is not None and pb_cm is not None:
+                        d_cm = math.hypot(pb_cm[0] - pa_cm[0], pb_cm[1] - pa_cm[1])
+                        dists_cm.append(d_cm)
+                if close_contact_threshold_cm is not None and d_cm is not None:
+                    if d_cm <= float(close_contact_threshold_cm):
+                        close_count += 1
+                elif d_px <= float(close_contact_threshold_px):
+                    close_count += 1
+
+                h_a = heading_by_frame_inst.get((vid, fidx, inst_a))
+                if h_a is not None and d_px > 1e-6:
+                    vec_ang = math.atan2(by - ay, bx - ax)
+                    bearings.append(abs(_wrap_angle_deg(math.degrees(vec_ang - h_a))))
+
+            if not dists_px:
+                continue
+            arr = np.asarray(dists_px, dtype=np.float64)
+            dyadic_rows.append(
+                DyadicKeypointRow(
+                    instance_a=inst_a,
+                    kp_a=kp_a,
+                    instance_b=inst_b,
+                    kp_b=kp_b,
+                    shared_frames=len(dists_px),
+                    min_distance_px=float(np.min(arr)),
+                    mean_distance_px=float(np.mean(arr)),
+                    median_distance_px=float(np.median(arr)),
+                    min_distance_cm=float(np.min(dists_cm)) if dists_cm else None,
+                    mean_distance_cm=float(np.mean(dists_cm)) if dists_cm else None,
+                    close_contact_frames=close_count,
+                    close_contact_seconds=float(close_count) / eff_fps,
+                    mean_bearing_a_to_b_deg=(
+                        float(np.mean(bearings)) if bearings else None
+                    ),
+                )
+            )
+    return dyadic_rows
+
+
 def analyze_pose_kinematics(
     source: str | Path | PoseDataset,
     *,
@@ -479,13 +872,19 @@ def analyze_pose_kinematics(
             joint_angle_rows=(),
             heading_rows=(),
             dyadic_rows=(),
+            video_count=0,
         )
 
     frame_min = int(min(f.frame_index for f in sorted_frames))
     frame_max = int(max(f.frame_index for f in sorted_frames))
-    total_span = max(1, frame_max - frame_min + 1)
+    frames_by_vid: Dict[int, List[int]] = defaultdict(list)
+    for frame in sorted_frames:
+        frames_by_vid[int(frame.video_index)].append(int(frame.frame_index))
+    video_ids = sorted(frames_by_vid)
+    total_span = sum(
+        max(1, max(fidxs) - min(fidxs) + 1) for fidxs in frames_by_vid.values()
+    )
 
-    # Extract clean valid points per (frame, instance, keypoint).
     def _valid_pt(inst: PoseInstance, kp: str) -> Optional[Tuple[float, float]]:
         pt = inst.keypoints.get(kp)
         if pt is None or not pt.is_valid or int(pt.visibility) <= 0:
@@ -500,12 +899,15 @@ def analyze_pose_kinematics(
         return (float(pt.x), float(pt.y))
 
     inst_set: List[str] = []
-    frame_inst_kps: Dict[int, Dict[str, Dict[str, Tuple[float, float]]]] = defaultdict(
-        dict
+    frame_inst_kps: Dict[Tuple[int, int], Dict[str, Dict[str, Tuple[float, float]]]] = (
+        defaultdict(dict)
     )
-    kp_tracks: Dict[Tuple[str, str], List[Tuple[int, float, float]]] = defaultdict(list)
+    kp_tracks: Dict[Tuple[int, str, str], List[Tuple[int, float, float]]] = defaultdict(
+        list
+    )
 
     for frame in sorted_frames:
+        vid = int(frame.video_index)
         fidx = int(frame.frame_index)
         for i_pos, inst in enumerate(frame.instances):
             inst_name = (
@@ -519,329 +921,68 @@ def analyze_pose_kinematics(
                 xy = _valid_pt(inst, kp)
                 if xy is not None:
                     kp_dict[kp] = xy
-                    kp_tracks[(inst_name, kp)].append((fidx, xy[0], xy[1]))
-            # Include any extra keypoints present on the instance.
+                    kp_tracks[(vid, inst_name, kp)].append((fidx, xy[0], xy[1]))
             for kp in inst.keypoints:
                 if kp not in kp_dict:
                     xy = _valid_pt(inst, kp)
                     if xy is not None:
                         kp_dict[kp] = xy
-                        kp_tracks[(inst_name, kp)].append((fidx, xy[0], xy[1]))
+                        kp_tracks[(vid, inst_name, kp)].append((fidx, xy[0], xy[1]))
             if kp_dict:
-                frame_inst_kps[fidx][inst_name] = kp_dict
+                frame_inst_kps[(vid, fidx)][inst_name] = kp_dict
 
-    # 1. Per-keypoint calibrated speeds & accelerations.
-    keypoint_rows: List[KeypointKinematicsRow] = []
-    for inst_name in inst_set:
-        for kp in keypoints:
-            pts = sorted(kp_tracks.get((inst_name, kp), []), key=lambda t: t[0])
-            if not pts:
-                continue
-            dist_px = 0.0
-            dist_cm = 0.0 if has_cal else None
-            speeds_px: List[float] = []
-            speeds_cm: List[float] = []
-            step_times: List[float] = []
-
-            for (f0, x0, y0), (f1, x1, y1) in zip(pts, pts[1:]):
-                dt_frames = f1 - f0
-                if dt_frames <= 0:
-                    continue
-                dt_s = float(dt_frames) / eff_fps
-                d_px = math.hypot(x1 - x0, y1 - y0)
-                dist_px += d_px
-                speeds_px.append(d_px / dt_s)
-                step_times.append(dt_s)
-                if has_cal:
-                    p0_cm = _to_cm_point(
-                        x0, y0, px_per_cm=eff_ppc, planar_cal=planar_cal
-                    )
-                    p1_cm = _to_cm_point(
-                        x1, y1, px_per_cm=eff_ppc, planar_cal=planar_cal
-                    )
-                    if p0_cm is not None and p1_cm is not None:
-                        d_cm = math.hypot(p1_cm[0] - p0_cm[0], p1_cm[1] - p0_cm[1])
-                        dist_cm = float(dist_cm or 0.0) + d_cm
-                        speeds_cm.append(d_cm / dt_s)
-
-            accels_px: List[float] = []
-            for i in range(1, len(speeds_px)):
-                dt_mid = max(1e-6, 0.5 * (step_times[i - 1] + step_times[i]))
-                accels_px.append(abs(speeds_px[i] - speeds_px[i - 1]) / dt_mid)
-
-            sp_arr = (
-                np.asarray(speeds_px, dtype=np.float64) if speeds_px else np.zeros(1)
-            )
-            ac_arr = (
-                np.asarray(accels_px, dtype=np.float64) if accels_px else np.zeros(1)
-            )
-            keypoint_rows.append(
-                KeypointKinematicsRow(
-                    instance=inst_name,
-                    keypoint=kp,
-                    observed_frames=len(pts),
-                    coverage_ratio=float(len(pts) / float(total_span)),
-                    total_distance_px=dist_px,
-                    total_distance_cm=dist_cm,
-                    mean_speed_px_s=float(np.mean(sp_arr)) if speeds_px else 0.0,
-                    median_speed_px_s=float(np.median(sp_arr)) if speeds_px else 0.0,
-                    p95_speed_px_s=float(np.percentile(sp_arr, 95))
-                    if speeds_px
-                    else 0.0,
-                    max_speed_px_s=float(np.max(sp_arr)) if speeds_px else 0.0,
-                    mean_speed_cm_s=float(np.mean(speeds_cm)) if speeds_cm else None,
-                    max_speed_cm_s=float(np.max(speeds_cm)) if speeds_cm else None,
-                    mean_accel_px_s2=float(np.mean(ac_arr)) if accels_px else 0.0,
-                    max_accel_px_s2=float(np.max(ac_arr)) if accels_px else 0.0,
-                )
-            )
-
-    # 2. Per-bone calibrated lengths.
-    bone_rows: List[BoneLengthRow] = []
-    for inst_name in inst_set:
-        for kp_a, kp_b in edges:
-            vals_px: List[float] = []
-            vals_cm: List[float] = []
-            for fidx in sorted(frame_inst_kps):
-                kmap = frame_inst_kps[fidx].get(inst_name)
-                if not kmap or kp_a not in kmap or kp_b not in kmap:
-                    continue
-                ax, ay = kmap[kp_a]
-                bx, by = kmap[kp_b]
-                vals_px.append(math.hypot(bx - ax, by - ay))
-                if has_cal:
-                    pa_cm = _to_cm_point(
-                        ax, ay, px_per_cm=eff_ppc, planar_cal=planar_cal
-                    )
-                    pb_cm = _to_cm_point(
-                        bx, by, px_per_cm=eff_ppc, planar_cal=planar_cal
-                    )
-                    if pa_cm is not None and pb_cm is not None:
-                        vals_cm.append(
-                            math.hypot(pb_cm[0] - pa_cm[0], pb_cm[1] - pa_cm[1])
-                        )
-            if not vals_px:
-                continue
-            arr = np.asarray(vals_px, dtype=np.float64)
-            bone_rows.append(
-                BoneLengthRow(
-                    instance=inst_name,
-                    kp_a=kp_a,
-                    kp_b=kp_b,
-                    count=len(vals_px),
-                    mean_px=float(np.mean(arr)),
-                    median_px=float(np.median(arr)),
-                    std_px=float(np.std(arr)),
-                    min_px=float(np.min(arr)),
-                    max_px=float(np.max(arr)),
-                    mean_cm=float(np.mean(vals_cm)) if vals_cm else None,
-                    median_cm=float(np.median(vals_cm)) if vals_cm else None,
-                )
-            )
-
-    # 3. 3-point joint angles & framewise time series.
-    joint_angle_rows: List[JointAngleRow] = []
-    joint_ts: List[Dict[str, Any]] = []
-    for inst_name in inst_set:
-        for kp_a, vertex, kp_b in triplets:
-            series: List[Tuple[int, float]] = []
-            for fidx in sorted(frame_inst_kps):
-                kmap = frame_inst_kps[fidx].get(inst_name)
-                if (
-                    not kmap
-                    or kp_a not in kmap
-                    or vertex not in kmap
-                    or kp_b not in kmap
-                ):
-                    continue
-                ang = _angle_deg_3pt(
-                    kmap[kp_a][0],
-                    kmap[kp_a][1],
-                    kmap[vertex][0],
-                    kmap[vertex][1],
-                    kmap[kp_b][0],
-                    kmap[kp_b][1],
-                )
-                if ang is not None:
-                    series.append((fidx, ang))
-                    joint_ts.append(
-                        {
-                            "frame_index": fidx,
-                            "time_s": round(fidx / eff_fps, 6),
-                            "instance": inst_name,
-                            "joint": f"{kp_a}-{vertex}-{kp_b}",
-                            "angle_deg": round(ang, 4),
-                        }
-                    )
-            if not series:
-                continue
-            vals = np.asarray([a for _, a in series], dtype=np.float64)
-            ang_vels = [
-                abs(a1 - a0) / (float(f1 - f0) / eff_fps)
-                for (f0, a0), (f1, a1) in zip(series, series[1:])
-                if f1 > f0
-            ]
-            joint_angle_rows.append(
-                JointAngleRow(
-                    instance=inst_name,
-                    kp_a=kp_a,
-                    vertex=vertex,
-                    kp_b=kp_b,
-                    count=len(series),
-                    mean_deg=float(np.mean(vals)),
-                    median_deg=float(np.median(vals)),
-                    std_deg=float(np.std(vals)),
-                    min_deg=float(np.min(vals)),
-                    max_deg=float(np.max(vals)),
-                    mean_angular_velocity_deg_s=(
-                        float(np.mean(ang_vels)) if ang_vels else 0.0
-                    ),
-                )
-            )
-
-    # 4. Body heading & egocentric body-aligned coordinates.
-    heading_rows: List[BodyHeadingRow] = []
-    heading_by_frame_inst: Dict[Tuple[int, str], float] = {}
-    egocentric_rows: List[Dict[str, Any]] = []
-
-    for inst_name in inst_set:
-        h_series: List[Tuple[int, float]] = []
-        if eff_heading_pair is not None:
-            post_kp, ant_kp = eff_heading_pair
-            for fidx in sorted(frame_inst_kps):
-                kmap = frame_inst_kps[fidx].get(inst_name)
-                if not kmap or post_kp not in kmap or ant_kp not in kmap:
-                    continue
-                dx = kmap[ant_kp][0] - kmap[post_kp][0]
-                dy = kmap[ant_kp][1] - kmap[post_kp][1]
-                if math.hypot(dx, dy) < 1e-6:
-                    continue
-                theta_rad = math.atan2(dy, dx)
-                heading_by_frame_inst[(fidx, inst_name)] = theta_rad
-                h_series.append((fidx, theta_rad))
-
-                # Compute egocentric body-aligned coordinates for all keypoints on this frame.
-                if eff_anchor and eff_anchor in kmap:
-                    ox, oy = kmap[eff_anchor]
-                else:
-                    ox = sum(p[0] for p in kmap.values()) / float(len(kmap))
-                    oy = sum(p[1] for p in kmap.values()) / float(len(kmap))
-                cos_t = math.cos(-theta_rad)
-                sin_t = math.sin(-theta_rad)
-                ego_rec: Dict[str, Any] = {
-                    "frame_index": fidx,
-                    "time_s": round(fidx / eff_fps, 6),
-                    "instance": inst_name,
-                    "heading_deg": round(math.degrees(theta_rad), 4),
-                    "anchor_x": round(ox, 4),
-                    "anchor_y": round(oy, 4),
-                }
-                for kp in keypoints:
-                    if kp in kmap:
-                        rx = kmap[kp][0] - ox
-                        ry = kmap[kp][1] - oy
-                        ex = rx * cos_t - ry * sin_t
-                        ey = rx * sin_t + ry * cos_t
-                        ego_rec[f"{kp}_ego_x"] = round(ex, 4)
-                        ego_rec[f"{kp}_ego_y"] = round(ey, 4)
-                    else:
-                        ego_rec[f"{kp}_ego_x"] = ""
-                        ego_rec[f"{kp}_ego_y"] = ""
-                egocentric_rows.append(ego_rec)
-
-            if h_series:
-                angles_rad = np.asarray([a for _, a in h_series], dtype=np.float64)
-                mean_cos = float(np.mean(np.cos(angles_rad)))
-                mean_sin = float(np.mean(np.sin(angles_rad)))
-                mean_h_deg = math.degrees(math.atan2(mean_sin, mean_cos))
-                resultant = math.hypot(mean_cos, mean_sin)
-                ang_vels = [
-                    abs(_wrap_angle_deg(math.degrees(a1 - a0)))
-                    / (float(f1 - f0) / eff_fps)
-                    for (f0, a0), (f1, a1) in zip(h_series, h_series[1:])
-                    if f1 > f0
-                ]
-                heading_rows.append(
-                    BodyHeadingRow(
-                        instance=inst_name,
-                        posterior_kp=post_kp,
-                        anterior_kp=ant_kp,
-                        observed_frames=len(h_series),
-                        mean_heading_deg=mean_h_deg,
-                        resultant_length=resultant,
-                        mean_angular_velocity_deg_s=(
-                            float(np.mean(ang_vels)) if ang_vels else 0.0
-                        ),
-                        max_angular_velocity_deg_s=(
-                            float(np.max(ang_vels)) if ang_vels else 0.0
-                        ),
-                    )
-                )
-
-    # 5. Inter-animal dyadic keypoint-pair distances & directed bearings.
-    dyadic_rows: List[DyadicKeypointRow] = []
-    if len(inst_set) >= 2 and eff_dyadic_pairs:
-        for inst_a, inst_b in combinations(inst_set, 2):
-            for kp_a, kp_b in eff_dyadic_pairs:
-                dists_px: List[float] = []
-                dists_cm: List[float] = []
-                bearings: List[float] = []
-                close_count = 0
-                for fidx in sorted(frame_inst_kps):
-                    ka = frame_inst_kps[fidx].get(inst_a)
-                    kb = frame_inst_kps[fidx].get(inst_b)
-                    if not ka or not kb or kp_a not in ka or kp_b not in kb:
-                        continue
-                    ax, ay = ka[kp_a]
-                    bx, by = kb[kp_b]
-                    d_px = math.hypot(bx - ax, by - ay)
-                    dists_px.append(d_px)
-                    d_cm: Optional[float] = None
-                    if has_cal:
-                        pa_cm = _to_cm_point(
-                            ax, ay, px_per_cm=eff_ppc, planar_cal=planar_cal
-                        )
-                        pb_cm = _to_cm_point(
-                            bx, by, px_per_cm=eff_ppc, planar_cal=planar_cal
-                        )
-                        if pa_cm is not None and pb_cm is not None:
-                            d_cm = math.hypot(pb_cm[0] - pa_cm[0], pb_cm[1] - pa_cm[1])
-                            dists_cm.append(d_cm)
-                    if close_contact_threshold_cm is not None and d_cm is not None:
-                        if d_cm <= float(close_contact_threshold_cm):
-                            close_count += 1
-                    elif d_px <= float(close_contact_threshold_px):
-                        close_count += 1
-
-                    h_a = heading_by_frame_inst.get((fidx, inst_a))
-                    if h_a is not None and d_px > 1e-6:
-                        vec_ang = math.atan2(by - ay, bx - ax)
-                        bearings.append(
-                            abs(_wrap_angle_deg(math.degrees(vec_ang - h_a)))
-                        )
-
-                if not dists_px:
-                    continue
-                arr = np.asarray(dists_px, dtype=np.float64)
-                dyadic_rows.append(
-                    DyadicKeypointRow(
-                        instance_a=inst_a,
-                        kp_a=kp_a,
-                        instance_b=inst_b,
-                        kp_b=kp_b,
-                        shared_frames=len(dists_px),
-                        min_distance_px=float(np.min(arr)),
-                        mean_distance_px=float(np.mean(arr)),
-                        median_distance_px=float(np.median(arr)),
-                        min_distance_cm=float(np.min(dists_cm)) if dists_cm else None,
-                        mean_distance_cm=float(np.mean(dists_cm)) if dists_cm else None,
-                        close_contact_frames=close_count,
-                        close_contact_seconds=float(close_count) / eff_fps,
-                        mean_bearing_a_to_b_deg=(
-                            float(np.mean(bearings)) if bearings else None
-                        ),
-                    )
-                )
+    sorted_frame_keys = sorted(frame_inst_kps)
+    keypoint_rows = _compute_keypoint_kinematics_rows(
+        inst_set=inst_set,
+        keypoints=keypoints,
+        video_ids=video_ids,
+        kp_tracks=kp_tracks,
+        total_span=total_span,
+        eff_fps=eff_fps,
+        has_cal=has_cal,
+        eff_ppc=eff_ppc,
+        planar_cal=planar_cal,
+    )
+    bone_rows = _compute_bone_length_rows(
+        inst_set=inst_set,
+        edges=edges,
+        sorted_frame_keys=sorted_frame_keys,
+        frame_inst_kps=frame_inst_kps,
+        has_cal=has_cal,
+        eff_ppc=eff_ppc,
+        planar_cal=planar_cal,
+    )
+    joint_angle_rows, joint_ts = _compute_joint_angle_rows(
+        inst_set=inst_set,
+        triplets=triplets,
+        sorted_frame_keys=sorted_frame_keys,
+        frame_inst_kps=frame_inst_kps,
+        eff_fps=eff_fps,
+    )
+    heading_rows, heading_by_frame_inst, egocentric_rows = (
+        _compute_body_heading_and_egocentric(
+            inst_set=inst_set,
+            keypoints=keypoints,
+            eff_heading_pair=eff_heading_pair,
+            eff_anchor=eff_anchor,
+            sorted_frame_keys=sorted_frame_keys,
+            frame_inst_kps=frame_inst_kps,
+            eff_fps=eff_fps,
+        )
+    )
+    dyadic_rows = _compute_dyadic_keypoint_rows(
+        inst_set=inst_set,
+        eff_dyadic_pairs=eff_dyadic_pairs,
+        sorted_frame_keys=sorted_frame_keys,
+        frame_inst_kps=frame_inst_kps,
+        heading_by_frame_inst=heading_by_frame_inst,
+        eff_fps=eff_fps,
+        has_cal=has_cal,
+        eff_ppc=eff_ppc,
+        planar_cal=planar_cal,
+        close_contact_threshold_px=close_contact_threshold_px,
+        close_contact_threshold_cm=close_contact_threshold_cm,
+    )
 
     return PoseKinematicsReport(
         source_path=src_str,
@@ -860,14 +1001,21 @@ def analyze_pose_kinematics(
         dyadic_rows=tuple(dyadic_rows),
         joint_angles_timeseries=joint_ts,
         egocentric_rows=egocentric_rows,
+        video_count=len(video_ids),
     )
 
 
 def format_pose_kinematics_table(report: PoseKinematicsReport) -> str:
     """Format a compact CLI summary table for ``PoseKinematicsReport``."""
+    video_suffix = (
+        f" across {report.video_count} videos" if report.video_count > 1 else ""
+    )
     lines = [
         "=== Pose Kinematics Summary ===",
-        f"Frames analyzed: {report.frames_analyzed} (range {report.frame_min}..{report.frame_max}, fps={report.fps:.2f})",
+        (
+            f"Frames analyzed: {report.frames_analyzed}{video_suffix} "
+            f"(range {report.frame_min}..{report.frame_max}, fps={report.fps:.2f})"
+        ),
         f"Instances      : {', '.join(report.instances) if report.instances else 'none'}",
     ]
     if report.keypoint_rows:
@@ -984,10 +1132,13 @@ def write_pose_kinematics_bundle(
         ],
     )
     if report.joint_angles_timeseries:
+        joint_cols = ["frame_index", "time_s", "instance", "joint", "angle_deg"]
+        if any("video_index" in row for row in report.joint_angles_timeseries):
+            joint_cols.append("video_index")
         written["joint_angles_timeseries_csv"] = _write_csv_dicts(
             out_root / "joint_angles_timeseries.csv",
             report.joint_angles_timeseries,
-            ["frame_index", "time_s", "instance", "joint", "angle_deg"],
+            joint_cols,
         )
     if report.dyadic_rows:
         written["dyadic_keypoints_csv"] = _write_csv_dicts(
