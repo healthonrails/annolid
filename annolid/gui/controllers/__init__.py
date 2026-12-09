@@ -35,6 +35,18 @@ _EXPORTS = {
         "annolid.gui.controllers.model_identity_controller",
         "ModelIdentityController",
     ),
+    "DepthSamProxyController": (
+        "annolid.gui.controllers.depth_sam_proxy_controller",
+        "DepthSamProxyController",
+    ),
+    "CsvConversionController": (
+        "annolid.gui.controllers.csv_conversion_controller",
+        "CsvConversionController",
+    ),
+    "BehaviorTimeBudgetController": (
+        "annolid.gui.controllers.behavior_time_budget_controller",
+        "BehaviorTimeBudgetController",
+    ),
 }
 
 __all__ = list(_EXPORTS)
