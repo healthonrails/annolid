@@ -4,6 +4,14 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional
 
+from annolid.engine.cli_commands.arg_helpers import (
+    add_behavior_schema_argument,
+    add_fps_argument,
+    add_json_argument,
+    add_output_dir_argument,
+    add_pose_schema_argument,
+)
+
 __all__ = [
     "register_behavior_subparsers",
 ]
@@ -39,9 +47,8 @@ def _register_behavior_analytics_subparsers(
         default=None,
         help="Optional JSON path to write the structured time-budget report.",
     )
-    time_budget_p.add_argument(
-        "--json",
-        action="store_true",
+    add_json_argument(
+        time_budget_p,
         help="Print structured JSON report to stdout instead of a formatted table.",
     )
     time_budget_p.add_argument(
@@ -61,9 +68,8 @@ def _register_behavior_analytics_subparsers(
         default=None,
         help="Optional explicit session duration (seconds) for %% of session denominator.",
     )
-    time_budget_p.add_argument(
-        "--schema",
-        default=None,
+    add_behavior_schema_argument(
+        time_budget_p,
         help="Optional project schema file (project.annolid.json or YAML).",
     )
     time_budget_p.add_argument(
@@ -260,10 +266,8 @@ def _register_behavior_analytics_subparsers(
         "events_csv",
         help="Path to a behavior event CSV export.",
     )
-    qc_p.add_argument(
-        "--schema",
-        default=None,
-        help="Optional project schema file (project.annolid.json or YAML).",
+    add_behavior_schema_argument(
+        qc_p, help="Optional project schema file (project.annolid.json or YAML)."
     )
     qc_p.add_argument(
         "--strict",
@@ -275,11 +279,7 @@ def _register_behavior_analytics_subparsers(
         action="store_true",
         help="Treat undeclared behaviors, subjects, or modifiers as errors.",
     )
-    qc_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON report to stdout.",
-    )
+    add_json_argument(qc_p, help="Print structured JSON report to stdout.")
     qc_p.add_argument(
         "--out",
         default=None,
@@ -339,10 +339,8 @@ def _register_behavior_analytics_subparsers(
         default=None,
         help="Optional comma-separated rater labels matching input CSV order.",
     )
-    irr_p.add_argument(
-        "--schema",
-        default=None,
-        help="Optional project schema file (project.annolid.json or YAML).",
+    add_behavior_schema_argument(
+        irr_p, help="Optional project schema file (project.annolid.json or YAML)."
     )
     irr_p.add_argument(
         "--bin-seconds",
@@ -400,11 +398,7 @@ def _register_behavior_analytics_subparsers(
         default=None,
         help="Optional quality gate: fail with exit code 2 if macro Cohen's kappa is below this threshold.",
     )
-    irr_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON report to stdout.",
-    )
+    add_json_argument(irr_p, help="Print structured JSON report to stdout.")
     irr_p.add_argument(
         "--out",
         default=None,
@@ -441,10 +435,8 @@ def _register_behavior_analytics_subparsers(
         default=None,
         help="Optional metadata CSV to unblind/join experimental group assignments onto recordings.",
     )
-    cohort_p.add_argument(
-        "--schema",
-        default=None,
-        help="Optional project schema file (project.annolid.json or YAML).",
+    add_behavior_schema_argument(
+        cohort_p, help="Optional project schema file (project.annolid.json or YAML)."
     )
     cohort_p.add_argument(
         "--session-duration",
@@ -479,11 +471,7 @@ def _register_behavior_analytics_subparsers(
         action="store_true",
         help="Fail with exit code 2 if unmatched state start/stop events are encountered.",
     )
-    cohort_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON cohort report to stdout.",
-    )
+    add_json_argument(cohort_p, help="Print structured JSON cohort report to stdout.")
     cohort_p.add_argument(
         "--out",
         default=None,
@@ -690,11 +678,7 @@ def _register_behavior_analytics_subparsers(
         default=None,
         help="Optional JSON file path to write full search results and bouts.",
     )
-    bsearch_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON search results to stdout.",
-    )
+    add_json_argument(bsearch_p, help="Print structured JSON search results to stdout.")
     bsearch_p.set_defaults(_handler=resolve("_cmd_behavior_search"))
 
 
@@ -730,10 +714,8 @@ def _register_boris_glitter_report_subparsers(
         default=None,
         help="Optional BORIS independent variable name used as experimental group in cohort_manifest.json.",
     )
-    boris_import_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON import summary to stdout.",
+    add_json_argument(
+        boris_import_p, help="Print structured JSON import summary to stdout."
     )
     boris_import_p.set_defaults(_handler=resolve("_cmd_boris_import"))
 
@@ -746,10 +728,8 @@ def _register_boris_glitter_report_subparsers(
         nargs="*",
         help="Zero or more behavior event CSV/TSV files to include as observations.",
     )
-    boris_export_p.add_argument(
-        "--schema",
-        default=None,
-        help="Optional project.annolid.json (or YAML) schema file.",
+    add_behavior_schema_argument(
+        boris_export_p, help="Optional project.annolid.json (or YAML) schema file."
     )
     boris_export_p.add_argument(
         "-o",
@@ -841,10 +821,8 @@ def _register_boris_glitter_report_subparsers(
         default="Annolid Behavioral Project",
         help="Project title stored in the exported .boris file.",
     )
-    boris_export_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON export summary to stdout.",
+    add_json_argument(
+        boris_export_p, help="Print structured JSON export summary to stdout."
     )
     boris_export_p.set_defaults(_handler=resolve("_cmd_boris_export"))
 
@@ -931,10 +909,8 @@ def _register_boris_glitter_report_subparsers(
         action="store_true",
         help="Disable automatic Left/Right label swapping across the horizontal video midpoint.",
     )
-    glitter2_export_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON export summary to stdout.",
+    add_json_argument(
+        glitter2_export_p, help="Print structured JSON export summary to stdout."
     )
     glitter2_export_p.set_defaults(_handler=resolve("_cmd_glitter2_export"))
 
@@ -946,10 +922,8 @@ def _register_boris_glitter_report_subparsers(
         "source_path",
         help="Path to a video, tracking CSV, frame JSON directory, or workspace directory.",
     )
-    report_p.add_argument(
-        "--output-dir",
-        default=None,
-        help="Output directory for analysis_report.{html,md,json}.",
+    add_output_dir_argument(
+        report_p, help="Output directory for analysis_report.{html,md,json}."
     )
     report_p.add_argument(
         "--events-csv",
@@ -961,22 +935,13 @@ def _register_boris_glitter_report_subparsers(
         default=None,
         help="Optional *_zones.json file for Spatial Zone & Place-Preference section.",
     )
-    report_p.add_argument(
-        "--schema",
-        default=None,
-        help="Optional project schema file (project.annolid.json or YAML).",
+    add_behavior_schema_argument(
+        report_p, help="Optional project schema file (project.annolid.json or YAML)."
     )
-    report_p.add_argument(
-        "--pose-schema",
-        default=None,
-        help="Optional PoseSchema file for anatomical skeleton checks.",
+    add_pose_schema_argument(
+        report_p, help="Optional PoseSchema file for anatomical skeleton checks."
     )
-    report_p.add_argument(
-        "--fps",
-        type=float,
-        default=None,
-        help="Optional frame rate override in Hz.",
-    )
+    add_fps_argument(report_p, help="Optional frame rate override in Hz.")
     report_p.add_argument(
         "--px-per-cm",
         type=float,
@@ -1045,11 +1010,7 @@ def _register_boris_glitter_report_subparsers(
         action="store_true",
         help="Also write a multi-sheet analysis_workbook.xlsx in the report output directory.",
     )
-    report_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON report manifest to stdout.",
-    )
+    add_json_argument(report_p, help="Print structured JSON report manifest to stdout.")
     report_p.set_defaults(_handler=resolve("_cmd_unified_report"))
 
 
@@ -1083,11 +1044,7 @@ def _register_study_blinding_social_subparsers(
         action="store_true",
         help="Exit with code 2 if VFR or dropped-frame timing gaps are detected.",
     )
-    timing_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON timing report to stdout.",
-    )
+    add_json_argument(timing_p, help="Print structured JSON timing report to stdout.")
     timing_p.set_defaults(_handler=resolve("_cmd_check_timing"))
 
     blind_p = sub.add_parser(
@@ -1137,7 +1094,7 @@ def _register_study_blinding_social_subparsers(
         default="",
         help="Optional study name recorded in the manifest.",
     )
-    blind_create.add_argument("--json", action="store_true", help="Print JSON output.")
+    add_json_argument(blind_create, help="Print JSON output.")
     blind_create.set_defaults(_handler=resolve("_cmd_blind"))
 
     blind_status = blind_sub.add_parser(
@@ -1145,7 +1102,7 @@ def _register_study_blinding_social_subparsers(
         help="Summarize completion progress and audit events in a blinding_manifest.json file.",
     )
     blind_status.add_argument("manifest_path", help="Path to blinding_manifest.json.")
-    blind_status.add_argument("--json", action="store_true", help="Print JSON output.")
+    add_json_argument(blind_status, help="Print JSON output.")
     blind_status.set_defaults(_handler=resolve("_cmd_blind"))
 
     blind_unblind = blind_sub.add_parser(
@@ -1159,7 +1116,7 @@ def _register_study_blinding_social_subparsers(
         required=True,
         help="Destination CSV path for unblinded cohort metadata.",
     )
-    blind_unblind.add_argument("--json", action="store_true", help="Print JSON output.")
+    add_json_argument(blind_unblind, help="Print JSON output.")
     blind_unblind.set_defaults(_handler=resolve("_cmd_blind"))
     blind_p.set_defaults(_handler=resolve("_cmd_blind"))
 
@@ -1188,12 +1145,11 @@ def _register_study_blinding_social_subparsers(
         default=100.0,
         help="Elo rating update K-factor (default: 100.0).",
     )
-    hier_p.add_argument(
-        "--output-dir",
-        default=None,
+    add_output_dir_argument(
+        hier_p,
         help="Optional directory to write JSON, CSV, Elo SVG, and Dominance Network SVG.",
     )
-    hier_p.add_argument("--json", action="store_true", help="Print JSON report.")
+    add_json_argument(hier_p, help="Print JSON report.")
     hier_p.set_defaults(_handler=resolve("_cmd_social_hierarchy"))
 
     study_p = sub.add_parser(
@@ -1233,7 +1189,7 @@ def _register_study_blinding_social_subparsers(
         action="store_true",
         help="Only scan top-level video files in root_dir.",
     )
-    study_init.add_argument("--json", action="store_true", help="Print JSON output.")
+    add_json_argument(study_init, help="Print JSON output.")
     study_init.set_defaults(_handler=resolve("_cmd_study"))
 
     study_status = study_sub.add_parser(
@@ -1260,7 +1216,7 @@ def _register_study_blinding_social_subparsers(
         default=None,
         help="Filter by execution status (pending|completed|failed).",
     )
-    study_status.add_argument("--json", action="store_true", help="Print JSON output.")
+    add_json_argument(study_status, help="Print JSON output.")
     study_status.set_defaults(_handler=resolve("_cmd_study"))
     study_p.set_defaults(_handler=resolve("_cmd_study"))
 
@@ -1274,9 +1230,7 @@ def _register_motif_sync_moseq_subparsers(
     )
     motif_p.add_argument("tracking_csv", help="Annolid tracking CSV path.")
     motif_p.add_argument("--subject", default=None, help="Target animal instance name.")
-    motif_p.add_argument(
-        "--fps", type=float, default=30.0, help="Recording FPS (default: 30)."
-    )
+    add_fps_argument(motif_p, default=30.0, help="Recording FPS (default: 30).")
     motif_p.add_argument(
         "--px-per-cm", type=float, default=None, help="Optional scale (px/cm)."
     )
@@ -1295,10 +1249,8 @@ def _register_motif_sync_moseq_subparsers(
     motif_p.add_argument(
         "--seed", type=int, default=42, help="Deterministic clustering seed."
     )
-    motif_p.add_argument(
-        "--output-dir", default=None, help="Optional output dir for JSON + events CSV."
-    )
-    motif_p.add_argument("--json", action="store_true", help="Print JSON output.")
+    add_output_dir_argument(motif_p, help="Optional output dir for JSON + events CSV.")
+    add_json_argument(motif_p, help="Print JSON output.")
     motif_p.set_defaults(_handler=resolve("_cmd_discover_motifs"))
 
     led_p = sub.add_parser(
@@ -1319,7 +1271,7 @@ def _register_motif_sync_moseq_subparsers(
         default=2,
         help="Minimum refractory frames between pulses.",
     )
-    led_p.add_argument("--fps", type=float, default=None, help="Optional FPS override.")
+    add_fps_argument(led_p, help="Optional FPS override.")
     led_p.add_argument(
         "--max-frames", type=int, default=None, help="Optional frame cap."
     )
@@ -1328,7 +1280,7 @@ def _register_motif_sync_moseq_subparsers(
         default=None,
         help="Optional comma-separated external TTL pulse times (seconds) to fit offset & clock drift.",
     )
-    led_p.add_argument("--json", action="store_true", help="Print JSON output.")
+    add_json_argument(led_p, help="Print JSON output.")
     led_p.set_defaults(_handler=resolve("_cmd_sync_led"))
 
     usv_p = sub.add_parser(
@@ -1346,12 +1298,11 @@ def _register_motif_sync_moseq_subparsers(
         help="Optional session duration (s).",
     )
     usv_p.add_argument("--subject", default=None, help="Optional subject filter.")
-    usv_p.add_argument(
-        "--output-dir",
-        default=None,
+    add_output_dir_argument(
+        usv_p,
         help="Optional output directory for JSON, SVG chart, and timeline events CSV.",
     )
-    usv_p.add_argument("--json", action="store_true", help="Print JSON output.")
+    add_json_argument(usv_p, help="Print JSON output.")
     usv_p.set_defaults(_handler=resolve("_cmd_usv_coupling"))
 
     kpms_p = sub.add_parser(
@@ -1398,9 +1349,8 @@ def _register_motif_sync_moseq_subparsers(
         default=None,
         help="Existing external Keypoint-MoSeq project dir, results.h5, or results/*.csv (for --action import-kpms).",
     )
-    kpms_p.add_argument(
-        "--pose-schema",
-        default=None,
+    add_pose_schema_argument(
+        kpms_p,
         help="Optional pose_schema.json/.yaml for skeleton edges and bodypart ordering.",
     )
     kpms_p.add_argument(
@@ -1414,9 +1364,7 @@ def _register_motif_sync_moseq_subparsers(
         default="native",
         help="Modeling backend: built-in pure-NumPy Student-t SLDS ('native') or installed official 'keypoint-moseq' ('kpms').",
     )
-    kpms_p.add_argument(
-        "--fps", type=float, default=30.0, help="Recording FPS (default: 30)."
-    )
+    add_fps_argument(kpms_p, default=30.0, help="Recording FPS (default: 30).")
     kpms_p.add_argument(
         "--latent-dim",
         type=int,
@@ -1472,9 +1420,7 @@ def _register_motif_sync_moseq_subparsers(
         default=None,
         help="Optional Annolid/BORIS state-events CSV path to export discovered syllables.",
     )
-    kpms_p.add_argument(
-        "--json", action="store_true", help="Print structured JSON output."
-    )
+    add_json_argument(kpms_p, help="Print structured JSON output.")
     kpms_p.set_defaults(_handler=resolve("_cmd_keypoint_moseq"))
 
 

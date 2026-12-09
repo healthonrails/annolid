@@ -4,6 +4,17 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional
 
+from annolid.engine.cli_commands.arg_helpers import (
+    add_behavior_schema_argument,
+    add_end_frame_argument,
+    add_fps_argument,
+    add_json_argument,
+    add_out_json_argument,
+    add_output_dir_argument,
+    add_pose_schema_argument,
+    add_start_frame_argument,
+)
+
 __all__ = [
     "register_tracking_pose_subparsers",
 ]
@@ -26,10 +37,8 @@ def _register_trajectory_export_subparsers(
         "source_path",
         help="Path to a tracking CSV (*_tracking.csv / *_tracked.csv) or LabelMe frame JSON directory.",
     )
-    kinematics_p.add_argument(
-        "--fps",
-        type=float,
-        default=None,
+    add_fps_argument(
+        kinematics_p,
         help="Recording frame rate in Hz (inferred from timestamps when omitted).",
     )
     kinematics_p.add_argument(
@@ -62,9 +71,8 @@ def _register_trajectory_export_subparsers(
         default=80.0,
         help="Inter-animal centroid distance threshold (px) for close-contact percentage (default: 80.0).",
     )
-    kinematics_p.add_argument(
-        "--output-dir",
-        default=None,
+    add_output_dir_argument(
+        kinematics_p,
         help="Optional directory to write kinematics CSVs, JSON, and plot PNGs/SVGs.",
     )
     kinematics_p.add_argument(
@@ -77,9 +85,8 @@ def _register_trajectory_export_subparsers(
         default=None,
         help="Optional per-frame hardware timestamps CSV (Miniscope, Bonsai, FLIR, or generic).",
     )
-    kinematics_p.add_argument(
-        "--out-json",
-        default=None,
+    add_out_json_argument(
+        kinematics_p,
         help="Optional path to write the structured kinematics JSON report.",
     )
     kinematics_p.add_argument(
@@ -92,10 +99,8 @@ def _register_trajectory_export_subparsers(
         action="store_true",
         help="Skip matplotlib PNG plot generation when --output-dir is set.",
     )
-    kinematics_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON kinematics report to stdout.",
+    add_json_argument(
+        kinematics_p, help="Print structured JSON kinematics report to stdout."
     )
     kinematics_p.set_defaults(_handler=resolve("_cmd_kinematics"))
 
@@ -123,18 +128,8 @@ def _register_trajectory_export_subparsers(
         default=2,
         help="Maximum gap in frames when merging nearby disagreements into a single review span (default: 2).",
     )
-    bidir_p.add_argument(
-        "--start-frame",
-        type=int,
-        default=None,
-        help="Optional inclusive start frame bound.",
-    )
-    bidir_p.add_argument(
-        "--end-frame",
-        type=int,
-        default=None,
-        help="Optional inclusive end frame bound.",
-    )
+    add_start_frame_argument(bidir_p, help="Optional inclusive start frame bound.")
+    add_end_frame_argument(bidir_p, help="Optional inclusive end frame bound.")
     bidir_p.add_argument(
         "--merged-out",
         default=None,
@@ -145,11 +140,7 @@ def _register_trajectory_export_subparsers(
         default=None,
         help="Optional JSON path to write the bidirectional verification report.",
     )
-    bidir_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON report to stdout.",
-    )
+    add_json_argument(bidir_p, help="Print structured JSON report to stdout.")
     bidir_p.set_defaults(_handler=resolve("_cmd_verify_bidirectional"))
 
     split_p = sub.add_parser(
@@ -193,7 +184,7 @@ def _register_trajectory_export_subparsers(
         action="store_true",
         help="Keep original full-frame pixel coordinates instead of re-zeroing to each arena origin.",
     )
-    split_p.add_argument("--json", action="store_true", help="Print JSON summary.")
+    add_json_argument(split_p, help="Print JSON summary.")
     split_p.set_defaults(_handler=resolve("_cmd_split_arenas"))
 
     mov_p = sub.add_parser(
@@ -205,9 +196,7 @@ def _register_trajectory_export_subparsers(
         help="Pose annotation folder, tracking CSV, DLC, SLEAP, or COCO file.",
     )
     mov_p.add_argument("-o", "--output", required=True, help="Output .nc or .npz path.")
-    mov_p.add_argument(
-        "--fps", type=float, default=30.0, help="Frame rate in Hz (default: 30.0)."
-    )
+    add_fps_argument(mov_p, default=30.0, help="Frame rate in Hz (default: 30.0).")
     mov_p.add_argument(
         "--px-per-cm",
         type=float,
@@ -230,7 +219,7 @@ def _register_trajectory_export_subparsers(
         action="store_true",
         help="Pad unobserved frames with NaN.",
     )
-    mov_p.add_argument("--json", action="store_true", help="Print JSON summary.")
+    add_json_argument(mov_p, help="Print JSON summary.")
     mov_p.set_defaults(_handler=resolve("_cmd_export_movement"))
 
     nwb_p = sub.add_parser(
@@ -252,9 +241,7 @@ def _register_trajectory_export_subparsers(
         default="Annolid behavioral tracking session",
         help="NWB session_description.",
     )
-    nwb_p.add_argument(
-        "--fps", type=float, default=30.0, help="Frame rate in Hz (default: 30.0)."
-    )
+    add_fps_argument(nwb_p, default=30.0, help="Frame rate in Hz (default: 30.0).")
     nwb_p.add_argument(
         "--px-per-cm",
         type=float,
@@ -272,7 +259,7 @@ def _register_trajectory_export_subparsers(
         default="auto",
         help="Pose shape mode (auto|points|centroids|all|body-parts).",
     )
-    nwb_p.add_argument("--json", action="store_true", help="Print JSON summary.")
+    add_json_argument(nwb_p, help="Print JSON summary.")
     nwb_p.set_defaults(_handler=resolve("_cmd_export_nwb"))
 
 
@@ -297,12 +284,7 @@ def _register_zone_and_qc_subparsers(
         default=None,
         help="Optional zone correction policy JSON/YAML file.",
     )
-    zone_p.add_argument(
-        "--fps",
-        type=float,
-        default=None,
-        help="Optional frame rate override (Hz).",
-    )
+    add_fps_argument(zone_p, help="Optional frame rate override (Hz).")
     zone_p.add_argument(
         "--profile",
         default="generic",
@@ -337,26 +319,18 @@ def _register_zone_and_qc_subparsers(
         default=None,
         help="Optional reference frame index for first-entry latency calculations.",
     )
-    zone_p.add_argument(
-        "--output-dir",
-        default=None,
-        help="Optional directory for exported zone CSV and Markdown artifacts.",
+    add_output_dir_argument(
+        zone_p, help="Optional directory for exported zone CSV and Markdown artifacts."
     )
-    zone_p.add_argument(
-        "--out-json",
-        default=None,
-        help="Optional path to write the structured zone analysis JSON summary.",
+    add_out_json_argument(
+        zone_p, help="Optional path to write the structured zone analysis JSON summary."
     )
     zone_p.add_argument(
         "--events-csv",
         default=None,
         help="Optional path to export contiguous zone visits as a Behavior Event CSV.",
     )
-    zone_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON summary to stdout.",
-    )
+    add_json_argument(zone_p, help="Print structured JSON summary to stdout.")
     zone_p.set_defaults(_handler=resolve("_cmd_zone_analysis"))
 
     bp_ethogram_p = sub.add_parser(
@@ -367,11 +341,8 @@ def _register_zone_and_qc_subparsers(
         "annotation_dir",
         help="Directory containing LabelMe JSONs or AnnotationStore with body-part polygons.",
     )
-    bp_ethogram_p.add_argument(
-        "--fps",
-        type=float,
-        default=30.0,
-        help="Frame rate in Hz (default: 30.0).",
+    add_fps_argument(
+        bp_ethogram_p, default=30.0, help="Frame rate in Hz (default: 30.0)."
     )
     bp_ethogram_p.add_argument(
         "--contact-margin-px",
@@ -407,16 +378,11 @@ def _register_zone_and_qc_subparsers(
         default=None,
         help="Optional path to export social-contact and posture bouts as a Behavior Event CSV.",
     )
-    bp_ethogram_p.add_argument(
-        "--out-json",
-        default=None,
+    add_out_json_argument(
+        bp_ethogram_p,
         help="Optional path to write the structured body-part ethogram JSON summary.",
     )
-    bp_ethogram_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON summary to stdout.",
-    )
+    add_json_argument(bp_ethogram_p, help="Print structured JSON summary to stdout.")
     bp_ethogram_p.set_defaults(_handler=resolve("_cmd_body_part_ethogram"))
 
     gap_report_p = sub.add_parser(
@@ -427,10 +393,8 @@ def _register_zone_and_qc_subparsers(
         "source_path",
         help="Path to the video file, tracking CSV, or LabelMe frame JSON directory.",
     )
-    gap_report_p.add_argument(
-        "--fps",
-        type=float,
-        default=None,
+    add_fps_argument(
+        gap_report_p,
         help="Optional frame rate override (Hz) for gap durations in seconds.",
     )
     gap_report_p.add_argument(
@@ -438,16 +402,11 @@ def _register_zone_and_qc_subparsers(
         action="store_true",
         help="Do not write sibling Markdown and CSV gap report files.",
     )
-    gap_report_p.add_argument(
-        "--out-json",
-        default=None,
+    add_out_json_argument(
+        gap_report_p,
         help="Optional path to write the structured tracking gap JSON report.",
     )
-    gap_report_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON gap report to stdout.",
-    )
+    add_json_argument(gap_report_p, help="Print structured JSON gap report to stdout.")
     gap_report_p.set_defaults(_handler=resolve("_cmd_gap_report"))
 
     tracking_stats_p = sub.add_parser(
@@ -458,9 +417,8 @@ def _register_zone_and_qc_subparsers(
         "root_dir",
         help="Root directory to recursively scan for *_tracking_stats.json files.",
     )
-    tracking_stats_p.add_argument(
-        "--output-dir",
-        default=None,
+    add_output_dir_argument(
+        tracking_stats_p,
         help="Output directory for CSVs and plots (defaults to <root_dir>/tracking_stats_dashboard).",
     )
     tracking_stats_p.add_argument(
@@ -468,16 +426,10 @@ def _register_zone_and_qc_subparsers(
         action="store_true",
         help="Skip matplotlib PNG plot generation.",
     )
-    tracking_stats_p.add_argument(
-        "--out-json",
-        default=None,
-        help="Optional path to write the tracking stats summary JSON.",
+    add_out_json_argument(
+        tracking_stats_p, help="Optional path to write the tracking stats summary JSON."
     )
-    tracking_stats_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON summary to stdout.",
-    )
+    add_json_argument(tracking_stats_p, help="Print structured JSON summary to stdout.")
     tracking_stats_p.set_defaults(_handler=resolve("_cmd_tracking_stats"))
 
     track_qc_p = sub.add_parser(
@@ -488,14 +440,11 @@ def _register_zone_and_qc_subparsers(
         "input_path",
         help="Path to a LabelMe frame JSON directory or Annolid tracking CSV (*_tracking.csv / *_tracked.csv).",
     )
-    track_qc_p.add_argument(
-        "--schema",
-        default=None,
-        help="Optional project schema file (project.annolid.json or YAML).",
+    add_behavior_schema_argument(
+        track_qc_p, help="Optional project schema file (project.annolid.json or YAML)."
     )
-    track_qc_p.add_argument(
-        "--pose-schema",
-        default=None,
+    add_pose_schema_argument(
+        track_qc_p,
         help="Optional PoseSchema JSON/YAML file for anatomical keypoint bone-length checks.",
     )
     track_qc_p.add_argument(
@@ -504,10 +453,8 @@ def _register_zone_and_qc_subparsers(
         default=None,
         help="Expected number of tracked animal instances per frame.",
     )
-    track_qc_p.add_argument(
-        "--fps",
-        type=float,
-        default=None,
+    add_fps_argument(
+        track_qc_p,
         help="Optional recording frame rate (Hz) recorded in report metadata.",
     )
     track_qc_p.add_argument(
@@ -575,11 +522,7 @@ def _register_zone_and_qc_subparsers(
         action="store_true",
         help="Treat warnings as failures (exit code 2).",
     )
-    track_qc_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON report to stdout.",
-    )
+    add_json_argument(track_qc_p, help="Print structured JSON report to stdout.")
     track_qc_p.add_argument(
         "--out",
         default=None,
@@ -616,16 +559,12 @@ def _register_zone_and_qc_subparsers(
         action="store_true",
         help="Write repaired identities back to frame JSON files (defaults to safe dry-run).",
     )
-    repair_tracks_p.add_argument(
-        "--start-frame",
-        type=int,
-        default=None,
+    add_start_frame_argument(
+        repair_tracks_p,
         help="Inclusive start frame for repair (also the reference anchor start in temporal mode; default: 0).",
     )
-    repair_tracks_p.add_argument(
-        "--end-frame",
-        type=int,
-        default=None,
+    add_end_frame_argument(
+        repair_tracks_p,
         help="Optional inclusive end frame bound for repair (default: all frames).",
     )
     repair_tracks_p.add_argument(
@@ -666,11 +605,7 @@ def _register_zone_and_qc_subparsers(
         default=None,
         help="Optional path to write the CLI repair summary JSON.",
     )
-    repair_tracks_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON summary to stdout.",
-    )
+    add_json_argument(repair_tracks_p, help="Print structured JSON summary to stdout.")
     repair_tracks_p.set_defaults(_handler=resolve("_cmd_repair_tracks"))
 
 
@@ -751,9 +686,8 @@ def _register_body_part_subparsers(
         default=None,
         help="Optional JSON object or 'kp=part,kp2=part2' overrides for keypoint_guided mode.",
     )
-    seg_parts_p.add_argument(
-        "--pose-schema",
-        default=None,
+    add_pose_schema_argument(
+        seg_parts_p,
         help="Optional PoseSchema YAML/JSON path providing intra-part skeleton edges.",
     )
     part_group = seg_parts_p.add_mutually_exclusive_group()
@@ -825,16 +759,11 @@ def _register_body_part_subparsers(
         default=None,
         help="Optional Torch compute device override (e.g. 'cpu', 'cuda', 'mps').",
     )
-    seg_parts_p.add_argument(
-        "--start-frame",
-        type=int,
-        default=0,
-        help="First frame index to segment (default: 0).",
+    add_start_frame_argument(
+        seg_parts_p, default=0, help="First frame index to segment (default: 0)."
     )
-    seg_parts_p.add_argument(
-        "--end-frame",
-        type=int,
-        default=None,
+    add_end_frame_argument(
+        seg_parts_p,
         help="Inclusive last frame index to segment (defaults to end of tracked video).",
     )
     seg_parts_p.add_argument(
@@ -886,10 +815,8 @@ def _register_body_part_subparsers(
         default=None,
         help="Optional JSON path to write the segmentation summary report.",
     )
-    seg_parts_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON summary report to stdout.",
+    add_json_argument(
+        seg_parts_p, help="Print structured JSON summary report to stdout."
     )
     seg_parts_p.set_defaults(_handler=resolve("_cmd_segment_body_parts"))
 
@@ -998,13 +925,13 @@ def _register_body_part_subparsers(
         default=None,
         help="Optional Torch device override ('cpu', 'mps', 'cuda').",
     )
-    reg_mouse_p.add_argument("--start-frame", type=int, default=0)
-    reg_mouse_p.add_argument("--end-frame", type=int, default=None)
+    add_start_frame_argument(reg_mouse_p, default=0)
+    add_end_frame_argument(reg_mouse_p)
     reg_mouse_p.add_argument("--step", type=int, default=1)
     reg_mouse_p.add_argument("--export-csv", action="store_true")
     reg_mouse_p.add_argument("--export-ethogram", action="store_true")
     reg_mouse_p.add_argument("--out", default=None)
-    reg_mouse_p.add_argument("--json", action="store_true")
+    add_json_argument(reg_mouse_p)
     reg_mouse_p.set_defaults(_handler=resolve("_cmd_register_mouse_parts"))
 
     train_morph_p = sub.add_parser(
@@ -1064,8 +991,8 @@ def _register_body_part_subparsers(
         default=None,
         help="Optional path to also export an ONNX runtime model.",
     )
-    train_morph_p.add_argument("--out-json", default=None)
-    train_morph_p.add_argument("--json", action="store_true")
+    add_out_json_argument(train_morph_p)
+    add_json_argument(train_morph_p)
     train_morph_p.set_defaults(_handler=resolve("_cmd_train_mouse_part_net"))
 
     bench_bp_p = sub.add_parser(
@@ -1109,7 +1036,7 @@ def _register_body_part_subparsers(
         action="store_true",
         help="Skip matplotlib PDF/PNG figure generation.",
     )
-    bench_bp_p.add_argument("--json", action="store_true")
+    add_json_argument(bench_bp_p)
     bench_bp_p.set_defaults(_handler=resolve("_cmd_benchmark_body_parts"))
 
 
@@ -1138,9 +1065,8 @@ def _register_pose_processing_subparsers(
         default="auto",
         help="Prediction format hint (default: auto).",
     )
-    eval_pose_p.add_argument(
-        "--pose-schema",
-        default=None,
+    add_pose_schema_argument(
+        eval_pose_p,
         help="Optional PoseSchema JSON/YAML for canonical keypoints and L/R symmetry pairs.",
     )
     eval_pose_p.add_argument(
@@ -1177,11 +1103,7 @@ def _register_pose_processing_subparsers(
         default=None,
         help="Optional output directory for JSON, CSV, and HTML+SVG report bundle.",
     )
-    eval_pose_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit machine-readable JSON summary.",
-    )
+    add_json_argument(eval_pose_p, help="Emit machine-readable JSON summary.")
     eval_pose_p.set_defaults(_handler=resolve("_cmd_eval_pose"))
 
     filter_pose_p = sub.add_parser(
@@ -1208,9 +1130,8 @@ def _register_pose_processing_subparsers(
         default="auto",
         help="Output format (auto, labelme, deeplabcut-csv, deeplabcut-h5, sleap-h5, sleap-slp, coco).",
     )
-    filter_pose_p.add_argument(
-        "--pose-schema",
-        default=None,
+    add_pose_schema_argument(
+        filter_pose_p,
         help="Optional PoseSchema JSON/YAML for anatomical bone-length checks.",
     )
     filter_pose_p.add_argument(
@@ -1288,22 +1209,15 @@ def _register_pose_processing_subparsers(
         default=0.35,
         help="Min bone length ratio vs median (default: 0.35).",
     )
-    filter_pose_p.add_argument(
-        "--fps",
-        type=float,
-        default=30.0,
-        help="Video FPS for One-Euro filter (default: 30).",
+    add_fps_argument(
+        filter_pose_p, default=30.0, help="Video FPS for One-Euro filter (default: 30)."
     )
     filter_pose_p.add_argument(
         "--in-place",
         action="store_true",
         help="Overwrite a LabelMe source directory in place.",
     )
-    filter_pose_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit machine-readable JSON summary.",
-    )
+    add_json_argument(filter_pose_p, help="Emit machine-readable JSON summary.")
     filter_pose_p.set_defaults(_handler=resolve("_cmd_filter_pose"))
 
     swap_pose_p = sub.add_parser(
@@ -1319,11 +1233,8 @@ def _register_pose_processing_subparsers(
         required=True,
         help="First frame index (inclusive) to swap identities.",
     )
-    swap_pose_p.add_argument(
-        "--end-frame",
-        type=int,
-        default=None,
-        help="Optional last frame index (inclusive) to swap.",
+    add_end_frame_argument(
+        swap_pose_p, help="Optional last frame index (inclusive) to swap."
     )
     swap_pose_p.add_argument(
         "--instance-a",
@@ -1335,21 +1246,15 @@ def _register_pose_processing_subparsers(
         required=True,
         help="Second instance label or group_id to swap.",
     )
-    swap_pose_p.add_argument(
-        "--pose-schema",
-        default=None,
-        help="Optional PoseSchema JSON/YAML for instance separator.",
+    add_pose_schema_argument(
+        swap_pose_p, help="Optional PoseSchema JSON/YAML for instance separator."
     )
     swap_pose_p.add_argument(
         "--dry-run",
         action="store_true",
         help="Preview affected frames and shapes without writing changes.",
     )
-    swap_pose_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit machine-readable JSON summary.",
-    )
+    add_json_argument(swap_pose_p, help="Emit machine-readable JSON summary.")
     swap_pose_p.set_defaults(_handler=resolve("_cmd_swap_pose"))
 
     correct_pose_p = sub.add_parser(
@@ -1370,11 +1275,7 @@ def _register_pose_processing_subparsers(
         default="auto",
         help="Optional pose source format hint (default: auto).",
     )
-    correct_pose_p.add_argument(
-        "--pose-schema",
-        default=None,
-        help="Optional PoseSchema JSON/YAML file.",
-    )
+    add_pose_schema_argument(correct_pose_p, help="Optional PoseSchema JSON/YAML file.")
     correct_pose_p.add_argument(
         "-o",
         "--output",
@@ -1402,16 +1303,11 @@ def _register_pose_processing_subparsers(
         action="store_true",
         help="Write corrected pose IDs to disk (defaults to safe non-mutating dry-run audit).",
     )
-    correct_pose_p.add_argument(
-        "--start-frame",
-        type=int,
-        default=None,
-        help="Optional inclusive start frame bound.",
+    add_start_frame_argument(
+        correct_pose_p, help="Optional inclusive start frame bound."
     )
-    correct_pose_p.add_argument(
-        "--end-frame",
-        type=int,
-        default=None,
+    add_end_frame_argument(
+        correct_pose_p,
         help="Optional inclusive end frame bound (-1 = end of sequence).",
     )
     correct_pose_p.add_argument(
@@ -1514,11 +1410,7 @@ def _register_pose_processing_subparsers(
         action="store_true",
         help="Exit with status 2 when unresolved needs_review spans remain.",
     )
-    correct_pose_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Print structured JSON summary to stdout.",
-    )
+    add_json_argument(correct_pose_p, help="Print structured JSON summary to stdout.")
     correct_pose_p.set_defaults(_handler=resolve("_cmd_correct_pose_ids"))
 
     pose_kin_p = sub.add_parser(
@@ -1534,16 +1426,12 @@ def _register_pose_processing_subparsers(
         default="auto",
         help="Input format hint (default: auto).",
     )
-    pose_kin_p.add_argument(
-        "--pose-schema",
-        default=None,
+    add_pose_schema_argument(
+        pose_kin_p,
         help="Optional PoseSchema JSON/YAML for skeleton edges and keypoint order.",
     )
-    pose_kin_p.add_argument(
-        "--fps",
-        type=float,
-        default=30.0,
-        help="Video frames per second (default: 30).",
+    add_fps_argument(
+        pose_kin_p, default=30.0, help="Video frames per second (default: 30)."
     )
     pose_kin_p.add_argument(
         "--px-per-cm",
@@ -1574,11 +1462,7 @@ def _register_pose_processing_subparsers(
         default=None,
         help="Optional output directory for JSON and CSV tables (including egocentric_pose.csv).",
     )
-    pose_kin_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit machine-readable JSON summary.",
-    )
+    add_json_argument(pose_kin_p, help="Emit machine-readable JSON summary.")
     pose_kin_p.set_defaults(_handler=resolve("_cmd_pose_kinematics"))
 
 
@@ -1605,10 +1489,8 @@ def _register_pose_render_bench_3d_subparsers(
         default="auto",
         help="Pose format hint (default: auto).",
     )
-    render_pose_p.add_argument(
-        "--pose-schema",
-        default=None,
-        help="Optional PoseSchema JSON/YAML for skeleton bones.",
+    add_pose_schema_argument(
+        render_pose_p, help="Optional PoseSchema JSON/YAML for skeleton bones."
     )
     render_pose_p.add_argument(
         "--comparison",
@@ -1693,29 +1575,14 @@ def _register_pose_render_bench_3d_subparsers(
         default=None,
         help="Optional max pixel length beyond which bones are skipped.",
     )
-    render_pose_p.add_argument(
-        "--start-frame",
-        type=int,
-        default=0,
-        help="First frame index to render (default: 0).",
+    add_start_frame_argument(
+        render_pose_p, default=0, help="First frame index to render (default: 0)."
     )
-    render_pose_p.add_argument(
-        "--end-frame",
-        type=int,
-        default=None,
-        help="Optional last frame index (inclusive) to render.",
+    add_end_frame_argument(
+        render_pose_p, help="Optional last frame index (inclusive) to render."
     )
-    render_pose_p.add_argument(
-        "--fps",
-        type=float,
-        default=None,
-        help="Optional output video FPS override.",
-    )
-    render_pose_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit machine-readable JSON summary.",
-    )
+    add_fps_argument(render_pose_p, help="Optional output video FPS override.")
+    add_json_argument(render_pose_p, help="Emit machine-readable JSON summary.")
     render_pose_p.set_defaults(_handler=resolve("_cmd_render_pose_video"))
 
     pose_qc_p = sub.add_parser(
@@ -1731,9 +1598,8 @@ def _register_pose_render_bench_3d_subparsers(
         default="auto",
         help="Input format hint (default: auto).",
     )
-    pose_qc_p.add_argument(
-        "--pose-schema",
-        default=None,
+    add_pose_schema_argument(
+        pose_qc_p,
         help="Optional PoseSchema JSON/YAML for skeleton edges and symmetry pairs.",
     )
     pose_qc_p.add_argument(
@@ -1793,11 +1659,7 @@ def _register_pose_render_bench_3d_subparsers(
         default=None,
         help="Optional output directory for pose_label_qc.json and pose_label_qc.csv.",
     )
-    pose_qc_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit machine-readable JSON summary.",
-    )
+    add_json_argument(pose_qc_p, help="Emit machine-readable JSON summary.")
     pose_qc_p.add_argument(
         "--strict",
         action="store_true",
@@ -1888,11 +1750,7 @@ def _register_pose_render_bench_3d_subparsers(
         default=42,
         help="Random seed for reproducibility (default: 42).",
     )
-    bench_pose_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit machine-readable JSON summary.",
-    )
+    add_json_argument(bench_pose_p, help="Emit machine-readable JSON summary.")
     bench_pose_p.set_defaults(_handler=resolve("_cmd_benchmark_pose"))
 
     quant_pose_p = sub.add_parser(
@@ -1919,10 +1777,8 @@ def _register_pose_render_bench_3d_subparsers(
         default=None,
         help="Video (.mp4/.avi), image directory, or image used for INT8 activation calibration.",
     )
-    quant_pose_p.add_argument(
-        "--pose-schema",
-        default=None,
-        help="Optional PoseSchema JSON/YAML when loading --data for QAT.",
+    add_pose_schema_argument(
+        quant_pose_p, help="Optional PoseSchema JSON/YAML when loading --data for QAT."
     )
     quant_pose_p.add_argument(
         "--qat-epochs",
@@ -2003,11 +1859,7 @@ def _register_pose_render_bench_3d_subparsers(
         default=42,
         help="Random seed for QAT (default: 42).",
     )
-    quant_pose_p.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit machine-readable JSON summary.",
-    )
+    add_json_argument(quant_pose_p, help="Emit machine-readable JSON summary.")
     quant_pose_p.set_defaults(_handler=resolve("_cmd_quantize_pose"))
 
     tri3d_p = sub.add_parser(
@@ -2021,9 +1873,7 @@ def _register_pose_render_bench_3d_subparsers(
         "observations_json",
         help="JSON mapping frame -> keypoint -> camera_name -> [x, y].",
     )
-    tri3d_p.add_argument(
-        "--fps", type=float, default=30.0, help="Synchronized frame rate (Hz)."
-    )
+    add_fps_argument(tri3d_p, default=30.0, help="Synchronized frame rate (Hz).")
     tri3d_p.add_argument(
         "--reproj-threshold-px",
         type=float,
@@ -2042,12 +1892,11 @@ def _register_pose_render_bench_3d_subparsers(
         default=5.0,
         help="Nose height Z threshold for 3D rearing classification (default: 5.0).",
     )
-    tri3d_p.add_argument(
-        "--output-dir",
-        default=None,
+    add_output_dir_argument(
+        tri3d_p,
         help="Optional directory to write triangulated_3d_poses.json and kinematics_3d.json.",
     )
-    tri3d_p.add_argument("--json", action="store_true", help="Print JSON output.")
+    add_json_argument(tri3d_p, help="Print JSON output.")
     tri3d_p.set_defaults(_handler=resolve("_cmd_triangulate_3d"))
 
 
