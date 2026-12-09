@@ -8,6 +8,7 @@ from typing import ClassVar
 
 import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
+from annolid.gui.qt_threads import safe_single_shot
 
 from annolid.gui.affine import apply_affine_to_shape_points
 from annolid.gui.controllers._binding import resolve_window_controller
@@ -556,7 +557,7 @@ class VectorOverlayMixin:
                         exc_info=True,
                     )
 
-        QtCore.QTimer.singleShot(0, _refresh)
+        safe_single_shot(self, 0, _refresh)
 
     def _fitImportedOverlayToImage(
         self,

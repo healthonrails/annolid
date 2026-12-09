@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from qtpy import QtCore, QtGui, QtWidgets
+from annolid.gui.qt_threads import safe_single_shot
 
 
 class AiRectangleWidget(QtWidgets.QWidget):
@@ -237,7 +238,7 @@ class AiRectangleWidget(QtWidgets.QWidget):
         if popup is not None and popup.isVisible():
             if not getattr(self, "_completer_refresh_pending", False):
                 self._completer_refresh_pending = True
-                QtCore.QTimer.singleShot(0, self._flush_completer_refresh)
+                safe_single_shot(self, 0, self._flush_completer_refresh)
         else:
             self._completer_refresh_pending = False
             self._apply_completer_items(merged)

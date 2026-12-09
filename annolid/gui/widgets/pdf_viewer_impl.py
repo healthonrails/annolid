@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
+from annolid.gui.qt_threads import safe_single_shot
 
 from annolid.gui.qt_compat import palette_color_role
 from annolid.gui.widgets.pdf_annotation_overlay import PdfAnnotationOverlayMixin
@@ -458,7 +459,7 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
         self._emit_reader_availability()
         restored_zoom = self._restore_pymupdf_reading_state()
         if not restored_zoom:
-            QtCore.QTimer.singleShot(0, self.fit_to_width)
+            safe_single_shot(self, 0, self.fit_to_width)
         self._render_current_page()
 
     def fit_to_width(self) -> None:
@@ -481,7 +482,7 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             return
         view_w = max(0, int(viewport.width()))
         if view_w <= 0:
-            QtCore.QTimer.singleShot(0, self.fit_to_width)
+            safe_single_shot(self, 0, self.fit_to_width)
             return
         try:
             page = self._doc.load_page(self._current_page)

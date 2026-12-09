@@ -17,7 +17,7 @@ from qtpy.QtWidgets import (
     QGroupBox,
     QWidget,
 )
-from qtpy.QtCore import Slot, Signal, QTimer
+from qtpy.QtCore import Slot, Signal
 from pathlib import Path
 from typing import List, Optional, Dict
 
@@ -25,6 +25,7 @@ from annolid.jobs.tracking_jobs import TrackingSegment
 from annolid.gui.segment_models import SegmentTableModel
 from annolid.jobs.tracking_worker import TrackingWorker
 
+from annolid.gui.qt_threads import safe_single_shot
 from annolid.utils.logger import logger
 from annolid.jobs.tracking_jobs import VideoProcessingJob, JobType
 
@@ -59,7 +60,7 @@ class SegmentEditorDialog(QDialog):
             or active_video_fps <= 0
             or active_video_total_frames <= 0
         ):
-            QTimer.singleShot(0, self.reject)
+            safe_single_shot(self, 0, self.reject)
             logger.error("SegmentEditorDialog: Initialized with invalid video context.")
             return
 

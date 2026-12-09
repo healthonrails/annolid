@@ -8,6 +8,7 @@ import shutil
 import sys
 
 from qtpy import QtCore, QtGui, QtWidgets
+from annolid.gui.qt_threads import safe_single_shot
 
 from annolid.gui.runtime_installer import (
     _WheelhouseExportWorker,
@@ -76,7 +77,7 @@ class _BundleExportDialog(QtWidgets.QDialog):
         self._worker.export_succeeded.connect(self._on_done)
         self._worker.export_cancelled.connect(self.reject)
         self._worker.export_failed.connect(self._on_failed)
-        QtCore.QTimer.singleShot(0, self._worker.start)
+        safe_single_shot(self, 0, self._worker.start)
 
     def _on_cancel(self) -> None:
         if self._worker.isRunning():

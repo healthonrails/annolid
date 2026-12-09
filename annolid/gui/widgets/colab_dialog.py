@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from qtpy import QtCore, QtWidgets
+from annolid.gui.qt_threads import safe_single_shot
 
 from annolid.colab import (
     ColabJobRecord,
@@ -92,7 +93,7 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         self.select_tab(initial_tab)
 
         if auto_refresh_account:
-            QtCore.QTimer.singleShot(150, self._on_refresh_account_clicked)
+            safe_single_shot(self, 150, self._on_refresh_account_clicked)
 
     # ------------------------------------------------------------------ #
     # Service sync & Background Task Runner
@@ -137,7 +138,7 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
 
     def _schedule_after_cleanup(self, fn: Callable[[], None]) -> None:
         if self._worker_thread is None or not self._worker_thread.isRunning():
-            QtCore.QTimer.singleShot(0, fn)
+            safe_single_shot(self, 0, fn)
         else:
             self._pending_after_cleanup = fn
             self._run_pending_after_cleanup = True
@@ -375,7 +376,7 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
             pending = self._pending_after_cleanup
             self._pending_after_cleanup = None
             self._run_pending_after_cleanup = False
-            QtCore.QTimer.singleShot(0, pending)
+            safe_single_shot(self, 0, pending)
 
     def _cancel_active_task(self) -> None:
         if self._cancel_event is not None:

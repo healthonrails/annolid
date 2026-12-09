@@ -24,6 +24,7 @@ from annolid.infrastructure import (
     AnnotationStore,
     atomic_write_text,
 )
+from annolid.gui.qt_threads import safe_single_shot
 from annolid.utils.logger import logger
 from annolid.annotation.negative_frames import (
     NEGATIVE_FRAME_FLAG,
@@ -565,7 +566,9 @@ class PersistenceLifecycleMixin:
             if auto_advance_queue:
                 queue_widget = getattr(self, "frame_selection_queue_widget", None)
                 if queue_widget is not None:
-                    QtCore.QTimer.singleShot(0, queue_widget.jump_to_next_unlabeled)
+                    safe_single_shot(
+                        queue_widget, 0, queue_widget.jump_to_next_unlabeled
+                    )
             stage_times["ui"] = time.perf_counter() - stage_started
 
         total_elapsed = time.perf_counter() - save_started

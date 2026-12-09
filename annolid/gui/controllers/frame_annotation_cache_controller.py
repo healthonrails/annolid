@@ -6,8 +6,6 @@ from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from qtpy import QtCore
-
 from annolid.gui.label_file import LabelFile
 from annolid.gui.mixins.annotation_shape_loader import (
     build_fast_tracking_bbox_shape,
@@ -15,6 +13,7 @@ from annolid.gui.mixins.annotation_shape_loader import (
     nearest_frame_at_or_before,
     normalize_tracking_row,
 )
+from annolid.gui.qt_threads import safe_single_shot
 from annolid.gui.shape import Shape
 from annolid.infrastructure import AnnotationStore
 from annolid.postprocessing.quality_control import pred_dict_to_labelme
@@ -372,7 +371,8 @@ class FrameAnnotationCacheController:
             drain_fn = getattr(
                 win, "_drain_label_prefetch_queue", self.drain_label_prefetch_queue
             )
-            QtCore.QTimer.singleShot(
+            safe_single_shot(
+                win,
                 0,
                 lambda v=active_video, p=frame_path: drain_fn(p, video_token=v),
             )
@@ -496,7 +496,8 @@ class FrameAnnotationCacheController:
             drain_fn = getattr(
                 win, "_drain_label_prefetch_queue", self.drain_label_prefetch_queue
             )
-            QtCore.QTimer.singleShot(
+            safe_single_shot(
+                win,
                 0,
                 lambda v=video_token, p=fallback_path: drain_fn(p, video_token=v),
             )

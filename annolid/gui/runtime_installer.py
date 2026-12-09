@@ -27,6 +27,7 @@ from annolid.infrastructure.capabilities import (
     set_interactive_install_handler,
     user_runtime_site_dir,
 )
+from annolid.gui.qt_threads import safe_single_shot
 from annolid.utils.logger import logger
 
 
@@ -227,7 +228,7 @@ class RuntimeInstallDialog(QtWidgets.QDialog):
         self._refresh_summary_and_state()
 
         if auto_start and self._install_btn.isEnabled():
-            QtCore.QTimer.singleShot(0, self._start_install)
+            safe_single_shot(self, 0, self._start_install)
 
     def _can_install_now(self) -> bool:
         if not getattr(sys, "frozen", False):

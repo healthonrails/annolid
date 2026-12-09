@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Dict, List, Sequence
 
 from qtpy import QtCore, QtGui, QtWidgets
+from annolid.gui.qt_threads import safe_single_shot
 
 from annolid.annotation.negative_frames import is_negative_frame_payload
 from annolid.datasets.label_index_stats import (
@@ -986,7 +987,7 @@ class LabelingProgressDashboardWidget(QtWidgets.QWidget):
         )
         toast.move(pos)
         toast.show()
-        QtCore.QTimer.singleShot(2600, toast.close)
+        safe_single_shot(toast, 2600, toast.close)
         self._toast = toast
 
 

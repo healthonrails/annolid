@@ -10,6 +10,7 @@ import webbrowser
 from typing import Any, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
+from annolid.gui.qt_threads import safe_single_shot
 
 from annolid.services.agent_update import (
     check_auto_update_if_due,
@@ -308,7 +309,7 @@ class AnnolidUpdateDialog(QtWidgets.QDialog):
         root.addLayout(btn_row)
 
         if auto_check:
-            QtCore.QTimer.singleShot(0, self.start_check)
+            safe_single_shot(self, 0, self.start_check)
         else:
             self._headline_label.setText(self.tr("Ready to check for updates"))
             self._detail_label.setText(
@@ -385,14 +386,14 @@ class AnnolidUpdateDialog(QtWidgets.QDialog):
 
         if self._open_rollback_on_ready:
             self._open_rollback_on_ready = False
-            QtCore.QTimer.singleShot(0, self._prompt_and_start_rollback)
+            safe_single_shot(self, 0, self._prompt_and_start_rollback)
             return
 
         if self._auto_prompt_update:
             self._auto_prompt_update = False
             install_mode = str(data.get("install_mode") or "package").lower()
             if data.get("update_available") and install_mode != "frozen":
-                QtCore.QTimer.singleShot(0, self._on_primary_update_clicked)
+                safe_single_shot(self, 0, self._on_primary_update_clicked)
 
     def _on_check_failed(self, error_text: str) -> None:
         if self._closing:

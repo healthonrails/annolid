@@ -17,6 +17,7 @@ from annolid.services.pdf_parsing import (
     extract_pdf_text,
     extract_pdf_text_sample,
 )
+from annolid.gui.qt_threads import safe_single_shot
 from annolid.utils.logger import logger
 
 if TYPE_CHECKING:
@@ -376,7 +377,7 @@ class PdfManager(QtCore.QObject):
 
         # Use a singleShot timer to ensure this happens after any pending state resets
         # (e.g. from closeFile or resetState triggered by side effects).
-        QtCore.QTimer.singleShot(0, finalize_pdf_view)
+        safe_single_shot(self.window, 0, finalize_pdf_view)
 
         self._record_pdf_entry(str(candidate))
         self.window.lastOpenDir = str(candidate.parent)

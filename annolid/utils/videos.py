@@ -843,6 +843,7 @@ def _run_ffmpeg_command(
     *,
     cancel_callback,
     report_streaming_ms: Callable[[int | None, int], int],
+    timeout_s: float = 3600.0,
 ) -> subprocess.CompletedProcess[str]:
     if cancel_callback is None:
         return subprocess.run(
@@ -851,6 +852,7 @@ def _run_ffmpeg_command(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            timeout=timeout_s,
         )
 
     proc = subprocess.Popen(

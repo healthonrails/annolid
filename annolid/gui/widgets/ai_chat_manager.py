@@ -8,6 +8,7 @@ from annolid.utils.logger import logger
 from typing import Any, Optional
 
 from qtpy import QtCore, QtWidgets
+from annolid.gui.qt_threads import safe_single_shot
 
 from annolid.infrastructure.agent_config import load_agent_config as load_config
 from annolid.infrastructure.agent_workspace import get_agent_workspace_path
@@ -274,7 +275,7 @@ class AIChatManager(QtCore.QObject):
             dock = getattr(self, "ai_chat_dock", None)
             if dock is not None:
                 dock.hide()
-                QtCore.QTimer.singleShot(0, dock.hide)
+                safe_single_shot(dock, 0, dock.hide)
 
         # Start background automation services (Email polling, etc.)
         self._start_background_services()

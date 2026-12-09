@@ -6,6 +6,7 @@ import logging
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from qtpy import QtCore, QtGui, QtWidgets
+from annolid.gui.qt_threads import safe_single_shot
 
 logger = logging.getLogger(__name__)
 
@@ -237,7 +238,8 @@ class TimelineEventItem(TimelineSegmentItem):
         self.setRect(rect)
         start_frame, end_frame = self._frames_for_rect(rect)
         self._emit_frame_selected(self._frame_from_scene_x(event.scenePos().x()))
-        QtCore.QTimer.singleShot(
+        safe_single_shot(
+            self.scene(),
             0,
             lambda: self._edit_callback(
                 "update", self._context, start_frame, end_frame
@@ -260,7 +262,8 @@ class TimelineEventItem(TimelineSegmentItem):
                 if self._context.original_end is not None
                 else start
             )
-            QtCore.QTimer.singleShot(
+            safe_single_shot(
+                self.scene(),
                 0,
                 lambda: self._edit_callback(
                     "delete", self._context, int(start), int(end)
@@ -542,7 +545,8 @@ class TimelineGraphicsView(QtWidgets.QGraphicsView):
                     original_start=start,
                     original_end=end,
                 )
-                QtCore.QTimer.singleShot(
+                safe_single_shot(
+                    self,
                     0,
                     lambda ctx=context, s=start, e=end: self._edit_callback(
                         "create", ctx, s, e

@@ -29,6 +29,7 @@ from annolid.gui.widgets.webengine_lifecycle import (
     create_ephemeral_web_profile,
     release_webengine_view,
 )
+from annolid.gui.qt_threads import safe_single_shot
 from annolid.utils.logger import logger
 from annolid.utils.runs import shared_runs_root
 from annolid.utils.safe_http import build_http_request, read_bounded, safe_urlopen
@@ -1131,7 +1132,7 @@ class VisualizationWindow(QtWidgets.QDialog):
         layout.addWidget(self.embed, 1)
 
         if auto_start:
-            QtCore.QTimer.singleShot(0, self._launch)
+            safe_single_shot(self, 0, self._launch)
 
     @property
     def process(self) -> Optional[subprocess.Popen]:

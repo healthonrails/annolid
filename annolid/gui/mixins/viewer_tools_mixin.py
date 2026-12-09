@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import time
 
-from qtpy import QtCore, QtWidgets
+from qtpy import QtWidgets
 
 from annolid.gui.controllers._binding import resolve_window_controller
 from annolid.gui.controllers.simulation_viewer_controller import (
@@ -25,6 +25,7 @@ from annolid.gui.threejs_examples import (
 )
 from annolid.simulation import run_simulation_workflow
 from annolid.utils.atomic_io import atomic_write_text
+from annolid.gui.qt_threads import safe_single_shot
 from annolid.utils.logger import logger
 
 _LIVE_FLYBODY_EXAMPLE_STEPS = 96
@@ -319,7 +320,7 @@ class ViewerToolsMixin:
             path = Path(normalized)
             if path.exists() and path.is_dir() and path.suffix.lower() == ".zarr":
                 hinted_source["path"] = normalized
-                QtCore.QTimer.singleShot(0, dialog.accept)
+                safe_single_shot(dialog, 0, dialog.accept)
 
         dialog.directoryEntered.connect(_accept_zarr_dir)
         dialog.currentChanged.connect(_accept_zarr_dir)

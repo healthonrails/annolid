@@ -5,6 +5,7 @@ from time import perf_counter
 
 import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
+from annolid.gui.qt_threads import safe_single_shot
 
 from annolid.gui.mixins.shared_polygon_edit_mixin import SharedPolygonEditMixin
 from annolid.gui.shape import Shape
@@ -305,7 +306,7 @@ class TiledImageView(
             self._host_document_sync_pending = False
             self._notify_host_large_image_document_changed()
 
-        QtCore.QTimer.singleShot(0, _flush)
+        safe_single_shot(self, 0, _flush)
 
     def overrideCursor(self, cursor) -> None:
         self._cursor = cursor

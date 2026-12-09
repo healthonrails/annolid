@@ -296,6 +296,24 @@ def _check_file(
                         ),
                     )
                 )
+            if (
+                isinstance(fn, ast.Attribute)
+                and fn.attr == "run"
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id == "subprocess"
+                and not any(kw.arg == "timeout" for kw in node.keywords)
+            ):
+                violations.append(
+                    RatchetViolation(
+                        rule="subprocess_missing_timeout",
+                        path=rel,
+                        line=node.lineno,
+                        message=(
+                            "Pass an explicit timeout= argument to subprocess.run() "
+                            "so external commands cannot hang indefinitely."
+                        ),
+                    )
+                )
 
     return violations
 

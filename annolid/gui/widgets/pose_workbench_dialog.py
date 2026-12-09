@@ -21,7 +21,7 @@ from typing import Any, Callable, List, Optional
 from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.annotation.pose_schema import find_pose_schema_in_dir
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.qt_threads import configure_worker_thread_stack, safe_single_shot
 from annolid.gui.widgets._qc_ui_helpers import (
     SortableTableWidgetItem,
     apply_status_label_style,
@@ -1874,7 +1874,7 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         self._apply_qc_row_reviewed_style(item.row(), is_checked)
         self._update_qc_reviewed_counter()
         if self.qc_hide_reviewed_cb.isChecked():
-            QtCore.QTimer.singleShot(0, self._render_qc_table)
+            safe_single_shot(self, 0, self._render_qc_table)
 
     def _activate_qc_row(self, row: int, *, mark_reviewed: bool = True) -> None:
         fl = self._qc_flag_for_row(row)
@@ -1894,7 +1894,7 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
             self._update_qc_reviewed_counter()
         self.jumpToFrameRequested.emit(max(0, int(fl.frame_index)))
         if mark_reviewed and self.qc_hide_reviewed_cb.isChecked():
-            QtCore.QTimer.singleShot(0, self._render_qc_table)
+            safe_single_shot(self, 0, self._render_qc_table)
 
     def _on_qc_table_double_clicked(self, row: int, _col: int) -> None:
         self._activate_qc_row(row, mark_reviewed=True)

@@ -90,7 +90,7 @@ def test_compress_and_rescale_guards_in_place_overwrite_and_stem_collisions(
 
     recorded_cmds: list[list[str]] = []
 
-    def _fake_run(cmd, check, stdout, stderr, text):
+    def _fake_run(cmd, check, stdout, stderr, text, timeout=None):
         _ = check, stdout, stderr, text
         recorded_cmds.append(list(cmd))
         Path(cmd[-1]).write_bytes(b"encoded")
@@ -130,7 +130,7 @@ def test_compress_and_rescale_cleans_temp_file_on_failure_and_handles_missing_ff
     monkeypatch.setattr(videos_mod, "get_video_fps", lambda _p: 24.0)
     monkeypatch.setattr(videos_mod, "_probe_video_duration_ms", lambda _p: None)
 
-    def _failing_run(cmd, check, stdout, stderr, text):
+    def _failing_run(cmd, check, stdout, stderr, text, timeout=None):
         _ = check, stdout, stderr, text
         Path(cmd[-1]).write_bytes(b"partial-corrupt")
         raise subprocess.CalledProcessError(1, cmd, stderr="encoder failure")
@@ -142,7 +142,7 @@ def test_compress_and_rescale_cleans_temp_file_on_failure_and_handles_missing_ff
     assert result == {}
     assert list(output_dir.iterdir()) == []
 
-    def _missing_ffmpeg(cmd, check, stdout, stderr, text):
+    def _missing_ffmpeg(cmd, check, stdout, stderr, text, timeout=None):
         _ = cmd, check, stdout, stderr, text
         raise FileNotFoundError("ffmpeg not found")
 
@@ -168,7 +168,7 @@ def test_compress_and_rescale_override_can_explicitly_disable_folder_crop(
 
     captured_cmds: list[list[str]] = []
 
-    def _fake_run(cmd, check, stdout, stderr, text):
+    def _fake_run(cmd, check, stdout, stderr, text, timeout=None):
         _ = check, stdout, stderr, text
         captured_cmds.append(list(cmd))
         return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
@@ -1016,7 +1016,7 @@ def test_compress_and_rescale_audio_fallback_from_missing_aac_to_copy_and_no_aud
     # Case A: missing AAC encoder falls back to -c:a copy on the same video encoder.
     seen_copy_cmds: list[list[str]] = []
 
-    def _missing_aac_then_copy_ok(cmd, check, stdout, stderr, text):
+    def _missing_aac_then_copy_ok(cmd, check, stdout, stderr, text, timeout=None):
         _ = check, stdout, stderr, text
         seen_copy_cmds.append(list(cmd))
         if "aac" in cmd:
@@ -1037,7 +1037,7 @@ def test_compress_and_rescale_audio_fallback_from_missing_aac_to_copy_and_no_aud
     seen_an_cmds: list[list[str]] = []
     warnings_logged: list[str] = []
 
-    def _missing_aac_and_bad_copy(cmd, check, stdout, stderr, text):
+    def _missing_aac_and_bad_copy(cmd, check, stdout, stderr, text, timeout=None):
         _ = check, stdout, stderr, text
         seen_an_cmds.append(list(cmd))
         if "aac" in cmd:

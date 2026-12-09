@@ -14,6 +14,7 @@ from annolid.gui.models_registry import (
     get_runtime_model_registry,
     is_cutie_checkpoint_file,
 )
+from annolid.gui.qt_threads import safe_single_shot
 from annolid.utils.logger import logger
 
 
@@ -195,8 +196,8 @@ class AIModelManager(QtCore.QObject):
             # Refresh registry/custom availability promptly while reusing recent
             # disk discovery within TTL so rapid dropdown clicks stay snappy.
             current = self._combo.currentText()
-            QtCore.QTimer.singleShot(
-                0, lambda: self._refresh_combo(current, force_discovery=False)
+            safe_single_shot(
+                self, 0, lambda: self._refresh_combo(current, force_discovery=False)
             )
             return False
         return super().eventFilter(obj, event)

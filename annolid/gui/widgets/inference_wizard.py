@@ -22,6 +22,7 @@ from annolid.gui.widgets.yolo_training_ui_shared import (
     task_key_to_label,
     yolo_registry_weight_configs,
 )
+from annolid.gui.qt_threads import safe_single_shot
 from annolid.utils.logger import logger
 from annolid.yolo import discover_yolo_checkpoints
 
@@ -1289,7 +1290,7 @@ class InferenceProgressPage(QtWidgets.QWizardPage):
         self.frame_label.setText("")
 
         # Start inference after a short delay
-        QtCore.QTimer.singleShot(200, self._start_inference)
+        safe_single_shot(self, 200, self._start_inference)
 
     def _start_inference(self) -> None:
         wizard = self.wizard()

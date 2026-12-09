@@ -35,7 +35,7 @@ def test_compress_and_rescale_video_falls_back_to_supported_encoder(
 
     attempted_profiles = []
 
-    def _fake_run(cmd, check, stdout, stderr, text):
+    def _fake_run(cmd, check, stdout, stderr, text, timeout=None):
         _ = check, stdout, stderr, text
         if "h264_videotoolbox" in cmd:
             attempted_profiles.append("h264_videotoolbox")
@@ -76,7 +76,7 @@ def test_compress_and_rescale_video_returns_empty_when_all_profiles_fail(
 
     monkeypatch.setattr(videos_mod, "get_video_fps", lambda _p: 15.0)
 
-    def _always_fail(cmd, check, stdout, stderr, text):
+    def _always_fail(cmd, check, stdout, stderr, text, timeout=None):
         _ = check, stdout, stderr, text
         raise subprocess.CalledProcessError(
             returncode=8,
@@ -108,7 +108,7 @@ def test_compress_and_rescale_video_falls_back_when_denoise_filter_parse_fails(
 
     monkeypatch.setattr(videos_mod, "get_video_fps", lambda _p: 15.0)
 
-    def _fake_run(cmd, check, stdout, stderr, text):
+    def _fake_run(cmd, check, stdout, stderr, text, timeout=None):
         _ = check, stdout, stderr, text
         vf = cmd[cmd.index("-vf") + 1]
         if "hqdn3d=" in vf:
@@ -145,7 +145,7 @@ def test_compress_and_rescale_video_supports_single_input_video_path(
 
     monkeypatch.setattr(videos_mod, "get_video_fps", lambda _p: 24.0)
 
-    def _fake_run(cmd, check, stdout, stderr, text):
+    def _fake_run(cmd, check, stdout, stderr, text, timeout=None):
         _ = check, stdout, stderr, text
         return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
 
@@ -187,7 +187,7 @@ def test_simple_fallback_preserves_crop_region_and_even_dimensions(
 
     attempted = {"simple": False}
 
-    def _fake_run(cmd, check, stdout, stderr, text):
+    def _fake_run(cmd, check, stdout, stderr, text, timeout=None):
         _ = check, stdout, stderr, text
         if "-vf" in cmd:
             vf = cmd[cmd.index("-vf") + 1]
@@ -237,7 +237,12 @@ def test_compress_and_rescale_video_reports_progress(
     monkeypatch.setattr(
         videos_mod.subprocess,
         "run",
-        lambda cmd, check, stdout, stderr, text: subprocess.CompletedProcess(
+        lambda cmd,
+        check,
+        stdout,
+        stderr,
+        text,
+        timeout=None: subprocess.CompletedProcess(
             cmd, returncode=0, stdout="", stderr=""
         ),
     )
@@ -556,7 +561,7 @@ def test_compress_and_rescale_video_applies_per_video_overrides(
 
     commands: list[list[str]] = []
 
-    def _fake_run(cmd, check, stdout, stderr, text):
+    def _fake_run(cmd, check, stdout, stderr, text, timeout=None):
         _ = check, stdout, stderr, text
         commands.append(cmd)
         return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")

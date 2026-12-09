@@ -9,6 +9,7 @@ from pathlib import Path
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from qtpy import QtCore, QtGui, QtWidgets
+from annolid.gui.qt_threads import safe_single_shot
 from annolid.gui.qt_compat import configure_compact_combo, palette_color_role
 from qtpy.QtCore import QThreadPool
 
@@ -1205,12 +1206,12 @@ class AIChatWidget(
         self.chat_layout.insertWidget(insert_idx, row_widget)
         self._reflow_single_bubble(bubble)
         self._update_empty_state_visibility()
-        QtCore.QTimer.singleShot(0, self._scroll_to_bottom)
+        safe_single_shot(self, 0, self._scroll_to_bottom)
         return bubble
 
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
         super().resizeEvent(event)
-        QtCore.QTimer.singleShot(0, self._reflow_chat_bubbles)
+        safe_single_shot(self, 0, self._reflow_chat_bubbles)
 
     def _copy_message_text(self, text: str) -> None:
         clipboard = QtGui.QGuiApplication.clipboard()
@@ -1267,8 +1268,8 @@ class AIChatWidget(
         else:
             self.status_label.setText("Message removed from chat view.")
         self._update_empty_state_visibility()
-        QtCore.QTimer.singleShot(0, self._reflow_chat_bubbles)
-        QtCore.QTimer.singleShot(0, self._scroll_to_bottom)
+        safe_single_shot(self, 0, self._reflow_chat_bubbles)
+        safe_single_shot(self, 0, self._scroll_to_bottom)
 
     def _remove_bubble_from_chat_layout(self, bubble: _ChatBubble) -> bool:
         for idx in range(self.chat_layout.count()):
@@ -1561,7 +1562,7 @@ class AIChatWidget(
                 widget.deleteLater()
         self._current_response_bubble = None
         self._update_empty_state_visibility()
-        QtCore.QTimer.singleShot(0, self._scroll_to_bottom)
+        safe_single_shot(self, 0, self._scroll_to_bottom)
 
     def _update_empty_state_visibility(self) -> None:
         self.empty_state_label.setVisible(len(self._iter_chat_bubbles()) == 0)

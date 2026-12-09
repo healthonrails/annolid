@@ -10,6 +10,7 @@ from qtpy import QtCore, QtWidgets
 from annolid.gui.prediction_adapters import resolve_prediction_adapter
 from annolid.gui.workers import FlexibleWorker
 from annolid.infrastructure.filesystem import should_start_predictions_from_frame0
+from annolid.gui.qt_threads import safe_single_shot
 from annolid.utils.logger import logger
 
 __all__ = ["PredictionRunController"]
@@ -824,7 +825,8 @@ class PredictionRunController:
             win, "_prediction_stop_requested", False
         ):
             chunk_to_frame = int(getattr(win, "_prediction_chunk_to_frame", 60))
-            QtCore.QTimer.singleShot(
+            safe_single_shot(
+                win,
                 0,
                 lambda: self._win_method(
                     "predict_from_next_frame", self.predict_from_next_frame
@@ -870,7 +872,8 @@ class PredictionRunController:
                             exc,
                             exc_info=True,
                         )
-                    QtCore.QTimer.singleShot(
+                    safe_single_shot(
+                        win,
                         0,
                         lambda: self._win_method(
                             "predict_from_next_frame", self.predict_from_next_frame
