@@ -5,9 +5,18 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-import sys
 import threading
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    TYPE_CHECKING,
+)
 
 from qtpy import QtCore
 from qtpy.QtCore import QRunnable
@@ -39,11 +48,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+_widget_namespace: Optional[Mapping[str, Any]] = None
+
+
+def _register_widget_namespace(namespace: Optional[Mapping[str, Any]]) -> None:
+    """Register the parent widget module namespace for monkeypatch-compatible lookup."""
+    global _widget_namespace
+    _widget_namespace = namespace
+
+
 def _widget_module_attr(name: str, default: Any) -> Any:
     """Resolve attributes via ``behavior_describe_widget`` so monkeypatches keep working."""
-    mod = sys.modules.get("annolid.gui.widgets.behavior_describe_widget")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
+    if _widget_namespace is not None and name in _widget_namespace:
+        return _widget_namespace[name]
     return default
 
 

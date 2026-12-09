@@ -50,6 +50,7 @@ from annolid.postprocessing.track_qc_checks import (
     _infer_frame_step,
     _observation_iou as _observation_iou,
     _polygon_area as _polygon_area,
+    _register_shapely_polygon_namespace,
     _robust_speed_threshold as _robust_speed_threshold,
     _safe_float,
     _safe_int,
@@ -83,6 +84,8 @@ from annolid.utils.annotation_store import (
 )
 from annolid.utils.body_part_shapes import is_body_part_shape_payload
 from annolid.utils.zone_shapes import is_zone_shape_payload
+
+_register_shapely_polygon_namespace(globals())
 
 __all__ = [
     "TrackQCComputationError",

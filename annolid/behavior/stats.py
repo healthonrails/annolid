@@ -18,7 +18,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from statistics import mean, median, stdev
-import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -54,13 +53,23 @@ __all__ = [
 ]
 
 
+_cohort_namespace: Optional[Mapping[str, Any]] = None
+
+
+def _register_scipy_stats_namespace(
+    namespace: Optional[Mapping[str, Any]],
+) -> None:
+    """Register a parent-module namespace for ``_scipy_stats`` lookup."""
+    global _cohort_namespace
+    _cohort_namespace = namespace
+
+
 def _get_scipy_stats() -> Any:
     """Return active ``scipy.stats``, honoring monkeypatches on stats or cohort."""
     if _scipy_stats is not _DEFAULT_SCIPY_STATS:
         return _scipy_stats
-    cohort_mod = sys.modules.get("annolid.behavior.cohort")
-    if cohort_mod is not None and "_scipy_stats" in cohort_mod.__dict__:
-        cohort_val = cohort_mod.__dict__["_scipy_stats"]
+    if _cohort_namespace is not None and "_scipy_stats" in _cohort_namespace:
+        cohort_val = _cohort_namespace["_scipy_stats"]
         if cohort_val is not _DEFAULT_SCIPY_STATS:
             return cohort_val
     return _scipy_stats

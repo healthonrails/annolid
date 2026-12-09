@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import inspect
 import math
-import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 from PIL import Image
@@ -61,15 +60,23 @@ _LOCAL_DEFAULTS: Dict[str, Any] = {
 }
 
 
+_tracker_namespace: Optional[Mapping[str, Any]] = None
+
+
+def _register_tracker_namespace(namespace: Optional[Mapping[str, Any]]) -> None:
+    """Register the parent tracker module namespace for runtime symbol resolution."""
+    global _tracker_namespace
+    _tracker_namespace = namespace
+
+
 def _resolve_runtime_symbol(name: str, default_loader: Callable[[], Any]) -> Any:
     """Resolve a runtime dependency while honoring monkeypatches on either module."""
     local_val = globals().get(name)
     default_local = _LOCAL_DEFAULTS.get(name)
     if local_val is not None and local_val is not default_local:
         return local_val
-    tracker_mod = sys.modules.get("annolid.tracking.dino_keypoint_tracker")
-    if tracker_mod is not None and hasattr(tracker_mod, name):
-        return getattr(tracker_mod, name)
+    if _tracker_namespace is not None and name in _tracker_namespace:
+        return _tracker_namespace[name]
     if local_val is not None:
         return local_val
     return default_loader()

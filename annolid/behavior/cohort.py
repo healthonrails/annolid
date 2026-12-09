@@ -45,6 +45,7 @@ from annolid.behavior.stats import (
     _midranks_and_ties as _midranks_and_ties,
     _one_way_anova_exact,
     _percentile_linear as _percentile_linear,
+    _register_scipy_stats_namespace,
     _scipy_stats as _scipy_stats,
     _snedecor_f_sf as _snedecor_f_sf,
     _student_t_two_sided_p as _student_t_two_sided_p,
@@ -81,6 +82,8 @@ from annolid.behavior.transitions import (
 )
 from annolid.core.behavior.spec import ProjectSchema
 from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
+
+_register_scipy_stats_namespace(globals())
 
 __all__ = [
     "CohortComputationError",

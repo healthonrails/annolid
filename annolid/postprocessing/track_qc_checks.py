@@ -14,7 +14,6 @@ from itertools import combinations
 import math
 import re
 from statistics import median
-import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
@@ -59,13 +58,23 @@ __all__ = [
 ]
 
 
+_parent_namespace: Optional[Mapping[str, Any]] = None
+
+
+def _register_shapely_polygon_namespace(
+    namespace: Optional[Mapping[str, Any]],
+) -> None:
+    """Register a parent-module namespace for ``_ShapelyPolygon`` lookup."""
+    global _parent_namespace
+    _parent_namespace = namespace
+
+
 def _get_shapely_polygon() -> Any:
     """Return active Shapely ``Polygon`` class, honoring monkeypatches on track_qc."""
     if _ShapelyPolygon is not _DEFAULT_SHAPELY_POLYGON:
         return _ShapelyPolygon
-    tqc_mod = sys.modules.get("annolid.postprocessing.track_qc")
-    if tqc_mod is not None and "_ShapelyPolygon" in tqc_mod.__dict__:
-        tqc_val = tqc_mod.__dict__["_ShapelyPolygon"]
+    if _parent_namespace is not None and "_ShapelyPolygon" in _parent_namespace:
+        tqc_val = _parent_namespace["_ShapelyPolygon"]
         if tqc_val is not _DEFAULT_SHAPELY_POLYGON:
             return tqc_val
     return _ShapelyPolygon

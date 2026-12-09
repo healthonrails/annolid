@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import sys
 from typing import Any, Callable, Optional
 
 from annolid.engine.cli_commands.parsers_agent_runtime import (
@@ -507,8 +506,6 @@ def _make_handler_resolver(
 ) -> Callable[[str], Callable[..., Any]]:
     def _resolve(name: str) -> Callable[..., Any]:
         target = cli_module
-        if target is None:
-            target = sys.modules.get("annolid.engine.cli")
         if target is None:
             from annolid.engine import cli as target
         handler = getattr(target, name)

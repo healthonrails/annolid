@@ -7,7 +7,7 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
 
@@ -348,15 +348,28 @@ def _build_annolid_webengine_page_class():
     return _Page
 
 
+_WEBENGINE_SYNC_LISTENERS: dict[str, Callable[[Any, Any, bool, bool, Any], None]] = {}
+
+
+def _register_webengine_sync_listener(
+    listener: Callable[[Any, Any, bool, bool, Any], None],
+    *,
+    key: Optional[str] = None,
+) -> None:
+    """Register a callback invoked whenever WebEngine globals are lazily updated."""
+    listener_key = key or f"{listener.__module__}.{listener.__qualname__}"
+    _WEBENGINE_SYNC_LISTENERS[listener_key] = listener
+
+
 def _sync_compat_webengine_globals() -> None:
-    impl_mod = sys.modules.get("annolid.gui.widgets.pdf_viewer_impl")
-    if impl_mod is None:
-        return
-    impl_mod.QtWebEngineWidgets = QtWebEngineWidgets  # type: ignore[attr-defined]
-    impl_mod.QtWebChannel = QtWebChannel  # type: ignore[attr-defined]
-    impl_mod._WEBENGINE_AVAILABLE = _WEBENGINE_AVAILABLE  # type: ignore[attr-defined]
-    impl_mod._WEBCHANNEL_AVAILABLE = _WEBCHANNEL_AVAILABLE  # type: ignore[attr-defined]
-    impl_mod._AnnolidWebEnginePage = _AnnolidWebEnginePage  # type: ignore[attr-defined]
+    for listener in tuple(_WEBENGINE_SYNC_LISTENERS.values()):
+        listener(
+            QtWebEngineWidgets,
+            QtWebChannel,
+            _WEBENGINE_AVAILABLE,
+            _WEBCHANNEL_AVAILABLE,
+            _AnnolidWebEnginePage,
+        )
 
 
 def _ensure_webengine_loaded() -> bool:

@@ -45,6 +45,7 @@ from annolid.data.videos import extract_frames_from_video
 from annolid.gui.widgets.behavior_describe_tasks import (
     BehaviorNarrativeTask,
     BehaviorTimelineTask,
+    _register_widget_namespace,
 )
 from annolid.gui.widgets.behavior_segment_dialog import BehaviorSegmentDialog
 from annolid.jobs.tracking_jobs import TrackingSegment
@@ -57,6 +58,8 @@ if TYPE_CHECKING:
     from annolid.gui.widgets.caption import CaptionWidget
 
 logger = logging.getLogger(__name__)
+
+_register_widget_namespace(globals())
 
 SEGMENT_PRE_EXTRACT_LIMIT = 8
 

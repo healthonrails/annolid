@@ -27,6 +27,7 @@ from annolid.infrastructure.capabilities_installer import (
     _installed_pyside6_version as _installed_pyside6_version,
     _pin_abi_sensitive_specs as _pin_abi_sensitive_specs,
     _probe_nvidia_smi as _probe_nvidia_smi,
+    _register_capabilities_namespace as _register_installer_capabilities_namespace,
     _run_streaming_command as _run_streaming_command,
     activate_user_runtime_site as activate_user_runtime_site,
     can_install_in_frozen_user_runtime as can_install_in_frozen_user_runtime,
@@ -43,6 +44,7 @@ from annolid.infrastructure.capabilities_wheelhouse import (
     _install_wheels_from_wheelhouse_pure_python as _install_wheels_from_wheelhouse_pure_python,
     _normalize_dist_name as _normalize_dist_name,
     _read_wheel_requires_dist as _read_wheel_requires_dist,
+    _register_capabilities_namespace as _register_wheelhouse_capabilities_namespace,
     _sha256_file as _sha256_file,
     _spec_dist_name as _spec_dist_name,
     _version_sort_key as _version_sort_key,
@@ -52,6 +54,9 @@ from annolid.infrastructure.capabilities_wheelhouse import (
     resolve_wheelhouse_dir as resolve_wheelhouse_dir,
     verify_wheelhouse_bundle as verify_wheelhouse_bundle,
 )
+
+_register_installer_capabilities_namespace(globals())
+_register_wheelhouse_capabilities_namespace(globals())
 
 
 SpecFinder = Callable[[str], object | None]

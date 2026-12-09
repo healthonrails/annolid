@@ -62,6 +62,7 @@ from annolid.gui.widgets.pdf_web_bridge import (
     _ensure_webengine_loaded,
     _is_benign_pdfjs_console_message,
     _js_literal,
+    _register_webengine_sync_listener,
 )
 from annolid.gui.widgets.webengine_lifecycle import release_webengine_view
 from annolid.services.pdf_parsing import pdf_needs_repair_hint, repair_pdf
@@ -80,6 +81,32 @@ _COMPAT_WEB_BRIDGE_EXPORTS = (
     _js_literal,
     QtWebChannel,
     QtWebEngineWidgets,
+)
+
+
+def _sync_webengine_compat_globals(
+    webengine_widgets: object,
+    webchannel: object,
+    webengine_available: bool,
+    webchannel_available: bool,
+    annolid_page_cls: object,
+) -> None:
+    global \
+        QtWebEngineWidgets, \
+        QtWebChannel, \
+        _WEBENGINE_AVAILABLE, \
+        _WEBCHANNEL_AVAILABLE, \
+        _AnnolidWebEnginePage
+    QtWebEngineWidgets = webengine_widgets  # type: ignore[assignment]
+    QtWebChannel = webchannel  # type: ignore[assignment]
+    _WEBENGINE_AVAILABLE = webengine_available
+    _WEBCHANNEL_AVAILABLE = webchannel_available
+    _AnnolidWebEnginePage = annolid_page_cls
+
+
+_register_webengine_sync_listener(
+    _sync_webengine_compat_globals,
+    key=__name__,
 )
 
 

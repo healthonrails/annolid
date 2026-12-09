@@ -48,6 +48,7 @@ from annolid.tracking.dino_keypoint_geometry import (
 )
 from annolid.tracking.dino_keypoint_processor import (
     DinoKeypointVideoProcessor,
+    _register_tracker_namespace,
     build_keypoint_smoother,
     resolve_video_fps,
 )
@@ -155,6 +156,8 @@ from annolid.utils.files import (
     get_frame_number_from_json as get_frame_number_from_json,
 )
 from annolid.utils.logger import logger
+
+_register_tracker_namespace(globals())
 
 __all__ = [
     "BodyPrior",

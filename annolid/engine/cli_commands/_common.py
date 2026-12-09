@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 from typing import Any, Callable
 
 
@@ -12,9 +11,9 @@ def resolve_cli_callable(
     fallback: Callable[..., Any],
 ) -> Callable[..., Any]:
     """Resolve a CLI handler callable, honoring monkeypatched overrides on ``annolid.engine.cli``."""
-    target = (
-        cli_module if cli_module is not None else sys.modules.get("annolid.engine.cli")
-    )
+    target = cli_module
+    if target is None:
+        from annolid.engine import cli as target
     if target is not None:
         candidate = getattr(target, name, None)
         if callable(candidate):

@@ -23,7 +23,7 @@ import subprocess
 import sys
 import sysconfig
 import threading
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 import zipfile
 
 if TYPE_CHECKING:
@@ -75,11 +75,43 @@ _FROZEN_BUNDLED_DIST_IMPORTS: dict[str, str] = {
 }
 
 
+class _NamespaceProxy:
+    """Read-only attribute view over a registered module namespace dict."""
+
+    def __init__(self, namespace: Mapping[str, Any]) -> None:
+        self._namespace = namespace
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self._namespace[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+    def __dir__(self) -> list[str]:
+        return sorted(self._namespace.keys())
+
+    def __repr__(self) -> str:
+        mod_name = self._namespace.get("__name__", "<namespace>")
+        return f"<_NamespaceProxy {mod_name!r}>"
+
+
+_capabilities_proxy: _NamespaceProxy | None = None
+
+
+def _register_capabilities_namespace(
+    namespace: Mapping[str, Any] | None,
+) -> None:
+    """Register the parent capabilities module namespace for lookup."""
+    global _capabilities_proxy
+    _capabilities_proxy = _NamespaceProxy(namespace) if namespace is not None else None
+
+
 def _capabilities_module(*, load: bool = True) -> Any:
-    mod = sys.modules.get("annolid.infrastructure.capabilities")
-    if mod is None and load:
-        mod = importlib.import_module("annolid.infrastructure.capabilities")
-    return mod
+    if _capabilities_proxy is not None:
+        return _capabilities_proxy
+    if load:
+        return importlib.import_module("annolid.infrastructure.capabilities")
+    return None
 
 
 def _caps_attr(name: str, default: Any, *, load: bool = False) -> Any:
