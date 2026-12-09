@@ -399,9 +399,9 @@ def test_execution_paths_use_layer_imports() -> None:
 
     gui_app = (repo_root / "annolid" / "gui" / "app.py").read_text(encoding="utf-8")
     assert "from annolid.domain import ProjectSchema" in gui_app
+    assert "from annolid.gui.application import create_qapp" in gui_app
     assert (
-        "from annolid.infrastructure.runtime import create_qapp, sanitize_qt_plugin_env"
-        in gui_app
+        "from annolid.infrastructure.runtime import sanitize_qt_plugin_env" in gui_app
     )
     assert "from annolid.infrastructure.runtime import (" in gui_app
     assert "from annolid.gui.features import (" in gui_app
@@ -542,7 +542,12 @@ def test_execution_paths_use_layer_imports() -> None:
     labeling_progress = (
         repo_root / "annolid" / "gui" / "widgets" / "labeling_progress_dashboard.py"
     ).read_text(encoding="utf-8")
-    assert "from annolid.infrastructure import load_labelme_json" in labeling_progress
+    assert _imports_symbol_from(
+        labeling_progress, "annolid.infrastructure", "load_labelme_json"
+    )
+    assert _imports_symbol_from(
+        labeling_progress, "annolid.infrastructure", "AnnotationStore"
+    )
 
     convert_dlc_dialog = (
         repo_root / "annolid" / "gui" / "widgets" / "convert_deeplabcut_dialog.py"
@@ -823,3 +828,84 @@ def test_services_and_infrastructure_respect_layer_boundaries() -> None:
     ):
         src = (repo_root / rel).read_text(encoding="utf-8")
         assert "annolid.gui.rat_ncap_support" not in src
+
+
+def test_infrastructure_never_imports_gui_or_qt() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    forbidden_roots = {"qtpy", "PySide6", "PyQt5", "PyQt6"}
+    offenders: list[str] = []
+    for path in sorted((repo_root / "annolid" / "infrastructure").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            modules: list[str] = []
+            if isinstance(node, ast.ImportFrom) and node.module:
+                modules.append(node.module)
+            elif isinstance(node, ast.Import):
+                modules.extend(alias.name for alias in node.names)
+            for mod in modules:
+                if (
+                    mod == "annolid.gui"
+                    or mod.startswith("annolid.gui.")
+                    or mod.split(".", 1)[0] in forbidden_roots
+                ):
+                    offenders.append(
+                        f"{path.relative_to(repo_root)}:{node.lineno} ({mod})"
+                    )
+    assert not offenders, f"Infrastructure must not import GUI/Qt modules: {offenders}"
+
+
+def test_gui_and_engine_never_import_interfaces() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    offenders: list[str] = []
+    for subdir in ("gui", "engine"):
+        for path in sorted((repo_root / "annolid" / subdir).rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                modules: list[str] = []
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    modules.append(node.module)
+                elif isinstance(node, ast.Import):
+                    modules.extend(alias.name for alias in node.names)
+                for mod in modules:
+                    if mod == "annolid.interfaces" or mod.startswith(
+                        "annolid.interfaces."
+                    ):
+                        offenders.append(
+                            f"{path.relative_to(repo_root)}:{node.lineno} ({mod})"
+                        )
+    assert not offenders, (
+        f"Concrete GUI/engine modules must not import annolid.interfaces: {offenders}"
+    )
+
+
+def test_domain_stays_framework_agnostic() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    forbidden = {
+        "qtpy",
+        "PySide6",
+        "PyQt5",
+        "PyQt6",
+        "torch",
+        "cv2",
+        "annolid.gui",
+        "annolid.interfaces",
+        "annolid.services",
+    }
+    offenders: list[str] = []
+    for path in sorted((repo_root / "annolid" / "domain").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            modules: list[str] = []
+            if isinstance(node, ast.ImportFrom) and node.module:
+                modules.append(node.module)
+            elif isinstance(node, ast.Import):
+                modules.extend(alias.name for alias in node.names)
+            for mod in modules:
+                root = mod.split(".", 1)[0]
+                if root in forbidden or any(
+                    mod == f or mod.startswith(f"{f}.") for f in forbidden
+                ):
+                    offenders.append(
+                        f"{path.relative_to(repo_root)}:{node.lineno} ({mod})"
+                    )
+    assert not offenders, f"Domain layer must stay framework-agnostic: {offenders}"

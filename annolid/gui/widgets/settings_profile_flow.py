@@ -14,9 +14,9 @@ from annolid.gui.widgets.settings_ui_shared import (
     fit_dialog_geometry,
     make_hint_label,
 )
-from annolid.interfaces.memory.adapters.settings_model import SettingsProfile
-from annolid.interfaces.memory.adapters.workspace import WorkspaceMemoryAdapter
+from annolid.domain.memory.settings_model import SettingsProfile
 from annolid.motion.optical_flow import OpticalFlowPreferences
+from annolid.services.memory.workspace import WorkspaceMemoryAdapter
 
 logger = logging.getLogger(__name__)
 

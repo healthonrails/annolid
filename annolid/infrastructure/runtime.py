@@ -236,18 +236,9 @@ def configure_qt_runtime() -> None:
     _configure_macos_stderr_filter()
 
 
-def create_qapp(argv=None):
-    """Create QApplication after QT_API has been selected deterministically."""
-    configure_qt_runtime()
-    from annolid.gui.application import create_qapp as _create_qapp
-
-    return _create_qapp(argv)
-
-
 __all__ = [
     "configure_qt_runtime",
     "configure_qtwebengine_chromium_flags",
     "configure_qtwebengine_resource_paths",
-    "create_qapp",
     "sanitize_qt_plugin_env",
 ]

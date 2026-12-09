@@ -6,7 +6,11 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Optional
+
+from annolid.engine.cli_commands._common import (
+    resolve_cli_callable as _resolve_cli_callable,
+)
 
 __all__ = [
     "_cmd_citations_format",
@@ -19,21 +23,6 @@ __all__ = [
     "_parse_citation_fields",
     "dispatch_runtime_operator_command",
 ]
-
-
-def _resolve_cli_callable(
-    cli_module: Any,
-    name: str,
-    fallback: Callable[..., Any],
-) -> Callable[..., Any]:
-    target = (
-        cli_module if cli_module is not None else sys.modules.get("annolid.engine.cli")
-    )
-    if target is not None:
-        candidate = getattr(target, name, None)
-        if callable(candidate):
-            return candidate
-    return fallback
 
 
 def _cmd_list_models(_: argparse.Namespace) -> int:
@@ -776,7 +765,7 @@ def dispatch_runtime_operator_command(
         return int(sim2real_cli_main(rest))
 
     if head == "memory":
-        from annolid.interfaces.memory.cli import main as memory_cli_main
+        from annolid.services.memory.cli import main as memory_cli_main
 
         return int(memory_cli_main(rest))
 

@@ -8,6 +8,9 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from annolid.engine.cli_commands._common import (
+    resolve_cli_callable as _resolve_cli_callable,
+)
 from annolid.engine.cli_commands.runtime_ops import dispatch_runtime_operator_command
 
 __all__ = [
@@ -64,21 +67,6 @@ __all__ = [
     "_is_private_file_mode",
     "_mode_octal",
 ]
-
-
-def _resolve_cli_callable(
-    cli_module: Any,
-    name: str,
-    fallback: Callable[..., Any],
-) -> Callable[..., Any]:
-    target = (
-        cli_module if cli_module is not None else sys.modules.get("annolid.engine.cli")
-    )
-    if target is not None:
-        candidate = getattr(target, name, None)
-        if callable(candidate):
-            return candidate
-    return fallback
 
 
 def _cmd_validate_agent_output(args: argparse.Namespace) -> int:

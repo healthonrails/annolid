@@ -77,8 +77,9 @@ from annolid.jobs.tracking_jobs import TrackingSegment
 from annolid.tracking.configuration import CutieDinoTrackerConfig
 from annolid.gui.behavior_controller import BehaviorController
 from annolid.gui.keypoint_catalog import extract_labels_from_uniq_label_list
+from annolid.gui.application import create_qapp
 from annolid.gui.cli import parse_cli
-from annolid.infrastructure.runtime import create_qapp, sanitize_qt_plugin_env
+from annolid.infrastructure.runtime import sanitize_qt_plugin_env
 from annolid.gui.controllers.annotation_controller import AnnotationController
 from annolid.gui.controllers.inference_controller import InferenceController
 from annolid.gui.controllers.menu import MenuController
