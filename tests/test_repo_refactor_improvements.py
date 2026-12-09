@@ -1523,3 +1523,331 @@ def test_second_pass_controller_partial_host_guards_and_mro_hooks(
         AnnotationLoadingMixin._resolve_label_file_cls.__module__
         == "annolid.gui.mixins.annotation_loading_mixin"
     )
+
+
+def test_zero_sys_modules_annolid_lookups_repo_wide() -> None:
+    import re
+
+    repo_root = Path(__file__).resolve().parents[1]
+    pattern = re.compile(r"sys\.modules(?:\.get\(\s*|\[)\s*['\"]annolid\.")
+    offenders: list[str] = []
+    for py_path in sorted((repo_root / "annolid").rglob("*.py")):
+        text = py_path.read_text(encoding="utf-8", errors="ignore")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if pattern.search(line):
+                offenders.append(f"{py_path.relative_to(repo_root)}:{lineno}")
+    assert offenders == [], f"Found remaining sys.modules annolid lookups: {offenders}"
+
+
+def test_namespace_and_listener_registrations_replace_sys_modules_lookups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from annolid.behavior import cohort, stats
+    from annolid.engine import cli as engine_cli
+    from annolid.engine.cli_commands._common import resolve_cli_callable
+    from annolid.engine.cli_commands.parser_builders import _make_handler_resolver
+    from annolid.gui.widgets import (
+        behavior_describe_tasks,
+        behavior_describe_widget,
+        pdf_viewer_impl,
+        pdf_web_bridge,
+    )
+    from annolid.infrastructure import (
+        capabilities,
+        capabilities_installer,
+        capabilities_wheelhouse,
+    )
+    from annolid.postprocessing import track_qc, track_qc_checks
+    from annolid.tracking import dino_keypoint_processor
+
+    # 1. stats -> cohort namespace registration
+    fake_scipy = object()
+    monkeypatch.setattr(cohort, "_scipy_stats", fake_scipy)
+    assert stats._get_scipy_stats() is fake_scipy
+
+    # 2. track_qc_checks -> track_qc namespace registration
+    fake_poly = object()
+    monkeypatch.setattr(track_qc, "_ShapelyPolygon", fake_poly)
+    assert track_qc_checks._get_shapely_polygon() is fake_poly
+
+    # 3. dino_keypoint_processor -> registered tracker namespace (without importing torch)
+    prev_tracker_ns = dino_keypoint_processor._tracker_namespace
+    fake_cv2_video = object()
+    try:
+        dino_keypoint_processor._register_tracker_namespace(
+            {"CV2Video": fake_cv2_video}
+        )
+        assert (
+            dino_keypoint_processor._resolve_runtime_symbol("CV2Video", lambda: None)
+            is fake_cv2_video
+        )
+    finally:
+        dino_keypoint_processor._register_tracker_namespace(prev_tracker_ns)
+
+    # 4. behavior_describe_tasks -> behavior_describe_widget namespace registration
+    fake_widget_video = object()
+    monkeypatch.setattr(behavior_describe_widget, "CV2Video", fake_widget_video)
+    assert behavior_describe_tasks._widget_module_attr("CV2Video", None) is (
+        fake_widget_video
+    )
+
+    # 5. pdf_web_bridge -> pdf_viewer_impl listener sync
+    sentinel_widgets = object()
+    prev_bridge_widgets = pdf_web_bridge.QtWebEngineWidgets
+    prev_impl_widgets = pdf_viewer_impl.QtWebEngineWidgets
+    try:
+        pdf_web_bridge.QtWebEngineWidgets = sentinel_widgets
+        pdf_web_bridge._sync_compat_webengine_globals()
+        assert pdf_viewer_impl.QtWebEngineWidgets is sentinel_widgets
+    finally:
+        pdf_web_bridge.QtWebEngineWidgets = prev_bridge_widgets
+        pdf_web_bridge._sync_compat_webengine_globals()
+        pdf_viewer_impl.QtWebEngineWidgets = prev_impl_widgets
+
+    # 6. capabilities_installer & capabilities_wheelhouse -> capabilities namespace proxy
+    fake_shutil = object()
+    monkeypatch.setattr(capabilities, "shutil", fake_shutil)
+    assert capabilities_installer._capabilities_module(load=False).shutil is fake_shutil
+    assert (
+        capabilities_wheelhouse._capabilities_module(load=False).shutil is fake_shutil
+    )
+
+    # 7. cli_commands -> lazy import of annolid.engine.cli honors monkeypatches
+    fake_handler = lambda *_a, **_kw: 7  # noqa: E731
+    monkeypatch.setattr(engine_cli, "_cmd_list_models", fake_handler)
+    assert resolve_cli_callable(None, "_cmd_list_models", lambda: 0) is fake_handler
+    assert _make_handler_resolver()("_cmd_list_models") is fake_handler
+
+
+def test_third_pass_gui_controllers_exports_unbound_safety_and_behavior(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ast
+    import importlib
+    from types import SimpleNamespace
+
+    from qtpy import QtWidgets
+
+    from annolid.domain import default_behavior_spec
+    from annolid.gui import controllers as gui_controllers
+    from annolid.gui.mixins.color_timeline_mixin import ColorTimelineMixin
+    from annolid.gui.mixins.prediction_execution_mixin import PredictionExecutionMixin
+    from annolid.gui.mixins.project_workflow_mixin import ProjectWorkflowMixin
+    from annolid.gui.mixins.schema_behavior_loader_mixin import (
+        SchemaBehaviorLoaderMixin,
+    )
+
+    # Lazy controller index stays alphabetically sorted.
+    assert list(gui_controllers.__all__) == sorted(gui_controllers.__all__)
+
+    new_controller_specs = (
+        ("BehaviorCatalogController", "behavior_catalog_controller"),
+        ("ColorTimelineController", "color_timeline_controller"),
+        ("PredictionProcessorController", "prediction_processor_controller"),
+        ("SchemaBehaviorLoaderController", "schema_behavior_loader_controller"),
+        ("TrainingWizardController", "training_wizard_controller"),
+    )
+    forbidden_eager = ("pandas", "matplotlib", "annolid.core.agent")
+    for cls_name, mod_stem in new_controller_specs:
+        cls_from_pkg = getattr(gui_controllers, cls_name)
+        mod = importlib.import_module(f"annolid.gui.controllers.{mod_stem}")
+        assert cls_from_pkg is getattr(mod, cls_name)
+
+        mod_path = Path(mod.__file__)
+        tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=str(mod_path))
+        literal_all = None
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "__all__":
+                        literal_all = [elt.value for elt in node.value.elts]
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith(forbidden_eager)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith(forbidden_eager)
+        assert literal_all is not None and literal_all == sorted(literal_all), mod_stem
+        assert list(mod.__all__) == literal_all
+
+    # Unbound mixin calls on raw SimpleNamespace hosts work cleanly.
+    schema_ns = SimpleNamespace(_df_deeplabcut=object())
+    SchemaBehaviorLoaderMixin._clear_deeplabcut_table(schema_ns)
+    assert schema_ns._df_deeplabcut is None
+
+    color_ns = SimpleNamespace(_config={}, settings=None)
+    assert ColorTimelineMixin._set_label_color_override(color_ns, "mouse", "#112233")
+    assert ColorTimelineMixin._get_rgb_by_label(color_ns, "mouse") == (17, 34, 51)
+    assert ColorTimelineMixin._reset_label_color_override(color_ns, "mouse")
+
+    schema_path = tmp_path / "project.annolid.json"
+    catalog_ns = SimpleNamespace(
+        project_schema=default_behavior_spec(),
+        project_schema_path=schema_path,
+    )
+    created = ProjectWorkflowMixin.create_behavior_catalog_item(
+        catalog_ns, code="sniff", name="Sniffing", save=True
+    )
+    assert created["ok"] is True and created["saved"] is True
+    assert schema_path.is_file()
+    updated = ProjectWorkflowMixin.update_behavior_catalog_item(
+        catalog_ns, code="sniff", updates={"name": "Active Sniffing"}, save=False
+    )
+    assert updated["ok"] is True
+    assert updated["behavior"]["name"] == "Active Sniffing"
+    deleted = ProjectWorkflowMixin.delete_behavior_catalog_item(
+        catalog_ns, code="sniff", save=False
+    )
+    assert deleted["ok"] is True
+
+    pred_ns = SimpleNamespace(
+        _pose_schema=SimpleNamespace(
+            keypoints=["left_ear", "right_ear"],
+            symmetry_pairs=[("left_ear", "right_ear")],
+            instances=["mouse_1"],
+            instance_prefix=lambda inst: f"{inst}_",
+        ),
+        _pose_schema_path=str(tmp_path / "pose_schema.json"),
+    )
+    kp_names, kp_path = PredictionExecutionMixin._resolve_pose_schema_args(pred_ns)
+    assert kp_names == ["left_ear", "right_ear"]
+    assert kp_path == str(tmp_path / "pose_schema.json")
+
+    tracker_cfg = SimpleNamespace(symmetry_pairs=(), normalize=lambda: None)
+    PredictionExecutionMixin._apply_pose_schema_to_tracker_config(pred_ns, tracker_cfg)
+    assert ("left_ear", "right_ear") in tracker_cfg.symmetry_pairs
+    assert ("mouse_1_left_ear", "mouse_1_right_ear") in tracker_cfg.symmetry_pairs
+
+    # TrainingWizardController partial-host guard (missing launcher & missing statusBar)
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "warning",
+        lambda _p, _t, text: warnings.append(str(text)),
+    )
+    tw_ctrl = gui_controllers.TrainingWizardController(SimpleNamespace())
+    assert tw_ctrl.start_rcnn_training_from_wizard("maskrcnn", {}) is False
+    tw_ctrl_with_launcher = gui_controllers.TrainingWizardController(
+        SimpleNamespace(_launch_rcnn_training=lambda **_kw: True)
+    )
+    assert (
+        tw_ctrl_with_launcher.start_rcnn_training_from_wizard("maskrcnn", {}) is False
+    )
+    assert len(warnings) == 1 and "COCO dataset" in warnings[0]
+
+
+def test_residual_risk_hardening_binding_listeners_proxies_and_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from qtpy import QtWidgets
+
+    from annolid.domain import default_behavior_spec
+    from annolid.gui.controllers._binding import resolve_window_controller
+    from annolid.gui.mixins.behavior_time_budget_mixin import BehaviorTimeBudgetMixin
+    from annolid.gui.mixins.csv_conversion_mixin import CsvConversionMixin
+    from annolid.gui.mixins.depth_sam_proxy_mixin import DepthSamProxyMixin
+    from annolid.gui.mixins.model_identity_mixin import ModelIdentityMixin
+    from annolid.gui.mixins.project_workflow_mixin import ProjectWorkflowMixin
+    from annolid.gui.mixins.tracking_segment_mixin import TrackingSegmentMixin
+    from annolid.gui.widgets import pdf_web_bridge
+    from annolid.infrastructure import (
+        capabilities,
+        capabilities_installer,
+        capabilities_wheelhouse,
+    )
+
+    # 1. resolve_window_controller honors subclass property override, SimpleNamespace
+    #    property override, and read-only __slots__ hosts without crashing.
+    calls: list[str] = []
+    override_sentinel = SimpleNamespace(show_dialog=lambda: calls.append("override"))
+
+    class _OverridingHost(BehaviorTimeBudgetMixin):
+        @property
+        def behavior_time_budget_controller(self):
+            return override_sentinel
+
+    _OverridingHost().show_behavior_time_budget_dialog()
+    assert calls == ["override"]
+
+    injected_calls: list[str] = []
+    ns_injected = SimpleNamespace(
+        csv_conversion_controller=SimpleNamespace(
+            cleanup_csv_worker=lambda: injected_calls.append("injected")
+        )
+    )
+    CsvConversionMixin._cleanup_csv_worker(ns_injected)
+    assert injected_calls == ["injected"]
+
+    class _SlotsOnlyHost:
+        __slots__ = ()
+
+    transient = resolve_window_controller(
+        _SlotsOnlyHost(),
+        mixin_cls=BehaviorTimeBudgetMixin,
+        prop_name="behavior_time_budget_controller",
+        cache_attr="_behavior_time_budget_controller",
+        factory=lambda host: ("transient", host),
+    )
+    assert transient[0] == "transient"
+
+    # 2. All 5 earlier controller-backed mixins now handle unbound SimpleNamespace calls.
+    info_msgs: list[str] = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "information",
+        lambda _p, _t, text: info_msgs.append(str(text)),
+    )
+    BehaviorTimeBudgetMixin.show_behavior_time_budget_dialog(SimpleNamespace())
+    assert len(info_msgs) == 1
+
+    CsvConversionMixin._cleanup_csv_worker(
+        SimpleNamespace(csv_worker=None, csv_thread=None, _csv_conversion_queue=[])
+    )
+    assert (
+        DepthSamProxyMixin._default_sam3_obj_id_from_selection(SimpleNamespace()) == 1
+    )
+    assert ModelIdentityMixin._resolve_model_family(SimpleNamespace()) == ""
+    TrackingSegmentMixin.set_tracking_ui_state(SimpleNamespace(), False)
+
+    # 3. pdf_web_bridge keyed listener deduplicates on re-registration (e.g. reload).
+    listener_hits: list[str] = []
+    test_key = "test.reload.dedup"
+    try:
+        pdf_web_bridge._register_webengine_sync_listener(
+            lambda *_a: listener_hits.append("first"),
+            key=test_key,
+        )
+        pdf_web_bridge._register_webengine_sync_listener(
+            lambda *_a: listener_hits.append("second"),
+            key=test_key,
+        )
+        pdf_web_bridge._sync_compat_webengine_globals()
+        assert listener_hits == ["second"]
+    finally:
+        pdf_web_bridge._WEBENGINE_SYNC_LISTENERS.pop(test_key, None)
+
+    # 4. Capabilities _NamespaceProxy supports dir() and repr() like a module.
+    _ = capabilities
+    inst_proxy = capabilities_installer._capabilities_module(load=False)
+    whl_proxy = capabilities_wheelhouse._capabilities_module(load=False)
+    for proxy in (inst_proxy, whl_proxy):
+        assert "check_capability" in dir(proxy)
+        assert "annolid.infrastructure.capabilities" in repr(proxy)
+
+    # 5. BehaviorCatalogController.delete_item updates pinned_flags even without loadFlags.
+    partial_host = SimpleNamespace(
+        project_schema=default_behavior_spec(),
+        pinned_flags={"groom": False, "rear": False},
+    )
+    created = ProjectWorkflowMixin.create_behavior_catalog_item(
+        partial_host, code="groom", name="Grooming", save=False
+    )
+    assert created["ok"] is True
+    deleted = ProjectWorkflowMixin.delete_behavior_catalog_item(
+        partial_host, code="groom", save=False
+    )
+    assert deleted["ok"] is True
+    assert "groom" not in partial_host.pinned_flags
+    assert "rear" in partial_host.pinned_flags
