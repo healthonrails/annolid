@@ -15,12 +15,14 @@ from annolid.datasets.coco import materialize_coco_spec_as_yolo
 
 
 def _resolve_labelme_input_dir(input_dir: Path) -> Path:
-    # labelme2coco currently scans only top-level *.json files.
-    # Prefer the user path; fall back to common nested layout: <root>/images/*.json.
-    if any(input_dir.glob("*.json")):
+    # Prefer the user path when it holds standalone *.json or *_annotations.ndjson;
+    # fall back to common nested layout: <root>/images/.
+    if any(input_dir.glob("*.json")) or any(input_dir.glob("*_annotations.ndjson")):
         return input_dir
     images_dir = input_dir / "images"
-    if images_dir.exists() and any(images_dir.glob("*.json")):
+    if images_dir.exists() and (
+        any(images_dir.glob("*.json")) or any(images_dir.glob("*_annotations.ndjson"))
+    ):
         return images_dir
     return input_dir
 

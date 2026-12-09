@@ -885,11 +885,12 @@ def load_real_labelme_records(
         | set(FLY_PART_ID_TO_NAME.values())
     )
 
-    for jf in sorted(real_dir.glob("*.json")):
-        try:
-            payload = json.loads(jf.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
-            logger.debug("Skipping unreadable real LabelMe JSON %s: %s", jf, exc)
+    from annolid.infrastructure import iter_dual_source_frame_records
+
+    for jf, _fnum, payload, _stat_path in iter_dual_source_frame_records(
+        real_dir, recursive=False
+    ):
+        if not isinstance(payload, dict) or not isinstance(payload.get("shapes"), list):
             continue
         img_name = str(payload.get("imagePath") or "")
         img_path = (jf.parent / Path(img_name).name) if img_name else None

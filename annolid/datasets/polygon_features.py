@@ -22,6 +22,7 @@ from annolid.datasets.polygon_utils import (
     polygon_perimeter,
     resample_polygon,
 )
+from annolid.infrastructure import iter_dual_source_frame_records
 from annolid.utils.logger import logger
 
 EXPECTED_LABELS: Tuple[str, str] = ("intruder", "resident")
@@ -84,25 +85,24 @@ def resolve_motion_indices(
     return _lookup("intruder"), _lookup("resident")
 
 
-def load_frame_polygons(
-    json_path: Path,
+def _extract_frame_polygons_from_data(
+    data: Optional[Dict[str, object]],
     *,
+    context: str,
     normalize: bool = False,
     expected_labels: Sequence[str] = EXPECTED_LABELS,
 ) -> Optional[Tuple[str, List[List[float]], List[List[float]]]]:
-    """Load behavior label and polygons for intruder/resident from a frame."""
-    data = load_annotation(json_path)
-    if data is None:
+    if not isinstance(data, dict):
         return None
 
-    label = behavior_label(data.get("flags", {}), context=str(json_path))
+    label = behavior_label(data.get("flags", {}), context=context)
     if label is None:
         return None
 
     polygons = polygons_by_label(
         data.get("shapes", []),
         labels=expected_labels,
-        context=str(json_path),
+        context=context,
     )
     intruder_points = polygons.get("intruder", [])
     resident_points = polygons.get("resident", [])
@@ -112,6 +112,22 @@ def load_frame_polygons(
         resident_points = normalize_polygon(resident_points)
 
     return label, intruder_points, resident_points
+
+
+def load_frame_polygons(
+    json_path: Path,
+    *,
+    normalize: bool = False,
+    expected_labels: Sequence[str] = EXPECTED_LABELS,
+) -> Optional[Tuple[str, List[List[float]], List[List[float]]]]:
+    """Load behavior label and polygons for intruder/resident from a frame."""
+    data = load_annotation(json_path)
+    return _extract_frame_polygons_from_data(
+        data,
+        context=str(json_path),
+        normalize=normalize,
+        expected_labels=expected_labels,
+    )
 
 
 def create_dataset(
@@ -133,8 +149,21 @@ def create_dataset(
         prev_distance: Optional[float] = None
         prev_frame_number: Optional[int] = None
 
-        for json_path in sorted(video_folder.glob("*.json")):
-            frame_data = load_frame_polygons(json_path, normalize=False)
+        dual_entries = list(
+            iter_dual_source_frame_records(video_folder, recursive=False)
+        )
+        dual_entries.sort(
+            key=lambda item: (
+                item[1] if item[1] is not None else -1,
+                item[0].name,
+            )
+        )
+        for json_path, dual_frame_num, payload, _stat_path in dual_entries:
+            frame_data = _extract_frame_polygons_from_data(
+                payload,
+                context=str(json_path),
+                normalize=False,
+            )
             if frame_data is None:
                 continue
             label, raw_intruder_points, raw_resident_points = frame_data
@@ -169,7 +198,11 @@ def create_dataset(
             intruder_features = flatten_points(intruder_resampled)
             resident_features = flatten_points(resident_resampled)
 
-            frame_number = frame_number_from_filename(json_path)
+            frame_number = (
+                int(dual_frame_num)
+                if dual_frame_num is not None
+                else frame_number_from_filename(json_path)
+            )
             intruder_motion_index, resident_motion_index = resolve_motion_indices(
                 df_track, frame_number, video_folder.name
             )

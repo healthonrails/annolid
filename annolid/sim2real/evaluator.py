@@ -179,6 +179,16 @@ def _extract_shape_score(shape: Mapping[str, Any]) -> Optional[float]:
     return None
 
 
+_SIM2REAL_NON_LABELME_NAMES = frozenset(
+    {
+        "dataset_manifest.json",
+        "sim2real_state.json",
+        "sim2real_report.json",
+        "evaluation_summary.json",
+    }
+)
+
+
 def _collect_labelme_jsons(pred_dir: Path) -> list[Path]:
     if not pred_dir.exists():
         return []
@@ -187,14 +197,7 @@ def _collect_labelme_jsons(pred_dir: Path) -> list[Path]:
     jsons = sorted(
         p
         for p in pred_dir.rglob("*.json")
-        if p.is_file()
-        and p.name
-        not in {
-            "dataset_manifest.json",
-            "sim2real_state.json",
-            "sim2real_report.json",
-            "evaluation_summary.json",
-        }
+        if p.is_file() and p.name not in _SIM2REAL_NON_LABELME_NAMES
     )
     # Filter to files that look like LabelMe payloads (have "shapes" list).
     valid: list[Path] = []
@@ -206,6 +209,57 @@ def _collect_labelme_jsons(pred_dir: Path) -> list[Path]:
         except Exception:
             continue
     return valid
+
+
+def _collect_labelme_records(pred_dir: Path) -> list[tuple[Path, dict[str, Any]]]:
+    """Collect ``(virtual_path, payload)`` pairs from both ``.json`` and ``*_annotations.ndjson``."""
+    from annolid.infrastructure import AnnotationStore, iter_dual_source_frame_records
+
+    if not pred_dir.exists():
+        return []
+    if pred_dir.is_file():
+        if pred_dir.suffix.lower() == ".json":
+            try:
+                data = json.loads(pred_dir.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("shapes"), list):
+                    return [(pred_dir, data)]
+            except Exception:
+                return []
+            return []
+        if (
+            pred_dir.name.endswith("_annotations.ndjson")
+            or pred_dir.suffix.lower() == ".ndjson"
+        ):
+            prefix = pred_dir.name.removesuffix("_annotations.ndjson").removesuffix(
+                ".ndjson"
+            )
+            records = AnnotationStore(pred_dir).iter_records()
+            items = records.items() if isinstance(records, Mapping) else records
+            out: list[tuple[Path, dict[str, Any]]] = []
+            for fkey, payload in items:
+                if isinstance(payload, dict) and isinstance(
+                    payload.get("shapes"), list
+                ):
+                    try:
+                        fnum = int(fkey)
+                    except (TypeError, ValueError):
+                        continue
+                    vpath = pred_dir.parent / f"{prefix}_{fnum:09d}.json"
+                    out.append((vpath, payload))
+            out.sort(key=lambda item: (_extract_frame_index(item[0], 0), item[0].name))
+            return out
+        return []
+
+    records_out: list[tuple[Path, dict[str, Any]]] = []
+    for vpath, _fnum, payload, _stat_path in iter_dual_source_frame_records(
+        pred_dir, recursive=True
+    ):
+        if vpath.name in _SIM2REAL_NON_LABELME_NAMES:
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("shapes"), list):
+            records_out.append((vpath, payload))
+    records_out.sort(key=lambda item: (_extract_frame_index(item[0], 0), item[0].name))
+    return records_out
 
 
 def _find_results_csv(training_output_dir: Optional[str | Path]) -> Optional[Path]:
@@ -359,15 +413,14 @@ def _evaluate_supervised_pair(
     pred_shapes_by_stem: Mapping[str, list[dict[str, Any]]],
     gt_dir: Path,
 ) -> tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
-    gt_files = _collect_labelme_jsons(gt_dir)
-    if not gt_files:
+    gt_records = _collect_labelme_records(gt_dir)
+    if not gt_records:
         return None, None, None, None
     matched_ious: list[float] = []
     tp = 0
     fp = 0
     fn = 0
-    for jf in gt_files:
-        gt_data = json.loads(jf.read_text(encoding="utf-8"))
+    for jf, gt_data in gt_records:
         gt_boxes = [
             b
             for sh in (gt_data.get("shapes") or [])
@@ -410,16 +463,15 @@ def _evaluate_supervised_keypoints(
     gt_dir: Path,
 ) -> tuple[Optional[float], Optional[float]]:
     """Compute supervised OKS and PCK@0.15-diag when GT LabelMe files contain keypoints."""
-    gt_files = _collect_labelme_jsons(gt_dir)
-    if not gt_files:
+    gt_records = _collect_labelme_records(gt_dir)
+    if not gt_records:
         return None, None
 
     oks_scores: list[float] = []
     pck_hits = 0
     pck_total = 0
 
-    for jf in gt_files:
-        gt_data = json.loads(jf.read_text(encoding="utf-8"))
+    for jf, gt_data in gt_records:
         gt_shapes = [
             sh for sh in (gt_data.get("shapes") or []) if isinstance(sh, Mapping)
         ]
@@ -592,8 +644,7 @@ def evaluate_iteration_outputs(
 
     for v_idx, pred_dir in enumerate(resolved_pred_dirs):
         src_video = resolved_videos[v_idx] if v_idx < len(resolved_videos) else None
-        json_files = _collect_labelme_jsons(pred_dir)
-        json_files.sort(key=lambda p: (_extract_frame_index(p, 0), p.name))
+        frame_records = _collect_labelme_records(pred_dir)
 
         prev_boxes: list[tuple[float, float, float, float]] = []
         vid_frames = 0
@@ -603,14 +654,16 @@ def evaluate_iteration_outputs(
 
         sample_pick = set(
             np.linspace(
-                0, max(0, len(json_files) - 1), num=min(2, len(json_files)), dtype=int
+                0,
+                max(0, len(frame_records) - 1),
+                num=min(2, len(frame_records)),
+                dtype=int,
             ).tolist()
-            if json_files
+            if frame_records
             else []
         )
 
-        for j_idx, jf in enumerate(json_files):
-            payload = json.loads(jf.read_text(encoding="utf-8"))
+        for j_idx, (jf, payload) in enumerate(frame_records):
             shapes = [
                 sh for sh in (payload.get("shapes") or []) if isinstance(sh, Mapping)
             ]

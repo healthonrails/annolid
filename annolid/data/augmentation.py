@@ -1,13 +1,10 @@
-import imageio
-from pathlib import Path
-import pandas as pd
 import collections
-import numpy as np
-from imgaug import augmenters as iaa
-import imgaug as ia
-from imgaug.augmentables.polys import Polygon
+from pathlib import Path
 
-from annolid.utils.annotation_store import load_labelme_json
+from annolid.utils.annotation_store import (
+    iter_dual_source_frame_records,
+    load_labelme_json,
+)
 
 
 class LabelStats:
@@ -16,15 +13,22 @@ class LabelStats:
         self.instance_counter = collections.defaultdict(int)
 
     def count(self):
-        label_files = Path(self.anno_dir).glob("*.json")
-        for lf in label_files:
-            label_file = load_labelme_json(lf)
-            for shape in label_file["shapes"]:
-                label = shape["label"]
-                self.instance_counter[label] += 1
+        for _vpath, _fnum, label_file, _stat_path in iter_dual_source_frame_records(
+            Path(self.anno_dir), recursive=False
+        ):
+            if not isinstance(label_file, dict):
+                continue
+            raw_shapes = label_file.get("shapes")
+            if not isinstance(raw_shapes, list):
+                continue
+            for shape in raw_shapes:
+                if isinstance(shape, dict) and shape.get("label") is not None:
+                    self.instance_counter[shape["label"]] += 1
         return self.instance_counter
 
     def to_table(self):
+        import pandas as pd
+
         count_dict = self.count()
         df = pd.DataFrame(dict(count_dict).items(), columns=["instance_name", "counts"])
         return df.sort_values(by="counts")
@@ -32,6 +36,8 @@ class LabelStats:
 
 class Augmentation(LabelStats):
     def __init__(self, anno_dir):
+        import imgaug as ia
+
         ia.seed(4)
         self.anno_dir = anno_dir
         super(Augmentation, self).__init__(anno_dir)
@@ -40,6 +46,12 @@ class Augmentation(LabelStats):
         self.augment_list = []
 
     def augment(self):
+        import imageio
+        import imgaug as ia
+        from imgaug import augmenters as iaa
+        from imgaug.augmentables.polys import Polygon
+        import numpy as np
+
         few_instances = self.df[self.df["counts"] < self.df["counts"].median()]
         aug_list = list(few_instances["instance_name"])
         label_files = Path(self.anno_dir).glob("*.json")
