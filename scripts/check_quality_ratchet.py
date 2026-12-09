@@ -640,7 +640,7 @@ def _check_file(
 def run_quality_ratchet(
     repo_root: Path,
     *,
-    max_function_loc: int = 500,
+    max_function_loc: int = 470,
 ) -> tuple[int, List[RatchetViolation]]:
     """Scan all non-vendored Python files under ``repo_root / 'annolid'``."""
     pkg_root = repo_root / "annolid"
@@ -683,8 +683,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--max-function-loc",
         type=int,
-        default=500,
-        help="Strict upper bound on function/method line span (default: 500).",
+        default=470,
+        help="Strict upper bound on function/method line span (default: 470).",
     )
     parser.add_argument(
         "--json",

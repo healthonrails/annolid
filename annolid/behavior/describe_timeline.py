@@ -650,6 +650,379 @@ def encode_frame_rgb_to_base64(
     return base64.b64encode(encoded.tobytes()).decode("ascii")
 
 
+def _run_behavior_summary_mode(
+    *,
+    video: Any,
+    resolved_video: Path,
+    resolved_start: int,
+    resolved_end: int,
+    sample_count: int,
+    base_prompt: str,
+    resolved_provider: str,
+    resolved_model: str,
+    inferred_subject: str,
+    cfg_settings: Dict[str, Any],
+    describe_fn: Callable[..., str],
+    request_interval: Optional[float],
+    max_rate_limit_retries: int,
+    sleep_fn: Callable[[Any, float], bool],
+    cancel_event: Optional[threading.Event],
+    emit_progress: Callable[[Dict[str, Any]], None],
+    caption_cancelled_cls: type[Exception],
+) -> Dict[str, Any]:
+    sampled_frames = sample_uniform_frame_indices(
+        resolved_start,
+        resolved_end,
+        max(1, int(sample_count or DEFAULT_BEHAVIOR_SAMPLE_COUNT)),
+    )
+    emit_progress(
+        {
+            "stage": "decoding_frames",
+            "percent": 20,
+            "processed_points": 0,
+            "total_points": len(sampled_frames),
+        }
+    )
+    encoded_images: List[str] = []
+    decoded_frames: List[int] = []
+    for frame_idx in sampled_frames:
+        if cancel_event is not None and cancel_event.is_set():
+            raise caption_cancelled_cls("Cancelled by user.")
+        try:
+            frame_rgb = video.load_frame(frame_idx)
+            encoded_images.append(encode_frame_rgb_to_base64(frame_rgb))
+            decoded_frames.append(frame_idx)
+        except Exception as exc:
+            logger.warning(
+                "Skipping unreadable frame %s in %s: %s",
+                frame_idx,
+                resolved_video,
+                exc,
+            )
+    if not encoded_images:
+        return {
+            "ok": False,
+            "error": "Unable to decode frames for behavior description.",
+            "video_path": str(resolved_video),
+        }
+    emit_progress(
+        {
+            "stage": "model_request",
+            "percent": 60,
+            "processed_points": len(decoded_frames),
+            "total_points": len(sampled_frames),
+        }
+    )
+    description, _, _ = call_describe_with_resilience(
+        describe_fn=describe_fn,
+        image_items=encoded_images,
+        prompt=base_prompt,
+        provider=resolved_provider,
+        model=resolved_model,
+        settings=cfg_settings,
+        cancel_event=cancel_event,
+        stream=False,
+        request_interval_seconds=request_interval,
+        max_rate_limit_retries=max_rate_limit_retries,
+        sleep_fn=sleep_fn,
+    )
+    emit_progress(
+        {
+            "stage": "complete",
+            "percent": 100,
+            "processed_points": len(decoded_frames),
+            "total_points": len(sampled_frames),
+        }
+    )
+    return {
+        "ok": True,
+        "mode": "summary",
+        "video_path": str(resolved_video),
+        "provider": resolved_provider,
+        "model": resolved_model,
+        "subject_term": inferred_subject,
+        "start_frame": int(resolved_start),
+        "end_frame": int(resolved_end),
+        "sampled_frames": list(decoded_frames),
+        "description": str(description or "").strip(),
+    }
+
+
+def _run_behavior_timeline_mode(
+    *,
+    video: Any,
+    resolved_video: Path,
+    total_frames: int,
+    fps: float,
+    resolved_start: int,
+    resolved_end: int,
+    start_s: float,
+    end_s: float,
+    step_seconds: int,
+    batch_size: int,
+    overwrite_existing: bool,
+    base_prompt: str,
+    resolved_provider: str,
+    resolved_model: str,
+    inferred_subject: str,
+    cfg_settings: Dict[str, Any],
+    known_labels: Sequence[str],
+    describe_fn: Callable[..., str],
+    request_interval: Optional[float],
+    max_rate_limit_retries: int,
+    sleep_fn: Callable[[Any, float], bool],
+    cancel_event: Optional[threading.Event],
+    emit_progress: Callable[[Dict[str, Any]], None],
+    caption_cancelled_cls: type[Exception],
+) -> Dict[str, Any]:
+    if fps <= 0:
+        return {
+            "ok": False,
+            "error": "Video FPS is unavailable; timeline mode requires valid FPS.",
+            "video_path": str(resolved_video),
+        }
+    step_s = max(1, int(step_seconds or DEFAULT_BEHAVIOR_TIMELINE_STEP_SECONDS))
+    batch_n = max(1, int(batch_size or DEFAULT_BEHAVIOR_TIMELINE_BATCH_SIZE))
+    raw_points = compute_timeline_points(
+        start_seconds=start_s,
+        end_seconds=end_s,
+        step_seconds=step_s,
+        fps=fps,
+        total_frames=total_frames,
+    )
+    if not raw_points:
+        return {
+            "ok": False,
+            "error": "No timeline points could be computed for the requested range.",
+            "video_path": str(resolved_video),
+        }
+    points = [(frame_idx, format_hhmmss(t)) for frame_idx, t in raw_points]
+    total_points = len(points)
+    existing_map = (
+        {}
+        if bool(overwrite_existing)
+        else load_existing_timeline_point_map(resolved_video)
+    )
+    pending: List[Tuple[int, str]] = []
+    skipped_points: List[Dict[str, Any]] = []
+    for frame_idx, ts in points:
+        existing = existing_map.get(ts)
+        if existing and str(existing.get("description", "")).strip():
+            skipped_points.append(existing)
+        else:
+            pending.append((frame_idx, ts))
+
+    timeline_points: List[Dict[str, Any]] = list(skipped_points)
+    last_frame_idx: Optional[int] = None
+    last_encoded: Optional[str] = None
+    last_request_at = 0.0
+    total_backoffs = 0
+    pending_done = 0
+    batch_images: List[str] = []
+    batch_timestamps: List[str] = []
+    batch_frames: List[int] = []
+
+    def _persist_snapshot() -> Tuple[
+        List[Dict[str, Any]],
+        List[Dict[str, Any]],
+        Optional[Path],
+        Optional[Path],
+        Optional[Path],
+    ]:
+        by_ts: Dict[str, Dict[str, Any]] = {}
+        for row in timeline_points:
+            by_ts[str(row["timestamp"])] = dict(row)
+        sorted_pts = sorted(
+            by_ts.values(),
+            key=lambda item: (int(item["frame"]), str(item["timestamp"])),
+        )
+        intervals = build_timeline_intervals(
+            points=sorted_pts,
+            end_frame=resolved_end,
+            fps=fps,
+        )
+        sidecar_p: Optional[Path] = None
+        csv_p: Optional[Path] = None
+        log_p: Optional[Path] = None
+        if sorted_pts:
+            sidecar_p, csv_p = save_timeline_sidecar(
+                resolved_video,
+                fps=fps,
+                num_frames=total_frames,
+                intervals=intervals,
+                points=sorted_pts,
+                end_frame=resolved_end,
+                step_seconds=step_s,
+                prompt=base_prompt,
+            )
+            log_p = save_timeline_segment_log(
+                resolved_video,
+                fps=fps,
+                intervals=intervals,
+                step_seconds=step_s,
+                prompt=base_prompt,
+                evaluated_segments=total_points,
+                skipped_segments=len(skipped_points),
+                known_labels=known_labels,
+            )
+        return sorted_pts, intervals, sidecar_p, csv_p, log_p
+
+    newly_described = 0
+
+    def _flush() -> None:
+        nonlocal last_request_at, total_backoffs, pending_done, newly_described
+        if not batch_images:
+            return
+        batch_prompt = behavior_prompting.build_behavior_timeline_batch_prompt(
+            batch_timestamps,
+            base_prompt=base_prompt,
+            subject_term=inferred_subject,
+        )
+        batch_text, last_request_at, backoffs = call_describe_with_resilience(
+            describe_fn=describe_fn,
+            image_items=batch_images,
+            prompt=batch_prompt,
+            provider=resolved_provider,
+            model=resolved_model,
+            settings=cfg_settings,
+            cancel_event=cancel_event,
+            stream=False,
+            last_request_at=last_request_at,
+            request_interval_seconds=request_interval,
+            max_rate_limit_retries=max_rate_limit_retries,
+            sleep_fn=sleep_fn,
+        )
+        total_backoffs += backoffs
+        parsed = parse_batch_descriptions(batch_text, batch_timestamps)
+        latest_row: Optional[Dict[str, Any]] = None
+        for idx_in_batch, ts_val in enumerate(batch_timestamps):
+            desc_val = str(parsed.get(ts_val, "")).strip()
+            if not desc_val:
+                continue
+            latest_row = {
+                "frame": int(batch_frames[idx_in_batch]),
+                "timestamp": ts_val,
+                "description": desc_val,
+            }
+            timeline_points.append(latest_row)
+            newly_described += 1
+        pending_done += len(batch_images)
+        _persist_snapshot()
+        processed_now = min(total_points, len(skipped_points) + pending_done)
+        pct = int((processed_now * 100) / max(1, total_points))
+        emit_progress(
+            {
+                "stage": "batch_complete",
+                "percent": pct,
+                "processed_points": processed_now,
+                "total_points": total_points,
+                "skipped_points": len(skipped_points),
+                "latest_point": latest_row,
+            }
+        )
+
+    emit_progress(
+        {
+            "stage": "starting",
+            "percent": int((len(skipped_points) * 100) / max(1, total_points)),
+            "processed_points": len(skipped_points),
+            "total_points": total_points,
+            "skipped_points": len(skipped_points),
+        }
+    )
+
+    rate_limited = False
+    rate_limit_error = ""
+    try:
+        for frame_idx, ts in pending:
+            if cancel_event is not None and cancel_event.is_set():
+                raise caption_cancelled_cls("Cancelled by user.")
+            if frame_idx == last_frame_idx and last_encoded is not None:
+                encoded = last_encoded
+            else:
+                try:
+                    frame_rgb = video.load_frame(frame_idx)
+                    encoded = encode_frame_rgb_to_base64(frame_rgb)
+                except Exception as exc:
+                    logger.warning(
+                        "Skipping unreadable timeline frame %s (%s): %s",
+                        frame_idx,
+                        ts,
+                        exc,
+                    )
+                    pending_done += 1
+                    continue
+                last_frame_idx = frame_idx
+                last_encoded = encoded
+            batch_images.append(encoded)
+            batch_timestamps.append(ts)
+            batch_frames.append(frame_idx)
+            if len(batch_images) >= batch_n:
+                _flush()
+                batch_images.clear()
+                batch_timestamps.clear()
+                batch_frames.clear()
+        if batch_images:
+            if cancel_event is not None and cancel_event.is_set():
+                raise caption_cancelled_cls("Cancelled by user.")
+            _flush()
+    except BehaviorLabelRateLimitError as exc:
+        total_backoffs += int(getattr(exc, "rate_limit_backoffs", 1) or 1)
+        rate_limited = True
+        rate_limit_error = str(exc)
+    except caption_cancelled_cls:
+        sorted_points, intervals, sidecar_path, csv_path, log_path = _persist_snapshot()
+        return {
+            "ok": False,
+            "cancelled": True,
+            "partial": bool(sorted_points),
+            "mode": "timeline",
+            "error": "Behavior description cancelled.",
+            "video_path": str(resolved_video),
+            "described_points": int(len(sorted_points)),
+            "total_points": int(total_points),
+            "points": sorted_points,
+            "intervals": intervals,
+            "sidecar_json": str(sidecar_path) if sidecar_path else "",
+            "timestamps_csv": str(csv_path) if csv_path else "",
+            "behavior_log_json": str(log_path) if log_path else "",
+        }
+
+    sorted_points, intervals, sidecar_path, csv_path, log_path = _persist_snapshot()
+    lines = [f"{row['timestamp']}: {row['description']}" for row in sorted_points]
+    result_payload: Dict[str, Any] = {
+        "ok": (not rate_limited) or (newly_described > 0),
+        "mode": "timeline",
+        "video_path": str(resolved_video),
+        "provider": resolved_provider,
+        "model": resolved_model,
+        "subject_term": inferred_subject,
+        "start_frame": int(resolved_start),
+        "end_frame": int(resolved_end),
+        "step_seconds": int(step_s),
+        "total_points": int(total_points),
+        "skipped_points": int(len(skipped_points)),
+        "described_points": int(len(sorted_points)),
+        "rate_limit_backoffs": int(total_backoffs),
+        "points": sorted_points,
+        "intervals": intervals,
+        "description": "\n".join(lines),
+        "sidecar_json": str(sidecar_path) if sidecar_path else "",
+        "timestamps_csv": str(csv_path) if csv_path else "",
+        "behavior_log_json": str(log_path) if log_path else "",
+    }
+    if rate_limited:
+        result_payload["rate_limited"] = True
+        result_payload["partial"] = True
+        result_payload["warning"] = (
+            f"Paused after provider rate limit with {len(sorted_points)}/{total_points} "
+            "point(s) saved; re-run to resume."
+        )
+        if newly_described == 0:
+            result_payload["error"] = rate_limit_error
+    return result_payload
+
+
 def describe_video_behavior_headless(
     *,
     video_path: str | Path,
@@ -788,332 +1161,52 @@ def describe_video_behavior_headless(
         )
 
         if mode_norm == "summary":
-            sampled_frames = sample_uniform_frame_indices(
-                resolved_start,
-                resolved_end,
-                max(1, int(sample_count or DEFAULT_BEHAVIOR_SAMPLE_COUNT)),
-            )
-            _emit_progress(
-                {
-                    "stage": "decoding_frames",
-                    "percent": 20,
-                    "processed_points": 0,
-                    "total_points": len(sampled_frames),
-                }
-            )
-            encoded_images: List[str] = []
-            decoded_frames: List[int] = []
-            for frame_idx in sampled_frames:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise CaptionCancelledError("Cancelled by user.")
-                try:
-                    frame_rgb = video.load_frame(frame_idx)
-                    encoded_images.append(encode_frame_rgb_to_base64(frame_rgb))
-                    decoded_frames.append(frame_idx)
-                except Exception as exc:
-                    logger.warning(
-                        "Skipping unreadable frame %s in %s: %s",
-                        frame_idx,
-                        resolved_video,
-                        exc,
-                    )
-            if not encoded_images:
-                return {
-                    "ok": False,
-                    "error": "Unable to decode frames for behavior description.",
-                    "video_path": str(resolved_video),
-                }
-            _emit_progress(
-                {
-                    "stage": "model_request",
-                    "percent": 60,
-                    "processed_points": len(decoded_frames),
-                    "total_points": len(sampled_frames),
-                }
-            )
-            description, _, _ = call_describe_with_resilience(
-                describe_fn=describe_fn,
-                image_items=encoded_images,
-                prompt=base_prompt,
-                provider=resolved_provider,
-                model=resolved_model,
-                settings=cfg_settings,
-                cancel_event=cancel_event,
-                stream=False,
-                request_interval_seconds=request_interval,
-                max_rate_limit_retries=max_rate_limit_retries,
-                sleep_fn=sleep_fn,
-            )
-            _emit_progress(
-                {
-                    "stage": "complete",
-                    "percent": 100,
-                    "processed_points": len(decoded_frames),
-                    "total_points": len(sampled_frames),
-                }
-            )
-            return {
-                "ok": True,
-                "mode": "summary",
-                "video_path": str(resolved_video),
-                "provider": resolved_provider,
-                "model": resolved_model,
-                "subject_term": inferred_subject,
-                "start_frame": int(resolved_start),
-                "end_frame": int(resolved_end),
-                "sampled_frames": list(decoded_frames),
-                "description": str(description or "").strip(),
-            }
-
-        # Timeline mode
-        if fps <= 0:
-            return {
-                "ok": False,
-                "error": "Video FPS is unavailable; timeline mode requires valid FPS.",
-                "video_path": str(resolved_video),
-            }
-        step_s = max(1, int(step_seconds or DEFAULT_BEHAVIOR_TIMELINE_STEP_SECONDS))
-        batch_n = max(1, int(batch_size or DEFAULT_BEHAVIOR_TIMELINE_BATCH_SIZE))
-        raw_points = compute_timeline_points(
-            start_seconds=start_s,
-            end_seconds=end_s,
-            step_seconds=step_s,
-            fps=fps,
-            total_frames=total_frames,
-        )
-        if not raw_points:
-            return {
-                "ok": False,
-                "error": "No timeline points could be computed for the requested range.",
-                "video_path": str(resolved_video),
-            }
-        points = [(frame_idx, format_hhmmss(t)) for frame_idx, t in raw_points]
-        total_points = len(points)
-        existing_map = (
-            {}
-            if bool(overwrite_existing)
-            else load_existing_timeline_point_map(resolved_video)
-        )
-        pending: List[Tuple[int, str]] = []
-        skipped_points: List[Dict[str, Any]] = []
-        for frame_idx, ts in points:
-            existing = existing_map.get(ts)
-            if existing and str(existing.get("description", "")).strip():
-                skipped_points.append(existing)
-            else:
-                pending.append((frame_idx, ts))
-
-        timeline_points: List[Dict[str, Any]] = list(skipped_points)
-        last_frame_idx: Optional[int] = None
-        last_encoded: Optional[str] = None
-        last_request_at = 0.0
-        total_backoffs = 0
-        pending_done = 0
-        batch_images: List[str] = []
-        batch_timestamps: List[str] = []
-        batch_frames: List[int] = []
-
-        def _persist_snapshot() -> Tuple[
-            List[Dict[str, Any]],
-            List[Dict[str, Any]],
-            Optional[Path],
-            Optional[Path],
-            Optional[Path],
-        ]:
-            by_ts: Dict[str, Dict[str, Any]] = {}
-            for row in timeline_points:
-                by_ts[str(row["timestamp"])] = dict(row)
-            sorted_pts = sorted(
-                by_ts.values(),
-                key=lambda item: (int(item["frame"]), str(item["timestamp"])),
-            )
-            intervals = build_timeline_intervals(
-                points=sorted_pts,
-                end_frame=resolved_end,
-                fps=fps,
-            )
-            sidecar_p: Optional[Path] = None
-            csv_p: Optional[Path] = None
-            log_p: Optional[Path] = None
-            if sorted_pts:
-                sidecar_p, csv_p = save_timeline_sidecar(
-                    resolved_video,
-                    fps=fps,
-                    num_frames=total_frames,
-                    intervals=intervals,
-                    points=sorted_pts,
-                    end_frame=resolved_end,
-                    step_seconds=step_s,
-                    prompt=base_prompt,
-                )
-                log_p = save_timeline_segment_log(
-                    resolved_video,
-                    fps=fps,
-                    intervals=intervals,
-                    step_seconds=step_s,
-                    prompt=base_prompt,
-                    evaluated_segments=total_points,
-                    skipped_segments=len(skipped_points),
-                    known_labels=known_labels,
-                )
-            return sorted_pts, intervals, sidecar_p, csv_p, log_p
-
-        newly_described = 0
-
-        def _flush() -> None:
-            nonlocal last_request_at, total_backoffs, pending_done, newly_described
-            if not batch_images:
-                return
-            batch_prompt = behavior_prompting.build_behavior_timeline_batch_prompt(
-                batch_timestamps,
+            return _run_behavior_summary_mode(
+                video=video,
+                resolved_video=resolved_video,
+                resolved_start=resolved_start,
+                resolved_end=resolved_end,
+                sample_count=sample_count,
                 base_prompt=base_prompt,
-                subject_term=inferred_subject,
-            )
-            batch_text, last_request_at, backoffs = call_describe_with_resilience(
+                resolved_provider=resolved_provider,
+                resolved_model=resolved_model,
+                inferred_subject=inferred_subject,
+                cfg_settings=cfg_settings,
                 describe_fn=describe_fn,
-                image_items=batch_images,
-                prompt=batch_prompt,
-                provider=resolved_provider,
-                model=resolved_model,
-                settings=cfg_settings,
-                cancel_event=cancel_event,
-                stream=False,
-                last_request_at=last_request_at,
-                request_interval_seconds=request_interval,
+                request_interval=request_interval,
                 max_rate_limit_retries=max_rate_limit_retries,
                 sleep_fn=sleep_fn,
-            )
-            total_backoffs += backoffs
-            parsed = parse_batch_descriptions(batch_text, batch_timestamps)
-            latest_row: Optional[Dict[str, Any]] = None
-            for idx_in_batch, ts_val in enumerate(batch_timestamps):
-                desc_val = str(parsed.get(ts_val, "")).strip()
-                if not desc_val:
-                    continue
-                latest_row = {
-                    "frame": int(batch_frames[idx_in_batch]),
-                    "timestamp": ts_val,
-                    "description": desc_val,
-                }
-                timeline_points.append(latest_row)
-                newly_described += 1
-            pending_done += len(batch_images)
-            _persist_snapshot()
-            processed_now = min(total_points, len(skipped_points) + pending_done)
-            pct = int((processed_now * 100) / max(1, total_points))
-            _emit_progress(
-                {
-                    "stage": "batch_complete",
-                    "percent": pct,
-                    "processed_points": processed_now,
-                    "total_points": total_points,
-                    "skipped_points": len(skipped_points),
-                    "latest_point": latest_row,
-                }
+                cancel_event=cancel_event,
+                emit_progress=_emit_progress,
+                caption_cancelled_cls=CaptionCancelledError,
             )
 
-        _emit_progress(
-            {
-                "stage": "starting",
-                "percent": int((len(skipped_points) * 100) / max(1, total_points)),
-                "processed_points": len(skipped_points),
-                "total_points": total_points,
-                "skipped_points": len(skipped_points),
-            }
+        return _run_behavior_timeline_mode(
+            video=video,
+            resolved_video=resolved_video,
+            total_frames=total_frames,
+            fps=fps,
+            resolved_start=resolved_start,
+            resolved_end=resolved_end,
+            start_s=start_s,
+            end_s=end_s,
+            step_seconds=step_seconds,
+            batch_size=batch_size,
+            overwrite_existing=overwrite_existing,
+            base_prompt=base_prompt,
+            resolved_provider=resolved_provider,
+            resolved_model=resolved_model,
+            inferred_subject=inferred_subject,
+            cfg_settings=cfg_settings,
+            known_labels=known_labels,
+            describe_fn=describe_fn,
+            request_interval=request_interval,
+            max_rate_limit_retries=max_rate_limit_retries,
+            sleep_fn=sleep_fn,
+            cancel_event=cancel_event,
+            emit_progress=_emit_progress,
+            caption_cancelled_cls=CaptionCancelledError,
         )
-
-        rate_limited = False
-        rate_limit_error = ""
-        try:
-            for frame_idx, ts in pending:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise CaptionCancelledError("Cancelled by user.")
-                if frame_idx == last_frame_idx and last_encoded is not None:
-                    encoded = last_encoded
-                else:
-                    try:
-                        frame_rgb = video.load_frame(frame_idx)
-                        encoded = encode_frame_rgb_to_base64(frame_rgb)
-                    except Exception as exc:
-                        logger.warning(
-                            "Skipping unreadable timeline frame %s (%s): %s",
-                            frame_idx,
-                            ts,
-                            exc,
-                        )
-                        pending_done += 1
-                        continue
-                    last_frame_idx = frame_idx
-                    last_encoded = encoded
-                batch_images.append(encoded)
-                batch_timestamps.append(ts)
-                batch_frames.append(frame_idx)
-                if len(batch_images) >= batch_n:
-                    _flush()
-                    batch_images.clear()
-                    batch_timestamps.clear()
-                    batch_frames.clear()
-            if batch_images:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise CaptionCancelledError("Cancelled by user.")
-                _flush()
-        except BehaviorLabelRateLimitError as exc:
-            total_backoffs += int(getattr(exc, "rate_limit_backoffs", 1) or 1)
-            rate_limited = True
-            rate_limit_error = str(exc)
-        except CaptionCancelledError:
-            sorted_points, intervals, sidecar_path, csv_path, log_path = (
-                _persist_snapshot()
-            )
-            return {
-                "ok": False,
-                "cancelled": True,
-                "partial": bool(sorted_points),
-                "mode": "timeline",
-                "error": "Behavior description cancelled.",
-                "video_path": str(resolved_video),
-                "described_points": int(len(sorted_points)),
-                "total_points": int(total_points),
-                "points": sorted_points,
-                "intervals": intervals,
-                "sidecar_json": str(sidecar_path) if sidecar_path else "",
-                "timestamps_csv": str(csv_path) if csv_path else "",
-                "behavior_log_json": str(log_path) if log_path else "",
-            }
-
-        sorted_points, intervals, sidecar_path, csv_path, log_path = _persist_snapshot()
-        lines = [f"{row['timestamp']}: {row['description']}" for row in sorted_points]
-        result_payload: Dict[str, Any] = {
-            "ok": (not rate_limited) or (newly_described > 0),
-            "mode": "timeline",
-            "video_path": str(resolved_video),
-            "provider": resolved_provider,
-            "model": resolved_model,
-            "subject_term": inferred_subject,
-            "start_frame": int(resolved_start),
-            "end_frame": int(resolved_end),
-            "step_seconds": int(step_s),
-            "total_points": int(total_points),
-            "skipped_points": int(len(skipped_points)),
-            "described_points": int(len(sorted_points)),
-            "rate_limit_backoffs": int(total_backoffs),
-            "points": sorted_points,
-            "intervals": intervals,
-            "description": "\n".join(lines),
-            "sidecar_json": str(sidecar_path) if sidecar_path else "",
-            "timestamps_csv": str(csv_path) if csv_path else "",
-            "behavior_log_json": str(log_path) if log_path else "",
-        }
-        if rate_limited:
-            result_payload["rate_limited"] = True
-            result_payload["partial"] = True
-            result_payload["warning"] = (
-                f"Paused after provider rate limit with {len(sorted_points)}/{total_points} "
-                "point(s) saved; re-run to resume."
-            )
-            if newly_described == 0:
-                result_payload["error"] = rate_limit_error
-        return result_payload
     except CaptionCancelledError:
         return {
             "ok": False,

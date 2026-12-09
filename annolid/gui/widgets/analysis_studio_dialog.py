@@ -303,458 +303,442 @@ class AnalysisStudioWidget(
 
     def _apply_task_result(self, task_name: str, result: Any) -> None:
         eff_fps = self._effective_fps() or 30.0
-
         if (
             task_name == "report"
             and hasattr(result, "payload")
             and hasattr(result, "html_path")
         ):
-            self._last_report_artifacts = result
-            payload = result.payload
-            src = payload.get("source") or {}
-            sections = payload.get("sections") or {}
-            active_secs = [k for k, v in sections.items() if v is not None]
-            inst_list = (
-                (sections.get("kinematics") or {}).get("instances")
-                or (sections.get("track_qc") or {}).get("instances")
-                or []
-            )
-            overall_status = str(payload.get("overall_status", "PASS"))
-            self.rep_status_val.setText(overall_status)
-            apply_status_label_style(self.rep_status_val, overall_status)
-            self.rep_frames_val.setText(str(src.get("total_frames", 0)))
-            self.rep_fps_val.setText(_fmt_num(src.get("fps"), 2))
-            self.rep_instances_val.setText(str(len(inst_list)))
-            self.rep_sections_val.setText(str(len(active_secs)))
-            self.open_html_btn.setEnabled(result.html_path.is_file())
-            self.open_md_btn.setEnabled(result.markdown_path.is_file())
-            self.open_report_dir_btn.setEnabled(result.output_dir.is_dir())
-            try:
-                md_content = result.markdown_path.read_text(encoding="utf-8")
-                self.report_preview.setMarkdown(md_content)
-            except Exception as exc:
-                logger.debug(
-                    "Failed rendering markdown report preview %s: %s",
-                    result.markdown_path,
-                    exc,
-                )
-                self.report_preview.setPlainText(str(result.html_path))
-            self.status_label.setText(f"Unified report saved to {result.html_path}")
-            return
+            self._apply_report_result(result)
+        elif task_name == "track_qc" and isinstance(result, dict):
+            self._apply_track_qc_result(result)
+        elif task_name == "kinematics":
+            self._apply_kinematics_result(result)
+        elif task_name == "behavior" and isinstance(result, dict):
+            self._apply_behavior_result(result)
+        elif task_name == "irr":
+            self._apply_irr_result(result, eff_fps=eff_fps)
+        elif task_name == "cohort":
+            self._apply_cohort_result(result)
 
-        if task_name == "track_qc" and isinstance(result, dict):
-            self._last_track_qc_result = result
-            tqc = result["track_qc"]
-            gaps = result["gaps"]
-            self.tqc_export_btn.setEnabled(True)
-            self.tqc_queue_btn.setEnabled(bool(tqc.review_queue))
+    def _apply_report_result(self, result: Any) -> None:
+        self._last_report_artifacts = result
+        payload = result.payload
+        src = payload.get("source") or {}
+        sections = payload.get("sections") or {}
+        active_secs = [k for k, v in sections.items() if v is not None]
+        inst_list = (
+            (sections.get("kinematics") or {}).get("instances")
+            or (sections.get("track_qc") or {}).get("instances")
+            or []
+        )
+        overall_status = str(payload.get("overall_status", "PASS"))
+        self.rep_status_val.setText(overall_status)
+        apply_status_label_style(self.rep_status_val, overall_status)
+        self.rep_frames_val.setText(str(src.get("total_frames", 0)))
+        self.rep_fps_val.setText(_fmt_num(src.get("fps"), 2))
+        self.rep_instances_val.setText(str(len(inst_list)))
+        self.rep_sections_val.setText(str(len(active_secs)))
+        self.open_html_btn.setEnabled(result.html_path.is_file())
+        self.open_md_btn.setEnabled(result.markdown_path.is_file())
+        self.open_report_dir_btn.setEnabled(result.output_dir.is_dir())
+        try:
+            md_content = result.markdown_path.read_text(encoding="utf-8")
+            self.report_preview.setMarkdown(md_content)
+        except Exception as exc:
+            logger.debug(
+                "Failed rendering markdown report preview %s: %s",
+                result.markdown_path,
+                exc,
+            )
+            self.report_preview.setPlainText(str(result.html_path))
+        self.status_label.setText(f"Unified report saved to {result.html_path}")
 
-            gate = (
-                "FAIL" if tqc.has_errors else ("WARN" if tqc.warning_count else "PASS")
-            )
-            self.tqc_gate_val.setText(gate)
-            apply_status_label_style(self.tqc_gate_val, gate)
-            self.tqc_errors_val.setText(str(tqc.error_count))
-            apply_status_label_style(
-                self.tqc_errors_val, "error" if tqc.error_count else ""
-            )
-            self.tqc_warnings_val.setText(str(tqc.warning_count))
-            apply_status_label_style(
-                self.tqc_warnings_val, "warning" if tqc.warning_count else ""
-            )
-            self.tqc_bouts_val.setText(str(len(tqc.review_queue)))
-            self.tqc_instances_val.setText(str(len(tqc.instances)))
+    def _apply_track_qc_result(self, result: Dict[str, Any]) -> None:
+        self._last_track_qc_result = result
+        tqc = result["track_qc"]
+        gaps = result["gaps"]
+        self.tqc_export_btn.setEnabled(True)
+        self.tqc_queue_btn.setEnabled(bool(tqc.review_queue))
 
-            gap_stats_by_inst = {
-                str(info.get("instance", "")): info
-                for info in (gaps.get("instances") or [])
-            }
-            _fill_table_rows(
-                self.tqc_instances_table,
+        gate = "FAIL" if tqc.has_errors else ("WARN" if tqc.warning_count else "PASS")
+        self.tqc_gate_val.setText(gate)
+        apply_status_label_style(self.tqc_gate_val, gate)
+        self.tqc_errors_val.setText(str(tqc.error_count))
+        apply_status_label_style(
+            self.tqc_errors_val, "error" if tqc.error_count else ""
+        )
+        self.tqc_warnings_val.setText(str(tqc.warning_count))
+        apply_status_label_style(
+            self.tqc_warnings_val, "warning" if tqc.warning_count else ""
+        )
+        self.tqc_bouts_val.setText(str(len(tqc.review_queue)))
+        self.tqc_instances_val.setText(str(len(tqc.instances)))
+
+        gap_stats_by_inst = {
+            str(info.get("instance", "")): info
+            for info in (gaps.get("instances") or [])
+        }
+        _fill_table_rows(
+            self.tqc_instances_table,
+            [
                 [
-                    [
-                        inst.instance,
-                        inst.observed_frames,
-                        inst.missing_frames,
-                        f"{inst.coverage_ratio * 100.0:.1f}%",
-                        inst.duplicate_frames,
-                        int(
-                            gap_stats_by_inst.get(inst.instance, {}).get(
-                                "gap_count",
-                                sum(
-                                    1
+                    inst.instance,
+                    inst.observed_frames,
+                    inst.missing_frames,
+                    f"{inst.coverage_ratio * 100.0:.1f}%",
+                    inst.duplicate_frames,
+                    int(
+                        gap_stats_by_inst.get(inst.instance, {}).get(
+                            "gap_count",
+                            sum(
+                                1
+                                for iss in tqc.issues
+                                if iss.code == "missing_instance_gap"
+                                and inst.instance in iss.instances
+                            ),
+                        )
+                    ),
+                    int(
+                        gap_stats_by_inst.get(inst.instance, {}).get(
+                            "longest_gap_frames",
+                            max(
+                                (
+                                    int(iss.frame_end) - int(iss.frame_start) + 1
                                     for iss in tqc.issues
                                     if iss.code == "missing_instance_gap"
                                     and inst.instance in iss.instances
                                 ),
-                            )
-                        ),
-                        int(
-                            gap_stats_by_inst.get(inst.instance, {}).get(
-                                "longest_gap_frames",
-                                max(
-                                    (
-                                        int(iss.frame_end) - int(iss.frame_start) + 1
-                                        for iss in tqc.issues
-                                        if iss.code == "missing_instance_gap"
-                                        and inst.instance in iss.instances
-                                    ),
-                                    default=0,
-                                ),
-                            )
-                        ),
-                        _fmt_num(inst.median_speed_px_per_frame, 2),
-                        _fmt_num(inst.max_speed_px_per_frame, 2),
-                    ]
-                    for inst in tqc.instances
-                ],
-            )
-            self.tqc_subtabs.setTabText(2, f"Instances ({len(tqc.instances)})")
+                                default=0,
+                            ),
+                        )
+                    ),
+                    _fmt_num(inst.median_speed_px_per_frame, 2),
+                    _fmt_num(inst.max_speed_px_per_frame, 2),
+                ]
+                for inst in tqc.instances
+            ],
+        )
+        self.tqc_subtabs.setTabText(2, f"Instances ({len(tqc.instances)})")
 
-            self.tqc_code_filter_combo.blockSignals(True)
-            self.tqc_code_filter_combo.clear()
-            self.tqc_code_filter_combo.addItem(
-                f"All Issue Types ({len(tqc.issues)})", "all"
-            )
-            for code, count in sorted(tqc.issue_counts.items()):
-                self.tqc_code_filter_combo.addItem(f"{code} ({count})", code)
-            self.tqc_code_filter_combo.blockSignals(False)
+        self.tqc_code_filter_combo.blockSignals(True)
+        self.tqc_code_filter_combo.clear()
+        self.tqc_code_filter_combo.addItem(
+            f"All Issue Types ({len(tqc.issues)})", "all"
+        )
+        for code, count in sorted(tqc.issue_counts.items()):
+            self.tqc_code_filter_combo.addItem(f"{code} ({count})", code)
+        self.tqc_code_filter_combo.blockSignals(False)
 
-            self._render_track_qc_filtered_tables()
+        self._render_track_qc_filtered_tables()
 
-            gap_rows: List[List[Any]] = []
-            gap_frames: List[int] = []
-            for inst_info in gaps.get("instances") or []:
-                lbl = inst_info.get("instance", "")
-                for g in inst_info.get("gaps") or []:
-                    sf = int(g["start_frame"])
-                    gap_frames.append(sf)
-                    gap_rows.append(
-                        [
-                            lbl,
-                            sf,
-                            int(g["end_frame"]),
-                            int(g["duration_frames"]),
-                            _fmt_num(g.get("duration_seconds"), 3),
-                        ]
-                    )
-            _fill_table_rows(self.tqc_gaps_table, gap_rows, frame_targets=gap_frames)
-            self.tqc_subtabs.setTabText(3, f"Tracking Gaps ({len(gap_rows)})")
-            self.status_label.setText(
-                f"Track QC complete ({gate}): {tqc.error_count} error(s), "
-                f"{tqc.warning_count} warning(s), {len(tqc.review_queue)} review bout(s)."
-            )
-            return
+        gap_rows: List[List[Any]] = []
+        gap_frames: List[int] = []
+        for inst_info in gaps.get("instances") or []:
+            lbl = inst_info.get("instance", "")
+            for g in inst_info.get("gaps") or []:
+                sf = int(g["start_frame"])
+                gap_frames.append(sf)
+                gap_rows.append(
+                    [
+                        lbl,
+                        sf,
+                        int(g["end_frame"]),
+                        int(g["duration_frames"]),
+                        _fmt_num(g.get("duration_seconds"), 3),
+                    ]
+                )
+        _fill_table_rows(self.tqc_gaps_table, gap_rows, frame_targets=gap_frames)
+        self.tqc_subtabs.setTabText(3, f"Tracking Gaps ({len(gap_rows)})")
+        self.status_label.setText(
+            f"Track QC complete ({gate}): {tqc.error_count} error(s), "
+            f"{tqc.warning_count} warning(s), {len(tqc.review_queue)} review bout(s)."
+        )
 
-        if task_name == "kinematics":
-            self._last_kinematics_report = result
-            self.export_kin_events_btn.setEnabled(True)
-            d = result.to_dict()
-            _fill_table_rows(
-                self.kin_instances_table,
+    def _apply_kinematics_result(self, result: Any) -> None:
+        self._last_kinematics_report = result
+        self.export_kin_events_btn.setEnabled(True)
+        d = result.to_dict()
+        _fill_table_rows(
+            self.kin_instances_table,
+            [
                 [
-                    [
-                        r.get("instance", ""),
-                        _fmt_num(r.get("total_distance_px"), 1),
-                        _fmt_num(r.get("total_distance_cm"), 2),
-                        _fmt_num(r.get("mean_speed_px_s"), 2),
-                        _fmt_num(r.get("mean_speed_cm_s"), 2),
-                        _fmt_num(r.get("p95_speed_px_s"), 2),
-                        _fmt_num(
-                            r.get("freezing_percent", r.get("freezing_pct")), 1, "%"
-                        ),
-                        r.get("freezing_bout_count", r.get("freezing_bouts", 0)),
-                        _fmt_num(r.get("straightness_index"), 3),
-                        _fmt_num(r.get("tortuosity"), 2),
-                    ]
-                    for r in (d.get("instances") or [])
-                ],
-            )
-            bouts = d.get("bouts") or []
-            _fill_table_rows(
-                self.kin_bouts_table,
+                    r.get("instance", ""),
+                    _fmt_num(r.get("total_distance_px"), 1),
+                    _fmt_num(r.get("total_distance_cm"), 2),
+                    _fmt_num(r.get("mean_speed_px_s"), 2),
+                    _fmt_num(r.get("mean_speed_cm_s"), 2),
+                    _fmt_num(r.get("p95_speed_px_s"), 2),
+                    _fmt_num(r.get("freezing_percent", r.get("freezing_pct")), 1, "%"),
+                    r.get("freezing_bout_count", r.get("freezing_bouts", 0)),
+                    _fmt_num(r.get("straightness_index"), 3),
+                    _fmt_num(r.get("tortuosity"), 2),
+                ]
+                for r in (d.get("instances") or [])
+            ],
+        )
+        bouts = d.get("bouts") or []
+        _fill_table_rows(
+            self.kin_bouts_table,
+            [
                 [
-                    [
-                        b.get("instance", ""),
-                        b.get("bout_type", b.get("kind", "")),
-                        b.get("start_frame", 0),
-                        b.get("end_frame", 0),
-                        _fmt_num(b.get("start_s"), 2),
-                        _fmt_num(b.get("duration_s"), 2),
-                        _fmt_num(b.get("mean_value", b.get("mean_speed_px_s")), 2),
-                    ]
-                    for b in bouts
-                ],
-                frame_targets=[int(b.get("start_frame", 0)) for b in bouts],
-            )
-            _fill_table_rows(
-                self.kin_pairwise_table,
+                    b.get("instance", ""),
+                    b.get("bout_type", b.get("kind", "")),
+                    b.get("start_frame", 0),
+                    b.get("end_frame", 0),
+                    _fmt_num(b.get("start_s"), 2),
+                    _fmt_num(b.get("duration_s"), 2),
+                    _fmt_num(b.get("mean_value", b.get("mean_speed_px_s")), 2),
+                ]
+                for b in bouts
+            ],
+            frame_targets=[int(b.get("start_frame", 0)) for b in bouts],
+        )
+        _fill_table_rows(
+            self.kin_pairwise_table,
+            [
                 [
-                    [
-                        f"{p.get('instance_a', '')} ↔ {p.get('instance_b', '')}",
-                        p.get("shared_frames", 0),
-                        _fmt_num(p.get("mean_distance_px"), 1),
-                        _fmt_num(p.get("min_distance_px"), 1),
-                        _fmt_num(p.get("mean_distance_cm"), 2),
-                        _fmt_num(
-                            p.get("close_contact_percent", p.get("close_contact_pct")),
-                            1,
-                            "%",
-                        ),
-                        _fmt_num(p.get("velocity_correlation"), 3),
-                    ]
-                    for p in (d.get("pairwise") or [])
-                ],
-            )
-            self.status_label.setText(
-                f"Kinematics complete: {len(d.get('instances') or [])} instance(s), {len(bouts)} bout(s)."
-            )
-            return
+                    f"{p.get('instance_a', '')} ↔ {p.get('instance_b', '')}",
+                    p.get("shared_frames", 0),
+                    _fmt_num(p.get("mean_distance_px"), 1),
+                    _fmt_num(p.get("min_distance_px"), 1),
+                    _fmt_num(p.get("mean_distance_cm"), 2),
+                    _fmt_num(
+                        p.get("close_contact_percent", p.get("close_contact_pct")),
+                        1,
+                        "%",
+                    ),
+                    _fmt_num(p.get("velocity_correlation"), 3),
+                ]
+                for p in (d.get("pairwise") or [])
+            ],
+        )
+        self.status_label.setText(
+            f"Kinematics complete: {len(d.get('instances') or [])} instance(s), {len(bouts)} bout(s)."
+        )
 
-        if task_name == "behavior" and isinstance(result, dict):
-            self._last_behavior_result = result
-            has_intervals = bool(result.get("intervals"))
-            self.export_ethogram_svg_btn.setEnabled(has_intervals)
-            self.export_time_budget_svg_btn.setEnabled(bool(result.get("summary")))
-            self.export_transitions_btn.setEnabled(bool(result.get("transitions")))
-            self.export_beh_qc_btn.setEnabled(result.get("qc") is not None)
-            self.export_boris_formats_btn.setEnabled(bool(result.get("raw_rows")))
-            self.export_beh_xlsx_btn.setEnabled(
-                bool(result.get("summary") or result.get("raw_rows"))
-            )
-            summary = result["summary"]
-            binned = result["binned"]
-            latencies = result.get("latencies") or []
-            qc = result["qc"]
-            _fill_table_rows(
-                self.beh_summary_table,
+    def _apply_behavior_result(self, result: Dict[str, Any]) -> None:
+        self._last_behavior_result = result
+        has_intervals = bool(result.get("intervals"))
+        self.export_ethogram_svg_btn.setEnabled(has_intervals)
+        self.export_time_budget_svg_btn.setEnabled(bool(result.get("summary")))
+        self.export_transitions_btn.setEnabled(bool(result.get("transitions")))
+        self.export_beh_qc_btn.setEnabled(result.get("qc") is not None)
+        self.export_boris_formats_btn.setEnabled(bool(result.get("raw_rows")))
+        self.export_beh_xlsx_btn.setEnabled(
+            bool(result.get("summary") or result.get("raw_rows"))
+        )
+        summary = result["summary"]
+        binned = result["binned"]
+        latencies = result.get("latencies") or []
+        qc = result["qc"]
+        _fill_table_rows(
+            self.beh_summary_table,
+            [
                 [
-                    [
-                        r.subject,
-                        (
-                            f"{r.behavior} ({'|'.join(r.modifiers)})"
-                            if getattr(r, "modifiers", ())
-                            else r.behavior
-                        ),
-                        r.occurrences,
-                        _fmt_num(r.total_duration, 3),
-                        _fmt_num(r.mean_duration, 3),
-                        _fmt_num(r.std_duration, 3),
-                        _fmt_num(r.median_duration, 3),
-                        _fmt_num(r.rate_per_min, 2),
-                        _fmt_num(r.latency_to_first, 3),
-                        _fmt_num(r.percent_of_session, 2, "%"),
-                    ]
-                    for r in summary
-                ],
-            )
-            self.beh_subtabs.setTabText(0, f"Time Budget ({len(summary)})")
-            _fill_table_rows(
-                self.beh_binned_table,
+                    r.subject,
+                    (
+                        f"{r.behavior} ({'|'.join(r.modifiers)})"
+                        if getattr(r, "modifiers", ())
+                        else r.behavior
+                    ),
+                    r.occurrences,
+                    _fmt_num(r.total_duration, 3),
+                    _fmt_num(r.mean_duration, 3),
+                    _fmt_num(r.std_duration, 3),
+                    _fmt_num(r.median_duration, 3),
+                    _fmt_num(r.rate_per_min, 2),
+                    _fmt_num(r.latency_to_first, 3),
+                    _fmt_num(r.percent_of_session, 2, "%"),
+                ]
+                for r in summary
+            ],
+        )
+        self.beh_subtabs.setTabText(0, f"Time Budget ({len(summary)})")
+        _fill_table_rows(
+            self.beh_binned_table,
+            [
                 [
-                    [
-                        idx,
-                        f"{b.bin_start:.1f}–{b.bin_end:.1f}",
-                        b.subject,
-                        (
-                            f"{b.behavior} ({'|'.join(b.modifiers)})"
-                            if getattr(b, "modifiers", ())
-                            else b.behavior
-                        ),
-                        int(getattr(b, "occurrences", 0)),
-                        _fmt_num(b.duration, 3),
-                        _fmt_num(
-                            100.0
-                            * float(b.duration)
-                            / max(1e-9, float(b.bin_end) - float(b.bin_start)),
-                            1,
-                            "%",
-                        ),
-                    ]
-                    for idx, b in enumerate(binned)
-                ],
-            )
-            self.beh_subtabs.setTabText(1, f"Binned ({len(binned)})")
+                    idx,
+                    f"{b.bin_start:.1f}–{b.bin_end:.1f}",
+                    b.subject,
+                    (
+                        f"{b.behavior} ({'|'.join(b.modifiers)})"
+                        if getattr(b, "modifiers", ())
+                        else b.behavior
+                    ),
+                    int(getattr(b, "occurrences", 0)),
+                    _fmt_num(b.duration, 3),
+                    _fmt_num(
+                        100.0
+                        * float(b.duration)
+                        / max(1e-9, float(b.bin_end) - float(b.bin_start)),
+                        1,
+                        "%",
+                    ),
+                ]
+                for idx, b in enumerate(binned)
+            ],
+        )
+        self.beh_subtabs.setTabText(1, f"Binned ({len(binned)})")
 
-            _fill_table_rows(
-                self.beh_latency_table,
+        _fill_table_rows(
+            self.beh_latency_table,
+            [
                 [
-                    [
-                        row.subject,
-                        row.reference_behavior,
-                        row.target_behavior,
-                        row.reference_count,
-                        row.paired_count,
-                        row.censored_count,
-                        _fmt_num(row.first_latency, 3),
-                        _fmt_num(row.mean_latency, 3),
-                        _fmt_num(row.median_latency, 3),
-                        (
-                            f"{row.min_latency:.3f}–{row.max_latency:.3f}"
-                            if row.min_latency is not None
-                            and row.max_latency is not None
-                            else "—"
-                        ),
-                    ]
-                    for row in latencies
-                ],
-            )
-            self.beh_subtabs.setTabText(3, f"Latency ({len(latencies)})")
+                    row.subject,
+                    row.reference_behavior,
+                    row.target_behavior,
+                    row.reference_count,
+                    row.paired_count,
+                    row.censored_count,
+                    _fmt_num(row.first_latency, 3),
+                    _fmt_num(row.mean_latency, 3),
+                    _fmt_num(row.median_latency, 3),
+                    (
+                        f"{row.min_latency:.3f}–{row.max_latency:.3f}"
+                        if row.min_latency is not None and row.max_latency is not None
+                        else "—"
+                    ),
+                ]
+                for row in latencies
+            ],
+        )
+        self.beh_subtabs.setTabText(3, f"Latency ({len(latencies)})")
 
-            qc_status = (
-                "FAILED"
-                if qc.error_count
-                else ("WARN" if qc.warning_count else "PASSED")
-            )
-            schema_note = (
-                " | Project Schema checked" if result.get("used_schema") else ""
-            )
-            self.beh_qc_summary_label.setText(
-                f"Ethogram QC: {qc_status} | Errors: {qc.error_count} | "
-                f"Warnings: {qc.warning_count} | Valid Intervals: {qc.valid_interval_count} | "
-                f"Point Events: {qc.point_event_count}{schema_note}"
-            )
-            apply_status_label_style(self.beh_qc_summary_label, qc_status)
-            self._render_behavior_qc_table()
-            self.status_label.setText(
-                f"Behavior analysis complete ({qc_status}): {len(summary)} subject-behavior row(s), "
-                f"{len(qc.issues)} QC alert(s)."
-            )
-            return
+        qc_status = (
+            "FAILED" if qc.error_count else ("WARN" if qc.warning_count else "PASSED")
+        )
+        schema_note = " | Project Schema checked" if result.get("used_schema") else ""
+        self.beh_qc_summary_label.setText(
+            f"Ethogram QC: {qc_status} | Errors: {qc.error_count} | "
+            f"Warnings: {qc.warning_count} | Valid Intervals: {qc.valid_interval_count} | "
+            f"Point Events: {qc.point_event_count}{schema_note}"
+        )
+        apply_status_label_style(self.beh_qc_summary_label, qc_status)
+        self._render_behavior_qc_table()
+        self.status_label.setText(
+            f"Behavior analysis complete ({qc_status}): {len(summary)} subject-behavior row(s), "
+            f"{len(qc.issues)} QC alert(s)."
+        )
 
-        if task_name == "irr":
-            self._last_irr_report = result
-            self.export_irr_dis_btn.setEnabled(True)
-            d = result.to_dict()
-            self.irr_kappa_val.setText(_fmt_num(d.get("macro_cohens_kappa"), 3))
-            self.irr_fleiss_val.setText(_fmt_num(d.get("macro_fleiss_kappa"), 3))
-            self.irr_alpha_val.setText(_fmt_num(d.get("macro_krippendorff_alpha"), 3))
-            self.irr_f1_val.setText(_fmt_num(d.get("macro_onset_f1"), 3))
-            self.irr_nw_val.setText(
-                _fmt_num(d.get("macro_sequence_similarity"), 1, "%")
-            )
-            _fill_table_rows(
-                self.irr_rows_table,
+    def _apply_irr_result(self, result: Any, *, eff_fps: float) -> None:
+        self._last_irr_report = result
+        self.export_irr_dis_btn.setEnabled(True)
+        d = result.to_dict()
+        self.irr_kappa_val.setText(_fmt_num(d.get("macro_cohens_kappa"), 3))
+        self.irr_fleiss_val.setText(_fmt_num(d.get("macro_fleiss_kappa"), 3))
+        self.irr_alpha_val.setText(_fmt_num(d.get("macro_krippendorff_alpha"), 3))
+        self.irr_f1_val.setText(_fmt_num(d.get("macro_onset_f1"), 3))
+        self.irr_nw_val.setText(_fmt_num(d.get("macro_sequence_similarity"), 1, "%"))
+        _fill_table_rows(
+            self.irr_rows_table,
+            [
                 [
-                    [
-                        r.get("subject", ""),
-                        r.get("behavior", ""),
-                        _fmt_num(r.get("cohens_kappa"), 3),
-                        (
-                            f"[{r['cohens_kappa_ci95_low']:.3f}, {r['cohens_kappa_ci95_high']:.3f}]"
-                            if r.get("cohens_kappa_ci95_low") is not None
-                            and r.get("cohens_kappa_ci95_high") is not None
-                            else "—"
-                        ),
-                        _fmt_num(r.get("krippendorff_alpha"), 3),
-                        _fmt_num(r.get("fleiss_kappa"), 3),
-                        _fmt_num(r.get("pabak"), 3),
-                        _fmt_num(r.get("onset_f1"), 3),
-                    ]
-                    for r in (d.get("rows") or [])
-                ],
-            )
-            dis_list = d.get("disagreements") or []
-            dis_frames = [
-                int(round(float(b.get("start_s", 0.0)) * eff_fps)) for b in dis_list
-            ]
-            _fill_table_rows(
-                self.irr_disagreements_table,
+                    r.get("subject", ""),
+                    r.get("behavior", ""),
+                    _fmt_num(r.get("cohens_kappa"), 3),
+                    (
+                        f"[{r['cohens_kappa_ci95_low']:.3f}, {r['cohens_kappa_ci95_high']:.3f}]"
+                        if r.get("cohens_kappa_ci95_low") is not None
+                        and r.get("cohens_kappa_ci95_high") is not None
+                        else "—"
+                    ),
+                    _fmt_num(r.get("krippendorff_alpha"), 3),
+                    _fmt_num(r.get("fleiss_kappa"), 3),
+                    _fmt_num(r.get("pabak"), 3),
+                    _fmt_num(r.get("onset_f1"), 3),
+                ]
+                for r in (d.get("rows") or [])
+            ],
+        )
+        dis_list = d.get("disagreements") or []
+        dis_frames = [
+            int(round(float(b.get("start_s", 0.0)) * eff_fps)) for b in dis_list
+        ]
+        _fill_table_rows(
+            self.irr_disagreements_table,
+            [
                 [
-                    [
-                        frm,
-                        b.get("subject", ""),
-                        b.get("behavior", ""),
-                        _fmt_num(b.get("start_s"), 2),
-                        _fmt_num(b.get("end_s"), 2),
-                        _fmt_num(b.get("duration_s"), 2),
-                        ", ".join(b.get("raters_active") or []),
-                        ", ".join(b.get("raters_inactive") or []),
-                    ]
-                    for frm, b in zip(dis_frames, dis_list)
-                ],
-                frame_targets=dis_frames,
-            )
-            self.status_label.setText(
-                f"IRR complete across {len(d.get('raters') or [])} raters: {len(dis_list)} disagreement bout(s)."
-            )
-            return
+                    frm,
+                    b.get("subject", ""),
+                    b.get("behavior", ""),
+                    _fmt_num(b.get("start_s"), 2),
+                    _fmt_num(b.get("end_s"), 2),
+                    _fmt_num(b.get("duration_s"), 2),
+                    ", ".join(b.get("raters_active") or []),
+                    ", ".join(b.get("raters_inactive") or []),
+                ]
+                for frm, b in zip(dis_frames, dis_list)
+            ],
+            frame_targets=dis_frames,
+        )
+        self.status_label.setText(
+            f"IRR complete across {len(d.get('raters') or [])} raters: {len(dis_list)} disagreement bout(s)."
+        )
 
-        if task_name == "cohort":
-            self._last_cohort_report = result
-            self.export_cohort_cmp_btn.setEnabled(bool(result.comparisons))
-            self.export_cohort_synthetic_btn.setEnabled(
-                bool(getattr(result, "subject_rows", None))
-            )
-            self.export_cohort_report_btn.setEnabled(True)
-            self.export_cohort_xlsx_btn.setEnabled(True)
-            d = result.to_dict()
-            _fill_table_rows(
-                self.cohort_cmp_table,
+    def _apply_cohort_result(self, result: Any) -> None:
+        self._last_cohort_report = result
+        self.export_cohort_cmp_btn.setEnabled(bool(result.comparisons))
+        self.export_cohort_synthetic_btn.setEnabled(
+            bool(getattr(result, "subject_rows", None))
+        )
+        self.export_cohort_report_btn.setEnabled(True)
+        self.export_cohort_xlsx_btn.setEnabled(True)
+        d = result.to_dict()
+        _fill_table_rows(
+            self.cohort_cmp_table,
+            [
                 [
-                    [
-                        c.get("behavior", ""),
-                        "total_duration_s",
-                        " vs ".join(c.get("groups") or []),
-                        c.get("parametric_test", ""),
-                        _fmt_num(c.get("p_parametric"), 4),
-                        _fmt_num(c.get("q_parametric_bh"), 4),
-                        _fmt_num(c.get("hedges_g"), 3),
-                        _fmt_num(c.get("cliffs_delta"), 3),
-                        (
-                            f"[{c['mean_diff_ci95_low_s']:.3f}, {c['mean_diff_ci95_high_s']:.3f}]"
-                            if c.get("mean_diff_ci95_low_s") is not None
-                            and c.get("mean_diff_ci95_high_s") is not None
-                            else "—"
-                        ),
-                        _fmt_num(c.get("logrank_p_value"), 4),
-                    ]
-                    for c in (d.get("comparisons") or [])
-                ],
-            )
-            _fill_table_rows(
-                self.cohort_summary_table,
+                    c.get("behavior", ""),
+                    "total_duration_s",
+                    " vs ".join(c.get("groups") or []),
+                    c.get("parametric_test", ""),
+                    _fmt_num(c.get("p_parametric"), 4),
+                    _fmt_num(c.get("q_parametric_bh"), 4),
+                    _fmt_num(c.get("hedges_g"), 3),
+                    _fmt_num(c.get("cliffs_delta"), 3),
+                    (
+                        f"[{c['mean_diff_ci95_low_s']:.3f}, {c['mean_diff_ci95_high_s']:.3f}]"
+                        if c.get("mean_diff_ci95_low_s") is not None
+                        and c.get("mean_diff_ci95_high_s") is not None
+                        else "—"
+                    ),
+                    _fmt_num(c.get("logrank_p_value"), 4),
+                ]
+                for c in (d.get("comparisons") or [])
+            ],
+        )
+        _fill_table_rows(
+            self.cohort_summary_table,
+            [
                 [
-                    [
-                        g.get("group", ""),
-                        g.get("behavior", ""),
-                        g.get("n_subjects", 0),
-                        g.get("n_responders", 0),
-                        _fmt_num(g.get("mean_total_duration_s"), 3),
-                        _fmt_num(g.get("sd_total_duration_s"), 3),
-                        _fmt_num(g.get("median_total_duration_s"), 3),
-                        _fmt_num(g.get("median_latency_censored_s"), 3),
-                    ]
-                    for g in (d.get("group_summaries") or [])
-                ],
-            )
-            sig_lookup = {
-                (s.get("group"), s.get("from_behavior"), s.get("to_behavior")): s
-                for s in (d.get("transition_significance") or [])
-            }
-            _fill_table_rows(
-                self.cohort_transitions_table,
+                    g.get("group", ""),
+                    g.get("behavior", ""),
+                    g.get("n_subjects", 0),
+                    g.get("n_responders", 0),
+                    _fmt_num(g.get("mean_total_duration_s"), 3),
+                    _fmt_num(g.get("sd_total_duration_s"), 3),
+                    _fmt_num(g.get("median_total_duration_s"), 3),
+                    _fmt_num(g.get("median_latency_censored_s"), 3),
+                ]
+                for g in (d.get("group_summaries") or [])
+            ],
+        )
+        sig_lookup = {
+            (s.get("group"), s.get("from_behavior"), s.get("to_behavior")): s
+            for s in (d.get("transition_significance") or [])
+        }
+        _fill_table_rows(
+            self.cohort_transitions_table,
+            [
                 [
-                    [
-                        t.get("group", ""),
-                        t.get("from_behavior", ""),
-                        t.get("to_behavior", ""),
-                        t.get("count", 0),
-                        _fmt_num(t.get("probability"), 3),
-                        _fmt_num(t.get("lift"), 3),
-                        _fmt_num(
-                            (
-                                sig_lookup.get(
-                                    (
-                                        t.get("group"),
-                                        t.get("from_behavior"),
-                                        t.get("to_behavior"),
-                                    )
-                                )
-                                or {}
-                            ).get("p_value_two_sided"),
-                            4,
-                        ),
+                    t.get("group", ""),
+                    t.get("from_behavior", ""),
+                    t.get("to_behavior", ""),
+                    t.get("count", 0),
+                    _fmt_num(t.get("probability"), 3),
+                    _fmt_num(t.get("lift"), 3),
+                    _fmt_num(
                         (
                             sig_lookup.get(
                                 (
@@ -764,15 +748,27 @@ class AnalysisStudioWidget(
                                 )
                             )
                             or {}
-                        ).get("direction", "—"),
-                    ]
-                    for t in (d.get("transitions") or [])
-                ],
-            )
-            self.status_label.setText(
-                f"Cohort analysis complete ({d.get('analysis_unit', 'recording')} unit): "
-                f"{len(d.get('comparisons') or [])} comparison row(s)."
-            )
+                        ).get("p_value_two_sided"),
+                        4,
+                    ),
+                    (
+                        sig_lookup.get(
+                            (
+                                t.get("group"),
+                                t.get("from_behavior"),
+                                t.get("to_behavior"),
+                            )
+                        )
+                        or {}
+                    ).get("direction", "—"),
+                ]
+                for t in (d.get("transitions") or [])
+            ],
+        )
+        self.status_label.setText(
+            f"Cohort analysis complete ({d.get('analysis_unit', 'recording')} unit): "
+            f"{len(d.get('comparisons') or [])} comparison row(s)."
+        )
 
     # ------------------------------------------------------------------
     # QC Filtering & Queue Helpers

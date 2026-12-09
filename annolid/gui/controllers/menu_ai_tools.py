@@ -98,6 +98,14 @@ class MenuAiToolsMixin:
     def _ai_and_workflow_action_specs(
         self, settings_profile_specs: dict[str, dict[str, dict]]
     ) -> list[dict]:
+        return [
+            *self._agent_and_assistant_action_specs(),
+            *self._tracking_and_studio_action_specs(),
+            *self._training_and_pose_toggle_action_specs(),
+            *self._three_d_and_remote_action_specs(settings_profile_specs),
+        ]
+
+    def _agent_and_assistant_action_specs(self) -> list[dict]:
         w = self._window
         here = w.here
         return [
@@ -168,6 +176,11 @@ class MenuAiToolsMixin:
                 ),
                 "icon_path": here / "icons/image_editing.svg",
             },
+        ]
+
+    def _tracking_and_studio_action_specs(self) -> list[dict]:
+        w = self._window
+        return [
             {
                 "name": "downsample_video",
                 "text": w.tr("&Downsample Video(s)…"),
@@ -303,6 +316,12 @@ class MenuAiToolsMixin:
                     "Delete predicted annotations before Start Frame and after End Frame while protecting manual seeds and negative frames"
                 ),
             },
+        ]
+
+    def _training_and_pose_toggle_action_specs(self) -> list[dict]:
+        w = self._window
+        here = w.here
+        return [
             {
                 "name": "run_agent",
                 "text": w.tr("Run &Agent Analysis…"),
@@ -432,6 +451,14 @@ class MenuAiToolsMixin:
                 "checkable": True,
                 "checked": bool(getattr(w, "_save_pose_bbox", True)),
             },
+        ]
+
+    def _three_d_and_remote_action_specs(
+        self, settings_profile_specs: dict[str, dict[str, dict]]
+    ) -> list[dict]:
+        w = self._window
+        here = w.here
+        return [
             {
                 "name": "video_depth_anything",
                 "text": w.tr("Video Depth Anything..."),

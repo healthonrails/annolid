@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -511,14 +511,11 @@ class DinoKeypointTracker:
         self._initialize_symmetry_refs(registry)
         self._initialize_instance_spans(registry, mask_lookup)
 
-    def update(
+    def _prepare_update_frame_context(
         self,
         image: Image.Image,
-        mask_lookup: Optional[Dict[str, np.ndarray]] = None,
-    ) -> List[Dict[str, object]]:
-        if self._stop_requested or not self.tracks:
-            return []
-
+        mask_lookup: Optional[Dict[str, np.ndarray]],
+    ) -> Optional[Dict[str, Any]]:
         prev_roi_box = self._roi_box
         feats, scale_x, scale_y, grid_hw = self._prepare_roi_inputs(
             image=image,
@@ -526,7 +523,7 @@ class DinoKeypointTracker:
             polygons=None,
         )
         if self._stop_requested:
-            return []
+            return None
         roi_changed = self._roi_box != prev_roi_box
         grid_h, grid_w = grid_hw
         prev_matching_feats = self._prev_matching_feats
@@ -611,6 +608,54 @@ class DinoKeypointTracker:
             if scoring.tracking_enabled
             else {}
         )
+        return {
+            "feats": feats,
+            "scale_x": scale_x,
+            "scale_y": scale_y,
+            "grid_hw": grid_hw,
+            "roi_changed": roi_changed,
+            "prev_matching_feats": prev_matching_feats,
+            "prev_matching_flat": prev_matching_flat,
+            "context_map": context_map,
+            "patch_centers_x": patch_centers_x,
+            "patch_centers_y": patch_centers_y,
+            "mask_cache": mask_cache,
+            "default_region_feats": default_region_feats,
+            "instance_region_feats": instance_region_feats,
+            "body_priors": body_priors,
+            "active_masks": active_masks,
+            "exclusive_other_masks": exclusive_other_masks,
+            "collapsed_masks": collapsed_masks,
+            "frame_gray": frame_gray,
+            "prev_gray": prev_gray,
+            "get_dense_flow": get_dense_flow,
+            "batched_lk_by_track": batched_lk_by_track,
+            "previous_positions": previous_positions,
+            "scoring": scoring,
+            "instance_context": instance_context,
+        }
+
+    def _collect_update_candidates(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        feats = ctx["feats"]
+        scale_x, scale_y = ctx["scale_x"], ctx["scale_y"]
+        grid_hw = ctx["grid_hw"]
+        grid_h, grid_w = grid_hw
+        roi_changed = ctx["roi_changed"]
+        scoring = ctx["scoring"]
+        context_map = ctx["context_map"]
+        patch_centers_x = ctx["patch_centers_x"]
+        patch_centers_y = ctx["patch_centers_y"]
+        mask_cache = ctx["mask_cache"]
+        default_region_feats = ctx["default_region_feats"]
+        instance_region_feats = ctx["instance_region_feats"]
+        body_priors = ctx["body_priors"]
+        active_masks = ctx["active_masks"]
+        exclusive_other_masks = ctx["exclusive_other_masks"]
+        collapsed_masks = ctx["collapsed_masks"]
+        previous_positions = ctx["previous_positions"]
+        prev_matching_feats = ctx["prev_matching_feats"]
+        prev_matching_flat = ctx["prev_matching_flat"]
+        instance_context = ctx["instance_context"]
 
         track_candidates: Dict[str, List[Candidate]] = {}
         refine_regions: Dict[str, RefineRegion] = {}
@@ -620,6 +665,7 @@ class DinoKeypointTracker:
         base_positions: Dict[str, Tuple[float, float]] = {}
         motion_priors: Dict[str, MotionPrior] = {}
         pixel_flow_by_track: Dict[str, Optional[PixelFlowEstimate]] = {}
+
         for track in self.tracks.values():
             manual_codebook = track.manual_codebook
             if manual_codebook is not None and manual_codebook.device != feats.device:
@@ -664,10 +710,10 @@ class DinoKeypointTracker:
                 mask_pixels=mask_pixels,
                 collapsed_masks=collapsed_masks,
                 previous_positions=previous_positions,
-                prev_gray=prev_gray,
-                frame_gray=frame_gray,
-                dense_flow_provider=get_dense_flow,
-                batched_lk_by_track=batched_lk_by_track,
+                prev_gray=ctx["prev_gray"],
+                frame_gray=ctx["frame_gray"],
+                dense_flow_provider=ctx["get_dense_flow"],
+                batched_lk_by_track=ctx["batched_lk_by_track"],
                 scale_x=scale_x,
                 scale_y=scale_y,
                 grid_hw=grid_hw,
@@ -805,7 +851,24 @@ class DinoKeypointTracker:
             if batch.refine_region is not None:
                 refine_regions[track.key] = batch.refine_region
 
-        assignments = self._resolve_assignments(track_candidates)
+        return {
+            "track_candidates": track_candidates,
+            "refine_regions": refine_regions,
+            "mask_descriptors": mask_descriptors,
+            "mask_patches": mask_patches,
+            "mask_pixels_by_track": mask_pixels_by_track,
+            "base_positions": base_positions,
+            "motion_priors": motion_priors,
+            "pixel_flow_by_track": pixel_flow_by_track,
+        }
+
+    def _finalize_update_assignments(
+        self,
+        ctx: Dict[str, Any],
+        cand_state: Dict[str, Any],
+    ) -> List[Dict[str, object]]:
+        scoring = ctx["scoring"]
+        assignments = self._resolve_assignments(cand_state["track_candidates"])
         instance_rotations = (
             self._estimate_instance_constellation_rotations(
                 assignments, scoring.effective_min_similarity
@@ -820,19 +883,19 @@ class DinoKeypointTracker:
         )
         accepted_visible_by_inst: Dict[str, List[Tuple[str, float, float]]] = {}
         current_visible_positions: Dict[str, Tuple[float, float]] = dict(
-            previous_positions
+            ctx["previous_positions"]
         )
         results_by_key: Dict[str, Dict[str, object]] = {}
 
         for track in ordered_tracks:
-            base_x, base_y = base_positions.get(track.key, (0.0, 0.0))
+            base_x, base_y = cand_state["base_positions"].get(track.key, (0.0, 0.0))
             assignment = assignments.get(track.key)
-            mask_descriptor = mask_descriptors.get(track.key)
-            patch_mask = mask_patches.get(track.key)
-            mask_pixels = mask_pixels_by_track.get(track.key)
-            other_excl = exclusive_other_masks.get(track.instance_label)
-            pixel_flow = pixel_flow_by_track.get(track.key)
-            assignment_prior = motion_priors.get(track.key)
+            mask_descriptor = cand_state["mask_descriptors"].get(track.key)
+            patch_mask = cand_state["mask_patches"].get(track.key)
+            mask_pixels = cand_state["mask_pixels_by_track"].get(track.key)
+            other_excl = ctx["exclusive_other_masks"].get(track.instance_label)
+            pixel_flow = cand_state["pixel_flow_by_track"].get(track.key)
+            assignment_prior = cand_state["motion_priors"].get(track.key)
 
             quality = float(assignment.similarity) if assignment else -1.0
             if assignment is None or quality < scoring.effective_min_similarity:
@@ -859,12 +922,12 @@ class DinoKeypointTracker:
                     keypoint_refine_radius=self.keypoint_refine_radius,
                     use_cluster_refine=scoring.use_cluster_refine,
                     use_pixel_region=scoring.use_pixel_region,
-                    refine_region=refine_regions.get(track.key),
-                    patch_centers_x=patch_centers_x,
-                    patch_centers_y=patch_centers_y,
+                    refine_region=cand_state["refine_regions"].get(track.key),
+                    patch_centers_x=ctx["patch_centers_x"],
+                    patch_centers_y=ctx["patch_centers_y"],
                     pixel_flow=pixel_flow,
                     assignment_prior=assignment_prior,
-                    frame_gray=frame_gray,
+                    frame_gray=ctx["frame_gray"],
                     instance_angle_rad=instance_rotations.get(track.instance_label),
                     refine_from_region_fn=self._refine_keypoint_xy_from_region,
                     refine_from_connected_peak_fn=self._refine_keypoint_xy_from_connected_peak,
@@ -886,7 +949,7 @@ class DinoKeypointTracker:
                     effective_min_similarity=scoring.effective_min_similarity,
                     mask_pixels=mask_pixels,
                     other_excl=other_excl,
-                    collapsed_masks=collapsed_masks,
+                    collapsed_masks=ctx["collapsed_masks"],
                     mask_enforce_position=self.mask_enforce_position,
                     mask_enforce_snap_radius=self.mask_enforce_snap_radius,
                     mask_enforce_reject_outside=self.mask_enforce_reject_outside,
@@ -895,11 +958,11 @@ class DinoKeypointTracker:
                     tracking_enabled=scoring.tracking_enabled,
                     is_fresh_start=self._is_fresh_start,
                     current_visible_positions=current_visible_positions,
-                    instance_context=instance_context,
-                    body_prior=body_priors.get(track.instance_label),
-                    scale_x=scale_x,
-                    scale_y=scale_y,
-                    grid_hw=grid_hw,
+                    instance_context=ctx["instance_context"],
+                    body_prior=ctx["body_priors"].get(track.instance_label),
+                    scale_x=ctx["scale_x"],
+                    scale_y=ctx["scale_y"],
+                    grid_hw=ctx["grid_hw"],
                     point_in_mask_fn=self._point_in_mask,
                     enforce_mask_position_fn=self._enforce_mask_position,
                     should_accept_jump_fn=self._should_accept_jump,
@@ -923,8 +986,8 @@ class DinoKeypointTracker:
                     )
                 else:
                     visible = True
-                    track_feats = instance_region_feats.get(
-                        track.instance_label, default_region_feats
+                    track_feats = ctx["instance_region_feats"].get(
+                        track.instance_label, ctx["default_region_feats"]
                     )
                     update_accepted_track_state(
                         track=track,
@@ -936,16 +999,16 @@ class DinoKeypointTracker:
                         reference_weight=self.reference_weight,
                         velocity_smoothing=scoring.velocity_smoothing,
                         track_feats=track_feats,
-                        context_map=context_map,
+                        context_map=ctx["context_map"],
                         mask_descriptor=mask_descriptor,
                         patch_mask=patch_mask,
-                        body_prior=body_priors.get(track.instance_label),
-                        frame_gray=frame_gray,
+                        body_prior=ctx["body_priors"].get(track.instance_label),
+                        frame_gray=ctx["frame_gray"],
                         use_pixel_region=scoring.use_pixel_region,
                         runtime_config=self.runtime_config,
-                        scale_x=scale_x,
-                        scale_y=scale_y,
-                        grid_hw=grid_hw,
+                        scale_x=ctx["scale_x"],
+                        scale_y=ctx["scale_y"],
+                        grid_hw=ctx["grid_hw"],
                         pixel_to_patch_fn=self._pixel_to_patch,
                         sample_point_descriptor_fn=self._sample_point_descriptor,
                         apply_mask_descriptor_fn=self._apply_mask_descriptor,
@@ -979,12 +1042,26 @@ class DinoKeypointTracker:
                 track.last_position = (float(x), float(y))
             track.quality = max(0.0, min(1.0, quality))
 
-        results = [results_by_key[k] for k in self.tracks if k in results_by_key]
+        return [results_by_key[k] for k in self.tracks if k in results_by_key]
+
+    def update(
+        self,
+        image: Image.Image,
+        mask_lookup: Optional[Dict[str, np.ndarray]] = None,
+    ) -> List[Dict[str, object]]:
+        if self._stop_requested or not self.tracks:
+            return []
+
+        ctx = self._prepare_update_frame_context(image, mask_lookup)
+        if ctx is None:
+            return []
+        cand_state = self._collect_update_candidates(ctx)
+        results = self._finalize_update_assignments(ctx, cand_state)
         self._update_symmetry_midpoints()
 
         if self._is_fresh_start:
             self._is_fresh_start = False  # Clear the fresh start flag
-        self._prev_matching_feats = default_region_feats.detach()
+        self._prev_matching_feats = ctx["default_region_feats"].detach()
         return results
 
     def apply_external_corrections(

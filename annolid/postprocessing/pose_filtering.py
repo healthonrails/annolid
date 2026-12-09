@@ -17,7 +17,7 @@ from pathlib import Path
 import re
 import shutil
 from statistics import median
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -478,6 +478,383 @@ def _smooth_contiguous_runs(
     return out_x, out_y, smoothed_count
 
 
+def _compute_global_median_edge_lengths(
+    vframes_sorted: Sequence[PoseFrame],
+    edges: Sequence[Tuple[str, str]],
+    cfg: PoseFilterConfig,
+) -> Dict[Tuple[str, str], float]:
+    """Compute Stage-1 confidence-filtered fallback median bone lengths across a video."""
+    global_median_edge_len: Dict[Tuple[str, str], float] = {}
+    if not (cfg.enforce_bone_bounds and edges):
+        return global_median_edge_len
+
+    def _point_passes_confidence(pt: Optional[PosePoint]) -> bool:
+        if pt is None or not pt.is_valid or int(pt.visibility) <= 0:
+            return False
+        if (
+            cfg.min_confidence is not None
+            and pt.score is not None
+            and math.isfinite(float(pt.score))
+            and float(pt.score) < float(cfg.min_confidence)
+        ):
+            return False
+        return True
+
+    global_edge_samples: Dict[Tuple[str, str], List[float]] = defaultdict(list)
+    for frame in vframes_sorted:
+        for inst in frame.instances:
+            for a, b in edges:
+                pa = inst.keypoints.get(a)
+                pb = inst.keypoints.get(b)
+                if _point_passes_confidence(pa) and _point_passes_confidence(pb):
+                    assert pa is not None and pb is not None
+                    global_edge_samples[(a, b)].append(
+                        math.hypot(pb.x - pa.x, pb.y - pa.y)
+                    )
+    for edge, vals in global_edge_samples.items():
+        if len(vals) >= 3:
+            m = float(median(vals))
+            if m > 1e-3:
+                global_median_edge_len[edge] = m
+    return global_median_edge_len
+
+
+def _mask_jump_outliers_for_keypoint(
+    frame_indices: np.ndarray,
+    xs: np.ndarray,
+    ys: np.ndarray,
+    valid: np.ndarray,
+    cfg: PoseFilterConfig,
+) -> int:
+    """Stage 2: Mask velocity / jump spikes in-place on ``valid`` and return masked count."""
+    if cfg.max_jump_px is None and cfg.jump_mad_multiplier is None:
+        return 0
+    v_pos = np.where(valid)[0]
+    if v_pos.size < 3:
+        return 0
+
+    step_speeds: List[float] = []
+    for k_i in range(1, v_pos.size):
+        p0, p1 = int(v_pos[k_i - 1]), int(v_pos[k_i])
+        df = max(1, int(frame_indices[p1] - frame_indices[p0]))
+        step_speeds.append(math.hypot(xs[p1] - xs[p0], ys[p1] - ys[p0]) / float(df))
+
+    thr = float(cfg.max_jump_px) if cfg.max_jump_px is not None else None
+    if cfg.jump_mad_multiplier is not None and step_speeds:
+        med_s = float(median(step_speeds))
+        mad_s = float(median([abs(s - med_s) for s in step_speeds]))
+        mad_thr = max(
+            15.0,
+            med_s + float(cfg.jump_mad_multiplier) * max(1.4826 * mad_s, 2.0),
+        )
+        thr = min(thr, mad_thr) if thr is not None else mad_thr
+    if thr is None:
+        return 0
+
+    to_mask: List[int] = []
+    masked_set: set[int] = set()
+    for k_i in range(v_pos.size):
+        cur = int(v_pos[k_i])
+        prev_i = int(v_pos[k_i - 1]) if k_i > 0 else None
+        next_i = int(v_pos[k_i + 1]) if k_i + 1 < v_pos.size else None
+        if prev_i is not None and prev_i in masked_set:
+            prev_i = None
+        if prev_i is not None and next_i is not None:
+            df_prev = max(1, int(frame_indices[cur] - frame_indices[prev_i]))
+            df_next = max(1, int(frame_indices[next_i] - frame_indices[cur]))
+            span = df_prev + df_next
+            alpha = float(df_prev) / float(span)
+            exp_x = xs[prev_i] + alpha * (xs[next_i] - xs[prev_i])
+            exp_y = ys[prev_i] + alpha * (ys[next_i] - ys[prev_i])
+            dev = math.hypot(xs[cur] - exp_x, ys[cur] - exp_y)
+            eff_df = (2.0 * float(df_prev) * float(df_next)) / float(span)
+            if (dev / max(1.0, eff_df)) > thr:
+                to_mask.append(cur)
+                masked_set.add(cur)
+        elif prev_i is None and next_i is not None:
+            df_next = max(1, int(frame_indices[next_i] - frame_indices[cur]))
+            speed_cur_next = math.hypot(
+                xs[next_i] - xs[cur], ys[next_i] - ys[cur]
+            ) / float(df_next)
+            if speed_cur_next > thr:
+                next2_i = int(v_pos[k_i + 2]) if k_i + 2 < v_pos.size else None
+                if next2_i is not None:
+                    df_n12 = max(1, int(frame_indices[next2_i] - frame_indices[next_i]))
+                    speed_n12 = math.hypot(
+                        xs[next2_i] - xs[next_i], ys[next2_i] - ys[next_i]
+                    ) / float(df_n12)
+                    if speed_n12 <= thr:
+                        to_mask.append(cur)
+                        masked_set.add(cur)
+                else:
+                    to_mask.append(cur)
+                    masked_set.add(cur)
+        elif prev_i is not None:
+            df = max(1, int(frame_indices[cur] - frame_indices[prev_i]))
+            if math.hypot(xs[cur] - xs[prev_i], ys[cur] - ys[prev_i]) / float(df) > thr:
+                to_mask.append(cur)
+                masked_set.add(cur)
+
+    for bad_idx in to_mask:
+        valid[bad_idx] = False
+    return len(to_mask)
+
+
+def _mask_bone_length_outliers_for_instance(
+    *,
+    n_frames: int,
+    edges: Sequence[Tuple[str, str]],
+    cfg: PoseFilterConfig,
+    xs_by_kp: Mapping[str, np.ndarray],
+    ys_by_kp: Mapping[str, np.ndarray],
+    stage1_valid_by_kp: Mapping[str, np.ndarray],
+    valid_by_kp: Dict[str, np.ndarray],
+    scores_by_kp: Mapping[str, List[Optional[float]]],
+    global_median_edge_len: Mapping[Tuple[str, str], float],
+) -> int:
+    """Stage 3: Mask anatomical bone-length outliers in-place and return masked count."""
+    if not (cfg.enforce_bone_bounds and edges):
+        return 0
+    inst_median_edge_len: Dict[Tuple[str, str], float] = {}
+    for a, b in edges:
+        if a in stage1_valid_by_kp and b in stage1_valid_by_kp:
+            both = stage1_valid_by_kp[a] & stage1_valid_by_kp[b]
+            if int(np.count_nonzero(both)) >= 3:
+                lengths = np.hypot(
+                    xs_by_kp[b][both] - xs_by_kp[a][both],
+                    ys_by_kp[b][both] - ys_by_kp[a][both],
+                )
+                m = float(np.median(lengths))
+                if m > 1e-3:
+                    inst_median_edge_len[(a, b)] = m
+                    continue
+        fallback_m = global_median_edge_len.get((a, b))
+        if fallback_m is not None:
+            inst_median_edge_len[(a, b)] = fallback_m
+
+    if not inst_median_edge_len:
+        return 0
+
+    masked_bones = 0
+    for t_idx in range(n_frames):
+        bad_votes: Dict[str, int] = defaultdict(int)
+        for a, b in edges:
+            med_len = inst_median_edge_len.get((a, b))
+            if med_len is None:
+                continue
+            if (
+                a not in valid_by_kp
+                or b not in valid_by_kp
+                or not valid_by_kp[a][t_idx]
+                or not valid_by_kp[b][t_idx]
+            ):
+                continue
+            dist = math.hypot(
+                float(xs_by_kp[b][t_idx] - xs_by_kp[a][t_idx]),
+                float(ys_by_kp[b][t_idx] - ys_by_kp[a][t_idx]),
+            )
+            ratio = dist / med_len
+            if (
+                ratio >= cfg.max_edge_stretch_ratio
+                or ratio <= cfg.min_edge_shrink_ratio
+            ):
+                bad_votes[a] += 1
+                bad_votes[b] += 1
+        if bad_votes:
+            max_vote = max(bad_votes.values())
+            candidates = [k for k, v in bad_votes.items() if v == max_vote]
+            if len(candidates) > 1:
+                candidates.sort(
+                    key=lambda kp_n: (
+                        scores_by_kp[kp_n][t_idx]
+                        if scores_by_kp[kp_n][t_idx] is not None
+                        else 1.0
+                    )
+                )
+                to_drop = [candidates[0]]
+            else:
+                to_drop = candidates
+            for kp_drop in to_drop:
+                if valid_by_kp[kp_drop][t_idx]:
+                    valid_by_kp[kp_drop][t_idx] = False
+                    masked_bones += 1
+    return masked_bones
+
+
+def _filter_instance_keypoints(
+    *,
+    inst_name: str,
+    track_id: Optional[int],
+    is_pred_default: bool,
+    all_kps: Sequence[str],
+    edges: Sequence[Tuple[str, str]],
+    frame_indices: np.ndarray,
+    inst_frames: Mapping[int, PoseInstance],
+    cfg: PoseFilterConfig,
+    global_median_edge_len: Mapping[Tuple[str, str], float],
+    filtered_inst_frames: Dict[int, List[PoseInstance]],
+) -> Tuple[int, int, int, int, int, int, List[float]]:
+    """Run Stages 1-5 and reassemble filtered PoseInstances for one instance."""
+    n_frames = int(frame_indices.size)
+    kps_for_inst = list(all_kps)
+    for inst_obj in inst_frames.values():
+        for kp_name in inst_obj.keypoints:
+            if kp_name not in kps_for_inst:
+                kps_for_inst.append(kp_name)
+
+    xs_by_kp: Dict[str, np.ndarray] = {}
+    ys_by_kp: Dict[str, np.ndarray] = {}
+    orig_xs_by_kp: Dict[str, np.ndarray] = {}
+    orig_ys_by_kp: Dict[str, np.ndarray] = {}
+    valid_by_kp: Dict[str, np.ndarray] = {}
+    stage1_valid_by_kp: Dict[str, np.ndarray] = {}
+    scores_by_kp: Dict[str, List[Optional[float]]] = {}
+    vis_by_kp: Dict[str, np.ndarray] = {}
+    interp_by_kp: Dict[str, np.ndarray] = {}
+
+    keypoints_total = 0
+    masked_low_conf = 0
+    masked_jumps = 0
+    gaps_interpolated = 0
+    points_smoothed = 0
+    displacements: List[float] = []
+
+    for kp in kps_for_inst:
+        xs = np.full(n_frames, np.nan, dtype=np.float64)
+        ys = np.full(n_frames, np.nan, dtype=np.float64)
+        valid = np.zeros(n_frames, dtype=bool)
+        vis_arr = np.zeros(n_frames, dtype=np.int32)
+        scores: List[Optional[float]] = [None] * n_frames
+
+        for t_idx, inst_obj in inst_frames.items():
+            pt = inst_obj.keypoints.get(kp)
+            if pt is None or not pt.is_valid or int(pt.visibility) <= 0:
+                continue
+            keypoints_total += 1
+            xs[t_idx] = float(pt.x)
+            ys[t_idx] = float(pt.y)
+            vis_arr[t_idx] = int(pt.visibility)
+            scores[t_idx] = pt.score
+
+            if (
+                cfg.min_confidence is not None
+                and pt.score is not None
+                and math.isfinite(float(pt.score))
+                and float(pt.score) < float(cfg.min_confidence)
+            ):
+                masked_low_conf += 1
+                continue
+            valid[t_idx] = True
+
+        orig_xs_by_kp[kp] = xs.copy()
+        orig_ys_by_kp[kp] = ys.copy()
+        stage1_valid_by_kp[kp] = valid.copy()
+        masked_jumps += _mask_jump_outliers_for_keypoint(
+            frame_indices, xs, ys, valid, cfg
+        )
+
+        xs_by_kp[kp] = xs
+        ys_by_kp[kp] = ys
+        valid_by_kp[kp] = valid
+        scores_by_kp[kp] = scores
+        vis_by_kp[kp] = vis_arr
+
+    masked_bones = _mask_bone_length_outliers_for_instance(
+        n_frames=n_frames,
+        edges=edges,
+        cfg=cfg,
+        xs_by_kp=xs_by_kp,
+        ys_by_kp=ys_by_kp,
+        stage1_valid_by_kp=stage1_valid_by_kp,
+        valid_by_kp=valid_by_kp,
+        scores_by_kp=scores_by_kp,
+        global_median_edge_len=global_median_edge_len,
+    )
+
+    for kp in kps_for_inst:
+        ix, iy, iv, interp_mask = _interpolate_bounded_gaps(
+            frame_indices,
+            xs_by_kp[kp],
+            ys_by_kp[kp],
+            valid_by_kp[kp],
+            mode=cfg.interpolate,
+            max_gap_frames=cfg.max_gap_frames,
+        )
+        gaps_interpolated += int(np.sum(interp_mask))
+        sx, sy, sm_n = _smooth_contiguous_runs(
+            ix, iy, iv, cfg, frame_indices=frame_indices
+        )
+        points_smoothed += sm_n
+
+        for t_idx in range(n_frames):
+            if (
+                iv[t_idx]
+                and not interp_mask[t_idx]
+                and math.isfinite(orig_xs_by_kp[kp][t_idx])
+                and math.isfinite(orig_ys_by_kp[kp][t_idx])
+            ):
+                displacements.append(
+                    math.hypot(
+                        float(sx[t_idx] - orig_xs_by_kp[kp][t_idx]),
+                        float(sy[t_idx] - orig_ys_by_kp[kp][t_idx]),
+                    )
+                )
+
+        xs_by_kp[kp] = sx
+        ys_by_kp[kp] = sy
+        valid_by_kp[kp] = iv
+        interp_by_kp[kp] = interp_mask
+
+    for t_idx in range(n_frames):
+        orig_inst = inst_frames.get(t_idx)
+        kps_out: Dict[str, PosePoint] = {}
+        for kp in kps_for_inst:
+            if not valid_by_kp[kp][t_idx]:
+                continue
+            is_interp = bool(interp_by_kp[kp][t_idx])
+            vis_val = (
+                int(vis_by_kp[kp][t_idx])
+                if vis_by_kp[kp][t_idx] > 0
+                else int(KeypointVisibility.VISIBLE)
+            )
+            score_val = None if is_interp else scores_by_kp[kp][t_idx]
+            kps_out[kp] = PosePoint(
+                x=float(xs_by_kp[kp][t_idx]),
+                y=float(ys_by_kp[kp][t_idx]),
+                score=score_val,
+                visibility=vis_val,
+            )
+        if kps_out:
+            filtered_inst_frames[t_idx].append(
+                PoseInstance(
+                    instance_name=inst_name,
+                    keypoints=kps_out,
+                    track_id=(
+                        orig_inst.track_id if orig_inst is not None else track_id
+                    ),
+                    score=orig_inst.score if orig_inst is not None else None,
+                    is_predicted=(
+                        orig_inst.is_predicted
+                        if orig_inst is not None
+                        else is_pred_default
+                    ),
+                    skeleton_name=(
+                        orig_inst.skeleton_name if orig_inst is not None else None
+                    ),
+                )
+            )
+
+    return (
+        keypoints_total,
+        masked_low_conf,
+        masked_jumps,
+        masked_bones,
+        gaps_interpolated,
+        points_smoothed,
+        displacements,
+    )
+
+
 def filter_pose_dataset(
     dataset: PoseDataset,
     config: Optional[PoseFilterConfig] = None,
@@ -516,7 +893,6 @@ def filter_pose_dataset(
         )
         return copy.deepcopy(dataset), empty_report
 
-    # Group frames by video_index and sort chronologically.
     by_video: Dict[int, List[PoseFrame]] = defaultdict(list)
     for frame in dataset.frames:
         by_video[int(frame.video_index)].append(frame)
@@ -529,7 +905,6 @@ def filter_pose_dataset(
     keypoints_total = 0
     displacements: List[float] = []
     seen_instances: set[Tuple[int, str]] = set()
-
     new_frames: List[PoseFrame] = []
 
     for vid, vframes in sorted(by_video.items()):
@@ -537,9 +912,7 @@ def filter_pose_dataset(
         frame_indices = np.array(
             [int(f.frame_index) for f in vframes_sorted], dtype=np.int64
         )
-        n_frames = len(vframes_sorted)
 
-        # Build dense per-instance, per-keypoint arrays over this video's frame timeline.
         inst_names: List[str] = []
         inst_meta: Dict[str, Tuple[Optional[int], bool]] = {}
         inst_frame_map: Dict[str, Dict[int, PoseInstance]] = defaultdict(dict)
@@ -554,366 +927,40 @@ def filter_pose_dataset(
                     inst_meta[name] = (inst.track_id, inst.is_predicted)
                 inst_frame_map[name][t_idx] = inst
 
-        # Precompute Stage-1 confidence-filtered global fallback median bone lengths
-        # across this video for instances that have fewer than 3 valid samples on an edge.
-        global_median_edge_len: Dict[Tuple[str, str], float] = {}
-        if cfg.enforce_bone_bounds and edges:
-
-            def _point_passes_confidence(pt: Optional[PosePoint]) -> bool:
-                if pt is None or not pt.is_valid or int(pt.visibility) <= 0:
-                    return False
-                if (
-                    cfg.min_confidence is not None
-                    and pt.score is not None
-                    and math.isfinite(float(pt.score))
-                    and float(pt.score) < float(cfg.min_confidence)
-                ):
-                    return False
-                return True
-
-            global_edge_samples: Dict[Tuple[str, str], List[float]] = defaultdict(list)
-            for frame in vframes_sorted:
-                for inst in frame.instances:
-                    for a, b in edges:
-                        pa = inst.keypoints.get(a)
-                        pb = inst.keypoints.get(b)
-                        if _point_passes_confidence(pa) and _point_passes_confidence(
-                            pb
-                        ):
-                            assert pa is not None and pb is not None
-                            global_edge_samples[(a, b)].append(
-                                math.hypot(pb.x - pa.x, pb.y - pa.y)
-                            )
-            for edge, vals in global_edge_samples.items():
-                if len(vals) >= 3:
-                    m = float(median(vals))
-                    if m > 1e-3:
-                        global_median_edge_len[edge] = m
-
-        # Process each instance independently.
+        global_median_edge_len = _compute_global_median_edge_lengths(
+            vframes_sorted, edges, cfg
+        )
         filtered_inst_frames: Dict[int, List[PoseInstance]] = defaultdict(list)
         for inst_name in inst_names:
             seen_instances.add((vid, inst_name))
             track_id, is_pred_default = inst_meta[inst_name]
-            kps_for_inst = list(all_kps)
-            for inst_obj in inst_frame_map[inst_name].values():
-                for kp_name in inst_obj.keypoints:
-                    if kp_name not in kps_for_inst:
-                        kps_for_inst.append(kp_name)
-
-            xs_by_kp: Dict[str, np.ndarray] = {}
-            ys_by_kp: Dict[str, np.ndarray] = {}
-            orig_xs_by_kp: Dict[str, np.ndarray] = {}
-            orig_ys_by_kp: Dict[str, np.ndarray] = {}
-            valid_by_kp: Dict[str, np.ndarray] = {}
-            stage1_valid_by_kp: Dict[str, np.ndarray] = {}
-            scores_by_kp: Dict[str, List[Optional[float]]] = {}
-            vis_by_kp: Dict[str, np.ndarray] = {}
-            interp_by_kp: Dict[str, np.ndarray] = {}
-
-            for kp in kps_for_inst:
-                xs = np.full(n_frames, np.nan, dtype=np.float64)
-                ys = np.full(n_frames, np.nan, dtype=np.float64)
-                valid = np.zeros(n_frames, dtype=bool)
-                vis_arr = np.zeros(n_frames, dtype=np.int32)
-                scores: List[Optional[float]] = [None] * n_frames
-
-                for t_idx, inst_obj in inst_frame_map[inst_name].items():
-                    pt = inst_obj.keypoints.get(kp)
-                    if pt is None or not pt.is_valid or int(pt.visibility) <= 0:
-                        continue
-                    keypoints_total += 1
-                    xs[t_idx] = float(pt.x)
-                    ys[t_idx] = float(pt.y)
-                    vis_arr[t_idx] = int(pt.visibility)
-                    scores[t_idx] = pt.score
-
-                    # Stage 1: Confidence (p-cutoff) masking.
-                    if (
-                        cfg.min_confidence is not None
-                        and pt.score is not None
-                        and math.isfinite(float(pt.score))
-                        and float(pt.score) < float(cfg.min_confidence)
-                    ):
-                        masked_low_conf += 1
-                        continue
-                    valid[t_idx] = True
-
-                orig_xs_by_kp[kp] = xs.copy()
-                orig_ys_by_kp[kp] = ys.copy()
-                stage1_valid_by_kp[kp] = valid.copy()
-
-                # Stage 2: Jump / velocity outlier masking.
-                if cfg.max_jump_px is not None or cfg.jump_mad_multiplier is not None:
-                    v_pos = np.where(valid)[0]
-                    if v_pos.size >= 3:
-                        step_speeds: List[float] = []
-                        for k_i in range(1, v_pos.size):
-                            p0, p1 = int(v_pos[k_i - 1]), int(v_pos[k_i])
-                            df = max(1, int(frame_indices[p1] - frame_indices[p0]))
-                            step_speeds.append(
-                                math.hypot(xs[p1] - xs[p0], ys[p1] - ys[p0]) / float(df)
-                            )
-                        thr = (
-                            float(cfg.max_jump_px)
-                            if cfg.max_jump_px is not None
-                            else None
-                        )
-                        if cfg.jump_mad_multiplier is not None and step_speeds:
-                            med_s = float(median(step_speeds))
-                            mad_s = float(median([abs(s - med_s) for s in step_speeds]))
-                            mad_thr = max(
-                                15.0,
-                                med_s
-                                + float(cfg.jump_mad_multiplier)
-                                * max(1.4826 * mad_s, 2.0),
-                            )
-                            thr = min(thr, mad_thr) if thr is not None else mad_thr
-                        if thr is not None:
-                            # Mark a point as an outlier if it jumps away from its local
-                            # neighbors (isolated spike: both incoming & outgoing jumps,
-                            # or departure from previous valid anchor).
-                            to_mask: List[int] = []
-                            masked_set: set[int] = set()
-                            for k_i in range(v_pos.size):
-                                cur = int(v_pos[k_i])
-                                prev_i = int(v_pos[k_i - 1]) if k_i > 0 else None
-                                next_i = (
-                                    int(v_pos[k_i + 1])
-                                    if k_i + 1 < v_pos.size
-                                    else None
-                                )
-                                if prev_i is not None and prev_i in masked_set:
-                                    prev_i = None
-                                if prev_i is not None and next_i is not None:
-                                    # Compare against linear prediction between prev and next,
-                                    # normalized by the harmonic-mean frame gap so non-contiguous
-                                    # frame intervals don't inflate normal turns into outliers.
-                                    df_prev = max(
-                                        1,
-                                        int(frame_indices[cur] - frame_indices[prev_i]),
-                                    )
-                                    df_next = max(
-                                        1,
-                                        int(frame_indices[next_i] - frame_indices[cur]),
-                                    )
-                                    span = df_prev + df_next
-                                    alpha = float(df_prev) / float(span)
-                                    exp_x = xs[prev_i] + alpha * (
-                                        xs[next_i] - xs[prev_i]
-                                    )
-                                    exp_y = ys[prev_i] + alpha * (
-                                        ys[next_i] - ys[prev_i]
-                                    )
-                                    dev = math.hypot(xs[cur] - exp_x, ys[cur] - exp_y)
-                                    eff_df = (
-                                        2.0 * float(df_prev) * float(df_next)
-                                    ) / float(span)
-                                    if (dev / max(1.0, eff_df)) > thr:
-                                        to_mask.append(cur)
-                                        masked_set.add(cur)
-                                elif prev_i is None and next_i is not None:
-                                    # Leading frame (or frame right after a masked leading spike):
-                                    # flag as spike if it departs sharply from next_i while
-                                    # next_i agrees with next2_i.
-                                    df_next = max(
-                                        1,
-                                        int(frame_indices[next_i] - frame_indices[cur]),
-                                    )
-                                    speed_cur_next = math.hypot(
-                                        xs[next_i] - xs[cur], ys[next_i] - ys[cur]
-                                    ) / float(df_next)
-                                    if speed_cur_next > thr:
-                                        next2_i = (
-                                            int(v_pos[k_i + 2])
-                                            if k_i + 2 < v_pos.size
-                                            else None
-                                        )
-                                        if next2_i is not None:
-                                            df_n12 = max(
-                                                1,
-                                                int(
-                                                    frame_indices[next2_i]
-                                                    - frame_indices[next_i]
-                                                ),
-                                            )
-                                            speed_n12 = math.hypot(
-                                                xs[next2_i] - xs[next_i],
-                                                ys[next2_i] - ys[next_i],
-                                            ) / float(df_n12)
-                                            if speed_n12 <= thr:
-                                                to_mask.append(cur)
-                                                masked_set.add(cur)
-                                        else:
-                                            to_mask.append(cur)
-                                            masked_set.add(cur)
-                                elif prev_i is not None:
-                                    df = max(
-                                        1,
-                                        int(frame_indices[cur] - frame_indices[prev_i]),
-                                    )
-                                    if (
-                                        math.hypot(
-                                            xs[cur] - xs[prev_i], ys[cur] - ys[prev_i]
-                                        )
-                                        / float(df)
-                                        > thr
-                                    ):
-                                        to_mask.append(cur)
-                                        masked_set.add(cur)
-                            for bad_idx in to_mask:
-                                valid[bad_idx] = False
-                                masked_jumps += 1
-
-                xs_by_kp[kp] = xs
-                ys_by_kp[kp] = ys
-                valid_by_kp[kp] = valid
-                scores_by_kp[kp] = scores
-                vis_by_kp[kp] = vis_arr
-
-            # Stage 3: Anatomical bone-length outlier masking using per-instance
-            # median bone lengths computed after Stage 1 confidence masking
-            # (falling back to global Stage-1 median when an instance has < 3 samples).
-            inst_median_edge_len: Dict[Tuple[str, str], float] = {}
-            if cfg.enforce_bone_bounds and edges:
-                for a, b in edges:
-                    if a in stage1_valid_by_kp and b in stage1_valid_by_kp:
-                        both = stage1_valid_by_kp[a] & stage1_valid_by_kp[b]
-                        if int(np.count_nonzero(both)) >= 3:
-                            lengths = np.hypot(
-                                xs_by_kp[b][both] - xs_by_kp[a][both],
-                                ys_by_kp[b][both] - ys_by_kp[a][both],
-                            )
-                            m = float(np.median(lengths))
-                            if m > 1e-3:
-                                inst_median_edge_len[(a, b)] = m
-                                continue
-                    fallback_m = global_median_edge_len.get((a, b))
-                    if fallback_m is not None:
-                        inst_median_edge_len[(a, b)] = fallback_m
-
-            if cfg.enforce_bone_bounds and inst_median_edge_len:
-                for t_idx in range(n_frames):
-                    bad_votes: Dict[str, int] = defaultdict(int)
-                    for a, b in edges:
-                        med_len = inst_median_edge_len.get((a, b))
-                        if med_len is None:
-                            continue
-                        if (
-                            a not in valid_by_kp
-                            or b not in valid_by_kp
-                            or not valid_by_kp[a][t_idx]
-                            or not valid_by_kp[b][t_idx]
-                        ):
-                            continue
-                        dist = math.hypot(
-                            float(xs_by_kp[b][t_idx] - xs_by_kp[a][t_idx]),
-                            float(ys_by_kp[b][t_idx] - ys_by_kp[a][t_idx]),
-                        )
-                        ratio = dist / med_len
-                        if (
-                            ratio >= cfg.max_edge_stretch_ratio
-                            or ratio <= cfg.min_edge_shrink_ratio
-                        ):
-                            bad_votes[a] += 1
-                            bad_votes[b] += 1
-                    if bad_votes:
-                        # Prefer masking the node implicated in more broken bones (or lower score).
-                        max_vote = max(bad_votes.values())
-                        candidates = [k for k, v in bad_votes.items() if v == max_vote]
-                        if len(candidates) > 1:
-                            candidates.sort(
-                                key=lambda kp_n: (
-                                    scores_by_kp[kp_n][t_idx]
-                                    if scores_by_kp[kp_n][t_idx] is not None
-                                    else 1.0
-                                )
-                            )
-                            to_drop = [candidates[0]]
-                        else:
-                            to_drop = candidates
-                        for kp_drop in to_drop:
-                            if valid_by_kp[kp_drop][t_idx]:
-                                valid_by_kp[kp_drop][t_idx] = False
-                                masked_bones += 1
-
-            # Stage 4 & 5: Bounded gap interpolation + zero-phase smoothing.
-            for kp in kps_for_inst:
-                ix, iy, iv, interp_mask = _interpolate_bounded_gaps(
-                    frame_indices,
-                    xs_by_kp[kp],
-                    ys_by_kp[kp],
-                    valid_by_kp[kp],
-                    mode=cfg.interpolate,
-                    max_gap_frames=cfg.max_gap_frames,
-                )
-                gaps_interpolated += int(np.sum(interp_mask))
-                sx, sy, sm_n = _smooth_contiguous_runs(
-                    ix, iy, iv, cfg, frame_indices=frame_indices
-                )
-                points_smoothed += sm_n
-
-                for t_idx in range(n_frames):
-                    if (
-                        iv[t_idx]
-                        and not interp_mask[t_idx]
-                        and math.isfinite(orig_xs_by_kp[kp][t_idx])
-                        and math.isfinite(orig_ys_by_kp[kp][t_idx])
-                    ):
-                        disp = math.hypot(
-                            float(sx[t_idx] - orig_xs_by_kp[kp][t_idx]),
-                            float(sy[t_idx] - orig_ys_by_kp[kp][t_idx]),
-                        )
-                        displacements.append(disp)
-
-                xs_by_kp[kp] = sx
-                ys_by_kp[kp] = sy
-                valid_by_kp[kp] = iv
-                interp_by_kp[kp] = interp_mask
-
-            # Reassemble filtered PoseInstances per frame.
-            for t_idx in range(n_frames):
-                orig_inst = inst_frame_map[inst_name].get(t_idx)
-                kps_out: Dict[str, PosePoint] = {}
-                for kp in kps_for_inst:
-                    if not valid_by_kp[kp][t_idx]:
-                        continue
-                    is_interp = bool(interp_by_kp[kp][t_idx])
-                    vis_val = (
-                        int(vis_by_kp[kp][t_idx])
-                        if vis_by_kp[kp][t_idx] > 0
-                        else int(KeypointVisibility.VISIBLE)
-                    )
-                    score_val = None if is_interp else scores_by_kp[kp][t_idx]
-                    kps_out[kp] = PosePoint(
-                        x=float(xs_by_kp[kp][t_idx]),
-                        y=float(ys_by_kp[kp][t_idx]),
-                        score=score_val,
-                        visibility=vis_val,
-                    )
-                if kps_out:
-                    filtered_inst_frames[t_idx].append(
-                        PoseInstance(
-                            instance_name=inst_name,
-                            keypoints=kps_out,
-                            track_id=(
-                                orig_inst.track_id
-                                if orig_inst is not None
-                                else track_id
-                            ),
-                            score=orig_inst.score if orig_inst is not None else None,
-                            is_predicted=(
-                                orig_inst.is_predicted
-                                if orig_inst is not None
-                                else is_pred_default
-                            ),
-                            skeleton_name=(
-                                orig_inst.skeleton_name
-                                if orig_inst is not None
-                                else None
-                            ),
-                        )
-                    )
+            (
+                kp_tot,
+                m_low,
+                m_jump,
+                m_bone,
+                g_interp,
+                p_smooth,
+                inst_disps,
+            ) = _filter_instance_keypoints(
+                inst_name=inst_name,
+                track_id=track_id,
+                is_pred_default=is_pred_default,
+                all_kps=all_kps,
+                edges=edges,
+                frame_indices=frame_indices,
+                inst_frames=inst_frame_map[inst_name],
+                cfg=cfg,
+                global_median_edge_len=global_median_edge_len,
+                filtered_inst_frames=filtered_inst_frames,
+            )
+            keypoints_total += kp_tot
+            masked_low_conf += m_low
+            masked_jumps += m_jump
+            masked_bones += m_bone
+            gaps_interpolated += g_interp
+            points_smoothed += p_smooth
+            displacements.extend(inst_disps)
 
         for t_idx, orig_frame in enumerate(vframes_sorted):
             new_frames.append(
