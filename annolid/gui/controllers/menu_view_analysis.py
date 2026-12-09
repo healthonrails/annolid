@@ -24,6 +24,15 @@ class MenuViewAnalysisMixin:
     def _view_analysis_file_action_specs(
         self, settings_profile_specs: dict[str, dict[str, dict]]
     ) -> list[dict]:
+        return [
+            *self._media_settings_and_overlay_action_specs(settings_profile_specs),
+            *self._analysis_project_and_boris_action_specs(),
+            *self._conversion_help_and_export_action_specs(),
+        ]
+
+    def _media_settings_and_overlay_action_specs(
+        self, settings_profile_specs: dict[str, dict[str, dict]]
+    ) -> list[dict]:
         w = self._window
         here = w.here
         return [
@@ -226,6 +235,11 @@ class MenuViewAnalysisMixin:
                     "Export the selected corrected vector overlay as SVG or JSON"
                 ),
             },
+        ]
+
+    def _analysis_project_and_boris_action_specs(self) -> list[dict]:
+        w = self._window
+        return [
             {
                 "name": "analysis_studio",
                 "text": w.tr("Analysis && &Reporting Studio…"),
@@ -388,6 +402,12 @@ class MenuViewAnalysisMixin:
                     "Open BORIS-style synchronized multi-camera video views and external CSV/TSV physiological data plotter"
                 ),
             },
+        ]
+
+    def _conversion_help_and_export_action_specs(self) -> list[dict]:
+        w = self._window
+        here = w.here
+        return [
             {
                 "name": "convert_csv",
                 "text": w.tr("&Export Tracking CSV(s)"),

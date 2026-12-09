@@ -346,6 +346,21 @@ def _check_io_and_security_call(node: ast.Call, rel: str) -> List[RatchetViolati
 
     if (
         isinstance(fn, ast.Attribute)
+        and fn.attr == "mktemp"
+        and isinstance(fn.value, ast.Name)
+        and fn.value.id == "tempfile"
+    ):
+        violations.append(
+            RatchetViolation(
+                rule="unsafe_mktemp",
+                path=rel,
+                line=node.lineno,
+                message="Avoid tempfile.mktemp() (TOCTOU race); use NamedTemporaryFile or TemporaryDirectory.",
+            )
+        )
+
+    if (
+        isinstance(fn, ast.Attribute)
         and fn.attr in {"load", "loads"}
         and isinstance(fn.value, ast.Name)
         and fn.value.id == "pickle"
@@ -493,6 +508,21 @@ def _check_file(
                         ),
                     )
                 )
+            for default_node in list(node.args.defaults) + [
+                d for d in node.args.kw_defaults if d is not None
+            ]:
+                if isinstance(default_node, (ast.List, ast.Dict, ast.Set)):
+                    violations.append(
+                        RatchetViolation(
+                            rule="mutable_default_arg",
+                            path=rel,
+                            line=default_node.lineno,
+                            message=(
+                                f"Function {node.name!r} uses a mutable default argument; "
+                                "use None and initialize inside the function."
+                            ),
+                        )
+                    )
         elif isinstance(node, ast.ExceptHandler) and node.type is None:
             violations.append(
                 RatchetViolation(
@@ -586,6 +616,18 @@ def _check_file(
                         message=(
                             "Pass an explicit timeout= argument to subprocess.run() "
                             "so external commands cannot hang indefinitely."
+                        ),
+                    )
+                )
+            if isinstance(fn, ast.Name) and fn.id in {"eval", "exec"}:
+                violations.append(
+                    RatchetViolation(
+                        rule="unsafe_eval_exec",
+                        path=rel,
+                        line=node.lineno,
+                        message=(
+                            f"Direct builtin {fn.id}() is disallowed; use ast.literal_eval() "
+                            "or the subprocess sandbox."
                         ),
                     )
                 )

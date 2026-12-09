@@ -133,7 +133,23 @@ class RealtimeControlWidget(QtWidgets.QWidget):
         main_layout.setContentsMargins(8, 8, 8, 8)
         main_layout.setSpacing(6)
 
-        # --- Top Live Telemetry Card ----------------------------------------
+        main_layout.addWidget(self._build_telemetry_card())
+
+        self.tabs = QtWidgets.QTabWidget(self)
+        setup_scroll, setup_layout = self._make_scroll_tab()
+        run_scroll, run_layout = self._make_scroll_tab()
+        self._startup_locked_widgets: list[QtWidgets.QWidget] = []
+
+        self._build_setup_tab(setup_layout)
+        self._build_run_tab(run_layout)
+
+        self.tabs.addTab(setup_scroll, self.tr("Setup"))
+        self.tabs.addTab(run_scroll, self.tr("Run & Output"))
+        main_layout.addWidget(self.tabs, 1)
+
+        self._build_action_footer(main_layout)
+
+    def _build_telemetry_card(self) -> QtWidgets.QFrame:
         telemetry_frame = QtWidgets.QFrame(self)
         telemetry_frame.setFrameShape(QtWidgets.QFrame.StyledPanel)
         telemetry_layout = QtWidgets.QVBoxLayout(telemetry_frame)
@@ -186,17 +202,9 @@ class RealtimeControlWidget(QtWidgets.QWidget):
         cam_row_layout.addWidget(self.active_camera_combo, 1)
         self._camera_selector_row.setVisible(False)
         telemetry_layout.addWidget(self._camera_selector_row)
+        return telemetry_frame
 
-        main_layout.addWidget(telemetry_frame)
-
-        # --- Tabbed Scrollable Configuration --------------------------------
-        self.tabs = QtWidgets.QTabWidget(self)
-        setup_scroll, setup_layout = self._make_scroll_tab()
-        run_scroll, run_layout = self._make_scroll_tab()
-
-        self._startup_locked_widgets: list[QtWidgets.QWidget] = []
-
-        # === SETUP TAB =======================================================
+    def _build_setup_tab(self, setup_layout: QtWidgets.QVBoxLayout) -> None:
         # 1. Model section
         self.model_section = _CollapsibleSection(self.tr("Model"), expanded=True)
         model_layout = QtWidgets.QGridLayout()
@@ -348,7 +356,7 @@ class RealtimeControlWidget(QtWidgets.QWidget):
 
         setup_layout.addStretch()
 
-        # === RUN & OUTPUT TAB ================================================
+    def _build_run_tab(self, run_layout: QtWidgets.QVBoxLayout) -> None:
         # 1. Performance & Viewer
         self.perf_section = _CollapsibleSection(
             self.tr("Performance & Viewer"), expanded=True
@@ -598,11 +606,7 @@ class RealtimeControlWidget(QtWidgets.QWidget):
 
         run_layout.addStretch()
 
-        self.tabs.addTab(setup_scroll, self.tr("Setup"))
-        self.tabs.addTab(run_scroll, self.tr("Run & Output"))
-        main_layout.addWidget(self.tabs, 1)
-
-        # --- Action Buttons & Status Footer ---------------------------------
+    def _build_action_footer(self, main_layout: QtWidgets.QVBoxLayout) -> None:
         button_layout = QtWidgets.QHBoxLayout()
         button_layout.setSpacing(6)
         self.open_output_btn = QtWidgets.QPushButton(self.tr("Open Logs"))

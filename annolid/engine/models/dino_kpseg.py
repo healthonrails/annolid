@@ -126,6 +126,13 @@ class DinoKPSEGPlugin(ModelPluginBase):
     )
 
     def add_train_args(self, parser: argparse.ArgumentParser) -> None:
+        self._add_train_data_and_backbone_args(parser)
+        self._add_train_optimization_and_loss_args(parser)
+        self._add_train_eval_and_tensorboard_args(parser)
+        self._add_train_augmentation_args(parser)
+
+    @staticmethod
+    def _add_train_data_and_backbone_args(parser: argparse.ArgumentParser) -> None:
         parser.add_argument(
             "--run-config",
             default=None,
@@ -219,6 +226,11 @@ class DinoKPSEGPlugin(ModelPluginBase):
             default=100,
             help="Emit step-level progress logs every N train/val batches (0=off).",
         )
+
+    @staticmethod
+    def _add_train_optimization_and_loss_args(
+        parser: argparse.ArgumentParser,
+    ) -> None:
         group = parser.add_mutually_exclusive_group()
         group.add_argument(
             "--balanced-bce",
@@ -432,6 +444,11 @@ class DinoKPSEGPlugin(ModelPluginBase):
             type=float,
             default=dino_defaults.RADIUS_END_PX,
         )
+
+    @staticmethod
+    def _add_train_eval_and_tensorboard_args(
+        parser: argparse.ArgumentParser,
+    ) -> None:
         parser.add_argument(
             "--overfit-n",
             type=int,
@@ -534,6 +551,9 @@ class DinoKPSEGPlugin(ModelPluginBase):
         parser.set_defaults(
             tb_projector_add_negatives=bool(dino_defaults.TB_PROJECTOR_ADD_NEGATIVES)
         )
+
+    @staticmethod
+    def _add_train_augmentation_args(parser: argparse.ArgumentParser) -> None:
         aug_group = parser.add_mutually_exclusive_group()
         aug_group.add_argument(
             "--augment",
