@@ -2515,7 +2515,7 @@ def test_sam3_agent_client_llm_closes_active_http_client_mid_flight_on_stop_even
 
     seen_timeouts: list[object] = []
 
-    for event_factory in (ObservableStopEvent, threading.Event):
+    def _run_case(event_factory: type[threading.Event]) -> None:
         entered_http = threading.Event()
         socket_closed = threading.Event()
         close_calls = {"count": 0}
@@ -2566,6 +2566,9 @@ def test_sam3_agent_client_llm_closes_active_http_client_mid_flight_on_stop_even
         assert elapsed < 1.0
         assert close_calls["count"] >= 1
         assert len(outcome) == 1 and isinstance(outcome[0], InferenceCancelledError)
+
+    for event_factory in (ObservableStopEvent, threading.Event):
+        _run_case(event_factory)
 
     assert seen_timeouts == [45.0, 45.0]
 

@@ -31,7 +31,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -786,46 +786,33 @@ def _ood_summary_row(
     }
 
 
-def run_body_part_paper_benchmark(
+def _make_unet_eval_predictor(
+    model: SupervisedROIUNetPredictor,
+) -> Callable[[BodyPartEvalSample], Tuple[np.ndarray, float, float]]:
+    def _predict(sample: BodyPartEvalSample) -> Tuple[np.ndarray, float, float]:
+        pr = model.predict_probs(sample.rgb, sample.inst_mask)
+        unc = compute_foreground_entropy_uncertainty(pr, sample.inst_mask)
+        return (
+            np.where(sample.inst_mask, np.argmax(pr, axis=0) + 1, 0).astype(np.uint8),
+            0.0,
+            unc,
+        )
+
+    return _predict
+
+
+def _load_benchmark_datasets(
     *,
-    threejs_dir: Optional[str | Path] = None,
-    train_dataset_dir: Optional[str | Path] = None,
-    output_dir: str | Path = "output/mouse_3d_body_part_paper_benchmark",
-    device: str = "cpu",
-    seed: int = 42,
-    quick: bool = False,
-    budgets: Optional[Sequence[int]] = None,
-    render_figures: bool = True,
-    verbose: bool = True,
-) -> Dict[str, Any]:
-    """Run the reproducible 5-experiment publication benchmark suite.
-
-    Compares zero-shot 3D Mouse Atlas registration (``ANTs SyN+``), compact
-    ``MousePartMorphNet v2`` (PyTorch & ONNX Runtime, 0-shot, unlabeled SyN+
-    distilled, and few-shot fine-tuned), Annolid 1-frame seeded propagation,
-    unsupervised PCA/geodesic segmentation, and standard supervised ROI U-Nets
-    trained from scratch (Matched ~200K, Large ~1.2M, and Large + Domain Aug).
-    """
-    from annolid.segmentation.mouse_part_network import (
-        MorphNetTrainConfig,
-        MousePartMorphNetConfig,
-        MousePartMorphNetPredictor,
-        fine_tune_mouse_part_morph_net,
-        generate_synthetic_morph_dataset,
-        train_mouse_part_morph_net,
-        verify_morph_net_onnx_parity,
-    )
-
-    def _log(msg: str) -> None:
-        if verbose:
-            print(msg, flush=True)
-
-    t_start = time.perf_counter()
-    out_dir = Path(output_dir).expanduser().resolve()
-    ckpt_dir = out_dir / "checkpoints"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-
-    # 1. Load independent 3D Three.js 9-scenario evaluation suite (or synthetic fallback)
+    threejs_dir: Optional[str | Path],
+    train_dataset_dir: Optional[str | Path],
+    seed: int,
+    quick: bool,
+) -> Tuple[
+    List[BodyPartEvalSample],
+    str,
+    List[BodyPartEvalSample],
+    List[BodyPartEvalSample],
+]:
     threejs_p = Path(threejs_dir).expanduser().resolve() if threejs_dir else None
     if threejs_p is not None and threejs_p.is_dir():
         frame_step = 3 if quick else 1
@@ -842,7 +829,6 @@ def run_body_part_paper_benchmark(
         )
         eval_summary = f"Synthetic cross-view fallback ({len(eval_samples)} instances)"
 
-    # 2. Load clip-disjoint supervised training & held-out in-domain validation pools
     train_p = (
         Path(train_dataset_dir).expanduser().resolve() if train_dataset_dir else None
     )
@@ -863,35 +849,15 @@ def run_body_part_paper_benchmark(
             num_per_scenario=4 if quick else 8, seed=seed + 200
         )
 
-    _log(f"[Benchmark] Eval suite: {eval_summary}")
-    _log(
-        f"[Benchmark] Supervised pool: {len(train_pool)} train / "
-        f"{len(indomain_val_pool)} in-domain val instances (disjoint from 9-scenario test)"
-    )
+    return eval_samples, eval_summary, train_pool, indomain_val_pool
 
-    syn_train_n = 80 if quick else 256
-    syn_val_n = 24 if quick else 48
-    syn_epochs = 4 if quick else 18
-    ft_epochs = 5 if quick else 16
-    unet_epochs = 5 if quick else 16
-    budget_list = tuple(
-        int(b)
-        for b in (
-            budgets
-            if budgets is not None
-            else ((5, 25) if quick else (5, 10, 25, 50, 200))
-        )
-    )
 
-    def _to_tuples(
-        samples: Sequence[BodyPartEvalSample],
-    ) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
-        return [(s.rgb, s.inst_mask, s.gt_semantic) for s in samples]
-
-    # ==================================================================
-    # EXPERIMENT 1 — Zero-Shot Anatomical Registration & Ablations
-    # ==================================================================
-    _log("[Exp 1/5] Running zero-shot anatomical methods & ANTs SyN+ ablations...")
+def _run_exp1_zero_shot_and_ablations(
+    eval_samples: Sequence[BodyPartEvalSample],
+    *,
+    log_fn: Callable[[str], None],
+) -> Dict[str, Any]:
+    log_fn("[Exp 1/5] Running zero-shot anatomical methods & ANTs SyN+ ablations...")
     pred_unsup, rst_unsup = make_unsupervised_baseline_predictor()
     res_unsup = evaluate_method_on_samples(
         eval_samples,
@@ -987,7 +953,7 @@ def run_body_part_paper_benchmark(
         backend="numpy_cv2",
         reset_between_scenarios=rst_syn_plus,
     )
-    _log(
+    log_fn(
         f"  ANTs SyN+: sem5={res_syn_plus.sem5_miou:.3f}, c3={res_syn_plus.coarse3_miou:.3f}, "
         f"J&F={res_syn_plus.davis_jf:.3f}, pol={res_syn_plus.polarity_accuracy:.1%}, "
         f"{res_syn_plus.ms_per_instance:.1f} ms/inst"
@@ -1005,11 +971,42 @@ def run_body_part_paper_benchmark(
         backend="numpy_cv2",
         reset_between_scenarios=rst_seeded,
     )
+    return {
+        "res_unsup": res_unsup,
+        "res_rigid": res_rigid,
+        "res_syn_v1": res_syn_v1,
+        "res_syn_bridge": res_syn_bridge,
+        "res_syn_rgb": res_syn_rgb,
+        "res_syn_plus": res_syn_plus,
+        "pred_syn_plus": pred_syn_plus,
+        "rst_syn_plus": rst_syn_plus,
+        "res_seeded": res_seeded,
+    }
 
-    # ==================================================================
-    # EXPERIMENT 2 — Zero-Shot DiffeoMorphNet-v3 (Synthetic, Ablations, Distilled, ONNX)
-    # ==================================================================
-    _log(
+
+def _run_exp2_morphnet_and_hybrid_ablations(
+    eval_samples: Sequence[BodyPartEvalSample],
+    train_pool: Sequence[BodyPartEvalSample],
+    *,
+    ckpt_dir: Path,
+    syn_train_n: int,
+    syn_val_n: int,
+    syn_epochs: int,
+    device: str,
+    seed: int,
+    quick: bool,
+    log_fn: Callable[[str], None],
+) -> Dict[str, Any]:
+    from annolid.segmentation.mouse_part_network import (
+        MorphNetTrainConfig,
+        MousePartMorphNetConfig,
+        MousePartMorphNetPredictor,
+        generate_synthetic_morph_dataset,
+        train_mouse_part_morph_net,
+        verify_morph_net_onnx_parity,
+    )
+
+    log_fn(
         "[Exp 2/5] Training zero-shot DiffeoMorphNet-v3 (Synthetic, Ablations, Distilled, ONNX)..."
     )
     cfg_bal = MousePartMorphNetConfig.from_preset(
@@ -1087,13 +1084,13 @@ def run_body_part_paper_benchmark(
         reset_between_scenarios=r_mzs,
     )
     if res_morph_ort is not None and onnx_parity is not None:
-        _log(
+        log_fn(
             f"  MorphNet-v3 0-shot: sem5={res_morph_zs.sem5_miou:.3f}, ONNX={res_morph_ort.sem5_miou:.3f}, "
             f"fold={100.0 * res_morph_zs.mean_folded_ratio:.3f}% "
             f"(FP32 parity={onnx_parity:.2e}, PT={res_morph_zs.ms_per_instance:.1f}ms, ORT={res_morph_ort.ms_per_instance:.1f}ms)"
         )
     else:
-        _log(
+        log_fn(
             f"  MorphNet-v3 0-shot: sem5={res_morph_zs.sem5_miou:.3f}, "
             f"fold={100.0 * res_morph_zs.mean_folded_ratio:.3f}%, PT={res_morph_zs.ms_per_instance:.1f}ms"
         )
@@ -1137,7 +1134,7 @@ def run_body_part_paper_benchmark(
         backend="torch",
         reset_between_scenarios=r_v2a,
     )
-    _log(
+    log_fn(
         f"  Ablation v2 (no Gauss-SVF/Jac/COV): sem5={res_morph_v2_abl.sem5_miou:.3f}, "
         f"fold={100.0 * res_morph_v2_abl.mean_folded_ratio:.3f}%"
     )
@@ -1176,7 +1173,7 @@ def run_body_part_paper_benchmark(
         backend="torch",
         reset_between_scenarios=r_svf,
     )
-    _log(
+    log_fn(
         f"  Ablation Pure Diffeo SVF: sem5={res_morph_svf.sem5_miou:.3f}, "
         f"fold={100.0 * res_morph_svf.mean_folded_ratio:.3f}%"
     )
@@ -1218,7 +1215,7 @@ def run_body_part_paper_benchmark(
         backend="torch",
         reset_between_scenarios=r_dir,
     )
-    _log(f"  Ablation Direct Head Only: sem5={res_morph_dir.sem5_miou:.3f}")
+    log_fn(f"  Ablation Direct Head Only: sem5={res_morph_dir.sem5_miou:.3f}")
 
     # Zero-shot MorphNet-v3 distilled with ANTs SyN+ on UNLABELED target-domain masks
     n_unlab = min(len(train_pool), 16 if quick else 36)
@@ -1304,17 +1301,65 @@ def run_body_part_paper_benchmark(
         backend="hybrid",
         reset_between_scenarios=r_hyb,
     )
-    _log(
+    log_fn(
         f"  Distilled MorphNet-v3: sem5={res_morph_distill.sem5_miou:.3f}, fold={100.0 * res_morph_distill.mean_folded_ratio:.3f}% | "
         f"Hybrid Linear={res_hybrid_linear.sem5_miou:.3f} vs LogOp={res_hybrid_logop.sem5_miou:.3f} vs "
         f"BayesianMoE={res_hybrid_zs.sem5_miou:.3f} "
         f"(c3={res_hybrid_zs.coarse3_miou:.3f}, AUROC={res_hybrid_zs.failure_detection_auroc})"
     )
+    return {
+        "ckpt_zs": ckpt_zs,
+        "onnx_parity": onnx_parity,
+        "res_morph_ort": res_morph_ort,
+        "res_morph_zs": res_morph_zs,
+        "p_mzs": p_mzs,
+        "r_mzs": r_mzs,
+        "res_morph_v2_abl": res_morph_v2_abl,
+        "res_morph_svf": res_morph_svf,
+        "res_morph_dir": res_morph_dir,
+        "res_morph_distill": res_morph_distill,
+        "res_hybrid_linear": res_hybrid_linear,
+        "res_hybrid_logop": res_hybrid_logop,
+        "res_hybrid_zs": res_hybrid_zs,
+        "p_hyb": p_hyb,
+    }
 
-    # ==================================================================
-    # EXPERIMENT 3 — Label-Efficiency Scaling Curve vs. Supervised Training
-    # ==================================================================
-    _log(f"[Exp 3/5] Running Label-Efficiency scaling across N={budget_list}...")
+
+def _run_exp3_label_efficiency_scaling(
+    eval_samples: Sequence[BodyPartEvalSample],
+    train_pool: Sequence[BodyPartEvalSample],
+    indomain_val_pool: Sequence[BodyPartEvalSample],
+    *,
+    budget_list: Sequence[int],
+    ckpt_zs: Path,
+    res_morph_zs: MethodBenchmarkSummary,
+    pred_syn_plus: Callable[[BodyPartEvalSample], Tuple[np.ndarray, float, float]],
+    rst_syn_plus: Callable[[], None],
+    p_mzs: Callable[[BodyPartEvalSample], Tuple[np.ndarray, float, float]],
+    r_mzs: Callable[[], None],
+    ckpt_dir: Path,
+    ft_epochs: int,
+    unet_epochs: int,
+    device: str,
+    seed: int,
+    log_fn: Callable[[str], None],
+) -> Tuple[
+    List[Dict[str, Any]],
+    Dict[str, MethodBenchmarkSummary],
+    Dict[str, Any],
+    List[Dict[str, Any]],
+]:
+    from annolid.segmentation.mouse_part_network import (
+        MousePartMorphNetPredictor,
+        fine_tune_mouse_part_morph_net,
+    )
+
+    def _to_tuples(
+        samples: Sequence[BodyPartEvalSample],
+    ) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        return [(s.rgb, s.inst_mask, s.gt_semantic) for s in samples]
+
+    log_fn(f"[Exp 3/5] Running Label-Efficiency scaling across N={budget_list}...")
     label_efficiency_rows: List[Dict[str, Any]] = [
         {
             **res_morph_zs.to_dict(),
@@ -1380,21 +1425,10 @@ def run_body_part_paper_benchmark(
             seed=seed + n_actual,
             use_domain_aug=False,
         )
-
-        def _pred_unet_sm(
-            s: BodyPartEvalSample, _m=unet_sm
-        ) -> Tuple[np.ndarray, float, float]:
-            pr = _m.predict_probs(s.rgb, s.inst_mask)
-            unc = compute_foreground_entropy_uncertainty(pr, s.inst_mask)
-            return (
-                np.where(s.inst_mask, np.argmax(pr, axis=0) + 1, 0).astype(np.uint8),
-                0.0,
-                unc,
-            )
-
+        pred_unet_sm = _make_unet_eval_predictor(unet_sm)
         res_unet_sm = evaluate_method_on_samples(
             eval_samples,
-            _pred_unet_sm,
+            pred_unet_sm,
             method_id=f"sup_unet_small_n{n_actual}",
             display_name=f"Supervised ROI U-Net (Matched ~200K, N={n_actual})",
             family="supervised",
@@ -1423,21 +1457,10 @@ def run_body_part_paper_benchmark(
             seed=seed + 1000 + n_actual,
             use_domain_aug=False,
         )
-
-        def _pred_unet_lg(
-            s: BodyPartEvalSample, _m=unet_lg
-        ) -> Tuple[np.ndarray, float, float]:
-            pr = _m.predict_probs(s.rgb, s.inst_mask)
-            unc = compute_foreground_entropy_uncertainty(pr, s.inst_mask)
-            return (
-                np.where(s.inst_mask, np.argmax(pr, axis=0) + 1, 0).astype(np.uint8),
-                0.0,
-                unc,
-            )
-
+        pred_unet_lg = _make_unet_eval_predictor(unet_lg)
         res_unet_lg = evaluate_method_on_samples(
             eval_samples,
-            _pred_unet_lg,
+            pred_unet_lg,
             method_id=f"sup_unet_large_n{n_actual}",
             display_name=f"Supervised ROI U-Net (Large ~1.2M, N={n_actual})",
             family="supervised",
@@ -1454,7 +1477,7 @@ def run_body_part_paper_benchmark(
             }
         )
 
-        _log(
+        log_fn(
             f"  N={n_actual:3d}: MorphNet-v3(FT)={res_ft.sem5_miou:.3f} (fold={100.0 * res_ft.mean_folded_ratio:.2f}%) vs "
             f"SupUNet-200K={res_unet_sm.sem5_miou:.3f} vs SupUNet-1.2M={res_unet_lg.sem5_miou:.3f}"
         )
@@ -1463,7 +1486,7 @@ def run_body_part_paper_benchmark(
             saved_models_for_main["morph_ft_25"] = res_ft
             saved_models_for_main["unet_sm_25"] = res_unet_sm
             saved_predictors_for_qual["morph_ft_25"] = p_ft
-            saved_predictors_for_qual["unet_sm_25"] = _pred_unet_sm
+            saved_predictors_for_qual["unet_sm_25"] = pred_unet_sm
 
         if n_budget == budget_list[-1]:
             unet_lg_aug = train_supervised_roi_unet_baseline(
@@ -1478,23 +1501,10 @@ def run_body_part_paper_benchmark(
                 seed=seed + 2000 + n_actual,
                 use_domain_aug=True,
             )
-
-            def _pred_unet_lg_aug(
-                s: BodyPartEvalSample, _m=unet_lg_aug
-            ) -> Tuple[np.ndarray, float, float]:
-                pr = _m.predict_probs(s.rgb, s.inst_mask)
-                unc = compute_foreground_entropy_uncertainty(pr, s.inst_mask)
-                return (
-                    np.where(s.inst_mask, np.argmax(pr, axis=0) + 1, 0).astype(
-                        np.uint8
-                    ),
-                    0.0,
-                    unc,
-                )
-
+            pred_unet_lg_aug = _make_unet_eval_predictor(unet_lg_aug)
             res_unet_lg_aug = evaluate_method_on_samples(
                 eval_samples,
-                _pred_unet_lg_aug,
+                pred_unet_lg_aug,
                 method_id=f"sup_unet_large_aug_n{n_actual}",
                 display_name=f"Supervised ROI U-Net (1.2M + Domain Aug, N={n_actual})",
                 family="supervised",
@@ -1504,7 +1514,7 @@ def run_body_part_paper_benchmark(
                 train_seconds=unet_lg_aug.train_seconds,
                 backend="torch",
             )
-            _log(
+            log_fn(
                 f"  N={n_actual:3d} Strong Control: SupUNet-1.2M+DomainAug={res_unet_lg_aug.sem5_miou:.3f}"
             )
 
@@ -1513,8 +1523,8 @@ def run_body_part_paper_benchmark(
             saved_models_for_main["unet_lg_full"] = res_unet_lg
             saved_models_for_main["unet_lg_aug_full"] = res_unet_lg_aug
             saved_predictors_for_qual["morph_ft_full"] = p_ft
-            saved_predictors_for_qual["unet_lg_full"] = _pred_unet_lg
-            saved_predictors_for_qual["unet_lg_aug_full"] = _pred_unet_lg_aug
+            saved_predictors_for_qual["unet_lg_full"] = pred_unet_lg
+            saved_predictors_for_qual["unet_lg_aug_full"] = pred_unet_lg_aug
 
             # Evaluate held-out In-Domain validation split (`dataset_v3_bodyparts/val`)
             for tag_v, disp_v, fn_v, rst_v in (
@@ -1534,19 +1544,19 @@ def run_body_part_paper_benchmark(
                 (
                     "sup_unet_small_full",
                     f"Supervised U-Net 200K (N={n_actual})",
-                    _pred_unet_sm,
+                    pred_unet_sm,
                     None,
                 ),
                 (
                     "sup_unet_large_full",
                     f"Supervised U-Net 1.2M (N={n_actual})",
-                    _pred_unet_lg,
+                    pred_unet_lg,
                     None,
                 ),
                 (
                     "sup_unet_large_aug_full",
                     f"Supervised U-Net 1.2M+Aug (N={n_actual})",
-                    _pred_unet_lg_aug,
+                    pred_unet_lg_aug,
                     None,
                 ),
             ):
@@ -1561,18 +1571,38 @@ def run_body_part_paper_benchmark(
                 )
                 indomain_val_comparison.append(rv.to_dict())
 
-    # ==================================================================
-    # EXPERIMENT 4 — Consolidate Main Comparison, Stats & OOD Breakdown
-    # ==================================================================
-    _log("[Exp 4/5] Computing statistical significance tests & OOD breakdown...")
+    return (
+        label_efficiency_rows,
+        saved_models_for_main,
+        saved_predictors_for_qual,
+        indomain_val_comparison,
+    )
+
+
+def _build_exp4_comparison_and_ood(
+    exp1: Mapping[str, Any],
+    exp2: Mapping[str, Any],
+    saved_models_for_main: Mapping[str, MethodBenchmarkSummary],
+    *,
+    log_fn: Callable[[str], None],
+) -> Tuple[
+    List[MethodBenchmarkSummary],
+    List[Dict[str, Any]],
+    List[Dict[str, Any]],
+    List[Dict[str, Any]],
+    List[MethodBenchmarkSummary],
+]:
+    log_fn("[Exp 4/5] Computing statistical significance tests & OOD breakdown...")
     main_summaries: List[MethodBenchmarkSummary] = [
-        res_unsup,
-        res_syn_plus,
-        res_morph_zs,
+        exp1["res_unsup"],
+        exp1["res_syn_plus"],
+        exp2["res_morph_zs"],
     ]
-    if res_morph_ort is not None:
-        main_summaries.append(res_morph_ort)
-    main_summaries.extend([res_morph_distill, res_hybrid_zs, res_seeded])
+    if exp2["res_morph_ort"] is not None:
+        main_summaries.append(exp2["res_morph_ort"])
+    main_summaries.extend(
+        [exp2["res_morph_distill"], exp2["res_hybrid_zs"], exp1["res_seeded"]]
+    )
 
     seen_main_ids = {s.method_id for s in main_summaries}
     for key in (
@@ -1596,9 +1626,9 @@ def run_body_part_paper_benchmark(
     )
 
     ood_rows = [
-        _ood_summary_row(res_syn_plus, "ANTs SyN+ (0-shot)"),
-        _ood_summary_row(res_morph_zs, "MorphNet-v3 (0-shot)"),
-        _ood_summary_row(res_hybrid_zs, "Hybrid Bayesian (0-shot)"),
+        _ood_summary_row(exp1["res_syn_plus"], "ANTs SyN+ (0-shot)"),
+        _ood_summary_row(exp2["res_morph_zs"], "MorphNet-v3 (0-shot)"),
+        _ood_summary_row(exp2["res_hybrid_zs"], "Hybrid Bayesian (0-shot)"),
     ]
     seen_ood_ids = {r["method_id"] for r in ood_rows}
     for key, label_fn in (
@@ -1614,105 +1644,223 @@ def run_body_part_paper_benchmark(
             seen_ood_ids.add(cand.method_id)
 
     ablation_summaries = [
-        res_rigid,
-        res_syn_v1,
-        res_syn_bridge,
-        res_syn_rgb,
-        res_syn_plus,
-        res_morph_v2_abl,
-        res_morph_svf,
-        res_morph_dir,
-        res_morph_zs,
-        res_morph_distill,
-        res_hybrid_logop,
-        res_hybrid_linear,
-        res_hybrid_zs,
+        exp1["res_rigid"],
+        exp1["res_syn_v1"],
+        exp1["res_syn_bridge"],
+        exp1["res_syn_rgb"],
+        exp1["res_syn_plus"],
+        exp2["res_morph_v2_abl"],
+        exp2["res_morph_svf"],
+        exp2["res_morph_dir"],
+        exp2["res_morph_zs"],
+        exp2["res_morph_distill"],
+        exp2["res_hybrid_logop"],
+        exp2["res_hybrid_linear"],
+        exp2["res_hybrid_zs"],
     ]
+    return main_summaries, sig_vs_ants, sig_vs_hybrid, ood_rows, ablation_summaries
 
-    # ==================================================================
-    # EXPERIMENT 5 — Qualitative Visual Comparison Grid & Publication Figures
-    # ==================================================================
+
+def _build_exp5_qualitative_rows(
+    eval_samples: Sequence[BodyPartEvalSample],
+    *,
+    pred_syn_plus: Callable[[BodyPartEvalSample], Tuple[np.ndarray, float, float]],
+    p_mzs: Callable[[BodyPartEvalSample], Tuple[np.ndarray, float, float]],
+    p_hyb: Callable[[BodyPartEvalSample], Tuple[np.ndarray, float, float]],
+    saved_models_for_main: Mapping[str, MethodBenchmarkSummary],
+    saved_predictors_for_qual: Mapping[str, Any],
+    log_fn: Callable[[str], None],
+) -> List[Dict[str, Any]]:
+    log_fn("[Exp 5/5] Rendering qualitative panels & publication figures...")
     qual_rows: List[Dict[str, Any]] = []
-    if render_figures:
-        _log("[Exp 5/5] Rendering qualitative panels & publication figures...")
-        qual_targets = (
-            ("arena_explore", "Arena Top"),
-            ("curled_grooming", "Curled"),
-            ("rearing_oblique", "Rearing"),
-            ("ir_night_explore", "IR Night"),
-            ("wire_bar_occluded", "Wire-Bar"),
-            ("ventral_glass_gait", "Ventral"),
+    qual_targets = (
+        ("arena_explore", "Arena Top"),
+        ("curled_grooming", "Curled"),
+        ("rearing_oblique", "Rearing"),
+        ("ir_night_explore", "IR Night"),
+        ("wire_bar_occluded", "Wire-Bar"),
+        ("ventral_glass_gait", "Ventral"),
+    )
+    for sc_name, sc_label in qual_targets:
+        cands = [s for s in eval_samples if s.scenario == sc_name]
+        if not cands:
+            continue
+        s = cands[len(cands) // 2]
+        reg_vis = ANTsMouseAtlasRegistrar(
+            ANTsRegistrationConfig(
+                camera_view=s.camera_view, granularity="semantic", work_size=80
+            )
         )
-        for sc_name, sc_label in qual_targets:
-            cands = [s for s in eval_samples if s.scenario == sc_name]
-            if not cands:
-                continue
-            s = cands[len(cands) // 2]
-            reg_vis = ANTsMouseAtlasRegistrar(
-                ANTsRegistrationConfig(
-                    camera_view=s.camera_view, granularity="semantic", work_size=80
-                )
+        out_r = reg_vis.register_instance(s.rgb, s.inst_mask, velocity_xy=s.velocity_xy)
+        syn_grid = (
+            render_deformation_grid_rgb(
+                out_r[1].displacement_xy,
+                out_r[1].jacobian_det,
+                out_r[1].square_fixed_mask,
+                out_size=160,
             )
-            out_r = reg_vis.register_instance(
-                s.rgb, s.inst_mask, velocity_xy=s.velocity_xy
+            if out_r is not None
+            else np.zeros((160, 160, 3), dtype=np.uint8)
+        )
+        p_syn = pred_syn_plus(s)[0]
+        p_m0 = p_mzs(s)[0]
+        p_hyb_img = p_hyb(s)[0]
+        panels: Dict[str, np.ndarray] = {
+            "Input + Mask": render_semantic_map_overlay(
+                s.rgb, s.inst_mask, np.zeros_like(s.gt_semantic), out_size=160
+            ),
+            "3D Mesh GT": render_semantic_map_overlay(
+                s.rgb, s.inst_mask, s.gt_semantic, out_size=160
+            ),
+            "ANTs SyN+ (0-shot)": render_semantic_map_overlay(
+                s.rgb, s.inst_mask, p_syn, out_size=160
+            ),
+            "SyN+ Warp & det(J)": syn_grid,
+            "MorphNet-v3 (0-shot)": render_semantic_map_overlay(
+                s.rgb, s.inst_mask, p_m0, out_size=160
+            ),
+            "Hybrid Bayes (0-shot)": render_semantic_map_overlay(
+                s.rgb, s.inst_mask, p_hyb_img, out_size=160
+            ),
+        }
+        if "unet_lg_aug_full" in saved_predictors_for_qual:
+            pu = saved_predictors_for_qual["unet_lg_aug_full"](s)[0]
+            n_lbl_u = saved_models_for_main["unet_lg_aug_full"].num_labeled_instances
+            panels[f"Sup 1.2M+Aug (N={n_lbl_u})"] = render_semantic_map_overlay(
+                s.rgb, s.inst_mask, pu, out_size=160
             )
-            syn_grid = (
-                render_deformation_grid_rgb(
-                    out_r[1].displacement_xy,
-                    out_r[1].jacobian_det,
-                    out_r[1].square_fixed_mask,
-                    out_size=160,
-                )
-                if out_r is not None
-                else np.zeros((160, 160, 3), dtype=np.uint8)
+        elif "unet_sm_25" in saved_predictors_for_qual:
+            pu = saved_predictors_for_qual["unet_sm_25"](s)[0]
+            panels["Sup U-Net (N=25)"] = render_semantic_map_overlay(
+                s.rgb, s.inst_mask, pu, out_size=160
             )
-            p_syn = pred_syn_plus(s)[0]
-            p_m0 = p_mzs(s)[0]
-            p_hyb_img = p_hyb(s)[0]
-            panels: Dict[str, np.ndarray] = {
-                "Input + Mask": render_semantic_map_overlay(
-                    s.rgb, s.inst_mask, np.zeros_like(s.gt_semantic), out_size=160
-                ),
-                "3D Mesh GT": render_semantic_map_overlay(
-                    s.rgb, s.inst_mask, s.gt_semantic, out_size=160
-                ),
-                "ANTs SyN+ (0-shot)": render_semantic_map_overlay(
-                    s.rgb, s.inst_mask, p_syn, out_size=160
-                ),
-                "SyN+ Warp & det(J)": syn_grid,
-                "MorphNet-v3 (0-shot)": render_semantic_map_overlay(
-                    s.rgb, s.inst_mask, p_m0, out_size=160
-                ),
-                "Hybrid Bayes (0-shot)": render_semantic_map_overlay(
-                    s.rgb, s.inst_mask, p_hyb_img, out_size=160
-                ),
-            }
-            if "unet_lg_aug_full" in saved_predictors_for_qual:
-                pu = saved_predictors_for_qual["unet_lg_aug_full"](s)[0]
-                n_lbl_u = saved_models_for_main[
-                    "unet_lg_aug_full"
-                ].num_labeled_instances
-                panels[f"Sup 1.2M+Aug (N={n_lbl_u})"] = render_semantic_map_overlay(
-                    s.rgb, s.inst_mask, pu, out_size=160
-                )
-            elif "unet_sm_25" in saved_predictors_for_qual:
-                pu = saved_predictors_for_qual["unet_sm_25"](s)[0]
-                panels["Sup U-Net (N=25)"] = render_semantic_map_overlay(
-                    s.rgb, s.inst_mask, pu, out_size=160
-                )
-            if "morph_ft_full" in saved_predictors_for_qual:
-                pf = saved_predictors_for_qual["morph_ft_full"](s)[0]
-                n_lbl_m = saved_models_for_main["morph_ft_full"].num_labeled_instances
-                panels[f"MorphNet-v3 (N={n_lbl_m})"] = render_semantic_map_overlay(
-                    s.rgb, s.inst_mask, pf, out_size=160
-                )
-            elif "morph_ft_25" in saved_predictors_for_qual:
-                pf = saved_predictors_for_qual["morph_ft_25"](s)[0]
-                panels["MorphNet-v3 (N=25)"] = render_semantic_map_overlay(
-                    s.rgb, s.inst_mask, pf, out_size=160
-                )
-            qual_rows.append({"label": sc_label, "scenario": sc_name, "panels": panels})
+        if "morph_ft_full" in saved_predictors_for_qual:
+            pf = saved_predictors_for_qual["morph_ft_full"](s)[0]
+            n_lbl_m = saved_models_for_main["morph_ft_full"].num_labeled_instances
+            panels[f"MorphNet-v3 (N={n_lbl_m})"] = render_semantic_map_overlay(
+                s.rgb, s.inst_mask, pf, out_size=160
+            )
+        elif "morph_ft_25" in saved_predictors_for_qual:
+            pf = saved_predictors_for_qual["morph_ft_25"](s)[0]
+            panels["MorphNet-v3 (N=25)"] = render_semantic_map_overlay(
+                s.rgb, s.inst_mask, pf, out_size=160
+            )
+        qual_rows.append({"label": sc_label, "scenario": sc_name, "panels": panels})
+    return qual_rows
 
+
+def run_body_part_paper_benchmark(
+    *,
+    threejs_dir: Optional[str | Path] = None,
+    train_dataset_dir: Optional[str | Path] = None,
+    output_dir: str | Path = "output/mouse_3d_body_part_paper_benchmark",
+    device: str = "cpu",
+    seed: int = 42,
+    quick: bool = False,
+    budgets: Optional[Sequence[int]] = None,
+    render_figures: bool = True,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Run the reproducible 5-experiment publication benchmark suite.
+
+    Compares zero-shot 3D Mouse Atlas registration (``ANTs SyN+``), compact
+    ``MousePartMorphNet v2`` (PyTorch & ONNX Runtime, 0-shot, unlabeled SyN+
+    distilled, and few-shot fine-tuned), Annolid 1-frame seeded propagation,
+    unsupervised PCA/geodesic segmentation, and standard supervised ROI U-Nets
+    trained from scratch (Matched ~200K, Large ~1.2M, and Large + Domain Aug).
+    """
+
+    def _log(msg: str) -> None:
+        if verbose:
+            print(msg, flush=True)
+
+    t_start = time.perf_counter()
+    out_dir = Path(output_dir).expanduser().resolve()
+    ckpt_dir = out_dir / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    eval_samples, eval_summary, train_pool, indomain_val_pool = (
+        _load_benchmark_datasets(
+            threejs_dir=threejs_dir,
+            train_dataset_dir=train_dataset_dir,
+            seed=seed,
+            quick=quick,
+        )
+    )
+    _log(f"[Benchmark] Eval suite: {eval_summary}")
+    _log(
+        f"[Benchmark] Supervised pool: {len(train_pool)} train / "
+        f"{len(indomain_val_pool)} in-domain val instances (disjoint from 9-scenario test)"
+    )
+
+    syn_train_n = 80 if quick else 256
+    syn_val_n = 24 if quick else 48
+    syn_epochs = 4 if quick else 18
+    ft_epochs = 5 if quick else 16
+    unet_epochs = 5 if quick else 16
+    budget_list = tuple(
+        int(b)
+        for b in (
+            budgets
+            if budgets is not None
+            else ((5, 25) if quick else (5, 10, 25, 50, 200))
+        )
+    )
+
+    exp1 = _run_exp1_zero_shot_and_ablations(eval_samples, log_fn=_log)
+    exp2 = _run_exp2_morphnet_and_hybrid_ablations(
+        eval_samples,
+        train_pool,
+        ckpt_dir=ckpt_dir,
+        syn_train_n=syn_train_n,
+        syn_val_n=syn_val_n,
+        syn_epochs=syn_epochs,
+        device=device,
+        seed=seed,
+        quick=quick,
+        log_fn=_log,
+    )
+    (
+        label_efficiency_rows,
+        saved_models_for_main,
+        saved_predictors_for_qual,
+        indomain_val_comparison,
+    ) = _run_exp3_label_efficiency_scaling(
+        eval_samples,
+        train_pool,
+        indomain_val_pool,
+        budget_list=budget_list,
+        ckpt_zs=exp2["ckpt_zs"],
+        res_morph_zs=exp2["res_morph_zs"],
+        pred_syn_plus=exp1["pred_syn_plus"],
+        rst_syn_plus=exp1["rst_syn_plus"],
+        p_mzs=exp2["p_mzs"],
+        r_mzs=exp2["r_mzs"],
+        ckpt_dir=ckpt_dir,
+        ft_epochs=ft_epochs,
+        unet_epochs=unet_epochs,
+        device=device,
+        seed=seed,
+        log_fn=_log,
+    )
+    main_summaries, sig_vs_ants, sig_vs_hybrid, ood_rows, ablation_summaries = (
+        _build_exp4_comparison_and_ood(exp1, exp2, saved_models_for_main, log_fn=_log)
+    )
+    qual_rows = (
+        _build_exp5_qualitative_rows(
+            eval_samples,
+            pred_syn_plus=exp1["pred_syn_plus"],
+            p_mzs=exp2["p_mzs"],
+            p_hyb=exp2["p_hyb"],
+            saved_models_for_main=saved_models_for_main,
+            saved_predictors_for_qual=saved_predictors_for_qual,
+            log_fn=_log,
+        )
+        if render_figures
+        else []
+    )
+
+    onnx_parity = exp2["onnx_parity"]
     report: Dict[str, Any] = {
         "schema_version": 2,
         "device": device,

@@ -47,6 +47,7 @@ def test_shortcuts_launch_and_update_with_literal_paths(tmp_path, platform, suff
         capture_output=True,
         text=True,
         cwd=tmp_path,
+        check=False,
     )
     assert launch.returncode == 0
     assert launch.stdout.splitlines() == [str(root), "video with spaces.mp4"]
@@ -56,6 +57,7 @@ def test_shortcuts_launch_and_update_with_literal_paths(tmp_path, platform, suff
         capture_output=True,
         text=True,
         cwd=tmp_path,
+        check=False,
     )
     assert update.returncode == 0
     assert update.stdout.splitlines()[1:] == [
@@ -82,6 +84,7 @@ def test_shortcut_preserves_failed_process_status(tmp_path):
         input="\n",
         capture_output=True,
         text=True,
+        check=False,
     )
     assert result.returncode == 7
     assert "failed" in result.stdout
@@ -119,7 +122,12 @@ def run_bash_functions(tmp_path, body, env=None):
     harness = tmp_path / "harness.sh"
     harness.write_text(script + "\n" + body)
     return subprocess.run(
-        ["bash", str(harness)], cwd=tmp_path, capture_output=True, text=True, env=env
+        ["bash", str(harness)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
     )
 
 

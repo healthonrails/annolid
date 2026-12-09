@@ -558,6 +558,419 @@ def _resolve_labelme_keypoint_identity(
     return resolve_keypoint_identity(shape, pose_schema=pose_schema)
 
 
+def _resolve_keypoints_pose_schema(
+    input_dir: Path,
+    pose_schema_path: Optional[str | Path],
+) -> Optional[PoseSchema]:
+    """Load an explicit or auto-discovered pose schema for COCO keypoints export."""
+    if pose_schema_path is not None:
+        resolved_schema = Path(pose_schema_path).expanduser().resolve()
+        if not resolved_schema.exists():
+            raise FileNotFoundError(f"Pose schema not found: {resolved_schema}")
+        pose_schema = PoseSchema.load(resolved_schema)
+        pose_schema.normalize_prefixed_keypoints()
+        return pose_schema
+
+    discovered_schema = find_pose_schema_in_dir(input_dir)
+    if discovered_schema is None:
+        return None
+    try:
+        pose_schema = PoseSchema.load(discovered_schema)
+        pose_schema.normalize_prefixed_keypoints()
+        return pose_schema
+    except Exception as exc:
+        logger.warning(
+            "Failed to load discovered pose schema %s: %s",
+            discovered_schema,
+            exc,
+        )
+        return None
+
+
+def _infer_keypoints_categories(
+    records: Sequence[_LabelmeRecord],
+    *,
+    labels_file: Optional[str],
+    pose_schema: Optional[PoseSchema],
+    progress_step: int,
+    last_progress: int,
+):
+    """Scan records to infer COCO keypoint categories, yielding staged progress."""
+    total = len(records)
+    keypoint_names_map: Dict[str, None] = {}
+    instance_names_map: Dict[str, None] = {}
+    for pidx, record in enumerate(records, start=1):
+        json_path = record.source_path
+        payload = record.payload
+        if isinstance(payload, dict):
+            for shape in payload.get("shapes", []):
+                if not isinstance(shape, dict):
+                    continue
+                if is_zone_shape_payload(shape) or is_body_part_shape_payload(shape):
+                    continue
+                label_name = str(shape.get("label") or "").strip()
+                if not label_name or label_name in _IGNORE_LABELS:
+                    continue
+                shape_type = str(shape.get("shape_type") or "polygon").lower().strip()
+                if shape_type == "point":
+                    _inst, kp_label = _resolve_labelme_keypoint_identity(
+                        shape, pose_schema
+                    )
+                    if kp_label and kp_label not in _IGNORE_LABELS:
+                        keypoint_names_map[kp_label] = None
+                else:
+                    instance_names_map[label_name] = None
+
+        if pidx == total or pidx % progress_step == 0:
+            pre_progress = min(20, max(1, int(round((pidx / total) * 20))))
+            if pre_progress != last_progress:
+                last_progress = pre_progress
+                yield pre_progress, str(json_path)
+
+    if pose_schema is not None and pose_schema.keypoints:
+        keypoint_names = list(pose_schema.keypoints)
+        for kp in sorted(keypoint_names_map.keys()):
+            if kp not in keypoint_names:
+                keypoint_names.append(kp)
+    else:
+        keypoint_names = sorted(keypoint_names_map.keys())
+    if not keypoint_names:
+        raise ValueError(
+            "No keypoint labels found. COCO keypoints mode requires point shapes."
+        )
+
+    if instance_names_map:
+        category_names = sorted(instance_names_map.keys())
+    else:
+        category_names = ["animal"]
+        if labels_file:
+            inferred = _read_label_names(labels_file, records)
+            if inferred:
+                category_names = [inferred[0]]
+
+    coco_skeleton = (
+        pose_schema.to_coco_skeleton(keypoint_names) if pose_schema is not None else []
+    )
+    categories = _build_keypoint_categories(
+        category_names,
+        keypoint_names,
+        skeleton=coco_skeleton,
+    )
+    return categories, category_names, keypoint_names, last_progress
+
+
+def _append_segmentation_annotations(
+    *,
+    payload: Dict[str, object],
+    image_id: int,
+    h: int,
+    w: int,
+    level: str,
+    name_to_id: Dict[str, int],
+    radius_ratio: float,
+    json_path: Path,
+    target_annotations: List[Dict[str, object]],
+    next_ann_id: int,
+) -> int:
+    """Append segmentation COCO annotations for one frame and return updated ann id."""
+    grouped: Dict[Tuple[str, str, bool, str], List[Dict[str, object]]] = {}
+    frame_shapes = payload.get("shapes", [])
+    areal_gids = _collect_areal_group_ids(frame_shapes)
+    for sidx, shape in enumerate(frame_shapes):
+        if not isinstance(shape, dict):
+            continue
+        label_name = _shape_export_category_name(
+            shape, export_level=level, areal_group_ids=areal_gids
+        )
+        if not label_name or label_name not in name_to_id:
+            continue
+        is_part = is_body_part_shape_payload(shape)
+        parent_inst = extract_body_part_parent_instance(shape) if is_part else ""
+        gid = shape.get("group_id")
+        if is_part:
+            owner = parent_inst or (str(gid) if gid is not None else f"part_{sidx}")
+            gid_key = f"part:{owner}:{label_name}:{sidx}"
+        else:
+            gid_key = str(gid) if gid is not None else f"shape_{sidx}"
+        grouped.setdefault((label_name, gid_key, is_part, parent_inst), []).append(
+            shape
+        )
+
+    for (label_name, _gid, is_part, parent_inst), shapes in grouped.items():
+        mask_union = np.zeros((int(h), int(w)), dtype=np.uint8)
+        segmentations: List[List[float]] = []
+        for shape in shapes:
+            st = str(shape.get("shape_type") or "polygon").lower().strip()
+            if st == "mask" and shape.get("mask") is not None:
+                try:
+                    shape_mask = labelme.utils.shape_to_mask(
+                        (int(h), int(w)),
+                        shape.get("points") or [],
+                        "mask",
+                        mask=shape.get("mask"),
+                    )
+                    mask_union = np.maximum(mask_union, shape_mask.astype(np.uint8))
+                    from annolid.annotation.masks import mask_to_polygons
+
+                    polys, _ = mask_to_polygons(shape_mask.astype(np.uint8))
+                    for poly_flat in polys:
+                        coords = [float(v) for v in poly_flat]
+                        if len(coords) >= 6:
+                            segmentations.append(coords)
+                except Exception:
+                    continue
+                continue
+            poly = _shape_to_polygon_points(
+                shape,
+                image_hw=(int(h), int(w)),
+                radius_ratio=float(radius_ratio),
+            )
+            if poly is None:
+                _warn_skipped_polygon(shape, json_path=json_path)
+                continue
+            flat = _poly_flat(poly)
+            if flat is not None:
+                segmentations.append(flat)
+
+            try:
+                shape_mask = labelme.utils.shape_to_mask(
+                    (int(h), int(w)), poly, "polygon"
+                )
+                mask_union = np.maximum(mask_union, shape_mask.astype(np.uint8))
+            except Exception:
+                continue
+
+        if int(mask_union.sum()) <= 0:
+            continue
+
+        enc = _encode_mask(mask_union)
+        area = float(coco_mask.area(enc))
+        bbox = coco_mask.toBbox(enc).astype(float).tolist()
+        if bbox and len(bbox) == 4:
+            bbox = [
+                float(bbox[0]),
+                float(bbox[1]),
+                float(bbox[2]),
+                float(bbox[3]),
+            ]
+
+        if not segmentations:
+            x, y, bw, bh = bbox
+            segmentations = [[x, y, x + bw, y, x + bw, y + bh, x, y + bh]]
+
+        ann: Dict[str, object] = {
+            "id": int(next_ann_id),
+            "image_id": int(image_id),
+            "category_id": int(name_to_id[label_name]),
+            "segmentation": segmentations,
+            "area": float(area),
+            "bbox": bbox,
+            "iscrowd": 0,
+        }
+        if is_part:
+            ann["is_body_part"] = True
+            if parent_inst:
+                ann["parent_instance"] = parent_inst
+        target_annotations.append(ann)
+        next_ann_id += 1
+    return next_ann_id
+
+
+def _append_keypoint_annotations(
+    *,
+    payload: Dict[str, object],
+    image_id: int,
+    h: int,
+    w: int,
+    pose_schema: Optional[PoseSchema],
+    keypoint_index: Dict[str, int],
+    name_to_id: Dict[str, int],
+    default_class_name: str,
+    radius_ratio: float,
+    json_path: Path,
+    target_annotations: List[Dict[str, object]],
+    next_ann_id: int,
+) -> int:
+    """Append keypoints COCO annotations for one frame and return updated ann id."""
+    # Group by instance id so one COCO annotation is emitted per instance.
+    #
+    # When group_id is None on a **point** shape we fall it into a shared
+    # "_default_instance_" bucket so all ungrouped keypoints in the same
+    # Labelme JSON (same image) are merged into a single COCO annotation.
+    # For non-point shapes (polygon / rectangle) lacking group_id we still
+    # use a per-shape unique key so separate instance masks are not merged.
+    grouped_kp: Dict[str, List[Dict[str, object]]] = {}
+    for sidx, shape in enumerate(payload.get("shapes", [])):
+        if not isinstance(shape, dict):
+            continue
+        if is_zone_shape_payload(shape) or is_body_part_shape_payload(shape):
+            continue
+        gid = shape.get("group_id")
+        st = str(shape.get("shape_type") or "polygon").lower().strip()
+        if gid is not None:
+            gid_key = str(gid)
+        elif st == "point":
+            inst_hint, _kp = _resolve_labelme_keypoint_identity(shape, pose_schema)
+            gid_key = f"inst:{inst_hint}" if inst_hint else "_default_instance_"
+        else:
+            gid_key = f"shape_{sidx}"
+        grouped_kp.setdefault(gid_key, []).append(shape)
+
+    for _gid, shapes in grouped_kp.items():
+        non_point_shapes: List[Dict[str, object]] = []
+        point_shapes: List[Dict[str, object]] = []
+        for shape in shapes:
+            st = str(shape.get("shape_type") or "polygon").lower().strip()
+            if st == "point":
+                point_shapes.append(shape)
+            else:
+                non_point_shapes.append(shape)
+
+        if not non_point_shapes and not point_shapes:
+            continue
+
+        class_name = default_class_name
+        for shape in non_point_shapes:
+            label_name = str(shape.get("label") or "").strip()
+            if label_name and label_name in name_to_id:
+                class_name = label_name
+                break
+
+        kpt_values: List[float] = [0.0] * (len(keypoint_index) * 3)
+        num_keypoints = 0
+        xy_visible: List[Tuple[float, float]] = []
+        for shape in point_shapes:
+            _inst, kp_label = _resolve_labelme_keypoint_identity(shape, pose_schema)
+            kidx = keypoint_index.get(kp_label)
+            if kidx is None:
+                continue
+            vis_code = visibility_from_labelme_shape(shape)
+            if vis_code == int(KeypointVisibility.MISSING):
+                continue
+            coco_vis = 1.0 if vis_code == int(KeypointVisibility.OCCLUDED) else 2.0
+            xy = _shape_point(shape)
+            if xy is None:
+                continue
+            x, y = xy
+            if x < 0 or y < 0 or x >= w or y >= h:
+                # Still keep keypoint visible in COCO, but clamp for safety.
+                x = min(max(float(x), 0.0), float(max(w - 1, 0)))
+                y = min(max(float(y), 0.0), float(max(h - 1, 0)))
+            off = kidx * 3
+            # Keep first valid keypoint instance for duplicate labels.
+            if kpt_values[off + 2] > 0:
+                continue
+            kpt_values[off] = float(x)
+            kpt_values[off + 1] = float(y)
+            kpt_values[off + 2] = coco_vis
+            num_keypoints += 1
+            xy_visible.append((float(x), float(y)))
+
+        segmentations: List[List[float]] = []
+        mask_union = np.zeros((int(h), int(w)), dtype=np.uint8)
+        for shape in non_point_shapes:
+            poly = _shape_to_polygon_points(
+                shape,
+                image_hw=(int(h), int(w)),
+                radius_ratio=float(radius_ratio),
+            )
+            if poly is None:
+                _warn_skipped_polygon(shape, json_path=json_path)
+                continue
+            flat = _poly_flat(poly)
+            if flat is not None:
+                segmentations.append(flat)
+            try:
+                shape_mask = labelme.utils.shape_to_mask(
+                    (int(h), int(w)), poly, "polygon"
+                )
+                mask_union = np.maximum(mask_union, shape_mask.astype(np.uint8))
+            except Exception:
+                continue
+
+        if int(mask_union.sum()) > 0:
+            enc = _encode_mask(mask_union)
+            area = float(coco_mask.area(enc))
+            bbox = coco_mask.toBbox(enc).astype(float).tolist()
+            if bbox and len(bbox) == 4:
+                bbox = [
+                    float(bbox[0]),
+                    float(bbox[1]),
+                    float(bbox[2]),
+                    float(bbox[3]),
+                ]
+        elif xy_visible:
+            xs = [xy[0] for xy in xy_visible]
+            ys = [xy[1] for xy in xy_visible]
+            pad = max(5.0, float(min(w, h)) * float(radius_ratio))
+            x0 = max(0.0, min(xs) - pad)
+            y0 = max(0.0, min(ys) - pad)
+            x1 = min(float(w), max(xs) + pad)
+            y1 = min(float(h), max(ys) + pad)
+            bw = max(1.0, x1 - x0)
+            bh = max(1.0, y1 - y0)
+            bbox = [x0, y0, bw, bh]
+            area = float(bw * bh)
+            segmentations = [[x0, y0, x0 + bw, y0, x0 + bw, y0 + bh, x0, y0 + bh]]
+        else:
+            continue
+
+        ann: Dict[str, object] = {
+            "id": int(next_ann_id),
+            "image_id": int(image_id),
+            "category_id": int(
+                name_to_id.get(class_name, name_to_id[default_class_name])
+            ),
+            "segmentation": segmentations,
+            "area": float(area),
+            "bbox": bbox,
+            "iscrowd": 0,
+            "keypoints": [float(v) for v in kpt_values],
+            "num_keypoints": int(num_keypoints),
+        }
+        target_annotations.append(ann)
+        next_ann_id += 1
+    return next_ann_id
+
+
+def _write_coco_export_files(
+    out_dir: Path,
+    input_dir: Path,
+    *,
+    train_data: Dict[str, object],
+    valid_data: Dict[str, object],
+    category_names: Sequence[str],
+    mode: str,
+) -> None:
+    """Atomically write train/valid COCO JSON files and data.yaml metadata."""
+    train_ann = out_dir / "train" / "annotations.json"
+    valid_ann = out_dir / "valid" / "annotations.json"
+    train_ann.parent.mkdir(parents=True, exist_ok=True)
+    valid_ann.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(train_ann, train_data, indent=2)
+    atomic_write_json(valid_ann, valid_data, indent=2)
+
+    atomic_write_json(out_dir / "annotations_train.json", train_data, indent=2)
+    atomic_write_json(out_dir / "annotations_valid.json", valid_data, indent=2)
+
+    meta = {
+        "DATASET": {
+            "name": input_dir.name,
+            "train_info": str(Path("train") / "annotations.json"),
+            "train_images": str(Path("train") / "JPEGImages"),
+            "valid_info": str(Path("valid") / "annotations.json"),
+            "valid_images": str(Path("valid") / "JPEGImages"),
+            "class_names": list(category_names),
+            "output_mode": mode,
+        }
+    }
+    atomic_write_text(
+        out_dir / "data.yaml",
+        yaml.safe_dump(meta, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+
+
 def convert(
     input_annotated_dir: str,
     output_annotated_dir: str,
@@ -620,27 +1033,7 @@ def convert(
     progress_step = max(1, total // 20)
 
     pose_schema: Optional[PoseSchema] = None
-    if mode == "keypoints":
-        if pose_schema_path is not None:
-            resolved_schema = Path(pose_schema_path).expanduser().resolve()
-            if not resolved_schema.exists():
-                raise FileNotFoundError(f"Pose schema not found: {resolved_schema}")
-            pose_schema = PoseSchema.load(resolved_schema)
-            pose_schema.normalize_prefixed_keypoints()
-        else:
-            discovered_schema = find_pose_schema_in_dir(input_dir)
-            if discovered_schema is not None:
-                try:
-                    pose_schema = PoseSchema.load(discovered_schema)
-                    pose_schema.normalize_prefixed_keypoints()
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to load discovered pose schema %s: %s",
-                        discovered_schema,
-                        exc,
-                    )
-                    pose_schema = None
-
+    keypoint_names: List[str] = []
     if mode == "segmentation":
         category_names = _read_label_names(labels_file, records, export_level=level)
         if not category_names:
@@ -649,72 +1042,18 @@ def convert(
             )
         categories = _build_segmentation_categories(category_names)
     else:
-        # Keypoints mode needs schema inference first. Emit staged progress so
-        # users don't see a frozen progress window on large datasets.
-        keypoint_names_map: Dict[str, None] = {}
-        instance_names_map: Dict[str, None] = {}
-        for pidx, record in enumerate(records, start=1):
-            json_path = record.source_path
-            payload = record.payload
-            if isinstance(payload, dict):
-                for shape in payload.get("shapes", []):
-                    if not isinstance(shape, dict):
-                        continue
-                    if is_zone_shape_payload(shape) or is_body_part_shape_payload(
-                        shape
-                    ):
-                        continue
-                    label_name = str(shape.get("label") or "").strip()
-                    if not label_name or label_name in _IGNORE_LABELS:
-                        continue
-                    shape_type = (
-                        str(shape.get("shape_type") or "polygon").lower().strip()
-                    )
-                    if shape_type == "point":
-                        _inst, kp_label = _resolve_labelme_keypoint_identity(
-                            shape, pose_schema
-                        )
-                        if kp_label and kp_label not in _IGNORE_LABELS:
-                            keypoint_names_map[kp_label] = None
-                    else:
-                        instance_names_map[label_name] = None
-
-            if pidx == total or pidx % progress_step == 0:
-                pre_progress = min(20, max(1, int(round((pidx / total) * 20))))
-                if pre_progress != last_progress:
-                    last_progress = pre_progress
-                    yield pre_progress, str(json_path)
-
-        if pose_schema is not None and pose_schema.keypoints:
-            keypoint_names = list(pose_schema.keypoints)
-            for kp in sorted(keypoint_names_map.keys()):
-                if kp not in keypoint_names:
-                    keypoint_names.append(kp)
-        else:
-            keypoint_names = sorted(keypoint_names_map.keys())
-        if not keypoint_names:
-            raise ValueError(
-                "No keypoint labels found. COCO keypoints mode requires point shapes."
-            )
-
-        if instance_names_map:
-            category_names = sorted(instance_names_map.keys())
-        else:
-            category_names = ["animal"]
-            if labels_file:
-                inferred = _read_label_names(labels_file, records)
-                if inferred:
-                    category_names = [inferred[0]]
-
-        coco_skeleton = (
-            pose_schema.to_coco_skeleton(keypoint_names)
-            if pose_schema is not None
-            else []
-        )
-        categories = _build_keypoint_categories(
+        pose_schema = _resolve_keypoints_pose_schema(input_dir, pose_schema_path)
+        (
+            categories,
             category_names,
             keypoint_names,
-            skeleton=coco_skeleton,
+            last_progress,
+        ) = yield from _infer_keypoints_categories(
+            records,
+            labels_file=labels_file,
+            pose_schema=pose_schema,
+            progress_step=progress_step,
+            last_progress=last_progress,
         )
 
     name_to_id = {str(cat["name"]): int(cat["id"]) for cat in categories}
@@ -737,17 +1076,20 @@ def convert(
     train_ann_id = 1
     valid_ann_id = 1
 
-    keypoint_index: Dict[str, int] = {}
+    keypoint_index: Dict[str, int] = (
+        {name: idx for idx, name in enumerate(keypoint_names)}
+        if mode == "keypoints"
+        else {}
+    )
     default_class_name = category_names[0]
-    if mode == "keypoints":
-        keypoint_index = {name: idx for idx, name in enumerate(keypoint_names)}
 
     for idx, record in enumerate(shuffled, start=1):
         json_path = record.source_path
-        if mode == "keypoints":
-            progress = min(100, int(round(20 + (idx / total) * 80)))
-        else:
-            progress = int(round((idx / total) * 100))
+        progress = (
+            min(100, int(round(20 + (idx / total) * 80)))
+            if mode == "keypoints"
+            else int(round((idx / total) * 100))
+        )
         if progress != last_progress:
             last_progress = progress
             yield progress, str(json_path)
@@ -767,14 +1109,12 @@ def convert(
                 image_id = train_img_id
                 train_img_id += 1
                 target = train_data
-                ann_id_ref = "train"
             else:
                 dst_img = valid_img_dir / f"{record.output_stem}.jpg"
                 pil.save(dst_img, format="JPEG", quality=95)
                 image_id = valid_img_id
                 valid_img_id += 1
                 target = valid_data
-                ann_id_ref = "valid"
         finally:
             pil.close()
 
@@ -793,303 +1133,46 @@ def convert(
             }
         )
 
+        next_ann_id = train_ann_id if is_train else valid_ann_id
         if mode == "segmentation":
-            grouped: Dict[Tuple[str, str, bool, str], List[Dict[str, object]]] = {}
-            frame_shapes = payload.get("shapes", [])
-            areal_gids = _collect_areal_group_ids(frame_shapes)
-            for sidx, shape in enumerate(frame_shapes):
-                if not isinstance(shape, dict):
-                    continue
-                label_name = _shape_export_category_name(
-                    shape, export_level=level, areal_group_ids=areal_gids
-                )
-                if not label_name or label_name not in name_to_id:
-                    continue
-                is_part = is_body_part_shape_payload(shape)
-                parent_inst = (
-                    extract_body_part_parent_instance(shape) if is_part else ""
-                )
-                gid = shape.get("group_id")
-                if is_part:
-                    owner = parent_inst or (
-                        str(gid) if gid is not None else f"part_{sidx}"
-                    )
-                    gid_key = f"part:{owner}:{label_name}:{sidx}"
-                else:
-                    gid_key = str(gid) if gid is not None else f"shape_{sidx}"
-                grouped.setdefault(
-                    (label_name, gid_key, is_part, parent_inst), []
-                ).append(shape)
-
-            for (label_name, _gid, is_part, parent_inst), shapes in grouped.items():
-                mask_union = np.zeros((int(h), int(w)), dtype=np.uint8)
-                segmentations: List[List[float]] = []
-                for shape in shapes:
-                    st = str(shape.get("shape_type") or "polygon").lower().strip()
-                    if st == "mask" and shape.get("mask") is not None:
-                        try:
-                            shape_mask = labelme.utils.shape_to_mask(
-                                (int(h), int(w)),
-                                shape.get("points") or [],
-                                "mask",
-                                mask=shape.get("mask"),
-                            )
-                            mask_union = np.maximum(
-                                mask_union, shape_mask.astype(np.uint8)
-                            )
-                            from annolid.annotation.masks import mask_to_polygons
-
-                            polys, _ = mask_to_polygons(shape_mask.astype(np.uint8))
-                            for poly_flat in polys:
-                                coords = [float(v) for v in poly_flat]
-                                if len(coords) >= 6:
-                                    segmentations.append(coords)
-                        except Exception:
-                            continue
-                        continue
-                    poly = _shape_to_polygon_points(
-                        shape,
-                        image_hw=(int(h), int(w)),
-                        radius_ratio=float(radius_ratio),
-                    )
-                    if poly is None:
-                        _warn_skipped_polygon(shape, json_path=json_path)
-                        continue
-                    flat = _poly_flat(poly)
-                    if flat is not None:
-                        segmentations.append(flat)
-
-                    try:
-                        shape_mask = labelme.utils.shape_to_mask(
-                            (int(h), int(w)), poly, "polygon"
-                        )
-                        mask_union = np.maximum(mask_union, shape_mask.astype(np.uint8))
-                    except Exception:
-                        continue
-
-                if int(mask_union.sum()) <= 0:
-                    continue
-
-                enc = _encode_mask(mask_union)
-                area = float(coco_mask.area(enc))
-                bbox = coco_mask.toBbox(enc).astype(float).tolist()
-                if bbox and len(bbox) == 4:
-                    bbox = [
-                        float(bbox[0]),
-                        float(bbox[1]),
-                        float(bbox[2]),
-                        float(bbox[3]),
-                    ]
-
-                if not segmentations:
-                    x, y, bw, bh = bbox
-                    segmentations = [[x, y, x + bw, y, x + bw, y + bh, x, y + bh]]
-
-                ann: Dict[str, object] = {
-                    "id": int(train_ann_id if ann_id_ref == "train" else valid_ann_id),
-                    "image_id": int(image_id),
-                    "category_id": int(name_to_id[label_name]),
-                    "segmentation": segmentations,
-                    "area": float(area),
-                    "bbox": bbox,
-                    "iscrowd": 0,
-                }
-                if is_part:
-                    ann["is_body_part"] = True
-                    if parent_inst:
-                        ann["parent_instance"] = parent_inst
-                target["annotations"].append(ann)
-                if ann_id_ref == "train":
-                    train_ann_id += 1
-                else:
-                    valid_ann_id += 1
+            next_ann_id = _append_segmentation_annotations(
+                payload=payload,
+                image_id=image_id,
+                h=h,
+                w=w,
+                level=level,
+                name_to_id=name_to_id,
+                radius_ratio=radius_ratio,
+                json_path=json_path,
+                target_annotations=target["annotations"],
+                next_ann_id=next_ann_id,
+            )
         else:
-            # Group by instance id only so one COCO annotation is emitted per instance.
-            # Group by instance id so one COCO annotation is emitted per instance.
-            #
-            # When group_id is None on a **point** shape we fall it into a shared
-            # "_default_instance_" bucket so all ungrouped keypoints in the same
-            # Labelme JSON (same image) are merged into a single COCO annotation.
-            # This is the correct behaviour when the annotator labeled body parts
-            # as individual points without setting group_id (single-animal frames).
-            #
-            # For non-point shapes (polygon / rectangle) lacking group_id we still
-            # use a per-shape unique key so separate instance masks are not merged.
-            grouped_kp: Dict[str, List[Dict[str, object]]] = {}
-            for sidx, shape in enumerate(payload.get("shapes", [])):
-                if not isinstance(shape, dict):
-                    continue
-                if is_zone_shape_payload(shape) or is_body_part_shape_payload(shape):
-                    continue
-                gid = shape.get("group_id")
-                st = str(shape.get("shape_type") or "polygon").lower().strip()
-                if gid is not None:
-                    gid_key = str(gid)
-                elif st == "point":
-                    inst_hint, _kp = _resolve_labelme_keypoint_identity(
-                        shape, pose_schema
-                    )
-                    gid_key = f"inst:{inst_hint}" if inst_hint else "_default_instance_"
-                else:
-                    # Ungrouped non-point shapes get unique per-shape keys.
-                    gid_key = f"shape_{sidx}"
-                grouped_kp.setdefault(gid_key, []).append(shape)
+            next_ann_id = _append_keypoint_annotations(
+                payload=payload,
+                image_id=image_id,
+                h=h,
+                w=w,
+                pose_schema=pose_schema,
+                keypoint_index=keypoint_index,
+                name_to_id=name_to_id,
+                default_class_name=default_class_name,
+                radius_ratio=radius_ratio,
+                json_path=json_path,
+                target_annotations=target["annotations"],
+                next_ann_id=next_ann_id,
+            )
+        if is_train:
+            train_ann_id = next_ann_id
+        else:
+            valid_ann_id = next_ann_id
 
-            for _gid, shapes in grouped_kp.items():
-                non_point_shapes: List[Dict[str, object]] = []
-                point_shapes: List[Dict[str, object]] = []
-                for shape in shapes:
-                    st = str(shape.get("shape_type") or "polygon").lower().strip()
-                    if st == "point":
-                        point_shapes.append(shape)
-                    else:
-                        non_point_shapes.append(shape)
-
-                if not non_point_shapes and not point_shapes:
-                    continue
-
-                class_name = default_class_name
-                for shape in non_point_shapes:
-                    label_name = str(shape.get("label") or "").strip()
-                    if label_name and label_name in name_to_id:
-                        class_name = label_name
-                        break
-
-                kpt_values: List[float] = [0.0] * (len(keypoint_index) * 3)
-                num_keypoints = 0
-                xy_visible: List[Tuple[float, float]] = []
-                for shape in point_shapes:
-                    _inst, kp_label = _resolve_labelme_keypoint_identity(
-                        shape, pose_schema
-                    )
-                    kidx = keypoint_index.get(kp_label)
-                    if kidx is None:
-                        continue
-                    vis_code = visibility_from_labelme_shape(shape)
-                    if vis_code == int(KeypointVisibility.MISSING):
-                        continue
-                    coco_vis = (
-                        1.0 if vis_code == int(KeypointVisibility.OCCLUDED) else 2.0
-                    )
-                    xy = _shape_point(shape)
-                    if xy is None:
-                        continue
-                    x, y = xy
-                    if x < 0 or y < 0 or x >= w or y >= h:
-                        # Still keep keypoint visible in COCO, but clamp for safety.
-                        x = min(max(float(x), 0.0), float(max(w - 1, 0)))
-                        y = min(max(float(y), 0.0), float(max(h - 1, 0)))
-                    off = kidx * 3
-                    # Keep first valid keypoint instance for duplicate labels.
-                    if kpt_values[off + 2] > 0:
-                        continue
-                    kpt_values[off] = float(x)
-                    kpt_values[off + 1] = float(y)
-                    kpt_values[off + 2] = coco_vis
-                    num_keypoints += 1
-                    xy_visible.append((float(x), float(y)))
-
-                segmentations: List[List[float]] = []
-                mask_union = np.zeros((int(h), int(w)), dtype=np.uint8)
-                for shape in non_point_shapes:
-                    poly = _shape_to_polygon_points(
-                        shape,
-                        image_hw=(int(h), int(w)),
-                        radius_ratio=float(radius_ratio),
-                    )
-                    if poly is None:
-                        _warn_skipped_polygon(shape, json_path=json_path)
-                        continue
-                    flat = _poly_flat(poly)
-                    if flat is not None:
-                        segmentations.append(flat)
-                    try:
-                        shape_mask = labelme.utils.shape_to_mask(
-                            (int(h), int(w)), poly, "polygon"
-                        )
-                        mask_union = np.maximum(mask_union, shape_mask.astype(np.uint8))
-                    except Exception:
-                        continue
-
-                if int(mask_union.sum()) > 0:
-                    enc = _encode_mask(mask_union)
-                    area = float(coco_mask.area(enc))
-                    bbox = coco_mask.toBbox(enc).astype(float).tolist()
-                    if bbox and len(bbox) == 4:
-                        bbox = [
-                            float(bbox[0]),
-                            float(bbox[1]),
-                            float(bbox[2]),
-                            float(bbox[3]),
-                        ]
-                elif xy_visible:
-                    xs = [xy[0] for xy in xy_visible]
-                    ys = [xy[1] for xy in xy_visible]
-                    # Use radius_ratio to determine the fallback padding.
-                    # Defaults to 1% of image size, producing a small but
-                    # non-tiny box (e.g. 10x10px area for a 500px image).
-                    pad = max(5.0, float(min(w, h)) * float(radius_ratio))
-                    x0 = max(0.0, min(xs) - pad)
-                    y0 = max(0.0, min(ys) - pad)
-                    x1 = min(float(w), max(xs) + pad)
-                    y1 = min(float(h), max(ys) + pad)
-                    bw = max(1.0, x1 - x0)
-                    bh = max(1.0, y1 - y0)
-                    bbox = [x0, y0, bw, bh]
-                    area = float(bw * bh)
-                    # Provide a rectangular segmentation polygon so downstream
-                    # COCO tools never receive an empty segmentation list.
-                    segmentations = [
-                        [x0, y0, x0 + bw, y0, x0 + bw, y0 + bh, x0, y0 + bh]
-                    ]
-                else:
-                    # No geometry and no keypoints => skip.
-                    continue
-
-                ann = {
-                    "id": int(train_ann_id if ann_id_ref == "train" else valid_ann_id),
-                    "image_id": int(image_id),
-                    "category_id": int(
-                        name_to_id.get(class_name, name_to_id[default_class_name])
-                    ),
-                    "segmentation": segmentations,
-                    "area": float(area),
-                    "bbox": bbox,
-                    "iscrowd": 0,
-                    "keypoints": [float(v) for v in kpt_values],
-                    "num_keypoints": int(num_keypoints),
-                }
-                target["annotations"].append(ann)
-                if ann_id_ref == "train":
-                    train_ann_id += 1
-                else:
-                    valid_ann_id += 1
-
-    train_ann = out_dir / "train" / "annotations.json"
-    valid_ann = out_dir / "valid" / "annotations.json"
-    train_ann.parent.mkdir(parents=True, exist_ok=True)
-    valid_ann.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(train_ann, train_data, indent=2)
-    atomic_write_json(valid_ann, valid_data, indent=2)
-
-    atomic_write_json(out_dir / "annotations_train.json", train_data, indent=2)
-    atomic_write_json(out_dir / "annotations_valid.json", valid_data, indent=2)
-
-    meta = {
-        "DATASET": {
-            "name": input_dir.name,
-            "train_info": str(Path("train") / "annotations.json"),
-            "train_images": str(Path("train") / "JPEGImages"),
-            "valid_info": str(Path("valid") / "annotations.json"),
-            "valid_images": str(Path("valid") / "JPEGImages"),
-            "class_names": list(category_names),
-            "output_mode": mode,
-        }
-    }
-    atomic_write_text(
-        out_dir / "data.yaml",
-        yaml.safe_dump(meta, sort_keys=False, allow_unicode=True),
-        encoding="utf-8",
+    _write_coco_export_files(
+        out_dir,
+        input_dir,
+        train_data=train_data,
+        valid_data=valid_data,
+        category_names=category_names,
+        mode=mode,
     )
-
     logger.info("COCO export complete: %s (mode=%s)", out_dir, mode)

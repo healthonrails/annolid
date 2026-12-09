@@ -23,7 +23,7 @@ def _default_resolve_handler() -> Callable[[str], Callable[..., Any]]:
     return _make_handler_resolver()
 
 
-def _register_behavior_analytics_subparsers(
+def _register_time_budget_subparser(
     sub: Any, resolve: Callable[[str], Callable[..., Any]]
 ) -> None:
     time_budget_p = sub.add_parser(
@@ -258,6 +258,10 @@ def _register_behavior_analytics_subparsers(
     )
     time_budget_p.set_defaults(_handler=resolve("_cmd_time_budget"))
 
+
+def _register_behavior_qc_subparser(
+    sub: Any, resolve: Callable[[str], Callable[..., Any]]
+) -> None:
     qc_p = sub.add_parser(
         "behavior-qc",
         help="Validate behavior event CSVs for unpaired states and schema exclusions.",
@@ -325,6 +329,10 @@ def _register_behavior_analytics_subparsers(
     )
     qc_p.set_defaults(_handler=resolve("_cmd_behavior_qc"))
 
+
+def _register_behavior_irr_subparser(
+    sub: Any, resolve: Callable[[str], Callable[..., Any]]
+) -> None:
     irr_p = sub.add_parser(
         "behavior-irr",
         help="Compute Inter-Rater Reliability (Cohen's & Fleiss' kappa) across 2+ CSVs.",
@@ -416,6 +424,10 @@ def _register_behavior_analytics_subparsers(
     )
     irr_p.set_defaults(_handler=resolve("_cmd_behavior_irr"))
 
+
+def _register_behavior_cohort_subparser(
+    sub: Any, resolve: Callable[[str], Callable[..., Any]]
+) -> None:
     cohort_p = sub.add_parser(
         "behavior-cohort",
         help="Aggregate multi-animal cohort behavior endpoints and Markov transition matrices.",
@@ -560,6 +572,10 @@ def _register_behavior_analytics_subparsers(
     )
     cohort_p.set_defaults(_handler=resolve("_cmd_behavior_cohort"))
 
+
+def _register_behavior_search_subparser(
+    sub: Any, resolve: Callable[[str], Callable[..., Any]]
+) -> None:
     bsearch_p = sub.add_parser(
         "behavior-search",
         help="Search video frames or clips for behaviors by text or exemplar frame using ONNX EmbeddingGemma 2.",
@@ -680,6 +696,16 @@ def _register_behavior_analytics_subparsers(
     )
     add_json_argument(bsearch_p, help="Print structured JSON search results to stdout.")
     bsearch_p.set_defaults(_handler=resolve("_cmd_behavior_search"))
+
+
+def _register_behavior_analytics_subparsers(
+    sub: Any, resolve: Callable[[str], Callable[..., Any]]
+) -> None:
+    _register_time_budget_subparser(sub, resolve)
+    _register_behavior_qc_subparser(sub, resolve)
+    _register_behavior_irr_subparser(sub, resolve)
+    _register_behavior_cohort_subparser(sub, resolve)
+    _register_behavior_search_subparser(sub, resolve)
 
 
 def _register_boris_glitter_report_subparsers(

@@ -734,25 +734,24 @@ def _save_sample_montage(
     return str(output_path)
 
 
-def analyze_example_videos(
-    video_paths: Iterable[str | Path],
+def _collect_video_samples_and_backgrounds(
+    resolved_paths: Sequence[Path],
     *,
-    species_hint: str = "auto",
-    output_dir: Optional[str | Path] = None,
-    max_samples_per_video: int = 24,
-    sampling_strategy: str = "diverse",
-    save_sampled_frames: bool = True,
-    seed: int = 42,
-) -> VideoEnvironmentProfile:
-    """Sample real user videos/image folders and infer matching 3D simulation settings."""
-    resolved_paths = [Path(p).expanduser().resolve() for p in video_paths]
-    if not resolved_paths:
-        raise ValueError("Provide at least one example video or image directory.")
-
-    sampling_mode = str(sampling_strategy or "diverse").strip().lower()
-    if sampling_mode not in {"diverse", "uniform"}:
-        sampling_mode = "diverse"
-
+    max_samples_per_video: int,
+    sampling_mode: str,
+    seed: int,
+) -> tuple[
+    list[np.ndarray],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[np.ndarray],
+    list[dict[str, float]],
+    int,
+    int,
+    float,
+    int,
+]:
+    """Sample each input video/folder and compute per-video median backgrounds and stats."""
     all_frames: list[np.ndarray] = []
     all_sample_records: list[dict[str, Any]] = []
     per_video_entries: list[dict[str, Any]] = []
@@ -825,6 +824,457 @@ def analyze_example_videos(
                 }
             )
 
+    return (
+        all_frames,
+        all_sample_records,
+        per_video_entries,
+        per_video_backgrounds_full,
+        per_video_fg_stats,
+        ref_width,
+        ref_height,
+        ref_fps,
+        total_frames_sum,
+    )
+
+
+def _infer_species_profile(
+    resolved_paths: Sequence[Path],
+    *,
+    species_hint: str,
+    med_area: float,
+    mean_luma: float,
+    rationale: dict[str, str],
+) -> tuple[str, float]:
+    """Infer simulation species and confidence from hint, filenames, and footprint."""
+    hint = str(species_hint or "auto").strip().lower()
+    if hint in {"mouse", "rat", "fly"}:
+        rationale["species"] = f"Explicitly set by user (`{hint}`)."
+        return hint, 1.0
+
+    # Tiny dark subjects on bright/circular arena strongly suggest Drosophila / fly assays.
+    joined_names = " ".join(p.name.lower() for p in resolved_paths)
+    if any(tok in joined_names for tok in ("fly", "drosoph", "wing", "flybody")):
+        rationale["species"] = "Matched fly/Drosophila cue in example filename."
+        return "fly", 0.92
+    if any(
+        tok in joined_names
+        for tok in (
+            "rat",
+            "long_evans",
+            "longevans",
+            "wistar",
+            "sprague",
+            "rat_ncap",
+        )
+    ):
+        rationale["species"] = "Matched rat/Long-Evans cue in example filename."
+        return "rat", 0.92
+    if any(
+        tok in joined_names for tok in ("mouse", "mice", "rodent", "calms", "ventral")
+    ):
+        rationale["species"] = "Matched mouse/rodent cue in example filename."
+        return "mouse", 0.92
+    if med_area < 0.0045 and mean_luma > 135.0:
+        rationale["species"] = (
+            f"Small subject footprint ({med_area:.4f} of frame) on bright arena "
+            f"(luminance {mean_luma:.1f}) suggests fly/insect assay."
+        )
+        return "fly", 0.72
+
+    rationale["species"] = (
+        f"Subject footprint ({med_area:.4f} of frame) aligns with rodent/mouse assay."
+    )
+    return "mouse", 0.68
+
+
+def _infer_lighting_preset(
+    *,
+    is_grayscale: bool,
+    mean_luma: float,
+    mean_sat: float,
+    rgb_mean_vec: np.ndarray,
+    rationale: dict[str, str],
+) -> str:
+    """Infer simulation lighting preset from photometric measurements."""
+    if is_grayscale:
+        if mean_luma < 85.0:
+            rationale["lighting"] = (
+                f"Low-luminance monochrome footage (mean={mean_luma:.1f}, sat={mean_sat:.1f}) -> `ir_night`."
+            )
+            return "ir_night"
+        rationale["lighting"] = (
+            f"Monochrome/grayscale footage (mean={mean_luma:.1f}, sat={mean_sat:.1f}) -> `calms_gray`."
+        )
+        return "calms_gray"
+
+    warm_bias = float(rgb_mean_vec[0] - rgb_mean_vec[2])
+    if mean_luma < 92.0 and warm_bias > 12.0:
+        rationale["lighting"] = (
+            f"Dim warm illumination (mean={mean_luma:.1f}, R-B={warm_bias:.1f}) -> `dim_warm`."
+        )
+        return "dim_warm"
+    if mean_luma < 65.0:
+        rationale["lighting"] = (
+            f"Very dark lighting (mean={mean_luma:.1f}) -> `ir_night`."
+        )
+        return "ir_night"
+    rationale["lighting"] = (
+        f"Standard color illumination (mean={mean_luma:.1f}, sat={mean_sat:.1f}) -> `default`."
+    )
+    return "default"
+
+
+def _infer_fly_scene_profile(
+    *,
+    joined_names: str,
+    bg_gray: np.ndarray,
+    med_area: float,
+    rationale: dict[str, str],
+) -> tuple[str, str, str, str, list[str], float]:
+    """Infer fly arena, camera view, coat, headstage, scenarios, and body scale."""
+    arena = "circular_open_field" if _detect_circular_arena(bg_gray) else "open_field"
+    if "side" in joined_names or "lateral" in joined_names:
+        camera_view = "walker/side"
+        rationale["camera_view"] = (
+            "Filename indicates lateral/side recording -> `walker/side`."
+        )
+    elif "back" in joined_names or "rear" in joined_names:
+        camera_view = "walker/back"
+        rationale["camera_view"] = "Filename indicates rear view -> `walker/back`."
+    elif med_area > 0.04:
+        camera_view = "walker/hero"
+        rationale["camera_view"] = (
+            f"Large close-up fly footprint ({med_area:.3f}) -> `walker/hero`."
+        )
+    else:
+        camera_view = "walker/track1"
+        rationale["camera_view"] = (
+            f"Arena/tracking fly footprint ({med_area:.4f}) -> `walker/track1`."
+        )
+    if "flight" in joined_names or "takeoff" in joined_names:
+        scenarios = ["escape_takeoff", "flight_imitation"]
+    elif "groom" in joined_names:
+        scenarios = ["grooming", "walk_imitation"]
+    else:
+        scenarios = ["walk_imitation", "forage_walk", "grooming"]
+    rationale["arena"] = f"Inferred `{arena}` fly arena geometry."
+    return arena, camera_view, "default", "none", scenarios, 1.0
+
+
+def _infer_rat_scene_profile(
+    *,
+    joined_names: str,
+    bg_gray: np.ndarray,
+    subj_luma: float,
+    subj_spread: float,
+    rationale: dict[str, str],
+) -> tuple[str, str, str, str, list[str], float]:
+    """Infer rat arena, camera view, coat, headstage, scenarios, and body scale."""
+    if "bumpy" in joined_names or "terrain" in joined_names:
+        arena = "bumpy_terrain"
+        rationale["arena"] = "Bumpy terrain cue detected -> `bumpy_terrain`."
+    elif "treadmill" in joined_names or "belt" in joined_names:
+        arena = "treadmill"
+        rationale["arena"] = "Treadmill cue detected -> `treadmill`."
+    elif "plus" in joined_names or "epm" in joined_names:
+        arena = "elevated_plus_maze"
+        rationale["arena"] = "Elevated plus maze cue detected -> `elevated_plus_maze`."
+    elif _detect_circular_arena(bg_gray):
+        arena = "circular_open_field"
+        rationale["arena"] = (
+            "Detected circular arena boundary -> `circular_open_field`."
+        )
+    else:
+        arena = "open_field"
+        rationale["arena"] = "Rectangular arena profile -> `open_field`."
+
+    if "ventral" in joined_names or "bottom" in joined_names:
+        camera_view = "ventral"
+        rationale["camera_view"] = "Ventral gait cue -> `ventral`."
+    elif "side" in joined_names or "lateral" in joined_names or "right" in joined_names:
+        camera_view = "track_right"
+        rationale["camera_view"] = "Lateral/side view cue -> `track_right`."
+    elif "front" in joined_names:
+        camera_view = "track_front"
+        rationale["camera_view"] = "Frontal view cue -> `track_front`."
+    elif "top" in joined_names or "overhead" in joined_names:
+        camera_view = "track_top"
+        rationale["camera_view"] = "Overhead camera cue -> `track_top`."
+    else:
+        camera_view = "oblique"
+        rationale["camera_view"] = "Default 3D rat locomotion perspective -> `oblique`."
+
+    if "cinnamon" in joined_names or "brown" in joined_names:
+        coat_pair = "cinnamon"
+        rationale["coat_pair"] = "Cinnamon coat cue -> `cinnamon`."
+    elif "gray" in joined_names or "grey" in joined_names:
+        coat_pair = "gray"
+        rationale["coat_pair"] = "Gray coat cue -> `gray`."
+    elif subj_luma > 135.0 and subj_spread < 24.0:
+        coat_pair = "gray"
+        rationale["coat_pair"] = (
+            f"Lighter uniform subject luminance ({subj_luma:.1f}) -> `gray`."
+        )
+    else:
+        coat_pair = "black_hooded"
+        rationale["coat_pair"] = "Default Long-Evans hooded rat coat -> `black_hooded`."
+
+    if arena == "bumpy_terrain":
+        scenarios = ["bumpy_terrain", "trot", "walk"]
+    elif "bound" in joined_names or "gallop" in joined_names:
+        scenarios = ["bound", "gait_transition", "trot"]
+    elif "ablat" in joined_names or "v0" in joined_names:
+        scenarios = ["v0_ablation_bound", "trot"]
+    else:
+        scenarios = ["trot", "walk", "gait_transition"]
+    return arena, camera_view, coat_pair, "none", scenarios, 1.0
+
+
+def _infer_mouse_scene_profile(
+    *,
+    joined_names: str,
+    bg_gray: np.ndarray,
+    has_wire_bars: bool,
+    med_area: float,
+    subj_luma: float,
+    subj_spread: float,
+    lighting: str,
+    est_count: int,
+    motion_activity: str,
+    rationale: dict[str, str],
+) -> tuple[str, str, str, str, list[str], float]:
+    """Infer mouse arena, camera view, coat, headstage, scenarios, and body scale."""
+    if "home" in joined_names or "cage" in joined_names or has_wire_bars:
+        arena = "home_cage"
+        rationale["arena"] = "Home-cage / wire-bar cues detected -> `home_cage`."
+    elif "plus" in joined_names or "epm" in joined_names:
+        arena = "elevated_plus_maze"
+        rationale["arena"] = "Elevated plus maze cue detected -> `elevated_plus_maze`."
+    elif "y_maze" in joined_names or "ymaze" in joined_names:
+        arena = "y_maze"
+        rationale["arena"] = "Y-maze cue detected -> `y_maze`."
+    elif "t_maze" in joined_names or "tmaze" in joined_names:
+        arena = "t_maze"
+        rationale["arena"] = "T-maze cue detected -> `t_maze`."
+    elif "three_chamber" in joined_names:
+        arena = "three_chamber"
+        rationale["arena"] = "Three-chamber cue detected -> `three_chamber`."
+    elif "barnes" in joined_names:
+        arena = "barnes_maze"
+        rationale["arena"] = "Barnes maze cue detected -> `barnes_maze`."
+    elif "novel" in joined_names or "object" in joined_names:
+        arena = "novel_object"
+        rationale["arena"] = "Novel-object cue detected -> `novel_object`."
+    elif _detect_light_dark_box(bg_gray):
+        arena = "light_dark_box"
+        rationale["arena"] = (
+            "Detected strong split dark/bright compartments -> `light_dark_box`."
+        )
+    elif _detect_circular_arena(bg_gray):
+        arena = "circular_open_field"
+        rationale["arena"] = (
+            "Detected circular enclosure boundary -> `circular_open_field`."
+        )
+    else:
+        arena = "open_field"
+        rationale["arena"] = "Rectangular arena profile -> `open_field`."
+
+    if "ventral" in joined_names or "bottom" in joined_names or "gait" in joined_names:
+        camera_view = "bottom-up"
+        rationale["camera_view"] = "Ventral/bottom-up gait cue -> `bottom-up`."
+    elif "oblique" in joined_names or "rear" in joined_names or "side" in joined_names:
+        camera_view = "oblique-close" if med_area > 0.03 else "oblique"
+        rationale["camera_view"] = f"Oblique/rearing cue -> `{camera_view}`."
+    elif arena == "home_cage":
+        camera_view = "home-cage-top"
+        rationale["camera_view"] = (
+            "Matched home-cage overhead camera -> `home-cage-top`."
+        )
+    elif med_area > 0.035:
+        camera_view = "top-close"
+        rationale["camera_view"] = (
+            f"Larger subject footprint ({med_area:.3f}) -> `top-close`."
+        )
+    else:
+        camera_view = "top"
+        rationale["camera_view"] = (
+            f"Wider arena framing (footprint {med_area:.3f}) -> `top`."
+        )
+
+    est_body_scale = _estimate_mouse_body_scale(med_area, camera_view)
+    rationale["body_scale"] = (
+        f"Calibrated 3D mouse `body_scale={est_body_scale:.2f}` from measured footprint "
+        f"({med_area:.4f}) for `{camera_view}` framing."
+    )
+
+    if subj_spread > 32.0:
+        coat_pair = "default"
+        rationale["coat_pair"] = (
+            f"Bimodal subject brightness (spread={subj_spread:.1f}) -> mixed black+white (`default`)."
+        )
+    elif subj_luma < 72.0:
+        coat_pair = "c57_pair"
+        rationale["coat_pair"] = (
+            f"Dark subject luminance (mean={subj_luma:.1f}) -> `c57_pair` (C57BL/6)."
+        )
+    elif subj_luma > 165.0:
+        coat_pair = "balbc_pair"
+        rationale["coat_pair"] = (
+            f"Bright subject luminance (mean={subj_luma:.1f}) -> `balbc_pair` (BALB/c)."
+        )
+    else:
+        coat_pair = "default"
+        rationale["coat_pair"] = (
+            f"Mid-tone subject luminance (mean={subj_luma:.1f}) -> `default` (mixed strains)."
+        )
+
+    headstage = (
+        "resident"
+        if any(
+            k in joined_names for k in ("miniscope", "headstage", "implant", "fiber")
+        )
+        else "none"
+    )
+    if camera_view == "bottom-up":
+        scenarios = ["ventral_gait", "arena_explore"]
+    elif lighting == "calms_gray" or arena == "home_cage":
+        scenarios = ["calms_resident_intruder", "social_huddle", "curled_groom"]
+        if motion_activity == "low":
+            scenarios.append("calms_corner_huddle")
+    elif camera_view.startswith("oblique"):
+        scenarios = ["rearing_social", "arena_explore", "social_huddle"]
+    elif est_count == 1:
+        scenarios = ["arena_explore", "curled_groom", "rearing_social"]
+    elif motion_activity == "low":
+        scenarios = ["social_huddle", "curled_groom", "arena_explore"]
+    else:
+        scenarios = ["arena_explore", "social_huddle", "curled_groom"]
+    return arena, camera_view, coat_pair, headstage, scenarios, est_body_scale
+
+
+def _write_analysis_artifacts(
+    output_dir: Optional[str | Path],
+    *,
+    resolved_paths: Sequence[Path],
+    bg_full: np.ndarray,
+    per_video_backgrounds_full: Sequence[np.ndarray],
+    per_video_entries: list[dict[str, Any]],
+    all_frames: Sequence[np.ndarray],
+    all_sample_records: Sequence[dict[str, Any]],
+    sampling_mode: str,
+    save_sampled_frames: bool,
+) -> tuple[str, list[str], str, str, str]:
+    """Write reference backgrounds, sample montage, and sampled frame manifest."""
+    ref_bg_path = ""
+    ref_bg_paths: list[str] = []
+    montage_path = ""
+    sampled_dir_str = ""
+    sampled_manifest_str = ""
+
+    if output_dir is None:
+        return (
+            ref_bg_path,
+            ref_bg_paths,
+            montage_path,
+            sampled_dir_str,
+            sampled_manifest_str,
+        )
+
+    out = Path(output_dir).expanduser().resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    bg_file = out / "reference_background.png"
+    cv2.imwrite(str(bg_file), bg_full)
+    ref_bg_path = str(bg_file)
+
+    for v_idx, v_bg in enumerate(per_video_backgrounds_full):
+        if v_idx == 0:
+            v_bg_file = bg_file
+        else:
+            v_bg_file = out / f"reference_background_v{v_idx + 1:02d}.png"
+            cv2.imwrite(str(v_bg_file), v_bg)
+        ref_bg_paths.append(str(v_bg_file))
+        per_video_entries[v_idx]["reference_background_path"] = str(v_bg_file)
+
+    montage_path = _save_sample_montage(
+        all_frames, out / "example_samples.png", max_tiles=4
+    )
+
+    if save_sampled_frames and all_frames:
+        sampled_dir = out / "sampled_frames"
+        sampled_dir.mkdir(parents=True, exist_ok=True)
+        manifest_items: list[dict[str, Any]] = []
+        for frame_img, srec in zip(all_frames, all_sample_records):
+            v_i = int(srec["video_index"])
+            f_i = int(srec["frame_index"])
+            s_id = int(srec["sample_id"])
+            fname = f"v{v_i + 1:02d}_f{f_i:06d}_s{s_id:03d}.jpg"
+            fpath = sampled_dir / fname
+            cv2.imwrite(str(fpath), frame_img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+            manifest_items.append(
+                {
+                    **srec,
+                    "saved_path": str(fpath),
+                }
+            )
+        manifest_path = out / "sampled_frames_manifest.json"
+        _atomic_write_json(
+            manifest_path,
+            {
+                "schema_version": 1,
+                "sampling_strategy": sampling_mode,
+                "example_videos": [str(p) for p in resolved_paths],
+                "num_sampled": len(manifest_items),
+                "frames": manifest_items,
+            },
+        )
+        sampled_dir_str = str(sampled_dir)
+        sampled_manifest_str = str(manifest_path)
+
+    return (
+        ref_bg_path,
+        ref_bg_paths,
+        montage_path,
+        sampled_dir_str,
+        sampled_manifest_str,
+    )
+
+
+def analyze_example_videos(
+    video_paths: Iterable[str | Path],
+    *,
+    species_hint: str = "auto",
+    output_dir: Optional[str | Path] = None,
+    max_samples_per_video: int = 24,
+    sampling_strategy: str = "diverse",
+    save_sampled_frames: bool = True,
+    seed: int = 42,
+) -> VideoEnvironmentProfile:
+    """Sample real user videos/image folders and infer matching 3D simulation settings."""
+    resolved_paths = [Path(p).expanduser().resolve() for p in video_paths]
+    if not resolved_paths:
+        raise ValueError("Provide at least one example video or image directory.")
+
+    sampling_mode = str(sampling_strategy or "diverse").strip().lower()
+    if sampling_mode not in {"diverse", "uniform"}:
+        sampling_mode = "diverse"
+
+    (
+        all_frames,
+        all_sample_records,
+        per_video_entries,
+        per_video_backgrounds_full,
+        per_video_fg_stats,
+        ref_width,
+        ref_height,
+        ref_fps,
+        total_frames_sum,
+    ) = _collect_video_samples_and_backgrounds(
+        resolved_paths,
+        max_samples_per_video=max_samples_per_video,
+        sampling_mode=sampling_mode,
+        seed=seed,
+    )
+
     # Downscale analysis stack for combined photometry stats & primary background.
     analysis_w = min(ref_width, 480)
     analysis_h = max(16, int(round(ref_height * (analysis_w / max(1, ref_width)))))
@@ -872,380 +1322,89 @@ def analyze_example_videos(
     else:
         motion_activity = "medium"
 
-    rationale: dict[str, str] = {}
-    rationale["sampling"] = (
-        f"Sampled {len(all_frames)} frame(s) across {len(resolved_paths)} source(s) "
-        f"using `{sampling_mode}` strategy (motion_activity={motion_activity})."
+    rationale: dict[str, str] = {
+        "sampling": (
+            f"Sampled {len(all_frames)} frame(s) across {len(resolved_paths)} source(s) "
+            f"using `{sampling_mode}` strategy (motion_activity={motion_activity})."
+        )
+    }
+
+    species, species_conf = _infer_species_profile(
+        resolved_paths,
+        species_hint=species_hint,
+        med_area=med_area,
+        mean_luma=mean_luma,
+        rationale=rationale,
+    )
+    lighting = _infer_lighting_preset(
+        is_grayscale=is_grayscale,
+        mean_luma=mean_luma,
+        mean_sat=mean_sat,
+        rgb_mean_vec=rgb_mean_vec,
+        rationale=rationale,
     )
 
-    # Species classification (honoring explicit user hint)
-    hint = str(species_hint or "auto").strip().lower()
-    if hint in {"mouse", "rat", "fly"}:
-        species = hint
-        species_conf = 1.0
-        rationale["species"] = f"Explicitly set by user (`{species}`)."
-    else:
-        # Tiny dark subjects on bright/circular arena strongly suggest Drosophila / fly assays.
-        joined_names = " ".join(p.name.lower() for p in resolved_paths)
-        if any(tok in joined_names for tok in ("fly", "drosoph", "wing", "flybody")):
-            species = "fly"
-            species_conf = 0.92
-            rationale["species"] = "Matched fly/Drosophila cue in example filename."
-        elif any(
-            tok in joined_names
-            for tok in (
-                "rat",
-                "long_evans",
-                "longevans",
-                "wistar",
-                "sprague",
-                "rat_ncap",
-            )
-        ):
-            species = "rat"
-            species_conf = 0.92
-            rationale["species"] = "Matched rat/Long-Evans cue in example filename."
-        elif any(
-            tok in joined_names
-            for tok in ("mouse", "mice", "rodent", "calms", "ventral")
-        ):
-            species = "mouse"
-            species_conf = 0.92
-            rationale["species"] = "Matched mouse/rodent cue in example filename."
-        elif med_area < 0.0045 and mean_luma > 135.0:
-            species = "fly"
-            species_conf = 0.72
-            rationale["species"] = (
-                f"Small subject footprint ({med_area:.4f} of frame) on bright arena "
-                f"(luminance {mean_luma:.1f}) suggests fly/insect assay."
-            )
-        else:
-            species = "mouse"
-            species_conf = 0.68
-            rationale["species"] = (
-                f"Subject footprint ({med_area:.4f} of frame) aligns with rodent/mouse assay."
-            )
-
-    # Lighting preset inference
-    if is_grayscale:
-        if mean_luma < 85.0:
-            lighting = "ir_night"
-            rationale["lighting"] = (
-                f"Low-luminance monochrome footage (mean={mean_luma:.1f}, sat={mean_sat:.1f}) -> `ir_night`."
-            )
-        else:
-            lighting = "calms_gray"
-            rationale["lighting"] = (
-                f"Monochrome/grayscale footage (mean={mean_luma:.1f}, sat={mean_sat:.1f}) -> `calms_gray`."
-            )
-    else:
-        warm_bias = float(rgb_mean_vec[0] - rgb_mean_vec[2])
-        if mean_luma < 92.0 and warm_bias > 12.0:
-            lighting = "dim_warm"
-            rationale["lighting"] = (
-                f"Dim warm illumination (mean={mean_luma:.1f}, R-B={warm_bias:.1f}) -> `dim_warm`."
-            )
-        elif mean_luma < 65.0:
-            lighting = "ir_night"
-            rationale["lighting"] = (
-                f"Very dark lighting (mean={mean_luma:.1f}) -> `ir_night`."
-            )
-        else:
-            lighting = "default"
-            rationale["lighting"] = (
-                f"Standard color illumination (mean={mean_luma:.1f}, sat={mean_sat:.1f}) -> `default`."
-            )
-
-    # Arena, camera, coat, occluder, and scenarios
     joined_names = " ".join(p.name.lower() for p in resolved_paths)
     has_wire_bars = _detect_wire_bars(bg_gray)
     occluder = "wire_bars" if has_wire_bars else "none"
-    if has_wire_bars:
-        rationale["occluder"] = (
-            "Detected periodic high-contrast linear bars -> `wire_bars`."
-        )
-    else:
-        rationale["occluder"] = "No periodic wire-bar occluder detected -> `none`."
-
-    est_body_scale = 1.0
+    rationale["occluder"] = (
+        "Detected periodic high-contrast linear bars -> `wire_bars`."
+        if has_wire_bars
+        else "No periodic wire-bar occluder detected -> `none`."
+    )
 
     if species == "fly":
-        arena = (
-            "circular_open_field" if _detect_circular_arena(bg_gray) else "open_field"
+        arena, camera_view, coat_pair, headstage, scenarios, est_body_scale = (
+            _infer_fly_scene_profile(
+                joined_names=joined_names,
+                bg_gray=bg_gray,
+                med_area=med_area,
+                rationale=rationale,
+            )
         )
-        if "side" in joined_names or "lateral" in joined_names:
-            camera_view = "walker/side"
-            rationale["camera_view"] = (
-                "Filename indicates lateral/side recording -> `walker/side`."
-            )
-        elif "back" in joined_names or "rear" in joined_names:
-            camera_view = "walker/back"
-            rationale["camera_view"] = "Filename indicates rear view -> `walker/back`."
-        elif med_area > 0.04:
-            camera_view = "walker/hero"
-            rationale["camera_view"] = (
-                f"Large close-up fly footprint ({med_area:.3f}) -> `walker/hero`."
-            )
-        else:
-            camera_view = "walker/track1"
-            rationale["camera_view"] = (
-                f"Arena/tracking fly footprint ({med_area:.4f}) -> `walker/track1`."
-            )
-        coat_pair = "default"
-        headstage = "none"
-        if "flight" in joined_names or "takeoff" in joined_names:
-            scenarios = ["escape_takeoff", "flight_imitation"]
-        elif "groom" in joined_names:
-            scenarios = ["grooming", "walk_imitation"]
-        else:
-            scenarios = ["walk_imitation", "forage_walk", "grooming"]
-        rationale["arena"] = f"Inferred `{arena}` fly arena geometry."
     elif species == "rat":
-        if "bumpy" in joined_names or "terrain" in joined_names:
-            arena = "bumpy_terrain"
-            rationale["arena"] = "Bumpy terrain cue detected -> `bumpy_terrain`."
-        elif "treadmill" in joined_names or "belt" in joined_names:
-            arena = "treadmill"
-            rationale["arena"] = "Treadmill cue detected -> `treadmill`."
-        elif "plus" in joined_names or "epm" in joined_names:
-            arena = "elevated_plus_maze"
-            rationale["arena"] = (
-                "Elevated plus maze cue detected -> `elevated_plus_maze`."
+        arena, camera_view, coat_pair, headstage, scenarios, est_body_scale = (
+            _infer_rat_scene_profile(
+                joined_names=joined_names,
+                bg_gray=bg_gray,
+                subj_luma=subj_luma,
+                subj_spread=subj_spread,
+                rationale=rationale,
             )
-        elif _detect_circular_arena(bg_gray):
-            arena = "circular_open_field"
-            rationale["arena"] = (
-                "Detected circular arena boundary -> `circular_open_field`."
-            )
-        else:
-            arena = "open_field"
-            rationale["arena"] = "Rectangular arena profile -> `open_field`."
-
-        if "ventral" in joined_names or "bottom" in joined_names:
-            camera_view = "ventral"
-            rationale["camera_view"] = "Ventral gait cue -> `ventral`."
-        elif (
-            "side" in joined_names
-            or "lateral" in joined_names
-            or "right" in joined_names
-        ):
-            camera_view = "track_right"
-            rationale["camera_view"] = "Lateral/side view cue -> `track_right`."
-        elif "front" in joined_names:
-            camera_view = "track_front"
-            rationale["camera_view"] = "Frontal view cue -> `track_front`."
-        elif "top" in joined_names or "overhead" in joined_names:
-            camera_view = "track_top"
-            rationale["camera_view"] = "Overhead camera cue -> `track_top`."
-        else:
-            camera_view = "oblique"
-            rationale["camera_view"] = (
-                "Default 3D rat locomotion perspective -> `oblique`."
-            )
-
-        if "cinnamon" in joined_names or "brown" in joined_names:
-            coat_pair = "cinnamon"
-            rationale["coat_pair"] = "Cinnamon coat cue -> `cinnamon`."
-        elif "gray" in joined_names or "grey" in joined_names:
-            coat_pair = "gray"
-            rationale["coat_pair"] = "Gray coat cue -> `gray`."
-        elif subj_luma > 135.0 and subj_spread < 24.0:
-            coat_pair = "gray"
-            rationale["coat_pair"] = (
-                f"Lighter uniform subject luminance ({subj_luma:.1f}) -> `gray`."
-            )
-        else:
-            coat_pair = "black_hooded"
-            rationale["coat_pair"] = (
-                "Default Long-Evans hooded rat coat -> `black_hooded`."
-            )
-
-        headstage = "none"
-        if arena == "bumpy_terrain":
-            scenarios = ["bumpy_terrain", "trot", "walk"]
-        elif "bound" in joined_names or "gallop" in joined_names:
-            scenarios = ["bound", "gait_transition", "trot"]
-        elif "ablat" in joined_names or "v0" in joined_names:
-            scenarios = ["v0_ablation_bound", "trot"]
-        else:
-            scenarios = ["trot", "walk", "gait_transition"]
+        )
     else:
-        # Mouse arena geometry
-        if "home" in joined_names or "cage" in joined_names or has_wire_bars:
-            arena = "home_cage"
-            rationale["arena"] = "Home-cage / wire-bar cues detected -> `home_cage`."
-        elif "plus" in joined_names or "epm" in joined_names:
-            arena = "elevated_plus_maze"
-            rationale["arena"] = (
-                "Elevated plus maze cue detected -> `elevated_plus_maze`."
+        arena, camera_view, coat_pair, headstage, scenarios, est_body_scale = (
+            _infer_mouse_scene_profile(
+                joined_names=joined_names,
+                bg_gray=bg_gray,
+                has_wire_bars=has_wire_bars,
+                med_area=med_area,
+                subj_luma=subj_luma,
+                subj_spread=subj_spread,
+                lighting=lighting,
+                est_count=est_count,
+                motion_activity=motion_activity,
+                rationale=rationale,
             )
-        elif "y_maze" in joined_names or "ymaze" in joined_names:
-            arena = "y_maze"
-            rationale["arena"] = "Y-maze cue detected -> `y_maze`."
-        elif "t_maze" in joined_names or "tmaze" in joined_names:
-            arena = "t_maze"
-            rationale["arena"] = "T-maze cue detected -> `t_maze`."
-        elif "three_chamber" in joined_names:
-            arena = "three_chamber"
-            rationale["arena"] = "Three-chamber cue detected -> `three_chamber`."
-        elif "barnes" in joined_names:
-            arena = "barnes_maze"
-            rationale["arena"] = "Barnes maze cue detected -> `barnes_maze`."
-        elif "novel" in joined_names or "object" in joined_names:
-            arena = "novel_object"
-            rationale["arena"] = "Novel-object cue detected -> `novel_object`."
-        elif _detect_light_dark_box(bg_gray):
-            arena = "light_dark_box"
-            rationale["arena"] = (
-                "Detected strong split dark/bright compartments -> `light_dark_box`."
-            )
-        elif _detect_circular_arena(bg_gray):
-            arena = "circular_open_field"
-            rationale["arena"] = (
-                "Detected circular enclosure boundary -> `circular_open_field`."
-            )
-        else:
-            arena = "open_field"
-            rationale["arena"] = "Rectangular arena profile -> `open_field`."
-
-        # Mouse camera angle
-        if (
-            "ventral" in joined_names
-            or "bottom" in joined_names
-            or "gait" in joined_names
-        ):
-            camera_view = "bottom-up"
-            rationale["camera_view"] = "Ventral/bottom-up gait cue -> `bottom-up`."
-        elif (
-            "oblique" in joined_names
-            or "rear" in joined_names
-            or "side" in joined_names
-        ):
-            camera_view = "oblique-close" if med_area > 0.03 else "oblique"
-            rationale["camera_view"] = f"Oblique/rearing cue -> `{camera_view}`."
-        elif arena == "home_cage":
-            camera_view = "home-cage-top"
-            rationale["camera_view"] = (
-                "Matched home-cage overhead camera -> `home-cage-top`."
-            )
-        elif med_area > 0.035:
-            camera_view = "top-close"
-            rationale["camera_view"] = (
-                f"Larger subject footprint ({med_area:.3f}) -> `top-close`."
-            )
-        else:
-            camera_view = "top"
-            rationale["camera_view"] = (
-                f"Wider arena framing (footprint {med_area:.3f}) -> `top`."
-            )
-
-        est_body_scale = _estimate_mouse_body_scale(med_area, camera_view)
-        rationale["body_scale"] = (
-            f"Calibrated 3D mouse `body_scale={est_body_scale:.2f}` from measured footprint "
-            f"({med_area:.4f}) for `{camera_view}` framing."
         )
 
-        # Mouse coat pair inference from foreground luminance distribution
-        if subj_spread > 32.0:
-            coat_pair = "default"
-            rationale["coat_pair"] = (
-                f"Bimodal subject brightness (spread={subj_spread:.1f}) -> mixed black+white (`default`)."
-            )
-        elif subj_luma < 72.0:
-            coat_pair = "c57_pair"
-            rationale["coat_pair"] = (
-                f"Dark subject luminance (mean={subj_luma:.1f}) -> `c57_pair` (C57BL/6)."
-            )
-        elif subj_luma > 165.0:
-            coat_pair = "balbc_pair"
-            rationale["coat_pair"] = (
-                f"Bright subject luminance (mean={subj_luma:.1f}) -> `balbc_pair` (BALB/c)."
-            )
-        else:
-            coat_pair = "default"
-            rationale["coat_pair"] = (
-                f"Mid-tone subject luminance (mean={subj_luma:.1f}) -> `default` (mixed strains)."
-            )
-
-        headstage = (
-            "resident"
-            if any(
-                k in joined_names
-                for k in ("miniscope", "headstage", "implant", "fiber")
-            )
-            else "none"
-        )
-        if camera_view == "bottom-up":
-            scenarios = ["ventral_gait", "arena_explore"]
-        elif lighting == "calms_gray" or arena == "home_cage":
-            scenarios = ["calms_resident_intruder", "social_huddle", "curled_groom"]
-            if motion_activity == "low":
-                scenarios.append("calms_corner_huddle")
-        elif camera_view.startswith("oblique"):
-            scenarios = ["rearing_social", "arena_explore", "social_huddle"]
-        elif est_count == 1:
-            scenarios = ["arena_explore", "curled_groom", "rearing_social"]
-        elif motion_activity == "low":
-            scenarios = ["social_huddle", "curled_groom", "arena_explore"]
-        else:
-            scenarios = ["arena_explore", "social_huddle", "curled_groom"]
-
-    ref_bg_path = ""
-    ref_bg_paths: list[str] = []
-    montage_path = ""
-    sampled_dir_str = ""
-    sampled_manifest_str = ""
-
-    if output_dir is not None:
-        out = Path(output_dir).expanduser().resolve()
-        out.mkdir(parents=True, exist_ok=True)
-        bg_file = out / "reference_background.png"
-        cv2.imwrite(str(bg_file), bg_full)
-        ref_bg_path = str(bg_file)
-
-        for v_idx, v_bg in enumerate(per_video_backgrounds_full):
-            if v_idx == 0:
-                v_bg_file = bg_file
-            else:
-                v_bg_file = out / f"reference_background_v{v_idx + 1:02d}.png"
-                cv2.imwrite(str(v_bg_file), v_bg)
-            ref_bg_paths.append(str(v_bg_file))
-            per_video_entries[v_idx]["reference_background_path"] = str(v_bg_file)
-
-        montage_path = _save_sample_montage(
-            all_frames, out / "example_samples.png", max_tiles=4
-        )
-
-        if save_sampled_frames and all_frames:
-            sampled_dir = out / "sampled_frames"
-            sampled_dir.mkdir(parents=True, exist_ok=True)
-            manifest_items: list[dict[str, Any]] = []
-            for frame_img, srec in zip(all_frames, all_sample_records):
-                v_i = int(srec["video_index"])
-                f_i = int(srec["frame_index"])
-                s_id = int(srec["sample_id"])
-                fname = f"v{v_i + 1:02d}_f{f_i:06d}_s{s_id:03d}.jpg"
-                fpath = sampled_dir / fname
-                cv2.imwrite(str(fpath), frame_img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-                manifest_items.append(
-                    {
-                        **srec,
-                        "saved_path": str(fpath),
-                    }
-                )
-            manifest_path = out / "sampled_frames_manifest.json"
-            _atomic_write_json(
-                manifest_path,
-                {
-                    "schema_version": 1,
-                    "sampling_strategy": sampling_mode,
-                    "example_videos": [str(p) for p in resolved_paths],
-                    "num_sampled": len(manifest_items),
-                    "frames": manifest_items,
-                },
-            )
-            sampled_dir_str = str(sampled_dir)
-            sampled_manifest_str = str(manifest_path)
+    (
+        ref_bg_path,
+        ref_bg_paths,
+        montage_path,
+        sampled_dir_str,
+        sampled_manifest_str,
+    ) = _write_analysis_artifacts(
+        output_dir,
+        resolved_paths=resolved_paths,
+        bg_full=bg_full,
+        per_video_backgrounds_full=per_video_backgrounds_full,
+        per_video_entries=per_video_entries,
+        all_frames=all_frames,
+        all_sample_records=all_sample_records,
+        sampling_mode=sampling_mode,
+        save_sampled_frames=save_sampled_frames,
+    )
 
     return VideoEnvironmentProfile(
         example_videos=[str(p) for p in resolved_paths],

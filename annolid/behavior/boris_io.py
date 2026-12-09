@@ -1619,7 +1619,7 @@ def materialize_boris_project(
                 group_val = explicit_g
         if group_val == "ungrouped":
             for cand in group_key_candidates:
-                if cand in iv_lower and iv_lower[cand]:
+                if iv_lower.get(cand):
                     group_val = iv_lower[cand]
                     break
         if group_val == "ungrouped" and len(obs.independent_variables) == 1:

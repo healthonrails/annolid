@@ -15,13 +15,10 @@ def _default_resolve_handler() -> Callable[[str], Callable[..., Any]]:
     return _make_handler_resolver()
 
 
-def register_agent_runtime_subparsers(
+def _register_agent_core_subparsers(
     sub: Any,
-    resolve_handler: Optional[Callable[[str], Callable[..., Any]]] = None,
+    resolve: Callable[[str], Callable[..., Any]],
 ) -> None:
-    """Register agent pipeline, workspace, capabilities, security, secrets, Box OAuth, eval, and cron subparsers."""
-    resolve = resolve_handler or _default_resolve_handler()
-
     agent_p = sub.add_parser(
         "agent",
         help="Run the unified agent pipeline and write per-video results.",
@@ -231,6 +228,11 @@ def register_agent_runtime_subparsers(
     )
     capabilities_p.set_defaults(_handler=resolve("_cmd_agent_capabilities"))
 
+
+def _register_agent_meta_subparsers(
+    sub: Any,
+    resolve: Callable[[str], Callable[..., Any]],
+) -> None:
     skill_pool_p = sub.add_parser(
         "agent-skill-pool",
         help="Show effective skill pool summary and optional task-based suggestions.",
@@ -416,6 +418,11 @@ def register_agent_runtime_subparsers(
     )
     skills_import_p.set_defaults(_handler=resolve("_cmd_agent_skills_import"))
 
+
+def _register_agent_security_subparsers(
+    sub: Any,
+    resolve: Callable[[str], Callable[..., Any]],
+) -> None:
     security_check_p = sub.add_parser(
         "agent-security-check",
         help="Check agent key/config security posture (permissions + secret persistence).",
@@ -492,6 +499,11 @@ def register_agent_runtime_subparsers(
     )
     config_migrate_p.set_defaults(_handler=resolve("_cmd_agent_config_migrate"))
 
+
+def _register_agent_box_subparsers(
+    sub: Any,
+    resolve: Callable[[str], Callable[..., Any]],
+) -> None:
     box_auth_url_p = sub.add_parser(
         "agent-box-auth-url",
         help="Build a Box OAuth authorization URL for first-run consent.",
@@ -569,6 +581,11 @@ def register_agent_runtime_subparsers(
     )
     box_refresh_p.set_defaults(_handler=resolve("_cmd_agent_box_token_refresh"))
 
+
+def _register_agent_ops_cron_subparsers(
+    sub: Any,
+    resolve: Callable[[str], Callable[..., Any]],
+) -> None:
     update_p = sub.add_parser(
         "agent-update",
         help="Check for agent updates and optionally apply them.",
@@ -696,3 +713,16 @@ def register_agent_runtime_subparsers(
         "--force", action="store_true", help="Run even if currently disabled."
     )
     cron_run_p.set_defaults(_handler=resolve("_cmd_agent_cron_run"))
+
+
+def register_agent_runtime_subparsers(
+    sub: Any,
+    resolve_handler: Optional[Callable[[str], Callable[..., Any]]] = None,
+) -> None:
+    """Register agent pipeline, workspace, capabilities, security, secrets, Box OAuth, eval, and cron subparsers."""
+    resolve = resolve_handler or _default_resolve_handler()
+    _register_agent_core_subparsers(sub, resolve)
+    _register_agent_meta_subparsers(sub, resolve)
+    _register_agent_security_subparsers(sub, resolve)
+    _register_agent_box_subparsers(sub, resolve)
+    _register_agent_ops_cron_subparsers(sub, resolve)

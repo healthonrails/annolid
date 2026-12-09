@@ -892,7 +892,7 @@ def prepare_yolo_dataset(
         data_cfg["path"] = str(root_dir)
 
         for split in ("train", "val", "test"):
-            if split in data_cfg and data_cfg[split]:
+            if data_cfg.get(split):
                 data_cfg[split] = _resolve_split_entry(data_cfg[split], root_dir)
 
         missing_splits = _fill_missing_splits(data_cfg, root_dir=root_dir)

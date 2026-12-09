@@ -57,7 +57,7 @@ def import_memories(input_file: Path):
                 # We will just use the standard store_memory to regenerate vectors seamlessly
                 metadata = {}
                 try:
-                    if "metadata_json" in data and data["metadata_json"]:
+                    if data.get("metadata_json"):
                         metadata = json.loads(data["metadata_json"])
                 except Exception:
                     pass

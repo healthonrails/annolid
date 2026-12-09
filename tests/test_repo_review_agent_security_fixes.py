@@ -799,6 +799,7 @@ def test_cron_service_does_not_cancel_running_job_and_preserves_past_due_at(
     async def _run() -> None:
         started = asyncio.Event()
         release = asyncio.Event()
+        slow_completed = asyncio.Event()
         completed: list[str] = []
 
         async def _on_job(job: Any) -> str:
@@ -806,6 +807,8 @@ def test_cron_service_does_not_cancel_running_job_and_preserves_past_due_at(
                 started.set()
                 await release.wait()
             completed.append(job.name)
+            if job.name == "slow-job":
+                slow_completed.set()
             return "ok"
 
         svc = CronService(store_path=store_path, on_job=_on_job)
@@ -829,9 +832,7 @@ def test_cron_service_does_not_cancel_running_job_and_preserves_past_due_at(
             svc.remove_job(other.id)
 
             release.set()
-            deadline = time.monotonic() + 2.0
-            while "slow-job" not in completed and time.monotonic() < deadline:
-                await asyncio.sleep(0.02)
+            await asyncio.wait_for(slow_completed.wait(), timeout=2.0)
             assert "slow-job" in completed
 
             # External edit with a past-due unrun `at` job must preserve next_run_at_ms.
@@ -915,8 +916,19 @@ def test_acp_stdio_bridge_cancels_in_flight_prompt_and_ignores_late_announcement
         def readline(self) -> str:
             return self._q.get()
 
+    class _NotifyingStringIO(io.StringIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self.on_write: Any = None
+
+        def write(self, s: str) -> int:
+            written = super().write(s)
+            if self.on_write is not None:
+                self.on_write()
+            return written
+
     in_q: "queue.Queue[str]" = queue.Queue()
-    out_buf = io.StringIO()
+    out_buf = _NotifyingStringIO()
     harness = _FakeHarness()
     bridge = ACPStdioBridge(
         manager=harness,  # type: ignore[arg-type]
@@ -926,6 +938,8 @@ def test_acp_stdio_bridge_cancels_in_flight_prompt_and_ignores_late_announcement
     )
 
     async def _run() -> None:
+        session_created = asyncio.Event()
+        out_buf.on_write = lambda: session_created.set() if bridge._sessions else None
         in_q.put(
             json.dumps(
                 {"jsonrpc": "2.0", "id": 1, "method": "newSession", "params": {}}
@@ -934,9 +948,7 @@ def test_acp_stdio_bridge_cancels_in_flight_prompt_and_ignores_late_announcement
         )
         serve_task = asyncio.create_task(bridge.serve())
 
-        deadline = time.monotonic() + 2.0
-        while not bridge._sessions and time.monotonic() < deadline:
-            await asyncio.sleep(0.01)
+        await asyncio.wait_for(session_created.wait(), timeout=2.0)
         assert bridge._sessions
         session_id = next(iter(bridge._sessions))
 

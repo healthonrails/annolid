@@ -475,9 +475,12 @@ def format_benchmark_latex_tables(report: Mapping[str, Any]) -> str:
         u_rows = [m for m in main_rows if m.get("method_id") in focus_unc]
         if u_rows:
             best_auc = max(
-                float(m["failure_detection_auroc"])
-                for m in u_rows
-                if m.get("failure_detection_auroc") is not None
+                (
+                    float(m["failure_detection_auroc"])
+                    for m in u_rows
+                    if m.get("failure_detection_auroc") is not None
+                ),
+                default=0.0,
             )
             best_m80 = max(
                 float((m.get("selective_miou_curve") or {}).get("80%", 0.0))
@@ -579,49 +582,52 @@ def write_body_part_benchmark_artifacts(
     }
 
 
-def generate_publication_figures(
-    report: Mapping[str, Any],
-    output_dir: str | Path,
-    *,
-    qualitative_rows: Optional[Sequence[Mapping[str, Any]]] = None,
-) -> Dict[str, str]:
-    """Render 7 camera-ready multi-panel figures (vector PDF + 300 DPI PNG)."""
-    import matplotlib
+def _short_pareto_label(row: Mapping[str, Any]) -> str:
+    mid = str(row.get("method_id", ""))
+    n_lbl = int(row.get("num_labeled_instances", 0))
+    if mid == "unsupervised_pca":
+        return "PCA/Geodesic (0-shot)"
+    if mid == "ants_syn_plus":
+        return "ANTs SyN+ (0-shot)"
+    if mid in {"morphnet_v2_zs", "morphnet_v3_zs"}:
+        return "MorphNet-v3 (0-shot, PT)"
+    if mid in {"morphnet_v2_zs_onnx", "morphnet_v3_zs_onnx"}:
+        return "MorphNet-v3 (0-shot, ONNX)"
+    if mid in {"morphnet_v2_distilled", "morphnet_v3_distilled"}:
+        return "MorphNet-v3 (SyN Distill)"
+    if mid == "atlas_hybrid_zs":
+        return "Hybrid Bayesian (0-shot)"
+    if mid == "seeded_1frame":
+        return f"1-Frame Seeded (N={n_lbl})"
+    if mid.startswith("morphnet_v2_ft_") or mid.startswith("morphnet_v3_ft_"):
+        return f"MorphNet-v3 (N={n_lbl})"
+    if mid.startswith("sup_unet_small_"):
+        return f"Sup U-Net 262K (N={n_lbl})"
+    if mid.startswith("sup_unet_large_aug_"):
+        return f"Sup U-Net 1.49M+Aug (N={n_lbl})"
+    if mid.startswith("sup_unet_large_"):
+        return f"Sup U-Net 1.49M (N={n_lbl})"
+    return _normalize_capacity_label(str(row.get("display_name", mid)))
 
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
 
-    plt.rcParams.update(
-        {
-            "font.family": "DejaVu Sans",
-            "font.size": 9,
-            "axes.titlesize": 10,
-            "axes.titleweight": "bold",
-            "axes.labelsize": 9,
-            "axes.spines.top": False,
-            "axes.spines.right": False,
-            "legend.frameon": False,
-            "savefig.dpi": 300,
-        }
-    )
+def _save_figure_pair(
+    plt: Any,
+    fig: Any,
+    fig_dir: Path,
+    stem: str,
+    key_prefix: str,
+    saved: Dict[str, str],
+) -> None:
+    p_png = fig_dir / f"{stem}.png"
+    p_pdf = fig_dir / f"{stem}.pdf"
+    fig.savefig(p_png, bbox_inches="tight")
+    fig.savefig(p_pdf, bbox_inches="tight")
+    plt.close(fig)
+    saved[f"{key_prefix}_png"] = str(p_png)
+    saved[f"{key_prefix}_pdf"] = str(p_pdf)
 
-    fig_dir = Path(output_dir).expanduser().resolve() / "figures"
-    fig_dir.mkdir(parents=True, exist_ok=True)
-    saved: Dict[str, str] = {}
 
-    # Colorblind-safe Okabe-Ito palette
-    pal = {
-        "zero_shot_reg": "#0072B2",
-        "zero_shot_net": "#009E73",
-        "hybrid": "#CC79A7",
-        "supervised": "#D55E00",
-        "seeded": "#E69F00",
-        "ablation": "#56B4E9",
-    }
-
-    # ------------------------------------------------------------------
-    # Fig 0: MorphAtlas Dual-Branch System Architecture Overview Diagram
-    # ------------------------------------------------------------------
+def _render_fig0_architecture(plt: Any, fig_dir: Path, saved: Dict[str, str]) -> None:
     from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 
     fig0, ax_arch = plt.subplots(1, 1, figsize=(13.8, 5.1))
@@ -705,7 +711,6 @@ def generate_publication_figures(
         "#F8FAFC",
         "#64748B",
     )
-    # Top Physics Branch (Blue)
     _box(
         3.25,
         3.15,
@@ -728,7 +733,6 @@ def generate_publication_figures(
         "#0072B2",
         "#005A8D",
     )
-    # Bottom Neural Branch (Teal)
     _box(
         3.25,
         0.60,
@@ -751,7 +755,6 @@ def generate_publication_figures(
         "#009E73",
         "#047857",
     )
-    # Fusion + Outputs (Purple / Amber)
     _box(
         9.85,
         1.80,
@@ -782,7 +785,6 @@ def generate_publication_figures(
     _arr(9.33, 3.80, 9.83, 3.15, "#0072B2")
     _arr(9.33, 1.65, 9.83, 2.45, "#009E73")
     _arr(11.83, 2.82, 12.12, 2.82, "#CC79A7")
-    # Distillation arrow from ANTs SyN+ to DiffeoMorphNet-v3
     ax_arch.add_patch(
         FancyArrowPatch(
             (7.80, 3.12),
@@ -810,728 +812,731 @@ def generate_publication_figures(
     )
 
     fig0.tight_layout(pad=0.2)
-    p0_png = fig_dir / "fig0_architecture_pipeline.png"
-    p0_pdf = fig_dir / "fig0_architecture_pipeline.pdf"
-    fig0.savefig(p0_png, bbox_inches="tight")
-    fig0.savefig(p0_pdf, bbox_inches="tight")
-    plt.close(fig0)
-    saved["fig0_png"] = str(p0_png)
-    saved["fig0_pdf"] = str(p0_pdf)
+    _save_figure_pair(plt, fig0, fig_dir, "fig0_architecture_pipeline", "fig0", saved)
 
-    # ------------------------------------------------------------------
-    # Fig 1: Main Method Comparison (Overall mIoU + Per-Part Breakdown)
-    # ------------------------------------------------------------------
-    main_rows = list(report.get("main_comparison") or [])
-    if main_rows:
-        fig, axes = plt.subplots(
-            1,
-            2,
-            figsize=(13.6, 5.0),
-            gridspec_kw={"width_ratios": [1.05, 1.35], "wspace": 0.14},
+
+def _render_fig1_method_comparison(
+    plt: Any,
+    main_rows: Sequence[Mapping[str, Any]],
+    pal: Mapping[str, str],
+    fig_dir: Path,
+    saved: Dict[str, str],
+) -> None:
+    if not main_rows:
+        return
+    fig, axes = plt.subplots(
+        1,
+        2,
+        figsize=(13.6, 5.0),
+        gridspec_kw={"width_ratios": [1.05, 1.35], "wspace": 0.14},
+    )
+    ax0, ax1 = axes
+
+    y_pos = np.arange(len(main_rows))
+    sem_vals = [float(r["sem5_miou"]) for r in main_rows]
+    ci_lo = [
+        max(0.0, float(r["sem5_miou"]) - float(r["sem5_miou_ci"][0])) for r in main_rows
+    ]
+    ci_hi = [
+        max(0.0, float(r["sem5_miou_ci"][1]) - float(r["sem5_miou"])) for r in main_rows
+    ]
+    colors = [pal.get(str(r["family"]), "#64748B") for r in main_rows]
+    labels = [_normalize_capacity_label(str(r["display_name"])) for r in main_rows]
+
+    ax0.barh(
+        y_pos,
+        sem_vals,
+        xerr=[ci_lo, ci_hi],
+        color=colors,
+        alpha=0.88,
+        capsize=3,
+        height=0.68,
+    )
+    ax0.set_yticks(y_pos)
+    ax0.set_yticklabels(labels, fontsize=8.5)
+    ax0.invert_yaxis()
+    ax0.set_xlim(0.0, 1.0)
+    ax0.set_xlabel("Semantic 5-Part mIoU (95% Bootstrap CI)")
+    ax0.set_title("A. Overall Sem-5 mIoU (9 Independent 3D Scenarios)")
+    ax0.grid(axis="x", linestyle="--", alpha=0.35)
+    for i, v in enumerate(sem_vals):
+        ax0.text(
+            min(0.96, v + ci_hi[i] + 0.015), i, f"{v:.3f}", va="center", fontsize=8
         )
-        ax0, ax1 = axes
 
-        y_pos = np.arange(len(main_rows))
-        sem_vals = [float(r["sem5_miou"]) for r in main_rows]
-        ci_lo = [
-            max(0.0, float(r["sem5_miou"]) - float(r["sem5_miou_ci"][0]))
-            for r in main_rows
-        ]
-        ci_hi = [
-            max(0.0, float(r["sem5_miou_ci"][1]) - float(r["sem5_miou"]))
-            for r in main_rows
-        ]
-        colors = [pal.get(str(r["family"]), "#64748B") for r in main_rows]
-        labels = [_normalize_capacity_label(str(r["display_name"])) for r in main_rows]
-
-        ax0.barh(
-            y_pos,
-            sem_vals,
-            xerr=[ci_lo, ci_hi],
-            color=colors,
-            alpha=0.88,
-            capsize=3,
-            height=0.68,
-        )
-        ax0.set_yticks(y_pos)
-        ax0.set_yticklabels(labels, fontsize=8.5)
-        ax0.invert_yaxis()
-        ax0.set_xlim(0.0, 1.0)
-        ax0.set_xlabel("Semantic 5-Part mIoU (95% Bootstrap CI)")
-        ax0.set_title("A. Overall Sem-5 mIoU (9 Independent 3D Scenarios)")
-        ax0.grid(axis="x", linestyle="--", alpha=0.35)
-        for i, v in enumerate(sem_vals):
-            ax0.text(
-                min(0.96, v + ci_hi[i] + 0.015), i, f"{v:.3f}", va="center", fontsize=8
+    parts = list(SEMANTIC_FG_PARTS)
+    mat = np.array(
+        [[float(r["per_part_miou"].get(p, 0.0)) for p in parts] for r in main_rows],
+        dtype=np.float32,
+    )
+    im = ax1.imshow(mat, aspect="auto", cmap="viridis", vmin=0.0, vmax=1.0)
+    ax1.set_xticks(np.arange(len(parts)))
+    ax1.set_xticklabels([p.capitalize() for p in parts], fontsize=9)
+    ax1.set_yticks(y_pos)
+    ax1.set_yticklabels(["" for _ in main_rows])
+    ax1.set_title("B. Per-Part IoU Breakdown (Head / Snout / Ear / Torso / Tail)")
+    for r_i in range(mat.shape[0]):
+        for c_i in range(mat.shape[1]):
+            val = mat[r_i, c_i]
+            ax1.text(
+                c_i,
+                r_i,
+                f"{val:.2f}",
+                ha="center",
+                va="center",
+                fontsize=8,
+                color="white" if val < 0.62 else "#0F172A",
+                fontweight="bold",
             )
+    cbar = fig.colorbar(im, ax=ax1, fraction=0.04, pad=0.03)
+    cbar.set_label("Part IoU")
 
-        # Panel B: Per-part heatmap across methods
-        parts = list(SEMANTIC_FG_PARTS)
-        mat = np.array(
-            [[float(r["per_part_miou"].get(p, 0.0)) for p in parts] for r in main_rows],
-            dtype=np.float32,
-        )
-        im = ax1.imshow(mat, aspect="auto", cmap="viridis", vmin=0.0, vmax=1.0)
-        ax1.set_xticks(np.arange(len(parts)))
-        ax1.set_xticklabels([p.capitalize() for p in parts], fontsize=9)
-        ax1.set_yticks(y_pos)
-        ax1.set_yticklabels(["" for _ in main_rows])
-        ax1.set_title("B. Per-Part IoU Breakdown (Head / Snout / Ear / Torso / Tail)")
-        for r_i in range(mat.shape[0]):
-            for c_i in range(mat.shape[1]):
-                val = mat[r_i, c_i]
-                ax1.text(
-                    c_i,
-                    r_i,
-                    f"{val:.2f}",
-                    ha="center",
-                    va="center",
-                    fontsize=8,
-                    color="white" if val < 0.62 else "#0F172A",
-                    fontweight="bold",
-                )
-        cbar = fig.colorbar(im, ax=ax1, fraction=0.04, pad=0.03)
-        cbar.set_label("Part IoU")
+    fig.tight_layout()
+    _save_figure_pair(plt, fig, fig_dir, "fig1_method_comparison", "fig1", saved)
 
-        fig.tight_layout()
-        p_png = fig_dir / "fig1_method_comparison.png"
-        p_pdf = fig_dir / "fig1_method_comparison.pdf"
-        fig.savefig(p_png, bbox_inches="tight")
-        fig.savefig(p_pdf, bbox_inches="tight")
-        plt.close(fig)
-        saved["fig1_png"] = str(p_png)
-        saved["fig1_pdf"] = str(p_pdf)
 
-    # ------------------------------------------------------------------
-    # Fig 2: Label-Efficiency Scaling Curve (N = 0..max labeled instances)
-    # ------------------------------------------------------------------
-    le_rows = list(report.get("label_efficiency") or [])
-    if le_rows:
-        fig, axes = plt.subplots(1, 2, figsize=(12.2, 4.7))
-        by_series: Dict[str, List[Mapping[str, Any]]] = {}
-        for row in le_rows:
-            series = str(row.get("series") or row["display_name"])
-            by_series.setdefault(series, []).append(row)
+def _render_fig2_label_efficiency(
+    plt: Any,
+    le_rows: Sequence[Mapping[str, Any]],
+    main_rows: Sequence[Mapping[str, Any]],
+    fig_dir: Path,
+    saved: Dict[str, str],
+) -> None:
+    if not le_rows:
+        return
+    fig, axes = plt.subplots(1, 2, figsize=(12.2, 4.7))
+    by_series: Dict[str, List[Mapping[str, Any]]] = {}
+    for row in le_rows:
+        series = str(row.get("series") or row["display_name"])
+        by_series.setdefault(series, []).append(row)
 
-        series_styles = {
-            "MorphNet-v3 (3D Atlas Pretrained + Replay FT)": ("#009E73", "o", "-"),
-            "MorphNet-v2 (3D Atlas Pretrained + Fine-Tuned)": ("#009E73", "o", "-"),
-            "Supervised ROI U-Net (Matched ~200K, Scratch)": ("#D55E00", "s", "--"),
-            "Supervised ROI U-Net (Large ~1.2M, Scratch)": ("#E69F00", "^", "-."),
-            "MorphNet-v2 (Direct-Only U-Net, Scratch)": ("#CC79A7", "D", ":"),
-        }
-        zs_ref = next((r for r in main_rows if r["method_id"] == "ants_syn_plus"), None)
-        for ax, metric_key, ci_key, ylabel, title in (
-            (
-                axes[0],
-                "sem5_miou",
-                "sem5_miou_ci",
-                "Semantic 5-Part mIoU (95% CI)",
-                "A. Semantic 5-Part Label Efficiency",
-            ),
-            (
-                axes[1],
-                "davis_jf",
-                "davis_jf_ci",
-                "DAVIS J&F (Region + Contour, 95% CI)",
-                "B. Boundary & Region Quality vs. Labels",
-            ),
-        ):
-            if zs_ref is not None:
-                ax.axhline(
-                    float(zs_ref[metric_key]),
-                    color="#0072B2",
-                    linestyle=":",
-                    linewidth=2.0,
-                    label=f"ANTs 3D-Atlas SyN+ (N=0 zero-shot: {zs_ref[metric_key]:.3f})",
-                )
-            for sname, pts in by_series.items():
-                pts_s = sorted(pts, key=lambda r: int(r["num_labeled_instances"]))
-                xs = [int(r["num_labeled_instances"]) for r in pts_s]
-                ys = [float(r[metric_key]) for r in pts_s]
-                col, mk, ls = series_styles.get(sname, ("#334155", "o", "-"))
-                ax.plot(
-                    xs,
-                    ys,
-                    color=col,
-                    marker=mk,
-                    linestyle=ls,
-                    linewidth=2.1,
-                    markersize=6.2,
-                    label=_normalize_capacity_label(sname),
-                )
-                if all(ci_key in r and len(r[ci_key]) == 2 for r in pts_s):
-                    lo = [float(r[ci_key][0]) for r in pts_s]
-                    hi = [float(r[ci_key][1]) for r in pts_s]
-                    ax.fill_between(xs, lo, hi, color=col, alpha=0.14, linewidth=0.0)
-            ax.set_xscale("symlog", linthresh=5)
-            ax.set_xlabel("Labeled Training Instances (N, symlog scale)")
-            ax.set_ylabel(ylabel)
-            ax.set_ylim(0.0, 1.04)
-            ax.set_title(title)
-            ax.grid(True, linestyle="--", alpha=0.32)
-            ax.legend(
-                fontsize=7.6,
-                loc="upper left",
-                frameon=True,
-                facecolor="white",
-                framealpha=0.88,
-                edgecolor="#E2E8F0",
+    series_styles = {
+        "MorphNet-v3 (3D Atlas Pretrained + Replay FT)": ("#009E73", "o", "-"),
+        "MorphNet-v2 (3D Atlas Pretrained + Fine-Tuned)": ("#009E73", "o", "-"),
+        "Supervised ROI U-Net (Matched ~200K, Scratch)": ("#D55E00", "s", "--"),
+        "Supervised ROI U-Net (Large ~1.2M, Scratch)": ("#E69F00", "^", "-."),
+        "MorphNet-v2 (Direct-Only U-Net, Scratch)": ("#CC79A7", "D", ":"),
+    }
+    zs_ref = next((r for r in main_rows if r["method_id"] == "ants_syn_plus"), None)
+    for ax, metric_key, ci_key, ylabel, title in (
+        (
+            axes[0],
+            "sem5_miou",
+            "sem5_miou_ci",
+            "Semantic 5-Part mIoU (95% CI)",
+            "A. Semantic 5-Part Label Efficiency",
+        ),
+        (
+            axes[1],
+            "davis_jf",
+            "davis_jf_ci",
+            "DAVIS J&F (Region + Contour, 95% CI)",
+            "B. Boundary & Region Quality vs. Labels",
+        ),
+    ):
+        if zs_ref is not None:
+            ax.axhline(
+                float(zs_ref[metric_key]),
+                color="#0072B2",
+                linestyle=":",
+                linewidth=2.0,
+                label=f"ANTs 3D-Atlas SyN+ (N=0 zero-shot: {zs_ref[metric_key]:.3f})",
             )
-
-        fig.tight_layout()
-        p_png = fig_dir / "fig2_label_efficiency.png"
-        p_pdf = fig_dir / "fig2_label_efficiency.pdf"
-        fig.savefig(p_png, bbox_inches="tight")
-        fig.savefig(p_pdf, bbox_inches="tight")
-        plt.close(fig)
-        saved["fig2_png"] = str(p_png)
-        saved["fig2_pdf"] = str(p_pdf)
-
-    # ------------------------------------------------------------------
-    # Fig 3: OOD Generalization Across Camera/Imaging/Posture Shifts
-    # ------------------------------------------------------------------
-    ood_rows = list(report.get("ood_generalization") or [])
-    if ood_rows:
-        fig, axes = plt.subplots(
-            1, 2, figsize=(12.6, 4.6), gridspec_kw={"width_ratios": [1.0, 1.45]}
-        )
-        ax0, ax1 = axes
-
-        x_i = np.arange(len(ood_rows))
-        w = 0.35
-        in_v = [float(r["in_domain_sem5"]) for r in ood_rows]
-        ood_v = [float(r["ood_macro_sem5"]) for r in ood_rows]
-        ax0.bar(
-            x_i - w / 2,
-            in_v,
-            width=w,
-            color="#0072B2",
-            label="In-Domain (Top Daylight)",
-        )
-        ax0.bar(
-            x_i + w / 2,
-            ood_v,
-            width=w,
-            color="#D55E00",
-            label="OOD Mean (7 Unseen Shifts)",
-        )
-        ax0.set_xticks(x_i)
-        ax0.set_xticklabels(
-            [_normalize_capacity_label(str(r["short_name"])) for r in ood_rows],
-            rotation=22,
-            ha="right",
-            fontsize=8,
-        )
-        ax0.set_ylim(0.0, 1.0)
-        ax0.set_ylabel("Semantic 5-Part mIoU")
-        ax0.set_title("A. In-Domain vs. Out-of-Distribution Shift Retention")
-        ax0.legend(fontsize=8)
-        ax0.grid(axis="y", linestyle="--", alpha=0.32)
-
-        ood_scs = [
-            "ir_night_explore",
-            "ventral_glass_gait",
-            "curled_grooming",
-            "rearing_oblique",
-            "wire_bar_occluded",
-            "same_strain_c57_huddle",
-            "social_huddle",
-        ]
-        sc_labels = [
-            "IR\nNight",
-            "Ventral\nGlass",
-            "Curled\nGroom",
-            "Rearing\nOblique",
-            "Wire-Bar\nOccl.",
-            "C57\nHuddle",
-            "Social\nHuddle",
-        ]
-        mat_ood = np.array(
-            [
-                [float(r["per_scenario_sem5"].get(sc, 0.0)) for sc in ood_scs]
-                for r in ood_rows
-            ],
-            dtype=np.float32,
-        )
-        im = ax1.imshow(mat_ood, aspect="auto", cmap="magma", vmin=0.0, vmax=0.9)
-        ax1.set_xticks(np.arange(len(ood_scs)))
-        ax1.set_xticklabels(sc_labels, fontsize=8)
-        ax1.set_yticks(np.arange(len(ood_rows)))
-        ax1.set_yticklabels(
-            [_normalize_capacity_label(str(r["short_name"])) for r in ood_rows],
-            fontsize=8,
-        )
-        ax1.set_title("B. Per-Shift OOD Semantic 5-Part mIoU Breakdown")
-        for r_i in range(mat_ood.shape[0]):
-            for c_i in range(mat_ood.shape[1]):
-                val = mat_ood[r_i, c_i]
-                ax1.text(
-                    c_i,
-                    r_i,
-                    f"{val:.2f}",
-                    ha="center",
-                    va="center",
-                    fontsize=8,
-                    color="white" if val < 0.55 else "#0F172A",
-                    fontweight="bold",
-                )
-        fig.colorbar(im, ax=ax1, fraction=0.04, pad=0.03, label="Sem-5 mIoU")
-
-        fig.tight_layout()
-        p_png = fig_dir / "fig3_ood_generalization.png"
-        p_pdf = fig_dir / "fig3_ood_generalization.pdf"
-        fig.savefig(p_png, bbox_inches="tight")
-        fig.savefig(p_pdf, bbox_inches="tight")
-        plt.close(fig)
-        saved["fig3_png"] = str(p_png)
-        saved["fig3_pdf"] = str(p_pdf)
-
-    # ------------------------------------------------------------------
-    # Fig 4: Component Ablation Study & Accuracy vs. Speed Pareto Frontier
-    # ------------------------------------------------------------------
-    abl_rows = list(report.get("ablations") or [])
-    if abl_rows or main_rows:
-        from matplotlib.lines import Line2D
-
-        fig, axes = plt.subplots(
-            1,
-            2,
-            figsize=(14.4, 5.1),
-            gridspec_kw={"width_ratios": [1.0, 1.25], "wspace": 0.36},
-        )
-        ax0, ax1 = axes
-
-        if abl_rows:
-            y_a = np.arange(len(abl_rows))
-            vals_a = [float(r["sem5_miou"]) for r in abl_rows]
-            c3_a = [float(r["coarse3_miou"]) for r in abl_rows]
-            ax0.barh(
-                y_a - 0.18, vals_a, height=0.34, color="#0072B2", label="Sem-5 mIoU"
+        for sname, pts in by_series.items():
+            pts_s = sorted(pts, key=lambda r: int(r["num_labeled_instances"]))
+            xs = [int(r["num_labeled_instances"]) for r in pts_s]
+            ys = [float(r[metric_key]) for r in pts_s]
+            col, mk, ls = series_styles.get(sname, ("#334155", "o", "-"))
+            ax.plot(
+                xs,
+                ys,
+                color=col,
+                marker=mk,
+                linestyle=ls,
+                linewidth=2.1,
+                markersize=6.2,
+                label=_normalize_capacity_label(sname),
             )
-            ax0.barh(
-                y_a + 0.18, c3_a, height=0.34, color="#56B4E9", label="Coarse-3 mIoU"
-            )
-            for idx_a, v_a in enumerate(vals_a):
-                ax0.text(
-                    min(0.95, v_a + 0.015),
-                    idx_a - 0.18,
-                    f"{v_a:.3f}",
-                    va="center",
-                    fontsize=7.2,
-                    color="#0F172A",
-                )
-            ax0.set_yticks(y_a)
-            ax0.set_yticklabels([str(r["display_name"]) for r in abl_rows], fontsize=8)
-            ax0.invert_yaxis()
-            ax0.set_xlim(0.0, 1.0)
-            ax0.set_xlabel("mIoU")
-            ax0.set_title("A. Component Ablations (ANTs SyN+ & MorphNet-v3)")
-            ax0.legend(
-                fontsize=7.8,
-                loc="upper center",
-                bbox_to_anchor=(0.5, -0.14),
-                ncol=2,
-                frameon=True,
-                facecolor="white",
-                framealpha=0.92,
-                edgecolor="#E2E8F0",
-            )
-            ax0.grid(axis="x", linestyle="--", alpha=0.32)
-
-        if main_rows:
-
-            def _short_pareto_label(row: Mapping[str, Any]) -> str:
-                mid = str(row.get("method_id", ""))
-                n_lbl = int(row.get("num_labeled_instances", 0))
-                if mid == "unsupervised_pca":
-                    return "PCA/Geodesic (0-shot)"
-                if mid == "ants_syn_plus":
-                    return "ANTs SyN+ (0-shot)"
-                if mid in {"morphnet_v2_zs", "morphnet_v3_zs"}:
-                    return "MorphNet-v3 (0-shot, PT)"
-                if mid in {"morphnet_v2_zs_onnx", "morphnet_v3_zs_onnx"}:
-                    return "MorphNet-v3 (0-shot, ONNX)"
-                if mid in {"morphnet_v2_distilled", "morphnet_v3_distilled"}:
-                    return "MorphNet-v3 (SyN Distill)"
-                if mid == "atlas_hybrid_zs":
-                    return "Hybrid Bayesian (0-shot)"
-                if mid == "seeded_1frame":
-                    return f"1-Frame Seeded (N={n_lbl})"
-                if mid.startswith("morphnet_v2_ft_") or mid.startswith(
-                    "morphnet_v3_ft_"
-                ):
-                    return f"MorphNet-v3 (N={n_lbl})"
-                if mid.startswith("sup_unet_small_"):
-                    return f"Sup U-Net 262K (N={n_lbl})"
-                if mid.startswith("sup_unet_large_aug_"):
-                    return f"Sup U-Net 1.49M+Aug (N={n_lbl})"
-                if mid.startswith("sup_unet_large_"):
-                    return f"Sup U-Net 1.49M (N={n_lbl})"
-                return _normalize_capacity_label(str(row.get("display_name", mid)))
-
-            pts_info: List[Tuple[float, float, float, str, str]] = []
-            for r in main_rows:
-                ms = max(0.5, float(r["ms_per_instance"]))
-                fps = 1000.0 / ms
-                acc = float(r["sem5_miou"])
-                sz_kb = max(20.0, float(r.get("model_size_kb") or 20.0))
-                col = pal.get(str(r["family"]), "#475569")
-                pts_info.append((fps, acc, sz_kb, col, _short_pareto_label(r)))
-                ax1.scatter(
-                    fps,
-                    acc,
-                    s=58 + 0.095 * min(sz_kb, 2600.0),
-                    color=col,
-                    alpha=0.88,
-                    edgecolors="#0F172A",
-                    linewidths=0.75,
-                    zorder=4,
-                )
-
-            # Draw Pareto-optimal frontier envelope (maximize both FPS and Sem-5 mIoU)
-            frontier: List[Tuple[float, float]] = []
-            best_acc_so_far = -1.0
-            for fps, acc, _, _, _ in sorted(pts_info, key=lambda p: -p[0]):
-                if acc > best_acc_so_far + 1e-6:
-                    frontier.append((fps, acc))
-                    best_acc_so_far = acc
-            if len(frontier) >= 2:
-                frontier.sort(key=lambda p: p[0])
-                ax1.plot(
-                    [p[0] for p in frontier],
-                    [p[1] for p in frontier],
-                    linestyle="--",
-                    linewidth=1.35,
-                    color="#0F172A",
-                    alpha=0.55,
-                    zorder=2,
-                )
-
-            # Deterministic de-overlapping label placement across left/right columns
-            fps_vals = [p[0] for p in pts_info]
-            x_min = max(0.5, min(fps_vals) * 0.18)
-            x_max = max(fps_vals) * 4.2
-            ax1.set_xscale("log")
-            ax1.set_xlim(x_min, x_max)
-            ax1.set_ylim(0.0, 1.04)
-
-            # Partition points cleanly into left-margin and right-margin callout columns
-            log_med = float(np.median([math.log10(max(p[0], 1e-3)) for p in pts_info]))
-            left_pts = []
-            right_pts = []
-            for idx_p, (fx, fy, _sz, _col, lbl) in enumerate(pts_info):
-                if math.log10(max(fx, 1e-3)) <= log_med and fx < 50.0:
-                    left_pts.append((idx_p, fx, fy, lbl))
-                else:
-                    right_pts.append((idx_p, fx, fy, lbl))
-
-            def _spread_y(
-                group: List[Tuple[int, float, float, str]],
-                *,
-                y_lo: float,
-                y_hi: float,
-                min_dy: float = 0.085,
-            ) -> List[Tuple[int, float, float, str, float]]:
-                ordered = sorted(group, key=lambda it: -it[2])
-                ys = [it[2] for it in ordered]
-                for _ in range(30):
-                    for j in range(1, len(ys)):
-                        gap = ys[j - 1] - ys[j]
-                        if gap < min_dy:
-                            shift = 0.5 * (min_dy - gap)
-                            ys[j - 1] = min(y_hi, ys[j - 1] + shift)
-                            ys[j] = max(y_lo, ys[j] - shift)
-                return [(*it, ty) for it, ty in zip(ordered, ys)]
-
-            for _i, fx, fy, lbl, ty in _spread_y(
-                left_pts, y_lo=0.10, y_hi=0.94, min_dy=0.09
-            ):
-                tx = x_min * 1.12
-                ax1.annotate(
-                    lbl,
-                    xy=(fx, fy),
-                    xytext=(tx, ty),
-                    ha="left",
-                    va="center",
-                    fontsize=7.2,
-                    color="#0F172A",
-                    bbox=dict(
-                        boxstyle="round,pad=0.16", fc="white", ec="none", alpha=0.86
-                    ),
-                    arrowprops=dict(
-                        arrowstyle="-", color="#94A3B8", lw=0.75, shrinkA=1, shrinkB=5
-                    ),
-                    zorder=5,
-                )
-
-            for _i, fx, fy, lbl, ty in _spread_y(
-                right_pts, y_lo=0.10, y_hi=0.72, min_dy=0.085
-            ):
-                tx = x_max * 0.96
-                ax1.annotate(
-                    lbl,
-                    xy=(fx, fy),
-                    xytext=(tx, ty),
-                    ha="right",
-                    va="center",
-                    fontsize=7.2,
-                    color="#0F172A",
-                    bbox=dict(
-                        boxstyle="round,pad=0.16", fc="white", ec="none", alpha=0.86
-                    ),
-                    arrowprops=dict(
-                        arrowstyle="-", color="#94A3B8", lw=0.75, shrinkA=1, shrinkB=5
-                    ),
-                    zorder=5,
-                )
-
-            fam_handles = [
-                Line2D(
-                    [0],
-                    [0],
-                    marker="o",
-                    color="w",
-                    markerfacecolor=pal["zero_shot_reg"],
-                    markeredgecolor="#0F172A",
-                    markersize=6.5,
-                    label="Zero-Shot Registration",
-                ),
-                Line2D(
-                    [0],
-                    [0],
-                    marker="o",
-                    color="w",
-                    markerfacecolor=pal["zero_shot_net"],
-                    markeredgecolor="#0F172A",
-                    markersize=6.5,
-                    label="Zero-Shot MorphNet-v3",
-                ),
-                Line2D(
-                    [0],
-                    [0],
-                    marker="o",
-                    color="w",
-                    markerfacecolor=pal["hybrid"],
-                    markeredgecolor="#0F172A",
-                    markersize=6.5,
-                    label="Hybrid / Few-Shot FT",
-                ),
-                Line2D(
-                    [0],
-                    [0],
-                    marker="o",
-                    color="w",
-                    markerfacecolor=pal["seeded"],
-                    markeredgecolor="#0F172A",
-                    markersize=6.5,
-                    label="1-Frame Seeded",
-                ),
-                Line2D(
-                    [0],
-                    [0],
-                    marker="o",
-                    color="w",
-                    markerfacecolor=pal["supervised"],
-                    markeredgecolor="#0F172A",
-                    markersize=6.5,
-                    label="Supervised U-Net",
-                ),
-            ]
-            ax1.legend(
-                handles=fam_handles,
-                fontsize=7.2,
-                loc="upper right",
-                frameon=True,
-                facecolor="white",
-                framealpha=0.88,
-                edgecolor="#E2E8F0",
-            )
-            ax1.set_xlabel("CPU Inference Throughput (Instances / sec, log scale)")
-            ax1.set_ylabel("Semantic 5-Part mIoU")
-            ax1.set_title("B. Accuracy–Speed–Footprint Pareto Frontier (Area ∝ KB)")
-            ax1.grid(True, linestyle="--", alpha=0.32)
-
-        fig.subplots_adjust(left=0.22, right=0.98, top=0.90, bottom=0.13, wspace=0.36)
-        p_png = fig_dir / "fig4_ablations_and_pareto.png"
-        p_pdf = fig_dir / "fig4_ablations_and_pareto.pdf"
-        fig.savefig(p_png, bbox_inches="tight")
-        fig.savefig(p_pdf, bbox_inches="tight")
-        plt.close(fig)
-        saved["fig4_png"] = str(p_png)
-        saved["fig4_pdf"] = str(p_pdf)
-
-    # ------------------------------------------------------------------
-    # Fig 5: Qualitative Visual Comparison Grid Across Hard Scenarios
-    # ------------------------------------------------------------------
-    if qualitative_rows:
-        from matplotlib.patches import Patch
-
-        n_rows = len(qualitative_rows)
-        col_keys = list(qualitative_rows[0]["panels"].keys())
-        n_cols = len(col_keys)
-        fig, axes = plt.subplots(
-            n_rows, n_cols, figsize=(2.15 * n_cols, 2.08 * n_rows + 0.55), squeeze=False
-        )
-        for r_i, qrow in enumerate(qualitative_rows):
-            for c_i, ckey in enumerate(col_keys):
-                ax = axes[r_i, c_i]
-                img = qrow["panels"][ckey]
-                ax.imshow(img)
-                ax.set_xticks([])
-                ax.set_yticks([])
-                if r_i == 0:
-                    ax.set_title(
-                        _normalize_capacity_label(ckey),
-                        fontsize=8.5,
-                        fontweight="bold",
-                    )
-                if c_i == 0:
-                    ax.set_ylabel(str(qrow["label"]), fontsize=8.5, fontweight="bold")
-        part_handles = [
-            Patch(
-                facecolor=tuple(c / 255.0 for c in MOUSE_PART_COLORS_RGB[pname]),
-                edgecolor="#0F172A",
-                linewidth=0.6,
-                label=pname.capitalize(),
-            )
-            for pname in SEMANTIC_FG_PARTS
-        ]
-        fig.legend(
-            handles=part_handles,
-            loc="lower center",
-            ncol=len(SEMANTIC_FG_PARTS),
-            fontsize=8.5,
+            if all(ci_key in r and len(r[ci_key]) == 2 for r in pts_s):
+                lo = [float(r[ci_key][0]) for r in pts_s]
+                hi = [float(r[ci_key][1]) for r in pts_s]
+                ax.fill_between(xs, lo, hi, color=col, alpha=0.14, linewidth=0.0)
+        ax.set_xscale("symlog", linthresh=5)
+        ax.set_xlabel("Labeled Training Instances (N, symlog scale)")
+        ax.set_ylabel(ylabel)
+        ax.set_ylim(0.0, 1.04)
+        ax.set_title(title)
+        ax.grid(True, linestyle="--", alpha=0.32)
+        ax.legend(
+            fontsize=7.6,
+            loc="upper left",
             frameon=True,
             facecolor="white",
+            framealpha=0.88,
             edgecolor="#E2E8F0",
-            bbox_to_anchor=(0.5, 0.005),
         )
-        fig.tight_layout(rect=(0.0, 0.04, 1.0, 1.0), pad=0.45)
-        p_png = fig_dir / "fig5_qualitative_panel.png"
-        p_pdf = fig_dir / "fig5_qualitative_panel.pdf"
-        fig.savefig(p_png, bbox_inches="tight")
-        fig.savefig(p_pdf, bbox_inches="tight")
-        plt.close(fig)
-        saved["fig5_png"] = str(p_png)
-        saved["fig5_pdf"] = str(p_pdf)
 
-    # ------------------------------------------------------------------
-    # Fig 6: Uncertainty Calibration (Active-QC Selective Prediction) & Temporal Stability
-    # ------------------------------------------------------------------
+    fig.tight_layout()
+    _save_figure_pair(plt, fig, fig_dir, "fig2_label_efficiency", "fig2", saved)
+
+
+def _render_fig3_ood_generalization(
+    plt: Any,
+    ood_rows: Sequence[Mapping[str, Any]],
+    fig_dir: Path,
+    saved: Dict[str, str],
+) -> None:
+    if not ood_rows:
+        return
+    fig, axes = plt.subplots(
+        1, 2, figsize=(12.6, 4.6), gridspec_kw={"width_ratios": [1.0, 1.45]}
+    )
+    ax0, ax1 = axes
+
+    x_i = np.arange(len(ood_rows))
+    w = 0.35
+    in_v = [float(r["in_domain_sem5"]) for r in ood_rows]
+    ood_v = [float(r["ood_macro_sem5"]) for r in ood_rows]
+    ax0.bar(
+        x_i - w / 2,
+        in_v,
+        width=w,
+        color="#0072B2",
+        label="In-Domain (Top Daylight)",
+    )
+    ax0.bar(
+        x_i + w / 2,
+        ood_v,
+        width=w,
+        color="#D55E00",
+        label="OOD Mean (7 Unseen Shifts)",
+    )
+    ax0.set_xticks(x_i)
+    ax0.set_xticklabels(
+        [_normalize_capacity_label(str(r["short_name"])) for r in ood_rows],
+        rotation=22,
+        ha="right",
+        fontsize=8,
+    )
+    ax0.set_ylim(0.0, 1.0)
+    ax0.set_ylabel("Semantic 5-Part mIoU")
+    ax0.set_title("A. In-Domain vs. Out-of-Distribution Shift Retention")
+    ax0.legend(fontsize=8)
+    ax0.grid(axis="y", linestyle="--", alpha=0.32)
+
+    ood_scs = [
+        "ir_night_explore",
+        "ventral_glass_gait",
+        "curled_grooming",
+        "rearing_oblique",
+        "wire_bar_occluded",
+        "same_strain_c57_huddle",
+        "social_huddle",
+    ]
+    sc_labels = [
+        "IR\nNight",
+        "Ventral\nGlass",
+        "Curled\nGroom",
+        "Rearing\nOblique",
+        "Wire-Bar\nOccl.",
+        "C57\nHuddle",
+        "Social\nHuddle",
+    ]
+    mat_ood = np.array(
+        [
+            [float(r["per_scenario_sem5"].get(sc, 0.0)) for sc in ood_scs]
+            for r in ood_rows
+        ],
+        dtype=np.float32,
+    )
+    im = ax1.imshow(mat_ood, aspect="auto", cmap="magma", vmin=0.0, vmax=0.9)
+    ax1.set_xticks(np.arange(len(ood_scs)))
+    ax1.set_xticklabels(sc_labels, fontsize=8)
+    ax1.set_yticks(np.arange(len(ood_rows)))
+    ax1.set_yticklabels(
+        [_normalize_capacity_label(str(r["short_name"])) for r in ood_rows],
+        fontsize=8,
+    )
+    ax1.set_title("B. Per-Shift OOD Semantic 5-Part mIoU Breakdown")
+    for r_i in range(mat_ood.shape[0]):
+        for c_i in range(mat_ood.shape[1]):
+            val = mat_ood[r_i, c_i]
+            ax1.text(
+                c_i,
+                r_i,
+                f"{val:.2f}",
+                ha="center",
+                va="center",
+                fontsize=8,
+                color="white" if val < 0.55 else "#0F172A",
+                fontweight="bold",
+            )
+    fig.colorbar(im, ax=ax1, fraction=0.04, pad=0.03, label="Sem-5 mIoU")
+
+    fig.tight_layout()
+    _save_figure_pair(plt, fig, fig_dir, "fig3_ood_generalization", "fig3", saved)
+
+
+def _render_fig4_ablations_and_pareto(
+    plt: Any,
+    abl_rows: Sequence[Mapping[str, Any]],
+    main_rows: Sequence[Mapping[str, Any]],
+    pal: Mapping[str, str],
+    fig_dir: Path,
+    saved: Dict[str, str],
+) -> None:
+    if not (abl_rows or main_rows):
+        return
+    from matplotlib.lines import Line2D
+
+    fig, axes = plt.subplots(
+        1,
+        2,
+        figsize=(14.4, 5.1),
+        gridspec_kw={"width_ratios": [1.0, 1.25], "wspace": 0.36},
+    )
+    ax0, ax1 = axes
+
+    if abl_rows:
+        y_a = np.arange(len(abl_rows))
+        vals_a = [float(r["sem5_miou"]) for r in abl_rows]
+        c3_a = [float(r["coarse3_miou"]) for r in abl_rows]
+        ax0.barh(y_a - 0.18, vals_a, height=0.34, color="#0072B2", label="Sem-5 mIoU")
+        ax0.barh(y_a + 0.18, c3_a, height=0.34, color="#56B4E9", label="Coarse-3 mIoU")
+        for idx_a, v_a in enumerate(vals_a):
+            ax0.text(
+                min(0.95, v_a + 0.015),
+                idx_a - 0.18,
+                f"{v_a:.3f}",
+                va="center",
+                fontsize=7.2,
+                color="#0F172A",
+            )
+        ax0.set_yticks(y_a)
+        ax0.set_yticklabels([str(r["display_name"]) for r in abl_rows], fontsize=8)
+        ax0.invert_yaxis()
+        ax0.set_xlim(0.0, 1.0)
+        ax0.set_xlabel("mIoU")
+        ax0.set_title("A. Component Ablations (ANTs SyN+ & MorphNet-v3)")
+        ax0.legend(
+            fontsize=7.8,
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.14),
+            ncol=2,
+            frameon=True,
+            facecolor="white",
+            framealpha=0.92,
+            edgecolor="#E2E8F0",
+        )
+        ax0.grid(axis="x", linestyle="--", alpha=0.32)
+
+    if main_rows:
+        pts_info: List[Tuple[float, float, float, str, str]] = []
+        for r in main_rows:
+            ms = max(0.5, float(r["ms_per_instance"]))
+            fps = 1000.0 / ms
+            acc = float(r["sem5_miou"])
+            sz_kb = max(20.0, float(r.get("model_size_kb") or 20.0))
+            col = pal.get(str(r["family"]), "#475569")
+            pts_info.append((fps, acc, sz_kb, col, _short_pareto_label(r)))
+            ax1.scatter(
+                fps,
+                acc,
+                s=58 + 0.095 * min(sz_kb, 2600.0),
+                color=col,
+                alpha=0.88,
+                edgecolors="#0F172A",
+                linewidths=0.75,
+                zorder=4,
+            )
+
+        frontier: List[Tuple[float, float]] = []
+        best_acc_so_far = -1.0
+        for fps, acc, _, _, _ in sorted(pts_info, key=lambda p: -p[0]):
+            if acc > best_acc_so_far + 1e-6:
+                frontier.append((fps, acc))
+                best_acc_so_far = acc
+        if len(frontier) >= 2:
+            frontier.sort(key=lambda p: p[0])
+            ax1.plot(
+                [p[0] for p in frontier],
+                [p[1] for p in frontier],
+                linestyle="--",
+                linewidth=1.35,
+                color="#0F172A",
+                alpha=0.55,
+                zorder=2,
+            )
+
+        fps_vals = [p[0] for p in pts_info]
+        x_min = max(0.5, min(fps_vals) * 0.18)
+        x_max = max(fps_vals) * 4.2
+        ax1.set_xscale("log")
+        ax1.set_xlim(x_min, x_max)
+        ax1.set_ylim(0.0, 1.04)
+
+        log_med = float(np.median([math.log10(max(p[0], 1e-3)) for p in pts_info]))
+        left_pts = []
+        right_pts = []
+        for idx_p, (fx, fy, _sz, _col, lbl) in enumerate(pts_info):
+            if math.log10(max(fx, 1e-3)) <= log_med and fx < 50.0:
+                left_pts.append((idx_p, fx, fy, lbl))
+            else:
+                right_pts.append((idx_p, fx, fy, lbl))
+
+        def _spread_y(
+            group: List[Tuple[int, float, float, str]],
+            *,
+            y_lo: float,
+            y_hi: float,
+            min_dy: float = 0.085,
+        ) -> List[Tuple[int, float, float, str, float]]:
+            ordered = sorted(group, key=lambda it: -it[2])
+            ys = [it[2] for it in ordered]
+            for _ in range(30):
+                for j in range(1, len(ys)):
+                    gap = ys[j - 1] - ys[j]
+                    if gap < min_dy:
+                        shift = 0.5 * (min_dy - gap)
+                        ys[j - 1] = min(y_hi, ys[j - 1] + shift)
+                        ys[j] = max(y_lo, ys[j] - shift)
+            return [(*it, ty) for it, ty in zip(ordered, ys)]
+
+        for _i, fx, fy, lbl, ty in _spread_y(
+            left_pts, y_lo=0.10, y_hi=0.94, min_dy=0.09
+        ):
+            tx = x_min * 1.12
+            ax1.annotate(
+                lbl,
+                xy=(fx, fy),
+                xytext=(tx, ty),
+                ha="left",
+                va="center",
+                fontsize=7.2,
+                color="#0F172A",
+                bbox=dict(boxstyle="round,pad=0.16", fc="white", ec="none", alpha=0.86),
+                arrowprops=dict(
+                    arrowstyle="-", color="#94A3B8", lw=0.75, shrinkA=1, shrinkB=5
+                ),
+                zorder=5,
+            )
+
+        for _i, fx, fy, lbl, ty in _spread_y(
+            right_pts, y_lo=0.10, y_hi=0.72, min_dy=0.085
+        ):
+            tx = x_max * 0.96
+            ax1.annotate(
+                lbl,
+                xy=(fx, fy),
+                xytext=(tx, ty),
+                ha="right",
+                va="center",
+                fontsize=7.2,
+                color="#0F172A",
+                bbox=dict(boxstyle="round,pad=0.16", fc="white", ec="none", alpha=0.86),
+                arrowprops=dict(
+                    arrowstyle="-", color="#94A3B8", lw=0.75, shrinkA=1, shrinkB=5
+                ),
+                zorder=5,
+            )
+
+        fam_handles = [
+            Line2D(
+                [0],
+                [0],
+                marker="o",
+                color="w",
+                markerfacecolor=pal["zero_shot_reg"],
+                markeredgecolor="#0F172A",
+                markersize=6.5,
+                label="Zero-Shot Registration",
+            ),
+            Line2D(
+                [0],
+                [0],
+                marker="o",
+                color="w",
+                markerfacecolor=pal["zero_shot_net"],
+                markeredgecolor="#0F172A",
+                markersize=6.5,
+                label="Zero-Shot MorphNet-v3",
+            ),
+            Line2D(
+                [0],
+                [0],
+                marker="o",
+                color="w",
+                markerfacecolor=pal["hybrid"],
+                markeredgecolor="#0F172A",
+                markersize=6.5,
+                label="Hybrid / Few-Shot FT",
+            ),
+            Line2D(
+                [0],
+                [0],
+                marker="o",
+                color="w",
+                markerfacecolor=pal["seeded"],
+                markeredgecolor="#0F172A",
+                markersize=6.5,
+                label="1-Frame Seeded",
+            ),
+            Line2D(
+                [0],
+                [0],
+                marker="o",
+                color="w",
+                markerfacecolor=pal["supervised"],
+                markeredgecolor="#0F172A",
+                markersize=6.5,
+                label="Supervised U-Net",
+            ),
+        ]
+        ax1.legend(
+            handles=fam_handles,
+            fontsize=7.2,
+            loc="upper right",
+            frameon=True,
+            facecolor="white",
+            framealpha=0.88,
+            edgecolor="#E2E8F0",
+        )
+        ax1.set_xlabel("CPU Inference Throughput (Instances / sec, log scale)")
+        ax1.set_ylabel("Semantic 5-Part mIoU")
+        ax1.set_title("B. Accuracy–Speed–Footprint Pareto Frontier (Area ∝ KB)")
+        ax1.grid(True, linestyle="--", alpha=0.32)
+
+    fig.subplots_adjust(left=0.22, right=0.98, top=0.90, bottom=0.13, wspace=0.36)
+    _save_figure_pair(plt, fig, fig_dir, "fig4_ablations_and_pareto", "fig4", saved)
+
+
+def _render_fig5_qualitative_panel(
+    plt: Any,
+    qualitative_rows: Optional[Sequence[Mapping[str, Any]]],
+    fig_dir: Path,
+    saved: Dict[str, str],
+) -> None:
+    if not qualitative_rows:
+        return
+    from matplotlib.patches import Patch
+
+    n_rows = len(qualitative_rows)
+    col_keys = list((qualitative_rows[0].get("panels") or {}).keys())
+    if not col_keys:
+        return
+    n_cols = len(col_keys)
+    fig, axes = plt.subplots(
+        n_rows, n_cols, figsize=(2.15 * n_cols, 2.08 * n_rows + 0.55), squeeze=False
+    )
+    for r_i, qrow in enumerate(qualitative_rows):
+        row_panels = qrow.get("panels") or {}
+        for c_i, ckey in enumerate(col_keys):
+            ax = axes[r_i, c_i]
+            img = row_panels.get(ckey)
+            if img is not None:
+                ax.imshow(img)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            if r_i == 0:
+                ax.set_title(
+                    _normalize_capacity_label(ckey),
+                    fontsize=8.5,
+                    fontweight="bold",
+                )
+            if c_i == 0:
+                ax.set_ylabel(str(qrow["label"]), fontsize=8.5, fontweight="bold")
+    part_handles = [
+        Patch(
+            facecolor=tuple(c / 255.0 for c in MOUSE_PART_COLORS_RGB[pname]),
+            edgecolor="#0F172A",
+            linewidth=0.6,
+            label=pname.capitalize(),
+        )
+        for pname in SEMANTIC_FG_PARTS
+    ]
+    fig.legend(
+        handles=part_handles,
+        loc="lower center",
+        ncol=len(SEMANTIC_FG_PARTS),
+        fontsize=8.5,
+        frameon=True,
+        facecolor="white",
+        edgecolor="#E2E8F0",
+        bbox_to_anchor=(0.5, 0.005),
+    )
+    fig.tight_layout(rect=(0.0, 0.04, 1.0, 1.0), pad=0.45)
+    _save_figure_pair(plt, fig, fig_dir, "fig5_qualitative_panel", "fig5", saved)
+
+
+def _render_fig6_uncertainty_and_temporal(
+    plt: Any,
+    main_rows: Sequence[Mapping[str, Any]],
+    pal: Mapping[str, str],
+    fig_dir: Path,
+    saved: Dict[str, str],
+) -> None:
     sel_candidates = [
         r
         for r in main_rows
         if r.get("selective_miou_curve")
         and r.get("failure_detection_auroc") is not None
     ]
-    if sel_candidates:
-        fig6, axes6 = plt.subplots(
-            1,
-            2,
-            figsize=(14.4, 4.9),
-            gridspec_kw={"width_ratios": [1.05, 1.05], "wspace": 0.56},
+    if not sel_candidates:
+        return
+    fig6, axes6 = plt.subplots(
+        1,
+        2,
+        figsize=(14.4, 4.9),
+        gridspec_kw={"width_ratios": [1.05, 1.05], "wspace": 0.56},
+    )
+    ax_s, ax_t = axes6
+    cov_keys = ("100%", "90%", "80%", "70%", "60%")
+    cov_xs = [100, 90, 80, 70, 60]
+    focus_ids = (
+        "atlas_hybrid_zs",
+        "morphnet_v3_distilled",
+        "morphnet_v3_zs_onnx",
+        "ants_syn_plus",
+        "sup_unet_large_aug_n200",
+        "sup_unet_small_n200",
+    )
+    picked = [r for r in sel_candidates if r["method_id"] in focus_ids]
+    if len(picked) < 2:
+        picked = sel_candidates[:5]
+    line_specs = [
+        ("#CC79A7", "o", "-"),
+        ("#009E73", "s", "-"),
+        ("#56B4E9", "^", "--"),
+        ("#0072B2", "D", ":"),
+        ("#D55E00", "v", "-."),
+        ("#E69F00", "P", "--"),
+    ]
+    all_ys: List[float] = []
+    for idx_p, r in enumerate(picked):
+        sc = r["selective_miou_curve"]
+        pts = [(x, float(sc[k])) for x, k in zip(cov_xs, cov_keys) if k in sc]
+        if not pts:
+            continue
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        all_ys.extend(ys)
+        col, mk, ls = line_specs[idx_p % len(line_specs)]
+        auc_v = r.get("failure_detection_auroc")
+        short_n = _short_pareto_label(r)
+        lbl = f"{short_n} (AUROC={auc_v:.2f})" if auc_v is not None else short_n
+        ax_s.plot(
+            xs,
+            ys,
+            color=col,
+            marker=mk,
+            linestyle=ls,
+            linewidth=2.0,
+            markersize=6,
+            label=lbl,
         )
-        ax_s, ax_t = axes6
-        cov_keys = ("100%", "90%", "80%", "70%", "60%")
-        cov_xs = [100, 90, 80, 70, 60]
-        focus_ids = (
-            "atlas_hybrid_zs",
-            "morphnet_v3_distilled",
-            "morphnet_v3_zs_onnx",
-            "ants_syn_plus",
-            "sup_unet_large_aug_n200",
-            "sup_unet_small_n200",
-        )
-        picked = [r for r in sel_candidates if r["method_id"] in focus_ids]
-        if len(picked) < 2:
-            picked = sel_candidates[:5]
-        line_specs = [
-            ("#CC79A7", "o", "-"),
-            ("#009E73", "s", "-"),
-            ("#56B4E9", "^", "--"),
-            ("#0072B2", "D", ":"),
-            ("#D55E00", "v", "-."),
-            ("#E69F00", "P", "--"),
-        ]
-        all_ys: List[float] = []
-        for idx_p, r in enumerate(picked):
-            sc = r["selective_miou_curve"]
-            ys = [float(sc[k]) for k in cov_keys if k in sc]
-            all_ys.extend(ys)
-            xs = cov_xs[: len(ys)]
-            col, mk, ls = line_specs[idx_p % len(line_specs)]
-            auc_v = r.get("failure_detection_auroc")
-            short_n = (
-                _short_pareto_label(r) if "main_rows" in locals() else r["display_name"]
-            )
-            lbl = f"{short_n} (AUROC={auc_v:.2f})" if auc_v is not None else short_n
-            ax_s.plot(
-                xs,
-                ys,
-                color=col,
-                marker=mk,
-                linestyle=ls,
-                linewidth=2.0,
-                markersize=6,
-                label=lbl,
-            )
-        ax_s.invert_xaxis()
-        ax_s.set_xlabel("Auto-Accepted Instances (% Coverage; Rest to Human QC)")
-        ax_s.set_ylabel("Accepted Semantic 5-Part mIoU")
-        y_lo = max(0.0, (min(all_ys) - 0.08) if all_ys else 0.30)
-        y_hi = min(1.0, (max(all_ys) + 0.16) if all_ys else 0.88)
-        ax_s.set_ylim(y_lo, y_hi)
-        ax_s.set_title("A. Uncertainty-Guided Selective Prediction (Active QC)")
-        ax_s.grid(True, linestyle="--", alpha=0.32)
-        ax_s.legend(
-            fontsize=7.3,
-            loc="upper left",
-            frameon=True,
-            facecolor="white",
-            framealpha=0.92,
-            edgecolor="#E2E8F0",
-        )
+    ax_s.invert_xaxis()
+    ax_s.set_xlabel("Auto-Accepted Instances (% Coverage; Rest to Human QC)")
+    ax_s.set_ylabel("Accepted Semantic 5-Part mIoU")
+    y_lo = max(0.0, (min(all_ys) - 0.08) if all_ys else 0.30)
+    y_hi = min(1.0, (max(all_ys) + 0.16) if all_ys else 0.88)
+    ax_s.set_ylim(y_lo, y_hi)
+    ax_s.set_title("A. Uncertainty-Guided Selective Prediction (Active QC)")
+    ax_s.grid(True, linestyle="--", alpha=0.32)
+    ax_s.legend(
+        fontsize=7.3,
+        loc="upper left",
+        frameon=True,
+        facecolor="white",
+        framealpha=0.92,
+        edgecolor="#E2E8F0",
+    )
 
-        # Panel B: Temporal Stability & Diffeomorphic Folding comparison
-        t_rows = [r for r in main_rows if r.get("temporal_part_stability") is not None]
-        if t_rows:
-            y_t = np.arange(len(t_rows))
-            stabs = [float(r["temporal_part_stability"]) for r in t_rows]
-            cols_t = [pal.get(str(r["family"]), "#64748B") for r in t_rows]
-            ax_t.barh(y_t, stabs, height=0.64, color=cols_t, alpha=0.88)
-            for idx_t, r in enumerate(t_rows):
-                if _has_diffeomorphic_warp(str(r.get("method_id", ""))):
-                    fold_pct = 100.0 * float(r.get("mean_folded_ratio", 0.0))
-                    bar_lbl = f"{stabs[idx_t]:.3f} (fold {fold_pct:.2f}%)"
-                else:
-                    bar_lbl = f"{stabs[idx_t]:.3f} (no warp)"
-                ax_t.text(
-                    min(1.005, stabs[idx_t] + 0.008),
-                    idx_t,
-                    bar_lbl,
-                    va="center",
-                    fontsize=7.2,
-                    color="#0F172A",
-                )
-            ax_t.set_yticks(y_t)
-            ax_t.set_yticklabels([_short_pareto_label(r) for r in t_rows], fontsize=8.0)
-            ax_t.invert_yaxis()
-            ax_t.set_xlim(0.75, 1.15)
-            ax_t.set_xlabel(
-                "Frame-to-Frame Part-Proportion Stability (1 − TV Distance)"
+    t_rows = [r for r in main_rows if r.get("temporal_part_stability") is not None]
+    if t_rows:
+        y_t = np.arange(len(t_rows))
+        stabs = [float(r["temporal_part_stability"]) for r in t_rows]
+        cols_t = [pal.get(str(r["family"]), "#64748B") for r in t_rows]
+        ax_t.barh(y_t, stabs, height=0.64, color=cols_t, alpha=0.88)
+        for idx_t, r in enumerate(t_rows):
+            if _has_diffeomorphic_warp(str(r.get("method_id", ""))):
+                fold_pct = 100.0 * float(r.get("mean_folded_ratio", 0.0))
+                bar_lbl = f"{stabs[idx_t]:.3f} (fold {fold_pct:.2f}%)"
+            else:
+                bar_lbl = f"{stabs[idx_t]:.3f} (no warp)"
+            ax_t.text(
+                min(1.005, stabs[idx_t] + 0.008),
+                idx_t,
+                bar_lbl,
+                va="center",
+                fontsize=7.2,
+                color="#0F172A",
             )
-            ax_t.set_title("B. Temporal Stability & Diffeomorphic Folding")
-            ax_t.grid(axis="x", linestyle="--", alpha=0.32)
+        ax_t.set_yticks(y_t)
+        ax_t.set_yticklabels([_short_pareto_label(r) for r in t_rows], fontsize=8.0)
+        ax_t.invert_yaxis()
+        ax_t.set_xlim(0.75, 1.15)
+        ax_t.set_xlabel("Frame-to-Frame Part-Proportion Stability (1 − TV Distance)")
+        ax_t.set_title("B. Temporal Stability & Diffeomorphic Folding")
+        ax_t.grid(axis="x", linestyle="--", alpha=0.32)
 
-        fig6.subplots_adjust(left=0.07, right=0.98, top=0.90, bottom=0.14, wspace=0.56)
-        p6_png = fig_dir / "fig6_uncertainty_and_temporal.png"
-        p6_pdf = fig_dir / "fig6_uncertainty_and_temporal.pdf"
-        fig6.savefig(p6_png, bbox_inches="tight")
-        fig6.savefig(p6_pdf, bbox_inches="tight")
-        plt.close(fig6)
-        saved["fig6_png"] = str(p6_png)
-        saved["fig6_pdf"] = str(p6_pdf)
+    fig6.subplots_adjust(left=0.07, right=0.98, top=0.90, bottom=0.14, wspace=0.56)
+    _save_figure_pair(
+        plt, fig6, fig_dir, "fig6_uncertainty_and_temporal", "fig6", saved
+    )
+
+
+def generate_publication_figures(
+    report: Mapping[str, Any],
+    output_dir: str | Path,
+    *,
+    qualitative_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Dict[str, str]:
+    """Render 7 camera-ready multi-panel figures (vector PDF + 300 DPI PNG)."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.rcParams.update(
+        {
+            "font.family": "DejaVu Sans",
+            "font.size": 9,
+            "axes.titlesize": 10,
+            "axes.titleweight": "bold",
+            "axes.labelsize": 9,
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "legend.frameon": False,
+            "savefig.dpi": 300,
+        }
+    )
+
+    fig_dir = Path(output_dir).expanduser().resolve() / "figures"
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    saved: Dict[str, str] = {}
+
+    # Colorblind-safe Okabe-Ito palette
+    pal = {
+        "zero_shot_reg": "#0072B2",
+        "zero_shot_net": "#009E73",
+        "hybrid": "#CC79A7",
+        "supervised": "#D55E00",
+        "seeded": "#E69F00",
+        "ablation": "#56B4E9",
+    }
+
+    main_rows = list(report.get("main_comparison") or [])
+    le_rows = list(report.get("label_efficiency") or [])
+    ood_rows = list(report.get("ood_generalization") or [])
+    abl_rows = list(report.get("ablations") or [])
+
+    _render_fig0_architecture(plt, fig_dir, saved)
+    _render_fig1_method_comparison(plt, main_rows, pal, fig_dir, saved)
+    _render_fig2_label_efficiency(plt, le_rows, main_rows, fig_dir, saved)
+    _render_fig3_ood_generalization(plt, ood_rows, fig_dir, saved)
+    _render_fig4_ablations_and_pareto(plt, abl_rows, main_rows, pal, fig_dir, saved)
+    _render_fig5_qualitative_panel(plt, qualitative_rows, fig_dir, saved)
+    _render_fig6_uncertainty_and_temporal(plt, main_rows, pal, fig_dir, saved)
 
     return saved
 

@@ -240,6 +240,455 @@ def _build_schema_lookups(
     )
 
 
+def _validate_behavior_row(
+    row: ParsedEventRow,
+    *,
+    schema: Optional[ProjectSchema],
+    behavior_lookup: Mapping[str, BehaviorDefinition],
+    known_subjects: Set[str],
+    modifier_lookup: Mapping[str, str],
+    schema_violation_severity: str,
+    seen_subjects: Set[str],
+    seen_behaviors: Set[str],
+    reported_unknown_behaviors: Set[str],
+    reported_unknown_subjects: Set[str],
+    prev_timestamp: Optional[float],
+    issues: List[EthogramIssue],
+    point_events: List[PointBehaviorEvent],
+    valid_state_rows: List[ParsedEventRow],
+) -> Optional[float]:
+    """Validate one parsed behavior row and classify it into point or state rows."""
+    if not row.behavior or not row.raw_event or not row.raw_recording_time:
+        missing_parts: List[str] = []
+        if not row.raw_recording_time:
+            missing_parts.append("Recording time")
+        if not row.behavior:
+            missing_parts.append("Behavior")
+        if not row.raw_event:
+            missing_parts.append("Event")
+        issues.append(
+            EthogramIssue(
+                severity="error",
+                code="missing_required_field",
+                subject=row.subject if row.has_explicit_subject else None,
+                behavior=row.behavior or None,
+                line_number=row.line_number,
+                message=(
+                    f"Line {row.line_number}: missing required value(s) for "
+                    f"{', '.join(missing_parts)}."
+                ),
+            )
+        )
+        return prev_timestamp
+
+    seen_subjects.add(row.subject)
+    seen_behaviors.add(row.behavior)
+
+    if row.recording_time is None:
+        issues.append(
+            EthogramIssue(
+                severity="error",
+                code="invalid_timestamp",
+                subject=row.subject,
+                behavior=row.behavior,
+                line_number=row.line_number,
+                message=(
+                    f"Line {row.line_number}: invalid recording timestamp "
+                    f"{row.raw_recording_time!r} for behavior '{row.behavior}'."
+                ),
+            )
+        )
+        return prev_timestamp
+
+    if row.recording_time < -_EPSILON:
+        issues.append(
+            EthogramIssue(
+                severity="error",
+                code="invalid_timestamp",
+                subject=row.subject,
+                behavior=row.behavior,
+                timestamp=row.recording_time,
+                line_number=row.line_number,
+                message=(
+                    f"Line {row.line_number}: negative recording timestamp "
+                    f"{row.recording_time:.3f}s for behavior '{row.behavior}'."
+                ),
+            )
+        )
+        return prev_timestamp
+
+    if prev_timestamp is not None and row.recording_time < prev_timestamp - _EPSILON:
+        issues.append(
+            EthogramIssue(
+                severity="warning",
+                code="non_monotonic_row_order",
+                subject=row.subject,
+                behavior=row.behavior,
+                timestamp=row.recording_time,
+                line_number=row.line_number,
+                message=(
+                    f"Line {row.line_number}: timestamp {row.recording_time:.3f}s "
+                    f"precedes previous row timestamp {prev_timestamp:.3f}s."
+                ),
+            )
+        )
+    updated_prev_timestamp = row.recording_time
+
+    if row.event_kind is None:
+        issues.append(
+            EthogramIssue(
+                severity="error",
+                code="unrecognized_event_label",
+                subject=row.subject,
+                behavior=row.behavior,
+                timestamp=row.recording_time,
+                line_number=row.line_number,
+                message=(
+                    f"Line {row.line_number}: unrecognized event label "
+                    f"{row.raw_event!r} for subject '{row.subject}', "
+                    f"behavior '{row.behavior}'."
+                ),
+            )
+        )
+        return updated_prev_timestamp
+
+    beh_def: Optional[BehaviorDefinition] = None
+    if schema is not None:
+        if (
+            row.has_explicit_subject
+            and known_subjects
+            and row.subject not in known_subjects
+            and row.subject not in reported_unknown_subjects
+        ):
+            reported_unknown_subjects.add(row.subject)
+            issues.append(
+                EthogramIssue(
+                    severity=schema_violation_severity,
+                    code="unknown_subject",
+                    subject=row.subject,
+                    timestamp=row.recording_time,
+                    line_number=row.line_number,
+                    message=(
+                        f"Subject '{row.subject}' (first seen on line {row.line_number}) "
+                        "is not declared in the project schema."
+                    ),
+                )
+            )
+
+        beh_def = behavior_lookup.get(row.behavior)
+        if beh_def is None and behavior_lookup:
+            if row.behavior not in reported_unknown_behaviors:
+                reported_unknown_behaviors.add(row.behavior)
+                issues.append(
+                    EthogramIssue(
+                        severity=schema_violation_severity,
+                        code="unknown_behavior",
+                        subject=row.subject,
+                        behavior=row.behavior,
+                        timestamp=row.recording_time,
+                        line_number=row.line_number,
+                        message=(
+                            f"Behavior '{row.behavior}' (first seen on line {row.line_number}) "
+                            "is not declared in the project schema."
+                        ),
+                    )
+                )
+
+        if row.modifiers:
+            for mod in row.modifiers:
+                canon_mod = modifier_lookup.get(mod)
+                if canon_mod is None:
+                    issues.append(
+                        EthogramIssue(
+                            severity=schema_violation_severity,
+                            code="unknown_modifier",
+                            subject=row.subject,
+                            behavior=row.behavior,
+                            timestamp=row.recording_time,
+                            line_number=row.line_number,
+                            message=(
+                                f"Line {row.line_number}: modifier '{mod}' on behavior "
+                                f"'{row.behavior}' is not declared in the project schema."
+                            ),
+                        )
+                    )
+                elif (
+                    beh_def is not None
+                    and beh_def.modifier_ids
+                    and canon_mod not in beh_def.modifier_ids
+                ):
+                    issues.append(
+                        EthogramIssue(
+                            severity="warning",
+                            code="disallowed_modifier",
+                            subject=row.subject,
+                            behavior=row.behavior,
+                            timestamp=row.recording_time,
+                            line_number=row.line_number,
+                            message=(
+                                f"Line {row.line_number}: modifier '{mod}' is not listed "
+                                f"in modifier_ids for behavior '{beh_def.code}'."
+                            ),
+                        )
+                    )
+
+    if beh_def is not None and not beh_def.is_state:
+        if row.event_kind in {"start", "end"}:
+            issues.append(
+                EthogramIssue(
+                    severity="error",
+                    code="point_behavior_state_event",
+                    subject=row.subject,
+                    behavior=row.behavior,
+                    timestamp=row.recording_time,
+                    line_number=row.line_number,
+                    message=(
+                        f"Line {row.line_number}: point behavior '{row.behavior}' "
+                        f"(is_state=False) cannot use '{row.raw_event}' boundary marker."
+                    ),
+                )
+            )
+            return updated_prev_timestamp
+
+    if row.event_kind == "point":
+        if beh_def is not None and beh_def.is_state:
+            issues.append(
+                EthogramIssue(
+                    severity="warning",
+                    code="state_behavior_point_event",
+                    subject=row.subject,
+                    behavior=row.behavior,
+                    timestamp=row.recording_time,
+                    line_number=row.line_number,
+                    message=(
+                        f"Line {row.line_number}: state behavior '{row.behavior}' "
+                        f"(is_state=True) recorded as instantaneous '{row.raw_event}'."
+                    ),
+                )
+            )
+        point_events.append(
+            PointBehaviorEvent(
+                subject=row.subject,
+                behavior=row.behavior,
+                timestamp=float(row.recording_time),
+                line_number=row.line_number,
+                modifiers=row.modifiers,
+                comment=row.comment,
+            )
+        )
+        return updated_prev_timestamp
+
+    valid_state_rows.append(row)
+    return updated_prev_timestamp
+
+
+def _pair_state_series_intervals(
+    subject: str,
+    behavior: str,
+    series_rows: List[ParsedEventRow],
+    *,
+    issues: List[EthogramIssue],
+) -> List[BehaviorInterval]:
+    """Pair chronological start/end rows for one ``(subject, behavior)`` series into intervals."""
+    series_rows.sort(key=lambda r: (float(r.recording_time or 0.0), r.line_number))
+    queue: Deque[Tuple[float, int, ParsedEventRow]] = deque()
+    series_intervals: List[BehaviorInterval] = []
+
+    idx = 0
+    n_rows = len(series_rows)
+    while idx < n_rows:
+        ts = float(series_rows[idx].recording_time or 0.0)
+        bucket_starts: Deque[ParsedEventRow] = deque()
+        bucket_ends: Deque[ParsedEventRow] = deque()
+        while (
+            idx < n_rows
+            and abs(float(series_rows[idx].recording_time or 0.0) - ts) <= _EPSILON
+        ):
+            curr = series_rows[idx]
+            if curr.event_kind == "start":
+                bucket_starts.append(curr)
+            else:
+                bucket_ends.append(curr)
+            idx += 1
+
+        # 1) Close open intervals started before `ts` first.
+        while queue and bucket_ends:
+            start_ts, _start_line, start_row = queue.popleft()
+            end_row = bucket_ends.popleft()
+            end_ts = float(end_row.recording_time or ts)
+            if abs(end_ts - start_ts) <= _EPSILON:
+                issues.append(
+                    EthogramIssue(
+                        severity="warning",
+                        code="zero_duration_interval",
+                        subject=subject,
+                        behavior=behavior,
+                        timestamp=start_ts,
+                        end_timestamp=end_ts,
+                        line_number=end_row.line_number,
+                        message=(
+                            f"Line {end_row.line_number}: zero-duration interval "
+                            f"({start_ts:.3f}s -> {end_ts:.3f}s) for subject '{subject}', "
+                            f"behavior '{behavior}'."
+                        ),
+                    )
+                )
+            series_intervals.append(
+                BehaviorInterval(
+                    subject=subject,
+                    behavior=behavior,
+                    start=start_ts,
+                    end=end_ts,
+                    modifiers=start_row.modifiers or end_row.modifiers,
+                    comment=start_row.comment or end_row.comment,
+                )
+            )
+
+        # 2) Pair same-timestamp (start, end) entries as zero-duration intervals.
+        while bucket_starts and bucket_ends:
+            start_row = bucket_starts.popleft()
+            end_row = bucket_ends.popleft()
+            start_ts = float(start_row.recording_time or ts)
+            end_ts = float(end_row.recording_time or ts)
+            issues.append(
+                EthogramIssue(
+                    severity="warning",
+                    code="zero_duration_interval",
+                    subject=subject,
+                    behavior=behavior,
+                    timestamp=start_ts,
+                    end_timestamp=end_ts,
+                    line_number=end_row.line_number,
+                    message=(
+                        f"Line {end_row.line_number}: zero-duration interval "
+                        f"({start_ts:.3f}s -> {end_ts:.3f}s) for subject '{subject}', "
+                        f"behavior '{behavior}'."
+                    ),
+                )
+            )
+            series_intervals.append(
+                BehaviorInterval(
+                    subject=subject,
+                    behavior=behavior,
+                    start=start_ts,
+                    end=end_ts,
+                    modifiers=start_row.modifiers or end_row.modifiers,
+                    comment=start_row.comment or end_row.comment,
+                )
+            )
+
+        # 3) Any leftover ends at `ts` have no matching start.
+        while bucket_ends:
+            end_row = bucket_ends.popleft()
+            end_ts = float(end_row.recording_time or ts)
+            issues.append(
+                EthogramIssue(
+                    severity="error",
+                    code="orphan_state_end",
+                    subject=subject,
+                    behavior=behavior,
+                    timestamp=end_ts,
+                    line_number=end_row.line_number,
+                    message=(
+                        f"Line {end_row.line_number}: end event for subject '{subject}', "
+                        f"behavior '{behavior}' at {end_ts:.3f}s has no matching start."
+                    ),
+                )
+            )
+
+        # 4) Push new starts at `ts`, flagging duplicates when already active.
+        while bucket_starts:
+            start_row = bucket_starts.popleft()
+            start_ts = float(start_row.recording_time or ts)
+            if queue:
+                active_start, active_line, _ = queue[-1]
+                issues.append(
+                    EthogramIssue(
+                        severity="error",
+                        code="duplicate_state_start",
+                        subject=subject,
+                        behavior=behavior,
+                        timestamp=start_ts,
+                        line_number=start_row.line_number,
+                        message=(
+                            f"Line {start_row.line_number}: start event for subject '{subject}', "
+                            f"behavior '{behavior}' at {start_ts:.3f}s while state started at "
+                            f"{active_start:.3f}s (line {active_line}) is still active."
+                        ),
+                    )
+                )
+            queue.append((start_ts, start_row.line_number, start_row))
+
+    while queue:
+        start_ts, start_line, _ = queue.popleft()
+        issues.append(
+            EthogramIssue(
+                severity="error",
+                code="unclosed_state_start",
+                subject=subject,
+                behavior=behavior,
+                timestamp=start_ts,
+                line_number=start_line,
+                message=(
+                    f"Line {start_line}: unclosed start event for subject '{subject}', "
+                    f"behavior '{behavior}' at {start_ts:.3f}s."
+                ),
+            )
+        )
+    return series_intervals
+
+
+def _check_exclusive_behavior_overlaps(
+    intervals: Sequence[BehaviorInterval],
+    *,
+    behavior_lookup: Mapping[str, BehaviorDefinition],
+    exclusion_pairs: Set[Tuple[str, str]],
+    issues: List[EthogramIssue],
+) -> None:
+    """Append overlap issues whenever mutually exclusive behaviors overlap per subject."""
+    if not exclusion_pairs or not intervals:
+        return
+    by_subject: Dict[str, List[BehaviorInterval]] = defaultdict(list)
+    for interval in intervals:
+        by_subject[interval.subject].append(interval)
+
+    for subject, subj_intervals in sorted(by_subject.items()):
+        ordered = sorted(
+            subj_intervals, key=lambda item: (item.start, item.end, item.behavior)
+        )
+        active: List[BehaviorInterval] = []
+        for current in ordered:
+            active = [prev for prev in active if prev.end > current.start + _EPSILON]
+            curr_def = behavior_lookup.get(current.behavior)
+            curr_canon = curr_def.code if curr_def is not None else current.behavior
+            for prev in active:
+                prev_def = behavior_lookup.get(prev.behavior)
+                prev_canon = prev_def.code if prev_def is not None else prev.behavior
+                if (prev_canon, curr_canon) in exclusion_pairs:
+                    overlap_start = max(prev.start, current.start)
+                    overlap_end = min(prev.end, current.end)
+                    if overlap_end - overlap_start > _EPSILON:
+                        issues.append(
+                            EthogramIssue(
+                                severity="error",
+                                code="exclusive_behavior_overlap",
+                                subject=subject,
+                                behavior=prev.behavior,
+                                related_behavior=current.behavior,
+                                timestamp=overlap_start,
+                                end_timestamp=overlap_end,
+                                message=(
+                                    f"Mutually exclusive behaviors '{prev.behavior}' "
+                                    f"({prev.start:.3f}s-{prev.end:.3f}s) and "
+                                    f"'{current.behavior}' ({current.start:.3f}s-{current.end:.3f}s) "
+                                    f"overlap for subject '{subject}' during "
+                                    f"{overlap_start:.3f}s-{overlap_end:.3f}s."
+                                ),
+                            )
+                        )
+            active.append(current)
+
+
 def validate_behavior_events(
     rows: Iterable[ParsedEventRow | Mapping[str, object]],
     *,
@@ -285,234 +734,25 @@ def validate_behavior_events(
 
     valid_state_rows: List[ParsedEventRow] = []
     point_events: List[PointBehaviorEvent] = []
-
     prev_timestamp: Optional[float] = None
 
     for row in parsed_rows:
-        if not row.behavior or not row.raw_event or not row.raw_recording_time:
-            missing_parts: List[str] = []
-            if not row.raw_recording_time:
-                missing_parts.append("Recording time")
-            if not row.behavior:
-                missing_parts.append("Behavior")
-            if not row.raw_event:
-                missing_parts.append("Event")
-            issues.append(
-                EthogramIssue(
-                    severity="error",
-                    code="missing_required_field",
-                    subject=row.subject if row.has_explicit_subject else None,
-                    behavior=row.behavior or None,
-                    line_number=row.line_number,
-                    message=(
-                        f"Line {row.line_number}: missing required value(s) for "
-                        f"{', '.join(missing_parts)}."
-                    ),
-                )
-            )
-            continue
-
-        seen_subjects.add(row.subject)
-        seen_behaviors.add(row.behavior)
-
-        if row.recording_time is None:
-            issues.append(
-                EthogramIssue(
-                    severity="error",
-                    code="invalid_timestamp",
-                    subject=row.subject,
-                    behavior=row.behavior,
-                    line_number=row.line_number,
-                    message=(
-                        f"Line {row.line_number}: invalid recording timestamp "
-                        f"{row.raw_recording_time!r} for behavior '{row.behavior}'."
-                    ),
-                )
-            )
-            continue
-
-        if row.recording_time < -_EPSILON:
-            issues.append(
-                EthogramIssue(
-                    severity="error",
-                    code="invalid_timestamp",
-                    subject=row.subject,
-                    behavior=row.behavior,
-                    timestamp=row.recording_time,
-                    line_number=row.line_number,
-                    message=(
-                        f"Line {row.line_number}: negative recording timestamp "
-                        f"{row.recording_time:.3f}s for behavior '{row.behavior}'."
-                    ),
-                )
-            )
-            continue
-
-        if (
-            prev_timestamp is not None
-            and row.recording_time < prev_timestamp - _EPSILON
-        ):
-            issues.append(
-                EthogramIssue(
-                    severity="warning",
-                    code="non_monotonic_row_order",
-                    subject=row.subject,
-                    behavior=row.behavior,
-                    timestamp=row.recording_time,
-                    line_number=row.line_number,
-                    message=(
-                        f"Line {row.line_number}: timestamp {row.recording_time:.3f}s "
-                        f"precedes previous row timestamp {prev_timestamp:.3f}s."
-                    ),
-                )
-            )
-        prev_timestamp = row.recording_time
-
-        if row.event_kind is None:
-            issues.append(
-                EthogramIssue(
-                    severity="error",
-                    code="unrecognized_event_label",
-                    subject=row.subject,
-                    behavior=row.behavior,
-                    timestamp=row.recording_time,
-                    line_number=row.line_number,
-                    message=(
-                        f"Line {row.line_number}: unrecognized event label "
-                        f"{row.raw_event!r} for subject '{row.subject}', "
-                        f"behavior '{row.behavior}'."
-                    ),
-                )
-            )
-            continue
-
-        beh_def: Optional[BehaviorDefinition] = None
-        if schema is not None:
-            if (
-                row.has_explicit_subject
-                and known_subjects
-                and row.subject not in known_subjects
-                and row.subject not in reported_unknown_subjects
-            ):
-                reported_unknown_subjects.add(row.subject)
-                issues.append(
-                    EthogramIssue(
-                        severity=schema_violation_severity,
-                        code="unknown_subject",
-                        subject=row.subject,
-                        timestamp=row.recording_time,
-                        line_number=row.line_number,
-                        message=(
-                            f"Subject '{row.subject}' (first seen on line {row.line_number}) "
-                            "is not declared in the project schema."
-                        ),
-                    )
-                )
-
-            beh_def = behavior_lookup.get(row.behavior)
-            if beh_def is None and behavior_lookup:
-                if row.behavior not in reported_unknown_behaviors:
-                    reported_unknown_behaviors.add(row.behavior)
-                    issues.append(
-                        EthogramIssue(
-                            severity=schema_violation_severity,
-                            code="unknown_behavior",
-                            subject=row.subject,
-                            behavior=row.behavior,
-                            timestamp=row.recording_time,
-                            line_number=row.line_number,
-                            message=(
-                                f"Behavior '{row.behavior}' (first seen on line {row.line_number}) "
-                                "is not declared in the project schema."
-                            ),
-                        )
-                    )
-
-            if row.modifiers:
-                for mod in row.modifiers:
-                    canon_mod = modifier_lookup.get(mod)
-                    if canon_mod is None:
-                        issues.append(
-                            EthogramIssue(
-                                severity=schema_violation_severity,
-                                code="unknown_modifier",
-                                subject=row.subject,
-                                behavior=row.behavior,
-                                timestamp=row.recording_time,
-                                line_number=row.line_number,
-                                message=(
-                                    f"Line {row.line_number}: modifier '{mod}' on behavior "
-                                    f"'{row.behavior}' is not declared in the project schema."
-                                ),
-                            )
-                        )
-                    elif (
-                        beh_def is not None
-                        and beh_def.modifier_ids
-                        and canon_mod not in beh_def.modifier_ids
-                    ):
-                        issues.append(
-                            EthogramIssue(
-                                severity="warning",
-                                code="disallowed_modifier",
-                                subject=row.subject,
-                                behavior=row.behavior,
-                                timestamp=row.recording_time,
-                                line_number=row.line_number,
-                                message=(
-                                    f"Line {row.line_number}: modifier '{mod}' is not listed "
-                                    f"in modifier_ids for behavior '{beh_def.code}'."
-                                ),
-                            )
-                        )
-
-        if beh_def is not None and not beh_def.is_state:
-            if row.event_kind in {"start", "end"}:
-                issues.append(
-                    EthogramIssue(
-                        severity="error",
-                        code="point_behavior_state_event",
-                        subject=row.subject,
-                        behavior=row.behavior,
-                        timestamp=row.recording_time,
-                        line_number=row.line_number,
-                        message=(
-                            f"Line {row.line_number}: point behavior '{row.behavior}' "
-                            f"(is_state=False) cannot use '{row.raw_event}' boundary marker."
-                        ),
-                    )
-                )
-                continue
-
-        if row.event_kind == "point":
-            if beh_def is not None and beh_def.is_state:
-                issues.append(
-                    EthogramIssue(
-                        severity="warning",
-                        code="state_behavior_point_event",
-                        subject=row.subject,
-                        behavior=row.behavior,
-                        timestamp=row.recording_time,
-                        line_number=row.line_number,
-                        message=(
-                            f"Line {row.line_number}: state behavior '{row.behavior}' "
-                            f"(is_state=True) recorded as instantaneous '{row.raw_event}'."
-                        ),
-                    )
-                )
-            point_events.append(
-                PointBehaviorEvent(
-                    subject=row.subject,
-                    behavior=row.behavior,
-                    timestamp=float(row.recording_time),
-                    line_number=row.line_number,
-                    modifiers=row.modifiers,
-                    comment=row.comment,
-                )
-            )
-            continue
-
-        valid_state_rows.append(row)
+        prev_timestamp = _validate_behavior_row(
+            row,
+            schema=schema,
+            behavior_lookup=behavior_lookup,
+            known_subjects=known_subjects,
+            modifier_lookup=modifier_lookup,
+            schema_violation_severity=schema_violation_severity,
+            seen_subjects=seen_subjects,
+            seen_behaviors=seen_behaviors,
+            reported_unknown_behaviors=reported_unknown_behaviors,
+            reported_unknown_subjects=reported_unknown_subjects,
+            prev_timestamp=prev_timestamp,
+            issues=issues,
+            point_events=point_events,
+            valid_state_rows=valid_state_rows,
+        )
 
     # Group by (subject, behavior) and process chronologically per timestamp bucket so:
     # 1) Back-to-back abutting intervals [0.0, 1.0] + [1.0, 2.0] close at 1.0 before
@@ -524,201 +764,25 @@ def validate_behavior_events(
         by_series[(row.subject, row.behavior)].append(row)
 
     intervals: List[BehaviorInterval] = []
-
     for (subject, behavior), series_rows in sorted(by_series.items()):
-        series_rows.sort(key=lambda r: (float(r.recording_time or 0.0), r.line_number))
-        queue: Deque[Tuple[float, int, ParsedEventRow]] = deque()
-
-        idx = 0
-        n_rows = len(series_rows)
-        while idx < n_rows:
-            ts = float(series_rows[idx].recording_time or 0.0)
-            bucket_starts: Deque[ParsedEventRow] = deque()
-            bucket_ends: Deque[ParsedEventRow] = deque()
-            while (
-                idx < n_rows
-                and abs(float(series_rows[idx].recording_time or 0.0) - ts) <= _EPSILON
-            ):
-                curr = series_rows[idx]
-                if curr.event_kind == "start":
-                    bucket_starts.append(curr)
-                else:
-                    bucket_ends.append(curr)
-                idx += 1
-
-            # 1) Close open intervals started before `ts` first.
-            while queue and bucket_ends:
-                start_ts, _start_line, start_row = queue.popleft()
-                end_row = bucket_ends.popleft()
-                end_ts = float(end_row.recording_time or ts)
-                if abs(end_ts - start_ts) <= _EPSILON:
-                    issues.append(
-                        EthogramIssue(
-                            severity="warning",
-                            code="zero_duration_interval",
-                            subject=subject,
-                            behavior=behavior,
-                            timestamp=start_ts,
-                            end_timestamp=end_ts,
-                            line_number=end_row.line_number,
-                            message=(
-                                f"Line {end_row.line_number}: zero-duration interval "
-                                f"({start_ts:.3f}s -> {end_ts:.3f}s) for subject '{subject}', "
-                                f"behavior '{behavior}'."
-                            ),
-                        )
-                    )
-                intervals.append(
-                    BehaviorInterval(
-                        subject=subject,
-                        behavior=behavior,
-                        start=start_ts,
-                        end=end_ts,
-                        modifiers=start_row.modifiers or end_row.modifiers,
-                        comment=start_row.comment or end_row.comment,
-                    )
-                )
-
-            # 2) Pair same-timestamp (start, end) entries as zero-duration intervals.
-            while bucket_starts and bucket_ends:
-                start_row = bucket_starts.popleft()
-                end_row = bucket_ends.popleft()
-                start_ts = float(start_row.recording_time or ts)
-                end_ts = float(end_row.recording_time or ts)
-                issues.append(
-                    EthogramIssue(
-                        severity="warning",
-                        code="zero_duration_interval",
-                        subject=subject,
-                        behavior=behavior,
-                        timestamp=start_ts,
-                        end_timestamp=end_ts,
-                        line_number=end_row.line_number,
-                        message=(
-                            f"Line {end_row.line_number}: zero-duration interval "
-                            f"({start_ts:.3f}s -> {end_ts:.3f}s) for subject '{subject}', "
-                            f"behavior '{behavior}'."
-                        ),
-                    )
-                )
-                intervals.append(
-                    BehaviorInterval(
-                        subject=subject,
-                        behavior=behavior,
-                        start=start_ts,
-                        end=end_ts,
-                        modifiers=start_row.modifiers or end_row.modifiers,
-                        comment=start_row.comment or end_row.comment,
-                    )
-                )
-
-            # 3) Any leftover ends at `ts` have no matching start.
-            while bucket_ends:
-                end_row = bucket_ends.popleft()
-                end_ts = float(end_row.recording_time or ts)
-                issues.append(
-                    EthogramIssue(
-                        severity="error",
-                        code="orphan_state_end",
-                        subject=subject,
-                        behavior=behavior,
-                        timestamp=end_ts,
-                        line_number=end_row.line_number,
-                        message=(
-                            f"Line {end_row.line_number}: end event for subject '{subject}', "
-                            f"behavior '{behavior}' at {end_ts:.3f}s has no matching start."
-                        ),
-                    )
-                )
-
-            # 4) Push new starts at `ts`, flagging duplicates when already active.
-            while bucket_starts:
-                start_row = bucket_starts.popleft()
-                start_ts = float(start_row.recording_time or ts)
-                if queue:
-                    active_start, active_line, _ = queue[-1]
-                    issues.append(
-                        EthogramIssue(
-                            severity="error",
-                            code="duplicate_state_start",
-                            subject=subject,
-                            behavior=behavior,
-                            timestamp=start_ts,
-                            line_number=start_row.line_number,
-                            message=(
-                                f"Line {start_row.line_number}: start event for subject '{subject}', "
-                                f"behavior '{behavior}' at {start_ts:.3f}s while state started at "
-                                f"{active_start:.3f}s (line {active_line}) is still active."
-                            ),
-                        )
-                    )
-                queue.append((start_ts, start_row.line_number, start_row))
-
-        while queue:
-            start_ts, start_line, _ = queue.popleft()
-            issues.append(
-                EthogramIssue(
-                    severity="error",
-                    code="unclosed_state_start",
-                    subject=subject,
-                    behavior=behavior,
-                    timestamp=start_ts,
-                    line_number=start_line,
-                    message=(
-                        f"Line {start_line}: unclosed start event for subject '{subject}', "
-                        f"behavior '{behavior}' at {start_ts:.3f}s."
-                    ),
-                )
+        intervals.extend(
+            _pair_state_series_intervals(
+                subject,
+                behavior,
+                series_rows,
+                issues=issues,
             )
+        )
 
     intervals.sort(key=lambda item: (item.subject, item.start, item.end, item.behavior))
     point_events.sort(key=lambda item: (item.subject, item.timestamp, item.behavior))
 
-    # Check mutual exclusions per subject when schema defines exclusive_with.
-    if exclusion_pairs and intervals:
-        by_subject: Dict[str, List[BehaviorInterval]] = defaultdict(list)
-        for interval in intervals:
-            by_subject[interval.subject].append(interval)
-
-        for subject, subj_intervals in sorted(by_subject.items()):
-            ordered = sorted(
-                subj_intervals, key=lambda item: (item.start, item.end, item.behavior)
-            )
-            active: List[BehaviorInterval] = []
-            for current in ordered:
-                active = [
-                    prev for prev in active if prev.end > current.start + _EPSILON
-                ]
-                curr_def = behavior_lookup.get(current.behavior)
-                curr_canon = curr_def.code if curr_def is not None else current.behavior
-                for prev in active:
-                    prev_def = behavior_lookup.get(prev.behavior)
-                    prev_canon = (
-                        prev_def.code if prev_def is not None else prev.behavior
-                    )
-                    if (prev_canon, curr_canon) in exclusion_pairs:
-                        overlap_start = max(prev.start, current.start)
-                        overlap_end = min(prev.end, current.end)
-                        if overlap_end - overlap_start > _EPSILON:
-                            issues.append(
-                                EthogramIssue(
-                                    severity="error",
-                                    code="exclusive_behavior_overlap",
-                                    subject=subject,
-                                    behavior=prev.behavior,
-                                    related_behavior=current.behavior,
-                                    timestamp=overlap_start,
-                                    end_timestamp=overlap_end,
-                                    message=(
-                                        f"Mutually exclusive behaviors '{prev.behavior}' "
-                                        f"({prev.start:.3f}s-{prev.end:.3f}s) and "
-                                        f"'{current.behavior}' ({current.start:.3f}s-{current.end:.3f}s) "
-                                        f"overlap for subject '{subject}' during "
-                                        f"{overlap_start:.3f}s-{overlap_end:.3f}s."
-                                    ),
-                                )
-                            )
-                active.append(current)
+    _check_exclusive_behavior_overlaps(
+        intervals,
+        behavior_lookup=behavior_lookup,
+        exclusion_pairs=exclusion_pairs,
+        issues=issues,
+    )
 
     issues.sort(
         key=lambda item: (

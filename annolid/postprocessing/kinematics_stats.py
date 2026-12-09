@@ -666,6 +666,456 @@ def _savgol_smooth_contiguous(
     return out
 
 
+def _resolve_kinematics_thresholds(
+    plan_cal: Optional[PlanarCalibration],
+    *,
+    freeze_speed_threshold: Optional[float],
+    min_freeze_duration_s: float,
+    eff_fps: float,
+) -> Tuple[Optional[float], float, float, int]:
+    """Resolve effective freezing/resting speed thresholds and min freeze frame count."""
+    if plan_cal is not None:
+        eff_freeze_cm_s: Optional[float] = (
+            float(freeze_speed_threshold)
+            if (
+                freeze_speed_threshold is not None
+                and float(freeze_speed_threshold) >= 0
+            )
+            else 1.0
+        )
+        eff_freeze_px_s = eff_freeze_cm_s * plan_cal.px_per_cm_nominal
+    else:
+        eff_freeze_cm_s = None
+        eff_freeze_px_s = (
+            float(freeze_speed_threshold)
+            if (
+                freeze_speed_threshold is not None
+                and float(freeze_speed_threshold) >= 0
+            )
+            else 15.0
+        )
+    resting_px_s = eff_freeze_px_s * 2.0
+    min_freeze_frames = max(
+        1, int(round(max(0.0, float(min_freeze_duration_s)) * eff_fps))
+    )
+    return eff_freeze_cm_s, eff_freeze_px_s, resting_px_s, min_freeze_frames
+
+
+def _analyze_single_instance_kinematics(
+    inst_name: str,
+    grp: pd.DataFrame,
+    *,
+    eff_fps: float,
+    total_span: int,
+    smooth_window: int,
+    plan_cal: Optional[PlanarCalibration],
+    frame_ts: Optional[FrameTimestamps],
+    eff_freeze_cm_s: Optional[float],
+    eff_freeze_px_s: float,
+    resting_px_s: float,
+    min_freeze_frames: int,
+) -> Tuple[
+    InstanceKinematicsRow,
+    List[KinematicsBout],
+    List[Tuple[int, float, float, float]],
+    pd.Series,
+]:
+    """Compute kinematics summary, activity bouts, trajectory, and speed series for one instance."""
+    frames = grp["frame"].to_numpy(dtype=np.int64)
+    xs = grp["x"].to_numpy(dtype=np.float64)
+    ys = grp["y"].to_numpy(dtype=np.float64)
+    areas = grp["area"].to_numpy(dtype=np.float64)
+    n_obs = len(frames)
+
+    # Smooth coordinates slightly on contiguous runs when requested
+    win = int(smooth_window)
+    if win >= 3 and win % 2 == 0:
+        win += 1
+    if win >= 5 and n_obs >= win:
+        xs_eval = _savgol_smooth_contiguous(frames, xs, win, min(2, win - 1))
+        ys_eval = _savgol_smooth_contiguous(frames, ys, win, min(2, win - 1))
+    else:
+        xs_eval = xs
+        ys_eval = ys
+
+    speeds_px_s = np.full(n_obs, np.nan, dtype=np.float64)
+    accels_px_s2 = np.full(n_obs, np.nan, dtype=np.float64)
+    ang_vel_deg_s = np.full(n_obs, np.nan, dtype=np.float64)
+    step_dists_px = np.zeros(n_obs, dtype=np.float64)
+
+    speeds_cm_s: Optional[np.ndarray] = None
+    step_dists_cm: Optional[np.ndarray] = None
+    world_x_raw: Optional[np.ndarray] = None
+    world_y_raw: Optional[np.ndarray] = None
+    if plan_cal is not None:
+        world_x_raw, world_y_raw = plan_cal.project_points(xs, ys)
+        world_x_eval, world_y_eval = plan_cal.project_points(xs_eval, ys_eval)
+        speeds_cm_s = np.full(n_obs, np.nan, dtype=np.float64)
+        step_dists_cm = np.zeros(n_obs, dtype=np.float64)
+    else:
+        world_x_eval = None
+        world_y_eval = None
+
+    if n_obs >= 2:
+        df_steps = np.diff(frames).astype(np.float64)
+        if frame_ts is not None:
+            dt = frame_ts.dt_for_frames(frames, fallback_fps=eff_fps)
+        else:
+            dt = np.maximum(df_steps / eff_fps, 1.0 / eff_fps)
+        dx = np.diff(xs_eval)
+        dy = np.diff(ys_eval)
+        dists = np.hypot(dx, dy)
+        # Only accumulate path distance & speed across reasonable frame gaps
+        valid_step = df_steps <= max(5.0, eff_fps)
+        step_dists_px[1:] = np.where(valid_step, dists, 0.0)
+        step_speeds = np.where(valid_step, dists / dt, np.nan)
+        speeds_px_s[1:] = step_speeds
+        speeds_px_s[0] = step_speeds[0]
+
+        if (
+            plan_cal is not None
+            and world_x_eval is not None
+            and world_y_eval is not None
+            and speeds_cm_s is not None
+            and step_dists_cm is not None
+        ):
+            dists_w = np.hypot(np.diff(world_x_eval), np.diff(world_y_eval))
+            step_dists_cm[1:] = np.where(valid_step, dists_w, 0.0)
+            step_speeds_w = np.where(valid_step, dists_w / dt, np.nan)
+            speeds_cm_s[1:] = step_speeds_w
+            speeds_cm_s[0] = step_speeds_w[0]
+
+        if n_obs >= 3:
+            both_valid = valid_step[:-1] & valid_step[1:]
+            accels_px_s2[2:] = np.where(
+                both_valid, np.abs(np.diff(step_speeds)) / dt[1:], np.nan
+            )
+            headings_dx = (
+                np.diff(world_x_eval)
+                if (plan_cal is not None and world_x_eval is not None)
+                else dx
+            )
+            headings_dy = (
+                np.diff(world_y_eval)
+                if (plan_cal is not None and world_y_eval is not None)
+                else dy
+            )
+            headings = np.degrees(np.arctan2(headings_dy, headings_dx))
+            d_head = (np.diff(headings) + 180.0) % 360.0 - 180.0
+            ang_vel_deg_s[2:] = np.where(both_valid, np.abs(d_head) / dt[1:], np.nan)
+
+    tot_dist_px = float(np.sum(step_dists_px))
+    net_disp_px = (
+        float(math.hypot(xs[-1] - xs[0], ys[-1] - ys[0])) if n_obs >= 2 else 0.0
+    )
+    tot_dist_cm: Optional[float] = (
+        float(np.sum(step_dists_cm)) if step_dists_cm is not None else None
+    )
+    net_disp_cm: Optional[float] = (
+        (
+            float(
+                math.hypot(
+                    world_x_raw[-1] - world_x_raw[0],
+                    world_y_raw[-1] - world_y_raw[0],
+                )
+            )
+            if n_obs >= 2
+            else 0.0
+        )
+        if (world_x_raw is not None and world_y_raw is not None)
+        else None
+    )
+
+    # Use physical arena trajectory when calibrated so perspective tilt never biases straightness
+    ref_tot = tot_dist_cm if tot_dist_cm is not None else tot_dist_px
+    ref_net = net_disp_cm if net_disp_cm is not None else net_disp_px
+    straightness = min(1.0, ref_net / ref_tot) if ref_tot > 1e-6 else 0.0
+    tortuosity = (
+        ref_tot / max(ref_net, 1e-6 if tot_dist_cm is not None else 1.0)
+        if ref_tot > 1e-6
+        else 1.0
+    )
+
+    finite_spd_px_mask = np.isfinite(speeds_px_s)
+    finite_spd_px = speeds_px_s[finite_spd_px_mask]
+    p95_spd = float(np.percentile(finite_spd_px, 95)) if len(finite_spd_px) > 0 else 0.0
+    if speeds_cm_s is not None and eff_freeze_cm_s is not None:
+        finite_spd_cm_mask = np.isfinite(speeds_cm_s)
+        finite_spd_cm: Optional[np.ndarray] = speeds_cm_s[finite_spd_cm_mask]
+        resting_cm_s: Optional[float] = eff_freeze_cm_s * 2.0
+        p95_cm_s = (
+            float(np.percentile(finite_spd_cm, 95)) if len(finite_spd_cm) > 0 else 0.0
+        )
+        high_cm_s: Optional[float] = max(resting_cm_s * 2.0, p95_cm_s)
+        is_freezing_raw = finite_spd_cm_mask & (speeds_cm_s <= eff_freeze_cm_s)
+        valid_spd_mask = finite_spd_cm_mask
+        high_thresh = 0.0
+    else:
+        finite_spd_cm = None
+        resting_cm_s = None
+        high_cm_s = None
+        high_thresh = max(resting_px_s * 2.0, p95_spd)
+        is_freezing_raw = finite_spd_px_mask & (speeds_px_s <= eff_freeze_px_s)
+        valid_spd_mask = finite_spd_px_mask
+
+    freeze_bouts = _extract_contiguous_bouts(
+        frames,
+        speeds_px_s,
+        is_freezing_raw,
+        instance=inst_name,
+        bout_type="freezing",
+        fps=eff_fps,
+        min_frames=min_freeze_frames,
+        max_gap_frames=2,
+        prefer_min_for_anchor=True,
+    )
+    freeze_frame_set: set[int] = set()
+    for fb in freeze_bouts:
+        freeze_frame_set.update(range(fb.start_frame, fb.end_frame + 1))
+    freeze_mask = (
+        np.isin(frames, list(freeze_frame_set))
+        if freeze_frame_set
+        else np.zeros(n_obs, dtype=bool)
+    )
+    if frame_ts is not None and n_obs >= 2:
+        t_obs = frame_ts.time_for_frames(frames, fallback_fps=eff_fps)
+        dur_s = max(float(t_obs[-1] - t_obs[0]) + (1.0 / eff_fps), 1.0 / eff_fps)
+        step_dt = np.empty(n_obs, dtype=np.float64)
+        step_dt[0] = 1.0 / eff_fps
+        step_dt[1:] = np.maximum(np.diff(t_obs), 1.0 / eff_fps)
+        freeze_s = min(dur_s, float(np.sum(step_dt[freeze_mask])))
+    else:
+        dur_s = float(n_obs) / eff_fps
+        freeze_s = min(dur_s, float(np.sum(freeze_mask)) / eff_fps)
+
+    eval_mask = valid_spd_mask | freeze_mask
+    n_eval = int(np.sum(eval_mask))
+
+    if speeds_cm_s is not None and resting_cm_s is not None and high_cm_s is not None:
+        high_mask = (
+            eval_mask
+            & (~freeze_mask)
+            & valid_spd_mask
+            & (speeds_cm_s >= high_cm_s)
+            & (speeds_cm_s > resting_cm_s)
+        )
+        rest_mask = (
+            eval_mask & (~freeze_mask) & valid_spd_mask & (speeds_cm_s <= resting_cm_s)
+        )
+    else:
+        high_mask = (
+            eval_mask
+            & (~freeze_mask)
+            & valid_spd_mask
+            & (speeds_px_s >= high_thresh)
+            & (speeds_px_s > resting_px_s)
+        )
+        rest_mask = (
+            eval_mask & (~freeze_mask) & valid_spd_mask & (speeds_px_s <= resting_px_s)
+        )
+
+    high_bouts = _extract_contiguous_bouts(
+        frames,
+        speeds_px_s,
+        high_mask,
+        instance=inst_name,
+        bout_type="high_activity",
+        fps=eff_fps,
+        min_frames=max(1, int(round(0.2 * eff_fps))),
+        max_gap_frames=2,
+    )
+
+    mod_mask = eval_mask & (~freeze_mask) & (~rest_mask) & (~high_mask)
+
+    if n_eval > 0:
+        denom_eval = float(n_eval)
+        freeze_pct = float(np.sum(freeze_mask)) * 100.0 / denom_eval
+        rest_pct = float(np.sum(rest_mask)) * 100.0 / denom_eval
+        mod_pct = float(np.sum(mod_mask)) * 100.0 / denom_eval
+        high_pct = float(np.sum(high_mask)) * 100.0 / denom_eval
+    else:
+        freeze_pct = 0.0
+        rest_pct = 100.0 if n_obs > 0 else 0.0
+        mod_pct = 0.0
+        high_pct = 0.0
+
+    med_area_px = float(np.median(areas)) if n_obs > 0 else 0.0
+    med_area_cm2: Optional[float] = (
+        float(np.median(plan_cal.transform_areas(xs, ys, areas)))
+        if (plan_cal is not None and n_obs > 0)
+        else (0.0 if plan_cal is not None else None)
+    )
+    mean_spd_px = float(np.mean(finite_spd_px)) if len(finite_spd_px) > 0 else 0.0
+    med_spd_px = float(np.median(finite_spd_px)) if len(finite_spd_px) > 0 else 0.0
+    max_spd_px = float(np.max(finite_spd_px)) if len(finite_spd_px) > 0 else 0.0
+    mean_spd_cm: Optional[float] = (
+        float(np.mean(finite_spd_cm))
+        if (finite_spd_cm is not None and len(finite_spd_cm) > 0)
+        else (0.0 if speeds_cm_s is not None else None)
+    )
+    max_spd_cm: Optional[float] = (
+        float(np.max(finite_spd_cm))
+        if (finite_spd_cm is not None and len(finite_spd_cm) > 0)
+        else (0.0 if speeds_cm_s is not None else None)
+    )
+    finite_accels = accels_px_s2[np.isfinite(accels_px_s2)]
+    finite_ang_vel = ang_vel_deg_s[np.isfinite(ang_vel_deg_s)]
+
+    row = InstanceKinematicsRow(
+        instance=inst_name,
+        observed_frames=n_obs,
+        duration_s=dur_s,
+        coverage_ratio=min(1.0, float(n_obs) / float(total_span)),
+        total_distance_px=tot_dist_px,
+        total_distance_cm=tot_dist_cm,
+        net_displacement_px=net_disp_px,
+        net_displacement_cm=net_disp_cm,
+        straightness_index=straightness,
+        tortuosity=tortuosity,
+        mean_speed_px_s=mean_spd_px,
+        median_speed_px_s=med_spd_px,
+        p95_speed_px_s=p95_spd,
+        max_speed_px_s=max_spd_px,
+        mean_speed_cm_s=mean_spd_cm,
+        max_speed_cm_s=max_spd_cm,
+        mean_accel_px_s2=(
+            float(np.mean(finite_accels)) if len(finite_accels) > 0 else 0.0
+        ),
+        max_accel_px_s2=(
+            float(np.max(finite_accels)) if len(finite_accels) > 0 else 0.0
+        ),
+        mean_angular_velocity_deg_s=(
+            float(np.mean(finite_ang_vel)) if len(finite_ang_vel) > 0 else 0.0
+        ),
+        median_area_px=med_area_px,
+        median_area_cm2=med_area_cm2,
+        freezing_seconds=freeze_s,
+        freezing_percent=freeze_pct,
+        freezing_bout_count=len(freeze_bouts),
+        resting_percent=rest_pct,
+        moderate_activity_percent=mod_pct,
+        high_activity_percent=high_pct,
+    )
+
+    # Downsample trajectory points to at most 1500 points per animal for lightweight SVG/plots
+    stride = max(1, n_obs // 1500)
+    trajectory = [
+        (
+            int(frames[idx]),
+            float(xs[idx]),
+            float(ys[idx]),
+            float(speeds_px_s[idx]) if np.isfinite(speeds_px_s[idx]) else 0.0,
+        )
+        for idx in range(0, n_obs, stride)
+    ]
+    speed_series = pd.Series(
+        speeds_cm_s if speeds_cm_s is not None else speeds_px_s,
+        index=frames,
+        dtype=np.float64,
+    ).dropna()
+    return row, [*freeze_bouts, *high_bouts], trajectory, speed_series
+
+
+def _analyze_pairwise_kinematics(
+    obs_df: pd.DataFrame,
+    speed_series_by_inst: Mapping[str, pd.Series],
+    *,
+    eff_fps: float,
+    plan_cal: Optional[PlanarCalibration],
+    close_contact_distance_px: float,
+) -> Tuple[List[PairwiseKinematicsRow], List[KinematicsBout]]:
+    """Compute inter-animal distance, close-contact bouts, and speed correlation."""
+    pairwise_rows: List[PairwiseKinematicsRow] = []
+    contact_bouts_all: List[KinematicsBout] = []
+    by_inst_df = {
+        str(name): g[["frame", "x", "y"]].reset_index(drop=True)
+        for name, g in obs_df.groupby("instance", sort=True)
+    }
+    inst_names = sorted(by_inst_df.keys())
+    contact_px = max(0.0, float(close_contact_distance_px))
+
+    for inst_a, inst_b in combinations(inst_names, 2):
+        merged = pd.merge(
+            by_inst_df[inst_a],
+            by_inst_df[inst_b],
+            on="frame",
+            suffixes=("_a", "_b"),
+        )
+        if merged.empty:
+            continue
+        p_frames = merged["frame"].to_numpy(dtype=np.int64)
+        xa = merged["x_a"].to_numpy(dtype=np.float64)
+        ya = merged["y_a"].to_numpy(dtype=np.float64)
+        xb = merged["x_b"].to_numpy(dtype=np.float64)
+        yb = merged["y_b"].to_numpy(dtype=np.float64)
+        dists = np.hypot(xb - xa, yb - ya)
+        if plan_cal is not None:
+            world_xa, world_ya = plan_cal.project_points(xa, ya)
+            world_xb, world_yb = plan_cal.project_points(xb, yb)
+            dists_cm_arr = np.hypot(world_xb - world_xa, world_yb - world_ya)
+            contact_cm = contact_px / plan_cal.px_per_cm_nominal
+            close_mask = dists_cm_arr <= contact_cm
+            min_d_cm: Optional[float] = float(np.min(dists_cm_arr))
+            mean_d_cm: Optional[float] = float(np.mean(dists_cm_arr))
+        else:
+            close_mask = dists <= contact_px
+            min_d_cm = None
+            mean_d_cm = None
+        contact_bouts = _extract_contiguous_bouts(
+            p_frames,
+            dists,
+            close_mask,
+            instance=inst_a,
+            partner=inst_b,
+            bout_type="close_contact",
+            fps=eff_fps,
+            min_frames=max(1, int(round(0.1 * eff_fps))),
+            max_gap_frames=2,
+            prefer_min_for_anchor=True,
+        )
+        contact_bouts_all.extend(contact_bouts)
+        close_frames = int(np.sum(close_mask))
+
+        vel_corr: Optional[float] = None
+        sa = speed_series_by_inst.get(inst_a)
+        sb = speed_series_by_inst.get(inst_b)
+        if sa is not None and sb is not None:
+            aligned_a, aligned_b = sa.align(sb, join="inner")
+            if len(aligned_a) >= 3:
+                va = aligned_a.to_numpy(dtype=np.float64)
+                vb = aligned_b.to_numpy(dtype=np.float64)
+                if np.std(va) > 1e-9 and np.std(vb) > 1e-9:
+                    c_val = float(np.corrcoef(va, vb)[0, 1])
+                    if math.isfinite(c_val):
+                        vel_corr = c_val
+
+        min_d = float(np.min(dists))
+        mean_d = float(np.mean(dists))
+        med_d = float(np.median(dists))
+        pairwise_rows.append(
+            PairwiseKinematicsRow(
+                instance_a=inst_a,
+                instance_b=inst_b,
+                shared_frames=len(p_frames),
+                min_distance_px=min_d,
+                mean_distance_px=mean_d,
+                median_distance_px=med_d,
+                min_distance_cm=min_d_cm,
+                mean_distance_cm=mean_d_cm,
+                close_contact_frames=close_frames,
+                close_contact_seconds=float(close_frames) / eff_fps,
+                close_contact_bouts=len(contact_bouts),
+                velocity_correlation=vel_corr,
+                close_contact_percent=(
+                    100.0 * float(close_frames) / float(len(p_frames))
+                    if len(p_frames) > 0
+                    else 0.0
+                ),
+            )
+        )
+    return pairwise_rows, contact_bouts_all
+
+
 def analyze_kinematics(
     source_path: Path | str,
     *,
@@ -734,30 +1184,13 @@ def analyze_kinematics(
     observed_span = max(1, frame_max - frame_min + 1)
     total_span = max(observed_span, int(probed_total_frames or 0))
 
-    # Default freezing threshold: 1.0 cm/s when calibrated, else 15.0 px/s
-    if plan_cal is not None:
-        eff_freeze_cm_s = (
-            float(freeze_speed_threshold)
-            if (
-                freeze_speed_threshold is not None
-                and float(freeze_speed_threshold) >= 0
-            )
-            else 1.0
+    eff_freeze_cm_s, eff_freeze_px_s, resting_px_s, min_freeze_frames = (
+        _resolve_kinematics_thresholds(
+            plan_cal,
+            freeze_speed_threshold=freeze_speed_threshold,
+            min_freeze_duration_s=min_freeze_duration_s,
+            eff_fps=eff_fps,
         )
-        eff_freeze_px_s = eff_freeze_cm_s * plan_cal.px_per_cm_nominal
-    else:
-        eff_freeze_cm_s = None
-        eff_freeze_px_s = (
-            float(freeze_speed_threshold)
-            if (
-                freeze_speed_threshold is not None
-                and float(freeze_speed_threshold) >= 0
-            )
-            else 15.0
-        )
-    resting_px_s = eff_freeze_px_s * 2.0
-    min_freeze_frames = max(
-        1, int(round(max(0.0, float(min_freeze_duration_s)) * eff_fps))
     )
 
     instance_rows: List[InstanceKinematicsRow] = []
@@ -766,407 +1199,33 @@ def analyze_kinematics(
     speed_series_by_inst: Dict[str, pd.Series] = {}
 
     for inst_name, grp in obs_df.groupby("instance", sort=True):
-        frames = grp["frame"].to_numpy(dtype=np.int64)
-        xs = grp["x"].to_numpy(dtype=np.float64)
-        ys = grp["y"].to_numpy(dtype=np.float64)
-        areas = grp["area"].to_numpy(dtype=np.float64)
-        n_obs = len(frames)
-
-        # Smooth coordinates slightly on contiguous runs when requested
-        win = int(smooth_window)
-        if win >= 3 and win % 2 == 0:
-            win += 1
-        if win >= 5 and n_obs >= win:
-            xs_eval = _savgol_smooth_contiguous(frames, xs, win, min(2, win - 1))
-            ys_eval = _savgol_smooth_contiguous(frames, ys, win, min(2, win - 1))
-        else:
-            xs_eval = xs
-            ys_eval = ys
-
-        speeds_px_s = np.full(n_obs, np.nan, dtype=np.float64)
-        accels_px_s2 = np.full(n_obs, np.nan, dtype=np.float64)
-        ang_vel_deg_s = np.full(n_obs, np.nan, dtype=np.float64)
-        step_dists_px = np.zeros(n_obs, dtype=np.float64)
-
-        speeds_cm_s: Optional[np.ndarray] = None
-        step_dists_cm: Optional[np.ndarray] = None
-        world_x_raw: Optional[np.ndarray] = None
-        world_y_raw: Optional[np.ndarray] = None
-        if plan_cal is not None:
-            world_x_raw, world_y_raw = plan_cal.project_points(xs, ys)
-            world_x_eval, world_y_eval = plan_cal.project_points(xs_eval, ys_eval)
-            speeds_cm_s = np.full(n_obs, np.nan, dtype=np.float64)
-            step_dists_cm = np.zeros(n_obs, dtype=np.float64)
-        else:
-            world_x_eval = None
-            world_y_eval = None
-
-        if n_obs >= 2:
-            df_steps = np.diff(frames).astype(np.float64)
-            if frame_ts is not None:
-                dt = frame_ts.dt_for_frames(frames, fallback_fps=eff_fps)
-            else:
-                dt = np.maximum(df_steps / eff_fps, 1.0 / eff_fps)
-            dx = np.diff(xs_eval)
-            dy = np.diff(ys_eval)
-            dists = np.hypot(dx, dy)
-            # Only accumulate path distance & speed across reasonable frame gaps
-            valid_step = df_steps <= max(5.0, eff_fps)
-            step_dists_px[1:] = np.where(valid_step, dists, 0.0)
-            step_speeds = np.where(valid_step, dists / dt, np.nan)
-            speeds_px_s[1:] = step_speeds
-            speeds_px_s[0] = step_speeds[0]
-
-            if (
-                plan_cal is not None
-                and world_x_eval is not None
-                and world_y_eval is not None
-                and speeds_cm_s is not None
-                and step_dists_cm is not None
-            ):
-                dists_w = np.hypot(np.diff(world_x_eval), np.diff(world_y_eval))
-                step_dists_cm[1:] = np.where(valid_step, dists_w, 0.0)
-                step_speeds_w = np.where(valid_step, dists_w / dt, np.nan)
-                speeds_cm_s[1:] = step_speeds_w
-                speeds_cm_s[0] = step_speeds_w[0]
-
-            if n_obs >= 3:
-                both_valid = valid_step[:-1] & valid_step[1:]
-                accels_px_s2[2:] = np.where(
-                    both_valid, np.abs(np.diff(step_speeds)) / dt[1:], np.nan
-                )
-                headings_dx = (
-                    np.diff(world_x_eval)
-                    if (plan_cal is not None and world_x_eval is not None)
-                    else dx
-                )
-                headings_dy = (
-                    np.diff(world_y_eval)
-                    if (plan_cal is not None and world_y_eval is not None)
-                    else dy
-                )
-                headings = np.degrees(np.arctan2(headings_dy, headings_dx))
-                d_head = (np.diff(headings) + 180.0) % 360.0 - 180.0
-                ang_vel_deg_s[2:] = np.where(
-                    both_valid, np.abs(d_head) / dt[1:], np.nan
-                )
-
-        tot_dist_px = float(np.sum(step_dists_px))
-        net_disp_px = (
-            float(math.hypot(xs[-1] - xs[0], ys[-1] - ys[0])) if n_obs >= 2 else 0.0
+        inst_key = str(inst_name)
+        row, inst_bouts, trajectory, speed_series = _analyze_single_instance_kinematics(
+            inst_key,
+            grp,
+            eff_fps=eff_fps,
+            total_span=total_span,
+            smooth_window=smooth_window,
+            plan_cal=plan_cal,
+            frame_ts=frame_ts,
+            eff_freeze_cm_s=eff_freeze_cm_s,
+            eff_freeze_px_s=eff_freeze_px_s,
+            resting_px_s=resting_px_s,
+            min_freeze_frames=min_freeze_frames,
         )
-        tot_dist_cm: Optional[float] = (
-            float(np.sum(step_dists_cm)) if step_dists_cm is not None else None
-        )
-        net_disp_cm: Optional[float] = (
-            (
-                float(
-                    math.hypot(
-                        world_x_raw[-1] - world_x_raw[0],
-                        world_y_raw[-1] - world_y_raw[0],
-                    )
-                )
-                if n_obs >= 2
-                else 0.0
-            )
-            if (world_x_raw is not None and world_y_raw is not None)
-            else None
-        )
+        instance_rows.append(row)
+        all_bouts.extend(inst_bouts)
+        trajectories[inst_key] = trajectory
+        speed_series_by_inst[inst_key] = speed_series
 
-        # Use physical arena trajectory when calibrated so perspective tilt never biases straightness
-        ref_tot = tot_dist_cm if tot_dist_cm is not None else tot_dist_px
-        ref_net = net_disp_cm if net_disp_cm is not None else net_disp_px
-        straightness = min(1.0, ref_net / ref_tot) if ref_tot > 1e-6 else 0.0
-        tortuosity = (
-            ref_tot / max(ref_net, 1e-6 if tot_dist_cm is not None else 1.0)
-            if ref_tot > 1e-6
-            else 1.0
-        )
-
-        finite_spd_px_mask = np.isfinite(speeds_px_s)
-        finite_spd_px = speeds_px_s[finite_spd_px_mask]
-        p95_spd = (
-            float(np.percentile(finite_spd_px, 95)) if len(finite_spd_px) > 0 else 0.0
-        )
-        if speeds_cm_s is not None and eff_freeze_cm_s is not None:
-            finite_spd_cm_mask = np.isfinite(speeds_cm_s)
-            finite_spd_cm = speeds_cm_s[finite_spd_cm_mask]
-            resting_cm_s = eff_freeze_cm_s * 2.0
-            p95_cm_s = (
-                float(np.percentile(finite_spd_cm, 95))
-                if len(finite_spd_cm) > 0
-                else 0.0
-            )
-            high_cm_s = max(resting_cm_s * 2.0, p95_cm_s)
-            is_freezing_raw = finite_spd_cm_mask & (speeds_cm_s <= eff_freeze_cm_s)
-            valid_spd_mask = finite_spd_cm_mask
-        else:
-            finite_spd_cm = None
-            resting_cm_s = None
-            high_cm_s = None
-            high_thresh = max(resting_px_s * 2.0, p95_spd)
-            is_freezing_raw = finite_spd_px_mask & (speeds_px_s <= eff_freeze_px_s)
-            valid_spd_mask = finite_spd_px_mask
-
-        freeze_bouts = _extract_contiguous_bouts(
-            frames,
-            speeds_px_s,
-            is_freezing_raw,
-            instance=str(inst_name),
-            bout_type="freezing",
-            fps=eff_fps,
-            min_frames=min_freeze_frames,
-            max_gap_frames=2,
-            prefer_min_for_anchor=True,
-        )
-        freeze_frame_set: set[int] = set()
-        for fb in freeze_bouts:
-            freeze_frame_set.update(range(fb.start_frame, fb.end_frame + 1))
-        freeze_mask = (
-            np.isin(frames, list(freeze_frame_set))
-            if freeze_frame_set
-            else np.zeros(n_obs, dtype=bool)
-        )
-        if frame_ts is not None and n_obs >= 2:
-            t_obs = frame_ts.time_for_frames(frames, fallback_fps=eff_fps)
-            dur_s = max(float(t_obs[-1] - t_obs[0]) + (1.0 / eff_fps), 1.0 / eff_fps)
-            step_dt = np.empty(n_obs, dtype=np.float64)
-            step_dt[0] = 1.0 / eff_fps
-            step_dt[1:] = np.maximum(np.diff(t_obs), 1.0 / eff_fps)
-            freeze_s = min(dur_s, float(np.sum(step_dt[freeze_mask])))
-        else:
-            dur_s = float(n_obs) / eff_fps
-            freeze_s = min(dur_s, float(np.sum(freeze_mask)) / eff_fps)
-
-        eval_mask = valid_spd_mask | freeze_mask
-        n_eval = int(np.sum(eval_mask))
-
-        if (
-            speeds_cm_s is not None
-            and resting_cm_s is not None
-            and high_cm_s is not None
-        ):
-            high_mask = (
-                eval_mask
-                & (~freeze_mask)
-                & valid_spd_mask
-                & (speeds_cm_s >= high_cm_s)
-                & (speeds_cm_s > resting_cm_s)
-            )
-            rest_mask = (
-                eval_mask
-                & (~freeze_mask)
-                & valid_spd_mask
-                & (speeds_cm_s <= resting_cm_s)
-            )
-        else:
-            high_mask = (
-                eval_mask
-                & (~freeze_mask)
-                & valid_spd_mask
-                & (speeds_px_s >= high_thresh)
-                & (speeds_px_s > resting_px_s)
-            )
-            rest_mask = (
-                eval_mask
-                & (~freeze_mask)
-                & valid_spd_mask
-                & (speeds_px_s <= resting_px_s)
-            )
-
-        high_bouts = _extract_contiguous_bouts(
-            frames,
-            speeds_px_s,
-            high_mask,
-            instance=str(inst_name),
-            bout_type="high_activity",
-            fps=eff_fps,
-            min_frames=max(1, int(round(0.2 * eff_fps))),
-            max_gap_frames=2,
-        )
-
-        mod_mask = eval_mask & (~freeze_mask) & (~rest_mask) & (~high_mask)
-
-        if n_eval > 0:
-            denom_eval = float(n_eval)
-            freeze_pct = float(np.sum(freeze_mask)) * 100.0 / denom_eval
-            rest_pct = float(np.sum(rest_mask)) * 100.0 / denom_eval
-            mod_pct = float(np.sum(mod_mask)) * 100.0 / denom_eval
-            high_pct = float(np.sum(high_mask)) * 100.0 / denom_eval
-        else:
-            freeze_pct = 0.0
-            rest_pct = 100.0 if n_obs > 0 else 0.0
-            mod_pct = 0.0
-            high_pct = 0.0
-
-        med_area_px = float(np.median(areas)) if n_obs > 0 else 0.0
-        med_area_cm2: Optional[float] = (
-            float(np.median(plan_cal.transform_areas(xs, ys, areas)))
-            if (plan_cal is not None and n_obs > 0)
-            else (0.0 if plan_cal is not None else None)
-        )
-        mean_spd_px = float(np.mean(finite_spd_px)) if len(finite_spd_px) > 0 else 0.0
-        med_spd_px = float(np.median(finite_spd_px)) if len(finite_spd_px) > 0 else 0.0
-        max_spd_px = float(np.max(finite_spd_px)) if len(finite_spd_px) > 0 else 0.0
-        mean_spd_cm: Optional[float] = (
-            float(np.mean(finite_spd_cm))
-            if (finite_spd_cm is not None and len(finite_spd_cm) > 0)
-            else (0.0 if speeds_cm_s is not None else None)
-        )
-        max_spd_cm: Optional[float] = (
-            float(np.max(finite_spd_cm))
-            if (finite_spd_cm is not None and len(finite_spd_cm) > 0)
-            else (0.0 if speeds_cm_s is not None else None)
-        )
-        finite_accels = accels_px_s2[np.isfinite(accels_px_s2)]
-        finite_ang_vel = ang_vel_deg_s[np.isfinite(ang_vel_deg_s)]
-
-        instance_rows.append(
-            InstanceKinematicsRow(
-                instance=str(inst_name),
-                observed_frames=n_obs,
-                duration_s=dur_s,
-                coverage_ratio=min(1.0, float(n_obs) / float(total_span)),
-                total_distance_px=tot_dist_px,
-                total_distance_cm=tot_dist_cm,
-                net_displacement_px=net_disp_px,
-                net_displacement_cm=net_disp_cm,
-                straightness_index=straightness,
-                tortuosity=tortuosity,
-                mean_speed_px_s=mean_spd_px,
-                median_speed_px_s=med_spd_px,
-                p95_speed_px_s=p95_spd,
-                max_speed_px_s=max_spd_px,
-                mean_speed_cm_s=mean_spd_cm,
-                max_speed_cm_s=max_spd_cm,
-                mean_accel_px_s2=(
-                    float(np.mean(finite_accels)) if len(finite_accels) > 0 else 0.0
-                ),
-                max_accel_px_s2=(
-                    float(np.max(finite_accels)) if len(finite_accels) > 0 else 0.0
-                ),
-                mean_angular_velocity_deg_s=(
-                    float(np.mean(finite_ang_vel)) if len(finite_ang_vel) > 0 else 0.0
-                ),
-                median_area_px=med_area_px,
-                median_area_cm2=med_area_cm2,
-                freezing_seconds=freeze_s,
-                freezing_percent=freeze_pct,
-                freezing_bout_count=len(freeze_bouts),
-                resting_percent=rest_pct,
-                moderate_activity_percent=mod_pct,
-                high_activity_percent=high_pct,
-            )
-        )
-        all_bouts.extend(freeze_bouts)
-        all_bouts.extend(high_bouts)
-
-        # Downsample trajectory points to at most 1500 points per animal for lightweight SVG/plots
-        stride = max(1, n_obs // 1500)
-        trajectories[str(inst_name)] = [
-            (
-                int(frames[idx]),
-                float(xs[idx]),
-                float(ys[idx]),
-                float(speeds_px_s[idx]) if np.isfinite(speeds_px_s[idx]) else 0.0,
-            )
-            for idx in range(0, n_obs, stride)
-        ]
-        speed_series_by_inst[str(inst_name)] = pd.Series(
-            speeds_cm_s if speeds_cm_s is not None else speeds_px_s,
-            index=frames,
-            dtype=np.float64,
-        ).dropna()
-
-    # Pairwise inter-animal kinematics
-    pairwise_rows: List[PairwiseKinematicsRow] = []
-    by_inst_df = {
-        str(name): g[["frame", "x", "y"]].reset_index(drop=True)
-        for name, g in obs_df.groupby("instance", sort=True)
-    }
-    inst_names = sorted(by_inst_df.keys())
-    contact_px = max(0.0, float(close_contact_distance_px))
-
-    for inst_a, inst_b in combinations(inst_names, 2):
-        merged = pd.merge(
-            by_inst_df[inst_a],
-            by_inst_df[inst_b],
-            on="frame",
-            suffixes=("_a", "_b"),
-        )
-        if merged.empty:
-            continue
-        p_frames = merged["frame"].to_numpy(dtype=np.int64)
-        xa = merged["x_a"].to_numpy(dtype=np.float64)
-        ya = merged["y_a"].to_numpy(dtype=np.float64)
-        xb = merged["x_b"].to_numpy(dtype=np.float64)
-        yb = merged["y_b"].to_numpy(dtype=np.float64)
-        dists = np.hypot(xb - xa, yb - ya)
-        if plan_cal is not None:
-            world_xa, world_ya = plan_cal.project_points(xa, ya)
-            world_xb, world_yb = plan_cal.project_points(xb, yb)
-            dists_cm_arr = np.hypot(world_xb - world_xa, world_yb - world_ya)
-            contact_cm = contact_px / plan_cal.px_per_cm_nominal
-            close_mask = dists_cm_arr <= contact_cm
-            min_d_cm: Optional[float] = float(np.min(dists_cm_arr))
-            mean_d_cm: Optional[float] = float(np.mean(dists_cm_arr))
-        else:
-            close_mask = dists <= contact_px
-            min_d_cm = None
-            mean_d_cm = None
-        contact_bouts = _extract_contiguous_bouts(
-            p_frames,
-            dists,
-            close_mask,
-            instance=inst_a,
-            partner=inst_b,
-            bout_type="close_contact",
-            fps=eff_fps,
-            min_frames=max(1, int(round(0.1 * eff_fps))),
-            max_gap_frames=2,
-            prefer_min_for_anchor=True,
-        )
-        all_bouts.extend(contact_bouts)
-        close_frames = int(np.sum(close_mask))
-
-        vel_corr: Optional[float] = None
-        sa = speed_series_by_inst.get(inst_a)
-        sb = speed_series_by_inst.get(inst_b)
-        if sa is not None and sb is not None:
-            aligned_a, aligned_b = sa.align(sb, join="inner")
-            if len(aligned_a) >= 3:
-                va = aligned_a.to_numpy(dtype=np.float64)
-                vb = aligned_b.to_numpy(dtype=np.float64)
-                if np.std(va) > 1e-9 and np.std(vb) > 1e-9:
-                    c_val = float(np.corrcoef(va, vb)[0, 1])
-                    if math.isfinite(c_val):
-                        vel_corr = c_val
-
-        min_d = float(np.min(dists))
-        mean_d = float(np.mean(dists))
-        med_d = float(np.median(dists))
-        pairwise_rows.append(
-            PairwiseKinematicsRow(
-                instance_a=inst_a,
-                instance_b=inst_b,
-                shared_frames=len(p_frames),
-                min_distance_px=min_d,
-                mean_distance_px=mean_d,
-                median_distance_px=med_d,
-                min_distance_cm=min_d_cm,
-                mean_distance_cm=mean_d_cm,
-                close_contact_frames=close_frames,
-                close_contact_seconds=float(close_frames) / eff_fps,
-                close_contact_bouts=len(contact_bouts),
-                velocity_correlation=vel_corr,
-                close_contact_percent=(
-                    100.0 * float(close_frames) / float(len(p_frames))
-                    if len(p_frames) > 0
-                    else 0.0
-                ),
-            )
-        )
-
+    pairwise_rows, contact_bouts = _analyze_pairwise_kinematics(
+        obs_df,
+        speed_series_by_inst,
+        eff_fps=eff_fps,
+        plan_cal=plan_cal,
+        close_contact_distance_px=close_contact_distance_px,
+    )
+    all_bouts.extend(contact_bouts)
     all_bouts.sort(key=lambda b: (b.start_frame, b.end_frame, b.instance, b.bout_type))
 
     return KinematicsReport(

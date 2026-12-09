@@ -287,14 +287,21 @@ def test_e2e_closed_loop_decision_to_action_over_zmq_inproc() -> None:
         context=sync_ctx,
     )
     action_ready = threading.Event()
+    command_executed = threading.Event()
     orig_setup = action_proc._setup
+    orig_record = action_proc._record_executed_command
 
     def _wrapped_setup() -> bool:
         ok = orig_setup()
         action_ready.set()
         return ok
 
+    def _wrapped_record(command_msg: dict[str, object]) -> None:
+        orig_record(command_msg)
+        command_executed.set()
+
     action_proc._setup = _wrapped_setup  # type: ignore[method-assign]
+    action_proc._record_executed_command = _wrapped_record  # type: ignore[method-assign]
     action_thread = threading.Thread(target=action_proc.run, daemon=True)
     action_thread.start()
     assert action_ready.wait(timeout=2.0) is True
@@ -324,9 +331,7 @@ def test_e2e_closed_loop_decision_to_action_over_zmq_inproc() -> None:
         ).encode("utf-8")
         pub_sock.send_multipart([b"detections", payload])
 
-        deadline = time.monotonic() + 2.0
-        while not action_proc.executed_commands and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
+        assert await asyncio.to_thread(command_executed.wait, 2.0) is True
 
         decision.request_stop()
         await asyncio.wait_for(task, timeout=2.0)

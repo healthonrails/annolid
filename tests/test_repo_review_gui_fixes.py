@@ -1291,10 +1291,12 @@ def test_prediction_adapters_dirty_on_removed_shapes_and_negative_last_sampled(
     src = inspect.getsource(OcriaPredictionAdapter.build_video_plan)
     assert "int(last_sampled) if last_sampled >= 0 else None" in src
 
-    # Verify PredictionExecutionMixin includes AnnotationStore when persist_json=False.
-    from annolid.gui.mixins.prediction_execution_mixin import PredictionExecutionMixin
+    # Verify PredictionRunController (delegated by PredictionExecutionMixin) includes AnnotationStore when persist_json=False.
+    from annolid.gui.controllers.prediction_run_controller import (
+        PredictionRunController,
+    )
 
-    pred_src = inspect.getsource(PredictionExecutionMixin)
+    pred_src = inspect.getsource(PredictionRunController)
     assert "include_store=not persist_json" in pred_src
 
 

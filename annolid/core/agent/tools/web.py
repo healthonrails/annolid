@@ -464,7 +464,7 @@ class WebSearchTool(FunctionTool):
                 raw_url = f"https:{raw_url}"
             parsed = urllib.parse.urlparse(raw_url)
             q = urllib.parse.parse_qs(parsed.query)
-            if "uddg" in q and q["uddg"]:
+            if q.get("uddg"):
                 url = html.unescape(q["uddg"][0]).strip()
             else:
                 url = raw_url

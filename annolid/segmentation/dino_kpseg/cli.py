@@ -32,11 +32,7 @@ __all__ = [
 ]
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
-    """Build the full CLI ArgumentParser for DinoKPSEG training."""
-    p = argparse.ArgumentParser(
-        description="Train a DINOv3 keypoint mask segmentation head."
-    )
+def _add_dataset_and_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--config",
         default=None,
@@ -123,6 +119,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0,
         help="Overfit mode: train/val on N images (0=off).",
     )
+
+
+def _add_optimization_and_schedule_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--batch",
         "--batch-size",
@@ -281,6 +280,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--device", default=None)
     p.add_argument("--no-cache", action="store_true", help="Disable feature caching")
+
+
+def _add_head_and_loss_args(p: argparse.ArgumentParser) -> None:
     ema_group = p.add_mutually_exclusive_group()
     ema_group.add_argument(
         "--ema",
@@ -411,6 +413,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=dino_defaults.INST_LOSS_WEIGHT,
         help="Auxiliary instance-mask loss weight (multitask head).",
     )
+
+
+def _add_early_stop_and_tensorboard_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--early-stop-patience",
         type=int,
@@ -507,6 +512,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.set_defaults(
         tb_projector_add_negatives=bool(dino_defaults.TB_PROJECTOR_ADD_NEGATIVES)
     )
+
+
+def _add_augmentation_and_compat_args(p: argparse.ArgumentParser) -> None:
     aug_group = p.add_mutually_exclusive_group()
     aug_group.add_argument(
         "--augment", dest="augment", action="store_true", help="Enable augmentations"
@@ -605,6 +613,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional RNG seed (also used for augmentations)",
     )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build the full CLI ArgumentParser for DinoKPSEG training."""
+    p = argparse.ArgumentParser(
+        description="Train a DINOv3 keypoint mask segmentation head."
+    )
+    _add_dataset_and_model_args(p)
+    _add_optimization_and_schedule_args(p)
+    _add_head_and_loss_args(p)
+    _add_early_stop_and_tensorboard_args(p)
+    _add_augmentation_and_compat_args(p)
     return p
 
 

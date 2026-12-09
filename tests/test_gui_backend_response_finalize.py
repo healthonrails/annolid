@@ -89,27 +89,26 @@ def test_apply_web_response_fallbacks_uses_stage_order() -> None:
         ),
     ]
 
+    async def _run(prompt: str, calls: list[str]) -> str:
+        return await apply_web_response_fallbacks(
+            text="I don't have web browsing capabilities.",
+            prompt=prompt,
+            tools=None,
+            tool_run_count=0,
+            enable_web_tools=True,
+            looks_like_open_url_suggestion=lambda _text: False,
+            should_apply_web_refusal_fallback_cb=lambda _text: True,
+            should_force_web_fallback_cb=lambda _prompt, _text: True,
+            try_open_page_content_fallback=lambda: "",
+            try_browser_search_fallback=_browser_fallback(calls),
+            try_web_search_fallback=_web_search_fallback(calls, ""),
+            try_web_fetch_fallback=_web_fetch_fallback(calls, ""),
+            log_web_fallback_event=None,
+        )
+
     for prompt, expected_order in scenarios:
         calls: list[str] = []
-
-        async def _run() -> str:
-            return await apply_web_response_fallbacks(
-                text="I don't have web browsing capabilities.",
-                prompt=prompt,
-                tools=None,
-                tool_run_count=0,
-                enable_web_tools=True,
-                looks_like_open_url_suggestion=lambda _text: False,
-                should_apply_web_refusal_fallback_cb=lambda _text: True,
-                should_force_web_fallback_cb=lambda _prompt, _text: True,
-                try_open_page_content_fallback=lambda: "",
-                try_browser_search_fallback=_browser_fallback(calls),
-                try_web_search_fallback=_web_search_fallback(calls, ""),
-                try_web_fetch_fallback=_web_fetch_fallback(calls, ""),
-                log_web_fallback_event=None,
-            )
-
-        result = asyncio.run(_run())
+        result = asyncio.run(_run(prompt, calls))
         assert result == "I don't have web browsing capabilities."
         assert calls == expected_order
 

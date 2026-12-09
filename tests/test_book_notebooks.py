@@ -130,6 +130,7 @@ def test_book_notebook_executes_cleanly_in_isolated_subprocess(
         capture_output=True,
         text=True,
         timeout=90,
+        check=False,
     )
     assert proc.returncode == 0, (
         f"Notebook {notebook_path.name} failed (exit {proc.returncode}):\n"
@@ -185,6 +186,7 @@ def test_mask_and_digging_notebooks_run_without_pycocotools(
         capture_output=True,
         text=True,
         timeout=90,
+        check=False,
     )
     assert proc.returncode == 0, (
         f"Fallback run for {notebook_name} failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

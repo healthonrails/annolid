@@ -583,7 +583,7 @@ def run_study_batch(
             row.last_error = ""
             if "tracked" in res:
                 row.tracked = bool(res["tracked"])
-            if "report_path" in res and res["report_path"]:
+            if res.get("report_path"):
                 row.report_path = str(res["report_path"])
             if "qc_warnings" in res:
                 row.qc_warnings = int(res["qc_warnings"] or 0)

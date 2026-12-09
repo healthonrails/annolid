@@ -226,6 +226,7 @@ def test_shape_and_keypoints_work_headlessly_when_qtpy_has_no_bindings():
         capture_output=True,
         text=True,
         timeout=30,
+        check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
 

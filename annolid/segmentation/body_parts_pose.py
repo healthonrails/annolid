@@ -312,44 +312,23 @@ def trace_medial_bone_on_canvas(
         cv2.line(canvas, (x0_i, y0_i), (x1_i, y1_i), 1, thickness=max(1, radius))
 
 
-def estimate_body_frame_pose(
-    work_mask: np.ndarray,
+def _compute_mask_pca_frame(
+    xs_f: np.ndarray,
+    ys_f: np.ndarray,
     *,
-    keypoints_work: Optional[Mapping[str, Tuple[float, float]]] = None,
-    keypoint_part_map: Optional[Mapping[str, str]] = None,
-    prev_pose: Optional[BodyFramePose] = None,
-    features: Optional[np.ndarray] = None,
-    prototypes: Optional[Sequence[BodyPartPrototype]] = None,
-    work_l_mean: Optional[float] = None,
-) -> BodyFramePose:
-    """Compute an oriented, polarity-disambiguated canonical 2D pose for ``work_mask``.
-
-    Handles elongated, circular (``aspect_ratio < 1.15``), and curved/coiled
-    (C-shape, U-shape) postures deterministically via continuous 2D directional
-    cue blending and intrinsic masked geodesic spine coordinates.
-    """
-    mask_bool = np.asarray(work_mask, dtype=bool)
-    wh, ww = mask_bool.shape
-    ys, xs = np.nonzero(mask_bool)
-    if xs.size == 0:
-        zeros = np.zeros((wh, ww), dtype=np.float32)
-        return BodyFramePose(
-            centroid_x=0.5 * ww,
-            centroid_y=0.5 * wh,
-            axial_vec=(1.0, 0.0),
-            lateral_vec=(0.0, 1.0),
-            axial_scale=max(4.0, 0.5 * ww),
-            lateral_scale=max(4.0, 0.5 * wh),
-            aspect_ratio=1.0,
-            u_map=zeros,
-            v_map=zeros,
-            thickness_map=zeros,
-            tortuosity=1.0,
-            anterior_xy=(0.5 * ww, 0.5 * wh),
-        )
-
-    xs_f = xs.astype(np.float32)
-    ys_f = ys.astype(np.float32)
+    prev_pose: Optional[BodyFramePose],
+) -> Tuple[
+    float,
+    float,
+    np.ndarray,
+    np.ndarray,
+    float,
+    float,
+    float,
+    float,
+    float,
+]:
+    """Compute centroid, principal axis, aspect ratio, and axial/lateral scales."""
     mx = float(xs_f.mean())
     my = float(ys_f.mean())
     dx = xs_f - mx
@@ -379,19 +358,33 @@ def estimate_body_frame_pose(
 
     axial_scale = max(3.0, 2.0 * math.sqrt(lam1))
     lateral_scale = max(3.0, 2.0 * math.sqrt(lam2))
-
-    pose_routing_mask = _bridge_disconnected_mask_islands(mask_bool, max_gap_px=22)
-    edt = cv2.distanceTransform(pose_routing_mask.astype(np.uint8), cv2.DIST_L2, 5)
-    max_edt = float(edt.max())
-    thickness_map = (
-        (edt / max_edt).astype(np.float32)
-        if max_edt > 1e-6
-        else np.zeros((wh, ww), dtype=np.float32)
+    return (
+        mx,
+        my,
+        dx,
+        dy,
+        aspect_ratio,
+        pca_x,
+        pca_y,
+        axial_scale,
+        lateral_scale,
     )
-    thickness_map[~mask_bool] = 0.0
-    fg_t = thickness_map[mask_bool]
 
-    # 1. Continuous 2D directional cues (prevents isotropic PCA angle jitter on circular postures).
+
+def _extract_keypoint_direction(
+    keypoints_work: Optional[Mapping[str, Tuple[float, float]]],
+    keypoint_part_map: Optional[Mapping[str, str]],
+    *,
+    mx: float,
+    my: float,
+) -> Tuple[
+    List[Tuple[float, float, float]],
+    List[Tuple[float, float, float]],
+    float,
+    float,
+    float,
+]:
+    """Extract anterior/posterior keypoint lists and their axial direction vector."""
     ant_pts: List[Tuple[float, float, float]] = []
     post_pts: List[Tuple[float, float, float]] = []
     kp_vx, kp_vy = 0.0, 0.0
@@ -440,9 +433,452 @@ def estimate_body_frame_pose(
             )
             kp_vx, kp_vy = mx - ax_post, my - ay_post
 
-    kp_norm = math.hypot(kp_vx, kp_vy)
+    return ant_pts, post_pts, kp_vx, kp_vy, math.hypot(kp_vx, kp_vy)
 
+
+def _top_advantage_weights(
+    sim_stack: np.ndarray,
+    idx_p: int,
+    sim: np.ndarray,
+    *,
+    n_fg: int,
+    seed_area_ratio: float,
+) -> Tuple[np.ndarray, float]:
+    """Compute squared top-k competitive advantage weights for one prototype."""
+    if sim_stack.shape[0] >= 2:
+        other_max = np.max(np.delete(sim_stack, idx_p, axis=0), axis=0)
+        adv = sim - other_max
+    else:
+        adv = sim
+    k_top = max(
+        4,
+        min(
+            n_fg,
+            int(round(n_fg * float(np.clip(seed_area_ratio * 1.25, 0.02, 0.35)))),
+        ),
+    )
+    thresh = float(np.partition(adv, n_fg - k_top)[n_fg - k_top])
+    weights = np.where(
+        adv >= thresh,
+        (np.maximum(0.0, adv - thresh) + 0.05) ** 2,
+        0.0,
+    )
+    return weights, float(weights.sum())
+
+
+def _compute_prototype_directional_cues(
+    active_protos: Sequence[BodyPartPrototype],
+    fg_feats: Optional[np.ndarray],
+    *,
+    dx: np.ndarray,
+    dy: np.ndarray,
+    fg_sec_t: np.ndarray,
+    work_l_mean: Optional[float],
+) -> Tuple[List[Tuple[BodyPartPrototype, np.ndarray, bool]], float, float]:
+    """Score active prototypes on foreground pixels and accumulate axial direction vector."""
     proto_vx, proto_vy = 0.0, 0.0
+    proto_sims: List[Tuple[BodyPartPrototype, np.ndarray, bool]] = []
+    if fg_feats is None or not active_protos:
+        return proto_sims, proto_vx, proto_vy
+
+    from annolid.segmentation.body_parts_scoring import _prototype_pixel_similarity
+
+    for proto in active_protos:
+        seed_sim, work_sim, is_cross = _prototype_pixel_similarity(
+            proto, fg_feats, work_l_mean=work_l_mean
+        )
+        raw_sim = 0.72 * seed_sim + 0.28 * work_sim
+        # Penalize thin-appendage prototypes (e.g. tail/paws) from matching thick head/trunk rims across strains.
+        if proto.mean_thickness < 0.16 and proto.seed_area_ratio < 0.15:
+            over_t = np.maximum(0.0, fg_sec_t - (proto.mean_thickness + 0.16))
+            t_pen = (0.65 if is_cross else 0.20) * (over_t / 0.20) ** 2
+        else:
+            t_pen = 0.0
+        proto_sims.append((proto, raw_sim - t_pen, is_cross))
+
+    n_fg = int(fg_feats.shape[1])
+    sim_stack = np.stack([item[1] for item in proto_sims], axis=0)
+    for idx_p, (proto, sim, is_cross) in enumerate(proto_sims):
+        if proto.is_unassigned or abs(proto.mean_u) < 0.12:
+            continue
+        weights, w_sum = _top_advantage_weights(
+            sim_stack,
+            idx_p,
+            sim,
+            n_fg=n_fg,
+            seed_area_ratio=proto.seed_area_ratio,
+        )
+        if w_sum <= 1e-8:
+            continue
+        est_dx = float(np.sum(weights * dx) / w_sum)
+        est_dy = float(np.sum(weights * dy) / w_sum)
+        part_w = (
+            float(proto.seed_area_ratio)
+            if is_cross
+            else float(np.clip(proto.seed_area_ratio, 0.08, 0.35))
+        )
+        proto_vx += proto.mean_u * part_w * est_dx
+        proto_vy += proto.mean_u * part_w * est_dy
+
+    return proto_sims, proto_vx, proto_vy
+
+
+def _refine_axial_polarity_sign(
+    *,
+    ax_x: float,
+    ax_y: float,
+    raw_u: np.ndarray,
+    raw_v: np.ndarray,
+    mask_bool: np.ndarray,
+    fg_feats: Optional[np.ndarray],
+    proto_sims: Sequence[Tuple[BodyPartPrototype, np.ndarray, bool]],
+    prev_pose: Optional[BodyFramePose],
+    active_protos: Sequence[BodyPartPrototype],
+    fg_t: np.ndarray,
+    fg_sec_t: np.ndarray,
+    thickness_map: np.ndarray,
+    dir_norm: float,
+    wh: int,
+    ww: int,
+) -> float:
+    """Resolve +/-1 axial sign via temporal continuity, prototypes, and pole taper."""
+    score_pos = 0.0
+    score_neg = 0.0
+    if prev_pose is not None:
+        cos_prev = ax_x * prev_pose.axial_vec[0] + ax_y * prev_pose.axial_vec[1]
+        prev_w = (
+            0.65
+            if (
+                active_protos and any(p.inherited_cross_instance for p in active_protos)
+            )
+            else 0.32
+        )
+        score_pos += prev_w * cos_prev
+        score_neg -= prev_w * cos_prev
+
+    if fg_feats is not None and proto_sims:
+        fg_u = raw_u[mask_bool]
+        fg_v = raw_v[mask_bool]
+        n_fg = int(fg_feats.shape[1])
+        sim_stack = np.stack([item[1] for item in proto_sims], axis=0)
+        any_cross_albedo = any(item[2] for item in proto_sims)
+        for idx_p, (proto, sim, is_cross) in enumerate(proto_sims):
+            if proto.is_unassigned or (
+                abs(proto.mean_u) < 0.15 and abs(proto.mean_v) < 0.15
+            ):
+                continue
+            weights, w_sum = _top_advantage_weights(
+                sim_stack,
+                idx_p,
+                sim,
+                n_fg=n_fg,
+                seed_area_ratio=proto.seed_area_ratio,
+            )
+            if w_sum <= 1e-8:
+                continue
+            est_u = float(np.sum(weights * fg_u) / w_sum)
+            est_v = float(np.sum(weights * fg_v) / w_sum)
+            app_w = 0.45 if is_cross else 1.0
+            part_w = (
+                float(proto.seed_area_ratio)
+                if is_cross
+                else float(np.clip(proto.seed_area_ratio, 0.10, 0.35))
+            )
+            score_pos -= (
+                app_w
+                * (
+                    (est_u - proto.mean_u) ** 2 / max(proto.std_u**2, 0.08)
+                    + 0.5 * (est_v - proto.mean_v) ** 2 / max(proto.std_v**2, 0.08)
+                )
+                * part_w
+            )
+            score_neg -= (
+                app_w
+                * (
+                    (-est_u - proto.mean_u) ** 2 / max(proto.std_u**2, 0.08)
+                    + 0.5 * (-est_v - proto.mean_v) ** 2 / max(proto.std_v**2, 0.08)
+                )
+                * part_w
+            )
+
+        # Distal-pole thickness taper alignment when prototypes include a thin distal appendage (e.g. tail).
+        real_t = [p.mean_thickness for p, _, _ in proto_sims if not p.is_unassigned]
+        proto_ant = [
+            p.mean_thickness
+            for p, _, _ in proto_sims
+            if not p.is_unassigned and p.mean_u >= 0.20
+        ]
+        proto_post = [
+            p.mean_thickness
+            for p, _, _ in proto_sims
+            if not p.is_unassigned and p.mean_u <= -0.25
+        ]
+        has_thin_appendage = (
+            bool(real_t) and min(real_t) < 0.23 and (max(real_t) - min(real_t)) > 0.14
+        )
+        if proto_ant and fg_u.size >= 12:
+            pos_pole = fg_u >= float(np.percentile(fg_u, 82))
+            neg_pole = fg_u <= float(np.percentile(fg_u, 18))
+            if np.any(pos_pole) and np.any(neg_pole):
+                pos_t = float(fg_sec_t[pos_pole].mean())
+                neg_t = float(fg_sec_t[neg_pole].mean())
+                obs_diff = pos_t - neg_t
+                r_tip = max(2, int(round(0.045 * min(wh, ww))))
+                fg_tip_map = cv2.dilate(
+                    thickness_map,
+                    cv2.getStructuringElement(
+                        cv2.MORPH_ELLIPSE, (2 * r_tip + 1, 2 * r_tip + 1)
+                    ),
+                )[mask_bool]
+                pos_tip = fg_u >= float(np.percentile(fg_u, 94))
+                neg_tip = fg_u <= float(np.percentile(fg_u, 6))
+                tip_pos_t = (
+                    float(fg_tip_map[pos_tip].mean()) if np.any(pos_tip) else pos_t
+                )
+                tip_neg_t = (
+                    float(fg_tip_map[neg_tip].mean()) if np.any(neg_tip) else neg_t
+                )
+                tip_diff = tip_pos_t - tip_neg_t
+                if proto_post and (has_thin_appendage or not any_cross_albedo):
+                    expected_diff = float(np.mean(proto_ant) - np.mean(proto_post))
+                    if abs(expected_diff) > 0.10:
+                        if has_thin_appendage and min(pos_t, neg_t) >= 0.34:
+                            # Target's 18% quantile is dominated by a fat rump because the tail is
+                            # short/clipped; rely on extreme 6% tip taper if a stub exists, else skip.
+                            if (
+                                min(tip_pos_t, tip_neg_t) < 0.26
+                                and abs(tip_diff) > 0.08
+                            ):
+                                pole_align = float(np.sign(expected_diff)) * tip_diff
+                                score_pos += 1.85 * pole_align
+                                score_neg -= 1.85 * pole_align
+                        else:
+                            taper_w = (
+                                1.85
+                                if (any_cross_albedo and has_thin_appendage)
+                                else 0.65
+                            )
+                            pole_align = float(np.sign(expected_diff)) * obs_diff
+                            score_pos += taper_w * pole_align
+                            score_neg -= taper_w * pole_align
+                elif (
+                    any_cross_albedo
+                    and min(pos_t, neg_t) < 0.22
+                    and abs(obs_diff) > 0.28
+                    and float(np.mean(proto_ant)) >= 0.28
+                ):
+                    # Target exhibits a thin protruding tail (<0.22) even when seed tail was occluded.
+                    score_pos += 1.25 * obs_diff
+                    score_neg -= 1.25 * obs_diff
+    elif prev_pose is None and dir_norm <= 1e-5:
+        fg_u = raw_u[mask_bool]
+        asym = float(np.mean(np.sign(fg_u) * fg_t))
+        score_pos += 0.15 * asym
+        score_neg -= 0.15 * asym
+
+    return 1.0 if score_pos >= score_neg else -1.0
+
+
+def _compute_curved_geodesic_spine_u_map(
+    *,
+    mask_bool: np.ndarray,
+    pose_routing_mask: np.ndarray,
+    edt: np.ndarray,
+    max_edt: float,
+    fg_count: int,
+    mx: float,
+    my: float,
+    wh: int,
+    ww: int,
+    u_lin: np.ndarray,
+    anterior_xy: Tuple[float, float],
+    ant_pts: Sequence[Tuple[float, float, float]],
+    post_pts: Sequence[Tuple[float, float, float]],
+    fg_feats: Optional[np.ndarray],
+    active_protos: Sequence[BodyPartPrototype],
+    work_l_mean: Optional[float],
+    prev_pose: Optional[BodyFramePose],
+    thickness_map: np.ndarray,
+) -> Tuple[np.ndarray, float, Tuple[float, float]]:
+    """Blend intrinsic curved geodesic spine coordinates for C/U-shaped or coiled masks."""
+    u_map = u_lin
+    tortuosity = 1.0
+    cy_i = int(np.clip(round(my), 0, wh - 1))
+    cx_i = int(np.clip(round(mx), 0, ww - 1))
+    cy_edt = float(edt[cy_i, cx_i]) / max(max_edt, 1e-6) if max_edt > 1e-6 else 1.0
+    if fg_count < 16 or (pose_routing_mask[cy_i, cx_i] and cy_edt >= 0.42):
+        return u_map, tortuosity, anterior_xy
+
+    num_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(
+        pose_routing_mask.astype(np.uint8), connectivity=8
+    )
+    if num_cc > 1:
+        largest_cc = 1 + int(np.argmax(cc_stats[1:, cv2.CC_STAT_AREA]))
+        main_comp = cc_labels == largest_cc
+    else:
+        main_comp = mask_bool
+    c_ys, c_xs = np.nonzero(main_comp)
+    if c_xs.size < 12:
+        return u_map, tortuosity, anterior_xy
+
+    s0_idx = int(np.argmax((c_xs - mx) ** 2 + (c_ys - my) ** 2))
+    ep_res = compute_geodesic_spine_pair(
+        main_comp, int(c_ys[s0_idx]), int(c_xs[s0_idx])
+    )
+    if ep_res is None:
+        return u_map, tortuosity, anterior_xy
+
+    e1_x, e1_y, e2_x, e2_y, d_geo, tortuosity, d1, d2 = ep_res
+    if d1 is None or d2 is None:
+        return u_map, tortuosity, anterior_xy
+
+    both_fin = np.isfinite(d1) & np.isfinite(d2)
+    raw_u_geo = np.zeros((wh, ww), dtype=np.float32)
+    raw_u_geo[both_fin] = (
+        0.90
+        * (d2[both_fin] - d1[both_fin])
+        / np.maximum(d1[both_fin] + d2[both_fin], 1e-4)
+    )
+    # Assign any minor disconnected islands by nearest main_comp pixel.
+    extra_fg = mask_bool & ~both_fin
+    if np.any(extra_fg) and np.any(both_fin):
+        by_s, bx_s = np.nonzero(both_fin)
+        ey_s, ex_s = np.nonzero(extra_fg)
+        for ey_v, ex_v in zip(ey_s, ex_s):
+            near_i = int(np.argmin((bx_s - ex_v) ** 2 + (by_s - ey_v) ** 2))
+            raw_u_geo[ey_v, ex_v] = raw_u_geo[by_s[near_i], bx_s[near_i]]
+
+    # Disambiguate whether E1 (+0.9) or E2 (-0.9) is the anterior head pole.
+    geo_pos_score = 0.0
+    geo_neg_score = 0.0
+    if ant_pts or post_pts:
+        for px, py, w in ant_pts:
+            py_i = int(np.clip(round(py), 0, wh - 1))
+            px_i = int(np.clip(round(px), 0, ww - 1))
+            u_val = float(raw_u_geo[py_i, px_i])
+            geo_pos_score += 3.0 * w * u_val
+            geo_neg_score -= 3.0 * w * u_val
+        for px, py, w in post_pts:
+            py_i = int(np.clip(round(py), 0, wh - 1))
+            px_i = int(np.clip(round(px), 0, ww - 1))
+            u_val = float(raw_u_geo[py_i, px_i])
+            geo_pos_score -= 3.0 * w * u_val
+            geo_neg_score += 3.0 * w * u_val
+    else:
+        if fg_feats is not None and active_protos:
+            from annolid.segmentation.body_parts_scoring import (
+                _prototype_pixel_similarity,
+            )
+
+            fg_ug = raw_u_geo[mask_bool]
+            for proto in active_protos:
+                if proto.is_unassigned or abs(proto.mean_u) < 0.15:
+                    continue
+                sim, _w_sim, _ = _prototype_pixel_similarity(
+                    proto, fg_feats, work_l_mean=work_l_mean
+                )
+                weights = np.clip(sim, 0.0, 1.0) ** 2
+                w_sum = float(weights.sum())
+                if w_sum > 1e-6:
+                    est_ug = float(np.sum(weights * fg_ug) / w_sum)
+                    geo_pos_score -= (
+                        (est_ug - proto.mean_u) ** 2
+                        / max(proto.std_u**2, 0.08)
+                        * proto.seed_area_ratio
+                    )
+                    geo_neg_score -= (
+                        (-est_ug - proto.mean_u) ** 2
+                        / max(proto.std_u**2, 0.08)
+                        * proto.seed_area_ratio
+                    )
+        if prev_pose is not None:
+            ph_x, ph_y = prev_pose.anterior_xy
+            d_e1 = math.hypot(e1_x - ph_x, e1_y - ph_y)
+            d_e2 = math.hypot(e2_x - ph_x, e2_y - ph_y)
+            scale_d = max(4.0, d_geo * 0.5)
+            geo_pos_score -= 0.45 * (d_e1 / scale_d)
+            geo_neg_score -= 0.45 * (d_e2 / scale_d)
+        if abs(geo_pos_score - geo_neg_score) < 1e-4:
+            pos_tip = main_comp & (raw_u_geo >= 0.35)
+            neg_tip = main_comp & (raw_u_geo <= -0.35)
+            if np.any(pos_tip) and np.any(neg_tip):
+                t_diff = float(
+                    thickness_map[pos_tip].mean() - thickness_map[neg_tip].mean()
+                )
+                geo_pos_score += 0.25 * t_diff
+                geo_neg_score -= 0.25 * t_diff
+
+    geo_sign = 1.0 if geo_pos_score >= geo_neg_score else -1.0
+    alpha_geo = float(np.clip((tortuosity - 1.18) / 0.22, 0.0, 1.0))
+    u_map = ((1.0 - alpha_geo) * u_lin + alpha_geo * (geo_sign * raw_u_geo)).astype(
+        np.float32
+    )
+    anterior_xy = (
+        (float(e1_x), float(e1_y)) if geo_sign > 0.0 else (float(e2_x), float(e2_y))
+    )
+    return u_map, tortuosity, anterior_xy
+
+
+def estimate_body_frame_pose(
+    work_mask: np.ndarray,
+    *,
+    keypoints_work: Optional[Mapping[str, Tuple[float, float]]] = None,
+    keypoint_part_map: Optional[Mapping[str, str]] = None,
+    prev_pose: Optional[BodyFramePose] = None,
+    features: Optional[np.ndarray] = None,
+    prototypes: Optional[Sequence[BodyPartPrototype]] = None,
+    work_l_mean: Optional[float] = None,
+) -> BodyFramePose:
+    """Compute an oriented, polarity-disambiguated canonical 2D pose for ``work_mask``.
+
+    Handles elongated, circular (``aspect_ratio < 1.15``), and curved/coiled
+    (C-shape, U-shape) postures deterministically via continuous 2D directional
+    cue blending and intrinsic masked geodesic spine coordinates.
+    """
+    mask_bool = np.asarray(work_mask, dtype=bool)
+    wh, ww = mask_bool.shape
+    ys, xs = np.nonzero(mask_bool)
+    if xs.size == 0:
+        zeros = np.zeros((wh, ww), dtype=np.float32)
+        return BodyFramePose(
+            centroid_x=0.5 * ww,
+            centroid_y=0.5 * wh,
+            axial_vec=(1.0, 0.0),
+            lateral_vec=(0.0, 1.0),
+            axial_scale=max(4.0, 0.5 * ww),
+            lateral_scale=max(4.0, 0.5 * wh),
+            aspect_ratio=1.0,
+            u_map=zeros,
+            v_map=zeros,
+            thickness_map=zeros,
+            tortuosity=1.0,
+            anterior_xy=(0.5 * ww, 0.5 * wh),
+        )
+
+    mx, my, dx, dy, aspect_ratio, pca_x, pca_y, axial_scale, lateral_scale = (
+        _compute_mask_pca_frame(
+            xs.astype(np.float32),
+            ys.astype(np.float32),
+            prev_pose=prev_pose,
+        )
+    )
+
+    pose_routing_mask = _bridge_disconnected_mask_islands(mask_bool, max_gap_px=22)
+    edt = cv2.distanceTransform(pose_routing_mask.astype(np.uint8), cv2.DIST_L2, 5)
+    max_edt = float(edt.max())
+    thickness_map = (
+        (edt / max_edt).astype(np.float32)
+        if max_edt > 1e-6
+        else np.zeros((wh, ww), dtype=np.float32)
+    )
+    thickness_map[~mask_bool] = 0.0
+    fg_t = thickness_map[mask_bool]
+
+    # 1. Continuous 2D directional cues (prevents isotropic PCA angle jitter on circular postures).
+    ant_pts, post_pts, kp_vx, kp_vy, kp_norm = _extract_keypoint_direction(
+        keypoints_work, keypoint_part_map, mx=mx, my=my
+    )
+
     fg_feats: Optional[np.ndarray] = (
         features[:, mask_bool] if features is not None else None
     )
@@ -454,63 +890,14 @@ def estimate_body_frame_pose(
     fg_sec_t = local_sec_t[mask_bool]
 
     active_protos = [p for p in (prototypes or []) if p is not None]
-    proto_sims: List[Tuple[BodyPartPrototype, np.ndarray, bool]] = []
-    if fg_feats is not None and active_protos:
-        from annolid.segmentation.body_parts_scoring import _prototype_pixel_similarity
-
-        for proto in active_protos:
-            seed_sim, work_sim, is_cross = _prototype_pixel_similarity(
-                proto, fg_feats, work_l_mean=work_l_mean
-            )
-            raw_sim = 0.72 * seed_sim + 0.28 * work_sim
-            # Penalize thin-appendage prototypes (e.g. tail/paws) from matching thick head/trunk rims across strains.
-            if proto.mean_thickness < 0.16 and proto.seed_area_ratio < 0.15:
-                over_t = np.maximum(0.0, fg_sec_t - (proto.mean_thickness + 0.16))
-                t_pen = (0.65 if is_cross else 0.20) * (over_t / 0.20) ** 2
-            else:
-                t_pen = 0.0
-            proto_sims.append((proto, raw_sim - t_pen, is_cross))
-
-        n_fg = int(fg_feats.shape[1])
-        sim_stack = np.stack([item[1] for item in proto_sims], axis=0)
-        for idx_p, (proto, sim, is_cross) in enumerate(proto_sims):
-            if proto.is_unassigned or abs(proto.mean_u) < 0.12:
-                continue
-            if sim_stack.shape[0] >= 2:
-                other_max = np.max(np.delete(sim_stack, idx_p, axis=0), axis=0)
-                adv = sim - other_max
-            else:
-                adv = sim
-            k_top = max(
-                4,
-                min(
-                    n_fg,
-                    int(
-                        round(
-                            n_fg
-                            * float(np.clip(proto.seed_area_ratio * 1.25, 0.02, 0.35))
-                        )
-                    ),
-                ),
-            )
-            thresh = float(np.partition(adv, n_fg - k_top)[n_fg - k_top])
-            weights = np.where(
-                adv >= thresh,
-                (np.maximum(0.0, adv - thresh) + 0.05) ** 2,
-                0.0,
-            )
-            w_sum = float(weights.sum())
-            if w_sum <= 1e-8:
-                continue
-            est_dx = float(np.sum(weights * dx) / w_sum)
-            est_dy = float(np.sum(weights * dy) / w_sum)
-            part_w = (
-                float(proto.seed_area_ratio)
-                if is_cross
-                else float(np.clip(proto.seed_area_ratio, 0.08, 0.35))
-            )
-            proto_vx += proto.mean_u * part_w * est_dx
-            proto_vy += proto.mean_u * part_w * est_dy
+    proto_sims, proto_vx, proto_vy = _compute_prototype_directional_cues(
+        active_protos,
+        fg_feats,
+        dx=dx,
+        dy=dy,
+        fg_sec_t=fg_sec_t,
+        work_l_mean=work_l_mean,
+    )
 
     proto_norm = math.hypot(proto_vx, proto_vy)
     w_shape = float(np.clip((aspect_ratio - 1.08) / 0.30, 0.0, 1.0)) ** 2
@@ -556,162 +943,27 @@ def estimate_body_frame_pose(
     raw_v = (rel_x * (-ax_y) + rel_y * ax_x) / lateral_scale
 
     # Secondary bidirectional refinement on elongated shapes when keypoints are absent.
-    sign = 1.0
-    if kp_norm <= 0.5:
-        score_pos = 0.0
-        score_neg = 0.0
-        if prev_pose is not None:
-            cos_prev = ax_x * prev_pose.axial_vec[0] + ax_y * prev_pose.axial_vec[1]
-            prev_w = (
-                0.65
-                if (prototypes and any(p.inherited_cross_instance for p in prototypes))
-                else 0.32
-            )
-            score_pos += prev_w * cos_prev
-            score_neg -= prev_w * cos_prev
-        if fg_feats is not None and proto_sims:
-            fg_u = raw_u[mask_bool]
-            fg_v = raw_v[mask_bool]
-            n_fg = int(fg_feats.shape[1])
-            sim_stack = np.stack([item[1] for item in proto_sims], axis=0)
-            any_cross_albedo = any(item[2] for item in proto_sims)
-            for idx_p, (proto, sim, is_cross) in enumerate(proto_sims):
-                if proto.is_unassigned or (
-                    abs(proto.mean_u) < 0.15 and abs(proto.mean_v) < 0.15
-                ):
-                    continue
-                if sim_stack.shape[0] >= 2:
-                    other_max = np.max(np.delete(sim_stack, idx_p, axis=0), axis=0)
-                    adv = sim - other_max
-                else:
-                    adv = sim
-                k_top = max(
-                    4,
-                    min(
-                        n_fg,
-                        int(
-                            round(
-                                n_fg
-                                * float(
-                                    np.clip(proto.seed_area_ratio * 1.25, 0.02, 0.35)
-                                )
-                            )
-                        ),
-                    ),
-                )
-                thresh = float(np.partition(adv, n_fg - k_top)[n_fg - k_top])
-                weights = np.where(
-                    adv >= thresh,
-                    (np.maximum(0.0, adv - thresh) + 0.05) ** 2,
-                    0.0,
-                )
-                w_sum = float(weights.sum())
-                if w_sum <= 1e-8:
-                    continue
-                est_u = float(np.sum(weights * fg_u) / w_sum)
-                est_v = float(np.sum(weights * fg_v) / w_sum)
-                app_w = 0.45 if is_cross else 1.0
-                part_w = (
-                    float(proto.seed_area_ratio)
-                    if is_cross
-                    else float(np.clip(proto.seed_area_ratio, 0.10, 0.35))
-                )
-                score_pos -= (
-                    app_w
-                    * (
-                        (est_u - proto.mean_u) ** 2 / max(proto.std_u**2, 0.08)
-                        + 0.5 * (est_v - proto.mean_v) ** 2 / max(proto.std_v**2, 0.08)
-                    )
-                    * part_w
-                )
-                score_neg -= (
-                    app_w
-                    * (
-                        (-est_u - proto.mean_u) ** 2 / max(proto.std_u**2, 0.08)
-                        + 0.5 * (-est_v - proto.mean_v) ** 2 / max(proto.std_v**2, 0.08)
-                    )
-                    * part_w
-                )
-            # Distal-pole thickness taper alignment when prototypes include a thin distal appendage (e.g. tail).
-            real_t = [p.mean_thickness for p, _, _ in proto_sims if not p.is_unassigned]
-            proto_ant = [
-                p.mean_thickness
-                for p, _, _ in proto_sims
-                if not p.is_unassigned and p.mean_u >= 0.20
-            ]
-            proto_post = [
-                p.mean_thickness
-                for p, _, _ in proto_sims
-                if not p.is_unassigned and p.mean_u <= -0.25
-            ]
-            has_thin_appendage = (
-                bool(real_t)
-                and min(real_t) < 0.23
-                and (max(real_t) - min(real_t)) > 0.14
-            )
-            if proto_ant and fg_u.size >= 12:
-                pos_pole = fg_u >= float(np.percentile(fg_u, 82))
-                neg_pole = fg_u <= float(np.percentile(fg_u, 18))
-                if np.any(pos_pole) and np.any(neg_pole):
-                    pos_t = float(fg_sec_t[pos_pole].mean())
-                    neg_t = float(fg_sec_t[neg_pole].mean())
-                    obs_diff = pos_t - neg_t
-                    r_tip = max(2, int(round(0.045 * min(wh, ww))))
-                    fg_tip_map = cv2.dilate(
-                        thickness_map,
-                        cv2.getStructuringElement(
-                            cv2.MORPH_ELLIPSE, (2 * r_tip + 1, 2 * r_tip + 1)
-                        ),
-                    )[mask_bool]
-                    pos_tip = fg_u >= float(np.percentile(fg_u, 94))
-                    neg_tip = fg_u <= float(np.percentile(fg_u, 6))
-                    tip_pos_t = (
-                        float(fg_tip_map[pos_tip].mean()) if np.any(pos_tip) else pos_t
-                    )
-                    tip_neg_t = (
-                        float(fg_tip_map[neg_tip].mean()) if np.any(neg_tip) else neg_t
-                    )
-                    tip_diff = tip_pos_t - tip_neg_t
-                    if proto_post and (has_thin_appendage or not any_cross_albedo):
-                        expected_diff = float(np.mean(proto_ant) - np.mean(proto_post))
-                        if abs(expected_diff) > 0.10:
-                            if has_thin_appendage and min(pos_t, neg_t) >= 0.34:
-                                # Target's 18% quantile is dominated by a fat rump because the tail is
-                                # short/clipped; rely on extreme 6% tip taper if a stub exists, else skip.
-                                if (
-                                    min(tip_pos_t, tip_neg_t) < 0.26
-                                    and abs(tip_diff) > 0.08
-                                ):
-                                    pole_align = (
-                                        float(np.sign(expected_diff)) * tip_diff
-                                    )
-                                    score_pos += 1.85 * pole_align
-                                    score_neg -= 1.85 * pole_align
-                            else:
-                                taper_w = (
-                                    1.85
-                                    if (any_cross_albedo and has_thin_appendage)
-                                    else 0.65
-                                )
-                                pole_align = float(np.sign(expected_diff)) * obs_diff
-                                score_pos += taper_w * pole_align
-                                score_neg -= taper_w * pole_align
-                    elif (
-                        any_cross_albedo
-                        and min(pos_t, neg_t) < 0.22
-                        and abs(obs_diff) > 0.28
-                        and float(np.mean(proto_ant)) >= 0.28
-                    ):
-                        # Target exhibits a thin protruding tail (<0.22) even when seed tail was occluded.
-                        score_pos += 1.25 * obs_diff
-                        score_neg -= 1.25 * obs_diff
-        elif prev_pose is None and dir_norm <= 1e-5:
-            fg_u = raw_u[mask_bool]
-            asym = float(np.mean(np.sign(fg_u) * fg_t))
-            score_pos += 0.15 * asym
-            score_neg -= 0.15 * asym
-
-        sign = 1.0 if score_pos >= score_neg else -1.0
+    sign = (
+        1.0
+        if kp_norm > 0.5
+        else _refine_axial_polarity_sign(
+            ax_x=ax_x,
+            ax_y=ax_y,
+            raw_u=raw_u,
+            raw_v=raw_v,
+            mask_bool=mask_bool,
+            fg_feats=fg_feats,
+            proto_sims=proto_sims,
+            prev_pose=prev_pose,
+            active_protos=active_protos,
+            fg_t=fg_t,
+            fg_sec_t=fg_sec_t,
+            thickness_map=thickness_map,
+            dir_norm=dir_norm,
+            wh=wh,
+            ww=ww,
+        )
+    )
 
     ax_x *= sign
     ax_y *= sign
@@ -719,126 +971,32 @@ def estimate_body_frame_pose(
     lat_y = ax_x
     u_lin = (sign * raw_u).astype(np.float32)
     v_map = (sign * raw_v).astype(np.float32)
-    u_map = u_lin
-    tortuosity = 1.0
     anterior_xy = (
         float(mx + 0.45 * axial_scale * ax_x),
         float(my + 0.45 * axial_scale * ax_y),
     )
 
     # 2. Intrinsic curved geodesic spine coordinate for C-shaped / U-shaped / coiled postures.
-    cy_i = int(np.clip(round(my), 0, wh - 1))
-    cx_i = int(np.clip(round(mx), 0, ww - 1))
-    cy_edt = float(edt[cy_i, cx_i]) / max(max_edt, 1e-6) if max_edt > 1e-6 else 1.0
-    if xs.size >= 16 and (not pose_routing_mask[cy_i, cx_i] or cy_edt < 0.42):
-        num_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(
-            pose_routing_mask.astype(np.uint8), connectivity=8
-        )
-        if num_cc > 1:
-            largest_cc = 1 + int(np.argmax(cc_stats[1:, cv2.CC_STAT_AREA]))
-            main_comp = cc_labels == largest_cc
-        else:
-            main_comp = mask_bool
-        c_ys, c_xs = np.nonzero(main_comp)
-        if c_xs.size >= 12:
-            s0_idx = int(np.argmax((c_xs - mx) ** 2 + (c_ys - my) ** 2))
-            ep_res = compute_geodesic_spine_pair(
-                main_comp, int(c_ys[s0_idx]), int(c_xs[s0_idx])
-            )
-            if ep_res is not None:
-                e1_x, e1_y, e2_x, e2_y, d_geo, tortuosity, d1, d2 = ep_res
-                if d1 is not None and d2 is not None:
-                    both_fin = np.isfinite(d1) & np.isfinite(d2)
-                    raw_u_geo = np.zeros((wh, ww), dtype=np.float32)
-                    raw_u_geo[both_fin] = (
-                        0.90
-                        * (d2[both_fin] - d1[both_fin])
-                        / np.maximum(d1[both_fin] + d2[both_fin], 1e-4)
-                    )
-                    # Assign any minor disconnected islands by nearest main_comp pixel.
-                    extra_fg = mask_bool & ~both_fin
-                    if np.any(extra_fg) and np.any(both_fin):
-                        by_s, bx_s = np.nonzero(both_fin)
-                        ey_s, ex_s = np.nonzero(extra_fg)
-                        for ey_v, ex_v in zip(ey_s, ex_s):
-                            near_i = int(
-                                np.argmin((bx_s - ex_v) ** 2 + (by_s - ey_v) ** 2)
-                            )
-                            raw_u_geo[ey_v, ex_v] = raw_u_geo[
-                                by_s[near_i], bx_s[near_i]
-                            ]
-
-                    # Disambiguate whether E1 (+0.9) or E2 (-0.9) is the anterior head pole.
-                    geo_pos_score = 0.0
-                    geo_neg_score = 0.0
-                    if ant_pts or post_pts:
-                        for px, py, w in ant_pts:
-                            py_i = int(np.clip(round(py), 0, wh - 1))
-                            px_i = int(np.clip(round(px), 0, ww - 1))
-                            u_val = float(raw_u_geo[py_i, px_i])
-                            geo_pos_score += 3.0 * w * u_val
-                            geo_neg_score -= 3.0 * w * u_val
-                        for px, py, w in post_pts:
-                            py_i = int(np.clip(round(py), 0, wh - 1))
-                            px_i = int(np.clip(round(px), 0, ww - 1))
-                            u_val = float(raw_u_geo[py_i, px_i])
-                            geo_pos_score -= 3.0 * w * u_val
-                            geo_neg_score += 3.0 * w * u_val
-                    else:
-                        if fg_feats is not None and active_protos:
-                            from annolid.segmentation.body_parts_scoring import (
-                                _prototype_pixel_similarity,
-                            )
-
-                            fg_ug = raw_u_geo[mask_bool]
-                            for proto in active_protos:
-                                if proto.is_unassigned or abs(proto.mean_u) < 0.15:
-                                    continue
-                                sim, _w_sim, _ = _prototype_pixel_similarity(
-                                    proto, fg_feats, work_l_mean=work_l_mean
-                                )
-                                weights = np.clip(sim, 0.0, 1.0) ** 2
-                                w_sum = float(weights.sum())
-                                if w_sum > 1e-6:
-                                    est_ug = float(np.sum(weights * fg_ug) / w_sum)
-                                    geo_pos_score -= (
-                                        (est_ug - proto.mean_u) ** 2
-                                        / max(proto.std_u**2, 0.08)
-                                        * proto.seed_area_ratio
-                                    )
-                                    geo_neg_score -= (
-                                        (-est_ug - proto.mean_u) ** 2
-                                        / max(proto.std_u**2, 0.08)
-                                        * proto.seed_area_ratio
-                                    )
-                        if prev_pose is not None:
-                            ph_x, ph_y = prev_pose.anterior_xy
-                            d_e1 = math.hypot(e1_x - ph_x, e1_y - ph_y)
-                            d_e2 = math.hypot(e2_x - ph_x, e2_y - ph_y)
-                            scale_d = max(4.0, d_geo * 0.5)
-                            geo_pos_score -= 0.45 * (d_e1 / scale_d)
-                            geo_neg_score -= 0.45 * (d_e2 / scale_d)
-                        if abs(geo_pos_score - geo_neg_score) < 1e-4:
-                            pos_tip = main_comp & (raw_u_geo >= 0.35)
-                            neg_tip = main_comp & (raw_u_geo <= -0.35)
-                            if np.any(pos_tip) and np.any(neg_tip):
-                                t_diff = float(
-                                    thickness_map[pos_tip].mean()
-                                    - thickness_map[neg_tip].mean()
-                                )
-                                geo_pos_score += 0.25 * t_diff
-                                geo_neg_score -= 0.25 * t_diff
-
-                    geo_sign = 1.0 if geo_pos_score >= geo_neg_score else -1.0
-                    alpha_geo = float(np.clip((tortuosity - 1.18) / 0.22, 0.0, 1.0))
-                    u_map = (
-                        (1.0 - alpha_geo) * u_lin + alpha_geo * (geo_sign * raw_u_geo)
-                    ).astype(np.float32)
-                    anterior_xy = (
-                        (float(e1_x), float(e1_y))
-                        if geo_sign > 0.0
-                        else (float(e2_x), float(e2_y))
-                    )
+    u_map, tortuosity, anterior_xy = _compute_curved_geodesic_spine_u_map(
+        mask_bool=mask_bool,
+        pose_routing_mask=pose_routing_mask,
+        edt=edt,
+        max_edt=max_edt,
+        fg_count=int(xs.size),
+        mx=mx,
+        my=my,
+        wh=wh,
+        ww=ww,
+        u_lin=u_lin,
+        anterior_xy=anterior_xy,
+        ant_pts=ant_pts,
+        post_pts=post_pts,
+        fg_feats=fg_feats,
+        active_protos=active_protos,
+        work_l_mean=work_l_mean,
+        prev_pose=prev_pose,
+        thickness_map=thickness_map,
+    )
 
     return BodyFramePose(
         centroid_x=mx,

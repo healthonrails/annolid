@@ -694,8 +694,11 @@ def safe_urlopen(
     if is_mocked:
         return active_urlopen(request_or_url, timeout=timeout)
 
+    target_hostname = str(urllib.parse.urlparse(safe_url).hostname or "")
     effective_trust_env = (
-        bool(trust_env) if trust_env is not None else bool(allow_private)
+        bool(trust_env)
+        if trust_env is not None
+        else (bool(allow_private) and not is_loopback_host(target_hostname))
     )
     req: urllib.request.Request
     if isinstance(request_or_url, urllib.request.Request):

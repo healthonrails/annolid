@@ -233,6 +233,313 @@ def aggregate_pose_ap_metrics(
     return map50, map5095, precision_pose_mean, recall_pose_mean
 
 
+def _prepare_val_batch_tensors(
+    batch: Mapping[str, Any],
+    *,
+    device_str: str,
+    masks: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Normalize and move optional validation batch supervision tensors onto ``device_str``."""
+    coords = batch.get("coords")
+    coord_mask = batch.get("coord_mask")
+    valid_mask = batch.get("valid_mask")
+    key_padding_mask = batch.get("key_padding_mask")
+    if not isinstance(coords, torch.Tensor):
+        coords = torch.zeros(
+            (int(masks.shape[0]), int(masks.shape[1]), 2),
+            dtype=torch.float32,
+            device=device_str,
+        )
+    else:
+        coords = coords.to(device_str, non_blocking=True)
+    if not isinstance(coord_mask, torch.Tensor):
+        coord_mask = torch.zeros(
+            (int(masks.shape[0]), int(masks.shape[1])),
+            dtype=torch.float32,
+            device=device_str,
+        )
+    else:
+        coord_mask = coord_mask.to(device_str, non_blocking=True)
+    if not isinstance(valid_mask, torch.Tensor):
+        valid_mask = torch.ones(
+            (
+                int(masks.shape[0]),
+                1,
+                int(masks.shape[2]),
+                int(masks.shape[3]),
+            ),
+            dtype=torch.bool,
+            device=device_str,
+        )
+    else:
+        valid_mask = valid_mask.to(device_str, non_blocking=True)
+    if isinstance(key_padding_mask, torch.Tensor):
+        key_padding_mask = key_padding_mask.to(device_str, non_blocking=True)
+    else:
+        key_padding_mask = None
+    return coords, coord_mask, valid_mask, key_padding_mask
+
+
+def _accumulate_patch_oks_fallback(
+    *,
+    bsz: int,
+    kpt_count: int,
+    gt_present: torch.Tensor,
+    conf: torch.Tensor,
+    dist_xy: torch.Tensor,
+    patch_size: int,
+    gt_counts: List[int],
+    det_scores: List[List[float]],
+    det_oks: List[List[float]],
+) -> None:
+    """Accumulate patch-space OKS proxy detections when instance metadata is unavailable."""
+    oks = oks_from_distance(
+        dist_xy,
+        sigma_px=float(patch_size) * 2.0,
+    )
+    oks = oks * gt_present.to(dtype=oks.dtype)
+    for kp in range(int(kpt_count)):
+        gt_counts[kp] += int(gt_present[:, kp].sum().item())
+        gt_mask_kp = gt_present[:, kp].detach().cpu()
+        conf_kp = conf[:, kp].detach().cpu()
+        oks_kp = oks[:, kp].detach().cpu()
+        for bi in range(int(bsz)):
+            if bool(gt_mask_kp[bi].item()):
+                det_scores[kp].append(float(conf_kp[bi].item()))
+                det_oks[kp].append(float(oks_kp[bi].item()))
+
+
+def _evaluate_batch_gt_instances(
+    *,
+    bsz: int,
+    kpt_count: int,
+    patch_size: int,
+    pred_xy_cpu: torch.Tensor,
+    valid_mask_cpu: torch.Tensor,
+    conf: torch.Tensor,
+    gt_instances_batch: Sequence[Any],
+    image_hw_batch: Any,
+    image_batch: Any,
+    lr_canonicalize_enabled: bool,
+    lr_pairs: Sequence[Tuple[int, int]],
+    orientation_anchor_idx: Sequence[int],
+    kpt_oks_sigmas: Sequence[float],
+    pck_acc: DinoKPSEGEvalAccumulator,
+    gt_counts: List[int],
+    det_scores: List[List[float]],
+    det_oks: List[List[float]],
+    pred_overlays: List[torch.Tensor],
+    pred_max: int,
+    error_samples: List[Tuple[float, torch.Tensor]],
+    error_max: int,
+) -> int:
+    """Evaluate per-sample GT instances for PCK, OKS/AP, prediction overlays, and worst-error samples."""
+    lr_canonical_swaps_gt = 0
+    for bi in range(int(bsz)):
+        if bi >= len(gt_instances_batch):
+            continue
+        gt_instances = gt_instances_batch[bi]
+        image_hw = extract_image_hw(image_hw_batch, bi)
+        if not isinstance(gt_instances, list) or image_hw is None:
+            continue
+        orig_h, orig_w = int(image_hw[0]), int(image_hw[1])
+        if orig_h <= 0 or orig_w <= 0:
+            continue
+        gt_instances_eval = gt_instances
+        if lr_canonicalize_enabled:
+            gt_instances_eval, n_swaps_gt = canonicalize_lr_gt_instances(
+                gt_instances=gt_instances,
+                image_hw=(orig_h, orig_w),
+                lr_pairs=list(lr_pairs),
+                orientation_anchor_idx=list(orientation_anchor_idx),
+                min_side_diff_px=1.0,
+            )
+            lr_canonical_swaps_gt += int(n_swaps_gt)
+        valid_rows = valid_mask_cpu[bi, 0].any(dim=1)
+        valid_cols = valid_mask_cpu[bi, 0].any(dim=0)
+        h_i = int(valid_rows.sum().item())
+        w_i = int(valid_cols.sum().item())
+        if h_i <= 0 or w_i <= 0:
+            continue
+        resized_h = int(h_i) * int(patch_size)
+        resized_w = int(w_i) * int(patch_size)
+        if resized_h <= 0 or resized_w <= 0:
+            continue
+
+        pred_xy_resized = [(float(x), float(y)) for x, y in pred_xy_cpu[bi].tolist()]
+        pred_xy_orig = [
+            (
+                float(x) * (float(orig_w) / float(resized_w)),
+                float(y) * (float(orig_h) / float(resized_h)),
+            )
+            for x, y in pred_xy_resized
+        ]
+        overlay_pred_resized: List[Tuple[int, float, float]] = []
+        overlay_gt_resized: List[Tuple[int, float, float]] = []
+        for kpt_idx in range(int(kpt_count)):
+            if kpt_idx >= len(pred_xy_orig):
+                break
+            pred_x_o, pred_y_o = pred_xy_orig[kpt_idx]
+            overlay_pred_resized.append(
+                (
+                    int(kpt_idx),
+                    float(pred_x_o) * (float(resized_w) / float(orig_w)),
+                    float(pred_y_o) * (float(resized_h) / float(orig_h)),
+                )
+            )
+            candidates = _collect_gt_candidates(
+                gt_instances_eval,
+                kpt_idx=kpt_idx,
+                image_hw=(orig_h, orig_w),
+            )
+            if not candidates:
+                continue
+            gt_x_o, gt_y_o = min(
+                candidates,
+                key=lambda pt: (
+                    (float(pt[0]) - float(pred_x_o)) ** 2
+                    + (float(pt[1]) - float(pred_y_o)) ** 2
+                ),
+            )
+            overlay_gt_resized.append(
+                (
+                    int(kpt_idx),
+                    float(gt_x_o) * (float(resized_w) / float(orig_w)),
+                    float(gt_y_o) * (float(resized_h) / float(orig_h)),
+                )
+            )
+        if (
+            image_batch is not None
+            and isinstance(image_batch, torch.Tensor)
+            and len(pred_overlays) < int(pred_max)
+        ):
+            img = image_batch[bi, :, :resized_h, :resized_w].detach().cpu()
+            pred_overlays.append(
+                overlay_keypoints(
+                    img,
+                    pred_idx_xy=overlay_pred_resized,
+                    gt_idx_xy=overlay_gt_resized,
+                )
+            )
+        if gt_instances_eval:
+            pck_acc.update(
+                pred_xy=pred_xy_orig,
+                gt_instances=gt_instances_eval,
+                image_hw=(orig_h, orig_w),
+                lr_pairs=list(lr_pairs),
+            )
+        conf_bi = conf[bi].detach().cpu()
+        for kpt_idx in range(int(kpt_count)):
+            if kpt_idx >= len(pred_xy_orig):
+                break
+            matched = _min_error_and_scale_px(
+                pred_xy_orig[kpt_idx],
+                gt_instances_eval,
+                kpt_idx=int(kpt_idx),
+                image_hw=(orig_h, orig_w),
+            )
+            if matched is None:
+                continue
+            err_px, scale_px = matched
+            gt_counts[kpt_idx] += 1
+            sigma = (
+                float(kpt_oks_sigmas[kpt_idx])
+                if kpt_idx < len(kpt_oks_sigmas)
+                else 0.067
+            )
+            det_scores[kpt_idx].append(float(conf_bi[kpt_idx].item()))
+            det_oks[kpt_idx].append(
+                float(
+                    oks_from_error(
+                        error_px=float(err_px),
+                        scale_px=float(scale_px),
+                        sigma=float(sigma),
+                    )
+                )
+            )
+
+        errors = []
+        for kpt_idx in range(int(kpt_count)):
+            candidates = _collect_gt_candidates(
+                gt_instances_eval,
+                kpt_idx=kpt_idx,
+                image_hw=(orig_h, orig_w),
+            )
+            if not candidates:
+                continue
+            err = _min_error_px(pred_xy_orig[kpt_idx], candidates)
+            if err is not None:
+                errors.append(float(err))
+        if not errors:
+            continue
+        mean_err = float(sum(errors) / len(errors))
+        if image_batch is not None and isinstance(image_batch, torch.Tensor):
+            img = image_batch[bi, :, :resized_h, :resized_w].detach().cpu()
+            overlay = overlay_keypoints(
+                img,
+                pred_idx_xy=overlay_pred_resized,
+                gt_idx_xy=overlay_gt_resized,
+            )
+            if len(error_samples) < int(error_max):
+                error_samples.append((mean_err, overlay))
+            else:
+                error_samples.sort(key=lambda x: x[0])
+                if mean_err > error_samples[0][0]:
+                    error_samples[0] = (mean_err, overlay)
+    return lr_canonical_swaps_gt
+
+
+def _summarize_mask_metrics(
+    *,
+    tp: torch.Tensor,
+    fp: torch.Tensor,
+    fn: torch.Tensor,
+    peak_dist_sum: torch.Tensor,
+    peak_dist_count: torch.Tensor,
+) -> Tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    float,
+    float,
+    float,
+    float,
+    float,
+]:
+    """Compute per-keypoint and macro-averaged mask segmentation and peak-distance metrics."""
+    denom_dice = (2.0 * tp + fp + fn).clamp(min=1e-8)
+    dice_inf = (2.0 * tp) / denom_dice
+    iou_inf = tp / (tp + fp + fn).clamp(min=1e-8)
+    precision_inf = tp / (tp + fp).clamp(min=1e-8)
+    recall_inf = tp / (tp + fn).clamp(min=1e-8)
+    valid_kpt_inf = (tp + fn) > 0
+    if bool(valid_kpt_inf.any().item()):
+        dice_mean = float(dice_inf[valid_kpt_inf].mean().item())
+        iou_mean = float(iou_inf[valid_kpt_inf].mean().item())
+        precision_mean = float(precision_inf[valid_kpt_inf].mean().item())
+        recall_mean = float(recall_inf[valid_kpt_inf].mean().item())
+        peak_dist_px = (peak_dist_sum / peak_dist_count.clamp(min=1.0))[valid_kpt_inf]
+        peak_dist_px_mean = float(peak_dist_px.mean().item())
+    else:
+        dice_mean = float(dice_inf.mean().item())
+        iou_mean = float(iou_inf.mean().item())
+        precision_mean = float(precision_inf.mean().item())
+        recall_mean = float(recall_inf.mean().item())
+        peak_dist_px_mean = float(
+            (peak_dist_sum / peak_dist_count.clamp(min=1.0)).mean().item()
+        )
+    return (
+        dice_inf,
+        iou_inf,
+        valid_kpt_inf,
+        dice_mean,
+        iou_mean,
+        precision_mean,
+        recall_mean,
+        peak_dist_px_mean,
+    )
+
+
 def evaluate_validation_epoch(
     *,
     eval_head: torch.nn.Module,
@@ -330,57 +637,20 @@ def evaluate_validation_epoch(
                     continue
                 raise
 
-            coords = batch.get("coords")
-            coord_mask = batch.get("coord_mask")
-            valid_mask = batch.get("valid_mask")
-            key_padding_mask = batch.get("key_padding_mask")
-            if not isinstance(coords, torch.Tensor):
-                coords = torch.zeros(
-                    (int(masks.shape[0]), int(masks.shape[1]), 2),
-                    dtype=torch.float32,
-                    device=device_str,
-                )
-            else:
-                coords = coords.to(device_str, non_blocking=True)
-            if not isinstance(coord_mask, torch.Tensor):
-                coord_mask = torch.zeros(
-                    (int(masks.shape[0]), int(masks.shape[1])),
-                    dtype=torch.float32,
-                    device=device_str,
-                )
-            else:
-                coord_mask = coord_mask.to(device_str, non_blocking=True)
-            if not isinstance(valid_mask, torch.Tensor):
-                valid_mask = torch.ones(
-                    (
-                        int(masks.shape[0]),
-                        1,
-                        int(masks.shape[2]),
-                        int(masks.shape[3]),
-                    ),
-                    dtype=torch.bool,
-                    device=device_str,
-                )
-            else:
-                valid_mask = valid_mask.to(device_str, non_blocking=True)
-            if isinstance(key_padding_mask, torch.Tensor):
-                key_padding_mask = key_padding_mask.to(device_str, non_blocking=True)
-            else:
-                key_padding_mask = None
+            coords, coord_mask, valid_mask, key_padding_mask = (
+                _prepare_val_batch_tensors(batch, device_str=device_str, masks=masks)
+            )
 
             if lr_canonicalize_enabled:
-                (
-                    masks,
-                    coords,
-                    coord_mask,
-                    n_swaps_batch,
-                ) = canonicalize_lr_supervision_tensors(
-                    masks=masks,
-                    coords=coords,
-                    coord_mask=coord_mask,
-                    lr_pairs=list(lr_pairs),
-                    orientation_anchor_idx=list(orientation_anchor_idx),
-                    min_side_diff_px=1.0,
+                masks, coords, coord_mask, n_swaps_batch = (
+                    canonicalize_lr_supervision_tensors(
+                        masks=masks,
+                        coords=coords,
+                        coord_mask=coord_mask,
+                        lr_pairs=list(lr_pairs),
+                        orientation_anchor_idx=list(orientation_anchor_idx),
+                        min_side_diff_px=1.0,
+                    )
                 )
                 lr_canonical_swaps_val += int(n_swaps_batch)
 
@@ -496,183 +766,41 @@ def evaluate_validation_epoch(
             )
 
             if not have_gt_meta:
-                # Fallback when instance metadata is unavailable:
-                # use patch-space OKS proxy for continuity.
-                oks = oks_from_distance(
-                    dist_xy,
-                    sigma_px=float(patch_size) * 2.0,
+                _accumulate_patch_oks_fallback(
+                    bsz=int(bsz),
+                    kpt_count=int(kpt_count),
+                    gt_present=gt_present,
+                    conf=conf,
+                    dist_xy=dist_xy,
+                    patch_size=int(patch_size),
+                    gt_counts=gt_counts,
+                    det_scores=det_scores,
+                    det_oks=det_oks,
                 )
-                oks = oks * gt_present.to(dtype=oks.dtype)
-                for kp in range(int(kpt_count)):
-                    gt_counts[kp] += int(gt_present[:, kp].sum().item())
-                    gt_mask_kp = gt_present[:, kp].detach().cpu()
-                    conf_kp = conf[:, kp].detach().cpu()
-                    oks_kp = oks[:, kp].detach().cpu()
-                    for bi in range(int(bsz)):
-                        if bool(gt_mask_kp[bi].item()):
-                            det_scores[kp].append(float(conf_kp[bi].item()))
-                            det_oks[kp].append(float(oks_kp[bi].item()))
-
-            pred_xy_cpu = pred_xy.detach().cpu()
-            valid_mask_cpu = valid_mask.detach().cpu()
-            for bi in range(int(bsz)):
-                if not have_gt_meta:
-                    break
-                if bi >= len(gt_instances_batch):
-                    continue
-                gt_instances = gt_instances_batch[bi]
-                image_hw = extract_image_hw(image_hw_batch, bi)
-                if not isinstance(gt_instances, list) or image_hw is None:
-                    continue
-                orig_h, orig_w = int(image_hw[0]), int(image_hw[1])
-                if orig_h <= 0 or orig_w <= 0:
-                    continue
-                gt_instances_eval = gt_instances
-                if lr_canonicalize_enabled:
-                    (
-                        gt_instances_eval,
-                        n_swaps_gt,
-                    ) = canonicalize_lr_gt_instances(
-                        gt_instances=gt_instances,
-                        image_hw=(orig_h, orig_w),
-                        lr_pairs=list(lr_pairs),
-                        orientation_anchor_idx=list(orientation_anchor_idx),
-                        min_side_diff_px=1.0,
-                    )
-                    lr_canonical_swaps_gt += int(n_swaps_gt)
-                valid_rows = valid_mask_cpu[bi, 0].any(dim=1)
-                valid_cols = valid_mask_cpu[bi, 0].any(dim=0)
-                h_i = int(valid_rows.sum().item())
-                w_i = int(valid_cols.sum().item())
-                if h_i <= 0 or w_i <= 0:
-                    continue
-                resized_h = int(h_i) * int(patch_size)
-                resized_w = int(w_i) * int(patch_size)
-                if resized_h <= 0 or resized_w <= 0:
-                    continue
-
-                pred_xy_resized = [
-                    (float(x), float(y)) for x, y in pred_xy_cpu[bi].tolist()
-                ]
-                pred_xy_orig = [
-                    (
-                        float(x) * (float(orig_w) / float(resized_w)),
-                        float(y) * (float(orig_h) / float(resized_h)),
-                    )
-                    for x, y in pred_xy_resized
-                ]
-                overlay_pred_resized: List[Tuple[int, float, float]] = []
-                overlay_gt_resized: List[Tuple[int, float, float]] = []
-                for kpt_idx in range(int(kpt_count)):
-                    if kpt_idx >= len(pred_xy_orig):
-                        break
-                    pred_x_o, pred_y_o = pred_xy_orig[kpt_idx]
-                    overlay_pred_resized.append(
-                        (
-                            int(kpt_idx),
-                            float(pred_x_o) * (float(resized_w) / float(orig_w)),
-                            float(pred_y_o) * (float(resized_h) / float(orig_h)),
-                        )
-                    )
-                    candidates = _collect_gt_candidates(
-                        gt_instances_eval,
-                        kpt_idx=kpt_idx,
-                        image_hw=(orig_h, orig_w),
-                    )
-                    if not candidates:
-                        continue
-                    gt_x_o, gt_y_o = min(
-                        candidates,
-                        key=lambda pt: (
-                            (float(pt[0]) - float(pred_x_o)) ** 2
-                            + (float(pt[1]) - float(pred_y_o)) ** 2
-                        ),
-                    )
-                    overlay_gt_resized.append(
-                        (
-                            int(kpt_idx),
-                            float(gt_x_o) * (float(resized_w) / float(orig_w)),
-                            float(gt_y_o) * (float(resized_h) / float(orig_h)),
-                        )
-                    )
-                if (
-                    image_batch is not None
-                    and isinstance(image_batch, torch.Tensor)
-                    and len(pred_overlays) < int(pred_max)
-                ):
-                    img = image_batch[bi, :, :resized_h, :resized_w].detach().cpu()
-                    pred_overlays.append(
-                        overlay_keypoints(
-                            img,
-                            pred_idx_xy=overlay_pred_resized,
-                            gt_idx_xy=overlay_gt_resized,
-                        )
-                    )
-                if gt_instances_eval:
-                    pck_acc.update(
-                        pred_xy=pred_xy_orig,
-                        gt_instances=gt_instances_eval,
-                        image_hw=(orig_h, orig_w),
-                        lr_pairs=list(lr_pairs),
-                    )
-                conf_bi = conf[bi].detach().cpu()
-                for kpt_idx in range(int(kpt_count)):
-                    if kpt_idx >= len(pred_xy_orig):
-                        break
-                    matched = _min_error_and_scale_px(
-                        pred_xy_orig[kpt_idx],
-                        gt_instances_eval,
-                        kpt_idx=int(kpt_idx),
-                        image_hw=(orig_h, orig_w),
-                    )
-                    if matched is None:
-                        continue
-                    err_px, scale_px = matched
-                    gt_counts[kpt_idx] += 1
-                    sigma = (
-                        float(kpt_oks_sigmas[kpt_idx])
-                        if kpt_idx < len(kpt_oks_sigmas)
-                        else 0.067
-                    )
-                    det_scores[kpt_idx].append(float(conf_bi[kpt_idx].item()))
-                    det_oks[kpt_idx].append(
-                        float(
-                            oks_from_error(
-                                error_px=float(err_px),
-                                scale_px=float(scale_px),
-                                sigma=float(sigma),
-                            )
-                        )
-                    )
-
-                errors = []
-                for kpt_idx in range(int(kpt_count)):
-                    candidates = _collect_gt_candidates(
-                        gt_instances_eval,
-                        kpt_idx=kpt_idx,
-                        image_hw=(orig_h, orig_w),
-                    )
-                    if not candidates:
-                        continue
-                    err = _min_error_px(pred_xy_orig[kpt_idx], candidates)
-                    if err is not None:
-                        errors.append(float(err))
-                if not errors:
-                    continue
-                mean_err = float(sum(errors) / len(errors))
-                if image_batch is not None and isinstance(image_batch, torch.Tensor):
-                    img = image_batch[bi, :, :resized_h, :resized_w].detach().cpu()
-                    overlay = overlay_keypoints(
-                        img,
-                        pred_idx_xy=overlay_pred_resized,
-                        gt_idx_xy=overlay_gt_resized,
-                    )
-                    if len(error_samples) < int(error_max):
-                        error_samples.append((mean_err, overlay))
-                    else:
-                        error_samples.sort(key=lambda x: x[0])
-                        if mean_err > error_samples[0][0]:
-                            error_samples[0] = (mean_err, overlay)
+            else:
+                lr_canonical_swaps_gt += _evaluate_batch_gt_instances(
+                    bsz=int(bsz),
+                    kpt_count=int(kpt_count),
+                    patch_size=int(patch_size),
+                    pred_xy_cpu=pred_xy.detach().cpu(),
+                    valid_mask_cpu=valid_mask.detach().cpu(),
+                    conf=conf,
+                    gt_instances_batch=gt_instances_batch,
+                    image_hw_batch=image_hw_batch,
+                    image_batch=image_batch,
+                    lr_canonicalize_enabled=lr_canonicalize_enabled,
+                    lr_pairs=lr_pairs,
+                    orientation_anchor_idx=orientation_anchor_idx,
+                    kpt_oks_sigmas=kpt_oks_sigmas,
+                    pck_acc=pck_acc,
+                    gt_counts=gt_counts,
+                    det_scores=det_scores,
+                    det_oks=det_oks,
+                    pred_overlays=pred_overlays,
+                    pred_max=int(pred_max),
+                    error_samples=error_samples,
+                    error_max=int(error_max),
+                )
 
             if log_interval > 0 and (
                 (n_val % int(log_interval)) == 0
@@ -690,29 +818,22 @@ def evaluate_validation_epoch(
                     (100.0 * float(n_val) / max(1.0, float(resolved_val_steps_total))),
                 )
 
-        denom_dice = (2.0 * tp + fp + fn).clamp(min=1e-8)
-        dice_inf = (2.0 * tp) / denom_dice
-        iou_inf = tp / (tp + fp + fn).clamp(min=1e-8)
-        precision_inf = tp / (tp + fp).clamp(min=1e-8)
-        recall_inf = tp / (tp + fn).clamp(min=1e-8)
-        valid_kpt_inf = (tp + fn) > 0
-        if bool(valid_kpt_inf.any().item()):
-            dice_mean = float(dice_inf[valid_kpt_inf].mean().item())
-            iou_mean = float(iou_inf[valid_kpt_inf].mean().item())
-            precision_mean = float(precision_inf[valid_kpt_inf].mean().item())
-            recall_mean = float(recall_inf[valid_kpt_inf].mean().item())
-            peak_dist_px = (peak_dist_sum / peak_dist_count.clamp(min=1.0))[
-                valid_kpt_inf
-            ]
-            peak_dist_px_mean = float(peak_dist_px.mean().item())
-        else:
-            dice_mean = float(dice_inf.mean().item())
-            iou_mean = float(iou_inf.mean().item())
-            precision_mean = float(precision_inf.mean().item())
-            recall_mean = float(recall_inf.mean().item())
-            peak_dist_px_mean = float(
-                (peak_dist_sum / peak_dist_count.clamp(min=1.0)).mean().item()
-            )
+        (
+            dice_inf,
+            iou_inf,
+            valid_kpt_inf,
+            dice_mean,
+            iou_mean,
+            precision_mean,
+            recall_mean,
+            peak_dist_px_mean,
+        ) = _summarize_mask_metrics(
+            tp=tp,
+            fp=fp,
+            fn=fn,
+            peak_dist_sum=peak_dist_sum,
+            peak_dist_count=peak_dist_count,
+        )
 
     # Materialize standard (non-inference) tensors outside torch.inference_mode().
     dice = dice_inf.detach().clone()

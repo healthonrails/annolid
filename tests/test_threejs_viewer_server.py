@@ -5,7 +5,7 @@ import gc
 import json
 import os
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener
 
 import pytest
 
@@ -29,6 +29,11 @@ from annolid.gui.widgets.webengine_lifecycle import (  # noqa: E402
 )
 
 _QAPP = None
+_LOOPBACK_OPENER = build_opener(ProxyHandler({}))
+
+
+def _open_loopback(url: str, *, timeout: float = 5.0):
+    return _LOOPBACK_OPENER.open(url, timeout=timeout)
 
 
 def test_prune_threejs_http_tokens_removes_expired_and_limits_size() -> None:
@@ -150,7 +155,7 @@ def test_threejs_allowed_assets_include_runtime_modules() -> None:
 )
 def test_two_mice_modules_are_served_by_the_desktop_viewer(filename):
     base_url = srv._ensure_threejs_http_server()  # noqa: SLF001
-    with urlopen(f"{base_url}/threejs/{filename}", timeout=5) as response:
+    with _open_loopback(f"{base_url}/threejs/{filename}", timeout=5) as response:
         assert response.status == 200
         expected_type = "html" if filename.endswith(".html") else "javascript"
         assert expected_type in response.headers["Content-Type"]
@@ -239,7 +244,9 @@ def test_swarm_visualizer_smoke_loads_latency_dom() -> None:
     )
 
     base_url = srv._ensure_threejs_http_server()  # noqa: SLF001
-    with urlopen(f"{base_url}/threejs/swarm_visualizer.html", timeout=5) as response:
+    with _open_loopback(
+        f"{base_url}/threejs/swarm_visualizer.html", timeout=5
+    ) as response:
         visualizer_html = response.read().decode("utf-8")
     assert 'id="detail-latency"' in visualizer_html
 
