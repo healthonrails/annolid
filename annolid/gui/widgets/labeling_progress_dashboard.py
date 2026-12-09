@@ -14,7 +14,7 @@ from annolid.datasets.label_index_stats import (
     load_label_stats_snapshot,
 )
 from annolid.datasets.labelme_collection import default_label_index_path
-from annolid.infrastructure import AnnotationStore, load_labelme_json
+from annolid.infrastructure import iter_dual_source_frame_records
 
 
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
@@ -171,8 +171,6 @@ def analyze_labeling_project(
     shape_type_counter: Counter[str] = Counter()
     day_activity: Dict[date, int] = defaultdict(int)
 
-    seen_store_frames: set[tuple[Path, int]] = set()
-
     def _accumulate_payload(payload: dict, stat_path: Path) -> None:
         nonlocal total_annotation_files, labeled_files, negative_files
         nonlocal total_shapes, created_files, edited_files
@@ -214,42 +212,12 @@ def analyze_labeling_project(
         except OSError:
             return
 
-    for json_path in annotation_root.rglob("*.json"):
-        if not json_path.is_file():
-            continue
-        try:
-            payload = load_labelme_json(json_path)
-        except Exception:
-            continue
-        if not isinstance(payload, dict):
-            continue
-        if not isinstance(payload.get("shapes"), list):
-            continue
-        frame_num = AnnotationStore.frame_number_from_path(json_path)
-        if frame_num is not None:
-            seen_store_frames.add((json_path.parent.resolve(), int(frame_num)))
-        _accumulate_payload(payload, json_path)
-
-    for store_path in sorted(annotation_root.rglob(f"*{AnnotationStore.STORE_SUFFIX}")):
-        if not store_path.is_file():
-            continue
-        store_dir = store_path.parent.resolve()
-        try:
-            records = AnnotationStore(store_path).iter_records()
-        except Exception:
-            continue
-        for frame_num, payload in records.items():
-            if not isinstance(payload, dict):
-                continue
-            try:
-                frame_key = (store_dir, int(frame_num))
-            except (TypeError, ValueError):
-                frame_key = None
-            if frame_key is not None and frame_key in seen_store_frames:
-                continue
-            if frame_key is not None:
-                seen_store_frames.add(frame_key)
-            _accumulate_payload(payload, store_path)
+    for _frame_path, _frame_num, payload, stat_path in iter_dual_source_frame_records(
+        annotation_root,
+        recursive=True,
+        canonical_store_only=False,
+    ):
+        _accumulate_payload(payload, stat_path)
 
     if edited_files <= 0 and total_annotation_files > 0:
         # ctime semantics vary by platform; keep split stable.

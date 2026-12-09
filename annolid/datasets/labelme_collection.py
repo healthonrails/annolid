@@ -18,6 +18,7 @@ import yaml
 from annolid.utils.annotation_store import (
     AnnotationStore,
     AnnotationStoreError,
+    iter_dual_source_frame_paths,
     load_labelme_json,
 )
 from annolid.utils.atomic_io import atomic_write_json, atomic_write_text, install_file
@@ -478,75 +479,13 @@ def collect_labelme_pair(
     )
 
 
-def _virtual_json_path_for_store_frame(
-    store_path: Path,
-    frame_num: int,
-    record: Optional[Dict[str, object]] = None,
-) -> Path:
-    store_dir = store_path.parent
-    if isinstance(record, dict):
-        raw_image_path = record.get("imagePath")
-        if (
-            isinstance(raw_image_path, str)
-            and raw_image_path.strip()
-            and "/" not in raw_image_path
-            and "\\" not in raw_image_path
-            and ".." not in raw_image_path
-        ):
-            candidate = (
-                store_dir / Path(raw_image_path.strip()).with_suffix(".json").name
-            )
-            if AnnotationStore.frame_number_from_path(candidate) == int(frame_num):
-                return candidate
-    return store_dir / f"{store_dir.name}_{int(frame_num):09d}.json"
-
-
 def iter_labelme_json_files(source: Path, *, recursive: bool = True) -> Iterator[Path]:
-    source = Path(source)
-    if source.is_file() and source.suffix.lower() == ".json":
-        if not is_non_labelme_json(source):
-            yield source
-        return
-    if not source.exists():
-        return
-    globber = source.rglob if recursive else source.glob
-    seen_store_frames: Set[Tuple[Path, int]] = set()
-    for path in globber("*.json"):
-        if is_non_labelme_json(path):
-            continue
-        frame_num = AnnotationStore.frame_number_from_path(path)
-        if frame_num is not None:
-            try:
-                seen_store_frames.add((path.parent.resolve(), int(frame_num)))
-            except OSError:
-                seen_store_frames.add((path.parent, int(frame_num)))
-        yield path
-
-    for store_path in sorted(globber(f"*{AnnotationStore.STORE_SUFFIX}")):
-        if not store_path.is_file():
-            continue
-        expected_name = f"{store_path.parent.name}{AnnotationStore.STORE_SUFFIX}"
-        if store_path.name != expected_name:
-            continue
-        try:
-            store_dir_key = store_path.parent.resolve()
-        except OSError:
-            store_dir_key = store_path.parent
-        try:
-            records = AnnotationStore(store_path).iter_records()
-        except Exception:
-            continue
-        for frame_num in sorted(records):
-            frame_key = (store_dir_key, int(frame_num))
-            if frame_key in seen_store_frames:
-                continue
-            seen_store_frames.add(frame_key)
-            record = records.get(frame_num)
-            yield _virtual_json_path_for_store_frame(
-                store_path,
-                int(frame_num),
-                record if isinstance(record, dict) else None,
-            )
+    yield from iter_dual_source_frame_paths(
+        Path(source),
+        recursive=recursive,
+        exclude_json=is_non_labelme_json,
+        canonical_store_only=True,
+    )
 
 
 def iter_labelme_pairs(

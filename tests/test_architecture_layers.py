@@ -543,10 +543,7 @@ def test_execution_paths_use_layer_imports() -> None:
         repo_root / "annolid" / "gui" / "widgets" / "labeling_progress_dashboard.py"
     ).read_text(encoding="utf-8")
     assert _imports_symbol_from(
-        labeling_progress, "annolid.infrastructure", "load_labelme_json"
-    )
-    assert _imports_symbol_from(
-        labeling_progress, "annolid.infrastructure", "AnnotationStore"
+        labeling_progress, "annolid.infrastructure", "iter_dual_source_frame_records"
     )
 
     convert_dlc_dialog = (

@@ -15,7 +15,7 @@ from annolid.datasets.polygon_utils import (
     load_annotation,
     resample_polygon,
 )
-from annolid.utils.annotation_store import AnnotationStore
+from annolid.utils.annotation_store import iter_dual_source_frame_records
 from annolid.utils.logger import logger
 
 __all__ = [
@@ -60,47 +60,23 @@ def process_sequence(
 ) -> Dict[str, List[List[List[float]]]]:
     """Process frame annotations from discrete JSON files and AnnotationStore NDJSON."""
     frames_by_key: Dict[tuple[int, int, str], List[List[List[float]]]] = {}
-    seen_frame_numbers: set[int] = set()
-
-    for json_file in sorted(sequence_path.glob("*.json")):
-        keypoints = extract_polygons_from_frame(json_file, num_points)
-        if keypoints is None:
-            logger.warning("Skipping frame %s due to extraction error.", json_file)
+    for frame_path, frame_num, payload, _stat_path in iter_dual_source_frame_records(
+        sequence_path,
+        recursive=False,
+        canonical_store_only=False,
+    ):
+        if not isinstance(payload.get("shapes"), list):
             continue
-        frame_num = AnnotationStore.frame_number_from_path(json_file)
+        keypoints = _extract_polygons_from_payload(
+            payload,
+            num_points,
+            context=str(frame_path),
+        )
         if frame_num is not None:
-            seen_frame_numbers.add(int(frame_num))
-            key = (0, int(frame_num), json_file.name)
+            key = (0, int(frame_num), frame_path.name)
         else:
-            key = (1, 0, json_file.name)
+            key = (1, 0, frame_path.name)
         frames_by_key[key] = keypoints
-
-    for store_path in sorted(sequence_path.glob(f"*{AnnotationStore.STORE_SUFFIX}")):
-        if not store_path.is_file():
-            continue
-        try:
-            records = AnnotationStore(store_path).iter_records()
-        except Exception as exc:
-            logger.warning(
-                "Skipping annotation store %s due to read error: %s",
-                store_path,
-                exc,
-            )
-            continue
-        for frame_num in sorted(records):
-            if int(frame_num) in seen_frame_numbers:
-                continue
-            payload = records[frame_num]
-            if not isinstance(payload, dict):
-                continue
-            seen_frame_numbers.add(int(frame_num))
-            frames_by_key[(0, int(frame_num), f"{store_path.name}#{frame_num}")] = (
-                _extract_polygons_from_payload(
-                    payload,
-                    num_points,
-                    context=f"{store_path}#{frame_num}",
-                )
-            )
 
     frames_keypoints = [frames_by_key[k] for k in sorted(frames_by_key)]
     return {"keypoints": frames_keypoints}

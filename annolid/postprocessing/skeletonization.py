@@ -1,13 +1,16 @@
 import os
 import argparse
-import glob
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from annolid.annotation.labelme2binarymasks import LabelMeProcessor
-from annolid.utils.annotation_store import AnnotationStore, load_labelme_json
+from annolid.utils.annotation_store import (
+    AnnotationStore,
+    iter_dual_source_frame_paths,
+    load_labelme_json,
+)
 
 try:
     from scipy.ndimage import (
@@ -701,46 +704,14 @@ def main(input_folder: str, instance_names: List[str]) -> Dict[str, int]:
         Summary containing ``processed_files`` and ``points_written``.
     """
     json_files = sorted(
-        glob.glob(os.path.join(input_folder, "**/*.json"), recursive=True)
+        str(p)
+        for p in iter_dual_source_frame_paths(
+            input_folder,
+            recursive=True,
+            exclude_json=lambda path: _is_metadata_json(str(path)),
+            canonical_store_only=True,
+        )
     )
-    seen_store_frames: set[Tuple[Path, int]] = set()
-    for jf in json_files:
-        jf_path = Path(jf)
-        frame_num = AnnotationStore.frame_number_from_path(jf_path)
-        if frame_num is not None:
-            try:
-                seen_store_frames.add((jf_path.parent.resolve(), int(frame_num)))
-            except OSError:
-                seen_store_frames.add((jf_path.parent, int(frame_num)))
-
-    input_root = Path(input_folder)
-    if input_root.is_dir():
-        for store_path in sorted(input_root.rglob(f"*{AnnotationStore.STORE_SUFFIX}")):
-            if not store_path.is_file():
-                continue
-            expected_name = f"{store_path.parent.name}{AnnotationStore.STORE_SUFFIX}"
-            if store_path.name != expected_name:
-                continue
-            try:
-                store_dir_key = store_path.parent.resolve()
-            except OSError:
-                store_dir_key = store_path.parent
-            try:
-                frame_nums = sorted(AnnotationStore(store_path).iter_records())
-            except Exception:
-                continue
-            for frame_num in frame_nums:
-                key = (store_dir_key, int(frame_num))
-                if key in seen_store_frames:
-                    continue
-                seen_store_frames.add(key)
-                json_files.append(
-                    str(
-                        store_path.parent
-                        / f"{store_path.parent.name}_{int(frame_num):09d}.json"
-                    )
-                )
-        json_files.sort()
     ground_truth_keypoints = None
     processed_files = 0
     points_written = 0

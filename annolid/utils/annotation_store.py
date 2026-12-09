@@ -1834,6 +1834,204 @@ class AnnotationStore:
         )
 
 
+def _virtual_json_path_for_store_frame(
+    store_path: Path,
+    frame_num: int,
+    record: Optional[Mapping[str, Any]] = None,
+) -> Path:
+    store_dir = store_path.parent
+    if isinstance(record, Mapping):
+        raw_image_path = record.get("imagePath")
+        if (
+            isinstance(raw_image_path, str)
+            and raw_image_path.strip()
+            and "/" not in raw_image_path
+            and "\\" not in raw_image_path
+            and ".." not in raw_image_path
+        ):
+            candidate = (
+                store_dir / Path(raw_image_path.strip()).with_suffix(".json").name
+            )
+            if AnnotationStore.frame_number_from_path(candidate) == int(frame_num):
+                return candidate
+    return store_dir / f"{store_dir.name}_{int(frame_num):09d}.json"
+
+
+def _sorted_int_store_records(
+    records: Mapping[Any, Any],
+) -> list[Tuple[int, Any]]:
+    int_items: list[Tuple[int, Any]] = []
+    for raw_key, record in records.items():
+        try:
+            int_key = int(raw_key)
+        except (TypeError, ValueError):
+            continue
+        int_items.append((int_key, record))
+    int_items.sort(key=lambda item: item[0])
+    return int_items
+
+
+def iter_dual_source_frame_paths(
+    root: Union[str, Path],
+    *,
+    recursive: bool = True,
+    exclude_json: Optional[Callable[[Path], bool]] = None,
+    canonical_store_only: bool = True,
+) -> Iterable[Path]:
+    """Yield disk ``*.json`` paths followed by NDJSON-only virtual frame paths.
+
+    Disk ``.json`` seeds always take precedence over records with the same
+    ``(directory, frame_number)`` in sibling ``*_annotations.ndjson`` stores.
+    """
+    root_path = Path(root)
+    if root_path.is_file() and root_path.suffix.lower() == ".json":
+        if exclude_json is None or not exclude_json(root_path):
+            yield root_path
+        return
+    if not root_path.exists():
+        return
+
+    globber = root_path.rglob if recursive else root_path.glob
+    seen_store_frames: Set[Tuple[Path, int]] = set()
+    for path in sorted(globber("*.json")):
+        if not path.is_file():
+            continue
+        if exclude_json is not None and exclude_json(path):
+            continue
+        frame_num = AnnotationStore.frame_number_from_path(path)
+        if frame_num is not None:
+            try:
+                seen_store_frames.add((path.parent.resolve(), int(frame_num)))
+            except OSError:
+                seen_store_frames.add((path.parent, int(frame_num)))
+        yield path
+
+    for store_path in sorted(globber(f"*{AnnotationStore.STORE_SUFFIX}")):
+        if not store_path.is_file():
+            continue
+        if canonical_store_only:
+            expected_name = f"{store_path.parent.name}{AnnotationStore.STORE_SUFFIX}"
+            if store_path.name != expected_name:
+                continue
+        try:
+            store_dir_key = store_path.parent.resolve()
+        except OSError:
+            store_dir_key = store_path.parent
+        try:
+            records = AnnotationStore(store_path).iter_records()
+        except Exception:
+            logger.debug(
+                "Skipping unreadable annotation store %s during frame scan",
+                store_path,
+                exc_info=True,
+            )
+            continue
+        for frame_num, record in _sorted_int_store_records(records):
+            frame_key = (store_dir_key, frame_num)
+            if frame_key in seen_store_frames:
+                continue
+            seen_store_frames.add(frame_key)
+            vpath = _virtual_json_path_for_store_frame(
+                store_path,
+                frame_num,
+                record if isinstance(record, Mapping) else None,
+            )
+            if exclude_json is not None and exclude_json(vpath):
+                continue
+            yield vpath
+
+
+def iter_dual_source_frame_records(
+    root: Union[str, Path],
+    *,
+    recursive: bool = True,
+    exclude_json: Optional[Callable[[Path], bool]] = None,
+    canonical_store_only: bool = False,
+) -> Iterable[Tuple[Path, Optional[int], Dict[str, Any], Path]]:
+    """Yield ``(frame_path, frame_num, payload, stat_path)`` across disk JSON + NDJSON.
+
+    Disk ``.json`` seeds are yielded first and take precedence over records with
+    the same ``(directory, frame_number)`` in ``*_annotations.ndjson`` stores.
+    """
+    root_path = Path(root)
+    if root_path.is_file() and root_path.suffix.lower() == ".json":
+        if exclude_json is not None and exclude_json(root_path):
+            return
+        try:
+            payload = load_labelme_json(root_path)
+        except Exception:
+            logger.debug(
+                "Skipping unreadable LabelMe JSON %s during dual-source scan",
+                root_path,
+                exc_info=True,
+            )
+            return
+        if isinstance(payload, dict):
+            frame_num = AnnotationStore.frame_number_from_path(root_path)
+            yield root_path, frame_num, payload, root_path
+        return
+    if not root_path.exists():
+        return
+
+    globber = root_path.rglob if recursive else root_path.glob
+    seen_store_frames: Set[Tuple[Path, int]] = set()
+    for json_path in sorted(globber("*.json")):
+        if not json_path.is_file():
+            continue
+        if exclude_json is not None and exclude_json(json_path):
+            continue
+        try:
+            payload = load_labelme_json(json_path)
+        except Exception:
+            logger.debug(
+                "Skipping unreadable LabelMe JSON %s during dual-source scan",
+                json_path,
+                exc_info=True,
+            )
+            continue
+        if not isinstance(payload, dict):
+            continue
+        frame_num = AnnotationStore.frame_number_from_path(json_path)
+        if frame_num is not None:
+            try:
+                seen_store_frames.add((json_path.parent.resolve(), int(frame_num)))
+            except OSError:
+                seen_store_frames.add((json_path.parent, int(frame_num)))
+        yield json_path, frame_num, payload, json_path
+
+    for store_path in sorted(globber(f"*{AnnotationStore.STORE_SUFFIX}")):
+        if not store_path.is_file():
+            continue
+        if canonical_store_only:
+            expected_name = f"{store_path.parent.name}{AnnotationStore.STORE_SUFFIX}"
+            if store_path.name != expected_name:
+                continue
+        try:
+            store_dir_key = store_path.parent.resolve()
+        except OSError:
+            store_dir_key = store_path.parent
+        try:
+            records = AnnotationStore(store_path).iter_records()
+        except Exception:
+            logger.debug(
+                "Skipping unreadable annotation store %s during dual-source scan",
+                store_path,
+                exc_info=True,
+            )
+            continue
+        for int_frame, payload in _sorted_int_store_records(records):
+            if not isinstance(payload, dict):
+                continue
+            frame_key = (store_dir_key, int_frame)
+            if frame_key in seen_store_frames:
+                continue
+            seen_store_frames.add(frame_key)
+            vpath = _virtual_json_path_for_store_frame(store_path, int_frame, payload)
+            if exclude_json is not None and exclude_json(vpath):
+                continue
+            yield vpath, int_frame, payload, store_path
+
+
 install_labelme_json_store_hook()
 
 
@@ -1859,6 +2057,8 @@ __all__ = [
     "frame_number_from_raw_line",
     "install_labelme_json_store_hook",
     "is_legacy_frameless_raw_bytes",
+    "iter_dual_source_frame_paths",
+    "iter_dual_source_frame_records",
     "iter_updated_ndjson_lines",
     "legacy_frame_for_index",
     "load_labelme_json",
