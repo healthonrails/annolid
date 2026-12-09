@@ -133,7 +133,9 @@ class CsvConversionController:
                             exc_info=True,
                         )
 
-            QtCore.QTimer.singleShot(0, _emit_start)
+            from annolid.gui.qt_threads import safe_single_shot
+
+            safe_single_shot(self._window, 0, _emit_start)
         except Exception as exc:
             from annolid.gui.qt_threads import retire_thread
 

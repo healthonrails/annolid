@@ -1990,7 +1990,7 @@ class Labelme2YOLO:
             base = base[:-5]
         txt_path = os.path.join(label_folder_path, target_dir, f"{base}.txt")
 
-        with open(txt_path, "w+") as f:
+        with open(txt_path, "w+", encoding="utf-8") as f:
             # Write each YOLO object as a line in the label file
             for label, points in yolo_objects:
                 points = [str(item) for item in points]

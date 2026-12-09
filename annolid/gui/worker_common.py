@@ -362,7 +362,7 @@ class ProcessVideosWorker(QThread):
 
                     # Save response to a text file
                     response_file = Path(video_path).with_suffix(".txt")
-                    with open(response_file, "w") as f:
+                    with open(response_file, "w", encoding="utf-8") as f:
                         f.write(response)
 
                     # Emit progress

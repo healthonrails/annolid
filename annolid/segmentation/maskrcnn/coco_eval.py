@@ -255,7 +255,8 @@ def loadRes(self, resFile):
     # print('Loading and preparing results...')
     # tic = time.time()
     if isinstance(resFile, torch._six.string_classes):
-        anns = json.load(open(resFile))
+        with open(resFile, encoding="utf-8") as f:
+            anns = json.load(f)
     elif isinstance(resFile, np.ndarray):
         anns = self.loadNumpyAnnotations(resFile)
     else:

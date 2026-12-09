@@ -112,7 +112,7 @@ class TrackAllWorker(QThread):
             return []
 
         try:
-            with open(sidecar_path, "r") as f:
+            with open(sidecar_path, "r", encoding="utf-8") as f:
                 raw_segments = json.load(f)
         except Exception as exc:
             self.logger.error(

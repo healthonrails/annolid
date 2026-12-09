@@ -398,7 +398,9 @@ class FileDockMixin:
         if callable(dispatch):
             dispatch(_flush_if_alive)
             return
-        QtCore.QTimer.singleShot(0, _flush_if_alive)
+        from annolid.gui.qt_threads import safe_single_shot
+
+        safe_single_shot(self, 0, _flush_if_alive)
 
     def _flush_file_dock_pending(self) -> None:
         self._file_dock_flush_scheduled = False

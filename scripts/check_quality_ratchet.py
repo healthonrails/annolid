@@ -117,6 +117,281 @@ def _is_sys_modules_annolid_get(node: ast.Call) -> bool:
     )
 
 
+_TEXT_MODE_CHARS = frozenset("waxrt+")
+_TEXT_READ_MODES = frozenset({"r", "rt", "tr", "r+", "+r", "rt+", "r+t"})
+_REQUESTS_HTTP_METHODS = frozenset(
+    {"get", "post", "put", "delete", "head", "patch", "request"}
+)
+_SAFE_YAML_LOADERS = frozenset({"SafeLoader", "CSafeLoader", "BaseLoader"})
+
+
+def _is_text_write_mode_literal(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    if not (1 <= len(value) <= 3):
+        return None
+    if not set(value).issubset(_TEXT_MODE_CHARS):
+        return None
+    if any(ch in value for ch in ("w", "a", "x")) and "b" not in value:
+        return value
+    return None
+
+
+def _is_text_read_mode_literal(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    if value in _TEXT_READ_MODES:
+        return value
+    return None
+
+
+def _extract_open_mode(
+    node: ast.Call,
+) -> tuple[bool, bool, ast.AST | None]:
+    """Return ``(is_open_call, is_builtin_or_io, mode_node)`` for open/Path.open calls."""
+    fn = node.func
+    is_builtin_open = isinstance(fn, ast.Name) and fn.id == "open"
+    is_io_open = (
+        isinstance(fn, ast.Attribute)
+        and fn.attr == "open"
+        and isinstance(fn.value, ast.Name)
+        and fn.value.id == "io"
+    )
+    is_path_open = (
+        isinstance(fn, ast.Attribute)
+        and fn.attr == "open"
+        and not is_io_open
+        and not any(kw.arg in {"name", "file"} for kw in node.keywords)
+    )
+    if not (is_builtin_open or is_io_open or is_path_open):
+        return False, False, None
+
+    mode_node: ast.AST | None = None
+    if is_builtin_open or is_io_open:
+        mode_node = node.args[1] if len(node.args) >= 2 else None
+        for kw in node.keywords:
+            if kw.arg == "mode":
+                mode_node = kw.value
+        return True, True, mode_node
+
+    # Path.open(mode='r', ...) passes mode as args[0] or keyword mode= with
+    # zero positional args; multi-arg calls like zf.open(member, 'w') or
+    # zarr.open(path, mode='w') pass a path/member as args[0] and are excluded.
+    if len(node.args) == 1:
+        mode_node = node.args[0]
+    elif len(node.args) == 0:
+        for kw in node.keywords:
+            if kw.arg == "mode":
+                mode_node = kw.value
+    return True, False, mode_node
+
+
+def _is_text_write_open_missing_encoding(node: ast.Call) -> str | None:
+    if any(kw.arg == "encoding" for kw in node.keywords):
+        return None
+    is_open, _is_builtin_or_io, mode_node = _extract_open_mode(node)
+    if not is_open or not isinstance(mode_node, ast.Constant):
+        return None
+    return _is_text_write_mode_literal(mode_node.value)
+
+
+def _is_text_read_open_missing_encoding(node: ast.Call) -> str | None:
+    if any(kw.arg == "encoding" for kw in node.keywords):
+        return None
+    is_open, is_builtin_or_io, mode_node = _extract_open_mode(node)
+    if not is_open:
+        return None
+    if mode_node is None:
+        # Builtin open(path) defaults to text mode 'r'; zero-arg obj.open()
+        # (e.g. QDialog.open()) is not a file read and is excluded.
+        return "r" if is_builtin_or_io else None
+    if not isinstance(mode_node, ast.Constant):
+        return None
+    return _is_text_read_mode_literal(mode_node.value)
+
+
+def _yaml_loader_is_safe(node: ast.Call) -> bool:
+    loader_expr: ast.AST | None = node.args[1] if len(node.args) >= 2 else None
+    for kw in node.keywords:
+        if kw.arg == "Loader":
+            loader_expr = kw.value
+    if isinstance(loader_expr, ast.Name):
+        return loader_expr.id in _SAFE_YAML_LOADERS
+    if isinstance(loader_expr, ast.Attribute):
+        return loader_expr.attr in _SAFE_YAML_LOADERS
+    return False
+
+
+def _check_io_and_security_call(node: ast.Call, rel: str) -> List[RatchetViolation]:
+    violations: List[RatchetViolation] = []
+    fn = node.func
+    kw_names = {kw.arg for kw in node.keywords}
+
+    missing_write_mode = _is_text_write_open_missing_encoding(node)
+    if missing_write_mode is not None:
+        violations.append(
+            RatchetViolation(
+                rule="text_write_missing_encoding",
+                path=rel,
+                line=node.lineno,
+                message=(
+                    f"Pass encoding='utf-8' to text-mode open(..., {missing_write_mode!r}) "
+                    "to avoid locale-dependent encoding corruption."
+                ),
+            )
+        )
+    elif (
+        isinstance(fn, ast.Attribute)
+        and fn.attr == "write_text"
+        and "encoding" not in kw_names
+    ):
+        violations.append(
+            RatchetViolation(
+                rule="text_write_missing_encoding",
+                path=rel,
+                line=node.lineno,
+                message=(
+                    "Pass encoding='utf-8' to Path.write_text() "
+                    "to avoid locale-dependent encoding corruption."
+                ),
+            )
+        )
+
+    missing_read_mode = _is_text_read_open_missing_encoding(node)
+    if missing_read_mode is not None:
+        violations.append(
+            RatchetViolation(
+                rule="text_read_missing_encoding",
+                path=rel,
+                line=node.lineno,
+                message=(
+                    f"Pass encoding='utf-8' to text-mode open(..., {missing_read_mode!r}) "
+                    "to avoid locale-dependent decoding failures."
+                ),
+            )
+        )
+    elif (
+        isinstance(fn, ast.Attribute)
+        and fn.attr == "read_text"
+        and "encoding" not in kw_names
+    ):
+        violations.append(
+            RatchetViolation(
+                rule="text_read_missing_encoding",
+                path=rel,
+                line=node.lineno,
+                message=(
+                    "Pass encoding='utf-8' to Path.read_text() "
+                    "to avoid locale-dependent decoding failures."
+                ),
+            )
+        )
+
+    if (
+        isinstance(fn, ast.Attribute)
+        and fn.attr == "load"
+        and isinstance(fn.value, ast.Name)
+        and fn.value.id == "yaml"
+        and not _yaml_loader_is_safe(node)
+    ):
+        violations.append(
+            RatchetViolation(
+                rule="unsafe_yaml_load",
+                path=rel,
+                line=node.lineno,
+                message="Use yaml.safe_load() (or Loader=yaml.SafeLoader) instead of unsafe yaml.load().",
+            )
+        )
+
+    if (
+        isinstance(fn, ast.Attribute)
+        and fn.attr == "system"
+        and isinstance(fn.value, ast.Name)
+        and fn.value.id == "os"
+    ):
+        violations.append(
+            RatchetViolation(
+                rule="unsafe_os_system",
+                path=rel,
+                line=node.lineno,
+                message="Avoid os.system(); use subprocess.run([...], timeout=...) with an explicit argument list.",
+            )
+        )
+
+    for kw in node.keywords:
+        if (
+            kw.arg == "shell"
+            and isinstance(kw.value, ast.Constant)
+            and kw.value.value is True
+        ):
+            violations.append(
+                RatchetViolation(
+                    rule="subprocess_shell_true",
+                    path=rel,
+                    line=node.lineno,
+                    message="Avoid shell=True; pass an explicit argv list with timeout=.",
+                )
+            )
+            break
+
+    if isinstance(fn, ast.Attribute) and fn.attr == "extractall":
+        violations.append(
+            RatchetViolation(
+                rule="unsafe_extractall",
+                path=rel,
+                line=node.lineno,
+                message="Avoid archive .extractall(); validate each member against path traversal before writing.",
+            )
+        )
+
+    if (
+        isinstance(fn, ast.Attribute)
+        and fn.attr in {"load", "loads"}
+        and isinstance(fn.value, ast.Name)
+        and fn.value.id == "pickle"
+    ):
+        violations.append(
+            RatchetViolation(
+                rule="unsafe_pickle_load",
+                path=rel,
+                line=node.lineno,
+                message="Avoid pickle.load()/pickle.loads(); use JSON/NDJSON or safe_torch_load().",
+            )
+        )
+
+    fn_attr = (
+        fn.attr
+        if isinstance(fn, ast.Attribute)
+        else (fn.id if isinstance(fn, ast.Name) else "")
+    )
+    if fn_attr == "urlopen" and "timeout" not in kw_names and len(node.args) < 3:
+        violations.append(
+            RatchetViolation(
+                rule="network_missing_timeout",
+                path=rel,
+                line=node.lineno,
+                message="Pass an explicit timeout= argument to urlopen().",
+            )
+        )
+    elif (
+        isinstance(fn, ast.Attribute)
+        and isinstance(fn.value, ast.Name)
+        and fn.value.id == "requests"
+        and fn.attr in _REQUESTS_HTTP_METHODS
+        and "timeout" not in kw_names
+    ):
+        violations.append(
+            RatchetViolation(
+                rule="network_missing_timeout",
+                path=rel,
+                line=node.lineno,
+                message=f"Pass an explicit timeout= argument to requests.{fn.attr}().",
+            )
+        )
+
+    return violations
+
+
 def _check_file(
     py_path: Path,
     *,
@@ -314,7 +589,9 @@ def _check_file(
                         ),
                     )
                 )
+            violations.extend(_check_io_and_security_call(node, rel))
 
+    violations.sort(key=lambda v: (v.path, v.line, v.rule))
     return violations
 
 

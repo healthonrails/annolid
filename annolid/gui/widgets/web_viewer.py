@@ -332,13 +332,17 @@ def _build_annolid_webengine_page_class():
                     if callable(callback):
                         with contextlib.suppress(Exception):
                             callback(target)
-                QtCore.QTimer.singleShot(0, _dispose_popup)
+                from annolid.gui.qt_threads import safe_single_shot
+
+                safe_single_shot(page, 0, _dispose_popup)
 
             with contextlib.suppress(Exception):
                 page.urlChanged.connect(_forward_url)
             # Reap orphan blank popups if urlChanged never fires.
             with contextlib.suppress(Exception):
-                QtCore.QTimer.singleShot(5000, _dispose_popup)
+                from annolid.gui.qt_threads import safe_single_shot
+
+                safe_single_shot(page, 5000, _dispose_popup)
             return page
 
         def _cleanup_console_seen(self) -> None:
@@ -1777,7 +1781,9 @@ class WebViewerWidget(QtWidgets.QWidget):
                 if original is not None:
                     clipboard.setText(original)
 
-        QtCore.QTimer.singleShot(120, consume)
+        from annolid.gui.qt_threads import safe_single_shot
+
+        safe_single_shot(self, 120, consume)
 
     @QtCore.Slot(QtCore.QPoint)
     def _show_context_menu(self, position: QtCore.QPoint) -> None:

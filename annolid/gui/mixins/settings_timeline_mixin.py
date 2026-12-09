@@ -111,7 +111,9 @@ class SettingsTimelineMixin:
                 except RuntimeError:
                     return
 
-            QtCore.QTimer.singleShot(0, _restore_window_size)
+            from annolid.gui.qt_threads import safe_single_shot
+
+            safe_single_shot(self, 0, _restore_window_size)
 
         def _apply_dock_sizes_if_alive() -> None:
             win = weak_self()
@@ -122,7 +124,9 @@ class SettingsTimelineMixin:
             except RuntimeError:
                 return
 
-        QtCore.QTimer.singleShot(0, _apply_dock_sizes_if_alive)
+        from annolid.gui.qt_threads import safe_single_shot
+
+        safe_single_shot(self, 0, _apply_dock_sizes_if_alive)
 
     def _apply_fixed_dock_sizes(self) -> None:
         """Set sensible initial dock sizes while keeping docks user-resizable."""

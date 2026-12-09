@@ -1243,7 +1243,7 @@ class LabelCollectionDialog(QtWidgets.QDialog):
                 if image_path is None:
                     status = "missing_image"
 
-                with open(jf, "r") as f:
+                with open(jf, "r", encoding="utf-8") as f:
                     data = json.load(f)
 
                 shapes = data.get("shapes", [])

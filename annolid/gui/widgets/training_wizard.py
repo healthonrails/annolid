@@ -528,7 +528,11 @@ class SelectDatasetPage(QtWidgets.QWizardPage):
             return 0
         extensions = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
         if path.is_file():
-            return sum(1 for line in path.read_text().splitlines() if line.strip())
+            return sum(
+                1
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            )
         return sum(1 for f in path.iterdir() if f.suffix.lower() in extensions)
 
     def _count_labelme_items(self, entry: object, base: Path) -> int:

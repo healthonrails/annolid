@@ -1024,7 +1024,9 @@ class DinoKPSEGTrainingManager(BaseTrainingManager):
         bridge.connect(worker.finished_signal, on_finished, arity=1)
         worker.finished_signal.connect(thread.quit, QtCore.Qt.DirectConnection)
         thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
-        QtCore.QTimer.singleShot(0, thread.start)
+        from annolid.gui.qt_threads import safe_single_shot
+
+        safe_single_shot(thread, 0, thread.start)
         return True
 
     def _resolve_output_dir(

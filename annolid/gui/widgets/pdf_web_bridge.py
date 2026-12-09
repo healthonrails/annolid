@@ -290,13 +290,19 @@ def _build_annolid_webengine_page_class():
                         if isMainFrame and url.isValid():
                             if parent_page._should_open_url_externally(url):
                                 QtGui.QDesktopServices.openUrl(url)
-                                QtCore.QTimer.singleShot(0, self.deleteLater)
+                                from annolid.gui.qt_threads import safe_single_shot
+
+                                safe_single_shot(self, 0, self.deleteLater)
                                 return False
                     except Exception:
-                        QtCore.QTimer.singleShot(0, self.deleteLater)
+                        from annolid.gui.qt_threads import safe_single_shot
+
+                        safe_single_shot(self, 0, self.deleteLater)
                         return False
                     # No in-app tabs/windows for the PDF viewer; drop the request.
-                    QtCore.QTimer.singleShot(0, self.deleteLater)
+                    from annolid.gui.qt_threads import safe_single_shot
+
+                    safe_single_shot(self, 0, self.deleteLater)
                     return False
 
             try:
@@ -983,7 +989,9 @@ class PdfWebBridgeMixin:
             if original is not None:
                 clipboard.setText(original)
 
-        QtCore.QTimer.singleShot(120, consume)
+        from annolid.gui.qt_threads import safe_single_shot
+
+        safe_single_shot(self, 120, consume)
 
     def _apply_reader_enabled_to_web(self) -> None:
         if self._web_view is None or not self._pdfjs_active:

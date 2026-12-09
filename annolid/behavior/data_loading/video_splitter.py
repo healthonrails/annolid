@@ -35,7 +35,7 @@ def create_annotation_entry(
 def parse_behavior_events(csv_path):
     """Parses start and stop events from a behavior CSV file."""
     start_events, stop_events = [], []
-    with open(csv_path, "r") as csv_file:
+    with open(csv_path, "r", encoding="utf-8") as csv_file:
         reader = csv.DictReader(csv_file)
         for row in reader:
             time = float(row["Recording time"])
@@ -173,11 +173,11 @@ def split_and_save_annotations(entries, train_path, test_path, train_ratio=0.97)
     split_index = int(len(entries) * train_ratio)
     train_entries, test_entries = entries[:split_index], entries[split_index:]
 
-    with open(train_path, "w") as f:
+    with open(train_path, "w", encoding="utf-8") as f:
         for entry in train_entries:
             f.write(json.dumps(entry) + "\n")
 
-    with open(test_path, "w") as f:
+    with open(test_path, "w", encoding="utf-8") as f:
         for entry in test_entries:
             f.write(json.dumps(entry) + "\n")
 
@@ -202,11 +202,11 @@ def stratified_split_and_save_annotations(
         test_entries.extend(group_entries[split_index:])
 
     # Save the stratified entries to JSONL files
-    with open(train_path, "w") as f:
+    with open(train_path, "w", encoding="utf-8") as f:
         for entry in train_entries:
             f.write(json.dumps(entry) + "\n")
 
-    with open(test_path, "w") as f:
+    with open(test_path, "w", encoding="utf-8") as f:
         for entry in test_entries:
             f.write(json.dumps(entry) + "\n")
 
@@ -245,11 +245,11 @@ def stratified_interleaved_split_and_save_annotations(
     interleaved_test = [entry for entry in interleaved_test if entry is not None]
 
     # Save the interleaved entries to JSONL files
-    with open(train_path, "w") as f:
+    with open(train_path, "w", encoding="utf-8") as f:
         for entry in interleaved_train:
             f.write(json.dumps(entry) + "\n")
 
-    with open(test_path, "w") as f:
+    with open(test_path, "w", encoding="utf-8") as f:
         for entry in interleaved_test:
             f.write(json.dumps(entry) + "\n")
 

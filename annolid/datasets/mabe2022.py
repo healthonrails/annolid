@@ -216,7 +216,7 @@ def number_to_keypoint_names(labels_text="./annolid/annotation/mabe_2022_labels.
         dict: dict with id and name pairs
     """
     num_to_keypoints = {}
-    with open(labels_text) as ml:
+    with open(labels_text, encoding="utf-8") as ml:
         names = list(ml.readlines())
         for i, name in enumerate(names[2:]):
             num_to_keypoints[i] = name.strip()

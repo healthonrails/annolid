@@ -87,7 +87,9 @@ class GMC:
             elif "-SDP" in seqName:
                 seqName = seqName[:-4]
 
-            self.gmcFile = open(filePath + "/GMC-" + seqName + ".txt", "r")
+            self.gmcFile = open(
+                filePath + "/GMC-" + seqName + ".txt", "r", encoding="utf-8"
+            )
 
             if self.gmcFile is None:
                 raise ValueError(

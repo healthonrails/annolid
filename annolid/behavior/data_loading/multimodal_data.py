@@ -13,7 +13,7 @@ def load_jsonl(file_path: str) -> List[Dict[str, Any]]:
         List[Dict[str, Any]]: List of data entries as dictionaries.
     """
     try:
-        with open(file_path, "r") as file:
+        with open(file_path, "r", encoding="utf-8") as file:
             return [json.loads(line) for line in file]
     except FileNotFoundError:
         print(f"Error: File not found at {file_path}")

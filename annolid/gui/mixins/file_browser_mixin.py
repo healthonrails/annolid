@@ -401,7 +401,9 @@ class FileBrowserMixin:
                 return
             except RuntimeError:
                 pass
-        QtCore.QTimer.singleShot(0, callback)
+        from annolid.gui.qt_threads import safe_single_shot
+
+        safe_single_shot(self, 0, callback)
 
     def _start_import_dir_scan_worker(self, dirpath: str) -> None:
         from annolid.gui.qt_threads import attach_worker_to_thread

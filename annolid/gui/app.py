@@ -463,7 +463,9 @@ class AnnolidWindow(AnnolidWindowMixinBundle, AnnolidWindowBase):
             except RuntimeError:
                 return
 
-        QtCore.QTimer.singleShot(0, _restore_last_file_if_alive)
+        from annolid.gui.qt_threads import safe_single_shot
+
+        safe_single_shot(self, 0, _restore_last_file_if_alive)
         # Defer bot runtime boot to keep first paint and first interaction snappy.
         self._bot_autostart_timer: Optional[QtCore.QTimer] = None
         if self._should_autostart_annolid_bot():
@@ -914,7 +916,9 @@ def main(argv=None, *, config=None):
             smoke_exit_ms = max(0, int(smoke_exit_raw))
         except ValueError:
             smoke_exit_ms = 0
-        QtCore.QTimer.singleShot(smoke_exit_ms, app.quit)
+        from annolid.gui.qt_threads import safe_single_shot
+
+        safe_single_shot(app, smoke_exit_ms, app.quit)
     return app.exec_()
 
 

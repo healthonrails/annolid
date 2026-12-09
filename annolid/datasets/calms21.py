@@ -40,7 +40,7 @@ class CalMS21ToLabelme:
     def convert(self):
         """Convert CalMS21 JSON to LabelMe format."""
         # Load CalMS21 JSON
-        with open(self.calms21_json_path) as f:
+        with open(self.calms21_json_path, encoding="utf-8") as f:
             calms21_data = json.load(f)
 
         # Process each video

@@ -983,7 +983,7 @@ class KeypointSegmentor:
             }
             self.logger.info(f"Keypoint evaluation results: {eval_results}")
             out_eval_file = Path(self.out_put_dir) / "evaluation_results.txt"
-            with open(out_eval_file, "w") as f:
+            with open(out_eval_file, "w", encoding="utf-8") as f:
                 f.write(str(eval_results))
             return eval_results
         except Exception as exc:

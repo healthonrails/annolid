@@ -117,10 +117,14 @@ def _build_threejs_webengine_page_class():
                 scheme = str(url.scheme() or "").strip().lower()
                 if scheme in {"http", "https"}:
                     QtGui.QDesktopServices.openUrl(url)
-                QtCore.QTimer.singleShot(0, _dispose_popup)
+                from annolid.gui.qt_threads import safe_single_shot
+
+                safe_single_shot(page, 0, _dispose_popup)
 
             page.urlChanged.connect(handle_url_changed)
-            QtCore.QTimer.singleShot(5000, _dispose_popup)
+            from annolid.gui.qt_threads import safe_single_shot
+
+            safe_single_shot(page, 5000, _dispose_popup)
             return page
 
         def acceptNavigationRequest(  # noqa: N802 - Qt override

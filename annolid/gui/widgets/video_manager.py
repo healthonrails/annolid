@@ -322,7 +322,7 @@ class VideoManagerWidget(QWidget):
         if response_file.exists():
             try:
                 # Read response content
-                with open(response_file, "r") as file:
+                with open(response_file, "r", encoding="utf-8") as file:
                     content = file.read()
 
                 # Emit signal to load the video (or pass to a player widget)
@@ -479,7 +479,7 @@ class VideoManagerWidget(QWidget):
 
         # Display response content
         try:
-            with open(response_file, "r") as file:
+            with open(response_file, "r", encoding="utf-8") as file:
                 content = file.read()
 
             self.chat_display.setVisible(True)

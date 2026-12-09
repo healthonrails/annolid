@@ -8,7 +8,7 @@ import warnings
 
 def load_zone_json(zone_file):
     """Load zone information from the JSON file."""
-    with open(zone_file, "r") as f:
+    with open(zone_file, "r", encoding="utf-8") as f:
         zone_data = json.load(f)
     return zone_data
 

@@ -92,7 +92,7 @@ def create_dataset(
     labels_path = Path(f"{results_dir}/{dataset_type}/labels")
     labels_path.mkdir(parents=True, exist_ok=True)
 
-    with open(json_file, "r") as jf:
+    with open(json_file, "r", encoding="utf-8") as jf:
         data = json.load(jf)
     if not os.path.exists(results_dir):
         os.makedirs(results_dir)
@@ -124,8 +124,8 @@ def create_dataset(
             ) from exc
         shutil.copy(src_img_path, images_path)
         anno_txt_name = Path(rel_path.name).stem + ".txt"
-        anno_txt_flie = labels_path / anno_txt_name
-        with open(anno_txt_flie, "w") as atf:
+        anno_txt_file = labels_path / anno_txt_name
+        with open(anno_txt_file, "w", encoding="utf-8") as atf:
             for ann in data["annotations"]:
                 if ann["image_id"] == img_id:
                     target_cls = (
@@ -188,7 +188,7 @@ def create_dataset(
     data_yaml = Path(f"{results_dir}/data.yaml")
     names = list(categories)
     # dataset folder is in same dir as the yolo folder
-    with open(data_yaml, "w") as dy:
+    with open(data_yaml, "w", encoding="utf-8") as dy:
         dy.write("train: ../train/images\n")
         dy.write("val: ../val/images\n")
         dy.write("test: ../test/images\n")
