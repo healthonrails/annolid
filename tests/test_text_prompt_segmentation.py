@@ -1301,6 +1301,7 @@ def test_canvas_mid_inference_cancel_propagates_observable_event_and_deferred_cl
     worker_in_lock = threading.Event()
     unblock_worker = threading.Event()
     closed_events: list[str] = []
+    model_ref_during_close: list[object] = []
 
     class _StubbornCustomDetector:
         def predict_detections(self, _image, _prompt, **_kwargs):
@@ -1309,6 +1310,7 @@ def test_canvas_mid_inference_cancel_propagates_observable_event_and_deferred_cl
             return []
 
         def close(self) -> None:
+            model_ref_during_close.append(canvas_deferred._ai_model_rect)
             closed_events.append("closed")
 
     canvas_deferred = Canvas()
@@ -1357,10 +1359,18 @@ def test_canvas_mid_inference_cancel_propagates_observable_event_and_deferred_cl
     assert canvas_deferred._pending_close_model_release is True
     assert closed_events == []
 
-    # Once worker finishes, its finally block deterministically closes & clears models
+    # Once worker finishes, its finally block deterministically detaches, closes & clears models
     unblock_worker.set()
     assert _spin_until(lambda: closed_events == ["closed"]) is True
     assert canvas_deferred._ai_model_rect is None
+    assert model_ref_during_close == [None]
+    assert (
+        _spin_until(
+            lambda: not canvas_deferred._pending_close_model_release
+            and not canvas_deferred._inflight_prompt_workers
+        )
+        is True
+    )
     assert canvas_deferred._pending_close_model_release is False
 
 
@@ -3035,3 +3045,262 @@ def test_pytorch_video_and_point_trackers_abort_mid_module_forward(
     assert fake_model.calls == 2
     assert part_b_calls == 1
     assert all(len(m._forward_pre_hooks) == 0 for m in fake_model.modules())
+
+
+def test_canvas_deferred_close_detaches_models_before_slow_cache_release_and_collects_refs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deferred close must clear all model attrs & drop refs before GC/cache cleanup."""
+    import gc
+    import weakref
+
+    _ensure_qapp()
+
+    worker_in_lock = threading.Event()
+    unblock_worker = threading.Event()
+    entered_cache_release = threading.Event()
+    unblock_cache_release = threading.Event()
+    closed_order: list[str] = []
+    cache_release_calls: list[int] = []
+
+    class _TrackedModel:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def close(self) -> None:
+            closed_order.append(self.name)
+
+    class _BlockingRectDetector(_TrackedModel):
+        def predict_detections(self, _image, _prompt, **_kwargs):
+            worker_in_lock.set()
+            unblock_worker.wait(timeout=2.0)
+            return []
+
+    class _ShortTimeoutLockProxy:
+        def __init__(self, real_lock: threading.RLock) -> None:
+            self._real = real_lock
+
+        def acquire(self, blocking: bool = True, timeout: float = -1):
+            if timeout is not None and timeout > 0:
+                return self._real.acquire(timeout=0.01)
+            return self._real.acquire(blocking=blocking)
+
+        def release(self) -> None:
+            self._real.release()
+
+        def __enter__(self):
+            return self._real.__enter__()
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._real.__exit__(exc_type, exc, tb)
+
+    canvas = Canvas()
+    img = QtGui.QImage(32, 32, QtGui.QImage.Format_RGB32)
+    img.fill(QtGui.QColor(5, 10, 15))
+    canvas.loadPixmap(QtGui.QPixmap.fromImage(img), clear_shapes=False)
+
+    ai_model = _TrackedModel("ai")
+    sam_hq = _TrackedModel("sam_hq")
+    rect_model = _BlockingRectDetector("rect")
+    countgd_model = _TrackedModel("countgd")
+    refs = [
+        weakref.ref(ai_model),
+        weakref.ref(sam_hq),
+        weakref.ref(rect_model),
+        weakref.ref(countgd_model),
+    ]
+    canvas._ai_model = ai_model
+    canvas.sam_hq_model = sam_hq
+    canvas._ai_model_rect = rect_model
+    canvas._countgd_counter = countgd_model
+    del ai_model, sam_hq, rect_model, countgd_model
+
+    orig_cancel = canvas.cancel_async_text_prompt
+    monkeypatch.setattr(
+        canvas,
+        "cancel_async_text_prompt",
+        lambda **_kw: orig_cancel(wait_ms=10, reason="closing", notify_callback=False),
+    )
+
+    def _slow_cache_release() -> None:
+        cache_release_calls.append(1)
+        entered_cache_release.set()
+        unblock_cache_release.wait(timeout=2.0)
+        gc.collect()
+
+    monkeypatch.setattr(canvas, "_release_device_cache", _slow_cache_release)
+    canvas._prompt_inference_lock = _ShortTimeoutLockProxy(  # type: ignore[assignment]
+        canvas._prompt_inference_lock
+    )
+
+    try:
+        assert canvas.start_async_text_prompt("mouse", output_mode="rectangle") is True
+        assert worker_in_lock.wait(timeout=1.0) is True
+
+        canvas.close()
+        assert canvas._pending_close_model_release is True
+        assert closed_order == []
+
+        unblock_worker.set()
+        # Pause right inside _release_device_cache() to replicate slow CI gc.collect().
+        assert entered_cache_release.wait(timeout=2.0) is True
+        assert closed_order == ["ai", "sam_hq", "rect", "countgd"]
+        assert canvas._ai_model is None
+        assert canvas.sam_hq_model is None
+        assert canvas._ai_model_rect is None
+        assert canvas._countgd_counter is None
+        assert canvas._ai_model_pixmap_key is None
+        assert canvas._ai_model_rgb_digest is None
+        # No strong references remain on canvas or in _release_all_prompt_models locals.
+        gc.collect()
+        assert all(ref() is None for ref in refs)
+        assert canvas._pending_close_model_release is True
+
+        unblock_cache_release.set()
+        assert (
+            _spin_until(
+                lambda: not canvas._pending_close_model_release
+                and not canvas._inflight_prompt_workers
+            )
+            is True
+        )
+        assert cache_release_calls == [1]
+        assert canvas._pending_close_model_release is False
+    finally:
+        unblock_worker.set()
+        unblock_cache_release.set()
+        _spin_until(lambda: not canvas._inflight_prompt_workers, timeout_s=2.0)
+
+
+def test_canvas_close_with_overlapping_superseded_workers_releases_models_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two overlapping prompt workers during closeEvent must release models once and clear pending."""
+    _ensure_qapp()
+
+    first_entered = threading.Event()
+    unblock_first = threading.Event()
+    closed_events: list[str] = []
+
+    class _SlowDetector:
+        def predict_detections(self, _image, _prompt, **_kwargs):
+            first_entered.set()
+            unblock_first.wait(timeout=2.0)
+            return []
+
+        def close(self) -> None:
+            closed_events.append("closed")
+
+    class _ShortTimeoutLockProxy:
+        def __init__(self, real_lock: threading.RLock) -> None:
+            self._real = real_lock
+
+        def acquire(self, blocking: bool = True, timeout: float = -1):
+            if timeout is not None and timeout > 0:
+                return self._real.acquire(timeout=0.01)
+            return self._real.acquire(blocking=blocking)
+
+        def release(self) -> None:
+            self._real.release()
+
+        def __enter__(self):
+            return self._real.__enter__()
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._real.__exit__(exc_type, exc, tb)
+
+    canvas = Canvas()
+    img = QtGui.QImage(32, 32, QtGui.QImage.Format_RGB32)
+    img.fill(QtGui.QColor(20, 25, 30))
+    canvas.loadPixmap(QtGui.QPixmap.fromImage(img), clear_shapes=False)
+    canvas._ai_model_rect = _SlowDetector()
+
+    orig_cancel = canvas.cancel_async_text_prompt
+    monkeypatch.setattr(
+        canvas,
+        "cancel_async_text_prompt",
+        lambda **_kw: orig_cancel(wait_ms=10, reason="closing", notify_callback=False),
+    )
+    canvas._prompt_inference_lock = _ShortTimeoutLockProxy(  # type: ignore[assignment]
+        canvas._prompt_inference_lock
+    )
+
+    try:
+        assert canvas.start_async_text_prompt("mouse", output_mode="rectangle") is True
+        assert first_entered.wait(timeout=1.0) is True
+        # Supersede with a second worker while worker 1 still holds _prompt_inference_lock.
+        assert canvas.start_async_text_prompt("rat", output_mode="rectangle") is True
+        assert len(canvas._active_prompt_task_ids) == 2
+
+        canvas.close()
+        assert canvas._pending_close_model_release is True
+        # Refuses launching new prompts once closing has begun.
+        assert canvas.start_async_text_prompt("bird", output_mode="rectangle") is False
+
+        unblock_first.set()
+        assert (
+            _spin_until(
+                lambda: not canvas._pending_close_model_release
+                and not canvas._inflight_prompt_workers
+            )
+            is True
+        )
+        assert closed_events == ["closed"]
+        assert canvas._ai_model_rect is None
+        assert not canvas._active_prompt_task_ids
+    finally:
+        unblock_first.set()
+        _spin_until(lambda: not canvas._inflight_prompt_workers, timeout_s=2.0)
+
+
+def test_canvas_close_before_worker_enters_task_clears_pending_release() -> None:
+    """If a thread finishes without entering _task_runner, thread cleanup still clears pending release."""
+    _ensure_qapp()
+
+    class _FakeThread:
+        def __init__(self) -> None:
+            self.running = True
+
+        def isRunning(self) -> bool:
+            return self.running
+
+        def quit(self) -> None:
+            return None
+
+        def wait(self, _ms: int = 0) -> bool:
+            return not self.running
+
+    class _FakeWorker:
+        def request_stop(self) -> None:
+            return None
+
+    closed_events: list[str] = []
+
+    class _Detector:
+        def close(self) -> None:
+            closed_events.append("closed")
+
+    canvas = Canvas()
+    canvas._ai_model_rect = _Detector()
+    fake_thread = _FakeThread()
+    fake_worker = _FakeWorker()
+    canvas._active_prompt_task_ids.add(99)
+    canvas._inflight_prompt_workers[99] = (  # type: ignore[assignment]
+        fake_thread,
+        fake_worker,
+        threading.Event(),
+        -1,
+    )
+
+    # Worker thread is still marked running during closeEvent (e.g. stopped before _task_runner ran).
+    canvas.close()
+    assert closed_events == ["closed"]
+    assert canvas._ai_model_rect is None
+    assert canvas._pending_close_model_release is True
+
+    # Once thread finishes and _cleanup_finished_prompt_threads runs, pending release clears.
+    fake_thread.running = False
+    canvas._cleanup_finished_prompt_threads()
+    assert not canvas._inflight_prompt_workers
+    assert not canvas._active_prompt_task_ids
+    assert canvas._pending_close_model_release is False

@@ -216,8 +216,10 @@ class Canvas(
         self._countgd_counter = None
         self._batch_finalising_prompt_shapes = False
         self._prompt_inference_lock = threading.RLock()
+        self._prompt_lifecycle_lock = threading.Lock()
         self._prompt_request_seq = 0
         self._active_prompt_request_id: int | None = None
+        self._active_prompt_task_ids: set[int] = set()
         self._inflight_prompt_workers: dict[
             int, tuple[QtCore.QThread, FlexibleWorker, threading.Event, int]
         ] = {}
@@ -1071,26 +1073,18 @@ class Canvas(
         self.update()
 
     def closeEvent(self, event):
-        self._canvas_closing = True
-        self._pending_close_model_release = True
+        with self._prompt_lifecycle_lock:
+            self._canvas_closing = True
+            self._pending_close_model_release = True
         self.cancel_async_text_prompt(
             wait_ms=250,
             reason="closing",
             notify_callback=False,
         )
-        lock_acquired = self._prompt_inference_lock.acquire(timeout=0.5)
-        try:
-            if lock_acquired:
-                self._release_all_prompt_models()
-                if self._has_other_running_prompt_workers(-1):
-                    self._pending_close_model_release = True
-            else:
-                logger.warning(
-                    "Canvas closing while prompt inference lock is still busy; deferring model release."
-                )
-        finally:
-            if lock_acquired:
-                self._prompt_inference_lock.release()
+        if not self._try_release_prompt_models_if_idle(timeout=0.5):
+            logger.warning(
+                "Canvas closing while prompt inference lock is still busy; deferring model release."
+            )
         super().closeEvent(event)
 
     def loadShapes(self, shapes, replace=True):

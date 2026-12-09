@@ -110,8 +110,9 @@ class CanvasAiPromptMixin:
         gc.collect()
         clear_device_cache()
 
-    def _release_model(self, model, *, context: str) -> None:
-        """Best-effort close hook for optional AI model instances."""
+    @staticmethod
+    def _close_model_quietly(model, *, context: str) -> None:
+        """Best-effort close hook for an optional AI model instance without GC."""
         if model is None:
             return
         try:
@@ -120,20 +121,94 @@ class CanvasAiPromptMixin:
                 close_fn()
         except Exception:
             logger.debug("Failed to close %s model cleanly.", context, exc_info=True)
-        self._release_device_cache()
 
-    def _release_all_prompt_models(self) -> None:
-        """Close and clear all prompt/segmentation models held by Canvas (caller holds lock)."""
-        self._release_model(self._ai_model, context="canvas AI")
-        self._release_model(self.sam_hq_model, context="SAM HQ")
-        self._release_model(self._ai_model_rect, context="rectangle detector")
-        self._release_model(self._countgd_counter, context="CountGD")
+    def _release_model(
+        self, model, *, context: str, release_cache: bool = True
+    ) -> None:
+        """Best-effort close hook for optional AI model instances."""
+        if model is None:
+            return
+        self._close_model_quietly(model, context=context)
+        model = None
+        if release_cache:
+            self._release_device_cache()
+
+    def _release_all_prompt_models(self, *, clear_pending: bool = True) -> None:
+        """Detach, close, and clear all prompt/segmentation models held by Canvas (caller holds lock)."""
+        models_to_release: list[tuple[object | None, str]] = [
+            (self._ai_model, "canvas AI"),
+            (self.sam_hq_model, "SAM HQ"),
+            (self._ai_model_rect, "rectangle detector"),
+            (self._countgd_counter, "CountGD"),
+        ]
+        # Detach all references on self before closing or running GC so
+        # observers never see closed dangling models and gc.collect() can
+        # actually reclaim GPU/CPU buffers held by these instances.
         self._ai_model = None
+        self._ai_model_pixmap_key = None
         self._ai_model_rgb_digest = None
         self.sam_hq_model = None
         self._ai_model_rect = None
         self._countgd_counter = None
-        self._pending_close_model_release = False
+        released_any = False
+        for idx, (model, context) in enumerate(models_to_release):
+            models_to_release[idx] = (None, context)
+            if model is not None:
+                self._release_model(model, context=context, release_cache=False)
+                released_any = True
+        model = None
+        models_to_release.clear()
+        if released_any:
+            self._release_device_cache()
+        if clear_pending:
+            with self._prompt_lifecycle_lock:
+                self._pending_close_model_release = False
+
+    def _mark_prompt_task_inactive(self, req_id: int) -> None:
+        with self._prompt_lifecycle_lock:
+            self._active_prompt_task_ids.discard(req_id)
+
+    def _try_release_prompt_models_if_idle(
+        self,
+        *,
+        blocking: bool = True,
+        timeout: float = -1.0,
+    ) -> bool:
+        """Acquire ``_prompt_inference_lock`` and release models during Canvas close.
+
+        Clears ``_pending_close_model_release`` only when no active prompt tasks
+        remain under ``_prompt_lifecycle_lock``. Lock order is strictly
+        ``_prompt_inference_lock`` -> ``_prompt_lifecycle_lock``.
+        """
+        if timeout is not None and timeout > 0:
+            lock_acquired = self._prompt_inference_lock.acquire(timeout=timeout)
+        else:
+            lock_acquired = self._prompt_inference_lock.acquire(blocking=blocking)
+        if not lock_acquired:
+            return False
+        try:
+            with self._prompt_lifecycle_lock:
+                should_release = bool(
+                    self._canvas_closing or self._pending_close_model_release
+                )
+            if not should_release:
+                return True
+            self._release_all_prompt_models(clear_pending=False)
+            with self._prompt_lifecycle_lock:
+                self._pending_close_model_release = bool(self._active_prompt_task_ids)
+            return True
+        finally:
+            self._prompt_inference_lock.release()
+
+    def _maybe_finalize_deferred_close_release(self) -> None:
+        """Best-effort non-blocking close release when the last worker finishes."""
+        with self._prompt_lifecycle_lock:
+            should_try = bool(
+                (self._canvas_closing or self._pending_close_model_release)
+                and not self._active_prompt_task_ids
+            )
+        if should_try:
+            self._try_release_prompt_models_if_idle(blocking=False)
 
     def initializeAiModel(self, name, _custom_ai_models=None):
         init_start = time.perf_counter()
@@ -154,10 +229,18 @@ class CanvasAiPromptMixin:
         else:
             logger.debug("Initializing AI model: %r" % model_class.name)
             with self._prompt_inference_lock:
-                self._release_model(self._ai_model, context="previous AI")
+                previous_model = self._ai_model
                 self._ai_model = None
                 self._ai_model_pixmap_key = None
                 self._ai_model_rgb_digest = None
+                if previous_model is not None:
+                    self._release_model(
+                        previous_model,
+                        context="previous AI",
+                        release_cache=False,
+                    )
+                    previous_model = None
+                    self._release_device_cache()
                 self._ai_model = self._instantiate_ai_model(
                     model_class,
                     requested_name=name,
@@ -467,16 +550,26 @@ class CanvasAiPromptMixin:
             try:
                 self._call_with_optional_stop(ensure_fn, stop_event=stop_event)
             except BaseException:
-                self._release_model(instance, context=context)
+                self._release_model(instance, context=context, release_cache=False)
+                instance = None
+                self._release_device_cache()
                 raise
 
         with self._prompt_inference_lock:
             if self._is_stop_requested(stop_event) or self._canvas_closing:
-                self._release_model(instance, context=context)
+                self._release_model(instance, context=context, release_cache=False)
+                instance = None
+                self._release_device_cache()
                 raise InferenceCancelledError(f"{context} initialization cancelled.")
             existing = getattr(self, attr_name, None)
             if existing is not None:
-                self._release_model(instance, context=f"duplicate {context}")
+                self._release_model(
+                    instance,
+                    context=f"duplicate {context}",
+                    release_cache=False,
+                )
+                instance = None
+                self._release_device_cache()
                 return existing
             setattr(self, attr_name, instance)
             if reset_rgb_digest:
@@ -1390,13 +1483,18 @@ class CanvasAiPromptMixin:
                         thread.wait(remaining_ms)
                     if not thread.isRunning():
                         self._inflight_prompt_workers.pop(rid, None)
+                        self._mark_prompt_task_inactive(rid)
                         _release_anchored_qt_worker(anchor_id)
                 except RuntimeError:
                     self._inflight_prompt_workers.pop(rid, None)
+                    self._mark_prompt_task_inactive(rid)
                     _release_anchored_qt_worker(anchor_id)
         return had_active
 
     def _has_other_running_prompt_workers(self, exclude_req_id: int) -> bool:
+        with self._prompt_lifecycle_lock:
+            if any(rid != exclude_req_id for rid in self._active_prompt_task_ids):
+                return True
         for rid, (thread, _worker, _ev, _anchor_id) in list(
             self._inflight_prompt_workers.items()
         ):
@@ -1410,6 +1508,7 @@ class CanvasAiPromptMixin:
         return False
 
     def _cleanup_finished_prompt_threads(self) -> None:
+        removed_any = False
         for rid, (thread, _worker, _ev, anchor_id) in list(
             self._inflight_prompt_workers.items()
         ):
@@ -1417,11 +1516,17 @@ class CanvasAiPromptMixin:
                 running = thread.isRunning()
             except RuntimeError:
                 self._inflight_prompt_workers.pop(rid, None)
+                self._mark_prompt_task_inactive(rid)
                 _release_anchored_qt_worker(anchor_id)
+                removed_any = True
                 continue
             if not running:
                 self._inflight_prompt_workers.pop(rid, None)
+                self._mark_prompt_task_inactive(rid)
                 _release_anchored_qt_worker(anchor_id)
+                removed_any = True
+        if removed_any:
+            self._maybe_finalize_deferred_close_release()
 
     def _on_prompt_worker_finished(self, payload: object) -> None:
         if not (isinstance(payload, tuple) and len(payload) == 2):
@@ -1503,6 +1608,9 @@ class CanvasAiPromptMixin:
             logger.warning("Pixmap is not set yet")
             return False
 
+        if self._canvas_closing:
+            return False
+
         if self.is_text_prompt_running():
             self.cancel_async_text_prompt(
                 wait_ms=0,
@@ -1558,12 +1666,15 @@ class CanvasAiPromptMixin:
             except Exception as exc:
                 return (req_id, exc)
             finally:
-                if self._canvas_closing or self._pending_close_model_release:
-                    with self._prompt_inference_lock:
-                        if (
-                            self._canvas_closing or self._pending_close_model_release
-                        ) and not self._has_other_running_prompt_workers(req_id):
-                            self._release_all_prompt_models()
+                need_release = False
+                with self._prompt_lifecycle_lock:
+                    self._active_prompt_task_ids.discard(req_id)
+                    if (
+                        self._canvas_closing or self._pending_close_model_release
+                    ) and not self._active_prompt_task_ids:
+                        need_release = True
+                if need_release:
+                    self._try_release_prompt_models_if_idle(blocking=True)
 
         _task_runner.allow_force_thread_terminate = False
 
@@ -1573,6 +1684,12 @@ class CanvasAiPromptMixin:
         worker = FlexibleWorker(_task_runner)
         worker.moveToThread(thread)
         anchor_id = _anchor_qt_worker(thread, worker)
+
+        with self._prompt_lifecycle_lock:
+            if self._canvas_closing:
+                _release_anchored_qt_worker(anchor_id)
+                return False
+            self._active_prompt_task_ids.add(req_id)
 
         self._active_prompt_request_id = req_id
         self._inflight_prompt_workers[req_id] = (
@@ -1602,7 +1719,17 @@ class CanvasAiPromptMixin:
         )
 
         set_widget_busy_cursor(self, True)
-        thread.start()
+        try:
+            thread.start()
+        except Exception:
+            self._inflight_prompt_workers.pop(req_id, None)
+            self._prompt_callbacks.pop(req_id, None)
+            if self._active_prompt_request_id == req_id:
+                self._active_prompt_request_id = None
+                set_widget_busy_cursor(self, False)
+            self._mark_prompt_task_inactive(req_id)
+            _release_anchored_qt_worker(anchor_id)
+            raise
         return True
 
     def predictAiRectangle(
