@@ -837,3 +837,425 @@ def test_new_helper_modules_have_sorted_all_and_lean_imports() -> None:
         assert list(mod.__all__) == all_names
         for sym in all_names:
             assert hasattr(mod, sym)
+
+
+def test_direct_command_router_typed_contract_and_legacy_compat() -> None:
+    import asyncio
+
+    from annolid.core.agent.gui_backend import (
+        DirectCommandHandlers,
+        DirectCommandResult,
+        dispatch_direct_gui_command,
+        execute_direct_gui_command,
+    )
+    from annolid.services import chat_widget_bridge
+
+    assert chat_widget_bridge.DirectCommandHandlers is DirectCommandHandlers
+    assert chat_widget_bridge.DirectCommandResult is DirectCommandResult
+
+    # Result normalization covers DirectCommandResult, dict, and plain string returns.
+    res_obj = DirectCommandResult(message="done", payload={"frame": 42})
+    assert DirectCommandResult.from_raw(res_obj) is res_obj
+    assert res_obj.to_dict() == {"message": "done", "payload": {"frame": 42}}
+    assert DirectCommandResult.from_raw({"message": "ok", "payload": {"a": 1}}) == (
+        DirectCommandResult(message="ok", payload={"a": 1})
+    )
+    assert DirectCommandResult.from_raw("plain text") == DirectCommandResult(
+        message="plain text", payload={}
+    )
+
+    seen: list[int] = []
+
+    def _set_frame(frame: int) -> dict[str, object]:
+        seen.append(int(frame))
+        return {"ok": True, "frame_index": int(frame)}
+
+    handlers = DirectCommandHandlers(set_frame=_set_frame)
+    assert handlers["set_frame"] is not None
+    assert "open_video" in handlers.as_mapping()
+
+    dispatched = asyncio.run(
+        dispatch_direct_gui_command(
+            {"name": "set_frame", "args": {"frame_index": 12}},
+            handlers,
+        )
+    )
+    assert isinstance(dispatched, DirectCommandResult)
+    assert seen == [12]
+    assert "12" in dispatched.message
+
+    bridge_dispatched = asyncio.run(
+        chat_widget_bridge.dispatch_chat_direct_gui_command(
+            prompt="go to frame 19",
+            parse_direct_gui_command=lambda _p: {
+                "name": "set_frame",
+                "args": {"frame_index": 19},
+            },
+            handlers=handlers,
+        )
+    )
+    assert isinstance(bridge_dispatched, DirectCommandResult)
+    assert seen == [12, 19]
+    assert "19" in bridge_dispatched.message
+
+    # Legacy execute_direct_gui_command merges additive handlers with kwargs override.
+    override_seen: list[int] = []
+
+    def _override_set_frame(frame: int) -> dict[str, object]:
+        override_seen.append(int(frame))
+        return {"ok": True, "frame_index": int(frame)}
+
+    raw_reply = asyncio.run(
+        execute_direct_gui_command(
+            {"name": "set_frame", "args": {"frame_index": 7}},
+            handlers=handlers,
+            set_frame=_override_set_frame,
+        )
+    )
+    assert override_seen == [7]
+    assert "7" in str(raw_reply)
+
+
+def test_services_chat_subpackage_and_large_image_deprecation() -> None:
+    import ast
+
+    import annolid.large_image as large_image_shim
+    from annolid.services import (
+        chat as chat_pkg,
+        chat_arxiv,
+        chat_bus,
+        chat_citations,
+        chat_controls,
+        chat_filesystem,
+        chat_realtime,
+        chat_shape_files,
+        chat_shapes,
+        chat_tracking_correction,
+    )
+    from annolid.services.chat import tools as chat_tools
+
+    # tools.__all__ must be a sorted literal list matching exported symbols.
+    tools_path = Path(chat_tools.__file__)
+    tree = ast.parse(tools_path.read_text(encoding="utf-8"), filename=str(tools_path))
+    literal_all = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "__all__":
+                    literal_all = [elt.value for elt in node.value.elts]
+    assert literal_all is not None and literal_all == sorted(literal_all)
+    assert list(chat_tools.__all__) == literal_all
+
+    # Legacy thin shims preserve exact object identity with annolid.services.chat.tools.
+    assert chat_filesystem.rename_file_tool is chat_tools.rename_file_tool
+    assert chat_shapes.list_shapes_tool is chat_tools.list_shapes_tool
+    assert (
+        chat_shape_files.list_shapes_in_annotation_tool
+        is chat_tools.list_shapes_in_annotation_tool
+    )
+    assert chat_arxiv.arxiv_search_tool is chat_tools.arxiv_search_tool
+    assert chat_bus.MessageBus is chat_tools.MessageBus
+    assert (
+        chat_tracking_correction.correct_chat_tracking_ndjson_tool
+        is chat_tools.correct_chat_tracking_ndjson_tool
+    )
+    assert (
+        chat_controls.select_annotation_model_tool
+        is chat_tools.select_annotation_model_tool
+    )
+    assert chat_citations.list_citations_tool is chat_tools.list_citations_tool
+    assert (
+        chat_realtime.start_realtime_stream_tool
+        is chat_tools.start_realtime_stream_tool
+    )
+
+    # Lazy package namespace exposes both consolidated tools and sibling facades,
+    # caching resolved submodules in module globals.
+    assert chat_pkg.tools is chat_tools
+    assert chat_pkg.filesystem is chat_filesystem
+    assert chat_pkg.__dict__["tools"] is chat_tools
+    assert chat_pkg.__dict__["filesystem"] is chat_filesystem
+
+    # Top-level annolid.services exposes typed direct-command exports lazily.
+    import annolid.services as services_pkg
+    from annolid.services import chat_widget_bridge
+
+    assert (
+        services_pkg.DirectCommandHandlers is chat_widget_bridge.DirectCommandHandlers
+    )
+    assert services_pkg.DirectCommandResult is chat_widget_bridge.DirectCommandResult
+    assert (
+        services_pkg.dispatch_chat_direct_gui_command
+        is chat_widget_bridge.dispatch_chat_direct_gui_command
+    )
+
+    # Deprecated large_image shim documents deprecation while preserving exports.
+    assert "Deprecated" in (large_image_shim.__doc__ or "")
+    assert hasattr(large_image_shim, "LargeImageDocument")
+
+
+def test_gui_widget_mixins_avoid_sys_modules_backpatching(tmp_path: Path) -> None:
+    cleaned_modules = [
+        "annolid/gui/widgets/caption_ai_tasks_mixin.py",
+        "annolid/gui/widgets/caption_chat_mixin.py",
+        "annolid/gui/widgets/caption_voice_tts_mixin.py",
+        "annolid/gui/widgets/ai_chat_streaming_mixin.py",
+        "annolid/gui/widgets/ai_chat_viewer_mixin.py",
+        "annolid/gui/widgets/ai_chat_behavior_mixin.py",
+        "annolid/gui/widgets/ai_chat_composer_mixin.py",
+        "annolid/gui/widgets/ai_chat_backend_pdf_mixin.py",
+        "annolid/gui/widgets/ai_chat_backend_video_mixin.py",
+        "annolid/gui/widgets/canvas_ai_prompts.py",
+        "annolid/gui/widgets/canvas_interaction.py",
+    ]
+    repo_root = Path(__file__).resolve().parents[1]
+    for rel_path in cleaned_modules:
+        text = (repo_root / rel_path).read_text(encoding="utf-8")
+        assert 'sys.modules.get("annolid.' not in text, (
+            f"Unexpected sys.modules back-patching in {rel_path}"
+        )
+
+    # BehaviorNarrativeTask supports explicit describe_fn DI cleanly.
+    from annolid.gui.widgets.behavior_describe_tasks import BehaviorNarrativeTask
+
+    img = tmp_path / "frame.png"
+    img.write_bytes(b"fake-png")
+    captured: list[str] = []
+
+    def _fake_describe(**kwargs):
+        captured.append(str(kwargs.get("prompt") or ""))
+        return "explicit di description"
+
+    task = BehaviorNarrativeTask(
+        image_paths=[str(img)],
+        widget=None,
+        prompt="Describe posture",
+        model="demo-vlm",
+        provider="openai",
+        describe_fn=_fake_describe,
+    )
+    task.run()
+    assert captured == ["Describe posture"]
+
+
+def test_tracking_segment_and_model_identity_controllers(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from annolid.gui.controllers import (
+        ModelIdentityController,
+        TrackingSegmentController,
+    )
+    from annolid.gui.mixins.model_identity_mixin import ModelIdentityMixin
+    from annolid.gui.mixins.tracking_segment_mixin import TrackingSegmentMixin
+    from annolid.jobs.tracking_jobs import TrackingSegment
+
+    class _ToggleStub:
+        def __init__(self) -> None:
+            self.enabled: bool | None = None
+
+        def setEnabled(self, value: bool) -> None:
+            self.enabled = bool(value)
+
+    video = tmp_path / "session.mp4"
+    video.write_bytes(b"")
+    received_segments: list[list[TrackingSegment]] = []
+
+    class _TrackingHost(TrackingSegmentMixin):
+        def __init__(self) -> None:
+            self.video_file = str(video)
+            self.fps = 25.0
+            self.config = {"use_cpu_only": True}
+            self._current_video_defined_segments = [
+                TrackingSegment(
+                    video_path=video,
+                    fps=25.0,
+                    annotated_frame=5,
+                    segment_start_frame=0,
+                    segment_end_frame=20,
+                )
+            ]
+            self.caption_widget = SimpleNamespace(
+                set_video_segments=lambda segs: received_segments.append(list(segs))
+            )
+            self.open_segment_editor_action = _ToggleStub()
+            self.actions = SimpleNamespace(
+                open=_ToggleStub(),
+                openDir=_ToggleStub(),
+                openVideo=_ToggleStub(),
+            )
+            self.video_manager_widget = SimpleNamespace(track_all_button=_ToggleStub())
+
+    host = _TrackingHost()
+    assert isinstance(host.tracking_segment_controller, TrackingSegmentController)
+    host._save_segments_for_active_video()
+    sidecar = TrackingSegmentController.sidecar_path_for(video)
+    assert sidecar.is_file()
+
+    host._current_video_defined_segments = []
+    host._load_segments_for_active_video()
+    assert len(host._current_video_defined_segments) == 1
+    assert host._current_video_defined_segments[0].annotated_frame == 5
+    assert len(received_segments) == 1 and len(received_segments[0]) == 1
+
+    dev = host._get_tracking_device()
+    assert str(dev) == "cpu"
+
+    host.set_tracking_ui_state(True)
+    assert host.open_segment_editor_action.enabled is False
+    assert host.actions.open.enabled is False
+    assert host.video_manager_widget.track_all_button.enabled is False
+    host.set_tracking_ui_state(False)
+    assert host.open_segment_editor_action.enabled is True
+    assert host.actions.open.enabled is True
+    assert host.video_manager_widget.track_all_button.enabled is True
+
+    # ModelIdentityController & ModelIdentityMixin
+    ckpt = tmp_path / "dino_best.pt"
+    ckpt.write_bytes(b"ckpt")
+
+    class _ModelHost(ModelIdentityMixin):
+        def __init__(self) -> None:
+            self.ai_model_manager = SimpleNamespace(
+                get_current_model=lambda: SimpleNamespace(
+                    identifier="yolo11n", weight_file="yolo11n.pt"
+                ),
+                get_current_weight=lambda: "yolo11n.pt",
+            )
+            self.settings = SimpleNamespace(value=lambda *_a, **_kw: "")
+
+    model_host = _ModelHost()
+    assert isinstance(model_host.model_identity_controller, ModelIdentityController)
+    assert model_host._resolve_model_family() == "yolo"
+    assert model_host._resolve_dino_kpseg_weight(str(ckpt)) == str(ckpt.resolve())
+
+    direct_ctrl = ModelIdentityController(
+        SimpleNamespace(settings=SimpleNamespace(value=lambda *_a, **_kw: "")),
+        find_latest_checkpoint_fn=lambda **_kw: ckpt,
+    )
+    assert direct_ctrl.resolve_dino_kpseg_weight("") == str(ckpt)
+    assert ModelIdentityController.is_model_family("yolo11n", "yolo11n.pt", "yolo")
+
+
+def test_utils_files_cluster_folders_default_and_dataset_wizard_theme_base() -> None:
+    import inspect
+
+    from annolid.gui.widgets.dataset_wizard import (
+        SelectFormatPage,
+        _TonedLabelsWizardPage,
+    )
+    from annolid.utils.files import create_cluster_folders
+
+    sig = inspect.signature(create_cluster_folders)
+    assert sig.parameters["dest_dir"].default == "/data/video_embeddings"
+    assert issubclass(SelectFormatPage, _TonedLabelsWizardPage)
+    assert "changeEvent" not in SelectFormatPage.__dict__
+
+
+def test_direct_command_handlers_mapping_protocol_and_extended_keys() -> None:
+    import asyncio
+    from collections.abc import Mapping
+
+    from annolid.core.agent.gui_backend import (
+        DirectCommandHandlers,
+        execute_direct_gui_command as router_execute,
+    )
+    from annolid.core.agent.gui_backend.direct_commands import (
+        execute_direct_gui_command as flow_execute,
+    )
+
+    seen: list[int] = []
+    handlers = DirectCommandHandlers(
+        set_frame=lambda frame: (
+            seen.append(int(frame)) or {"ok": True, "frame_index": int(frame)}
+        ),
+        custom_extension=lambda: {"ok": True},
+    )
+    assert isinstance(handlers, Mapping)
+    assert "set_frame" in handlers
+    assert "custom_extension" in handlers
+    assert len(handlers) >= 63
+    assert dict(handlers)["set_frame"] is handlers["set_frame"]
+    assert {**handlers}["custom_extension"] is handlers["custom_extension"]
+
+    # Default router dispatch via direct_commands handles extended keys cleanly
+    # without failing on unexpected keyword argument splatting.
+    result = asyncio.run(
+        flow_execute(
+            prompt="go to frame 23",
+            parse_direct_gui_command=lambda _p: {
+                "name": "set_frame",
+                "args": {"frame_index": 23},
+            },
+            route_direct_gui_command=router_execute,
+            handlers=handlers,
+        )
+    )
+    assert seen == [23]
+    assert "23" in result["message"]
+
+
+def test_controllers_handle_corrupt_sidecars_and_partial_hosts(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+    from types import SimpleNamespace
+
+    from annolid.gui.controllers import (
+        ModelIdentityController,
+        TrackingSegmentController,
+    )
+
+    video = tmp_path / "corrupt.mp4"
+    video.write_bytes(b"")
+    sidecar = TrackingSegmentController.sidecar_path_for(video)
+
+    # Non-list JSON sidecar and missing open_segment_editor_action must not crash.
+    sidecar.write_text('{"unexpected": true}', encoding="utf-8")
+    partial_window = SimpleNamespace(
+        video_file=str(video),
+        fps=30.0,
+        _current_video_defined_segments=[],
+        caption_widget=None,
+    )
+    seg_ctrl = TrackingSegmentController(partial_window)
+    assert seg_ctrl.load_segments_for_active_video() == []
+    seg_ctrl.set_tracking_ui_state(True)
+
+    # Mixed list with non-dict entry skips bad entry and loads valid entry cleanly.
+    sidecar.write_text(
+        json.dumps(
+            [
+                "bad-entry",
+                {
+                    "annotated_frame": 3,
+                    "segment_start_frame": 0,
+                    "segment_end_frame": 10,
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    loaded = seg_ctrl.load_segments_for_active_video()
+    assert len(loaded) == 1
+    assert loaded[0].annotated_frame == 3
+
+    # ModelIdentityController gracefully handles missing ai_model_manager and
+    # logs settings lookup errors at DEBUG instead of swallowing silently.
+    broken_settings = SimpleNamespace(
+        value=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("settings boom"))
+    )
+    model_ctrl = ModelIdentityController(
+        SimpleNamespace(settings=broken_settings),
+        find_latest_checkpoint_fn=lambda **_kw: None,
+    )
+    assert model_ctrl.get_current_model_config() is None
+    assert model_ctrl.get_current_model_weight_file() == ""
+    annolid_logger = logging.getLogger("annolid")
+    prev_propagate = annolid_logger.propagate
+    annolid_logger.propagate = True
+    try:
+        with caplog.at_level(logging.DEBUG, logger="annolid"):
+            assert model_ctrl.resolve_dino_kpseg_weight("") is None
+    finally:
+        annolid_logger.propagate = prev_propagate
+    assert any("ai/dino_kpseg_last_best" in rec.message for rec in caplog.records)
