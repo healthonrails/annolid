@@ -489,12 +489,20 @@ select = [
     "F",
     "PLE",
     "W6",
+    "ASYNC110",
     "B004",
     "B006",
     "B008",
+    "B023",
     "B033",
     "B034",
     "B039",
+    "B904",
+    "PLW1510",
     "RUF009",
+    "RUF012",
     "RUF034",
 ]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["ASYNC110", "B023", "PLW1510", "RUF012"]
