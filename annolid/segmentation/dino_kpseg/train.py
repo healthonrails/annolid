@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import csv
 import gc
 from pathlib import Path
-import random
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -19,49 +17,36 @@ from annolid.segmentation.dino_kpseg.cli import (
     parse_train_args as parse_train_args,
     resolve_output_dir as resolve_output_dir,
 )
-from annolid.segmentation.dino_kpseg.cli_utils import normalize_device
 from annolid.segmentation.dino_kpseg.data import (
     DinoKPSEGAugmentConfig,
-    build_extractor,
 )
 from annolid.segmentation.dino_kpseg.data_setup import (
     _clear_device_cache,
-    _configure_torch_threads,
+    _configure_torch_threads as _configure_torch_threads,
     _default_device as _default_device,
     _dinokpseg_worker_init_fn as _dinokpseg_worker_init_fn,
     _ensure_dir,
     _is_oom_error,
     _pad_collate as _pad_collate,
     _set_global_seed,
-    build_feature_cache_dir,
-    build_kpseg_head_and_ema,
+    build_feature_cache_dir as build_feature_cache_dir,
+    build_kpseg_head_and_ema as build_kpseg_head_and_ema,
     build_pose_dataloaders,
-    build_pose_datasets,
-    build_tb_config_entries,
     build_training_args_yaml_text,
-    validate_pose_dataset_labels,
     write_run_config_and_dataset_snapshot,
-)
-from annolid.segmentation.dino_kpseg.dataset_resolution import (
-    resolve_pose_dataset,
 )
 from annolid.segmentation.dino_kpseg.eval import default_oks_sigmas
 from annolid.segmentation.dino_kpseg.eval_checkpoint import (
-    RESULTS_CSV_FIELDNAMES,
+    RESULTS_CSV_FIELDNAMES as RESULTS_CSV_FIELDNAMES,
     CheckpointManager as CheckpointManager,
     ValidationResult as ValidationResult,
     create_checkpoint_manager,
-    evaluate_validation_epoch,
-    format_results_csv_row,
+    evaluate_validation_epoch as evaluate_validation_epoch,
+    format_results_csv_row as format_results_csv_row,
     load_checkpoint_safe as load_checkpoint_safe,
     resume_head_from_checkpoint as resume_head_from_checkpoint,
     save_checkpoint_atomic as save_checkpoint_atomic,
-    update_checkpoints_and_early_stopping,
-)
-from annolid.segmentation.dino_kpseg.keypoints import (
-    infer_left_right_pairs,
-    infer_orientation_anchor_indices,
-    symmetric_pairs_from_flip_idx,
+    update_checkpoints_and_early_stopping as update_checkpoints_and_early_stopping,
 )
 from annolid.segmentation.dino_kpseg.losses import (
     _AP_IOU_THRESHOLDS as _AP_IOU_THRESHOLDS,
@@ -93,45 +78,48 @@ from annolid.segmentation.dino_kpseg.losses import (
     _weighted_pck as _weighted_pck,
 )
 from annolid.segmentation.dino_kpseg.model import (
-    DinoKPSEGCheckpointMeta,
+    DinoKPSEGCheckpointMeta as DinoKPSEGCheckpointMeta,
     freeze_batchnorm_running_stats,
 )
 from annolid.segmentation.dino_kpseg.schedules import (
-    _apply_data_aware_augmentation_defaults,
-    _apply_data_aware_lr_regularizer_defaults,
-    _apply_data_aware_small_data_profile,
+    _apply_data_aware_augmentation_defaults as _apply_data_aware_augmentation_defaults,
+    _apply_data_aware_lr_regularizer_defaults as _apply_data_aware_lr_regularizer_defaults,
+    _apply_data_aware_small_data_profile as _apply_data_aware_small_data_profile,
     _apply_schedule_profile_defaults as _apply_schedule_profile_defaults,
-    _canonicalize_head_type,
+    _canonicalize_head_type as _canonicalize_head_type,
     _compute_no_aug_start_epoch as _compute_no_aug_start_epoch,
-    _estimate_swap_ambiguity_frac,
+    _estimate_swap_ambiguity_frac as _estimate_swap_ambiguity_frac,
     _is_epoch_augment_enabled as _is_epoch_augment_enabled,
     _is_hrnet_protocol_head as _is_hrnet_protocol_head,
     _load_train_config_defaults as _load_train_config_defaults,
     _resolve_dataloader_persistence as _resolve_dataloader_persistence,
     _resolve_dataloader_workers as _resolve_dataloader_workers,
-    _resolve_feature_align_dim,
-    _resolve_hrnet_protocol_params,
-    _should_enable_lr_canonicalize,
+    _resolve_feature_align_dim as _resolve_feature_align_dim,
+    _resolve_hrnet_protocol_params as _resolve_hrnet_protocol_params,
+    _should_enable_lr_canonicalize as _should_enable_lr_canonicalize,
     apply_auto_safe_mode_caps,
-    build_lr_scheduler,
-    compute_epoch_schedule_state,
+    build_lr_scheduler as build_lr_scheduler,
 )
 from annolid.segmentation.dino_kpseg.tb_logging import (
     _compute_resize_hw as _compute_resize_hw,
     _draw_loss_curve_image,
     _grid_images as _grid_images,
-    _log_example_images,
+    _log_example_images as _log_example_images,
     _overlay_keypoints as _overlay_keypoints,
     _pil_to_tensor_rgb as _pil_to_tensor_rgb,
     _sanitize_tb_image_tensor as _sanitize_tb_image_tensor,
     _stack_chw_images_with_padding as _stack_chw_images_with_padding,
     _tb_add_image,
     _tb_add_images as _tb_add_images,
-    log_dataset_audit_to_tb,
-    log_epoch_val_metrics_and_overlays,
-    log_initial_projector_embeddings,
     log_train_batch0_qualitative,
-    log_training_config_and_model,
+)
+from annolid.segmentation.dino_kpseg.train_phases import (
+    _PreparedTrainingData as _PreparedTrainingData,
+    _TrainingModelBundle as _TrainingModelBundle,
+    _log_initial_tensorboard_run_artifacts,
+    _prepare_training_dataset,
+    _run_training_epoch_loop,
+    _setup_training_model_bundle,
 )
 from annolid.utils.logger import logger
 
@@ -783,116 +771,6 @@ def train(
         tb_add_graph = False
         tb_projector = False
 
-    dataset_spec = resolve_pose_dataset(
-        data_yaml=Path(data_yaml),
-        data_format=str(data_format or "auto"),
-        coco_staging_dir=(output_dir / "dataset_coco_yolo").resolve(),
-        coco_temp_prefix="dino_kpseg_train_coco_",
-    )
-    data_format_norm = str(dataset_spec.data_format)
-    source_yaml = Path(dataset_spec.source_yaml)
-    label_format = str(dataset_spec.label_format)
-    train_images = list(dataset_spec.train_images)
-    val_images = list(dataset_spec.val_images)
-    train_label_paths = (
-        list(dataset_spec.train_label_paths)
-        if dataset_spec.train_label_paths is not None
-        else None
-    )
-    val_label_paths = (
-        list(dataset_spec.val_label_paths)
-        if dataset_spec.val_label_paths is not None
-        else None
-    )
-    keypoint_names = (
-        list(dataset_spec.keypoint_names)
-        if dataset_spec.keypoint_names is not None
-        else None
-    )
-    flip_idx = dataset_spec.flip_idx
-    kpt_count = int(dataset_spec.kpt_count)
-    kpt_dims = int(dataset_spec.kpt_dims)
-    if not train_images:
-        raise ValueError(
-            "No training images found. "
-            f"data_yaml={source_yaml} train={dataset_spec.raw_train_entry!r}"
-        )
-    logger.info(
-        (
-            "[dino_kpseg] Dataset preflight: requested=%s resolved=%s label_format=%s "
-            "train=%d val=%d kpt_count=%d kpt_dims=%d data_yaml=%s source_yaml=%s"
-        ),
-        str(data_format or "auto"),
-        data_format_norm,
-        label_format,
-        len(train_images),
-        len(val_images),
-        int(kpt_count),
-        int(kpt_dims),
-        str(data_yaml),
-        str(source_yaml),
-    )
-
-    swap_ambiguity_frac = _estimate_swap_ambiguity_frac(
-        source_yaml=Path(source_yaml),
-        label_format=str(label_format),
-        flip_idx=flip_idx,
-        instance_mode=str(instance_mode),
-        bbox_scale=float(bbox_scale),
-    )
-    if swap_ambiguity_frac is not None:
-        logger.info(
-            "DinoKPSEG train split swap ambiguity fraction: %.3f",
-            float(swap_ambiguity_frac),
-        )
-    lr_pair_loss_weight, lr_side_loss_weight = (
-        _apply_data_aware_lr_regularizer_defaults(
-            ambiguous_frac=swap_ambiguity_frac,
-            lr_pair_loss_weight=float(lr_pair_loss_weight),
-            lr_side_loss_weight=float(lr_side_loss_weight),
-        )
-    )
-    head_type, feature_align_dim, lr, early_stop_patience, coord_warmup_override = (
-        _apply_data_aware_small_data_profile(
-            num_train_images=len(train_images),
-            ambiguous_frac=swap_ambiguity_frac,
-            head_type=str(head_type),
-            feature_align_dim=feature_align_dim,
-            lr=float(lr),
-            early_stop_patience=int(early_stop_patience),
-        )
-    )
-    if coord_warmup_override is not None:
-        coord_warmup_epochs = int(coord_warmup_override)
-
-    validate_pose_dataset_labels(
-        data_format_norm=data_format_norm,
-        train_images=train_images,
-        train_label_paths=train_label_paths,
-        keypoint_names=keypoint_names,
-        kpt_count=kpt_count,
-        kpt_dims=kpt_dims,
-    )
-
-    device_str = normalize_device(device)
-    configured_threads, configured_interop = _configure_torch_threads(
-        max_cpu_threads=int(max_cpu_threads),
-        max_interop_threads=int(max_interop_threads),
-    )
-    logger.info("Training DinoKPSEG on %s with device=%s", data_yaml, device_str)
-    logger.info(
-        "Runtime limits: torch_threads=%d interop_threads=%d dataloader_workers(requested)=%d",
-        int(configured_threads),
-        int(configured_interop),
-        int(dataloader_workers),
-    )
-
-    augment_cfg = augment or DinoKPSEGAugmentConfig(enabled=False)
-    augment_cfg = _apply_data_aware_augmentation_defaults(
-        ambiguous_frac=swap_ambiguity_frac,
-        augment_cfg=augment_cfg,
-        num_train_images=len(train_images),
-    )
     schedule_profile_norm = str(schedule_profile or "baseline").strip().lower()
     flat_epoch = max(0, int(flat_epoch))
     aug_start_epoch = max(1, int(aug_start_epoch))
@@ -911,146 +789,59 @@ def train(
             int(matcher_change_epoch),
             float(iou_order_alpha),
         )
-    if augment_cfg.enabled and cache_features:
-        logger.info(
-            "DinoKPSEG augmentations enabled: training split will skip feature "
-            "cache; non-augmented splits still use cache."
-        )
-
     overfit_n = max(0, int(overfit_n))
-    if overfit_n > 0:
-        rng = random.Random(int(seed or 0))
-        indices = list(range(len(train_images)))
-        rng.shuffle(indices)
-        indices = indices[:overfit_n]
-        train_images = [train_images[i] for i in indices]
-        val_images = list(train_images)
-        if train_label_paths is not None:
-            train_label_paths = [train_label_paths[i] for i in indices]
-            val_label_paths = list(train_label_paths)
-        logger.info("DinoKPSEG overfit mode enabled: %d images", len(train_images))
 
-    extractor = build_extractor(
+    prep = _prepare_training_dataset(
+        data_yaml=Path(data_yaml),
+        data_format=str(data_format or "auto"),
+        output_dir=output_dir,
         model_name=model_name,
         short_side=short_side,
         layers=layers,
-        device=device_str,
-    )
-    cache_dir = (
-        build_feature_cache_dir(
-            model_name=model_name,
-            short_side=short_side,
-            layers=layers,
-            feature_merge=feature_merge,
-        )
-        if cache_features
-        else None
-    )
-
-    train_ds, val_ds = build_pose_datasets(
-        train_images=train_images,
-        val_images=val_images,
-        kpt_count=kpt_count,
-        kpt_dims=kpt_dims,
+        feature_merge=feature_merge,
+        feature_align_dim=feature_align_dim,
         radius_px=radius_px,
-        extractor=extractor,
-        label_format=label_format,
-        train_label_paths=train_label_paths,
-        val_label_paths=val_label_paths,
-        keypoint_names=keypoint_names,
-        flip_idx=flip_idx,
-        augment_cfg=augment_cfg,
-        cache_dir=cache_dir,
         mask_type=mask_type,
         heatmap_sigma_px=heatmap_sigma_px,
         instance_mode=instance_mode,
         bbox_scale=bbox_scale,
+        hidden_dim=hidden_dim,
+        lr=float(lr),
+        head_type=str(head_type),
+        early_stop_patience=int(early_stop_patience),
+        coord_warmup_epochs=int(coord_warmup_epochs),
+        lr_pair_loss_weight=float(lr_pair_loss_weight),
+        lr_side_loss_weight=float(lr_side_loss_weight),
+        device=device,
+        cache_features=bool(cache_features),
+        augment=augment,
+        overfit_n=overfit_n,
+        seed=seed,
+        dataloader_workers=int(dataloader_workers),
+        max_cpu_threads=int(max_cpu_threads),
+        max_interop_threads=int(max_interop_threads),
+    )
+
+    bundle = _setup_training_model_bundle(
+        prep=prep,
+        model_name=model_name,
+        short_side=short_side,
+        layers=layers,
         feature_merge=feature_merge,
-    )
-
-    sample = train_ds[0]
-    in_dim = int(sample["feats"].shape[0])
-    feature_align_dim = _resolve_feature_align_dim(
-        feature_align_dim,
-        in_dim=int(in_dim),
-        hidden_dim=int(hidden_dim),
-    )
-
-    head_type_requested = str(head_type or "conv").strip().lower()
-    head_type_norm = _canonicalize_head_type(head_type_requested)
-    if head_type_norm not in ("conv", "multitask", "relational"):
-        raise ValueError(
-            "Unsupported head_type: "
-            f"{head_type!r} (expected 'conv', 'relational', or 'multitask')"
-        )
-
-    resolved_lr, resolved_epochs, freeze_bn_enabled = _resolve_hrnet_protocol_params(
-        head_type_norm=str(head_type_norm),
-        num_train_images=len(train_images),
-        requested_lr=float(lr),
-        requested_epochs=int(epochs),
-        freeze_bn=freeze_bn,
-    )
-    if abs(float(resolved_lr) - float(lr)) > 1e-12:
-        logger.info(
-            "Applying HRNet protocol LR override: lr %.6g -> %.6g",
-            float(lr),
-            float(resolved_lr),
-        )
-    if int(resolved_epochs) != int(epochs):
-        logger.info(
-            "Applying HRNet protocol epoch override: epochs %d -> %d",
-            int(epochs),
-            int(resolved_epochs),
-        )
-    if bool(freeze_bn_enabled):
-        logger.info(
-            "BatchNorm running stats freeze enabled (head_type=%s train_images=%d).",
-            str(head_type_norm),
-            int(len(train_images)),
-        )
-    lr = float(resolved_lr)
-    epochs = int(resolved_epochs)
-
-    orientation_anchor_idx = (
-        infer_orientation_anchor_indices(list(keypoint_names or []))
-        if keypoint_names
-        else []
-    )
-    if orientation_anchor_idx:
-        logger.info("DinoKPSEG orientation anchors (idx): %s", orientation_anchor_idx)
-
-    head, ema_head, ema_enabled, ema_decay = build_kpseg_head_and_ema(
-        head_type_norm=head_type_norm,
-        in_dim=int(in_dim),
-        feature_align_dim=int(feature_align_dim),
-        hidden_dim=int(hidden_dim),
-        kpt_count=int(kpt_count),
-        attn_heads=int(attn_heads),
-        attn_layers=int(attn_layers),
-        orientation_anchor_idx=orientation_anchor_idx,
-        device_str=device_str,
-        use_ema=bool(use_ema),
-        ema_decay=float(ema_decay),
-    )
-
-    base_lr = float(lr)
-    opt = torch.optim.AdamW(head.parameters(), lr=base_lr, weight_decay=1e-4)
-    (
-        scheduler,
-        scheduler_name,
-        warmup_epochs,
-        lr_decay_start_epoch,
-        lr_final_frac,
-    ) = build_lr_scheduler(
-        opt,
-        head_type_norm=str(head_type_norm),
-        cos_lr=bool(cos_lr),
-        base_lr=float(base_lr),
+        radius_px=radius_px,
+        threshold=threshold,
+        hidden_dim=hidden_dim,
         epochs=int(epochs),
+        cos_lr=bool(cos_lr),
         warmup_epochs=int(warmup_epochs),
         flat_epoch=int(flat_epoch),
         lr_final_frac=float(lr_final_frac),
+        attn_heads=int(attn_heads),
+        attn_layers=int(attn_layers),
+        use_ema=bool(use_ema),
+        ema_decay=float(ema_decay),
+        lr_canonicalize=lr_canonicalize,
+        freeze_bn=freeze_bn,
     )
 
     weights_dir = output_dir / "weights"
@@ -1059,67 +850,17 @@ def train(
     tb_dir = output_dir / "tensorboard"
     _ensure_dir(tb_dir)
 
-    meta = DinoKPSEGCheckpointMeta(
-        model_name=model_name,
-        short_side=int(short_side),
-        layers=tuple(int(x) for x in layers),
-        num_parts=int(kpt_count),
-        radius_px=float(radius_px),
-        threshold=float(threshold),
-        in_dim=in_dim,
-        hidden_dim=int(hidden_dim),
-        keypoint_names=list(keypoint_names) if keypoint_names else None,
-        flip_idx=list(flip_idx) if flip_idx else None,
-        head_type=head_type_norm,
-        attn_heads=int(attn_heads),
-        attn_layers=int(attn_layers),
-        orientation_anchor_idx=(
-            orientation_anchor_idx if orientation_anchor_idx else None
-        ),
-        feature_merge=str(feature_merge),
-        feature_align_dim=int(feature_align_dim),
-        multitask=bool(head_type_norm == "multitask"),
-    )
-    symmetric_pairs = symmetric_pairs_from_flip_idx(flip_idx) if flip_idx else []
-    lr_pairs = (
-        infer_left_right_pairs(list(keypoint_names or []), flip_idx=flip_idx)
-        if keypoint_names and flip_idx
-        else []
-    )
-    if symmetric_pairs:
-        logger.info("DinoKPSEG symmetric keypoint pairs: %s", symmetric_pairs)
-    if lr_pairs:
-        logger.info("DinoKPSEG left/right keypoint pairs: %s", lr_pairs)
-    lr_canonicalize_enabled = _should_enable_lr_canonicalize(
-        requested=lr_canonicalize,
-        swap_ambiguity_frac=swap_ambiguity_frac,
-        num_train_images=len(train_images),
-        lr_pairs=lr_pairs,
-        orientation_anchor_idx=orientation_anchor_idx,
-    )
-    if lr_canonicalize is not None and not lr_canonicalize_enabled:
-        logger.info(
-            "Left/right canonicalization explicitly disabled via lr_canonicalize=%s.",
-            bool(lr_canonicalize),
-        )
-    elif lr_canonicalize_enabled:
-        logger.info(
-            "Left/right canonicalization enabled: orientation_anchor_idx=%s lr_pairs=%s",
-            orientation_anchor_idx[:2],
-            lr_pairs,
-        )
-
     args_text = build_training_args_yaml_text(
         data_yaml=Path(data_yaml),
-        source_yaml=source_yaml,
+        source_yaml=prep.source_yaml,
         output_dir=output_dir,
-        data_format_norm=data_format_norm,
-        swap_ambiguity_frac=swap_ambiguity_frac,
+        data_format_norm=prep.data_format_norm,
+        swap_ambiguity_frac=prep.swap_ambiguity_frac,
         model_name=model_name,
         short_side=short_side,
         layers=layers,
         feature_merge=feature_merge,
-        feature_align_dim=int(feature_align_dim),
+        feature_align_dim=int(prep.feature_align_dim),
         radius_px=radius_px,
         radius_schedule=radius_schedule,
         radius_start_px=radius_start_px,
@@ -1128,35 +869,35 @@ def train(
         heatmap_sigma_px=heatmap_sigma_px,
         instance_mode=instance_mode,
         bbox_scale=bbox_scale,
-        head_type_norm=head_type_norm,
+        head_type_norm=bundle.head_type_norm,
         attn_heads=attn_heads,
         attn_layers=attn_layers,
         hidden_dim=hidden_dim,
         bce_type=bce_type,
         focal_alpha=focal_alpha,
         focal_gamma=focal_gamma,
-        lr=lr,
+        lr=bundle.lr,
         batch_size=batch_size,
         accumulate=accumulate,
         grad_clip=grad_clip,
         balanced_bce=balanced_bce,
         max_pos_weight=max_pos_weight,
         cos_lr=cos_lr,
-        warmup_epochs=warmup_epochs,
+        warmup_epochs=bundle.warmup_epochs,
         flat_epoch=flat_epoch,
-        lr_decay_start_epoch=lr_decay_start_epoch,
-        scheduler_name=scheduler_name,
-        lr_final_frac=lr_final_frac,
-        epochs=epochs,
+        lr_decay_start_epoch=bundle.lr_decay_start_epoch,
+        scheduler_name=bundle.scheduler_name,
+        lr_final_frac=bundle.lr_final_frac,
+        epochs=bundle.epochs,
         schedule_profile_norm=schedule_profile_norm,
         threshold=threshold,
-        early_stop_patience=early_stop_patience,
+        early_stop_patience=prep.early_stop_patience,
         early_stop_min_delta=early_stop_min_delta,
         early_stop_min_epochs=early_stop_min_epochs,
         best_metric=best_metric,
         early_stop_metric=early_stop_metric,
         pck_weighted_weights=pck_weighted_weights,
-        coord_warmup_epochs=coord_warmup_epochs,
+        coord_warmup_epochs=prep.coord_warmup_epochs,
         overfit_n=overfit_n,
         seed=seed,
         tb_add_graph=tb_add_graph,
@@ -1178,20 +919,20 @@ def train(
         box_loss_weight=box_loss_weight,
         inst_loss_weight=inst_loss_weight,
         multitask_aux_warmup_epochs=multitask_aux_warmup_epochs,
-        ema_enabled=ema_enabled,
-        ema_decay=ema_decay,
-        lr_pair_loss_weight=lr_pair_loss_weight,
+        ema_enabled=bundle.ema_enabled,
+        ema_decay=bundle.ema_decay,
+        lr_pair_loss_weight=prep.lr_pair_loss_weight,
         lr_pair_margin_px=lr_pair_margin_px,
-        lr_side_loss_weight=lr_side_loss_weight,
+        lr_side_loss_weight=prep.lr_side_loss_weight,
         lr_side_loss_margin=lr_side_loss_margin,
-        lr_canonicalize_enabled=lr_canonicalize_enabled,
+        lr_canonicalize_enabled=bundle.lr_canonicalize_enabled,
         log_every_steps=log_every_steps,
         dataloader_workers=dataloader_workers,
         max_cpu_threads=max_cpu_threads,
         max_interop_threads=max_interop_threads,
         auto_safe_mode=auto_safe_mode,
-        freeze_bn_enabled=freeze_bn_enabled,
-        augment_cfg=augment_cfg,
+        freeze_bn_enabled=bundle.freeze_bn_enabled,
+        augment_cfg=prep.augment_cfg,
         aug_start_epoch=aug_start_epoch,
         aug_stop_epoch=aug_stop_epoch,
         no_aug_epoch=no_aug_epoch,
@@ -1201,35 +942,35 @@ def train(
     )
     write_run_config_and_dataset_snapshot(
         output_dir=output_dir,
-        source_yaml=source_yaml,
+        source_yaml=prep.source_yaml,
         args_text=args_text,
     )
 
     pck_thresholds = (2.0, 4.0, 8.0, 16.0)
     kpt_oks_sigmas = default_oks_sigmas(
-        kpt_count=int(kpt_count),
-        keypoint_names=list(keypoint_names) if keypoint_names else None,
+        kpt_count=int(prep.kpt_count),
+        keypoint_names=list(prep.keypoint_names) if prep.keypoint_names else None,
     )
 
     batch_size = max(1, int(batch_size))
     accumulate = max(1, int(accumulate))
     log_interval = max(0, int(log_every_steps))
-    patch_size = int(extractor.patch_size)
+    patch_size = int(prep.extractor.patch_size)
 
     train_loader, val_loader, train_workers, val_workers, pin_memory = (
         build_pose_dataloaders(
-            train_ds=train_ds,
-            val_ds=val_ds,
+            train_ds=prep.train_ds,
+            val_ds=prep.val_ds,
             batch_size=batch_size,
             patch_size=patch_size,
             dataloader_workers=int(dataloader_workers),
-            configured_threads=int(configured_threads),
+            configured_threads=int(prep.configured_threads),
             radius_schedule=str(radius_schedule or "none"),
-            augment_enabled=bool(augment_cfg.enabled),
+            augment_enabled=bool(prep.augment_cfg.enabled),
             aug_start_epoch=int(aug_start_epoch),
             aug_stop_epoch=int(aug_stop_epoch),
             no_aug_epoch=int(no_aug_epoch),
-            device_str=device_str,
+            device_str=prep.device_str,
         )
     )
     logger.info(
@@ -1244,35 +985,36 @@ def train(
         best_metric=best_metric,
         early_stop_metric=early_stop_metric,
         has_val_split=(val_loader is not None),
-        early_stop_patience=early_stop_patience,
+        early_stop_patience=prep.early_stop_patience,
         early_stop_min_delta=early_stop_min_delta,
         early_stop_min_epochs=early_stop_min_epochs,
     )
 
     tb_writer = SummaryWriter(str(tb_dir))
     try:
-        tb_config_entries = build_tb_config_entries(
+        tb_seed = _log_initial_tensorboard_run_artifacts(
+            tb_writer,
+            prep=prep,
+            bundle=bundle,
+            ckpt_manager=ckpt_manager,
             data_yaml=Path(data_yaml),
-            source_yaml=source_yaml,
+            output_dir=output_dir,
+            tb_dir=tb_dir,
             model_name=model_name,
-            layers=layers,
-            feature_merge=feature_merge,
-            feature_align_dim=int(feature_align_dim),
-            device_str=device_str,
             short_side=short_side,
             patch_size=patch_size,
+            layers=layers,
+            feature_merge=feature_merge,
+            radius_px=radius_px,
             mask_type=mask_type,
             bce_type=bce_type,
             focal_alpha=focal_alpha,
             focal_gamma=focal_gamma,
-            coord_warmup_epochs=coord_warmup_epochs,
             radius_schedule=radius_schedule,
             radius_start_px=radius_start_px,
             radius_end_px=radius_end_px,
             schedule_profile_norm=schedule_profile_norm,
             flat_epoch=flat_epoch,
-            lr_decay_start_epoch=lr_decay_start_epoch,
-            scheduler_name=scheduler_name,
             aug_start_epoch=aug_start_epoch,
             aug_stop_epoch=aug_stop_epoch,
             no_aug_epoch=no_aug_epoch,
@@ -1285,26 +1027,25 @@ def train(
             instance_mode=instance_mode,
             bbox_scale=bbox_scale,
             pck_thresholds=pck_thresholds,
-            patience=ckpt_manager.patience,
-            min_delta=ckpt_manager.min_delta,
-            min_epochs=ckpt_manager.min_epochs,
-            desired_best_metric=ckpt_manager.desired_best_metric,
-            best_higher_is_better=ckpt_manager.best_higher_is_better,
             pck_weighted_weights=pck_weighted_weights,
-            desired_early_stop_metric=ckpt_manager.desired_early_stop_metric,
-            early_stop_higher_is_better=ckpt_manager.early_stop_higher_is_better,
             tb_add_graph=tb_add_graph,
             tb_projector=tb_projector,
             tb_projector_split=tb_projector_split,
+            tb_projector_max_images=tb_projector_max_images,
+            tb_projector_max_patches=tb_projector_max_patches,
+            tb_projector_per_image_per_keypoint=tb_projector_per_image_per_keypoint,
+            tb_projector_pos_threshold=tb_projector_pos_threshold,
+            tb_projector_add_negatives=tb_projector_add_negatives,
+            tb_projector_neg_threshold=tb_projector_neg_threshold,
+            tb_projector_negatives_per_image=tb_projector_negatives_per_image,
+            tb_projector_crop_px=tb_projector_crop_px,
+            tb_projector_sprite_border_px=tb_projector_sprite_border_px,
             dataloader_workers=dataloader_workers,
             max_cpu_threads=max_cpu_threads,
             max_interop_threads=max_interop_threads,
             auto_safe_mode=auto_safe_mode,
-            freeze_bn_enabled=freeze_bn_enabled,
-            head_type_norm=head_type_norm,
             attn_heads=attn_heads,
             attn_layers=attn_layers,
-            orientation_anchor_idx=orientation_anchor_idx,
             dice_loss_weight=dice_loss_weight,
             coord_loss_weight=coord_loss_weight,
             coord_loss_type=coord_loss_type,
@@ -1312,340 +1053,68 @@ def train(
             box_loss_weight=box_loss_weight,
             inst_loss_weight=inst_loss_weight,
             multitask_aux_warmup_epochs=multitask_aux_warmup_epochs,
-            ema_enabled=ema_enabled,
-            ema_decay=ema_decay,
-            lr_pair_loss_weight=lr_pair_loss_weight,
             lr_pair_margin_px=lr_pair_margin_px,
-            lr_side_loss_weight=lr_side_loss_weight,
             lr_side_loss_margin=lr_side_loss_margin,
-            lr_canonicalize_enabled=lr_canonicalize_enabled,
         )
-        log_training_config_and_model(
-            tb_writer,
-            head=head,
-            in_dim=int(in_dim),
-            config_entries=tb_config_entries,
-            tb_add_graph=bool(tb_add_graph),
+        _run_training_epoch_loop(
+            prep=prep,
+            bundle=bundle,
+            ckpt_manager=ckpt_manager,
+            train_loader=train_loader,
+            val_loader=val_loader,
+            csv_path=csv_path,
+            tb_dir=tb_dir,
+            tb_writer=tb_writer,
+            tb_seed=tb_seed,
+            patch_size=patch_size,
+            radius_px=radius_px,
+            radius_schedule=radius_schedule,
+            radius_start_px=radius_start_px,
+            radius_end_px=radius_end_px,
+            threshold=threshold,
+            accumulate=accumulate,
+            grad_clip=grad_clip,
+            bce_type=bce_type,
+            balanced_bce=balanced_bce,
+            max_pos_weight=max_pos_weight,
+            focal_alpha=focal_alpha,
+            focal_gamma=focal_gamma,
+            dice_loss_weight=dice_loss_weight,
+            coord_loss_weight=coord_loss_weight,
+            coord_loss_type=coord_loss_type,
+            inst_loss_weight=inst_loss_weight,
+            obj_loss_weight=obj_loss_weight,
+            box_loss_weight=box_loss_weight,
+            multitask_aux_warmup_epochs=multitask_aux_warmup_epochs,
+            lr_pair_margin_px=lr_pair_margin_px,
+            lr_side_loss_margin=lr_side_loss_margin,
+            aug_start_epoch=aug_start_epoch,
+            aug_stop_epoch=aug_stop_epoch,
+            no_aug_epoch=no_aug_epoch,
+            pck_thresholds=pck_thresholds,
+            pck_weighted_weights=pck_weighted_weights,
+            kpt_oks_sigmas=kpt_oks_sigmas,
+            log_interval=log_interval,
+            tb_projector=tb_projector,
+            tb_projector_max_images=tb_projector_max_images,
+            tb_projector_max_patches=tb_projector_max_patches,
+            tb_projector_per_image_per_keypoint=tb_projector_per_image_per_keypoint,
+            tb_projector_pos_threshold=tb_projector_pos_threshold,
+            tb_projector_add_negatives=tb_projector_add_negatives,
+            tb_projector_neg_threshold=tb_projector_neg_threshold,
+            tb_projector_negatives_per_image=tb_projector_negatives_per_image,
+            tb_projector_crop_px=tb_projector_crop_px,
+            tb_projector_sprite_border_px=tb_projector_sprite_border_px,
+            sync_epoch_schedule_fn=_sync_epoch_dataset_schedule,
+            run_single_epoch_fn=_run_single_train_epoch,
+            log_epoch_train_scalars_fn=_log_epoch_train_loss_scalars,
+            advance_scheduler_fn=_advance_scheduler_and_cleanup_mps,
         )
-
-        _log_example_images(
-            tb_writer,
-            tag="samples/train_images",
-            image_paths=list(train_images),
-            short_side=int(short_side),
-            patch_size=int(patch_size),
-        )
-        _log_example_images(
-            tb_writer,
-            tag="samples/val_images",
-            image_paths=list(val_images),
-            short_side=int(short_side),
-            patch_size=int(patch_size),
-        )
-
-        tb_seed = int(augment_cfg.seed) if augment_cfg.seed is not None else 0
-        log_dataset_audit_to_tb(
-            tb_writer,
-            output_dir=output_dir,
-            source_yaml=source_yaml,
-            label_format=str(label_format),
-            instance_mode=str(instance_mode),
-            bbox_scale=float(bbox_scale),
-            train_images=train_images,
-            val_images=val_images,
-            kpt_count=int(kpt_count),
-            kpt_dims=int(kpt_dims),
-            keypoint_names=keypoint_names,
-            seed=tb_seed,
-        )
-
-        if bool(tb_projector):
-            log_initial_projector_embeddings(
-                tb_writer,
-                tb_dir=tb_dir,
-                tb_projector_split=str(tb_projector_split),
-                train_images=train_images,
-                val_images=val_images,
-                train_label_paths=train_label_paths,
-                val_label_paths=val_label_paths,
-                has_val=(val_ds is not None),
-                kpt_count=int(kpt_count),
-                kpt_dims=int(kpt_dims),
-                radius_px=float(radius_px),
-                extractor=extractor,
-                label_format=str(label_format),
-                keypoint_names=keypoint_names,
-                flip_idx=flip_idx,
-                cache_dir=cache_dir,
-                mask_type=str(mask_type),
-                heatmap_sigma_px=heatmap_sigma_px,
-                instance_mode=str(instance_mode),
-                bbox_scale=float(bbox_scale),
-                feature_merge=str(feature_merge),
-                tb_projector_max_images=int(tb_projector_max_images),
-                tb_projector_max_patches=int(tb_projector_max_patches),
-                tb_projector_per_image_per_keypoint=int(
-                    tb_projector_per_image_per_keypoint
-                ),
-                tb_projector_pos_threshold=float(tb_projector_pos_threshold),
-                tb_projector_add_negatives=bool(tb_projector_add_negatives),
-                tb_projector_neg_threshold=float(tb_projector_neg_threshold),
-                tb_projector_negatives_per_image=int(tb_projector_negatives_per_image),
-                tb_projector_crop_px=int(tb_projector_crop_px),
-                tb_projector_sprite_border_px=int(tb_projector_sprite_border_px),
-                seed=tb_seed,
-            )
-
-        with csv_path.open("w", newline="", encoding="utf-8") as fh:
-            writer = csv.DictWriter(fh, fieldnames=list(RESULTS_CSV_FIELDNAMES))
-            writer.writeheader()
-            prev_aug_enabled: Optional[bool] = None
-
-            for epoch in range(1, int(epochs) + 1):
-                epoch_sched = compute_epoch_schedule_state(
-                    epoch=int(epoch),
-                    epochs=int(epochs),
-                    radius_px=float(radius_px),
-                    radius_schedule=str(radius_schedule or "none"),
-                    radius_start_px=radius_start_px,
-                    radius_end_px=radius_end_px,
-                    coord_loss_weight=float(coord_loss_weight),
-                    coord_warmup_epochs=int(coord_warmup_epochs),
-                    multitask_aux_warmup_epochs=int(multitask_aux_warmup_epochs),
-                    lr_pair_loss_weight=float(lr_pair_loss_weight),
-                    lr_side_loss_weight=float(lr_side_loss_weight),
-                    augment_enabled=bool(augment_cfg.enabled),
-                    aug_start_epoch=int(aug_start_epoch),
-                    aug_stop_epoch=int(aug_stop_epoch),
-                    no_aug_epoch=int(no_aug_epoch),
-                    base_lr=float(base_lr),
-                    warmup_epochs=int(warmup_epochs),
-                )
-                prev_aug_enabled = _sync_epoch_dataset_schedule(
-                    epoch=int(epoch),
-                    epochs=int(epochs),
-                    epoch_sched=epoch_sched,
-                    prev_aug_enabled=prev_aug_enabled,
-                    lr_decay_start_epoch=int(lr_decay_start_epoch),
-                    train_ds=train_ds,
-                    val_ds=val_ds,
-                    augment_cfg=augment_cfg,
-                    tb_writer=tb_writer,
-                )
-                train_metrics = _run_single_train_epoch(
-                    epoch=int(epoch),
-                    epochs=int(epochs),
-                    head=head,
-                    ema_head=ema_head,
-                    ema_decay=float(ema_decay),
-                    opt=opt,
-                    train_loader=train_loader,
-                    device_str=device_str,
-                    freeze_bn_enabled=bool(freeze_bn_enabled),
-                    epoch_sched=epoch_sched,
-                    accumulate=int(accumulate),
-                    grad_clip=float(grad_clip),
-                    patch_size=int(patch_size),
-                    kpt_count=int(kpt_count),
-                    bce_type=str(bce_type),
-                    balanced_bce=bool(balanced_bce),
-                    max_pos_weight=float(max_pos_weight),
-                    focal_alpha=float(focal_alpha),
-                    focal_gamma=float(focal_gamma),
-                    dice_loss_weight=float(dice_loss_weight),
-                    coord_loss_type=str(coord_loss_type),
-                    inst_loss_weight=float(inst_loss_weight),
-                    obj_loss_weight=float(obj_loss_weight),
-                    box_loss_weight=float(box_loss_weight),
-                    symmetric_pairs=symmetric_pairs,
-                    lr_pairs=lr_pairs,
-                    orientation_anchor_idx=orientation_anchor_idx,
-                    lr_pair_margin_px=float(lr_pair_margin_px),
-                    lr_side_loss_margin=float(lr_side_loss_margin),
-                    lr_canonicalize_enabled=bool(lr_canonicalize_enabled),
-                    log_interval=int(log_interval),
-                    tb_writer=tb_writer,
-                )
-                t0 = float(train_metrics["t0"])
-                train_loss = float(train_metrics["train_loss"])
-                train_loss_total = float(train_metrics["train_loss_total"])
-                batch_dice_sum = float(train_metrics["batch_dice_sum"])
-                batch_dice_count = int(train_metrics["batch_dice_count"])
-
-                val_result: Optional[ValidationResult] = None
-                if val_loader is not None:
-                    eval_head = ema_head if ema_head is not None else head
-                    val_result = evaluate_validation_epoch(
-                        eval_head=eval_head,
-                        val_loader=val_loader,
-                        device_str=device_str,
-                        epoch=int(epoch),
-                        epochs=int(epochs),
-                        kpt_count=int(kpt_count),
-                        patch_size=int(patch_size),
-                        threshold=float(threshold),
-                        pck_thresholds=pck_thresholds,
-                        keypoint_names=keypoint_names,
-                        kpt_oks_sigmas=kpt_oks_sigmas,
-                        bce_type=str(bce_type),
-                        balanced_bce=bool(balanced_bce),
-                        max_pos_weight=float(max_pos_weight),
-                        focal_alpha=float(focal_alpha),
-                        focal_gamma=float(focal_gamma),
-                        dice_loss_weight=float(dice_loss_weight),
-                        coord_loss_weight=float(coord_loss_weight),
-                        coord_loss_type=str(coord_loss_type),
-                        inst_loss_weight=float(inst_loss_weight),
-                        obj_loss_weight=float(obj_loss_weight),
-                        box_loss_weight=float(box_loss_weight),
-                        lr_canonicalize_enabled=bool(lr_canonicalize_enabled),
-                        lr_pairs=lr_pairs,
-                        orientation_anchor_idx=orientation_anchor_idx,
-                        log_interval=int(log_interval),
-                    )
-                    tb_writer.add_scalar(
-                        "val/oom_batches_skipped",
-                        float(val_result.oom_val_batches),
-                        epoch,
-                    )
-                    tb_writer.add_scalar(
-                        "val/lr_canonical_swaps_targets",
-                        float(val_result.lr_canonical_swaps_val),
-                        epoch,
-                    )
-                    tb_writer.add_scalar(
-                        "val/lr_canonical_swaps_gt_instances",
-                        float(val_result.lr_canonical_swaps_gt),
-                        epoch,
-                    )
-
-                val_loss = val_result.val_loss if val_result is not None else None
-                precision_pose_mean = (
-                    val_result.precision_pose_mean if val_result is not None else None
-                )
-                recall_pose_mean = (
-                    val_result.recall_pose_mean if val_result is not None else None
-                )
-                map50 = val_result.map50 if val_result is not None else None
-                map5095 = val_result.map5095 if val_result is not None else None
-                pck_vals = val_result.pck_vals if val_result is not None else {}
-                swap_rate = val_result.swap_rate if val_result is not None else None
-
-                elapsed = float(time.time() - t0)
-                row = format_results_csv_row(
-                    epoch=epoch,
-                    train_loss_total=train_loss_total,
-                    val_loss=val_loss,
-                    precision_pose_mean=precision_pose_mean,
-                    recall_pose_mean=recall_pose_mean,
-                    map50=map50,
-                    map5095=map5095,
-                    pck_vals=pck_vals,
-                    swap_rate=swap_rate,
-                    elapsed=elapsed,
-                )
-                writer.writerow(row)
-                fh.flush()
-
-                _log_epoch_train_loss_scalars(
-                    tb_writer, epoch=int(epoch), train_metrics=train_metrics
-                )
-                if val_result is not None and val_result.val_loss is not None:
-                    log_epoch_val_metrics_and_overlays(
-                        tb_writer,
-                        epoch=int(epoch),
-                        epochs=int(epochs),
-                        val_loss=float(val_result.val_loss),
-                        dice_mean=float(val_result.dice_mean),
-                        iou_mean=float(val_result.iou_mean),
-                        precision_mean=float(val_result.precision_mean),
-                        recall_mean=float(val_result.recall_mean),
-                        peak_dist_px_mean=float(val_result.peak_dist_px_mean),
-                        map50=val_result.map50,
-                        map5095=val_result.map5095,
-                        precision_pose_mean=val_result.precision_pose_mean,
-                        recall_pose_mean=val_result.recall_pose_mean,
-                        valid_kpt=val_result.valid_kpt,
-                        pck_summary=val_result.pck_summary,
-                        pck_thresholds=pck_thresholds,
-                        swap_rate=val_result.swap_rate,
-                        keypoint_names=keypoint_names,
-                        kpt_count=int(kpt_count),
-                        dice=val_result.dice,
-                        iou=val_result.iou,
-                        coord_err_sum=val_result.coord_err_sum,
-                        coord_err_count=val_result.coord_err_count,
-                        error_samples=val_result.error_samples,
-                        pred_overlays=val_result.pred_overlays,
-                        tb_projector=bool(tb_projector),
-                        val_ds=val_ds,
-                        tb_dir=tb_dir,
-                        device_str=str(device_str),
-                        head=head,
-                        ema_head=ema_head,
-                        tb_projector_max_images=int(tb_projector_max_images),
-                        tb_projector_max_patches=int(tb_projector_max_patches),
-                        tb_projector_per_image_per_keypoint=int(
-                            tb_projector_per_image_per_keypoint
-                        ),
-                        tb_projector_pos_threshold=float(tb_projector_pos_threshold),
-                        tb_projector_add_negatives=bool(tb_projector_add_negatives),
-                        tb_projector_neg_threshold=float(tb_projector_neg_threshold),
-                        tb_projector_negatives_per_image=int(
-                            tb_projector_negatives_per_image
-                        ),
-                        tb_projector_crop_px=int(tb_projector_crop_px),
-                        tb_projector_sprite_border_px=int(
-                            tb_projector_sprite_border_px
-                        ),
-                        seed=tb_seed,
-                    )
-                tb_writer.add_scalar("time/epoch_seconds", elapsed, epoch)
-                if batch_dice_count:
-                    tb_writer.add_scalar(
-                        "metrics/dice_mean_train_epoch0",
-                        batch_dice_sum / max(1, batch_dice_count),
-                        epoch,
-                    )
-
-                should_stop, _stop_reason, _selected_best, _metric_for_stop = (
-                    update_checkpoints_and_early_stopping(
-                        ckpt_manager,
-                        epoch=int(epoch),
-                        head=head,
-                        ema_head=ema_head,
-                        meta=meta,
-                        train_loss_total=float(train_loss_total),
-                        val_loss=val_loss,
-                        pck_vals=pck_vals,
-                        pck_weighted_weights=pck_weighted_weights,
-                        tb_writer=tb_writer,
-                    )
-                )
-                if should_stop:
-                    break
-
-                logger.info(
-                    "Epoch %d/%d - train_loss=%.6f val_loss=%s mAP50-95(P)=%s time=%.2fs",
-                    epoch,
-                    epochs,
-                    train_loss,
-                    f"{val_loss:.6f}" if val_loss is not None else "NA",
-                    f"{map5095:.4f}" if map5095 is not None else "NA",
-                    elapsed,
-                )
-                tb_writer.flush()
-                _advance_scheduler_and_cleanup_mps(
-                    scheduler=scheduler,
-                    epoch=int(epoch),
-                    lr_decay_start_epoch=int(lr_decay_start_epoch),
-                    device_str=device_str,
-                )
 
         # Persist a "YOLO-like" loss curve image in TensorBoard (no matplotlib).
         curve = _draw_loss_curve_image(csv_path)
         if curve is not None:
-            _tb_add_image(tb_writer, "plots/loss_curve", curve, int(epochs))
+            _tb_add_image(tb_writer, "plots/loss_curve", curve, int(bundle.epochs))
     finally:
         tb_writer.flush()
         tb_writer.close()
