@@ -736,6 +736,9 @@ def run_behavior_segment_vlm_worker(
                     attempt_name: str,
                     text: str,
                     params: Dict[str, Any],
+                    _image_path=image_path,
+                    _start_frame=start_frame,
+                    _end_frame=end_frame,
                 ):
                     nonlocal last_request_at, rate_limit_backoffs
                     if stop_event is not None and bool(stop_event.is_set()):
@@ -748,7 +751,7 @@ def run_behavior_segment_vlm_worker(
                         response = local_adapter.predict(
                             ModelRequest(
                                 task="caption",
-                                image_path=str(image_path),
+                                image_path=str(_image_path),
                                 text=str(text or "").strip(),
                                 params=dict(params or {}),
                             )
@@ -766,21 +769,21 @@ def run_behavior_segment_vlm_worker(
                         logger.warning(
                             "Behavior segment attempt '%s' hit rate limit for frames %s-%s; backing off %.1fs and pausing the run.",
                             attempt_name,
-                            start_frame,
-                            end_frame,
+                            _start_frame,
+                            _end_frame,
                             backoff,
                         )
                         if sleep_func(stop_event, backoff):
                             raise _BehaviorLabelingCancelled(
                                 "Behavior labeling cancelled."
-                            )
+                            ) from exc
                         raise BehaviorLabelRateLimitError(
                             "Provider rate limit reached while labeling "
-                            f"frames {start_frame}-{end_frame}. "
+                            f"frames {_start_frame}-{_end_frame}. "
                             "Behavior labeling was paused to avoid repeated "
                             "429 requests; retry later or use a provider/model "
                             "with higher capacity."
-                        )
+                        ) from exc
 
                 raw = ""
                 parsed: Dict[str, Any] = {}

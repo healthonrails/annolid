@@ -12,6 +12,7 @@ from typing import (
     Any,
     Awaitable,
     Callable,
+    ClassVar,
     Dict,
     List,
     Mapping,
@@ -154,7 +155,7 @@ class AgentLoop(AgentToolExecutionMixin):
     _CONTEXT_COMPACT_MAX_MESSAGES = 48
     _CONTEXT_COMPACT_MAX_NON_SYSTEM_MESSAGES = 36
 
-    _TOOL_SELECTOR_STOPWORDS = set(TOOL_SELECTOR_STOPWORDS)
+    _TOOL_SELECTOR_STOPWORDS: ClassVar[set[str]] = set(TOOL_SELECTOR_STOPWORDS)
     _DEFAULT_TOOL_SELECTION_MAX = DEFAULT_TOOL_SELECTION_MAX
     _WEB_INTENT_TOKENS = WEB_INTENT_TOKENS
     _VCS_INTENT_TOKENS = VCS_INTENT_TOKENS

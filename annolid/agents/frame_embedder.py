@@ -462,14 +462,17 @@ async def monitor_folder(
     observer.schedule(event_handler, str(folder_path), recursive=False)
     observer.start()
 
+    stop_event = asyncio.Event()
     try:
-        while True:
-            await asyncio.sleep(1)
+        await stop_event.wait()
     except (KeyboardInterrupt, asyncio.CancelledError):
         observer.stop()
     finally:
         observer.stop()
-        observer.join()
+        try:
+            await asyncio.to_thread(observer.join, 5.0)
+        except asyncio.CancelledError:
+            observer.join(timeout=2.0)
 
 
 async def embed_frames(

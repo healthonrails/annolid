@@ -11,7 +11,7 @@ import re
 import threading
 import time
 import uuid
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, ClassVar, Sequence
 
 from annolid.utils.atomic_io import atomic_write_json
 
@@ -435,7 +435,7 @@ def get_sim2real_job_manager() -> Sim2RealJobManager:
 class Sim2RealTool(FunctionTool):
     """Run Annolid's end-to-end Sim-to-Real workflow for sampling user videos, 3D simulation, and model training."""
 
-    _ACTIONS = {
+    _ACTIONS: ClassVar[set[str]] = {
         "preflight",
         "run_pipeline",
         "sample",

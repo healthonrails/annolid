@@ -933,15 +933,15 @@ def _run_independent_mujoco_cross_validation() -> Dict[str, Any]:
                     limb: (freq_hz * ts + ph0) % 1.0 for limb, ph0 in phase_offs.items()
                 }
 
-                def _leg_cmd(u: float) -> Tuple[float, float]:
-                    sw_dur = 1.0 - duty
+                def _leg_cmd(u: float, _duty: float = duty) -> Tuple[float, float]:
+                    sw_dur = 1.0 - _duty
                     if u < sw_dur:
                         su = u / max(sw_dur, 1e-4)
                         lift = math.sin(math.pi * su)
                         hip = 0.52 * math.cos(math.pi * su)
                         knee = 1.15 * lift
                     else:
-                        st_u = (u - sw_dur) / max(duty, 1e-4)
+                        st_u = (u - sw_dur) / max(_duty, 1e-4)
                         hip = -0.52 * math.cos(math.pi * st_u)
                         knee = -0.05
                     return hip, knee
@@ -1290,14 +1290,14 @@ def _run_cross_species_mouse_mujoco_validation() -> Dict[str, Any]:
                 ts = t + s * 0.001
                 phi = {lb: (f_hz * ts + ph0) % 1.0 for lb, ph0 in offs.items()}
 
-                def _lc(u: float) -> Tuple[float, float]:
-                    sw = 1.0 - duty
+                def _lc(u: float, _duty: float = duty) -> Tuple[float, float]:
+                    sw = 1.0 - _duty
                     if u < sw:
                         su = u / max(sw, 1e-4)
                         return 0.52 * math.cos(math.pi * su), 1.15 * math.sin(
                             math.pi * su
                         )
-                    st = (u - sw) / max(duty, 1e-4)
+                    st = (u - sw) / max(_duty, 1e-4)
                     return -0.52 * math.cos(math.pi * st), -0.05
 
                 hl_h, hl_k = _lc(phi["HL"])

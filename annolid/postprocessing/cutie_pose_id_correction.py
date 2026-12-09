@@ -1265,8 +1265,10 @@ def _build_audit_spans(
         # Choose the single most informative key frame (highest chimera count, then lowest margin, then lowest containment).
         def _frame_informativeness(
             r: FrameCorrectionRecord,
+            *,
+            _primary: str = primary,
         ) -> Tuple[int, int, float, float, int]:
-            has_primary = 1 if primary in r.issues else 0
+            has_primary = 1 if _primary in r.issues else 0
             chimera_cnt = sum(len(a.foreign_keypoints) for a in r.assignments)
             return (
                 has_primary,

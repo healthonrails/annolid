@@ -876,13 +876,33 @@ def ensure_capability(
             file=sys.stderr,
         )
         for primary_cmd, fallback_cmd in steps:
-            completed = subprocess.run(
-                primary_cmd, check=False, capture_output=True, text=True
-            )
-            if completed.returncode != 0 and fallback_cmd is not None:
+            try:
                 completed = subprocess.run(
-                    fallback_cmd, check=False, capture_output=True, text=True
+                    primary_cmd,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=900,
                 )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    capability_message(status)
+                    + "\n\npip timed out after 900s while installing optional packages."
+                ) from exc
+            if completed.returncode != 0 and fallback_cmd is not None:
+                try:
+                    completed = subprocess.run(
+                        fallback_cmd,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=900,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError(
+                        capability_message(status)
+                        + "\n\npip fallback timed out after 900s while installing optional packages."
+                    ) from exc
             if completed.returncode != 0:
                 stderr = str(
                     getattr(completed, "stderr", "")

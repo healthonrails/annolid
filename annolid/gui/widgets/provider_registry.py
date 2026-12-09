@@ -1,5 +1,5 @@
 import os
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, ClassVar, Dict, List, Optional
 
 from annolid.utils.llm_provider_catalog import extract_ollama_model_names
 from annolid.utils.llm_settings import (
@@ -15,7 +15,7 @@ from annolid.utils.llm_settings import (
 class ProviderRegistry:
     """Manage provider selection and available model lists."""
 
-    _DEFAULT_MODELS: Dict[str, str] = {
+    _DEFAULT_MODELS: ClassVar[Dict[str, str]] = {
         "ollama": "llama3.2-vision:latest",
         "openai": "gpt-4o-mini",
         "anthropic": "claude-sonnet-4-5",

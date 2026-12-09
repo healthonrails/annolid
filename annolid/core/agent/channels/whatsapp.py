@@ -9,7 +9,7 @@ from pathlib import Path
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
-from typing import Any, Awaitable, Callable, Mapping, Optional
+from typing import Any, Awaitable, Callable, ClassVar, Mapping, Optional
 
 from annolid.core.agent.bus import OutboundMessage
 from annolid.core.agent.security_network import validate_public_url_target
@@ -31,7 +31,7 @@ class WhatsAppChannel(BaseChannel):
 
     name = "whatsapp"
 
-    SELF_LABELS = {"message yourself", "self", "me", "you"}
+    SELF_LABELS: ClassVar[set[str]] = {"message yourself", "self", "me", "you"}
     MAX_BRIDGE_CONTENT_CHARS = 16_000
     MAX_MEDIA_ITEMS = 8
     MAX_MEDIA_REF_CHARS = 4_096

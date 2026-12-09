@@ -181,7 +181,7 @@ def ffmpeg_extract_subclip(
 
     try:
         out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         proc.kill()
         proc.communicate()
         proc.stderr.close()
@@ -192,7 +192,7 @@ def ffmpeg_extract_subclip(
         )
         raise TimeoutError(
             f"ffmpeg timed out after {timeout} seconds while processing {filename}"
-        )
+        ) from exc
     else:
         proc.stderr.close()
 
@@ -462,7 +462,7 @@ class TiffStackVideo:
                 self._pil.seek(frame_index)
                 img = self._pil
             except Exception as e:
-                raise KeyError(f"Cannot seek to frame {frame_index}: {e}")
+                raise KeyError(f"Cannot seek to frame {frame_index}: {e}") from e
 
             # Convert to display-friendly RGB uint8.
             # Normalize high-bit-depth grayscale/float pages (e.g. 16-bit microscopy
@@ -503,7 +503,7 @@ class TiffStackVideo:
             except Exception as e:
                 raise KeyError(
                     f"Failed to convert frame {frame_index} to RGB array: {e}"
-                )
+                ) from e
 
     def get_first_frame(self) -> np.ndarray:
         with self._lock:

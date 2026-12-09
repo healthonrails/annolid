@@ -104,6 +104,7 @@ def _probe_subprocess(cfg: Sam3DClientConfig) -> tuple[bool, Optional[str]]:
             text=True,
             timeout=cfg.timeout_s or 15,
             env=env,
+            check=False,
         )
     except Exception as exc:  # pragma: no cover - environment dependent
         return False, str(exc)
@@ -180,6 +181,7 @@ def run_subprocess(cfg: Sam3DClientConfig, job: Sam3DJobSpec) -> Sam3DResult:
             text=True,
             timeout=cfg.timeout_s or 3600,
             env=env,
+            check=False,
         )
         stdout = proc.stdout.strip()
         stderr = proc.stderr.strip()

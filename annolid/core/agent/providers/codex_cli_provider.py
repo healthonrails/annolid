@@ -339,7 +339,7 @@ def _communicate_with_cancel(
         try:
             stdout, stderr = proc.communicate(input=prompt, timeout=0.2)
             return stdout, stderr
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             prompt = ""
             if deadline is not None:
                 deadline -= 0.2
@@ -348,7 +348,7 @@ def _communicate_with_cancel(
                     stdout, stderr = proc.communicate()
                     raise subprocess.TimeoutExpired(
                         proc.args, timeout_seconds, stdout, stderr
-                    )
+                    ) from exc
 
 
 def _strip_model_prefix(model: str) -> str:

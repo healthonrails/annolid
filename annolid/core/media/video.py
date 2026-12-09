@@ -82,6 +82,7 @@ def get_video_fps(
             stderr=subprocess.PIPE,
             text=True,
             timeout=timeout,
+            check=False,
         )
         if result.returncode == 0:
             rate_str = result.stdout.strip()
@@ -163,6 +164,7 @@ def get_keyframe_timestamps(
             stderr=subprocess.PIPE,
             text=True,
             timeout=timeout,
+            check=False,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return []

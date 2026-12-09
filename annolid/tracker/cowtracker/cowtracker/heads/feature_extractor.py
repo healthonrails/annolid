@@ -6,6 +6,8 @@
 
 """Feature extraction: DPT + ResNet side features."""
 
+from typing import ClassVar
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -24,7 +26,7 @@ class FeatureExtractor(nn.Module):
 
     DIM_IN = 2048  # 2 * embed_dim (1024)
     PATCH_SIZE = 14
-    INTERMEDIATE_LAYER_IDX = [4, 11, 17, 23]
+    INTERMEDIATE_LAYER_IDX: ClassVar[list[int]] = [4, 11, 17, 23]
 
     def __init__(
         self,

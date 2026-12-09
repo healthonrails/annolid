@@ -94,6 +94,7 @@ class ColabCliBackend:
             capture_output=True,
             text=True,
             timeout=timeout,
+            check=False,
         )
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
@@ -247,6 +248,7 @@ class ColabCliBackend:
             capture_output=True,
             text=True,
             timeout=60,
+            check=False,
         )
         return proc.returncode == 0
 

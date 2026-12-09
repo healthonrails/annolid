@@ -194,7 +194,9 @@ class ColabAuthManager:
             cmd = [sys.executable, "-m", "pip", "install", "google-colab-cli"]
         if log_callback is not None:
             log_callback("Installing official google-colab-cli: " + " ".join(cmd))
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=300, check=False
+        )
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             raise RuntimeError(
@@ -222,6 +224,7 @@ class ColabAuthManager:
                     capture_output=True,
                     text=True,
                     timeout=5,
+                    check=False,
                 )
                 lines = (proc.stdout or proc.stderr or "").strip().splitlines()
                 version_text = lines[0].strip() if lines else ""
@@ -591,6 +594,7 @@ class ColabAuthManager:
                     capture_output=True,
                     text=True,
                     timeout=15,
+                    check=False,
                 )
                 out = (proc.stdout or "") + "\n" + (proc.stderr or "")
                 if proc.returncode == 0 and "Email:" in out:
@@ -621,6 +625,7 @@ class ColabAuthManager:
                                 capture_output=True,
                                 text=True,
                                 timeout=15,
+                                check=False,
                             )
                             if u_proc.returncode == 0:
                                 for u_line in (u_proc.stdout or "").splitlines():
@@ -697,6 +702,7 @@ class ColabAuthManager:
                         capture_output=True,
                         text=True,
                         timeout=15,
+                        check=False,
                     )
                     if "DELETED" in (proc.stdout or ""):
                         cleared_cli_keyring = True
@@ -732,6 +738,7 @@ class ColabAuthManager:
                         capture_output=True,
                         text=True,
                         timeout=30,
+                        check=False,
                     )
                     cleared_adc = proc.returncode == 0
                 except Exception:

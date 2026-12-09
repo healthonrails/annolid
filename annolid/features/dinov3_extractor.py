@@ -243,7 +243,7 @@ class Dinov3FeatureExtractor:
                 "You can pre-download a checkpoint with "
                 "`annolid-run dinov3-models --model <model-id>`."
             )
-            raise RuntimeError(f"DINOv3 load error: {exc}. {hint}")
+            raise RuntimeError(f"DINOv3 load error: {exc}. {hint}") from exc
 
     # --------------------------
     # Preprocessing utilities

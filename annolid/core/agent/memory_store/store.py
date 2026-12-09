@@ -394,8 +394,8 @@ class WorkspaceMemoryStore:
         memory_root = self.memory_dir.resolve()
         try:
             resolved.relative_to(memory_root)
-        except ValueError:
-            raise ValueError("Path escapes memory directory.")
+        except ValueError as exc:
+            raise ValueError("Path escapes memory directory.") from exc
         return resolved
 
     def memory_get(

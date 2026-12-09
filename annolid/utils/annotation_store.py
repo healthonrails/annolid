@@ -7,7 +7,18 @@ import os
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Set, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    ClassVar,
+    Dict,
+    Iterable,
+    Mapping,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 from annolid.utils.annotation_store_codec import (
     STORE_SUFFIX as STORE_SUFFIX,
@@ -102,7 +113,7 @@ class AnnotationStore:
 
     STORE_SUFFIX = STORE_SUFFIX
     STUB_VERSION = STUB_VERSION
-    _CACHE: Dict[Path, Dict[str, Any]] = {}
+    _CACHE: ClassVar[Dict[Path, Dict[str, Any]]] = {}
     _CACHE_LOCK = threading.RLock()
     _PATH_LOCKS = _PATH_LOCKS
     _PATH_LOCKS_GUARD = _PATH_LOCKS_GUARD

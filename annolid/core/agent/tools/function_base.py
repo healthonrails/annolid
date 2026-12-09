@@ -4,13 +4,13 @@ import json
 import math
 import re
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, ClassVar
 
 
 class FunctionTool(ABC):
     """Nanobot-style function tool contract."""
 
-    _TYPE_MAP = {
+    _TYPE_MAP: ClassVar[dict[str, Any]] = {
         "string": str,
         "integer": int,
         "number": (int, float),

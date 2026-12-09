@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, ClassVar, Sequence
 
 from annolid.utils.atomic_io import atomic_write_bytes
 from annolid.utils.box import BoxApiClient, BoxApiError, BoxOAuthTokens
@@ -15,7 +15,7 @@ from .function_base import FunctionTool
 class BoxTool(FunctionTool):
     """Tool for core Box file operations used by Annolid agent workflows."""
 
-    _ACTIONS = {
+    _ACTIONS: ClassVar[set[str]] = {
         "list_folder_items",
         "search",
         "get_file_info",

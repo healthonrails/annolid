@@ -7,7 +7,7 @@ import logging
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .function_base import FunctionTool
@@ -19,8 +19,8 @@ logger = logging.getLogger(__name__)
 class GoogleCalendarTool(FunctionTool):
     """Google Calendar tool with OAuth-based local token caching."""
 
-    _SCOPES = ["https://www.googleapis.com/auth/calendar"]
-    _ACTIONS = {
+    _SCOPES: ClassVar[list[str]] = ["https://www.googleapis.com/auth/calendar"]
+    _ACTIONS: ClassVar[set[str]] = {
         "list_events",
         "create_event",
         "update_event",

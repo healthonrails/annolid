@@ -731,11 +731,11 @@ class ConvertSleapDialog(QDialog):
 
             system = platform.system().lower()
             if "darwin" in system:
-                subprocess.check_call(["open", str(out)])
+                subprocess.run(["open", str(out)], check=True, timeout=15)
             elif "windows" in system:
                 os.startfile(str(out))  # type: ignore[attr-defined]
             else:
-                subprocess.check_call(["xdg-open", str(out)])
+                subprocess.run(["xdg-open", str(out)], check=True, timeout=15)
         except Exception as e:
             QMessageBox.warning(self, "Could not open folder", str(e))
 

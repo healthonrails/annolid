@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, Optional, Tuple
+from typing import Any, Callable, ClassVar, Dict, Iterable, Optional, Tuple
 
 from qtpy import QtCore, QtWidgets
 
@@ -96,7 +96,7 @@ class RealtimeControlWidget(QtWidgets.QWidget):
     open_output_folder_requested = QtCore.Signal(str)
     active_camera_changed = QtCore.Signal(str)
 
-    _STATE_STYLES: Dict[str, Tuple[str, str]] = {
+    _STATE_STYLES: ClassVar[Dict[str, Tuple[str, str]]] = {
         "idle": ("Idle", "background-color: #6e7781; color: white;"),
         "starting": ("Starting", "background-color: #0969da; color: white;"),
         "running": ("Running", "background-color: #1a7f37; color: white;"),

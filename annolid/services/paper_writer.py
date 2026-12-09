@@ -1479,10 +1479,10 @@ def format_draft_latex(
         list_mode: str | None = None  # "itemize" | "enumerate" | None
         in_verbatim = False
 
-        def _close_list() -> None:
+        def _close_list(_paras: list[str] = converted_paras) -> None:
             nonlocal list_mode
             if list_mode is not None:
-                converted_paras.append(f"\\end{{{list_mode}}}")
+                _paras.append(f"\\end{{{list_mode}}}")
                 list_mode = None
 
         for raw_line in body.splitlines():

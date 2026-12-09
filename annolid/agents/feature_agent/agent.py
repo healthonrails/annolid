@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 from dataclasses import dataclass, field
 
 
@@ -15,7 +17,7 @@ class FeaturePlanningResult:
 class FeaturePlanningAgent:
     """Map assay type to goal-oriented objectives and feature targets."""
 
-    _MAP: dict[str, tuple[list[str], list[str]]] = {
+    _MAP: ClassVar[dict[str, tuple[list[str], list[str]]]] = {
         "novel_object_recognition": (
             ["measure investigation time", "compare novel vs familiar object"],
             [

@@ -144,6 +144,8 @@ def build_mkdocs(
         env=env,
         capture_output=True,
         text=True,
+        timeout=300,
+        check=False,
     )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()

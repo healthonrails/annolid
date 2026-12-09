@@ -65,7 +65,7 @@ class MessageBus:
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise asyncio.TimeoutError
+                        raise asyncio.TimeoutError from None
                     await asyncio.sleep(min(self._poll_interval_s, remaining))
                 else:
                     await asyncio.sleep(self._poll_interval_s)

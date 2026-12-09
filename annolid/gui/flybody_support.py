@@ -143,7 +143,11 @@ def build_live_flybody_command(
     return command
 
 
-def probe_flybody_runtime(python_executable: str | Path) -> dict[str, Any]:
+def probe_flybody_runtime(
+    python_executable: str | Path,
+    *,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
     python_path = str(Path(python_executable).expanduser())
     cached = _PROBE_CACHE.get(python_path)
     now = time.monotonic()
@@ -152,14 +156,24 @@ def probe_flybody_runtime(python_executable: str | Path) -> dict[str, Any]:
         return dict(cached[1])
     command = build_probe_flybody_command(python_executable)
     started = time.perf_counter()
-    completed = subprocess.run(
-        command,
-        cwd=str(Path.cwd()),
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=str(Path.cwd()),
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=float(timeout),
+        )
+    except subprocess.TimeoutExpired:
+        payload = {
+            "python": python_path,
+            "returncode": -1,
+            "stderr": f"FlyBody runtime probe timed out after {float(timeout):.1f}s.",
+            "ready": False,
+        }
+        return payload
     stdout = (completed.stdout or "").strip()
     stderr = (completed.stderr or "").strip()
     payload: dict[str, Any]

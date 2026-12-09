@@ -1,6 +1,6 @@
 import cv2
 import numpy as np
-from typing import List, Dict, Any, Optional
+from typing import Any, ClassVar, Dict, List, Optional
 from dataclasses import dataclass, field
 import urllib.parse
 import urllib.request
@@ -105,8 +105,8 @@ class MediaPipeResult:
                         LEFT_IRIS = [468, 469, 470, 471, 472]
                         RIGHT_IRIS = [473, 474, 475, 476, 477]
 
-                        def to_pixels(idx):
-                            lm = face_lms[idx]
+                        def to_pixels(idx, _face_lms=face_lms):
+                            lm = _face_lms[idx]
                             return (int(lm.x * w), int(lm.y * h))
 
                         # 1. Draw eye contours in red
@@ -230,7 +230,7 @@ class MediaPipeEngine:
     Provides native MediaPipe results to the perception pipeline.
     """
 
-    MODEL_URLS = {
+    MODEL_URLS: ClassVar[Dict[str, str]] = {
         "mediapipe_pose": "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/1/pose_landmarker_heavy.task",
         "mediapipe_hands": "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
         "mediapipe_face": "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
@@ -255,11 +255,11 @@ class MediaPipeEngine:
             self.mp = mp
             self.python = python
             self.vision = vision
-        except ImportError:
+        except ImportError as exc:
             raise ImportError(
                 "MediaPipe is not installed. Please install it with 'pip install mediapipe' "
                 "or use the MediaPipeEngine.install() helper."
-            )
+            ) from exc
 
         self.model_identifier = self._normalize_model_identifier(model_identifier)
         self.model_path = self._ensure_model_exists()
@@ -487,22 +487,22 @@ class MediaPipeEngine:
                         h, w = frame.shape[:2]
 
                         # Calculate iris diameter in pixels (average of both eyes)
-                        def get_diameter(p1_idx, p3_idx, p2_idx, p4_idx):
+                        def get_diameter(
+                            p1_idx,
+                            p3_idx,
+                            p2_idx,
+                            p4_idx,
+                            _lms=face_landmarks,
+                            _w=w,
+                            _h=h,
+                        ):
                             # Horizontal diameter
-                            dx = (
-                                face_landmarks[p1_idx].x - face_landmarks[p3_idx].x
-                            ) * w
-                            dy = (
-                                face_landmarks[p1_idx].y - face_landmarks[p3_idx].y
-                            ) * h
+                            dx = (_lms[p1_idx].x - _lms[p3_idx].x) * _w
+                            dy = (_lms[p1_idx].y - _lms[p3_idx].y) * _h
                             d1 = np.sqrt(dx**2 + dy**2)
                             # Vertical diameter
-                            dx2 = (
-                                face_landmarks[p2_idx].x - face_landmarks[p4_idx].x
-                            ) * w
-                            dy2 = (
-                                face_landmarks[p2_idx].y - face_landmarks[p4_idx].y
-                            ) * h
+                            dx2 = (_lms[p2_idx].x - _lms[p4_idx].x) * _w
+                            dy2 = (_lms[p2_idx].y - _lms[p4_idx].y) * _h
                             d2 = np.sqrt(dx2**2 + dy2**2)
                             return (d1 + d2) / 2.0
 
@@ -530,18 +530,17 @@ class MediaPipeEngine:
                                 distance_cm = face_distance_cm
 
                             # Gaze estimation
-                            def get_gaze(eye_indices, iris_center_idx):
+                            def get_gaze(
+                                eye_indices, iris_center_idx, _lms=face_landmarks
+                            ):
                                 eye_pts = np.array(
-                                    [
-                                        (face_landmarks[i].x, face_landmarks[i].y)
-                                        for i in eye_indices
-                                    ]
+                                    [(_lms[i].x, _lms[i].y) for i in eye_indices]
                                 )
                                 eye_center = np.mean(eye_pts, axis=0)
                                 iris_center = np.array(
                                     [
-                                        face_landmarks[iris_center_idx].x,
-                                        face_landmarks[iris_center_idx].y,
+                                        _lms[iris_center_idx].x,
+                                        _lms[iris_center_idx].y,
                                     ]
                                 )
                                 width = np.max(eye_pts[:, 0]) - np.min(eye_pts[:, 0])

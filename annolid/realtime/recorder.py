@@ -6,7 +6,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, ClassVar, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -86,7 +86,7 @@ class PerformanceMetrics:
 class DetectionSegmentRecorder:
     """Record MP4 clips around detection events for selected classes."""
 
-    _ANIMAL_CLASSES = {
+    _ANIMAL_CLASSES: ClassVar[set[str]] = {
         "bird",
         "cat",
         "dog",

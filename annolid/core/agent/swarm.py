@@ -339,7 +339,11 @@ class SwarmManager:
                         f"{completion_hint}"
                     )
 
-                    def _progress_cb(text: str, p_agent=previous_agent_name) -> None:
+                    def _progress_cb(
+                        text: str,
+                        p_agent=previous_agent_name,
+                        agent_name: str = agent.name,
+                    ) -> None:
                         try:
                             thinking_match = ""
                             if text.strip().startswith("<think>"):
@@ -357,7 +361,7 @@ class SwarmManager:
                             short_task = (text[:40] + "...") if len(text) > 40 else text
 
                             update_swarm_node(
-                                agent.name.lower(),
+                                agent_name.lower(),
                                 "active",
                                 f"Thinking: {short_task}",
                                 thinking=short_thought,
@@ -372,7 +376,7 @@ class SwarmManager:
                         ):
                             logger.debug(
                                 "Failed updating swarm visualizer progress for %s",
-                                agent.name,
+                                agent_name,
                                 exc_info=True,
                             )
 

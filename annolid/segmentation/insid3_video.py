@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, ClassVar, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -677,7 +677,7 @@ def _connected_components(mask: np.ndarray) -> tuple[int, np.ndarray]:
 class Insid3VideoProcessor:
     """Annolid video processor wrapper for INSID3-style segmentation."""
 
-    _RUNTIME_KWARG_EXCLUDE = {
+    _RUNTIME_KWARG_EXCLUDE: ClassVar[set[str]] = {
         "video_path",
         "model_name",
         "results_folder",

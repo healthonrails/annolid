@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, ClassVar, Mapping, Optional, Sequence
 
 from annolid.core.agent.coding_harness import (
     CodingHarnessManager,
@@ -123,7 +123,7 @@ def _resolve_delegation_workspace(
 class DelegateToAgentTool(FunctionTool):
     """Delegate coding, research, debugging, or automation tasks to external agents (Codex, Antigravity, Claude Code, Gemini CLI, OpenCode)."""
 
-    _ACTIONS = {
+    _ACTIONS: ClassVar[set[str]] = {
         "list_agents",
         "run",
         "send",

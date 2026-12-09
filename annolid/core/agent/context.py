@@ -8,7 +8,7 @@ from datetime import datetime
 import re
 from pathlib import Path
 import time
-from typing import Any, List, Mapping, Optional, Sequence
+from typing import Any, ClassVar, List, Mapping, Optional, Sequence
 
 from .memory import AgentMemoryStore
 from .skills import AgentSkillsLoader
@@ -19,7 +19,13 @@ from annolid.utils.logger import logger
 class AgentContextBuilder:
     """Build system prompts and LLM message payloads for conversational loops."""
 
-    BOOTSTRAP_FILES = ["AGENTS.md", "SOUL.md", "USER.md", "TOOLS.md", "IDENTITY.md"]
+    BOOTSTRAP_FILES: ClassVar[list[str]] = [
+        "AGENTS.md",
+        "SOUL.md",
+        "USER.md",
+        "TOOLS.md",
+        "IDENTITY.md",
+    ]
     DEFAULT_SYSTEM_PROMPT_MAX_CHARS = 32_000
     DEFAULT_AUTO_SKILL_TOP_K = 3
 

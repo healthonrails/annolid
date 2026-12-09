@@ -911,9 +911,13 @@ def load_real_labelme_records(
 
         by_group: dict[int, dict[str, Any]] = {}
 
-        def _get_inst(gid: int, label_hint: str) -> dict[str, Any]:
-            if gid not in by_group:
-                by_group[gid] = {
+        def _get_inst(
+            gid: int,
+            label_hint: str,
+            _by_group: dict[int, dict[str, Any]] = by_group,
+        ) -> dict[str, Any]:
+            if gid not in _by_group:
+                _by_group[gid] = {
                     "group_id": gid,
                     "label": label_hint or f"{default_cls}_{gid}",
                     "class_name": default_cls,
@@ -921,7 +925,7 @@ def load_real_labelme_records(
                     "parts": {},
                     "keypoints": [],
                 }
-            return by_group[gid]
+            return _by_group[gid]
 
         next_auto_gid = 1
         for sh in payload.get("shapes") or []:

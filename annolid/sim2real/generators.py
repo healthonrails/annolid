@@ -366,11 +366,17 @@ def _render_procedural_mouse_frames(
                     bgr_col: tuple[int, int, int],
                     fine_id: int,
                     coarse_id: int,
+                    *,
+                    _canvas=canvas,
+                    _track_map=track_map,
+                    _fine_map=fine_map,
+                    _coarse_map=coarse_map,
+                    _tid=tid,
                 ) -> None:
                     ax0 = max(2, int(axes[0]))
                     ax1 = max(2, int(axes[1]))
                     cv2.ellipse(
-                        canvas,
+                        _canvas,
                         center,
                         (ax0, ax1),
                         ang_deg,
@@ -383,9 +389,9 @@ def _render_procedural_mouse_frames(
                     tmp = np.zeros((h, w), dtype=np.uint8)
                     cv2.ellipse(tmp, center, (ax0, ax1), ang_deg, 0, 360, 255, -1)
                     m = tmp > 0
-                    track_map[m] = tid
-                    fine_map[m] = fine_id
-                    coarse_map[m] = coarse_id
+                    _track_map[m] = _tid
+                    _fine_map[m] = fine_id
+                    _coarse_map[m] = coarse_id
 
                 # Tail curve (fine=11, coarse=4)
                 tb_x = cx - ca * body_len * 0.75
@@ -1569,16 +1575,25 @@ def _render_procedural_rat_frames(
             cx_img = w * 0.5 + float(rng.uniform(-0.10, 0.10)) * w
             cy_img = h * 0.55 + float(rng.uniform(-0.08, 0.08)) * h
 
-            def _proj(pt3: Sequence[float]) -> tuple[float, float]:
-                dx = float(pt3[0]) - float(root_x)
-                dy = float(pt3[1]) - float(root_y)
-                dz = float(pt3[2]) - float(root_z)
+            def _proj(
+                pt3: Sequence[float],
+                *,
+                _root_x: float = root_x,
+                _root_y: float = root_y,
+                _root_z: float = root_z,
+                _cx_img: float = cx_img,
+                _cy_img: float = cy_img,
+                _scale_px: float = scale_px,
+            ) -> tuple[float, float]:
+                dx = float(pt3[0]) - float(_root_x)
+                dy = float(pt3[1]) - float(_root_y)
+                dz = float(pt3[2]) - float(_root_z)
                 if config.camera_view in {"track_top", "top"}:
-                    px = cx_img + dx * scale_px
-                    py = cy_img - dy * scale_px
+                    px = _cx_img + dx * _scale_px
+                    py = _cy_img - dy * _scale_px
                 else:
-                    px = cx_img + dx * scale_px + 0.25 * dy * scale_px
-                    py = cy_img - dz * scale_px + 0.30 * dy * scale_px
+                    px = _cx_img + dx * _scale_px + 0.25 * dy * _scale_px
+                    py = _cy_img - dz * _scale_px + 0.30 * dy * _scale_px
                 return float(np.clip(px, 2.0, w - 3.0)), float(
                     np.clip(py, 2.0, h - 3.0)
                 )

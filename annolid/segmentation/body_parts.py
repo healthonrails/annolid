@@ -16,7 +16,7 @@ import math
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -1531,7 +1531,7 @@ def _runtime_bool(value: Any, default: bool = False) -> bool:
 class InstanceBodyPartVideoProcessor:
     """Video processor that segments body parts inside tracked instances across a video."""
 
-    _RUNTIME_KWARG_EXCLUDE = {
+    _RUNTIME_KWARG_EXCLUDE: ClassVar[set[str]] = {
         "results_folder",
         "start_frame",
         "end_frame",

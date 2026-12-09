@@ -11,7 +11,7 @@ import urllib.parse
 from collections import OrderedDict
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, ClassVar
 
 from annolid.core.agent.security_network import (
     public_httpx_client_kwargs,
@@ -74,7 +74,13 @@ class WebSearchTool(FunctionTool):
         r"[^>]*>(?P<snippet>.*?)</(?:a|div|span)>",
         flags=re.IGNORECASE | re.DOTALL,
     )
-    _VALID_BACKENDS = {"auto", "duckduckgo", "ddgs", "scrapling", "brave"}
+    _VALID_BACKENDS: ClassVar[set[str]] = {
+        "auto",
+        "duckduckgo",
+        "ddgs",
+        "scrapling",
+        "brave",
+    }
 
     def __init__(
         self,

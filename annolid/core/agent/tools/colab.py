@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, ClassVar, Sequence
 
 from .common import (
     _normalize_allowed_read_roots,
@@ -16,7 +16,7 @@ from .function_base import FunctionTool
 class GoogleColabTool(FunctionTool):
     """Manage Google Colab authentication, runtimes, and Annolid remote train/predict jobs."""
 
-    _ACTIONS = {
+    _ACTIONS: ClassVar[set[str]] = {
         "auth_status",
         "doctor",
         "list_specs",

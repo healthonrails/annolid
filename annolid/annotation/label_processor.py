@@ -1,7 +1,7 @@
 import os
 import re
 from annolid.utils.annotation_compat import shapes_to_label
-from typing import Dict, List, Tuple, Any
+from typing import Any, ClassVar, Dict, List, Tuple
 from annolid.utils.logger import logger
 from annolid.utils.annotation_store import AnnotationStoreError, load_labelme_json
 from annolid.utils.zone_shapes import is_zone_shape_payload
@@ -10,7 +10,7 @@ _ZONE_WORD_RE = re.compile(r"(?<![a-z])zone(?:s)?(?![a-z])", re.IGNORECASE)
 
 
 class LabelProcessor:
-    EXCLUDED_LABEL_KEYWORDS = {"zone"}
+    EXCLUDED_LABEL_KEYWORDS: ClassVar[set[str]] = {"zone"}
 
     def __init__(self, label_json_file: str):
         """

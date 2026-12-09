@@ -8,7 +8,7 @@ import io
 import logging
 import re
 import threading
-from typing import Any, Dict, List, Match, Optional, Tuple
+from typing import Any, ClassVar, Dict, List, Match, Optional, Tuple
 from urllib.parse import urlparse
 
 from qtpy import QtGui
@@ -115,7 +115,7 @@ class RichTextRenderer:
         {"script", "style", "iframe", "object", "embed", "applet", "svg", "math"}
     )
     _VOID_HTML_TAGS = frozenset({"br", "hr", "img", "input"})
-    _SAFE_HTML_ATTRS: Dict[str, frozenset[str]] = {
+    _SAFE_HTML_ATTRS: ClassVar[Dict[str, frozenset[str]]] = {
         "a": frozenset({"href", "title", "rel", "class", "style"}),
         "img": frozenset({"src", "alt", "style", "class"}),
         "input": frozenset({"type", "checked", "disabled", "class"}),

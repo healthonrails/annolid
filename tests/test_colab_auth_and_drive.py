@@ -377,7 +377,8 @@ def test_colab_auth_manager_install_colab_cli_and_local_bin_discovery(
 
     recorded: list[list[str]] = []
 
-    def _fake_install(cmd, capture_output=True, text=True, timeout=300):
+    def _fake_install(cmd, capture_output=True, text=True, timeout=300, check=False):
+        _ = (capture_output, text, timeout, check)
         recorded.append(list(cmd))
         colab_bin.write_text("#!/bin/sh\necho colab 0.2.0\n", encoding="utf-8")
         colab_bin.chmod(0o755)

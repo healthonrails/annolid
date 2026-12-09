@@ -96,7 +96,7 @@ class LabelFile(object):
         except AnnotationStoreError as err:
             raise LabelFileError(err) from err
         except Exception as e:
-            raise LabelFileError(e)
+            raise LabelFileError(e) from e
 
         try:
             imageData = None
@@ -138,7 +138,7 @@ class LabelFile(object):
                 )
             shapes = [deserialize_shape_record(s) for s in data["shapes"]]
         except Exception as e:
-            raise LabelFileError(e)
+            raise LabelFileError(e) from e
 
         otherData = {}
         for key, value in data.items():

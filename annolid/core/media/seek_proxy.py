@@ -367,6 +367,7 @@ def _resolve_passthrough_sync_args(ffmpeg_bin: str) -> tuple[str, ...]:
             stderr=subprocess.PIPE,
             text=True,
             timeout=5.0,
+            check=False,
             **popen_extra,  # type: ignore[arg-type]
         )
     except (subprocess.TimeoutExpired, OSError):

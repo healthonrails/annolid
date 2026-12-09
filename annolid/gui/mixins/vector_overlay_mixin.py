@@ -5,6 +5,7 @@ import logging
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 from uuid import uuid4
 
 import numpy as np
@@ -50,7 +51,7 @@ logger = logging.getLogger(__name__)
 class VectorOverlayMixin:
     """Import external vector overlays as standard editable Annolid shapes."""
 
-    _OVERLAY_IMPORT_FIT_MODES = {"auto", "document", "shape"}
+    _OVERLAY_IMPORT_FIT_MODES: ClassVar[set[str]] = {"auto", "document", "shape"}
     _OVERLAY_AUTO_REFIT_KEY = "auto_refit_on_fit_window"
     _OVERLAY_DEFAULT_FIT_MARGIN = 1.0
     _OVERLAY_LARGE_IMAGE_REFRESH_PENDING_KEY = (

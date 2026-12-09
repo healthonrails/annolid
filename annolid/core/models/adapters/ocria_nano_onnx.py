@@ -1174,13 +1174,20 @@ class OcriaNanoOnnxEngine:
             )
             x0, y0, x1, y1 = _quad_extent(pts)
 
-            def _inside(r: OCRLine) -> bool:
+            def _inside(
+                r: OCRLine,
+                *,
+                _x0: float = x0,
+                _y0: float = y0,
+                _x1: float = x1,
+                _y1: float = y1,
+            ) -> bool:
                 gx = 0.5 * (r.bbox[0] + r.bbox[2])
                 gy = 0.5 * (r.bbox[1] + r.bbox[3])
                 return (
-                    x0 <= gx <= x1
-                    and y0 <= gy <= y1
-                    and r.height >= _LARGE_PIECE_H * (y1 - y0)
+                    _x0 <= gx <= _x1
+                    and _y0 <= gy <= _y1
+                    and r.height >= _LARGE_PIECE_H * (_y1 - _y0)
                 )
 
             num = 0.0

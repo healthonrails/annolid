@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
 
@@ -46,7 +46,7 @@ class AnalysisStudioWidget(
     queueFramesRequested = QtCore.Signal(list, str, dict)
     openIdentityGovernorRequested = QtCore.Signal(str)
 
-    _TAB_INDEX_BY_KEY = {
+    _TAB_INDEX_BY_KEY: ClassVar[dict[str, int]] = {
         "report": 0,
         "track_qc": 1,
         "kinematics": 2,

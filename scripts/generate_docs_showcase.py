@@ -1460,6 +1460,7 @@ app.quit()
             capture_output=True,
             text=True,
             timeout=90,
+            check=False,
         )
         if proc.returncode != 0 or not out_png.is_file():
             print(

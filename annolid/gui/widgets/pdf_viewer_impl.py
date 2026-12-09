@@ -397,7 +397,9 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
                 repair_base, reason="pymupdf-open-failure"
             )
             if repaired is None:
-                raise RuntimeError(f"Unable to open PDF via PyMuPDF: {first_exc}")
+                raise RuntimeError(
+                    f"Unable to open PDF via PyMuPDF: {first_exc}"
+                ) from first_exc
             open_path = repaired
             try:
                 self._doc = fitz.open(str(open_path))
@@ -405,7 +407,7 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
                 raise RuntimeError(
                     "Unable to open PDF via PyMuPDF after repair "
                     f"(first={first_exc}; repaired={second_exc})"
-                )
+                ) from second_exc
         if self._doc.page_count == 0:
             self._doc.close()
             self._doc = None

@@ -3,7 +3,7 @@ from abc import ABC, abstractmethod
 from email.utils import parseaddr
 import re
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, ClassVar, Optional
 
 from annolid.core.agent.bus import InboundMessage, MessageBus, OutboundMessage
 
@@ -12,7 +12,15 @@ class BaseChannel(ABC):
     """Base channel interface for bus-driven channel adapters."""
 
     name: str = "base"
-    _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp", ".m4v"}
+    _VIDEO_EXTS: ClassVar[set[str]] = {
+        ".mp4",
+        ".mov",
+        ".avi",
+        ".mkv",
+        ".webm",
+        ".3gp",
+        ".m4v",
+    }
     _MAX_MEDIA_ITEMS = 16
     _MAX_VIDEOS_PER_MESSAGE = 4
     _MAX_MEDIA_REF_CHARS = 4096
@@ -24,7 +32,7 @@ class BaseChannel(ABC):
         "audio/",
         "text/",
     )
-    _ALLOWED_MIME_EXACT = {
+    _ALLOWED_MIME_EXACT: ClassVar[set[str]] = {
         "application/pdf",
         "application/json",
         "application/octet-stream",

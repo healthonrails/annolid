@@ -10,7 +10,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, ClassVar, Sequence
 
 from .function_base import FunctionTool
 from .google_auth import GoogleOAuthHelper
@@ -19,8 +19,8 @@ from .google_auth import GoogleOAuthHelper
 class GoogleDriveTool(FunctionTool):
     """Google Drive tool using shared Google OAuth credentials/token."""
 
-    _SCOPES = ["https://www.googleapis.com/auth/drive"]
-    _ACTIONS = {
+    _SCOPES: ClassVar[list[str]] = ["https://www.googleapis.com/auth/drive"]
+    _ACTIONS: ClassVar[set[str]] = {
         "list_files",
         "get_file",
         "create_folder",
@@ -30,8 +30,15 @@ class GoogleDriveTool(FunctionTool):
         "upload_saved_videos",
         "upload_realtime_videos",
     }
-    _VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
-    _EXPLICIT_MIMETYPES = {
+    _VIDEO_EXTENSIONS: ClassVar[set[str]] = {
+        ".mp4",
+        ".mov",
+        ".avi",
+        ".mkv",
+        ".m4v",
+        ".webm",
+    }
+    _EXPLICIT_MIMETYPES: ClassVar[dict[str, str]] = {
         ".ipynb": "application/x-ipynb+json",
         ".zip": "application/zip",
         ".gz": "application/gzip",

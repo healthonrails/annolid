@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, ClassVar, Dict, List, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import Qt, Signal
@@ -844,7 +844,7 @@ class InferenceWorker(QtCore.QObject):
     video_finished = Signal(str, bool)
     finished = Signal(dict)
 
-    _TRACKER_MAP = {
+    _TRACKER_MAP: ClassVar[dict[str, Any]] = {
         "ByteTrack": "bytetrack.yaml",
         "BoT-SORT": "botsort.yaml",
         "OC-SORT": "ocsort.yaml",

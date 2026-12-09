@@ -1,8 +1,10 @@
 # Importing necessary libraries
 # Modify from BoT-SORT
 # https://github.com/NirAharon/BoT-SORT/blob/main/tracker/basetrack.py
-import numpy as np
 from collections import OrderedDict
+from typing import Any, ClassVar
+
+import numpy as np
 
 
 # Defining the TrackState class to represent the possible states of a track
@@ -25,10 +27,10 @@ class BaseTrack:
     state = TrackState.New  # current state of the track
 
     # A dictionary to keep track of the track history
-    history = OrderedDict()
+    history: ClassVar[OrderedDict[Any, Any]] = OrderedDict()
 
     # A list to store the features extracted from the track
-    features = []
+    features: ClassVar[list[Any]] = []
 
     # The current feature being tracked
     curr_feature = None

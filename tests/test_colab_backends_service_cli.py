@@ -86,7 +86,8 @@ def test_colab_cli_backend_end_to_end_via_service(
     cli_backend = ColabCliBackend(auth)
     recorded_cmds: list[list[str]] = []
 
-    def _fake_run(cmd, capture_output=True, text=True, timeout=300):
+    def _fake_run(cmd, capture_output=True, text=True, timeout=300, check=False):
+        _ = (capture_output, text, timeout, check)
         recorded_cmds.append(list(cmd))
         if "download" in cmd:
             local_dest = Path(cmd[-1])

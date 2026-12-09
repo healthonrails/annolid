@@ -585,29 +585,37 @@ def _process_video_frame(
         interaction_active = False
         is_explicit_subject = _label_in_collection(_class, ctx.explicit_subjects)
 
-        def _record_subject_position() -> None:
-            if class_lower in {"centroid", "animal_center"}:
-                _record_best_position("animal_center", cx, cy_glitter, rank_score)
+        def _record_subject_position(
+            *,
+            _class_name: str = _class,
+            _class_lower: str = class_lower,
+            _tid_int=tid_int,
+            _cx: float = cx,
+            _cy_glitter: float = cy_glitter,
+            _rank_score: float = rank_score,
+        ) -> None:
+            if _class_lower in {"centroid", "animal_center"}:
+                _record_best_position("animal_center", _cx, _cy_glitter, _rank_score)
                 return
             if (
-                class_lower in ctx.multi_track_classes
-                and tid_int is not None
-                and tid_int >= 0
+                _class_lower in ctx.multi_track_classes
+                and _tid_int is not None
+                and _tid_int >= 0
             ):
-                pos_channel = _sanitize_nix_channel_name(f"{_class}_{tid_int}")
+                pos_channel = _sanitize_nix_channel_name(f"{_class_name}_{_tid_int}")
                 is_primary_track = (
-                    ctx.primary_track_id_by_class.get(class_lower) == tid_int
+                    ctx.primary_track_id_by_class.get(_class_lower) == _tid_int
                 )
             else:
-                pos_channel = _sanitize_nix_channel_name(_class)
+                pos_channel = _sanitize_nix_channel_name(_class_name)
                 is_primary_track = True
-            _record_best_position(pos_channel, cx, cy_glitter, rank_score)
+            _record_best_position(pos_channel, _cx, _cy_glitter, _rank_score)
             if (
                 ctx.primary_subject_label is not None
-                and class_lower == ctx.primary_subject_label.lower()
+                and _class_lower == ctx.primary_subject_label.lower()
                 and is_primary_track
             ):
-                _record_best_position("animal_center", cx, cy_glitter, rank_score)
+                _record_best_position("animal_center", _cx, _cy_glitter, _rank_score)
 
         if passes_score:
             if is_explicit_subject:

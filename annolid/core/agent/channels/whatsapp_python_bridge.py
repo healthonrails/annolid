@@ -5,7 +5,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, ClassVar, Optional
 from urllib.parse import quote
 
 from annolid.utils.logger import logger
@@ -153,7 +153,7 @@ class _PlaywrightWhatsAppProvider:
             self._playwright = None
 
     # Centralized selectors for WhatsApp Web UI
-    SELECTORS = {
+    SELECTORS: ClassVar[dict[str, Any]] = {
         "compose_box": 'div[contenteditable="true"][data-tab]',
         "footer_composer": 'footer div[contenteditable="true"][data-tab]',
         "chat_header": "header span[title]",
@@ -774,7 +774,9 @@ class WhatsAppPythonBridge:
         try:
             import websockets
         except Exception as exc:
-            raise RuntimeError(f"websockets package is required for bridge mode: {exc}")
+            raise RuntimeError(
+                f"websockets package is required for bridge mode: {exc}"
+            ) from exc
         self._validate_websockets_compat(websockets)
         try:
             self._server = await websockets.serve(

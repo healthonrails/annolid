@@ -18,10 +18,12 @@ def _load_data(predicted_segments_path, manual_labels_path):
     try:
         predicted_df = pd.read_csv(predicted_segments_path)
         manual_df = pd.read_csv(manual_labels_path)
-    except FileNotFoundError:
-        raise FileNotFoundError("Could not find one or both CSV files.")
-    except pd.errors.ParserError:  # Handle potential parsing errors
-        raise pd.errors.ParserError("Error parsing CSV file(s). Check the format.")
+    except FileNotFoundError as exc:
+        raise FileNotFoundError("Could not find one or both CSV files.") from exc
+    except pd.errors.ParserError as exc:  # Handle potential parsing errors
+        raise pd.errors.ParserError(
+            "Error parsing CSV file(s). Check the format."
+        ) from exc
 
     # Convert 'Recording time' to numeric and handle errors
     for df in [predicted_df, manual_df]:

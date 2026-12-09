@@ -197,7 +197,7 @@ def _parse_click(val: Optional[str], w: int, h: int) -> Tuple[int, int]:
         xs, ys = val.split(",")
         return int(xs), int(ys)
     except Exception as e:
-        raise SystemExit(f"Invalid --click value '{val}': {e}")
+        raise SystemExit(f"Invalid --click value '{val}': {e}") from e
 
 
 def main() -> None:

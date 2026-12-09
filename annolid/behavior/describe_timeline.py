@@ -219,7 +219,7 @@ def call_describe_with_resilience(
                 backoff,
             )
             if sleep_fn(cancel_event, backoff):
-                raise CaptionCancelledError("Cancelled by user.")
+                raise CaptionCancelledError("Cancelled by user.") from exc
 
 
 def _parse_hhmmss_seconds(timestamp: str) -> Optional[float]:

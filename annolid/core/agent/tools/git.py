@@ -5,7 +5,7 @@ import json
 import logging
 import shlex
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, ClassVar, Sequence
 
 from annolid.utils.safe_http import validate_http_url
 
@@ -117,7 +117,7 @@ class GitCliTool(_RepoCliTool):
         ("rev-parse",),
         ("remote", "-v"),
     )
-    _MUTATING_SUBCOMMANDS: set[str] = {
+    _MUTATING_SUBCOMMANDS: ClassVar[set[str]] = {
         "add",
         "commit",
         "push",
@@ -186,7 +186,7 @@ class GitCliTool(_RepoCliTool):
             parsed = parsed[1:]
         return parsed
 
-    _READ_ONLY_SUBCOMMANDS: set[str] = {
+    _READ_ONLY_SUBCOMMANDS: ClassVar[set[str]] = {
         "status",
         "diff",
         "log",

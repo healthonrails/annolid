@@ -41,6 +41,7 @@ def extract_frame_timestamps(
     ]
     result = subprocess.run(
         cmd,
+        check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -52,7 +53,7 @@ def extract_frame_timestamps(
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError as e:
-        raise RuntimeError(f"JSON parsing error: {e}")
+        raise RuntimeError(f"JSON parsing error: {e}") from e
 
     timestamps: List[float] = []
     has_finite = False
