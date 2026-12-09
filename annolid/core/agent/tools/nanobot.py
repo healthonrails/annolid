@@ -106,6 +106,7 @@ from .project_health import (
     AnnolidRelabelAnnotationsTool,
     AnnolidRestoreAnnotationsTool,
     AnnolidSnapshotAnnotationsTool,
+    AnnolidSplitDatasetTool,
 )
 from .training import (
     AnnolidTrainHelpTool,
@@ -350,6 +351,7 @@ def _register_annolid_analysis_and_research_tools(
         AnnolidRelabelAnnotationsTool,
         AnnolidSnapshotAnnotationsTool,
         AnnolidRestoreAnnotationsTool,
+        AnnolidSplitDatasetTool,
     ):
         register_tool(
             analytics_cls(

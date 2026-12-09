@@ -49,6 +49,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         ".project_health",
         "AnnolidSnapshotAnnotationsTool",
     ),
+    "AnnolidSplitDatasetTool": (
+        ".project_health",
+        "AnnolidSplitDatasetTool",
+    ),
     "AnnolidRunTool": (".annolid_run", "AnnolidRunTool"),
     "AnnolidTrainHelpTool": (".training", "AnnolidTrainHelpTool"),
     "AnnolidTrainModelsTool": (".training", "AnnolidTrainModelsTool"),
@@ -391,6 +395,7 @@ __all__ = [
     "AnnolidRelabelAnnotationsTool",
     "AnnolidSnapshotAnnotationsTool",
     "AnnolidRestoreAnnotationsTool",
+    "AnnolidSplitDatasetTool",
     "AnnolidTutorialVideoTool",
     "CameraSnapshotTool",
     "DelegateToAgentTool",

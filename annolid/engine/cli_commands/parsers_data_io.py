@@ -800,7 +800,7 @@ def _register_annotation_ops_subparsers(
 ) -> None:
     anno_p = sub.add_parser(
         "annotations",
-        help="Compact, diff, materialize, merge, relabel, snapshot, or restore project annotations.",
+        help="Compact, diff, materialize, merge, relabel, snapshot, restore, or group-split project annotations.",
     )
     anno_sub = anno_p.add_subparsers(dest="annotations_command", required=True)
 
@@ -1126,6 +1126,61 @@ def _register_annotation_ops_subparsers(
         help="Emit restore summary as JSON.",
     )
     restore_p.set_defaults(_handler=resolve("_cmd_annotations_restore"))
+
+    split_p = anno_sub.add_parser(
+        "split",
+        help="Create a reproducible, leakage-free group-aware train/val[/test] dataset split.",
+    )
+    split_p.add_argument(
+        "source",
+        help="YOLO data.yaml / dataset folder, COCO annotations.json / folder, or LabelMe directory.",
+    )
+    split_p.add_argument(
+        "--output",
+        "-o",
+        required=True,
+        help="Distinct output directory for the leakage-free split dataset and split_manifest.json.",
+    )
+    split_p.add_argument(
+        "--val-ratio",
+        type=float,
+        default=0.2,
+        help="Target validation split fraction in (0, 1) (default: 0.2).",
+    )
+    split_p.add_argument(
+        "--test-ratio",
+        type=float,
+        default=0.0,
+        help="Optional test split fraction in [0, 1) (default: 0.0).",
+    )
+    split_p.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Deterministic random seed for group assignment (default: 42).",
+    )
+    split_p.add_argument(
+        "--link-mode",
+        choices=("copy", "hardlink", "symlink"),
+        default="copy",
+        help="How to materialize files in the output directory (default: copy).",
+    )
+    split_p.add_argument(
+        "--group-regex",
+        default=None,
+        help="Optional regex (capture group 1 if present) to extract video/session source group from paths/stems.",
+    )
+    split_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Compute group assignments and verify zero leakage without writing files.",
+    )
+    split_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit split summary as JSON.",
+    )
+    split_p.set_defaults(_handler=resolve("_cmd_annotations_split"))
 
 
 def register_data_io_subparsers(

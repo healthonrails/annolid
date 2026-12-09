@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field
 import json
 import math
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from annolid.infrastructure import (
     AnnotationStore,
@@ -18,6 +18,13 @@ from annolid.services.annotation_ops import (
     _create_timestamped_backup,
     discover_annotation_stores,
     salvage_and_compact_store,
+)
+from annolid.services.dataset_audit import (
+    _normalize_read_roots,
+    audit_dataset_for_training,
+    check_split_leakage,
+    detect_training_dataset_format,
+    infer_source_group,
 )
 from annolid.utils.annotation_store_codec import (
     STORE_SUFFIX,
@@ -49,6 +56,8 @@ _KNOWN_SHAPE_TYPES = frozenset(
 _NON_LABELME_FILENAMES = frozenset(
     {
         "project.annolid.json",
+        "split_manifest.json",
+        "annolid_snapshot_manifest.json",
         "package.json",
         "tsconfig.json",
         "manifest.json",
@@ -448,6 +457,25 @@ def _check_project_manifests(
     return checked
 
 
+def _is_within_read_roots(
+    candidate: Path,
+    allowed_roots: Optional[Sequence[Path]],
+) -> bool:
+    if not allowed_roots:
+        return True
+    try:
+        resolved = candidate.expanduser().resolve()
+    except OSError:
+        return False
+    for root in allowed_roots:
+        try:
+            resolved.relative_to(root)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
 def _inspect_disk_json_files(
     root: Path,
     *,
@@ -458,6 +486,7 @@ def _inspect_disk_json_files(
     backup: bool = True,
     collector: _IssueCollector,
     fixes: Optional[List[DoctorFixAction]] = None,
+    allowed_roots: Optional[Sequence[Path]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Tuple[
     int,
@@ -567,7 +596,10 @@ def _inspect_disk_json_files(
                 img_rel = Path(image_path_raw)
                 basename_candidate = json_path.parent / img_rel.name
                 if img_rel.is_absolute():
-                    if not img_rel.is_file():
+                    abs_exists = _is_within_read_roots(img_rel, allowed_roots) and (
+                        img_rel.is_file()
+                    )
+                    if not abs_exists:
                         can_repair = bool(img_rel.name and basename_candidate.is_file())
                         image_missing = not can_repair
                         collector.add(
@@ -594,7 +626,10 @@ def _inspect_disk_json_files(
                     has_sibling_store = (
                         json_path.parent / f"{json_path.parent.name}{STORE_SUFFIX}"
                     ).is_file()
-                    if not candidate.is_file() and not has_sibling_store:
+                    rel_exists = _is_within_read_roots(candidate, allowed_roots) and (
+                        candidate.is_file()
+                    )
+                    if not rel_exists and not has_sibling_store:
                         can_repair = bool(
                             img_rel.name
                             and str(img_rel) != img_rel.name
@@ -1154,6 +1189,7 @@ def _evaluate_training_readiness(
     store_frame_records: Mapping[Tuple[Path, int], Tuple[str, Path, Dict[str, Any]]],
     min_class_examples: int,
     collector: _IssueCollector,
+    group_regex: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Audit merged dual-storage annotations for training dataset readiness."""
     label_counts: Counter[str] = Counter()
@@ -1161,9 +1197,31 @@ def _evaluate_training_readiness(
     labeled_frames = 0
     empty_frames = 0
     missing_image_frames = 0
+    split_samples: Dict[str, List[Tuple[str, str]]] = {}
+
+    def _detect_labelme_split(json_path: Path) -> Optional[str]:
+        try:
+            rel_parts = [
+                p.lower()
+                for p in json_path.resolve().relative_to(root.resolve()).parts[:-1]
+            ]
+        except (ValueError, OSError):
+            rel_parts = [json_path.parent.name.lower()]
+        for part in rel_parts:
+            if part in {"train", "training"}:
+                return "train"
+            if part in {"val", "valid", "validation"}:
+                return "val"
+            if part in {"test", "testing"}:
+                return "test"
+        return None
 
     def _consume_payload(
-        source_group: str, payload: Mapping[str, Any], image_missing: bool
+        source_group: str,
+        payload: Mapping[str, Any],
+        image_missing: bool,
+        *,
+        json_path: Optional[Path] = None,
     ) -> None:
         nonlocal labeled_frames, empty_frames, missing_image_frames
         raw_shapes = payload.get("shapes")
@@ -1182,18 +1240,31 @@ def _evaluate_training_readiness(
             label_counts.update(valid_labels)
             if image_missing:
                 missing_image_frames += 1
+            if json_path is not None:
+                split_name = _detect_labelme_split(json_path)
+                if split_name is not None:
+                    img_ref = str(payload.get("imagePath") or json_path.stem)
+                    probe_path = json_path.parent / (
+                        Path(img_ref).name or json_path.name
+                    )
+                    inferred = infer_source_group(
+                        probe_path,
+                        split_root=root,
+                        group_regex=group_regex,
+                    )
+                    split_samples.setdefault(split_name, []).append(
+                        (Path(img_ref).name or json_path.stem, inferred)
+                    )
         else:
             empty_frames += 1
 
-    for source_group, _json_path, _frame_num, payload, image_missing in disk_records:
-        _consume_payload(source_group, payload, image_missing)
+    for source_group, json_path, _frame_num, payload, image_missing in disk_records:
+        _consume_payload(source_group, payload, image_missing, json_path=json_path)
 
-    for key, (source_group, _store_path, payload) in sorted(
-        store_frame_records.items()
-    ):
+    for key, (source_group, store_path, payload) in sorted(store_frame_records.items()):
         if key in disk_frame_map:
             continue
-        _consume_payload(source_group, payload, False)
+        _consume_payload(source_group, payload, False, json_path=store_path)
 
     min_req = max(1, int(min_class_examples))
     imbalance_ratio: Optional[float] = None
@@ -1260,8 +1331,30 @@ def _evaluate_training_readiness(
             )
         )
 
-    ready = labeled_frames > 0 and missing_image_frames == 0
+    leakage_raw_issues: List[Dict[str, Any]] = []
+    leakage = check_split_leakage(
+        split_samples, root_path=root, issues=leakage_raw_issues
+    )
+    for raw_issue in leakage_raw_issues:
+        collector.add(
+            DoctorIssue(
+                severity=str(raw_issue["severity"]),
+                code=str(raw_issue["code"]),
+                path=str(raw_issue["path"]),
+                message=str(raw_issue["message"]),
+                fixable=bool(raw_issue.get("fixable", False)),
+                frame=raw_issue.get("frame"),
+                details=dict(raw_issue.get("details") or {}),
+            )
+        )
+
+    ready = (
+        labeled_frames > 0
+        and missing_image_frames == 0
+        and not leakage["duplicate_stems"]
+    )
     return {
+        "format": "labelme",
         "ready": ready,
         "total_labeled_frames": labeled_frames,
         "total_empty_frames": empty_frames,
@@ -1272,6 +1365,9 @@ def _evaluate_training_readiness(
         "source_group_count": len(source_groups),
         "imbalance_ratio": imbalance_ratio,
         "min_class_examples": min_req,
+        "splits": {k: len(v) for k, v in sorted(split_samples.items())},
+        "split_duplicate_stems": leakage["duplicate_stems"],
+        "split_leakage_groups": leakage["leakage_groups"],
     }
 
 
@@ -1287,6 +1383,8 @@ def run_project_doctor(
     check_images: bool = True,
     training_ready: bool = False,
     min_class_examples: int = 5,
+    group_regex: Optional[str] = None,
+    allowed_read_roots: Optional[Sequence[str | Path]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
     progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> ProjectDoctorReport:
@@ -1332,64 +1430,141 @@ def run_project_doctor(
             truncated_issues=collector.truncated,
         )
 
-    if progress_cb is not None:
-        progress_cb(10, "Checking project manifests...")
-    manifests_checked = _check_project_manifests(
-        root, recursive=recursive, collector=collector
+    detected_fmt, detected_manifest = (
+        detect_training_dataset_format(root) if training_ready else ("labelme", None)
+    )
+    direct_structured_dataset = bool(
+        training_ready and root.is_file() and detected_fmt in {"yolo", "coco"}
     )
 
-    if progress_cb is not None:
-        progress_cb(35, "Auditing standalone LabelMe JSON annotations...")
-    (
-        json_files,
-        json_shapes,
-        disk_frame_map,
-        disk_records,
-        resolved_json_errors,
-    ) = _inspect_disk_json_files(
-        root,
-        recursive=recursive,
-        check_images=check_images,
-        fix=fix,
-        dry_run=dry_run,
-        backup=backup,
-        collector=collector,
-        fixes=fixes,
-        cancel_check=cancel_check,
-    )
+    manifests_checked = 0
+    json_files = 0
+    json_shapes = 0
+    disk_frame_map: Dict[Tuple[Path, int], Dict[str, Any]] = {}
+    disk_records: List[Tuple[str, Path, Optional[int], Dict[str, Any], bool]] = []
+    resolved_json_errors = 0
+    store_metrics: Dict[str, int] = {
+        "stores_checked": 0,
+        "store_frames_checked": 0,
+        "store_shapes_checked": 0,
+        "store_redundant_lines": 0,
+        "store_corrupt_lines": 0,
+        "dual_source_overlap_frames": 0,
+        "dual_source_divergent_frames": 0,
+        "stale_temp_files": 0,
+    }
+    corrupt_lines_by_store: Dict[str, int] = {}
+    store_frame_records: Dict[Tuple[Path, int], Tuple[str, Path, Dict[str, Any]]] = {}
+    resolved_store_shape_errors = 0
 
-    if progress_cb is not None:
-        progress_cb(65, "Auditing NDJSON annotation stores...")
-    (
-        store_metrics,
-        corrupt_lines_by_store,
-        store_frame_records,
-        resolved_store_shape_errors,
-    ) = _inspect_and_fix_stores(
-        root,
-        recursive=recursive,
-        fix=fix,
-        compact=compact,
-        dry_run=dry_run,
-        backup=backup,
-        disk_frame_map=disk_frame_map,
-        collector=collector,
-        fixes=fixes,
-        cancel_check=cancel_check,
-    )
+    if not direct_structured_dataset:
+        if progress_cb is not None:
+            progress_cb(10, "Checking project manifests...")
+        manifests_checked = _check_project_manifests(
+            root, recursive=recursive, collector=collector
+        )
+
+        if progress_cb is not None:
+            progress_cb(35, "Auditing standalone LabelMe JSON annotations...")
+        (
+            json_files,
+            json_shapes,
+            disk_frame_map,
+            disk_records,
+            resolved_json_errors,
+        ) = _inspect_disk_json_files(
+            root,
+            recursive=recursive,
+            check_images=check_images,
+            fix=fix,
+            dry_run=dry_run,
+            backup=backup,
+            collector=collector,
+            fixes=fixes,
+            allowed_roots=_normalize_read_roots(allowed_read_roots),
+            cancel_check=cancel_check,
+        )
+
+        if progress_cb is not None:
+            progress_cb(65, "Auditing NDJSON annotation stores...")
+        (
+            store_metrics,
+            corrupt_lines_by_store,
+            store_frame_records,
+            resolved_store_shape_errors,
+        ) = _inspect_and_fix_stores(
+            root,
+            recursive=recursive,
+            fix=fix,
+            compact=compact,
+            dry_run=dry_run,
+            backup=backup,
+            disk_frame_map=disk_frame_map,
+            collector=collector,
+            fixes=fixes,
+            cancel_check=cancel_check,
+        )
 
     training_readiness: Optional[Dict[str, Any]] = None
     if training_ready:
         if progress_cb is not None:
             progress_cb(85, "Evaluating pre-training dataset readiness...")
-        training_readiness = _evaluate_training_readiness(
-            root,
-            disk_records=disk_records,
-            disk_frame_map=disk_frame_map,
-            store_frame_records=store_frame_records,
-            min_class_examples=min_class_examples,
-            collector=collector,
+        has_labelme_or_store = bool(
+            disk_records or store_frame_records or store_metrics["stores_checked"] > 0
         )
+        if direct_structured_dataset or (
+            not has_labelme_or_store and detected_fmt in {"yolo", "coco"}
+        ):
+            structured_audit = audit_dataset_for_training(
+                root,
+                min_class_examples=min_class_examples,
+                check_images=check_images,
+                group_regex=group_regex,
+                allowed_read_roots=allowed_read_roots,
+                cancel_check=cancel_check,
+            )
+            if structured_audit is not None:
+                training_readiness, audit_issues = structured_audit
+                for raw_issue in audit_issues:
+                    collector.add(
+                        DoctorIssue(
+                            severity=str(raw_issue["severity"]),
+                            code=str(raw_issue["code"]),
+                            path=str(raw_issue["path"]),
+                            message=str(raw_issue["message"]),
+                            fixable=bool(raw_issue.get("fixable", False)),
+                            frame=raw_issue.get("frame"),
+                            details=dict(raw_issue.get("details") or {}),
+                        )
+                    )
+        if training_readiness is None:
+            if (
+                has_labelme_or_store
+                and detected_fmt in {"yolo", "coco"}
+                and detected_manifest is not None
+            ):
+                collector.add(
+                    DoctorIssue(
+                        severity="info",
+                        code="mixed_dataset_formats_detected",
+                        path=str(detected_manifest),
+                        message=(
+                            f"Directory contains both LabelMe/NDJSON annotations and a "
+                            f"{detected_fmt.upper()} manifest ({detected_manifest.name}); "
+                            f"audited LabelMe/NDJSON here — pass {detected_manifest.name} "
+                            "directly to audit the exported dataset."
+                        ),
+                    )
+                )
+            training_readiness = _evaluate_training_readiness(
+                root,
+                disk_records=disk_records,
+                disk_frame_map=disk_frame_map,
+                store_frame_records=store_frame_records,
+                min_class_examples=min_class_examples,
+                collector=collector,
+                group_regex=group_regex,
+            )
 
     cancelled = bool(cancel_check is not None and cancel_check())
     fixes_applied = sum(1 for item in fixes if item.status == "applied")
@@ -1472,13 +1647,21 @@ def format_project_doctor_report(report: ProjectDoctorReport) -> str:
             if tr.get("imbalance_ratio") is not None
             else "n/a"
         )
+        fmt_txt = str(tr.get("format") or "labelme").upper()
+        leak_groups = tr.get("split_leakage_groups") or []
+        dup_stems = tr.get("split_duplicate_stems") or []
+        leak_suffix = ""
+        if dup_stems or leak_groups:
+            leak_suffix = (
+                f", split_dups={len(dup_stems)}, leakage_groups={len(leak_groups)}"
+            )
         lines.append(
-            f"Training Readiness [{'READY' if tr.get('ready') else 'NOT READY'}]: "
+            f"Training Readiness [{'READY' if tr.get('ready') else 'NOT READY'}] ({fmt_txt}): "
             f"labeled_frames={tr.get('total_labeled_frames', 0)}, "
             f"empty_frames={tr.get('total_empty_frames', 0)}, "
             f"classes={tr.get('unique_labels', 0)}, "
             f"source_groups={tr.get('source_group_count', 0)}, "
-            f"imbalance={ratio_txt}"
+            f"imbalance={ratio_txt}{leak_suffix}"
         )
     if report.issues:
         lines.append(

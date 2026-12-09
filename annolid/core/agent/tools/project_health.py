@@ -20,7 +20,27 @@ __all__ = [
     "AnnolidMergeAnnotationsTool",
     "AnnolidProjectDoctorTool",
     "AnnolidRelabelAnnotationsTool",
+    "AnnolidRestoreAnnotationsTool",
+    "AnnolidSnapshotAnnotationsTool",
+    "AnnolidSplitDatasetTool",
 ]
+
+
+def _combined_read_roots(
+    allowed_dir: Path | None,
+    allowed_read_roots: Sequence[str | Path] | None,
+) -> list[Path] | None:
+    roots: list[Path] = []
+    if allowed_dir is not None:
+        roots.append(Path(allowed_dir).expanduser().resolve())
+    if allowed_read_roots:
+        for raw in allowed_read_roots:
+            txt = str(raw or "").strip()
+            if txt:
+                cand = Path(txt).expanduser().resolve()
+                if cand not in roots:
+                    roots.append(cand)
+    return roots or None
 
 
 class AnnolidProjectDoctorTool(FunctionTool):
@@ -137,19 +157,25 @@ class AnnolidProjectDoctorTool(FunctionTool):
         from annolid.infrastructure import atomic_write_json
         from annolid.services.project_doctor import run_project_doctor
 
-        report = await asyncio.to_thread(
-            run_project_doctor,
-            target,
-            fix=fix,
-            compact=compact,
-            dry_run=dry_run,
-            backup=backup,
-            recursive=recursive,
-            max_issues=max_issues,
-            check_images=check_images,
-            training_ready=training_ready,
-            min_class_examples=min_class_examples,
-        )
+        try:
+            report = await asyncio.to_thread(
+                run_project_doctor,
+                target,
+                fix=fix,
+                compact=compact,
+                dry_run=dry_run,
+                backup=backup,
+                recursive=recursive,
+                max_issues=max_issues,
+                check_images=check_images,
+                training_ready=training_ready,
+                min_class_examples=min_class_examples,
+                allowed_read_roots=_combined_read_roots(
+                    self._allowed_dir, self._allowed_read_roots
+                ),
+            )
+        except (PermissionError, ValueError, OSError) as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
         if output_path is not None:
             output_path.parent.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(atomic_write_json, output_path, report.to_dict())
@@ -1010,6 +1036,137 @@ class AnnolidRestoreAnnotationsTool(FunctionTool):
                 "ok": True,
                 "result": result.to_dict(),
                 "summary_text": format_restore_result(result),
+            },
+            indent=2,
+        )
+
+
+class AnnolidSplitDatasetTool(FunctionTool):
+    """Create a reproducible, leakage-free group-aware train/val[/test] dataset split."""
+
+    def __init__(
+        self,
+        *,
+        allowed_dir: Path | None = None,
+        allowed_read_roots: Sequence[str | Path] | None = None,
+    ) -> None:
+        self._allowed_dir = allowed_dir
+        self._allowed_read_roots = allowed_read_roots
+
+    @property
+    def name(self) -> str:
+        return "split_dataset_by_group"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Preview or create a reproducible, leakage-free group-aware train/val[/test] "
+            "split for YOLO, COCO, or LabelMe datasets (defaults to dry_run=true for safety)."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "description": "YOLO data.yaml / folder, COCO annotations.json / folder, or LabelMe directory.",
+                },
+                "output_dir": {
+                    "type": "string",
+                    "description": "Distinct destination directory inside the writable workspace.",
+                },
+                "val_ratio": {
+                    "type": "number",
+                    "exclusiveMinimum": 0.0,
+                    "exclusiveMaximum": 1.0,
+                    "description": "Target validation split fraction (default: 0.2).",
+                },
+                "test_ratio": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "exclusiveMaximum": 1.0,
+                    "description": "Optional test split fraction (default: 0.0).",
+                },
+                "seed": {
+                    "type": "integer",
+                    "description": "Deterministic random seed (default: 42).",
+                },
+                "link_mode": {
+                    "type": "string",
+                    "enum": ["copy", "hardlink", "symlink"],
+                    "description": "File materialization mode (default: 'copy').",
+                },
+                "group_regex": {
+                    "type": "string",
+                    "description": "Optional regex (uses group 1 if present) to extract source group from image paths/stems.",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "Preview group assignments without writing files (default: true).",
+                },
+            },
+            "required": ["source", "output_dir"],
+        }
+
+    async def execute(self, **kwargs: Any) -> str:
+        raw_source = str(kwargs.get("source") or "").strip()
+        raw_output_dir = str(kwargs.get("output_dir") or "").strip()
+        if not raw_source or not raw_output_dir:
+            return json.dumps(
+                {"ok": False, "error": "source and output_dir are required."}
+            )
+        try:
+            val_ratio = float(kwargs.get("val_ratio", 0.2))
+            test_ratio = float(kwargs.get("test_ratio", 0.0))
+            seed = int(kwargs.get("seed", 42))
+        except (TypeError, ValueError) as exc:
+            return json.dumps({"ok": False, "error": f"Invalid split parameter: {exc}"})
+        link_mode = str(kwargs.get("link_mode") or "copy").strip().lower()
+        group_regex = str(kwargs.get("group_regex") or "").strip() or None
+        dry_run = bool(kwargs.get("dry_run", True))
+
+        try:
+            source_path = _resolve_read_path(
+                raw_source,
+                allowed_dir=self._allowed_dir,
+                allowed_read_roots=self._allowed_read_roots,
+            )
+            output_dir = _resolve_write_path(
+                raw_output_dir, allowed_dir=self._allowed_dir
+            )
+        except PermissionError as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+        from annolid.services.dataset_split import (
+            format_split_result,
+            split_dataset_by_group,
+        )
+
+        try:
+            result = await asyncio.to_thread(
+                split_dataset_by_group,
+                source_path,
+                output_dir,
+                val_ratio=val_ratio,
+                test_ratio=test_ratio,
+                seed=seed,
+                link_mode=link_mode,
+                dry_run=dry_run,
+                group_regex=group_regex,
+                allowed_read_roots=_combined_read_roots(
+                    self._allowed_dir, self._allowed_read_roots
+                ),
+            )
+        except (PermissionError, FileNotFoundError, ValueError, OSError) as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+        return json.dumps(
+            {
+                "ok": True,
+                "result": result.to_dict(),
+                "summary_text": format_split_result(result),
             },
             indent=2,
         )

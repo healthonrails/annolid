@@ -1052,3 +1052,30 @@ def _cmd_annotations_restore(args: argparse.Namespace) -> int:
     else:
         print(format_restore_result(result))
     return 0
+
+
+def _cmd_annotations_split(args: argparse.Namespace) -> int:
+    from annolid.services.dataset_split import (
+        format_split_result,
+        split_dataset_by_group,
+    )
+
+    try:
+        result = split_dataset_by_group(
+            args.source,
+            args.output,
+            val_ratio=float(getattr(args, "val_ratio", 0.2)),
+            test_ratio=float(getattr(args, "test_ratio", 0.0)),
+            seed=int(getattr(args, "seed", 42)),
+            link_mode=str(getattr(args, "link_mode", "copy") or "copy"),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            group_regex=getattr(args, "group_regex", None),
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(result.to_dict(), indent=2))
+    else:
+        print(format_split_result(result))
+    return 0
