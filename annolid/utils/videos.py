@@ -11,7 +11,7 @@ import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping
 
 import cv2
 
@@ -513,6 +513,678 @@ def save_metadata_to_csv(metadata, output_csv):
     atomic_write_text(output_csv, buf.getvalue(), encoding="utf-8")
 
 
+def _normalize_per_video_overrides(
+    per_video_overrides: Mapping[str, Mapping[str, object]] | None,
+) -> dict[str, dict[str, object]]:
+    normalized_overrides: dict[str, dict[str, object]] = {}
+    for raw_key, raw_config in (per_video_overrides or {}).items():
+        if not isinstance(raw_config, Mapping):
+            continue
+        key_path = str(Path(raw_key))
+        config = dict(raw_config)
+        normalized_overrides[key_path] = config
+        normalized_overrides[str(Path(raw_key).resolve())] = config
+        normalized_overrides[Path(raw_key).name.lower()] = config
+    return normalized_overrides
+
+
+def _resolve_per_video_override(
+    video_path_obj: Path,
+    normalized_overrides: Mapping[str, dict[str, object]],
+) -> dict[str, object] | None:
+    resolved = str(video_path_obj.resolve())
+    return (
+        normalized_overrides.get(resolved)
+        or normalized_overrides.get(str(video_path_obj))
+        or normalized_overrides.get(video_path_obj.name.lower())
+    )
+
+
+def _compute_even_scaled_dimensions(
+    video_path: str,
+    scale: float,
+    crop_w: int | None = None,
+    crop_h: int | None = None,
+) -> tuple[int, int] | None:
+    if crop_w is not None and crop_h is not None and crop_w > 0 and crop_h > 0:
+        width = int(crop_w)
+        height = int(crop_h)
+    else:
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            return None
+        try:
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        finally:
+            cap.release()
+    if width <= 0 or height <= 0:
+        return None
+    out_w = max(2, int(round(width * float(scale))))
+    out_h = max(2, int(round(height * float(scale))))
+    if out_w % 2:
+        out_w -= 1
+    if out_h % 2:
+        out_h -= 1
+    return max(out_w, 2), max(out_h, 2)
+
+
+def _candidate_filter_chains(
+    *,
+    base_filter: str,
+    apply_denoise: bool,
+    auto_contrast: bool,
+    auto_contrast_strength: float,
+) -> list[tuple[str, str]]:
+    contrast_strength = max(0.0, float(auto_contrast_strength))
+    contrast = 1.0 + min(contrast_strength, 3.0) * 0.25
+    brightness = min(max((contrast_strength - 1.0) * 0.03, -0.1), 0.1)
+    saturation = 1.0 + min(contrast_strength, 3.0) * 0.06
+    contrast_filter = (
+        f"eq=contrast={contrast:.3f}:brightness={brightness:.3f}:"
+        f"saturation={saturation:.3f}"
+    )
+    enhanced_base = f"{base_filter},{contrast_filter}" if auto_contrast else base_filter
+
+    if not apply_denoise:
+        return [("base", enhanced_base)]
+    # Prefer the compact positional hqdn3d args first, then named args for
+    # ffmpeg builds that reject positional parsing. Final fallback disables
+    # denoise so scaling/compression can still complete.
+    return [
+        ("denoise_positional", f"{enhanced_base},hqdn3d=4.0:3.0:6.0:4.5"),
+        (
+            "denoise_named",
+            (
+                f"{enhanced_base},"
+                "hqdn3d=luma_spatial=4.0:chroma_spatial=3.0:"
+                "luma_tmp=6.0:chroma_tmp=4.5"
+            ),
+        ),
+        ("no_denoise_fallback", enhanced_base),
+    ]
+
+
+def _run_cancellable_ffmpeg_windows(
+    proc: subprocess.Popen[str],
+    cmd: list[str],
+    *,
+    is_cancelled: Callable[[], bool],
+    report_streaming_ms: Callable[[int | None, int], int],
+) -> subprocess.CompletedProcess[str]:
+    stdout_stream = proc.stdout
+    stderr_stream = proc.stderr
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+    tracker = _FfmpegProgressTracker()
+    last_reported_ms = -1
+    event_queue: queue.Queue[tuple[str, str | None]] = queue.Queue()
+    finished_streams: set[str] = set()
+
+    def _reader(stream, stream_name: str) -> None:
+        try:
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+                event_queue.put((stream_name, line))
+        finally:
+            event_queue.put((stream_name, None))
+
+    threads: list[threading.Thread] = []
+    for stream_name, stream in (("stdout", stdout_stream), ("stderr", stderr_stream)):
+        if stream is None:
+            continue
+        thread = threading.Thread(
+            target=_reader,
+            args=(stream, stream_name),
+            daemon=True,
+        )
+        thread.start()
+        threads.append(thread)
+
+    try:
+        while True:
+            if is_cancelled():
+                terminate_process_safely(proc, timeout=2.0)
+                raise RuntimeError("Processing cancelled by user.")
+            try:
+                stream_name, line = event_queue.get(
+                    timeout=_ffmpeg_cancel_poll_interval()
+                )
+            except queue.Empty:
+                returncode = proc.poll()
+                if returncode is not None and len(finished_streams) >= len(threads):
+                    break
+                continue
+            if line is None:
+                finished_streams.add(stream_name)
+                returncode = proc.poll()
+                if returncode is not None and len(finished_streams) >= len(threads):
+                    break
+                continue
+            if stream_name == "stdout":
+                stdout_lines.append(line)
+                last_reported_ms = report_streaming_ms(
+                    tracker.feed_line(line), last_reported_ms
+                )
+            else:
+                stderr_lines.append(line)
+            returncode = proc.poll()
+            if returncode is not None and len(finished_streams) >= len(threads):
+                break
+    finally:
+        for thread in threads:
+            thread.join(timeout=2)
+    last_reported_ms = report_streaming_ms(tracker.flush(), last_reported_ms)
+    returncode = proc.poll()
+    stdout = "".join(stdout_lines)
+    stderr = "".join(stderr_lines)
+    if returncode is None:
+        returncode = proc.wait()
+    if returncode != 0:
+        raise subprocess.CalledProcessError(
+            returncode=returncode,
+            cmd=cmd,
+            output=stdout,
+            stderr=stderr,
+        )
+    return subprocess.CompletedProcess(
+        cmd, returncode=returncode, stdout=stdout, stderr=stderr
+    )
+
+
+def _run_cancellable_ffmpeg_posix(
+    proc: subprocess.Popen[str],
+    cmd: list[str],
+    *,
+    is_cancelled: Callable[[], bool],
+    report_streaming_ms: Callable[[int | None, int], int],
+) -> subprocess.CompletedProcess[str]:
+    stdout_stream = proc.stdout
+    stderr_stream = proc.stderr
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+    tracker = _FfmpegProgressTracker()
+    last_reported_ms = -1
+
+    streams = [stream for stream in (stdout_stream, stderr_stream) if stream]
+    nonblocking_fds: dict[int, int] = {}
+    decoders: dict[int, codecs.IncrementalDecoder] = {}
+    partial_lines: dict[int, str] = {}
+    for stream in streams:
+        sid = id(stream)
+        if sid in nonblocking_fds:
+            continue
+        try:
+            fd = stream.fileno()
+            if isinstance(fd, int) and fd >= 0 and hasattr(os, "set_blocking"):
+                os.set_blocking(fd, False)
+                nonblocking_fds[sid] = fd
+                decoders[sid] = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                partial_lines[sid] = ""
+        except (
+            AttributeError,
+            OSError,
+            TypeError,
+            ValueError,
+            io.UnsupportedOperation,
+        ):
+            pass
+
+    def _emit_stream_line(stream, line: str) -> None:
+        nonlocal last_reported_ms
+        if stream is stdout_stream:
+            stdout_lines.append(line)
+            last_reported_ms = report_streaming_ms(
+                tracker.feed_line(line), last_reported_ms
+            )
+        else:
+            stderr_lines.append(line)
+
+    def _drain_nonblocking_stream(stream) -> bool:
+        """Drain available bytes without blocking; return True on EOF."""
+        sid = id(stream)
+        fd = nonblocking_fds[sid]
+        decoder = decoders[sid]
+        eof = False
+        while True:
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                break
+            except OSError:
+                eof = True
+                break
+            if not chunk:
+                eof = True
+                break
+            text = decoder.decode(chunk, final=False).replace("\r\n", "\n")
+            buf = partial_lines[sid] + text
+            while "\n" in buf:
+                line, buf = buf.split("\n", 1)
+                _emit_stream_line(stream, line + "\n")
+            partial_lines[sid] = buf
+        if eof:
+            tail = decoder.decode(b"", final=True).replace("\r\n", "\n")
+            rem = partial_lines[sid] + tail
+            partial_lines[sid] = ""
+            if rem:
+                for line in rem.splitlines(keepends=True):
+                    _emit_stream_line(stream, line)
+        return eof
+
+    while True:
+        if is_cancelled():
+            terminate_process_safely(proc, timeout=2.0)
+            raise RuntimeError("Processing cancelled by user.")
+        if streams:
+            ready, _, _ = select.select(streams, [], [], _ffmpeg_cancel_poll_interval())
+            for stream in ready:
+                sid = id(stream)
+                if sid in nonblocking_fds:
+                    if _drain_nonblocking_stream(stream):
+                        streams = [s for s in streams if s is not stream]
+                else:
+                    line = stream.readline()
+                    if not line:
+                        streams = [s for s in streams if s is not stream]
+                        continue
+                    _emit_stream_line(stream, line)
+        else:
+            try:
+                proc.wait(timeout=_ffmpeg_cancel_poll_interval())
+            except subprocess.TimeoutExpired:
+                pass
+        returncode = proc.poll()
+        if returncode is not None:
+            if nonblocking_fds:
+                for stream in list(streams):
+                    if id(stream) in nonblocking_fds:
+                        _drain_nonblocking_stream(stream)
+                for stream in (stdout_stream, stderr_stream):
+                    if stream is None:
+                        continue
+                    sid = id(stream)
+                    if sid in partial_lines:
+                        rem = partial_lines[sid] + decoders[sid].decode(
+                            b"", final=True
+                        ).replace("\r\n", "\n")
+                        partial_lines[sid] = ""
+                        if rem:
+                            for tail_line in rem.splitlines(keepends=True):
+                                _emit_stream_line(stream, tail_line)
+                report_streaming_ms(tracker.flush(), last_reported_ms)
+                stdout = "".join(stdout_lines)
+                stderr = "".join(stderr_lines)
+            else:
+                stdout_rest, stderr_rest = proc.communicate()
+                for tail_line in (stdout_rest or "").splitlines(keepends=True):
+                    last_reported_ms = report_streaming_ms(
+                        tracker.feed_line(tail_line), last_reported_ms
+                    )
+                report_streaming_ms(tracker.flush(), last_reported_ms)
+                stdout = "".join(stdout_lines) + (stdout_rest or "")
+                stderr = "".join(stderr_lines) + (stderr_rest or "")
+            if returncode != 0:
+                raise subprocess.CalledProcessError(
+                    returncode=returncode,
+                    cmd=cmd,
+                    output=stdout,
+                    stderr=stderr,
+                )
+            return subprocess.CompletedProcess(
+                cmd, returncode=returncode, stdout=stdout, stderr=stderr
+            )
+
+
+def _run_ffmpeg_command(
+    cmd: list[str],
+    *,
+    cancel_callback,
+    report_streaming_ms: Callable[[int | None, int], int],
+) -> subprocess.CompletedProcess[str]:
+    if cancel_callback is None:
+        return subprocess.run(
+            cmd,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+
+    def _is_cancelled() -> bool:
+        return bool(cancel_callback())
+
+    try:
+        if _is_windows_platform():
+            return _run_cancellable_ffmpeg_windows(
+                proc,
+                cmd,
+                is_cancelled=_is_cancelled,
+                report_streaming_ms=report_streaming_ms,
+            )
+        return _run_cancellable_ffmpeg_posix(
+            proc,
+            cmd,
+            is_cancelled=_is_cancelled,
+            report_streaming_ms=report_streaming_ms,
+        )
+    finally:
+        if proc.poll() is None:
+            terminate_process_safely(proc, timeout=2.0)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None and hasattr(stream, "close"):
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    logger.debug(
+                        "Failed to close ffmpeg subprocess pipe during cleanup",
+                        exc_info=True,
+                    )
+
+
+def _run_ffmpeg_with_fallback(
+    *,
+    ffmpeg_bin: str,
+    input_path: str,
+    output_path: str,
+    filter_chains: list[tuple[str, str]],
+    copy_audio: bool,
+    fps_value: float,
+    scale_factor_value: float,
+    crop_x_value: int | None = None,
+    crop_y_value: int | None = None,
+    crop_width_value: int | None = None,
+    crop_height_value: int | None = None,
+    completed_ms: int = 0,
+    total_ms: int = 0,
+    progress_prefix: str = "",
+    streaming_label: str | None = None,
+    cancel_callback=None,
+    emit_percent_progress: Callable[[int, int, str], None] | None = None,
+) -> tuple[list[str] | None, str | None, str | None, str | None]:
+    audio_modes = _audio_fallback_modes(copy_audio)
+    stream_progress_args = (
+        ["-progress", "pipe:1", "-nostats"] if cancel_callback is not None else []
+    )
+    final_output_path = Path(output_path)
+    attempts: list[tuple[str, str, str]] = []
+    saw_filtergraph_error = False
+
+    def _report_streaming_ms(current_ms: int | None, last_reported_ms: int) -> int:
+        if (
+            current_ms is not None
+            and emit_percent_progress is not None
+            and total_ms > 0
+            and current_ms != last_reported_ms
+        ):
+            emit_percent_progress(
+                completed_ms,
+                current_ms,
+                f"Encoding {streaming_label}" if streaming_label else progress_prefix,
+            )
+            return current_ms
+        return last_reported_ms
+
+    def _execute_attempt(
+        cmd_prefix: list[str],
+        *,
+        filter_label: str,
+        profile_label: str,
+    ) -> tuple[list[str] | None, str | None]:
+        nonlocal saw_filtergraph_error
+        for mode_idx, (audio_label, current_audio_args) in enumerate(audio_modes):
+            tmp_output = _make_temp_output_path(final_output_path)
+            cmd = [
+                *cmd_prefix,
+                *current_audio_args,
+                "-movflags",
+                "+faststart",
+                str(tmp_output),
+            ]
+            logged_cmd = [
+                *cmd_prefix,
+                *current_audio_args,
+                "-movflags",
+                "+faststart",
+                str(final_output_path),
+            ]
+            try:
+                _run_ffmpeg_command(
+                    cmd,
+                    cancel_callback=cancel_callback,
+                    report_streaming_ms=_report_streaming_ms,
+                )
+                if tmp_output.exists():
+                    os.replace(tmp_output, final_output_path)
+                if audio_label == "no_audio":
+                    logger.warning(
+                        "Encoded %s without audio (-an) after audio encoder/muxer fallback.",
+                        final_output_path.name,
+                    )
+                return logged_cmd, None
+            except FileNotFoundError:
+                tmp_output.unlink(missing_ok=True)
+                return None, f"FFmpeg executable not found: {ffmpeg_bin}"
+            except subprocess.CalledProcessError as exc:
+                tmp_output.unlink(missing_ok=True)
+                stderr = (exc.stderr or "").strip()
+                summary_line = stderr.splitlines()[-1] if stderr else "unknown error"
+                lowered = stderr.lower()
+                if (
+                    "filter not found" in lowered
+                    or "error parsing filterchain" in lowered
+                    or "error initializing a simple filtergraph" in lowered
+                ):
+                    saw_filtergraph_error = True
+                attempt_profile = (
+                    profile_label
+                    if mode_idx == 0
+                    else f"{profile_label}[audio:{audio_label}]"
+                )
+                attempts.append((filter_label, attempt_profile, summary_line))
+                if mode_idx + 1 < len(audio_modes) and _is_audio_encoding_error(stderr):
+                    logger.warning(
+                        "FFmpeg audio mode '%s' failed for %s (%s); retrying with '%s'.",
+                        audio_label,
+                        final_output_path.name,
+                        summary_line,
+                        audio_modes[mode_idx + 1][0],
+                    )
+                    continue
+                return None, None
+            except BaseException:
+                tmp_output.unlink(missing_ok=True)
+                raise
+        return None, None
+
+    profiles = _candidate_encoder_profiles(
+        gop_size=_resolve_encoder_gop_size(fps_value)
+    )
+    for filter_name, filter_chain in filter_chains:
+        for profile in profiles:
+            cmd_prefix = [
+                ffmpeg_bin,
+                "-y",
+                *stream_progress_args,
+                "-i",
+                input_path,
+                "-vf",
+                filter_chain,
+                *profile.args,
+            ]
+            succeeded_cmd, fatal_error = _execute_attempt(
+                cmd_prefix,
+                filter_label=filter_name,
+                profile_label=profile.name,
+            )
+            if fatal_error is not None:
+                return None, None, None, fatal_error
+            if succeeded_cmd is not None:
+                return succeeded_cmd, profile.name, filter_name, None
+
+    # Last-resort fallback: bypass filtergraph and use plain ffmpeg options.
+    if saw_filtergraph_error:
+        simple_filter_parts = []
+        if (
+            crop_x_value is not None
+            and crop_y_value is not None
+            and crop_width_value is not None
+            and crop_height_value is not None
+        ):
+            simple_filter_parts.append(
+                f"crop={crop_width_value}:{crop_height_value}:{crop_x_value}:{crop_y_value}"
+            )
+        simple_filter_parts.append(f"fps={fps_value}")
+        dims = _compute_even_scaled_dimensions(
+            input_path,
+            scale_factor_value,
+            crop_w=crop_width_value,
+            crop_h=crop_height_value,
+        )
+        if dims is not None:
+            simple_filter_parts.append(f"scale={dims[0]}:{dims[1]}")
+        for profile in profiles:
+            cmd_prefix = [
+                ffmpeg_bin,
+                "-y",
+                *stream_progress_args,
+                "-i",
+                input_path,
+            ]
+            if simple_filter_parts:
+                cmd_prefix.extend(["-vf", ",".join(simple_filter_parts)])
+            cmd_prefix.extend([*profile.args])
+            succeeded_cmd, fatal_error = _execute_attempt(
+                cmd_prefix,
+                filter_label="simple_filter_fallback",
+                profile_label=profile.name,
+            )
+            if fatal_error is not None:
+                return None, None, None, fatal_error
+            if succeeded_cmd is not None:
+                return (
+                    succeeded_cmd,
+                    profile.name,
+                    "simple_filter_fallback",
+                    None,
+                )
+
+    if not attempts:
+        return None, None, None, "No ffmpeg profiles were attempted."
+
+    last_filter, last_profile, last_error = attempts[-1]
+    summary = "; ".join(f"{flt}/{name}: {err}" for flt, name, err in attempts)
+    return (
+        None,
+        last_profile,
+        last_filter,
+        f"All ffmpeg profiles failed ({summary}). Last error: {last_error}",
+    )
+
+
+def _resolve_effective_video_settings(
+    override: Mapping[str, object] | None,
+    *,
+    scale_factor_default: float,
+    fps,
+    apply_denoise: bool,
+    auto_contrast: bool,
+    auto_contrast_strength: float,
+    default_crop_params: tuple[int | None, int | None, int | None, int | None],
+) -> tuple[
+    float,
+    object,
+    bool,
+    bool,
+    float,
+    tuple[int | None, int | None, int | None, int | None],
+]:
+    if override is None:
+        return (
+            scale_factor_default,
+            fps,
+            bool(apply_denoise),
+            bool(auto_contrast),
+            float(auto_contrast_strength),
+            default_crop_params,
+        )
+    effective_scale_factor = float(override.get("scale_factor", scale_factor_default))
+    effective_fps_setting = override.get("fps", fps)
+    effective_apply_denoise = bool(override.get("apply_denoise", apply_denoise))
+    effective_auto_contrast = bool(override.get("auto_contrast", auto_contrast))
+    effective_auto_contrast_strength = float(
+        override.get("auto_contrast_strength", auto_contrast_strength)
+    )
+    if "crop_params" in override:
+        raw_crop = override["crop_params"]
+        if isinstance(raw_crop, (tuple, list)) and len(raw_crop) == 4:
+            effective_crop_params = tuple(raw_crop)
+        else:
+            effective_crop_params = (None, None, None, None)
+    else:
+        effective_crop_params = default_crop_params
+    return (
+        effective_scale_factor,
+        effective_fps_setting,
+        effective_apply_denoise,
+        effective_auto_contrast,
+        effective_auto_contrast_strength,
+        effective_crop_params,
+    )
+
+
+def _build_rescale_filter_chains(
+    *,
+    input_path: str,
+    video_fps: float,
+    scale_factor: float,
+    apply_denoise: bool,
+    auto_contrast: bool,
+    auto_contrast_strength: float,
+    crop_params: tuple[int | None, int | None, int | None, int | None],
+) -> list[tuple[str, str]]:
+    crop_x_value, crop_y_value, crop_width_value, crop_height_value = crop_params
+    filter_parts = []
+    if (
+        crop_x_value is not None
+        and crop_y_value is not None
+        and crop_width_value is not None
+        and crop_height_value is not None
+    ):
+        filter_parts.append(
+            f"crop={crop_width_value}:{crop_height_value}:{crop_x_value}:{crop_y_value}"
+        )
+    filter_parts.append(f"fps={video_fps}")
+    dims = _compute_even_scaled_dimensions(
+        input_path,
+        scale_factor,
+        crop_w=crop_width_value,
+        crop_h=crop_height_value,
+    )
+    if dims is not None:
+        filter_parts.append(f"scale={dims[0]}:{dims[1]}")
+    else:
+        filter_parts.append(
+            f"scale=trunc(iw*{scale_factor}/2)*2:trunc(ih*{scale_factor}/2)*2"
+        )
+    return _candidate_filter_chains(
+        base_filter=",".join(filter_parts),
+        apply_denoise=bool(apply_denoise),
+        auto_contrast=bool(auto_contrast),
+        auto_contrast_strength=float(auto_contrast_strength),
+    )
+
+
 def compress_and_rescale_video(
     input_folder,
     output_folder,
@@ -602,24 +1274,8 @@ def compress_and_rescale_video(
     use_duration_progress = total_duration_ms > 0 and all(
         duration is not None and duration > 0 for duration in video_durations_ms
     )
-
-    normalized_overrides: dict[str, dict[str, object]] = {}
-    for raw_key, raw_config in (per_video_overrides or {}).items():
-        if not isinstance(raw_config, Mapping):
-            continue
-        key_path = str(Path(raw_key))
-        config = dict(raw_config)
-        normalized_overrides[key_path] = config
-        normalized_overrides[str(Path(raw_key).resolve())] = config
-        normalized_overrides[Path(raw_key).name.lower()] = config
-
-    def _resolve_override(video_path_obj: Path) -> dict[str, object] | None:
-        resolved = str(video_path_obj.resolve())
-        return (
-            normalized_overrides.get(resolved)
-            or normalized_overrides.get(str(video_path_obj))
-            or normalized_overrides.get(video_path_obj.name.lower())
-        )
+    normalized_overrides = _normalize_per_video_overrides(per_video_overrides)
+    default_crop_params = (crop_x, crop_y, crop_width, crop_height)
 
     def _emit_progress(current_index: int, message: str) -> None:
         if progress_callback is not None:
@@ -641,543 +1297,9 @@ def compress_and_rescale_video(
             return
         _emit_progress(current_ms, message)
 
-    def _is_cancelled() -> bool:
-        return bool(cancel_callback and cancel_callback())
-
     def _raise_if_cancelled() -> None:
-        if _is_cancelled():
+        if cancel_callback and cancel_callback():
             raise RuntimeError("Processing cancelled by user.")
-
-    def _compute_even_scaled_dimensions(
-        video_path: str,
-        scale: float,
-        crop_w: int | None = None,
-        crop_h: int | None = None,
-    ) -> tuple[int, int] | None:
-        if crop_w is not None and crop_h is not None and crop_w > 0 and crop_h > 0:
-            width = int(crop_w)
-            height = int(crop_h)
-        else:
-            cap = cv2.VideoCapture(video_path)
-            if not cap.isOpened():
-                return None
-            try:
-                width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-                height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-            finally:
-                cap.release()
-        if width <= 0 or height <= 0:
-            return None
-        out_w = max(2, int(round(width * float(scale))))
-        out_h = max(2, int(round(height * float(scale))))
-        if out_w % 2:
-            out_w -= 1
-        if out_h % 2:
-            out_h -= 1
-        out_w = max(out_w, 2)
-        out_h = max(out_h, 2)
-        return out_w, out_h
-
-    def _candidate_filter_chains(
-        *,
-        base_filter: str,
-        apply_denoise: bool,
-        auto_contrast: bool,
-        auto_contrast_strength: float,
-    ) -> list[tuple[str, str]]:
-        contrast_strength = max(0.0, float(auto_contrast_strength))
-        contrast = 1.0 + min(contrast_strength, 3.0) * 0.25
-        brightness = min(max((contrast_strength - 1.0) * 0.03, -0.1), 0.1)
-        saturation = 1.0 + min(contrast_strength, 3.0) * 0.06
-        contrast_filter = (
-            f"eq=contrast={contrast:.3f}:brightness={brightness:.3f}:"
-            f"saturation={saturation:.3f}"
-        )
-        enhanced_base = (
-            f"{base_filter},{contrast_filter}" if auto_contrast else base_filter
-        )
-
-        if not apply_denoise:
-            return [("base", enhanced_base)]
-        # Prefer the compact positional hqdn3d args first, then named args for
-        # ffmpeg builds that reject positional parsing. Final fallback disables
-        # denoise so scaling/compression can still complete.
-        return [
-            ("denoise_positional", f"{enhanced_base},hqdn3d=4.0:3.0:6.0:4.5"),
-            (
-                "denoise_named",
-                (
-                    f"{enhanced_base},"
-                    "hqdn3d=luma_spatial=4.0:chroma_spatial=3.0:"
-                    "luma_tmp=6.0:chroma_tmp=4.5"
-                ),
-            ),
-            ("no_denoise_fallback", enhanced_base),
-        ]
-
-    def _run_ffmpeg_with_fallback(
-        *,
-        ffmpeg_bin: str,
-        input_path: str,
-        output_path: str,
-        filter_chains: list[tuple[str, str]],
-        copy_audio: bool,
-        fps_value: float,
-        scale_factor_value: float,
-        crop_x_value: int | None = None,
-        crop_y_value: int | None = None,
-        crop_width_value: int | None = None,
-        crop_height_value: int | None = None,
-        completed_ms: int = 0,
-        total_ms: int = 0,
-        progress_prefix: str = "",
-        streaming_label: str | None = None,
-    ) -> tuple[list[str] | None, str | None, str | None, str | None]:
-        audio_modes = _audio_fallback_modes(copy_audio)
-        stream_progress_args = (
-            ["-progress", "pipe:1", "-nostats"] if cancel_callback is not None else []
-        )
-        final_output_path = Path(output_path)
-        attempts: list[tuple[str, str, str]] = []
-        saw_filtergraph_error = False
-
-        def _report_streaming_ms(current_ms: int | None, last_reported_ms: int) -> int:
-            if (
-                current_ms is not None
-                and progress_callback is not None
-                and total_ms > 0
-                and current_ms != last_reported_ms
-            ):
-                _emit_percent_progress(
-                    completed_ms,
-                    current_ms,
-                    f"Encoding {streaming_label}"
-                    if streaming_label
-                    else progress_prefix,
-                )
-                return current_ms
-            return last_reported_ms
-
-        def _run_ffmpeg_command(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-            if cancel_callback is None:
-                return subprocess.run(
-                    cmd,
-                    check=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-            )
-            try:
-                stdout_stream = proc.stdout
-                stderr_stream = proc.stderr
-                stdout_lines: list[str] = []
-                stderr_lines: list[str] = []
-                tracker = _FfmpegProgressTracker()
-                last_reported_ms = -1
-
-                if _is_windows_platform():
-                    event_queue: queue.Queue[tuple[str, str | None]] = queue.Queue()
-                    finished_streams: set[str] = set()
-
-                    def _reader(stream, stream_name: str) -> None:
-                        try:
-                            while True:
-                                line = stream.readline()
-                                if not line:
-                                    break
-                                event_queue.put((stream_name, line))
-                        finally:
-                            event_queue.put((stream_name, None))
-
-                    threads: list[threading.Thread] = []
-                    for stream_name, stream in (
-                        ("stdout", stdout_stream),
-                        ("stderr", stderr_stream),
-                    ):
-                        if stream is None:
-                            continue
-                        thread = threading.Thread(
-                            target=_reader,
-                            args=(stream, stream_name),
-                            daemon=True,
-                        )
-                        thread.start()
-                        threads.append(thread)
-
-                    try:
-                        while True:
-                            if _is_cancelled():
-                                terminate_process_safely(proc, timeout=2.0)
-                                raise RuntimeError("Processing cancelled by user.")
-                            try:
-                                stream_name, line = event_queue.get(
-                                    timeout=_ffmpeg_cancel_poll_interval()
-                                )
-                            except queue.Empty:
-                                returncode = proc.poll()
-                                if returncode is not None and len(
-                                    finished_streams
-                                ) >= len(threads):
-                                    break
-                                continue
-                            if line is None:
-                                finished_streams.add(stream_name)
-                                returncode = proc.poll()
-                                if returncode is not None and len(
-                                    finished_streams
-                                ) >= len(threads):
-                                    break
-                                continue
-                            if stream_name == "stdout":
-                                stdout_lines.append(line)
-                                last_reported_ms = _report_streaming_ms(
-                                    tracker.feed_line(line), last_reported_ms
-                                )
-                            else:
-                                stderr_lines.append(line)
-                            returncode = proc.poll()
-                            if returncode is not None and len(finished_streams) >= len(
-                                threads
-                            ):
-                                break
-                    finally:
-                        for thread in threads:
-                            thread.join(timeout=2)
-                    last_reported_ms = _report_streaming_ms(
-                        tracker.flush(), last_reported_ms
-                    )
-                    returncode = proc.poll()
-                    stdout = "".join(stdout_lines)
-                    stderr = "".join(stderr_lines)
-                    if returncode is None:
-                        returncode = proc.wait()
-                    if returncode != 0:
-                        raise subprocess.CalledProcessError(
-                            returncode=returncode,
-                            cmd=cmd,
-                            output=stdout,
-                            stderr=stderr,
-                        )
-                    return subprocess.CompletedProcess(
-                        cmd, returncode=returncode, stdout=stdout, stderr=stderr
-                    )
-
-                streams = [
-                    stream for stream in (stdout_stream, stderr_stream) if stream
-                ]
-                nonblocking_fds: dict[int, int] = {}
-                decoders: dict[int, codecs.IncrementalDecoder] = {}
-                partial_lines: dict[int, str] = {}
-                for stream in streams:
-                    sid = id(stream)
-                    if sid in nonblocking_fds:
-                        continue
-                    try:
-                        fd = stream.fileno()
-                        if (
-                            isinstance(fd, int)
-                            and fd >= 0
-                            and hasattr(os, "set_blocking")
-                        ):
-                            os.set_blocking(fd, False)
-                            nonblocking_fds[sid] = fd
-                            decoders[sid] = codecs.getincrementaldecoder("utf-8")(
-                                errors="replace"
-                            )
-                            partial_lines[sid] = ""
-                    except (
-                        AttributeError,
-                        OSError,
-                        TypeError,
-                        ValueError,
-                        io.UnsupportedOperation,
-                    ):
-                        pass
-
-                def _emit_stream_line(stream, line: str) -> None:
-                    nonlocal last_reported_ms
-                    if stream is stdout_stream:
-                        stdout_lines.append(line)
-                        last_reported_ms = _report_streaming_ms(
-                            tracker.feed_line(line), last_reported_ms
-                        )
-                    else:
-                        stderr_lines.append(line)
-
-                def _drain_nonblocking_stream(stream) -> bool:
-                    """Drain available bytes without blocking; return True on EOF."""
-                    sid = id(stream)
-                    fd = nonblocking_fds[sid]
-                    decoder = decoders[sid]
-                    eof = False
-                    while True:
-                        try:
-                            chunk = os.read(fd, 4096)
-                        except BlockingIOError:
-                            break
-                        except OSError:
-                            eof = True
-                            break
-                        if not chunk:
-                            eof = True
-                            break
-                        text = decoder.decode(chunk, final=False).replace("\r\n", "\n")
-                        buf = partial_lines[sid] + text
-                        while "\n" in buf:
-                            line, buf = buf.split("\n", 1)
-                            _emit_stream_line(stream, line + "\n")
-                        partial_lines[sid] = buf
-                    if eof:
-                        tail = decoder.decode(b"", final=True).replace("\r\n", "\n")
-                        rem = partial_lines[sid] + tail
-                        partial_lines[sid] = ""
-                        if rem:
-                            for line in rem.splitlines(keepends=True):
-                                _emit_stream_line(stream, line)
-                    return eof
-
-                while True:
-                    if _is_cancelled():
-                        terminate_process_safely(proc, timeout=2.0)
-                        raise RuntimeError("Processing cancelled by user.")
-                    if streams:
-                        ready, _, _ = select.select(
-                            streams, [], [], _ffmpeg_cancel_poll_interval()
-                        )
-                        for stream in ready:
-                            sid = id(stream)
-                            if sid in nonblocking_fds:
-                                if _drain_nonblocking_stream(stream):
-                                    streams = [s for s in streams if s is not stream]
-                            else:
-                                line = stream.readline()
-                                if not line:
-                                    streams = [s for s in streams if s is not stream]
-                                    continue
-                                _emit_stream_line(stream, line)
-                    else:
-                        try:
-                            proc.wait(timeout=_ffmpeg_cancel_poll_interval())
-                        except subprocess.TimeoutExpired:
-                            pass
-                    returncode = proc.poll()
-                    if returncode is not None:
-                        if nonblocking_fds:
-                            for stream in list(streams):
-                                if id(stream) in nonblocking_fds:
-                                    _drain_nonblocking_stream(stream)
-                            for stream in (stdout_stream, stderr_stream):
-                                if stream is None:
-                                    continue
-                                sid = id(stream)
-                                if sid in partial_lines:
-                                    rem = partial_lines[sid] + decoders[sid].decode(
-                                        b"", final=True
-                                    ).replace("\r\n", "\n")
-                                    partial_lines[sid] = ""
-                                    if rem:
-                                        for tail_line in rem.splitlines(keepends=True):
-                                            _emit_stream_line(stream, tail_line)
-                            _report_streaming_ms(tracker.flush(), last_reported_ms)
-                            stdout = "".join(stdout_lines)
-                            stderr = "".join(stderr_lines)
-                        else:
-                            stdout_rest, stderr_rest = proc.communicate()
-                            for tail_line in (stdout_rest or "").splitlines(
-                                keepends=True
-                            ):
-                                last_reported_ms = _report_streaming_ms(
-                                    tracker.feed_line(tail_line), last_reported_ms
-                                )
-                            _report_streaming_ms(tracker.flush(), last_reported_ms)
-                            stdout = "".join(stdout_lines) + (stdout_rest or "")
-                            stderr = "".join(stderr_lines) + (stderr_rest or "")
-                        if returncode != 0:
-                            raise subprocess.CalledProcessError(
-                                returncode=returncode,
-                                cmd=cmd,
-                                output=stdout,
-                                stderr=stderr,
-                            )
-                        return subprocess.CompletedProcess(
-                            cmd, returncode=returncode, stdout=stdout, stderr=stderr
-                        )
-            finally:
-                if proc.poll() is None:
-                    terminate_process_safely(proc, timeout=2.0)
-                for stream in (proc.stdout, proc.stderr):
-                    if stream is not None and hasattr(stream, "close"):
-                        try:
-                            stream.close()
-                        except (OSError, ValueError):
-                            logger.debug(
-                                "Failed to close ffmpeg subprocess pipe during cleanup",
-                                exc_info=True,
-                            )
-
-        def _execute_attempt(
-            cmd_prefix: list[str],
-            *,
-            filter_label: str,
-            profile_label: str,
-        ) -> tuple[list[str] | None, str | None]:
-            nonlocal saw_filtergraph_error
-            for mode_idx, (audio_label, current_audio_args) in enumerate(audio_modes):
-                tmp_output = _make_temp_output_path(final_output_path)
-                cmd = [
-                    *cmd_prefix,
-                    *current_audio_args,
-                    "-movflags",
-                    "+faststart",
-                    str(tmp_output),
-                ]
-                logged_cmd = [
-                    *cmd_prefix,
-                    *current_audio_args,
-                    "-movflags",
-                    "+faststart",
-                    str(final_output_path),
-                ]
-                try:
-                    _run_ffmpeg_command(cmd)
-                    if tmp_output.exists():
-                        os.replace(tmp_output, final_output_path)
-                    if audio_label == "no_audio":
-                        logger.warning(
-                            "Encoded %s without audio (-an) after audio encoder/muxer fallback.",
-                            final_output_path.name,
-                        )
-                    return logged_cmd, None
-                except FileNotFoundError:
-                    tmp_output.unlink(missing_ok=True)
-                    return None, f"FFmpeg executable not found: {ffmpeg_bin}"
-                except subprocess.CalledProcessError as exc:
-                    tmp_output.unlink(missing_ok=True)
-                    stderr = (exc.stderr or "").strip()
-                    summary_line = (
-                        stderr.splitlines()[-1] if stderr else "unknown error"
-                    )
-                    lowered = stderr.lower()
-                    if (
-                        "filter not found" in lowered
-                        or "error parsing filterchain" in lowered
-                        or "error initializing a simple filtergraph" in lowered
-                    ):
-                        saw_filtergraph_error = True
-                    attempt_profile = (
-                        profile_label
-                        if mode_idx == 0
-                        else f"{profile_label}[audio:{audio_label}]"
-                    )
-                    attempts.append((filter_label, attempt_profile, summary_line))
-                    if mode_idx + 1 < len(audio_modes) and _is_audio_encoding_error(
-                        stderr
-                    ):
-                        logger.warning(
-                            "FFmpeg audio mode '%s' failed for %s (%s); retrying with '%s'.",
-                            audio_label,
-                            final_output_path.name,
-                            summary_line,
-                            audio_modes[mode_idx + 1][0],
-                        )
-                        continue
-                    return None, None
-                except BaseException:
-                    tmp_output.unlink(missing_ok=True)
-                    raise
-            return None, None
-
-        profiles = _candidate_encoder_profiles(
-            gop_size=_resolve_encoder_gop_size(fps_value)
-        )
-        for filter_name, filter_chain in filter_chains:
-            for profile in profiles:
-                cmd_prefix = [
-                    ffmpeg_bin,
-                    "-y",
-                    *stream_progress_args,
-                    "-i",
-                    input_path,
-                    "-vf",
-                    filter_chain,
-                    *profile.args,
-                ]
-                succeeded_cmd, fatal_error = _execute_attempt(
-                    cmd_prefix,
-                    filter_label=filter_name,
-                    profile_label=profile.name,
-                )
-                if fatal_error is not None:
-                    return None, None, None, fatal_error
-                if succeeded_cmd is not None:
-                    return succeeded_cmd, profile.name, filter_name, None
-
-        # Last-resort fallback: bypass filtergraph and use plain ffmpeg options.
-        if saw_filtergraph_error:
-            simple_filter_parts = []
-            if (
-                crop_x_value is not None
-                and crop_y_value is not None
-                and crop_width_value is not None
-                and crop_height_value is not None
-            ):
-                simple_filter_parts.append(
-                    f"crop={crop_width_value}:{crop_height_value}:{crop_x_value}:{crop_y_value}"
-                )
-            simple_filter_parts.append(f"fps={fps_value}")
-            dims = _compute_even_scaled_dimensions(
-                input_path,
-                scale_factor_value,
-                crop_w=crop_width_value,
-                crop_h=crop_height_value,
-            )
-            if dims is not None:
-                simple_filter_parts.append(f"scale={dims[0]}:{dims[1]}")
-            for profile in profiles:
-                cmd_prefix = [
-                    ffmpeg_bin,
-                    "-y",
-                    *stream_progress_args,
-                    "-i",
-                    input_path,
-                ]
-                if simple_filter_parts:
-                    cmd_prefix.extend(["-vf", ",".join(simple_filter_parts)])
-                cmd_prefix.extend([*profile.args])
-                succeeded_cmd, fatal_error = _execute_attempt(
-                    cmd_prefix,
-                    filter_label="simple_filter_fallback",
-                    profile_label=profile.name,
-                )
-                if fatal_error is not None:
-                    return None, None, None, fatal_error
-                if succeeded_cmd is not None:
-                    return (
-                        succeeded_cmd,
-                        profile.name,
-                        "simple_filter_fallback",
-                        None,
-                    )
-
-        if not attempts:
-            return None, None, None, "No ffmpeg profiles were attempted."
-
-        last_filter, last_profile, last_error = attempts[-1]
-        summary = "; ".join(f"{flt}/{name}: {err}" for flt, name, err in attempts)
-        return (
-            None,
-            last_profile,
-            last_filter,
-            f"All ffmpeg profiles failed ({summary}). Last error: {last_error}",
-        )
 
     _emit_progress(0, "Starting")
 
@@ -1186,42 +1308,26 @@ def compress_and_rescale_video(
         _raise_if_cancelled()
         input_path = str(input_path_obj)
         video_file = input_path_obj.name
-        override = _resolve_override(input_path_obj)
-        effective_scale_factor = (
-            float(override.get("scale_factor", scale_factor_default))
-            if override is not None
-            else scale_factor_default
+        override = _resolve_per_video_override(input_path_obj, normalized_overrides)
+        (
+            effective_scale_factor,
+            effective_fps_setting,
+            effective_apply_denoise,
+            effective_auto_contrast,
+            effective_auto_contrast_strength,
+            effective_crop_params,
+        ) = _resolve_effective_video_settings(
+            override,
+            scale_factor_default=scale_factor_default,
+            fps=fps,
+            apply_denoise=bool(apply_denoise),
+            auto_contrast=bool(auto_contrast),
+            auto_contrast_strength=float(auto_contrast_strength),
+            default_crop_params=default_crop_params,
         )
-        effective_fps_setting = (
-            override.get("fps", fps) if override is not None else fps
+        crop_x_value, crop_y_value, crop_width_value, crop_height_value = (
+            effective_crop_params
         )
-        effective_apply_denoise = (
-            bool(override.get("apply_denoise", apply_denoise))
-            if override is not None
-            else bool(apply_denoise)
-        )
-        effective_auto_contrast = (
-            bool(override.get("auto_contrast", auto_contrast))
-            if override is not None
-            else bool(auto_contrast)
-        )
-        effective_auto_contrast_strength = (
-            float(override.get("auto_contrast_strength", auto_contrast_strength))
-            if override is not None
-            else float(auto_contrast_strength)
-        )
-        if override is not None and "crop_params" in override:
-            raw_crop = override["crop_params"]
-            if isinstance(raw_crop, (tuple, list)) and len(raw_crop) == 4:
-                effective_crop_params = tuple(raw_crop)
-            else:
-                effective_crop_params = (None, None, None, None)
-        else:
-            effective_crop_params = (crop_x, crop_y, crop_width, crop_height)
-        crop_x_value = effective_crop_params[0]
-        crop_y_value = effective_crop_params[1]
-        crop_width_value = effective_crop_params[2]
-        crop_height_value = effective_crop_params[3]
 
         _emit_progress(
             index - 1,
@@ -1260,41 +1366,14 @@ def compress_and_rescale_video(
         )
         output_path = str(output_path_obj)
 
-        # Build filter chain.
-        filter_parts = []
-        # Optionally add crop filter if all crop parameters are provided.
-        if (
-            crop_x_value is not None
-            and crop_y_value is not None
-            and crop_width_value is not None
-            and crop_height_value is not None
-        ):
-            filter_parts.append(
-                f"crop={crop_width_value}:{crop_height_value}:{crop_x_value}:{crop_y_value}"
-            )
-        # Append the FPS and scaling filters.
-        filter_parts.append(f"fps={video_fps}")
-        # Force even dimensions for broader encoder compatibility.
-        dims = _compute_even_scaled_dimensions(
-            input_path,
-            effective_scale_factor,
-            crop_w=crop_width_value,
-            crop_h=crop_height_value,
-        )
-        if dims is not None:
-            filter_parts.append(f"scale={dims[0]}:{dims[1]}")
-        else:
-            filter_parts.append(
-                "scale="
-                f"trunc(iw*{effective_scale_factor}/2)*2:"
-                f"trunc(ih*{effective_scale_factor}/2)*2"
-            )
-        filter_chain = ",".join(filter_parts)
-        filter_chains = _candidate_filter_chains(
-            base_filter=filter_chain,
+        filter_chains = _build_rescale_filter_chains(
+            input_path=input_path,
+            video_fps=float(video_fps),
+            scale_factor=float(effective_scale_factor),
             apply_denoise=bool(effective_apply_denoise),
             auto_contrast=bool(effective_auto_contrast),
             auto_contrast_strength=float(effective_auto_contrast_strength),
+            crop_params=effective_crop_params,
         )
 
         ffmpeg_bin = _resolve_ffmpeg_binary()
@@ -1315,6 +1394,10 @@ def compress_and_rescale_video(
             total_ms=total_duration_ms if use_duration_progress else 0,
             progress_prefix=f"Processing {index}/{total_videos} - {video_file}",
             streaming_label=video_file,
+            cancel_callback=cancel_callback,
+            emit_percent_progress=(
+                _emit_percent_progress if progress_callback is not None else None
+            ),
         )
         if cmd is not None:
             command_str = " ".join(cmd)

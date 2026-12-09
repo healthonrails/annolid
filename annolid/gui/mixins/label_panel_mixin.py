@@ -126,18 +126,9 @@ class LabelPanelMixin:
         return None
 
     def _resolve_pdf_manager(self):
-        manager = getattr(self, "pdf_manager", None)
-        if manager is not None:
-            return manager
-        ensure = getattr(self, "ensure_pdf_manager", None)
-        if callable(ensure):
-            try:
-                manager = ensure()
-            except Exception:
-                manager = None
-            if manager is not None:
-                return manager
-        return getattr(self, "_pdf_manager", None)
+        from annolid.gui.file_dock import resolve_pdf_manager
+
+        return resolve_pdf_manager(self)
 
     def _select_shape_row_in_propagation_dialog(self, dialog, selected_shape) -> bool:
         """Select the exact canvas shape in the propagation dialog."""

@@ -418,3 +418,28 @@ class VideoProcessingSettingsWidget(QWidget):
         self.crop_checkbox.setStyleSheet(
             "font-weight: 600; color: #2f855a;" if active else ""
         )
+
+    def bind_aliases_to(self, target) -> None:
+        """Bind widget control attributes directly onto ``target`` for legacy dialog access."""
+        for attr in (
+            "scale_factor_label",
+            "scale_factor_slider",
+            "scale_factor_text",
+            "fps_label",
+            "fps_text",
+            "override_fps_checkbox",
+            "denoise_checkbox",
+            "auto_contrast_checkbox",
+            "auto_contrast_strength_label",
+            "auto_contrast_strength_slider",
+            "auto_contrast_strength_text",
+            "crop_section_label",
+            "crop_checkbox",
+            "crop_label",
+            "crop_x_text",
+            "crop_y_text",
+            "crop_width_text",
+            "crop_height_text",
+            "crop_preview_button",
+        ):
+            setattr(target, attr, getattr(self, attr))

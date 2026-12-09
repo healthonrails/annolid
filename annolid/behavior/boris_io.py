@@ -27,6 +27,7 @@ from annolid.behavior.boris_exports import (
     build_boris_binary_table,
     build_synthetic_time_budget,
     export_behavioral_sequences,
+    _normalize_event_stream,
     export_events_srt,
     export_praat_textgrid,
     export_sdis,
@@ -42,7 +43,6 @@ from annolid.behavior.event_utils import (
     DEFAULT_SUBJECT_LABEL,
     ParsedEventRow,
     classify_event_label,
-    parse_event_mapping_rows,
     parse_recording_seconds,
     read_parsed_event_rows,
 )
@@ -342,13 +342,10 @@ def _extract_obs_fps(obs_dict: Mapping[str, Any]) -> Optional[float]:
     return None
 
 
-def import_boris_project(
+def _load_boris_payload(
     source: Path | str | Mapping[str, Any],
-    *,
     source_path: Optional[Path | str] = None,
-    apply_time_offset: bool = False,
-) -> BorisProjectImport:
-    """Parse a ``.boris`` JSON file or dictionary into :class:`BorisProjectImport`."""
+) -> Tuple[Dict[str, Any], Optional[Path]]:
     resolved_path: Optional[Path] = (
         Path(source_path) if source_path is not None else None
     )
@@ -369,21 +366,12 @@ def import_boris_project(
 
     if not isinstance(payload, Mapping):
         raise BorisIOError("BORIS project root must be a JSON object.")
+    return dict(payload), resolved_path
 
-    warnings: List[str] = []
-    project_name = str(
-        payload.get("project_name")
-        or (resolved_path.stem if resolved_path is not None else "boris_project")
-    ).strip()
-    project_desc = str(
-        payload.get("project_description") or payload.get("description") or ""
-    ).strip()
-    project_date = str(payload.get("project_date") or payload.get("date") or "").strip()
-    fmt_version = str(
-        payload.get("project_format_version") or payload.get("boris_version") or "7.0"
-    ).strip()
 
-    # 1. Categories
+def _parse_boris_categories(
+    payload: Mapping[str, Any],
+) -> Tuple[List[CategoryDefinition], Dict[str, str]]:
     categories: List[CategoryDefinition] = []
     cat_name_to_id: Dict[str, str] = {}
     raw_cats = payload.get("behavioral_categories") or []
@@ -421,8 +409,10 @@ def import_boris_project(
                 )
             )
             cat_name_to_id[c_name] = cid
+    return categories, cat_name_to_id
 
-    # 2. Subjects
+
+def _parse_boris_subjects(payload: Mapping[str, Any]) -> List[SubjectDefinition]:
     subjects: List[SubjectDefinition] = []
     raw_subjects = _ordered_boris_entries(
         payload.get("subjects_conf")
@@ -454,8 +444,12 @@ def import_boris_project(
                 color=s_color,
             )
         )
+    return subjects
 
-    # 3. Independent Variables
+
+def _parse_boris_independent_variables(
+    payload: Mapping[str, Any],
+) -> List[IndependentVariableDefinition]:
     indep_vars: List[IndependentVariableDefinition] = []
     raw_ivs = _ordered_boris_entries(payload.get("independent_variables"))
     seen_iv_ids: set[str] = set()
@@ -500,10 +494,128 @@ def import_boris_project(
                 description=iv_desc,
             )
         )
+    return indep_vars
 
-    # 4. Ethogram Behaviors, Modifiers, and Exclusion Matrix
+
+def _register_boris_modifier(
+    *,
+    modifiers: List[ModifierDefinition],
+    mod_by_key: Dict[Tuple[str, str], str],
+    beh_mod_ids: List[str],
+    lookup_group: str,
+    group: Optional[str],
+    val_name: str,
+    val_key: Optional[str],
+    selection_mode: str,
+    description: Optional[str] = None,
+) -> None:
+    lookup_k = (lookup_group.lower(), val_name.lower())
+    mid = mod_by_key.get(lookup_k)
+    if mid is None:
+        base_label = (
+            f"{group}_{val_name}"
+            if group and group.lower() != val_name.lower()
+            else val_name
+        )
+        base_mid = _slugify_id(base_label, f"mod_{len(modifiers) + 1}")
+        existing_mids = {m.id for m in modifiers}
+        candidate = base_mid
+        suffix = 2
+        while candidate in existing_mids:
+            candidate = f"{base_mid}_{suffix}"
+            suffix += 1
+        mid = candidate
+        modifiers.append(
+            ModifierDefinition(
+                id=mid,
+                name=val_name,
+                description=description,
+                group=group,
+                selection_mode=selection_mode,
+                key_binding=val_key,
+            )
+        )
+        mod_by_key[lookup_k] = mid
+    if mid not in beh_mod_ids:
+        beh_mod_ids.append(mid)
+
+
+def _parse_boris_behavior_modifiers(
+    raw_mods: Any,
+    modifiers: List[ModifierDefinition],
+    mod_by_key: Dict[Tuple[str, str], str],
+) -> List[str]:
+    beh_mod_ids: List[str] = []
+    if isinstance(raw_mods, Mapping):
+        for set_idx, mset in enumerate(_ordered_boris_entries(raw_mods)):
+            group_name = (
+                str(mset.get("name") or f"Set {set_idx + 1}").strip()
+                or f"Set {set_idx + 1}"
+            )
+            sel_mode = _boris_mod_type_to_mode(mset.get("type"))
+            values = mset.get("values") or []
+            if sel_mode in {"numeric", "text"} and not values:
+                values = [group_name]
+            desc = str(mset.get("description") or "").strip() or None
+            for val in values:
+                val_name, val_key = _parse_boris_modifier_value(val)
+                if not val_name:
+                    continue
+                _register_boris_modifier(
+                    modifiers=modifiers,
+                    mod_by_key=mod_by_key,
+                    beh_mod_ids=beh_mod_ids,
+                    lookup_group=group_name,
+                    group=group_name,
+                    val_name=val_name,
+                    val_key=val_key,
+                    selection_mode=sel_mode,
+                    description=desc,
+                )
+    elif isinstance(raw_mods, (list, tuple)):
+        for raw_m in raw_mods:
+            if isinstance(raw_m, Mapping):
+                group_name = str(raw_m.get("name") or "Modifiers").strip()
+                sel_mode = _boris_mod_type_to_mode(raw_m.get("type"))
+                for val in raw_m.get("values") or [raw_m.get("value") or group_name]:
+                    val_name, val_key = _parse_boris_modifier_value(val)
+                    if not val_name:
+                        continue
+                    _register_boris_modifier(
+                        modifiers=modifiers,
+                        mod_by_key=mod_by_key,
+                        beh_mod_ids=beh_mod_ids,
+                        lookup_group=group_name,
+                        group=group_name,
+                        val_name=val_name,
+                        val_key=val_key,
+                        selection_mode=sel_mode,
+                    )
+            elif isinstance(raw_m, str) and raw_m.strip():
+                val_name, val_key = _parse_boris_modifier_value(raw_m)
+                _register_boris_modifier(
+                    modifiers=modifiers,
+                    mod_by_key=mod_by_key,
+                    beh_mod_ids=beh_mod_ids,
+                    lookup_group="default",
+                    group=None,
+                    val_name=val_name,
+                    val_key=val_key,
+                    selection_mode="multi",
+                )
+    return beh_mod_ids
+
+
+def _parse_boris_behaviors(
+    payload: Mapping[str, Any],
+    categories: List[CategoryDefinition],
+    cat_name_to_id: Dict[str, str],
+    warnings: List[str],
+) -> Tuple[List[BehaviorDefinition], List[ModifierDefinition], Dict[str, bool]]:
+    from annolid.behavior.event_utils import is_point_behavior_type
+
     modifiers: List[ModifierDefinition] = []
-    mod_by_key: Dict[Tuple[str, str], str] = {}  # (group_lower, name_lower) -> mod.id
+    mod_by_key: Dict[Tuple[str, str], str] = {}
     behaviors: List[BehaviorDefinition] = []
     state_by_code: Dict[str, bool] = {}
 
@@ -523,7 +635,7 @@ def import_boris_project(
                         matrix_exclusions[str(beh_b).strip()].add(str(beh_a).strip())
 
     seen_codes: set[str] = set()
-    for idx, b_entry in enumerate(raw_behaviors):
+    for b_entry in raw_behaviors:
         raw_code = str(b_entry.get("code") or b_entry.get("behavior") or "").strip()
         if not raw_code:
             continue
@@ -544,8 +656,6 @@ def import_boris_project(
             or None
         )
         b_type_str = str(b_entry.get("type") or "State event").strip().lower()
-        from annolid.behavior.event_utils import is_point_behavior_type
-
         is_state = not is_point_behavior_type(b_type_str)
         state_by_code[raw_code] = is_state
         state_by_code[b_name] = is_state
@@ -565,108 +675,9 @@ def import_boris_project(
             cat_id = cat_name_to_id[raw_cat_name]
 
         b_color = str(b_entry.get("color") or "").strip() or None
-
-        # Parse BORIS modifier sets attached to this behavior
-        def _unique_mod_id(base_label: str) -> str:
-            base_mid = _slugify_id(base_label, f"mod_{len(modifiers) + 1}")
-            existing_mids = {m.id for m in modifiers}
-            candidate = base_mid
-            suffix = 2
-            while candidate in existing_mids:
-                candidate = f"{base_mid}_{suffix}"
-                suffix += 1
-            return candidate
-
-        beh_mod_ids: List[str] = []
-        raw_mods = b_entry.get("modifiers")
-        if isinstance(raw_mods, Mapping):
-            mod_sets = _ordered_boris_entries(raw_mods)
-            for set_idx, mset in enumerate(mod_sets):
-                group_name = (
-                    str(mset.get("name") or f"Set {set_idx + 1}").strip()
-                    or f"Set {set_idx + 1}"
-                )
-                sel_mode = _boris_mod_type_to_mode(mset.get("type"))
-                values = mset.get("values") or []
-                if sel_mode in {"numeric", "text"} and not values:
-                    values = [group_name]
-                for val in values:
-                    val_name, val_key = _parse_boris_modifier_value(val)
-                    if not val_name:
-                        continue
-                    lookup_k = (group_name.lower(), val_name.lower())
-                    mid = mod_by_key.get(lookup_k)
-                    if mid is None:
-                        base_label = (
-                            f"{group_name}_{val_name}"
-                            if group_name.lower() != val_name.lower()
-                            else val_name
-                        )
-                        mid = _unique_mod_id(base_label)
-                        modifiers.append(
-                            ModifierDefinition(
-                                id=mid,
-                                name=val_name,
-                                description=str(mset.get("description") or "").strip()
-                                or None,
-                                group=group_name,
-                                selection_mode=sel_mode,
-                                key_binding=val_key,
-                            )
-                        )
-                        mod_by_key[lookup_k] = mid
-                    if mid not in beh_mod_ids:
-                        beh_mod_ids.append(mid)
-        elif isinstance(raw_mods, (list, tuple)):
-            for raw_m in raw_mods:
-                if isinstance(raw_m, Mapping):
-                    group_name = str(raw_m.get("name") or "Modifiers").strip()
-                    sel_mode = _boris_mod_type_to_mode(raw_m.get("type"))
-                    for val in raw_m.get("values") or [
-                        raw_m.get("value") or group_name
-                    ]:
-                        val_name, val_key = _parse_boris_modifier_value(val)
-                        if not val_name:
-                            continue
-                        lookup_k = (group_name.lower(), val_name.lower())
-                        mid = mod_by_key.get(lookup_k)
-                        if mid is None:
-                            base_label = (
-                                f"{group_name}_{val_name}"
-                                if group_name.lower() != val_name.lower()
-                                else val_name
-                            )
-                            mid = _unique_mod_id(base_label)
-                            modifiers.append(
-                                ModifierDefinition(
-                                    id=mid,
-                                    name=val_name,
-                                    group=group_name,
-                                    selection_mode=sel_mode,
-                                    key_binding=val_key,
-                                )
-                            )
-                            mod_by_key[lookup_k] = mid
-                        if mid not in beh_mod_ids:
-                            beh_mod_ids.append(mid)
-                elif isinstance(raw_m, str) and raw_m.strip():
-                    val_name, val_key = _parse_boris_modifier_value(raw_m)
-                    lookup_k = ("default", val_name.lower())
-                    mid = mod_by_key.get(lookup_k)
-                    if mid is None:
-                        mid = _unique_mod_id(val_name)
-                        modifiers.append(
-                            ModifierDefinition(
-                                id=mid,
-                                name=val_name,
-                                group=None,
-                                selection_mode="multi",
-                                key_binding=val_key,
-                            )
-                        )
-                        mod_by_key[lookup_k] = mid
-                    if mid not in beh_mod_ids:
-                        beh_mod_ids.append(mid)
+        beh_mod_ids = _parse_boris_behavior_modifiers(
+            b_entry.get("modifiers"), modifiers, mod_by_key
+        )
 
         excl = set(_split_excluded(b_entry.get("excluded")))
         excl.update(matrix_exclusions.get(raw_code, set()))
@@ -695,8 +706,214 @@ def import_boris_project(
                 sym_excl[other].add(b.code)
     for b in behaviors:
         b.exclusive_with = sorted(sym_excl[b.code])
+    return behaviors, modifiers, state_by_code
 
-    # 5. Observations & Events
+
+def _boris_raw_event_sort_key(item: Tuple[int, Any]) -> Tuple[int, float, int]:
+    idx, rec = item
+    raw_t = None
+    if isinstance(rec, (list, tuple)) and len(rec) >= 1:
+        raw_t = rec[0]
+    elif isinstance(rec, Mapping):
+        raw_t = rec.get("timestamp", rec.get("time"))
+    ts_parsed = parse_recording_seconds(raw_t)
+    return (0 if ts_parsed is not None else 1, float(ts_parsed or 0.0), idx)
+
+
+def _extract_boris_raw_event_fields(
+    ev: Any,
+) -> Optional[Tuple[Any, str, str, Optional[str], str, str]]:
+    if isinstance(ev, (list, tuple)) and len(ev) >= 3:
+        raw_ts = ev[0]
+        raw_subj = str(ev[1] or "").strip()
+        beh_code = str(ev[2] or "").strip()
+        explicit_status: Optional[str] = None
+        raw_mod = ""
+        raw_comment = ""
+        if len(ev) >= 6 and classify_event_label(str(ev[3] or "")) in {
+            "start",
+            "end",
+            "point",
+        }:
+            explicit_status = str(ev[3] or "").strip()
+            raw_mod = str(ev[4] or "").strip()
+            raw_comment = str(ev[5] or "").strip()
+        else:
+            if len(ev) >= 4:
+                cand_3 = str(ev[3] or "").strip()
+                if len(ev) == 4 and classify_event_label(cand_3) in {
+                    "start",
+                    "end",
+                    "point",
+                }:
+                    explicit_status = cand_3
+                else:
+                    raw_mod = cand_3
+            if len(ev) >= 5:
+                raw_comment = str(ev[4] or "").strip()
+        return raw_ts, raw_subj, beh_code, explicit_status, raw_mod, raw_comment
+    if isinstance(ev, Mapping):
+        raw_ts = ev.get("timestamp", ev.get("time"))
+        raw_subj = str(ev.get("subject") or "").strip()
+        beh_code = str(ev.get("behavior") or ev.get("code") or "").strip()
+        explicit_status = str(ev.get("status") or ev.get("event") or "").strip() or None
+        raw_mod = str(ev.get("modifiers") or ev.get("modifier") or "").strip()
+        raw_comment = str(ev.get("comment") or "").strip()
+        return raw_ts, raw_subj, beh_code, explicit_status, raw_mod, raw_comment
+    return None
+
+
+def _parse_boris_observation(
+    obs_id: Any,
+    obs_val: Mapping[str, Any],
+    *,
+    state_by_code: Mapping[str, bool],
+    project_converters: Mapping[str, Any],
+    apply_time_offset: bool,
+    warnings: List[str],
+) -> BorisObservation:
+    time_offset = (
+        parse_recording_seconds(obs_val.get("time_offset", obs_val.get("time offset")))
+        or 0.0
+    )
+    media_files = _extract_media_files(obs_val)
+    media_by_player = _extract_media_by_player(obs_val)
+    media_offsets = _extract_media_offsets(obs_val)
+    external_data = _extract_external_data(
+        obs_val, project_converters=project_converters
+    )
+    fps_val = _extract_obs_fps(obs_val)
+    obs_desc = str(obs_val.get("description") or "").strip()
+    obs_date = str(obs_val.get("date") or "").strip()
+
+    raw_iv_vals = (
+        obs_val.get("independent_variables")
+        if isinstance(obs_val.get("independent_variables"), Mapping)
+        else obs_val.get("independent_variables_values")
+    )
+    iv_values: Dict[str, str] = {}
+    if isinstance(raw_iv_vals, Mapping):
+        for k, v in raw_iv_vals.items():
+            if v is not None and str(v).strip():
+                iv_values[str(k).strip()] = str(v).strip()
+
+    active_states: Dict[Tuple[str, str], bool] = {}
+    parsed_events: List[ParsedEventRow] = []
+    raw_events = list(obs_val.get("events") or [])
+    ordered_raw_events = [
+        ev
+        for _orig_idx, ev in sorted(
+            enumerate(raw_events, start=1), key=_boris_raw_event_sort_key
+        )
+    ]
+    for ev_idx, ev in enumerate(ordered_raw_events, start=1):
+        extracted = _extract_boris_raw_event_fields(ev)
+        if extracted is None:
+            warnings.append(
+                f"Observation '{obs_id}' event #{ev_idx}: unsupported event record {ev!r}."
+            )
+            continue
+        raw_ts, raw_subj, beh_code, explicit_status, raw_mod, raw_comment = extracted
+
+        ts_val = parse_recording_seconds(raw_ts)
+        if ts_val is None or not beh_code:
+            warnings.append(
+                f"Observation '{obs_id}' event #{ev_idx}: invalid timestamp or behavior."
+            )
+            continue
+
+        adj_ts = ts_val + (time_offset if apply_time_offset else 0.0)
+        has_subj = bool(raw_subj and raw_subj.lower() != "no focal subject")
+        subj = raw_subj if has_subj else DEFAULT_SUBJECT_LABEL
+
+        if explicit_status is not None:
+            ev_kind = classify_event_label(explicit_status) or "point"
+            raw_ev_label = explicit_status
+        elif not state_by_code.get(beh_code, True):
+            ev_kind = "point"
+            raw_ev_label = "POINT"
+        else:
+            state_key = (subj, beh_code)
+            if not active_states.get(state_key, False):
+                active_states[state_key] = True
+                ev_kind = "start"
+                raw_ev_label = "START"
+            else:
+                active_states[state_key] = False
+                ev_kind = "end"
+                raw_ev_label = "STOP"
+
+        mod_parts = tuple(
+            m.strip()
+            for m in re.split(r"[|,;]", raw_mod)
+            if m.strip() and m.strip().lower() != "none"
+        )
+        parsed_events.append(
+            ParsedEventRow(
+                line_number=ev_idx,
+                recording_time=adj_ts,
+                raw_recording_time=f"{adj_ts:.6f}",
+                trial_time=ts_val,
+                subject=subj,
+                has_explicit_subject=has_subj,
+                behavior=beh_code,
+                raw_event=raw_ev_label,
+                event_kind=ev_kind,
+                modifiers=mod_parts,
+                comment=raw_comment,
+            )
+        )
+
+    for (subj_open, beh_open), still_open in active_states.items():
+        if still_open:
+            warnings.append(
+                f"Observation '{obs_id}': unclosed state event for subject '{subj_open}', behavior '{beh_open}'."
+            )
+
+    return BorisObservation(
+        observation_id=str(obs_id),
+        events=tuple(parsed_events),
+        media_files=media_files,
+        fps=fps_val,
+        time_offset_s=time_offset,
+        description=obs_desc,
+        observation_date=obs_date,
+        independent_variables=iv_values,
+        media_by_player=media_by_player,
+        media_offsets=media_offsets,
+        external_data=external_data,
+    )
+
+
+def import_boris_project(
+    source: Path | str | Mapping[str, Any],
+    *,
+    source_path: Optional[Path | str] = None,
+    apply_time_offset: bool = False,
+) -> BorisProjectImport:
+    """Parse a ``.boris`` JSON file or dictionary into :class:`BorisProjectImport`."""
+    payload, resolved_path = _load_boris_payload(source, source_path=source_path)
+
+    warnings: List[str] = []
+    project_name = str(
+        payload.get("project_name")
+        or (resolved_path.stem if resolved_path is not None else "boris_project")
+    ).strip()
+    project_desc = str(
+        payload.get("project_description") or payload.get("description") or ""
+    ).strip()
+    project_date = str(payload.get("project_date") or payload.get("date") or "").strip()
+    fmt_version = str(
+        payload.get("project_format_version") or payload.get("boris_version") or "7.0"
+    ).strip()
+
+    categories, cat_name_to_id = _parse_boris_categories(payload)
+    subjects = _parse_boris_subjects(payload)
+    indep_vars = _parse_boris_independent_variables(payload)
+    behaviors, modifiers, state_by_code = _parse_boris_behaviors(
+        payload, categories, cat_name_to_id, warnings
+    )
+
     raw_proj_converters = payload.get("converters")
     project_converters: Dict[str, Any] = (
         {str(k): v for k, v in raw_proj_converters.items()}
@@ -709,172 +926,14 @@ def import_boris_project(
         for obs_id, obs_val in raw_observations.items():
             if not isinstance(obs_val, Mapping):
                 continue
-            time_offset = (
-                parse_recording_seconds(
-                    obs_val.get("time_offset", obs_val.get("time offset"))
-                )
-                or 0.0
-            )
-            media_files = _extract_media_files(obs_val)
-            media_by_player = _extract_media_by_player(obs_val)
-            media_offsets = _extract_media_offsets(obs_val)
-            external_data = _extract_external_data(
-                obs_val, project_converters=project_converters
-            )
-            fps_val = _extract_obs_fps(obs_val)
-            obs_desc = str(obs_val.get("description") or "").strip()
-            obs_date = str(obs_val.get("date") or "").strip()
-
-            raw_iv_vals = (
-                obs_val.get("independent_variables")
-                if isinstance(obs_val.get("independent_variables"), Mapping)
-                else obs_val.get("independent_variables_values")
-            )
-            iv_values: Dict[str, str] = {}
-            if isinstance(raw_iv_vals, Mapping):
-                for k, v in raw_iv_vals.items():
-                    if v is not None and str(v).strip():
-                        iv_values[str(k).strip()] = str(v).strip()
-
-            active_states: Dict[Tuple[str, str], bool] = {}
-            parsed_events: List[ParsedEventRow] = []
-            raw_events = list(obs_val.get("events") or [])
-
-            def _boris_raw_event_sort_key(
-                item: Tuple[int, Any],
-            ) -> Tuple[int, float, int]:
-                idx, rec = item
-                raw_t = None
-                if isinstance(rec, (list, tuple)) and len(rec) >= 1:
-                    raw_t = rec[0]
-                elif isinstance(rec, Mapping):
-                    raw_t = rec.get("timestamp", rec.get("time"))
-                ts_parsed = parse_recording_seconds(raw_t)
-                return (0 if ts_parsed is not None else 1, float(ts_parsed or 0.0), idx)
-
-            ordered_raw_events = [
-                ev
-                for _orig_idx, ev in sorted(
-                    enumerate(raw_events, start=1), key=_boris_raw_event_sort_key
-                )
-            ]
-            for ev_idx, ev in enumerate(ordered_raw_events, start=1):
-                if isinstance(ev, (list, tuple)) and len(ev) >= 3:
-                    raw_ts = ev[0]
-                    raw_subj = str(ev[1] or "").strip()
-                    beh_code = str(ev[2] or "").strip()
-                    explicit_status: Optional[str] = None
-                    raw_mod = ""
-                    raw_comment = ""
-                    if len(ev) >= 6 and classify_event_label(str(ev[3] or "")) in {
-                        "start",
-                        "end",
-                        "point",
-                    }:
-                        explicit_status = str(ev[3] or "").strip()
-                        raw_mod = str(ev[4] or "").strip()
-                        raw_comment = str(ev[5] or "").strip()
-                    else:
-                        if len(ev) >= 4:
-                            cand_3 = str(ev[3] or "").strip()
-                            if len(ev) == 4 and classify_event_label(cand_3) in {
-                                "start",
-                                "end",
-                                "point",
-                            }:
-                                explicit_status = cand_3
-                            else:
-                                raw_mod = cand_3
-                        if len(ev) >= 5:
-                            raw_comment = str(ev[4] or "").strip()
-                elif isinstance(ev, Mapping):
-                    raw_ts = ev.get("timestamp", ev.get("time"))
-                    raw_subj = str(ev.get("subject") or "").strip()
-                    beh_code = str(ev.get("behavior") or ev.get("code") or "").strip()
-                    explicit_status = (
-                        str(ev.get("status") or ev.get("event") or "").strip() or None
-                    )
-                    raw_mod = str(
-                        ev.get("modifiers") or ev.get("modifier") or ""
-                    ).strip()
-                    raw_comment = str(ev.get("comment") or "").strip()
-                else:
-                    warnings.append(
-                        f"Observation '{obs_id}' event #{ev_idx}: unsupported event record {ev!r}."
-                    )
-                    continue
-
-                ts_val = parse_recording_seconds(raw_ts)
-                if ts_val is None or not beh_code:
-                    warnings.append(
-                        f"Observation '{obs_id}' event #{ev_idx}: invalid timestamp or behavior."
-                    )
-                    continue
-
-                adj_ts = ts_val + (time_offset if apply_time_offset else 0.0)
-                has_subj = bool(raw_subj and raw_subj.lower() != "no focal subject")
-                subj = raw_subj if has_subj else DEFAULT_SUBJECT_LABEL
-
-                if explicit_status is not None:
-                    ev_kind = classify_event_label(explicit_status) or "point"
-                    raw_ev_label = explicit_status
-                else:
-                    is_state_beh = state_by_code.get(beh_code, True)
-                    if not is_state_beh:
-                        ev_kind = "point"
-                        raw_ev_label = "POINT"
-                    else:
-                        state_key = (subj, beh_code)
-                        currently_open = active_states.get(state_key, False)
-                        if not currently_open:
-                            active_states[state_key] = True
-                            ev_kind = "start"
-                            raw_ev_label = "START"
-                        else:
-                            active_states[state_key] = False
-                            ev_kind = "end"
-                            raw_ev_label = "STOP"
-
-                mod_parts = tuple(
-                    m.strip()
-                    for m in re.split(r"[|,;]", raw_mod)
-                    if m.strip() and m.strip().lower() != "none"
-                )
-                parsed_events.append(
-                    ParsedEventRow(
-                        line_number=ev_idx,
-                        recording_time=adj_ts,
-                        raw_recording_time=f"{adj_ts:.6f}",
-                        trial_time=ts_val,
-                        subject=subj,
-                        has_explicit_subject=has_subj,
-                        behavior=beh_code,
-                        raw_event=raw_ev_label,
-                        event_kind=ev_kind,
-                        modifiers=mod_parts,
-                        comment=raw_comment,
-                    )
-                )
-
-            for (subj_open, beh_open), still_open in active_states.items():
-                if still_open:
-                    warnings.append(
-                        f"Observation '{obs_id}': unclosed state event for subject '{subj_open}', behavior '{beh_open}'."
-                    )
-
             observations.append(
-                BorisObservation(
-                    observation_id=str(obs_id),
-                    events=tuple(parsed_events),
-                    media_files=media_files,
-                    fps=fps_val,
-                    time_offset_s=time_offset,
-                    description=obs_desc,
-                    observation_date=obs_date,
-                    independent_variables=iv_values,
-                    media_by_player=media_by_player,
-                    media_offsets=media_offsets,
-                    external_data=external_data,
+                _parse_boris_observation(
+                    obs_id,
+                    obs_val,
+                    state_by_code=state_by_code,
+                    project_converters=project_converters,
+                    apply_time_offset=apply_time_offset,
+                    warnings=warnings,
                 )
             )
 
@@ -901,20 +960,6 @@ def import_boris_project(
         source_path=resolved_path,
         converters=project_converters,
     )
-
-
-def _normalize_event_stream(
-    events: Iterable[ParsedEventRow | Mapping[str, object]],
-    *,
-    default_subject: str = DEFAULT_SUBJECT_LABEL,
-) -> List[ParsedEventRow]:
-    items = list(events)
-    if not items:
-        return []
-    if all(isinstance(x, ParsedEventRow) for x in items):
-        return list(items)  # type: ignore[return-value]
-    mappings = [x if isinstance(x, Mapping) else {} for x in items]
-    return parse_event_mapping_rows(mappings, default_subject=default_subject)
 
 
 def export_boris_project(

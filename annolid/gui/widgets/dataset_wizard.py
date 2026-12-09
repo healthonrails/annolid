@@ -182,7 +182,26 @@ class _FormatCard(QtWidgets.QFrame):
                 self._refreshing_style = False
 
 
-class SelectAnnotationsPage(QtWidgets.QWizardPage):
+class _TonedLabelsWizardPage(QtWidgets.QWizardPage):
+    """QWizardPage base that refreshes themed status labels on palette/style changes."""
+
+    def changeEvent(self, event: QtCore.QEvent) -> None:
+        super().changeEvent(event)
+        if getattr(self, "_refreshing_theme_styles", False):
+            return
+        if event is not None and event.type() in (
+            QtCore.QEvent.PaletteChange,
+            QtCore.QEvent.ApplicationPaletteChange,
+            QtCore.QEvent.StyleChange,
+        ):
+            self._refreshing_theme_styles = True
+            try:
+                _refresh_toned_labels(self)
+            finally:
+                self._refreshing_theme_styles = False
+
+
+class SelectAnnotationsPage(_TonedLabelsWizardPage):
     """Page 1: Select annotation source directory."""
 
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
@@ -253,21 +272,6 @@ class SelectAnnotationsPage(QtWidgets.QWizardPage):
         self._store_files: List[Path] = []
         self._store_frame_count: int = 0
         self._detected_labels: set[str] = set()
-
-    def changeEvent(self, event: QtCore.QEvent) -> None:
-        super().changeEvent(event)
-        if getattr(self, "_refreshing_theme_styles", False):
-            return
-        if event is not None and event.type() in (
-            QtCore.QEvent.PaletteChange,
-            QtCore.QEvent.ApplicationPaletteChange,
-            QtCore.QEvent.StyleChange,
-        ):
-            self._refreshing_theme_styles = True
-            try:
-                _refresh_toned_labels(self)
-            finally:
-                self._refreshing_theme_styles = False
 
     def _browse_dir(self, line_edit: QtWidgets.QLineEdit, caption: str) -> None:
         """Helper to browse for a directory."""
@@ -654,7 +658,7 @@ class SelectFormatPage(QtWidgets.QWizardPage):
         return "yolo"
 
 
-class ConfigureSplitPage(QtWidgets.QWizardPage):
+class ConfigureSplitPage(_TonedLabelsWizardPage):
     """Page 3: Configure train/val/test split and output location."""
 
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
@@ -809,21 +813,6 @@ class ConfigureSplitPage(QtWidgets.QWizardPage):
         self.registerField("outputDir*", self.output_edit)
         self._total_count = 0
         self._last_source_dir: Optional[Path] = None
-
-    def changeEvent(self, event: QtCore.QEvent) -> None:
-        super().changeEvent(event)
-        if getattr(self, "_refreshing_theme_styles", False):
-            return
-        if event is not None and event.type() in (
-            QtCore.QEvent.PaletteChange,
-            QtCore.QEvent.ApplicationPaletteChange,
-            QtCore.QEvent.StyleChange,
-        ):
-            self._refreshing_theme_styles = True
-            try:
-                _refresh_toned_labels(self)
-            finally:
-                self._refreshing_theme_styles = False
 
     def _default_dataset_subfolder_name(self) -> str:
         wizard = self.wizard()
@@ -1009,7 +998,7 @@ class ConfigureSplitPage(QtWidgets.QWizardPage):
         }
 
 
-class ExportProgressPage(QtWidgets.QWizardPage):
+class ExportProgressPage(_TonedLabelsWizardPage):
     """Page 4: Export progress and results."""
 
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
@@ -1067,21 +1056,6 @@ class ExportProgressPage(QtWidgets.QWizardPage):
         self._export_complete = False
         self._output_path: Optional[Path] = None
         self._worker: Optional[ExportWorker] = None
-
-    def changeEvent(self, event: QtCore.QEvent) -> None:
-        super().changeEvent(event)
-        if getattr(self, "_refreshing_theme_styles", False):
-            return
-        if event is not None and event.type() in (
-            QtCore.QEvent.PaletteChange,
-            QtCore.QEvent.ApplicationPaletteChange,
-            QtCore.QEvent.StyleChange,
-        ):
-            self._refreshing_theme_styles = True
-            try:
-                _refresh_toned_labels(self)
-            finally:
-                self._refreshing_theme_styles = False
 
     def initializePage(self) -> None:
         self._export_complete = False

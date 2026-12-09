@@ -299,6 +299,251 @@ def _temporary_sibling(path: Path) -> Path:
     return Path(raw_path)
 
 
+def _normalize_tracking_id(value):
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        try:
+            if value.is_integer():
+                return int(value)
+        except Exception:
+            return 0
+    if isinstance(value, str):
+        raw = value.strip()
+        if raw.isdigit():
+            return int(raw)
+    return 0
+
+
+def _shape_instance_name(shape, *, shape_type: str):
+    if is_body_part_shape_payload(shape):
+        return format_shape_csv_tracking_name(shape)
+    label = shape.get("label")
+    instance_label = shape.get("instance_label") or shape.get("instance_name")
+    label_text = label.strip() if isinstance(label, str) and label.strip() else ""
+    instance_text = (
+        instance_label.strip()
+        if isinstance(instance_label, str) and instance_label.strip()
+        else ""
+    )
+    if shape_type == "point":
+        if instance_text and label_text:
+            return f"{instance_text}:{label_text}"
+        if not instance_text and label_text:
+            group_id = shape.get("group_id")
+            if group_id not in (None, ""):
+                return f"{group_id}:{label_text}"
+        return label_text or instance_text
+    return instance_text or label_text
+
+
+def _shape_score(shape) -> float:
+    for key in ("score", "class_score", "confidence"):
+        value = shape.get(key)
+        if value is None:
+            continue
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            continue
+    return 1.0
+
+
+def _extract_shape_motion_index(shape: dict) -> float:
+    motion_index = shape.get("motion_index")
+    if motion_index is None:
+        description = shape.get("description") or ""
+        match = re.search(r"motion_index\s*[:=]\s*([-0-9.eE]+)", description)
+        if match:
+            try:
+                motion_index = float(match.group(1))
+            except ValueError:
+                motion_index = None
+    try:
+        return float(motion_index) if motion_index is not None else -1
+    except (TypeError, ValueError):
+        return -1
+
+
+def _inspect_existing_tracked_csv(
+    tracked_path: Path | None,
+    tracked_header: list[str],
+    source_latest_mtime_ns: int,
+) -> tuple[bool, set[tuple[int, str]], set[int]]:
+    force_tracked_rewrite = False
+    tracked_seen: set[tuple[int, str]] = set()
+    tracked_seen_frames: set[int] = set()
+    if tracked_path is None or not tracked_path.exists():
+        return force_tracked_rewrite, tracked_seen, tracked_seen_frames
+    try:
+        if source_latest_mtime_ns > int(tracked_path.stat().st_mtime_ns):
+            force_tracked_rewrite = True
+    except OSError:
+        pass
+    try:
+        with tracked_path.open("r", newline="", encoding="utf-8") as existing_fh:
+            reader = csv.reader(existing_fh)
+            existing_header = next(reader, [])
+            # ``annotate_csv`` appends derived timestamp columns. Those are a
+            # compatible extension of the tracked schema, not a reason to
+            # discard and rebuild an otherwise complete file.
+            if existing_header[: len(tracked_header)] != tracked_header:
+                force_tracked_rewrite = True
+            frame_idx = (
+                existing_header.index("frame_number")
+                if "frame_number" in existing_header
+                else -1
+            )
+            name_idx = (
+                existing_header.index("instance_name")
+                if "instance_name" in existing_header
+                else -1
+            )
+            if frame_idx >= 0 and not force_tracked_rewrite:
+                for row in reader:
+                    if frame_idx >= len(row):
+                        continue
+                    raw_frame = str(row[frame_idx]).strip()
+                    if not raw_frame:
+                        continue
+                    try:
+                        parsed_frame = int(float(raw_frame))
+                    except ValueError:
+                        continue
+                    tracked_seen_frames.add(parsed_frame)
+                    if name_idx < 0 or name_idx >= len(row):
+                        continue
+                    raw_name = str(row[name_idx]).strip()
+                    if not raw_name:
+                        continue
+                    tracked_seen.add((parsed_frame, raw_name))
+    except OSError:
+        pass
+    return force_tracked_rewrite, tracked_seen, tracked_seen_frames
+
+
+def _extract_shape_csv_geometry(shape: dict, *, shape_type: str, img_shape):
+    """Return ``(x1, y1, x2, y2, cx, cy, tracked_cx, tracked_cy, segmentation)`` or None."""
+    points = shape.get("points") or []
+    if shape_type == "rectangle":
+        if len(points) < 2:
+            return None
+        a, b = points[0], points[1]
+        if (
+            not isinstance(a, (list, tuple))
+            or not isinstance(b, (list, tuple))
+            or len(a) < 2
+            or len(b) < 2
+        ):
+            return None
+        x1 = min(float(a[0]), float(b[0]))
+        y1 = min(float(a[1]), float(b[1]))
+        x2 = max(float(a[0]), float(b[0]))
+        y2 = max(float(a[1]), float(b[1]))
+        cx = (x1 + x2) / 2.0
+        cy = (y1 + y2) / 2.0
+        return x1, y1, x2, y2, cx, cy, cx, cy, ""
+
+    if shape_type == "point":
+        if not points:
+            return None
+        point = points[0]
+        if not isinstance(point, (list, tuple)) or len(point) < 2:
+            return None
+        x = float(point[0])
+        y = float(point[1])
+        return x, y, x, y, x, y, x, y, ""
+
+    if shape_type == "mask" and shape.get("mask") is not None:
+        mask = shape_to_mask(
+            img_shape,
+            points,
+            shape_type="mask",
+            mask=shape.get("mask"),
+        )
+        bboxs = masks_to_bboxes(mask[None, :, :])
+        segmentation = binary_mask_to_coco_rle(mask)
+        if len(bboxs) <= 0:
+            return None
+        x1, y1, x2, y2 = bboxs[0]
+        ys, xs = np.nonzero(mask)
+        cx = float(np.mean(xs)) if len(xs) else float((x1 + x2) / 2.0)
+        cy = float(np.mean(ys)) if len(ys) else float((y1 + y2) / 2.0)
+        return x1, y1, x2, y2, cx, cy, cx, cy, segmentation
+
+    if (shape_type == "circle" and len(points) >= 2) or len(points) > 2:
+        if shape_type == "circle" and (
+            not isinstance(points[0], (list, tuple))
+            or not isinstance(points[1], (list, tuple))
+            or len(points[0]) < 2
+            or len(points[1]) < 2
+        ):
+            return None
+        mask = convert_shape_to_mask(
+            img_shape,
+            points,
+            shape_type=shape_type or None,
+        )
+        bboxs = masks_to_bboxes(mask[None, :, :])
+        segmentation = binary_mask_to_coco_rle(mask)
+        if len(bboxs) <= 0:
+            return None
+        if shape_type == "circle":
+            cx, cy = float(points[0][0]), float(points[0][1])
+        else:
+            cx, cy = polygon_center(points)
+        x1, y1, x2, y2 = bboxs[0]
+        try:
+            stored_cx = float(shape.get("cx"))
+            stored_cy = float(shape.get("cy"))
+        except (TypeError, ValueError):
+            stored_cx = cx
+            stored_cy = cy
+        return x1, y1, x2, y2, cx, cy, stored_cx, stored_cy, segmentation
+
+    return None
+
+
+def _write_tracked_csv_rows(
+    tracked_path: Path,
+    tracked_header: list[str],
+    tracked_rows_to_append: list[list],
+    *,
+    force_tracked_rewrite: bool,
+) -> bool:
+    file_exists = (
+        tracked_path.exists()
+        and tracked_path.stat().st_size > 0
+        and not force_tracked_rewrite
+    )
+    tracked_tmp_path = _temporary_sibling(tracked_path)
+    try:
+        if file_exists:
+            shutil.copyfile(tracked_path, tracked_tmp_path)
+        with tracked_tmp_path.open(
+            "a" if file_exists else "w", newline="", encoding="utf-8"
+        ) as tracked_output:
+            tracked_writer = csv.writer(tracked_output)
+            if not file_exists:
+                tracked_writer.writerow(tracked_header)
+            for row in tracked_rows_to_append:
+                tracked_writer.writerow(row)
+        os.replace(tracked_tmp_path, tracked_path)
+        return True
+    except OSError as exc:
+        logger.error("Failed to save tracked CSV '%s': %s", tracked_path, exc)
+        raise
+    finally:
+        try:
+            tracked_tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def convert_json_to_csv(
     json_folder,
     csv_file=None,
@@ -342,57 +587,6 @@ def convert_json_to_csv(
             json_folder_path.parent / f"{json_folder_path.name}_tracking.csv"
         )
 
-    def _normalize_tracking_id(value):
-        if value is None:
-            return 0
-        if isinstance(value, bool):
-            return int(value)
-        if isinstance(value, int):
-            return int(value)
-        if isinstance(value, float):
-            try:
-                if value.is_integer():
-                    return int(value)
-            except Exception:
-                return 0
-        if isinstance(value, str):
-            raw = value.strip()
-            if raw.isdigit():
-                return int(raw)
-        return 0
-
-    def _shape_instance_name(shape, *, shape_type: str):
-        if is_body_part_shape_payload(shape):
-            return format_shape_csv_tracking_name(shape)
-        label = shape.get("label")
-        instance_label = shape.get("instance_label") or shape.get("instance_name")
-        label_text = label.strip() if isinstance(label, str) and label.strip() else ""
-        instance_text = (
-            instance_label.strip()
-            if isinstance(instance_label, str) and instance_label.strip()
-            else ""
-        )
-        if shape_type == "point":
-            if instance_text and label_text:
-                return f"{instance_text}:{label_text}"
-            if not instance_text and label_text:
-                group_id = shape.get("group_id")
-                if group_id not in (None, ""):
-                    return f"{group_id}:{label_text}"
-            return label_text or instance_text
-        return instance_text or label_text
-
-    def _shape_score(shape):
-        for key in ("score", "class_score", "confidence"):
-            value = shape.get(key)
-            if value is None:
-                continue
-            try:
-                return float(value)
-            except (TypeError, ValueError):
-                continue
-        return 1.0
-
     def _report_progress(progress):
         if progress_callback is None:
             return
@@ -401,8 +595,6 @@ def convert_json_to_csv(
         except Exception:
             return
 
-    tracked_seen = set()
-    tracked_seen_frames = set()
     tracked_rows_to_append = []
     wrote_new_tracked_rows = False
     fps_value = _normalize_fps(fps)
@@ -437,52 +629,13 @@ def convert_json_to_csv(
     ]
 
     tracked_path = Path(tracked_csv_file) if tracked_csv_file else None
-    force_tracked_rewrite = False
-    if tracked_path is not None and tracked_path.exists():
-        try:
-            if source_latest_mtime_ns > int(tracked_path.stat().st_mtime_ns):
-                force_tracked_rewrite = True
-        except OSError:
-            pass
-        try:
-            with tracked_path.open("r", newline="", encoding="utf-8") as existing_fh:
-                reader = csv.reader(existing_fh)
-                existing_header = next(reader, [])
-                # ``annotate_csv`` appends derived timestamp columns. Those are a
-                # compatible extension of the tracked schema, not a reason to
-                # discard and rebuild an otherwise complete file.
-                if existing_header[: len(tracked_header)] != tracked_header:
-                    force_tracked_rewrite = True
-                frame_idx = (
-                    existing_header.index("frame_number")
-                    if "frame_number" in existing_header
-                    else -1
-                )
-                name_idx = (
-                    existing_header.index("instance_name")
-                    if "instance_name" in existing_header
-                    else -1
-                )
-                if frame_idx >= 0 and not force_tracked_rewrite:
-                    for row in reader:
-                        if frame_idx >= len(row):
-                            continue
-                        raw_frame = str(row[frame_idx]).strip()
-                        if not raw_frame:
-                            continue
-                        try:
-                            parsed_frame = int(float(raw_frame))
-                        except ValueError:
-                            continue
-                        tracked_seen_frames.add(parsed_frame)
-                        if name_idx < 0 or name_idx >= len(row):
-                            continue
-                        raw_name = str(row[name_idx]).strip()
-                        if not raw_name:
-                            continue
-                        tracked_seen.add((parsed_frame, raw_name))
-        except OSError:
-            pass
+    force_tracked_rewrite, tracked_seen, tracked_seen_frames = (
+        _inspect_existing_tracked_csv(
+            tracked_path,
+            tracked_header,
+            source_latest_mtime_ns,
+        )
+    )
 
     required_frames = {
         frame
@@ -520,10 +673,7 @@ def convert_json_to_csv(
         _report_progress(100)
         return str(csv_path)
 
-    video_path = None
-    if should_collect_tracked_rows:
-        video_path = video_path_for_bounds
-
+    video_path = video_path_for_bounds if should_collect_tracked_rows else None
     csv_output = None
     csv_writer = None
     csv_tmp_path = None
@@ -570,8 +720,7 @@ def convert_json_to_csv(
                     data = read_json_file(json_path)
             if not data:
                 num_processed_files += 1
-                progress = int((num_processed_files / total_files) * 100)
-                _report_progress(progress)
+                _report_progress(int((num_processed_files / total_files) * 100))
                 continue
 
             try:
@@ -579,8 +728,7 @@ def convert_json_to_csv(
             except ValueError:
                 # Skip metadata files that do not follow the frame naming scheme
                 num_processed_files += 1
-                progress = int((num_processed_files / total_files) * 100)
-                _report_progress(progress)
+                _report_progress(int((num_processed_files / total_files) * 100))
                 continue
             img_height = data.get("imageHeight")
             img_width = data.get("imageWidth")
@@ -591,8 +739,7 @@ def convert_json_to_csv(
 
             if img_height is None or img_width is None:
                 num_processed_files += 1
-                progress = int((num_processed_files / total_files) * 100)
-                _report_progress(progress)
+                _report_progress(int((num_processed_files / total_files) * 100))
                 continue
 
             img_shape = (img_height, img_width)
@@ -623,290 +770,50 @@ def convert_json_to_csv(
                 is_zone_shape = is_zone_shape_payload(shape)
                 shape_type = (shape.get("shape_type") or "").lower()
                 instance_name = _shape_instance_name(shape, shape_type=shape_type)
-                points = shape.get("points") or []
-                if shape_type == "rectangle":
-                    if len(points) < 2:
-                        continue
-                    a, b = points[0], points[1]
-                    if (
-                        not isinstance(a, (list, tuple))
-                        or not isinstance(b, (list, tuple))
-                        or len(a) < 2
-                        or len(b) < 2
-                    ):
-                        continue
-                    x1 = min(float(a[0]), float(b[0]))
-                    y1 = min(float(a[1]), float(b[1]))
-                    x2 = max(float(a[0]), float(b[0]))
-                    y2 = max(float(a[1]), float(b[1]))
-                    cx = (x1 + x2) / 2.0
-                    cy = (y1 + y2) / 2.0
-                    class_score = _shape_score(shape)
-                    tracking_id = _normalize_tracking_id(shape.get("group_id"))
-                    segmentation = ""
-
-                    if csv_writer is not None:
-                        csv_writer.writerow(
+                geom = _extract_shape_csv_geometry(
+                    shape, shape_type=shape_type, img_shape=img_shape
+                )
+                if geom is None:
+                    continue
+                x1, y1, x2, y2, cx, cy, tracked_cx, tracked_cy, segmentation = geom
+                class_score = _shape_score(shape)
+                tracking_id = _normalize_tracking_id(shape.get("group_id"))
+                if csv_writer is not None:
+                    csv_writer.writerow(
+                        [
+                            frame_number,
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                            cx,
+                            cy,
+                            instance_name,
+                            class_score,
+                            segmentation,
+                            tracking_id,
+                        ]
+                    )
+                if should_track_frame and instance_name and not is_zone_shape:
+                    key = (frame_number, instance_name)
+                    if key not in tracked_seen:
+                        tracked_seen.add(key)
+                        tracked_rows_to_append.append(
                             [
                                 frame_number,
-                                x1,
-                                y1,
-                                x2,
-                                y2,
-                                cx,
-                                cy,
                                 instance_name,
-                                class_score,
-                                segmentation,
-                                tracking_id,
+                                tracked_cx,
+                                tracked_cy,
+                                _extract_shape_motion_index(shape),
+                                timestamp_value,
+                                *_zone_occupancy_flags(
+                                    zone_specs, tracked_cx, tracked_cy
+                                ),
                             ]
                         )
-                    if should_track_frame and instance_name and not is_zone_shape:
-                        motion_index = shape.get("motion_index")
-                        if motion_index is None:
-                            description = shape.get("description") or ""
-                            match = re.search(
-                                r"motion_index\s*[:=]\s*([-0-9.eE]+)", description
-                            )
-                            if match:
-                                try:
-                                    motion_index = float(match.group(1))
-                                except ValueError:
-                                    motion_index = None
-                        try:
-                            motion_index = (
-                                float(motion_index) if motion_index is not None else -1
-                            )
-                        except (TypeError, ValueError):
-                            motion_index = -1
-                        key = (frame_number, instance_name)
-                        if key not in tracked_seen:
-                            tracked_seen.add(key)
-                            tracked_rows_to_append.append(
-                                [
-                                    frame_number,
-                                    instance_name,
-                                    cx,
-                                    cy,
-                                    motion_index,
-                                    timestamp_value,
-                                    *_zone_occupancy_flags(zone_specs, cx, cy),
-                                ]
-                            )
 
-                elif shape_type == "point":
-                    if not points:
-                        continue
-                    point = points[0]
-                    if not isinstance(point, (list, tuple)) or len(point) < 2:
-                        continue
-                    x = float(point[0])
-                    y = float(point[1])
-                    class_score = _shape_score(shape)
-                    tracking_id = _normalize_tracking_id(shape.get("group_id"))
-                    if csv_writer is not None:
-                        csv_writer.writerow(
-                            [
-                                frame_number,
-                                x,
-                                y,
-                                x,
-                                y,
-                                x,
-                                y,
-                                instance_name,
-                                class_score,
-                                "",
-                                tracking_id,
-                            ]
-                        )
-                    if should_track_frame and instance_name and not is_zone_shape:
-                        motion_index = shape.get("motion_index")
-                        if motion_index is None:
-                            description = shape.get("description") or ""
-                            match = re.search(
-                                r"motion_index\s*[:=]\s*([-0-9.eE]+)", description
-                            )
-                            if match:
-                                try:
-                                    motion_index = float(match.group(1))
-                                except ValueError:
-                                    motion_index = None
-                        try:
-                            motion_index = (
-                                float(motion_index) if motion_index is not None else -1
-                            )
-                        except (TypeError, ValueError):
-                            motion_index = -1
-                        key = (frame_number, instance_name)
-                        if key not in tracked_seen:
-                            tracked_seen.add(key)
-                            tracked_rows_to_append.append(
-                                [
-                                    frame_number,
-                                    instance_name,
-                                    x,
-                                    y,
-                                    motion_index,
-                                    timestamp_value,
-                                    *_zone_occupancy_flags(zone_specs, x, y),
-                                ]
-                            )
-
-                elif shape_type == "mask" and shape.get("mask") is not None:
-                    mask = shape_to_mask(
-                        img_shape,
-                        points,
-                        shape_type="mask",
-                        mask=shape.get("mask"),
-                    )
-                    bboxs = masks_to_bboxes(mask[None, :, :])
-                    segmentation = binary_mask_to_coco_rle(mask)
-                    class_score = _shape_score(shape)
-                    tracking_id = _normalize_tracking_id(shape.get("group_id"))
-                    if len(bboxs) > 0:
-                        x1, y1, x2, y2 = bboxs[0]
-                        ys, xs = np.nonzero(mask)
-                        cx = float(np.mean(xs)) if len(xs) else float((x1 + x2) / 2.0)
-                        cy = float(np.mean(ys)) if len(ys) else float((y1 + y2) / 2.0)
-                        if csv_writer is not None:
-                            csv_writer.writerow(
-                                [
-                                    frame_number,
-                                    x1,
-                                    y1,
-                                    x2,
-                                    y2,
-                                    cx,
-                                    cy,
-                                    instance_name,
-                                    class_score,
-                                    segmentation,
-                                    tracking_id,
-                                ]
-                            )
-                        if should_track_frame and instance_name and not is_zone_shape:
-                            motion_index = shape.get("motion_index")
-                            if motion_index is None:
-                                description = shape.get("description") or ""
-                                match = re.search(
-                                    r"motion_index\s*[:=]\s*([-0-9.eE]+)", description
-                                )
-                                if match:
-                                    try:
-                                        motion_index = float(match.group(1))
-                                    except ValueError:
-                                        motion_index = None
-                            try:
-                                motion_index = (
-                                    float(motion_index)
-                                    if motion_index is not None
-                                    else -1
-                                )
-                            except (TypeError, ValueError):
-                                motion_index = -1
-                            key = (frame_number, instance_name)
-                            if key not in tracked_seen:
-                                tracked_seen.add(key)
-                                tracked_rows_to_append.append(
-                                    [
-                                        frame_number,
-                                        instance_name,
-                                        cx,
-                                        cy,
-                                        motion_index,
-                                        timestamp_value,
-                                        *_zone_occupancy_flags(zone_specs, cx, cy),
-                                    ]
-                                )
-
-                elif (shape_type == "circle" and len(points) >= 2) or len(points) > 2:
-                    if shape_type == "circle" and (
-                        not isinstance(points[0], (list, tuple))
-                        or not isinstance(points[1], (list, tuple))
-                        or len(points[0]) < 2
-                        or len(points[1]) < 2
-                    ):
-                        continue
-                    mask = convert_shape_to_mask(
-                        img_shape,
-                        points,
-                        shape_type=shape_type or None,
-                    )
-                    bboxs = masks_to_bboxes(mask[None, :, :])
-                    segmentation = binary_mask_to_coco_rle(mask)
-                    class_score = _shape_score(shape)
-                    tracking_id = _normalize_tracking_id(shape.get("group_id"))
-
-                    if len(bboxs) > 0:
-                        if shape_type == "circle":
-                            cx, cy = float(points[0][0]), float(points[0][1])
-                        else:
-                            cx, cy = polygon_center(points)
-                        x1, y1, x2, y2 = bboxs[0]
-                        if csv_writer is not None:
-                            csv_writer.writerow(
-                                [
-                                    frame_number,
-                                    x1,
-                                    y1,
-                                    x2,
-                                    y2,
-                                    cx,
-                                    cy,
-                                    instance_name,
-                                    class_score,
-                                    segmentation,
-                                    tracking_id,
-                                ]
-                            )
-                        if should_track_frame and instance_name and not is_zone_shape:
-                            motion_index = shape.get("motion_index")
-                            if motion_index is None:
-                                description = shape.get("description") or ""
-                                match = re.search(
-                                    r"motion_index\s*[:=]\s*([-0-9.eE]+)",
-                                    description,
-                                )
-                                if match:
-                                    try:
-                                        motion_index = float(match.group(1))
-                                    except ValueError:
-                                        motion_index = None
-                            try:
-                                stored_cx = float(shape.get("cx"))
-                                stored_cy = float(shape.get("cy"))
-                            except (TypeError, ValueError):
-                                stored_cx = cx
-                                stored_cy = cy
-                            try:
-                                motion_index = (
-                                    float(motion_index)
-                                    if motion_index is not None
-                                    else -1
-                                )
-                            except (TypeError, ValueError):
-                                motion_index = -1
-                            key = (frame_number, instance_name)
-                            if key in tracked_seen:
-                                continue
-                            tracked_seen.add(key)
-                            tracked_rows_to_append.append(
-                                [
-                                    frame_number,
-                                    instance_name,
-                                    stored_cx,
-                                    stored_cy,
-                                    motion_index,
-                                    timestamp_value,
-                                    *_zone_occupancy_flags(
-                                        zone_specs, stored_cx, stored_cy
-                                    ),
-                                ]
-                            )
             num_processed_files += 1
-            progress = int((num_processed_files / total_files) * 100)
-            _report_progress(progress)
+            _report_progress(int((num_processed_files / total_files) * 100))
         conversion_completed = True
     finally:
         if csv_output is not None:
@@ -938,33 +845,12 @@ def convert_json_to_csv(
 
     if tracked_csv_file and tracked_rows_to_append:
         assert tracked_path is not None
-        file_exists = (
-            tracked_path.exists()
-            and tracked_path.stat().st_size > 0
-            and not force_tracked_rewrite
+        wrote_new_tracked_rows = _write_tracked_csv_rows(
+            tracked_path,
+            tracked_header,
+            tracked_rows_to_append,
+            force_tracked_rewrite=force_tracked_rewrite,
         )
-        tracked_tmp_path = _temporary_sibling(tracked_path)
-        try:
-            if file_exists:
-                shutil.copyfile(tracked_path, tracked_tmp_path)
-            with tracked_tmp_path.open(
-                "a" if file_exists else "w", newline="", encoding="utf-8"
-            ) as tracked_output:
-                tracked_writer = csv.writer(tracked_output)
-                if not file_exists:
-                    tracked_writer.writerow(tracked_header)
-                for row in tracked_rows_to_append:
-                    tracked_writer.writerow(row)
-            os.replace(tracked_tmp_path, tracked_path)
-            wrote_new_tracked_rows = True
-        except OSError as exc:
-            logger.error("Failed to save tracked CSV '%s': %s", tracked_path, exc)
-            raise
-        finally:
-            try:
-                tracked_tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
     if tracked_csv_file and wrote_new_tracked_rows:
         try:

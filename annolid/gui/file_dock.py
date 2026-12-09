@@ -14,22 +14,27 @@ from annolid.services.project_workspace import rename_annotation_file_pair
 logger = logging.getLogger(__name__)
 
 
+def resolve_pdf_manager(owner):
+    """Resolve the active PDF manager from ``owner``, lazily initializing it when available."""
+    manager = getattr(owner, "pdf_manager", None)
+    if manager is not None:
+        return manager
+    ensure = getattr(owner, "ensure_pdf_manager", None)
+    if callable(ensure):
+        try:
+            manager = ensure()
+        except Exception:
+            manager = None
+        if manager is not None:
+            return manager
+    return getattr(owner, "_pdf_manager", None)
+
+
 class FileDockMixin:
     """Files dock UI and file-management interactions."""
 
     def _resolve_pdf_manager(self):
-        manager = getattr(self, "pdf_manager", None)
-        if manager is not None:
-            return manager
-        ensure = getattr(self, "ensure_pdf_manager", None)
-        if callable(ensure):
-            try:
-                manager = ensure()
-            except Exception:
-                manager = None
-            if manager is not None:
-                return manager
-        return getattr(self, "_pdf_manager", None)
+        return resolve_pdf_manager(self)
 
     def _init_file_dock_ui(self) -> None:
         self._file_dock_pending_entries = deque()

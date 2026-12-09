@@ -181,26 +181,7 @@ class VideoRescaleWidget(QDialog):
         self.workflow.update_summary_tab()
 
     def _bind_settings_aliases(self) -> None:
-        settings = self.settings_widget
-        self.scale_factor_label = settings.scale_factor_label
-        self.scale_factor_slider = settings.scale_factor_slider
-        self.scale_factor_text = settings.scale_factor_text
-        self.fps_label = settings.fps_label
-        self.fps_text = settings.fps_text
-        self.override_fps_checkbox = settings.override_fps_checkbox
-        self.denoise_checkbox = settings.denoise_checkbox
-        self.auto_contrast_checkbox = settings.auto_contrast_checkbox
-        self.auto_contrast_strength_label = settings.auto_contrast_strength_label
-        self.auto_contrast_strength_slider = settings.auto_contrast_strength_slider
-        self.auto_contrast_strength_text = settings.auto_contrast_strength_text
-        self.crop_section_label = settings.crop_section_label
-        self.crop_checkbox = settings.crop_checkbox
-        self.crop_label = settings.crop_label
-        self.crop_x_text = settings.crop_x_text
-        self.crop_y_text = settings.crop_y_text
-        self.crop_width_text = settings.crop_width_text
-        self.crop_height_text = settings.crop_height_text
-        self.crop_preview_button = settings.crop_preview_button
+        self.settings_widget.bind_aliases_to(self)
 
     def update_summary_labels(self, lines: dict[str, str]) -> None:
         self.summary_input_label.setText(lines.get("input", ""))
