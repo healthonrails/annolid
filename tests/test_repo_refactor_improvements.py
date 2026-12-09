@@ -1005,8 +1005,14 @@ def test_gui_widget_mixins_avoid_sys_modules_backpatching(tmp_path: Path) -> Non
         "annolid/gui/widgets/ai_chat_composer_mixin.py",
         "annolid/gui/widgets/ai_chat_backend_pdf_mixin.py",
         "annolid/gui/widgets/ai_chat_backend_video_mixin.py",
+        "annolid/gui/widgets/ai_chat_providers.py",
+        "annolid/gui/widgets/ai_chat_tool_runner.py",
+        "annolid/gui/widgets/analysis_studio_runners.py",
         "annolid/gui/widgets/canvas_ai_prompts.py",
         "annolid/gui/widgets/canvas_interaction.py",
+        "annolid/gui/widgets/training_dashboard_charts.py",
+        "annolid/gui/window_state_mixin.py",
+        "annolid/gui/mixins/annotation_brain3d_mixin.py",
     ]
     repo_root = Path(__file__).resolve().parents[1]
     for rel_path in cleaned_modules:
@@ -1259,3 +1265,261 @@ def test_controllers_handle_corrupt_sidecars_and_partial_hosts(
     finally:
         annolid_logger.propagate = prev_propagate
     assert any("ai/dino_kpseg_last_best" in rec.message for rec in caplog.records)
+
+
+def test_second_pass_controllers_depth_csv_and_time_budget() -> None:
+    from types import SimpleNamespace
+
+    from annolid.gui.controllers import (
+        BehaviorTimeBudgetController,
+        CsvConversionController,
+        DepthSamProxyController,
+    )
+    from annolid.gui.controllers.behavior_time_budget_controller import (
+        build_time_budget_json_payload,
+    )
+    from annolid.gui.mixins.behavior_time_budget_mixin import BehaviorTimeBudgetMixin
+    from annolid.gui.mixins.csv_conversion_mixin import CsvConversionMixin
+    from annolid.gui.mixins.depth_sam_proxy_mixin import DepthSamProxyMixin
+
+    # DepthSamProxyController + lazy manager init + overlay toggle
+    overlay_state = {"visible": False}
+
+    class _FakeDepthManager:
+        def is_overlay_visible(self) -> bool:
+            return overlay_state["visible"]
+
+        def set_overlay_visible(self, flag: bool) -> None:
+            overlay_state["visible"] = bool(flag)
+
+    class _DepthHost(DepthSamProxyMixin):
+        def __init__(self) -> None:
+            self.canvas = SimpleNamespace(
+                selectedShapes=[SimpleNamespace(group_id=4, label="mouse_1")]
+            )
+            self.depth_manager = None
+
+        def ensure_depth_manager(self) -> _FakeDepthManager:
+            self.depth_manager = _FakeDepthManager()
+            return self.depth_manager
+
+    depth_host = _DepthHost()
+    assert isinstance(depth_host.depth_sam_proxy_controller, DepthSamProxyController)
+    assert depth_host._default_sam3_obj_id_from_selection() == 4
+    depth_host.toggleDepthOverlayVisible()
+    assert overlay_state["visible"] is True
+    depth_host.toggleDepthOverlayVisible(False)
+    assert overlay_state["visible"] is False
+
+    # CsvConversionController stop clears queue & worker handles cleanly
+    stopped = [False]
+
+    class _CsvHost(CsvConversionMixin):
+        def __init__(self) -> None:
+            self._csv_conversion_queue = [("a", "b", True, False)]
+            self.csv_worker = SimpleNamespace(
+                request_stop=lambda: stopped.__setitem__(0, True)
+            )
+            self.csv_thread = None
+
+    csv_host = _CsvHost()
+    assert isinstance(csv_host.csv_conversion_controller, CsvConversionController)
+    csv_host._stop_csv_worker()
+    assert stopped[0] is True
+    assert csv_host._csv_conversion_queue == []
+    assert csv_host.csv_worker is None
+
+    # BehaviorTimeBudgetController + pure JSON export payload builder
+    class _BudgetHost(BehaviorTimeBudgetMixin):
+        pass
+
+    budget_host = _BudgetHost()
+    assert isinstance(
+        budget_host.behavior_time_budget_controller, BehaviorTimeBudgetController
+    )
+    fake_report = SimpleNamespace(
+        summary=[
+            SimpleNamespace(
+                subject="mouse_1",
+                behavior="grooming",
+                occurrences=2,
+                total_duration=4.5,
+                mean_duration=2.25,
+                std_duration=0.25,
+                median_duration=2.25,
+                min_duration=2.0,
+                max_duration=2.5,
+                rate_per_min=6.0,
+                latency_to_first=1.0,
+                inter_event_interval_mean=3.0,
+                inter_event_interval_std=0.0,
+                percent_of_session=22.5,
+            )
+        ],
+        warnings=["demo warning"],
+        cooccurrence_summary=[
+            SimpleNamespace(
+                behavior_a="grooming",
+                behavior_b="rearing",
+                overlap_bouts=1,
+                overlap_duration=0.5,
+                jaccard_index=0.1,
+            )
+        ],
+    )
+    payload = build_time_budget_json_payload(fake_report, video_file="/tmp/clip.mp4")
+    assert payload["schema"] == "behavior_time_budget/v1"
+    assert payload["video_file"] == "/tmp/clip.mp4"
+    assert payload["rows"][0]["behavior"] == "grooming"
+    assert payload["cooccurrences"][0]["jaccard_index"] == 0.1
+
+
+def test_second_pass_module_splits_sorted_all_and_parity() -> None:
+    import argparse
+    import ast
+    import importlib
+
+    from annolid.core.agent.gui_backend import commands
+    from annolid.engine.cli_commands import arg_helpers
+    from annolid.utils import file_downloads, files, frame_files
+
+    module_names = [
+        "annolid.engine.cli_commands.arg_helpers",
+        "annolid.utils.files",
+        "annolid.utils.frame_files",
+        "annolid.utils.file_downloads",
+        "annolid.core.agent.gui_backend.commands_extractors",
+        "annolid.core.agent.gui_backend.commands_system_parsers",
+        "annolid.gui.widgets.ai_chat_behavior_helpers",
+        "annolid.gui.controllers.depth_sam_proxy_controller",
+        "annolid.gui.controllers.csv_conversion_controller",
+        "annolid.gui.controllers.behavior_time_budget_controller",
+    ]
+    for mod_name in module_names:
+        mod = importlib.import_module(mod_name)
+        mod_path = Path(mod.__file__)
+        tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=str(mod_path))
+        all_names = None
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "__all__":
+                        all_names = [elt.value for elt in node.value.elts]
+        assert all_names is not None and all_names == sorted(all_names), mod_name
+        assert list(mod.__all__) == all_names
+        for sym in all_names:
+            assert hasattr(mod, sym), f"{mod_name} missing {sym}"
+
+    # Facade identity parity for annolid.utils.files re-exports
+    assert files.find_most_recent_file is frame_files.find_most_recent_file
+    assert (
+        files.find_manual_labeled_json_files
+        is frame_files.find_manual_labeled_json_files
+    )
+    assert files.clone_git_repository is file_downloads.clone_git_repository
+    assert files.download_file is file_downloads.download_file
+
+    # arg_helpers smoke test
+    parser = argparse.ArgumentParser()
+    arg_helpers.add_json_argument(parser)
+    arg_helpers.add_fps_argument(parser, default=25.0)
+    arg_helpers.add_frame_range_arguments(parser)
+    arg_helpers.add_spatial_calibration_arguments(parser, include_timestamps=True)
+    ns = parser.parse_args(
+        ["--json", "--fps", "30", "--start-frame", "1", "--end-frame", "50"]
+    )
+    assert ns.json is True
+    assert ns.fps == 30.0
+    assert ns.start_frame == 1
+    assert ns.end_frame == 50
+
+    # commands.py routes both local media/citation and system parsers seamlessly
+    assert commands.parse_direct_gui_command("go to frame 42") == {
+        "name": "set_frame",
+        "args": {"frame_index": 42},
+    }
+    assert commands.parse_direct_gui_command("git status") == {
+        "name": "git_status",
+        "args": {"short": True},
+    }
+
+    # Verify dino_kpseg/train_phases.py has a sorted literal __all__ via AST
+    # (without eagerly importing torch).
+    phases_path = (
+        Path(__file__).resolve().parents[1]
+        / "annolid"
+        / "segmentation"
+        / "dino_kpseg"
+        / "train_phases.py"
+    )
+    phases_tree = ast.parse(
+        phases_path.read_text(encoding="utf-8"), filename=str(phases_path)
+    )
+    phases_all = None
+    for node in phases_tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "__all__":
+                    phases_all = [elt.value for elt in node.value.elts]
+    assert phases_all is not None and phases_all == sorted(phases_all)
+
+
+def test_second_pass_controller_partial_host_guards_and_mro_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from qtpy import QtWidgets
+
+    from annolid.gui.controllers import (
+        BehaviorTimeBudgetController,
+        CsvConversionController,
+    )
+    from annolid.gui.mixins.annotation_loading_mixin import AnnotationLoadingMixin
+    from annolid.gui.widgets.ai_chat_backend import StreamingChatTask
+    from annolid.gui.widgets.analysis_studio_dialog import AnalysisStudioWidget
+    from annolid.gui.widgets.training_dashboard import TrainingDashboardWidget
+    from annolid.gui.window_base import AnnolidWindowBase
+
+    # CsvConversionController partial-host safety (missing statusBar / seekbar)
+    csv_window = SimpleNamespace(
+        csv_worker=None,
+        csv_thread=None,
+        _csv_conversion_queue=[],
+    )
+    csv_ctrl = CsvConversionController(csv_window)
+    csv_ctrl._show_status_message("queued")
+    csv_ctrl.cleanup_csv_worker()
+
+    # BehaviorTimeBudgetController handles missing behavior_controller cleanly
+    info_calls: list[str] = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "information",
+        lambda _parent, _title, text: info_calls.append(str(text)),
+    )
+    budget_ctrl = BehaviorTimeBudgetController(SimpleNamespace())
+    budget_ctrl.show_dialog()
+    assert len(info_calls) == 1 and "No behavior events" in info_calls[0]
+
+    # Host classes win MRO for collaborator hooks over mixin defaults
+    assert (
+        StreamingChatTask._resolve_backend_attr.__module__
+        == "annolid.gui.widgets.ai_chat_backend"
+    )
+    assert (
+        AnalysisStudioWidget._resolve_studio_symbol.__module__
+        == "annolid.gui.widgets.analysis_studio_dialog"
+    )
+    assert (
+        TrainingDashboardWidget._resolve_dashboard_symbol.__module__
+        == "annolid.gui.widgets.training_dashboard"
+    )
+    assert (
+        AnnolidWindowBase._resolve_is_large_tiff_path.__module__
+        == "annolid.gui.window_base"
+    )
+    assert (
+        AnnotationLoadingMixin._resolve_label_file_cls.__module__
+        == "annolid.gui.mixins.annotation_loading_mixin"
+    )
