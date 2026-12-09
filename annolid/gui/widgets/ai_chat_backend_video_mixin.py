@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import json
 from pathlib import Path
-import sys
 from typing import Any, Dict, Optional
 
 from qtpy import QtCore
@@ -26,15 +25,14 @@ from annolid.services.chat_video import (
 )
 
 
-def _backend_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("annolid.gui.widgets.ai_chat_backend")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
-
-
 class StreamingChatVideoMixin:
     """Mixin encapsulating video tracking, behavior, and tracking-stats tools."""
+
+    def _process_chat_video_behaviors_tool(self) -> Any:
+        return process_chat_video_behaviors_tool
+
+    def _score_chat_aggression_bouts_tool(self) -> Any:
+        return score_chat_aggression_bouts_tool
 
     def _resolve_gui_track_fallback_model_name(self) -> str:
         # Prefer pre-snapshotted host model choice from inbound metadata to avoid
@@ -102,9 +100,7 @@ class StreamingChatVideoMixin:
         debug: bool = False,
         dry_run: bool = False,
     ) -> Dict[str, Any]:
-        raw_result = _backend_attr(
-            "sam3_agent_video_track_tool", sam3_agent_video_track_tool
-        )(
+        raw_result = sam3_agent_video_track_tool(
             allowed_dir=Path(self.workspace),
             allowed_read_roots=self._vcs_read_roots(),
             video_path=video_path,
@@ -374,9 +370,7 @@ class StreamingChatVideoMixin:
                 return bool(res.get("ok", False))
             return bool(res)
 
-        return _backend_attr(
-            "describe_chat_video_behavior_tool", describe_chat_video_behavior_tool
-        )(
+        return describe_chat_video_behavior_tool(
             path=path,
             mode=mode,
             start_sec=start_sec,
@@ -444,9 +438,7 @@ class StreamingChatVideoMixin:
         if frames_per_grid is not None:
             sample_frames_per_segment = int(frames_per_grid)
 
-        return _backend_attr(
-            "process_chat_video_behaviors_tool", process_chat_video_behaviors_tool
-        )(
+        return self._process_chat_video_behaviors_tool()(
             path=path,
             text_prompt=text_prompt,
             mode=mode,
@@ -547,9 +539,7 @@ class StreamingChatVideoMixin:
         no_analysis: bool = False,
         fail_on_validation_error: bool = False,
     ) -> Dict[str, Any]:
-        return _backend_attr(
-            "score_chat_aggression_bouts_tool", score_chat_aggression_bouts_tool
-        )(
+        return self._score_chat_aggression_bouts_tool()(
             path=path,
             artifacts_ndjson=artifacts_ndjson,
             run_id=run_id,
@@ -591,7 +581,7 @@ class StreamingChatVideoMixin:
                 return True
             return bool(json_result)
 
-        return _backend_attr("gui_behavior_catalog_tool", gui_behavior_catalog_tool)(
+        return gui_behavior_catalog_tool(
             action=action,
             code=code,
             name=name,
@@ -626,9 +616,7 @@ class StreamingChatVideoMixin:
                     break
         if initial_root is None:
             initial_root = Path(self.workspace).expanduser()
-        return _backend_attr(
-            "gui_analyze_chat_tracking_stats_tool", gui_analyze_chat_tracking_stats_tool
-        )(
+        return gui_analyze_chat_tracking_stats_tool(
             root_dir=root_dir,
             output_dir=output_dir,
             video_id=video_id,
@@ -657,9 +645,7 @@ class StreamingChatVideoMixin:
         max_gap_frames: int = 5,
         max_match_distance: float = 80.0,
     ) -> Dict[str, Any]:
-        return _backend_attr(
-            "gui_correct_tracking_ndjson_tool", gui_correct_tracking_ndjson_tool
-        )(
+        return gui_correct_tracking_ndjson_tool(
             ndjson_path=ndjson_path,
             source_ndjson_path=source_ndjson_path,
             output_ndjson_path=output_ndjson_path,

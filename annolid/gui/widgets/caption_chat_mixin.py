@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
 import tempfile
 import uuid
 from typing import Any, List, Optional
@@ -17,13 +16,6 @@ from annolid.gui.widgets.caption_tasks import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _resolve_caption_attr(name: str, default: Any) -> Any:
-    caption_mod = sys.modules.get("annolid.gui.widgets.caption")
-    if caption_mod is not None and hasattr(caption_mod, name):
-        return getattr(caption_mod, name)
-    return default
 
 
 class CaptionChatMixin:
@@ -160,10 +152,7 @@ class CaptionChatMixin:
                     self.chat_button.setEnabled(True)
                     return
                 model = self._determine_image_model()
-                gemini_task_cls = _resolve_caption_attr(
-                    "GeminiImageGenerationTask", GeminiImageGenerationTask
-                )
-                task: Any = gemini_task_cls(
+                task: Any = GeminiImageGenerationTask(
                     cleaned_prompt,
                     self,
                     model,
@@ -179,10 +168,7 @@ class CaptionChatMixin:
                     self.chat_button.setEnabled(True)
                     return
                 model = self._determine_openai_image_model()
-                openai_task_cls = _resolve_caption_attr(
-                    "OpenAIImageGenerationTask", OpenAIImageGenerationTask
-                )
-                task = openai_task_cls(
+                task = OpenAIImageGenerationTask(
                     prompt=cleaned_prompt,
                     widget=self,
                     model=model,

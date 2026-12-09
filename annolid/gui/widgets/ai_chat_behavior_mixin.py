@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-import sys
 import time
 from typing import Any, Dict, List, Optional
 
@@ -47,13 +46,6 @@ from annolid.services.behavior_labeling import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _widget_module_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("annolid.gui.widgets.ai_chat_widget")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
 
 
 def _resolve_video_metadata_for_behavior(
@@ -1354,9 +1346,12 @@ class AIChatBehaviorMixin:
         }
 
     @QtCore.Slot()
+    def _behavior_slash_dialog_cls(self) -> Any:
+        return BehaviorSlashDialog
+
     def bot_open_behavior_slash_dialog(self) -> None:
         defaults = self._behavior_slash_defaults()
-        dialog_cls = _widget_module_attr("BehaviorSlashDialog", BehaviorSlashDialog)
+        dialog_cls = self._behavior_slash_dialog_cls()
         dialog = dialog_cls(
             self,
             video_path=str(defaults.get("video_path") or ""),

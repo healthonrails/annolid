@@ -6,7 +6,6 @@ import json
 import logging
 from pathlib import Path
 import re
-import sys
 import time
 from typing import Any, Dict, List, Optional
 
@@ -19,15 +18,14 @@ from annolid.services.chat_backend_support import gui_summarize_active_pdf_with_
 logger = logging.getLogger(__name__)
 
 
-def _backend_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("annolid.gui.widgets.ai_chat_backend")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
-
-
 class StreamingChatPdfMixin:
     """Mixin encapsulating PDF summarization, caching, and web-PDF helpers."""
+
+    def _summarize_active_pdf_with_cache_fn(self) -> Any:
+        return gui_summarize_active_pdf_with_cache
+
+    def _resolve_agent_workspace_path(self) -> Path:
+        return get_agent_workspace_path()
 
     def _tool_gui_pdf_summarize(
         self,
@@ -166,9 +164,7 @@ class StreamingChatPdfMixin:
         candidate = Path(pdf_path).expanduser()
         if not candidate.exists() or not candidate.is_file():
             return ""
-        return _backend_attr(
-            "gui_summarize_active_pdf_with_cache", gui_summarize_active_pdf_with_cache
-        )(
+        return self._summarize_active_pdf_with_cache_fn()(
             workspace=self.workspace,
             get_pdf_state=lambda: {
                 "ok": True,
@@ -421,9 +417,7 @@ class StreamingChatPdfMixin:
         text = str(url or "").strip()
         if not text.lower().startswith(("http://", "https://")):
             return None
-        workspace = _backend_attr(
-            "get_agent_workspace_path", get_agent_workspace_path
-        )()
+        workspace = self._resolve_agent_workspace_path()
         downloader = DownloadPdfTool(allowed_dir=workspace)
         try:
             payload_raw = await downloader.execute(url=text)

@@ -5,6 +5,7 @@ import logging
 import sys as sys
 from collections import OrderedDict
 import os
+from pathlib import Path
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from qtpy import QtCore, QtGui, QtWidgets
@@ -1849,3 +1850,20 @@ class AIChatWidget(
             self.status_label.setText(f"Started tracking to frame {int(to_frame)}")
         except Exception as exc:
             self.status_label.setText(f"Bot action failed: {exc}")
+
+    # Collaborator hooks allowing mixin methods to resolve module-level
+    # dependencies cleanly without sys.modules back-patching.
+    def _resolve_agent_workspace_path(self) -> Path:
+        return get_agent_workspace_path()
+
+    def _behavior_slash_dialog_cls(self) -> Any:
+        return BehaviorSlashDialog
+
+    def _save_llm_settings(self, payload: Any) -> Any:
+        return save_llm_settings(payload)
+
+    def _load_agent_config(self) -> Any:
+        return load_config()
+
+    def _get_agent_config_path(self) -> Path:
+        return get_config_path()

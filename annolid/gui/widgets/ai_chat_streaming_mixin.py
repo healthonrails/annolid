@@ -5,10 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-import sys
 import tempfile
 import time
-from typing import Any, List, Optional
+from typing import List, Optional
 
 from qtpy import QtCore, QtWidgets
 
@@ -23,13 +22,6 @@ from annolid.services.chat_bus import (
     OutboundMessage,
     decode_outbound_chat_event,
 )
-
-
-def _widget_module_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("annolid.gui.widgets.ai_chat_widget")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
 
 
 class AIChatStreamingMixin:
@@ -264,10 +256,7 @@ class AIChatStreamingMixin:
         raw_prompt = self.prompt_text_edit.toPlainText().strip()
         if not raw_prompt:
             return
-        extract_slash = _widget_module_attr(
-            "_extract_slash_selection_state", _extract_slash_selection_state
-        )
-        slash_state = extract_slash(raw_prompt)
+        slash_state = _extract_slash_selection_state(raw_prompt)
         clean_prompt = str(slash_state.get("clean_prompt") or "").strip()
         selected_skill_names = list(slash_state.get("selected_skill_names") or [])
         selected_tool_names = list(slash_state.get("selected_tool_names") or [])
@@ -311,7 +300,6 @@ class AIChatStreamingMixin:
             pending = int(self._chat_message_bus.inbound.qsize()) + 1
             self.status_label.setText(f"Queued message ({pending} pending)")
 
-        inbound_cls = _widget_module_attr("InboundMessage", InboundMessage)
         inbound_metadata = {
             "provider": self.selected_provider,
             "model": self.selected_model,
@@ -328,7 +316,7 @@ class AIChatStreamingMixin:
             "selected_tool_names": selected_tool_names,
             "slash_commands": slash_commands,
         }
-        inbound = inbound_cls(
+        inbound = InboundMessage(
             channel="gui",
             sender_id="gui_user",
             chat_id=self.session_id,
@@ -374,13 +362,11 @@ class AIChatStreamingMixin:
         except asyncio.QueueEmpty:
             self._chat_inbound_bus_timer.stop()
             return
-        inbound_cls = _widget_module_attr("InboundMessage", InboundMessage)
-        task_cls = _widget_module_attr("StreamingChatTask", StreamingChatTask)
         inbound_meta = dict(getattr(inbound, "metadata", {}) or {})
         if not bool(inbound_meta.get("ui_prepared", False)):
             self._prepare_streaming_turn_ui(str(getattr(inbound, "content", "") or ""))
             inbound_meta["ui_prepared"] = True
-            inbound = inbound_cls(
+            inbound = InboundMessage(
                 channel=str(getattr(inbound, "channel", "gui") or "gui"),
                 sender_id=str(getattr(inbound, "sender_id", "gui_user") or "gui_user"),
                 chat_id=str(
@@ -391,7 +377,7 @@ class AIChatStreamingMixin:
                 metadata=inbound_meta,
             )
         self._chat_task_active = True
-        task = task_cls(
+        task = StreamingChatTask(
             widget=self,
             prompt=str(getattr(inbound, "content", "") or ""),
             session_store=self._session_store,
@@ -405,9 +391,8 @@ class AIChatStreamingMixin:
 
     @QtCore.Slot(str)
     def enqueue_outbound_bus_message(self, payload_text: str) -> None:
-        outbound_cls = _widget_module_attr("OutboundMessage", OutboundMessage)
         self._chat_message_bus.outbound.put_nowait(
-            outbound_cls(
+            OutboundMessage(
                 channel="gui-ui",
                 chat_id=self.session_id,
                 content=str(payload_text or ""),
@@ -433,10 +418,7 @@ class AIChatStreamingMixin:
 
     @QtCore.Slot(str)
     def consume_outbound_chat_event(self, payload_text: str) -> None:
-        decoder = _widget_module_attr(
-            "decode_outbound_chat_event", decode_outbound_chat_event
-        )
-        event = decoder(payload_text)
+        event = decode_outbound_chat_event(payload_text)
         if event is None:
             return
         event_turn_id = str(getattr(event, "turn_id", "") or "").strip()

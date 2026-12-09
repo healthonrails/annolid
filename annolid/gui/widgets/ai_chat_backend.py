@@ -1374,3 +1374,17 @@ class StreamingChatTask(
         )
         self._persist_turn(user_prompt, text)
         self._emit_final(text, is_error=False)
+
+    # Collaborator hooks allowing PDF/video mixins to resolve backend module
+    # globals cleanly without sys.modules back-patching.
+    def _summarize_active_pdf_with_cache_fn(self) -> Any:
+        return gui_summarize_active_pdf_with_cache
+
+    def _resolve_agent_workspace_path(self) -> Path:
+        return get_agent_workspace_path()
+
+    def _process_chat_video_behaviors_tool(self) -> Any:
+        return process_chat_video_behaviors_tool
+
+    def _score_chat_aggression_bouts_tool(self) -> Any:
+        return score_chat_aggression_bouts_tool

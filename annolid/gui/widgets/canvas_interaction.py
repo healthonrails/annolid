@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import sys
-
 import numpy as np
 from qtpy import QtCore, QtWidgets
 
@@ -46,16 +44,11 @@ CURSOR_GRAB = QtCore.Qt.OpenHandCursor
 MOVE_SPEED = 5.0
 
 
-def _canvas_utils():
-    """Resolve monkeypatchable ``utils`` from ``annolid.gui.widgets.canvas``."""
-    mod = sys.modules.get("annolid.gui.widgets.canvas")
-    if mod is not None and hasattr(mod, "utils"):
-        return mod.utils
-    return _default_utils
-
-
 class CanvasInteractionMixin:
     """Mouse/wheel/keyboard events, vertex edits, bounds clamping, and shared-boundary tools."""
+
+    def _canvas_utils_module(self):
+        return _default_utils
 
     # ------------------------------------------------------------------
     # Shared polygon topology & vertex separation helpers
@@ -1156,7 +1149,7 @@ class CanvasInteractionMixin:
             self.boundedMoveShapes(valid, point + offset, ignore_locked=True)
 
     def closeEnough(self, p1, p2):
-        return _canvas_utils().distance(p1 - p2) < (
+        return self._canvas_utils_module().distance(p1 - p2) < (
             self.epsilon / max(self.scale, 1e-6)
         )
 
@@ -1182,7 +1175,7 @@ class CanvasInteractionMixin:
     def intersectingEdges(self, point1, point2, points):
         (x1, y1) = point1
         (x2, y2) = point2
-        canvas_utils = _canvas_utils()
+        canvas_utils = self._canvas_utils_module()
         for i in range(4):
             x3, y3 = points[i]
             x4, y4 = points[(i + 1) % 4]

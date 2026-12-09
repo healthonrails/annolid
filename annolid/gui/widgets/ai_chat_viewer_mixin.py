@@ -7,7 +7,6 @@ import logging
 import os
 from pathlib import Path
 import re
-import sys
 from typing import Any, Dict, Optional
 import webbrowser
 
@@ -33,21 +32,14 @@ from annolid.utils.citations import (
 logger = logging.getLogger(__name__)
 
 
-def _widget_module_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("annolid.gui.widgets.ai_chat_widget")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
-
-
 class AIChatViewerCitationsMixin:
     """Mixin encapsulating citation workflows and viewer/web/PDF/3D bot slots."""
 
+    def _resolve_agent_workspace_path(self) -> Path:
+        return get_agent_workspace_path()
+
     def _default_citation_bib_path(self) -> Path:
-        getter = _widget_module_attr(
-            "get_agent_workspace_path", get_agent_workspace_path
-        )
-        return getter() / "citations.bib"
+        return self._resolve_agent_workspace_path() / "citations.bib"
 
     @staticmethod
     def _extract_doi_for_citation(text: str) -> str:
@@ -208,10 +200,7 @@ class AIChatViewerCitationsMixin:
             "candidate": {},
         }
         if bool(validate_before_save):
-            validator = _widget_module_attr(
-                "validate_citation_metadata", validate_citation_metadata
-            )
-            validation = validator(entry.fields, timeout_s=1.8)
+            validation = validate_citation_metadata(entry.fields, timeout_s=1.8)
             entry.fields = merge_validated_fields(
                 entry.fields, validation, replace_when_confident=True
             )
@@ -271,8 +260,7 @@ class AIChatViewerCitationsMixin:
         return payload
 
     def _open_citation_manager(self) -> None:
-        dialog_cls = _widget_module_attr("CitationManagerDialog", CitationManagerDialog)
-        dialog = dialog_cls(
+        dialog = CitationManagerDialog(
             default_bib_path_getter=self._default_citation_bib_path,
             save_from_context=self._save_citation_from_active_context,
             parent=self,
@@ -436,11 +424,10 @@ class AIChatViewerCitationsMixin:
             return
         request = str(mode or "default").strip().lower()
         opened = False
-        wb = _widget_module_attr("webbrowser", webbrowser)
         if request == "new_tab":
-            opened = bool(wb.open(normalized, new=2, autoraise=True))
+            opened = bool(webbrowser.open(normalized, new=2, autoraise=True))
         elif request == "new_window":
-            opened = bool(wb.open(normalized, new=1, autoraise=True))
+            opened = bool(webbrowser.open(normalized, new=1, autoraise=True))
         else:
             opened = QtGui.QDesktopServices.openUrl(parsed)
         if not opened:

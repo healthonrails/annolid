@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-import sys
 from typing import Any, List
 
 from qtpy import QtCore, QtGui, QtWidgets
@@ -28,15 +27,17 @@ _CHAT_IMAGE_SUFFIXES = frozenset(
 )
 
 
-def _widget_module_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("annolid.gui.widgets.ai_chat_widget")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
-
-
 class AIChatComposerMixin:
     """Mixin managing composer controls, attachments, quick prompts, and Zulip drafts."""
+
+    def _save_llm_settings(self, payload: Any) -> Any:
+        return save_llm_settings(payload)
+
+    def _load_agent_config(self) -> Any:
+        return load_config()
+
+    def _get_agent_config_path(self) -> Path:
+        return get_config_path()
 
     def _build_zulip_panel(self) -> QtWidgets.QFrame:
         panel = QtWidgets.QFrame(self)
@@ -86,9 +87,8 @@ class AIChatComposerMixin:
         )
         bottom_row.addWidget(self.zulip_last_reply_button, 0)
 
-        config_path_fn = _widget_module_attr("get_config_path", get_config_path)
         self.zulip_info_label = QtWidgets.QLabel(
-            f"Uses the current draft in the prompt box. Configure Zulip in {config_path_fn()}",
+            f"Uses the current draft in the prompt box. Configure Zulip in {self._get_agent_config_path()}",
             panel,
         )
         self.zulip_info_label.setObjectName("chatStatusLabel")
@@ -166,9 +166,6 @@ class AIChatComposerMixin:
         return action
 
     def _attach_paths(self, paths: List[str]) -> None:
-        image_suffixes = _widget_module_attr(
-            "_CHAT_IMAGE_SUFFIXES", _CHAT_IMAGE_SUFFIXES
-        )
         attached_names: List[str] = []
         prompt_notes: List[str] = []
         for raw in paths:
@@ -178,7 +175,7 @@ class AIChatComposerMixin:
             suffix = Path(path).suffix.lower()
             name = os.path.basename(path) or path
             attached_names.append(name)
-            if suffix in image_suffixes:
+            if suffix in _CHAT_IMAGE_SUFFIXES:
                 self.set_image_path(path, explicit=True)
             else:
                 prompt_notes.append(f"[Attached: {path}]")
@@ -250,8 +247,7 @@ class AIChatComposerMixin:
         self.zulip_recipients_edit.setVisible(is_dm)
 
     def _load_zulip_defaults(self) -> None:
-        load_cfg = _widget_module_attr("load_config", load_config)
-        cfg = load_cfg().tools.zulip
+        cfg = self._load_agent_config().tools.zulip
         if self.zulip_target_type_combo.currentData() == "dm":
             return
         if not self.zulip_stream_edit.text().strip():
@@ -277,30 +273,20 @@ class AIChatComposerMixin:
             self.status_label.setText("Write a draft before sending to Zulip.")
             return
 
-        load_cfg = _widget_module_attr("load_config", load_config)
-        get_cfg_path = _widget_module_attr("get_config_path", get_config_path)
-        missing_fn = _widget_module_attr(
-            "missing_zulip_config_fields", missing_zulip_config_fields
-        )
-        build_target = _widget_module_attr(
-            "build_zulip_draft_target", build_zulip_draft_target
-        )
-        zulip_task_cls = _widget_module_attr("_ZulipSendTask", _ZulipSendTask)
-
-        zulip_cfg = load_cfg().tools.zulip.to_dict()
-        missing = missing_fn(zulip_cfg)
+        zulip_cfg = self._load_agent_config().tools.zulip.to_dict()
+        missing = missing_zulip_config_fields(zulip_cfg)
         if missing:
             detail = ", ".join(missing)
             self.status_label.setText(f"Configure Zulip first: {detail}")
             QtWidgets.QMessageBox.warning(
                 self,
                 "Zulip not configured",
-                f"Annolid Bot needs a valid Zulip configuration before it can send.\n\nMissing: {detail}\n\nConfig file: {get_cfg_path()}",
+                f"Annolid Bot needs a valid Zulip configuration before it can send.\n\nMissing: {detail}\n\nConfig file: {self._get_agent_config_path()}",
             )
             return
 
         try:
-            target = build_target(
+            target = build_zulip_draft_target(
                 str(self.zulip_target_type_combo.currentData() or "stream"),
                 stream=self.zulip_stream_edit.text(),
                 topic=self.zulip_topic_edit.text(),
@@ -317,7 +303,7 @@ class AIChatComposerMixin:
         self.zulip_send_button.setEnabled(False)
         self.status_label.setText(f"Sending to {target.summary}...")
         self.thread_pool.start(
-            zulip_task_cls(
+            _ZulipSendTask(
                 self,
                 config=zulip_cfg,
                 chat_id=target.chat_id,
@@ -515,9 +501,8 @@ class AIChatComposerMixin:
             else -1
         )
         self.llm_settings["ui"] = ui_block
-        save_fn = _widget_module_attr("save_llm_settings", save_llm_settings)
         try:
-            save_fn(self.llm_settings)
+            self._save_llm_settings(self.llm_settings)
         except (OSError, TypeError, ValueError, RuntimeError):
             logger.debug(
                 "Could not persist quick actions to LLM settings",

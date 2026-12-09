@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import sys
-from typing import Any, Optional
+from typing import Optional
 
 from qtpy import QtCore, QtWidgets
 
@@ -12,13 +11,6 @@ from annolid.services.caption_service import (
     compute_caption_stats,
     sanitize_caption_text,
 )
-
-
-def _resolve_caption_attr(name: str, default: Any) -> Any:
-    caption_mod = sys.modules.get("annolid.gui.widgets.caption")
-    if caption_mod is not None and hasattr(caption_mod, name):
-        return getattr(caption_mod, name)
-    return default
 
 
 class CaptionAiTasksMixin:
@@ -141,10 +133,7 @@ class CaptionAiTasksMixin:
             f"Describing image with {provider_label} ({self.selected_model})…"
         )
 
-        describe_task_cls = _resolve_caption_attr(
-            "DescribeImageTask", DescribeImageTask
-        )
-        task = describe_task_cls(
+        task = DescribeImageTask(
             image_path=image_path,
             widget=self,
             model=self.selected_model,
@@ -304,10 +293,7 @@ class CaptionAiTasksMixin:
             busy=True,
         )
 
-        improve_task_cls = _resolve_caption_attr(
-            "ImproveCaptionTask", ImproveCaptionTask
-        )
-        task = improve_task_cls(
+        task = ImproveCaptionTask(
             image_path=image_path,
             current_caption=current_caption,
             widget=self,

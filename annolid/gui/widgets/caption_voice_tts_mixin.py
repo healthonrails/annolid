@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
 import tempfile
 import threading
 import time
@@ -23,15 +22,19 @@ from annolid.utils.tts_settings import get_tts_settings_snapshot
 logger = logging.getLogger(__name__)
 
 
-def _resolve_caption_attr(name: str, default: Any) -> Any:
-    caption_mod = sys.modules.get("annolid.gui.widgets.caption")
-    if caption_mod is not None and hasattr(caption_mod, name):
-        return getattr(caption_mod, name)
-    return default
-
-
 class CaptionVoiceTtsMixin:
     """Mixin handling caption TTS read-aloud and microphone voice dictation."""
+
+    def _stop_audio_playback(self) -> None:
+        stop_audio_playback()
+
+    def _chunk_text_for_speech(self, text: str) -> Any:
+        return chunk_text_for_speech(text)
+
+    def _play_audio_buffer(
+        self, samples: Any, sample_rate: int, *, blocking: bool = True
+    ) -> bool:
+        return bool(play_audio_buffer(samples, sample_rate, blocking=blocking))
 
     # ------------------------------------------------------------ TTS read aloud
     def _get_selected_text(self) -> str:
@@ -66,8 +69,7 @@ class CaptionVoiceTtsMixin:
         """Read the caption aloud in chunks; clicking while reading stops playback."""
         if self._active_read_task is not None:
             self._active_read_task.request_cancel()
-            stop_fn = _resolve_caption_attr("stop_audio_playback", stop_audio_playback)
-            stop_fn()
+            self._stop_audio_playback()
             self.show_status("Stopping speech playback…", auto_clear_ms=1500)
             return
 
@@ -86,8 +88,7 @@ class CaptionVoiceTtsMixin:
             level="busy",
             busy=True,
         )
-        read_task_cls = _resolve_caption_attr("ReadCaptionTask", ReadCaptionTask)
-        task = read_task_cls(
+        task = ReadCaptionTask(
             self,
             text=text_to_read,
             tts_settings=self._tts_settings_snapshot,
@@ -126,12 +127,7 @@ class CaptionVoiceTtsMixin:
                 return
             from annolid.agents.tts_router import synthesize_tts
 
-            chunk_fn = _resolve_caption_attr(
-                "chunk_text_for_speech", chunk_text_for_speech
-            )
-            play_fn = _resolve_caption_attr("play_audio_buffer", play_audio_buffer)
-
-            chunks = list(chunk_fn(text_to_read)) or [text_to_read]
+            chunks = list(self._chunk_text_for_speech(text_to_read)) or [text_to_read]
             for chunk in chunks:
                 if cancel_event is not None and cancel_event.is_set():
                     return
@@ -142,7 +138,7 @@ class CaptionVoiceTtsMixin:
                 if cancel_event is not None and cancel_event.is_set():
                     return
                 samples, sample_rate = audio_data
-                played = play_fn(samples, sample_rate, blocking=True)
+                played = self._play_audio_buffer(samples, sample_rate, blocking=True)
                 if not played:
                     error_msg = "Audio playback skipped: no usable audio output device detected."
                     break
@@ -164,10 +160,7 @@ class CaptionVoiceTtsMixin:
                     pass
 
     def _load_tts_settings_snapshot(self) -> Dict[str, object]:
-        snapshot_fn = _resolve_caption_attr(
-            "get_tts_settings_snapshot", get_tts_settings_snapshot
-        )
-        return snapshot_fn()
+        return get_tts_settings_snapshot()
 
     # ------------------------------------------------------------ voice dictation
     def toggle_recording(self) -> None:

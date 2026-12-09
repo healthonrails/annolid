@@ -7,7 +7,6 @@ import gc
 import hashlib
 import inspect
 import os
-import sys
 import threading
 import time
 from typing import Callable
@@ -46,14 +45,6 @@ from annolid.utils.prompts import (
     sanitize_and_nms_box_candidates,
 )
 from annolid.utils.qt2cv import convert_qt_image_to_rgb_cv_image
-
-
-def _canvas_attr(name: str, default):
-    """Resolve monkeypatchable symbols from annolid.gui.widgets.canvas when loaded."""
-    mod = sys.modules.get("annolid.gui.widgets.canvas")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
 
 
 _PROMPT_WORKER_STACK_SIZE = DEFAULT_WORKER_THREAD_STACK_SIZE
@@ -100,6 +91,18 @@ class TextPromptComputationResult:
 
 class CanvasAiPromptMixin:
     """AI model lifecycle, text-prompt segmentation, and async worker orchestration."""
+
+    def _canvas_ai_models(self):
+        return _DEFAULT_AI_MODELS
+
+    def _canvas_utils_module(self):
+        return _default_utils
+
+    def _make_instance_masks_exclusive_fn(self):
+        return _default_make_instance_masks_exclusive
+
+    def _resolve_polygon_shape_conflicts_fn(self):
+        return _default_resolve_polygon_shape_conflicts
 
     @staticmethod
     def _release_device_cache() -> None:
@@ -191,7 +194,8 @@ class CanvasAiPromptMixin:
 
     def _resolve_ai_model_class(self, name: str, custom_model_names=None):
         model_class = None
-        for candidate in _canvas_attr("AI_MODELS", _DEFAULT_AI_MODELS):
+        ai_models = self._canvas_ai_models()
+        for candidate in ai_models:
             if candidate.name == name:
                 model_class = candidate
                 break
@@ -202,11 +206,10 @@ class CanvasAiPromptMixin:
                     "Custom model selected: %s, skipping SAM initialization", name
                 )
                 return None
-            for candidate in _canvas_attr("AI_MODELS", _DEFAULT_AI_MODELS):
+            for candidate in ai_models:
                 if getattr(candidate, "name", None) == "EfficientSam (speed)":
                     model_class = candidate
                     break
-            ai_models = _canvas_attr("AI_MODELS", _DEFAULT_AI_MODELS)
             if model_class is None and ai_models:
                 model_class = ai_models[0]
             if model_class is None:
@@ -255,9 +258,7 @@ class CanvasAiPromptMixin:
                 ):
                     return True
         try:
-            rgb_arr = _canvas_attr("utils", _default_utils).img_qt_to_arr(
-                self.pixmap.toImage()
-            )
+            rgb_arr = self._canvas_utils_module().img_qt_to_arr(self.pixmap.toImage())
             with self._prompt_inference_lock:
                 self._ai_model.set_image(image=rgb_arr)
                 self._ai_model_pixmap_key = int(self.pixmap.cacheKey())
@@ -294,7 +295,7 @@ class CanvasAiPromptMixin:
             qimage = self.pixmap.toImage()
             if qimage.isNull():
                 return None
-            image_data = _canvas_attr("utils", _default_utils).img_qt_to_arr(qimage)
+            image_data = self._canvas_utils_module().img_qt_to_arr(qimage)
             digest = hashlib.sha1(
                 np.ascontiguousarray(image_data), usedforsecurity=False
             ).hexdigest()
@@ -350,7 +351,7 @@ class CanvasAiPromptMixin:
             return self._sync_ai_model_image(force=force_sync)
         default_name = None
         try:
-            ai_models = _canvas_attr("AI_MODELS", _DEFAULT_AI_MODELS)
+            ai_models = self._canvas_ai_models()
             for m in ai_models:
                 if getattr(m, "name", None) == "EfficientSam (speed)":
                     default_name = m.name
@@ -690,10 +691,7 @@ class CanvasAiPromptMixin:
         stop_event: threading.Event | None = None,
     ) -> TextPromptComputationResult:
         """Convert candidate masks into exclusive non-sliver polygon/mask shapes."""
-        make_exclusive = _canvas_attr(
-            "make_instance_masks_exclusive",
-            _default_make_instance_masks_exclusive,
-        )
+        make_exclusive = self._make_instance_masks_exclusive_fn()
         exclusive_masks = make_exclusive(raw_masks, scores=raw_scores)
 
         surviving: list[tuple[str, np.ndarray, float, dict[str, str]]] = []
@@ -766,10 +764,7 @@ class CanvasAiPromptMixin:
             generated_priorities.append(score)
 
         if resolve_conflicts and generated_shapes:
-            resolve_conflicts_fn = _canvas_attr(
-                "resolve_polygon_shape_conflicts",
-                _default_resolve_polygon_shape_conflicts,
-            )
+            resolve_conflicts_fn = self._resolve_polygon_shape_conflicts_fn()
             resolution = resolve_conflicts_fn(
                 generated_shapes,
                 priorities=generated_priorities,
@@ -950,10 +945,7 @@ class CanvasAiPromptMixin:
         if already_resolved:
             accepted = list(shapes)
         else:
-            resolution = _canvas_attr(
-                "resolve_polygon_shape_conflicts",
-                _default_resolve_polygon_shape_conflicts,
-            )(
+            resolution = self._resolve_polygon_shape_conflicts_fn()(
                 shapes,
                 priorities=priorities,
             )

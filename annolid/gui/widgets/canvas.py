@@ -1198,3 +1198,17 @@ class Canvas(
             self._pose_trail_current_frame = None
         self.sam_mask = MaskShape()
         self.update()
+
+    # Collaborator hooks allowing Canvas mixins to resolve module-level
+    # dependencies cleanly without sys.modules back-patching.
+    def _canvas_ai_models(self):
+        return AI_MODELS
+
+    def _canvas_utils_module(self):
+        return utils
+
+    def _make_instance_masks_exclusive_fn(self):
+        return make_instance_masks_exclusive
+
+    def _resolve_polygon_shape_conflicts_fn(self):
+        return resolve_polygon_shape_conflicts

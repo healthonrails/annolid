@@ -63,6 +63,8 @@ class BehaviorNarrativeTask(QRunnable):
         video_path: Optional[str] = None,
         frame_indices: Optional[Sequence[int]] = None,
         run_id: int = 0,
+        video_cls: Optional[Any] = None,
+        describe_fn: Optional[Callable[..., str]] = None,
     ):
         super().__init__()
         self.image_paths = [path for path in (image_paths or ()) if path]
@@ -75,6 +77,8 @@ class BehaviorNarrativeTask(QRunnable):
         self.settings = settings or {}
         self.cancel_event = cancel_event or threading.Event()
         self.run_id = int(run_id or 0)
+        self._video_cls = video_cls
+        self._describe_fn = describe_fn
 
     def request_cancel(self) -> None:
         self.cancel_event.set()
@@ -115,7 +119,7 @@ class BehaviorNarrativeTask(QRunnable):
             return list(self.image_paths)
         if not self.video_path or not self.frame_indices:
             return []
-        cv2_video_cls = _widget_module_attr("CV2Video", CV2Video)
+        cv2_video_cls = self._video_cls or _widget_module_attr("CV2Video", CV2Video)
         video = cv2_video_cls(self.video_path)
         encoded_items: List[str] = []
         try:
@@ -152,7 +156,7 @@ class BehaviorNarrativeTask(QRunnable):
                         (str, chunk),
                     )
 
-            describe_fn = _widget_module_attr(
+            describe_fn = self._describe_fn or _widget_module_attr(
                 "describe_behavior_frames_with_provider",
                 describe_behavior_frames_with_provider,
             )
@@ -164,7 +168,7 @@ class BehaviorNarrativeTask(QRunnable):
                 settings=self.settings,
                 on_chunk=_on_chunk,
                 cancel_event=self.cancel_event,
-                ollama_module=_widget_module_attr("ollama", None),
+                ollama_module=None,
             )
             if self.cancel_event.is_set():
                 raise CaptionCancelledError("Cancelled by user.")
@@ -215,6 +219,8 @@ class BehaviorTimelineTask(QRunnable):
         run_id: int = 0,
         sleep_fn: Callable[[Any, float], bool] = sleep_with_stop,
         max_rate_limit_retries: int = 1,
+        video_cls: Optional[Any] = None,
+        describe_fn: Optional[Callable[..., str]] = None,
     ) -> None:
         super().__init__()
         self.video_path = video_path
@@ -240,6 +246,8 @@ class BehaviorTimelineTask(QRunnable):
         self.sleep_fn = sleep_fn
         self.max_rate_limit_retries = max(0, int(max_rate_limit_retries))
         self._last_request_at = 0.0
+        self._video_cls = video_cls
+        self._describe_fn = describe_fn
 
     def request_cancel(self) -> None:
         self.cancel_event.set()
@@ -313,7 +321,7 @@ class BehaviorTimelineTask(QRunnable):
         timestamps: Sequence[str],
     ) -> str:
         prompt = self._build_batch_prompt(timestamps)
-        describe_fn = _widget_module_attr(
+        describe_fn = self._describe_fn or _widget_module_attr(
             "describe_behavior_frames_with_provider",
             describe_behavior_frames_with_provider,
         )
@@ -328,7 +336,7 @@ class BehaviorTimelineTask(QRunnable):
             model=self.model,
             settings=self.settings,
             cancel_event=self.cancel_event,
-            ollama_module=_widget_module_attr("ollama", None),
+            ollama_module=None,
             stream=False,
             last_request_at=self._last_request_at,
             request_interval_seconds=request_interval,
@@ -519,7 +527,7 @@ class BehaviorTimelineTask(QRunnable):
                 )
                 return
 
-            cv2_video_cls = _widget_module_attr("CV2Video", CV2Video)
+            cv2_video_cls = self._video_cls or _widget_module_attr("CV2Video", CV2Video)
             video = cv2_video_cls(self.video_path)
             batch_images: List[str] = []
             batch_timestamps: List[str] = []

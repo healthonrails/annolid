@@ -1407,6 +1407,8 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
                 subject_term=request.subject_term,
                 overwrite_existing=request.overwrite_existing,
                 run_id=self._active_run_id,
+                video_cls=CV2Video,
+                describe_fn=describe_behavior_frames_with_provider,
             )
             self._active_task = task
             caption.thread_pool.start(task)
@@ -1454,6 +1456,8 @@ class BehaviorDescribeWidget(QtWidgets.QWidget):
             video_path=self._video_path if sampled_frames else None,
             frame_indices=sampled_frames if sampled_frames else None,
             run_id=self._active_run_id,
+            video_cls=CV2Video,
+            describe_fn=describe_behavior_frames_with_provider,
         )
         self._active_task = task
         caption.thread_pool.start(task)

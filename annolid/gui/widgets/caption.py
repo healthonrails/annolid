@@ -53,9 +53,9 @@ from annolid.services.caption_service import (
     is_caption_provider_ready,
     sanitize_caption_text,
 )
-from annolid.services.voice_service import chunk_text_for_speech  # noqa: F401
+from annolid.services.voice_service import chunk_text_for_speech
 from annolid.utils.audio_playback import (
-    play_audio_buffer,  # noqa: F401
+    play_audio_buffer,
     stop_audio_playback,
 )
 from annolid.utils.llm_settings import (
@@ -1152,6 +1152,17 @@ class CaptionWidget(
             if os.path.exists(path):
                 return path
         return self.image_path
+
+    def _stop_audio_playback(self) -> None:
+        stop_audio_playback()
+
+    def _chunk_text_for_speech(self, text: str) -> Any:
+        return chunk_text_for_speech(text)
+
+    def _play_audio_buffer(
+        self, samples: Any, sample_rate: int, *, blocking: bool = True
+    ) -> bool:
+        return bool(play_audio_buffer(samples, sample_rate, blocking=blocking))
 
     # ------------------------------------------------------------ lifecycle
     def shutdown(self) -> None:
