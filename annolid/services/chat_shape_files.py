@@ -1,8 +1,8 @@
-"""Service helpers for GUI chat annotation shape-file actions."""
+"""Compatibility re-export shim; canonical facade lives in ``annolid.services.chat.tools``."""
 
 from __future__ import annotations
 
-from annolid.core.agent.gui_backend.tool_handlers_shape_files import (
+from annolid.services.chat.tools import (
     delete_shapes_in_annotation_tool,
     list_shapes_in_annotation_tool,
     relabel_shapes_in_annotation_tool,

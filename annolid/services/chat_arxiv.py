@@ -1,8 +1,8 @@
-"""Service helpers for GUI chat arXiv and local PDF actions."""
+"""Compatibility re-export shim; canonical facade lives in ``annolid.services.chat.tools``."""
 
 from __future__ import annotations
 
-from annolid.core.agent.gui_backend.tool_handlers_arxiv import (
+from annolid.services.chat.tools import (
     arxiv_search_tool,
     list_local_pdfs,
     safe_run_arxiv_search,

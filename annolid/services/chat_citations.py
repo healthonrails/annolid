@@ -1,8 +1,8 @@
-"""Service helpers for GUI chat citation actions."""
+"""Compatibility re-export shim; canonical facade lives in ``annolid.services.chat.tools``."""
 
 from __future__ import annotations
 
-from annolid.core.agent.gui_backend.tool_handlers_citations import (
+from annolid.services.chat.tools import (
     add_citation_raw_tool,
     citation_fields_from_pdf_state,
     citation_fields_from_web_state,
