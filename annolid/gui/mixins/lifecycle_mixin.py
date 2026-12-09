@@ -265,6 +265,7 @@ class LifecycleMixin:
             "_training_dashboard_dialog",
             "_analysis_studio_dialog",
             "_annotation_diff_dialog",
+            "_annotation_storage_tools_dialog",
         ):
             try:
                 dialog = getattr(self, dialog_attr, None)

@@ -111,56 +111,8 @@ class BorisSyncController:
         media_str = str(getattr(win, "video_file", "") or "")
         obs_id = Path(media_str).stem if media_str else out_path.stem
 
-        if out_path.suffix.lower() == ".boris" or "BORIS Project" in selected_filter:
-            if out_path.suffix.lower() != ".boris":
-                out_path = out_path.with_suffix(".boris")
-            sync_w = getattr(win, "boris_sync_widget", None)
-            if sync_w is not None and hasattr(sync_w, "export_boris_media_and_plots"):
-                by_player, media_offsets, ext_specs = (
-                    sync_w.export_boris_media_and_plots(media_str or None)
-                )
-            else:
-                by_player = {"1": (media_str,)} if media_str else {}
-                media_offsets = {}
-                ext_specs = ()
-            all_media = tuple(
-                p for paths in by_player.values() for p in paths if p
-            ) or ((media_str,) if media_str else ())
-            obs = BorisObservation(
-                observation_id=obs_id,
-                events=tuple(parsed_rows),
-                media_files=all_media,
-                fps=float(win.fps) if getattr(win, "fps", None) else None,
-                media_by_player=by_player,
-                media_offsets=media_offsets,
-                external_data=ext_specs,
-            )
-            write_boris_project(
-                out_path, schema, observations=[obs], project_name=obs_id
-            )
-        elif (
-            str(out_path).lower().endswith(".tabular.csv")
-            or "Tabular" in selected_filter
-        ):
-            write_boris_tabular_csv(
-                parsed_rows,
-                out_path,
-                observation_id=obs_id,
-                media_file=media_str,
-                schema=schema,
-            )
-        elif (
-            str(out_path).lower().endswith(".aggregated.csv")
-            or "Aggregated" in selected_filter
-        ):
-            write_boris_aggregated_csv(
-                parsed_rows,
-                out_path,
-                observation_id=obs_id,
-                media_file=media_str,
-                schema=schema,
-            )
-        elif (
+        bin_s = 1.0
+        if (
             str(out_path).lower().endswith(".binary.csv")
             or "Binary Table" in selected_filter
         ):
@@ -175,30 +127,133 @@ class BorisSyncController:
             )
             if not ok:
                 return
-            write_boris_binary_table_csv(parsed_rows, out_path, time_bin_s=bin_s)
-        elif (
-            str(out_path).lower().endswith(".sequences.txt")
-            or "Behavioral Sequences" in selected_filter
-        ):
-            write_behavioral_sequences(parsed_rows, out_path, observation_id=obs_id)
+
+        by_player: dict[str, tuple[str, ...]] = {}
+        media_offsets: dict[str, float] = {}
+        ext_specs: tuple[Any, ...] = ()
+        is_boris_project = (
+            out_path.suffix.lower() == ".boris" or "BORIS Project" in selected_filter
+        )
+        if is_boris_project:
+            if out_path.suffix.lower() != ".boris":
+                out_path = out_path.with_suffix(".boris")
+            sync_w = getattr(win, "boris_sync_widget", None)
+            if sync_w is not None and hasattr(sync_w, "export_boris_media_and_plots"):
+                by_player, media_offsets, ext_specs = (
+                    sync_w.export_boris_media_and_plots(media_str or None)
+                )
+            else:
+                by_player = {"1": (media_str,)} if media_str else {}
         elif (
             out_path.suffix.lower() == ".textgrid"
             or "Praat TextGrid" in selected_filter
         ):
             if out_path.suffix.lower() != ".textgrid":
                 out_path = out_path.with_suffix(".TextGrid")
-            write_praat_textgrid(parsed_rows, out_path)
         elif out_path.suffix.lower() == ".srt" or "SubRip Subtitles" in selected_filter:
             if out_path.suffix.lower() != ".srt":
                 out_path = out_path.with_suffix(".srt")
-            write_events_srt(parsed_rows, out_path)
         elif out_path.suffix.lower() == ".sds" or "SDIS" in selected_filter:
             if out_path.suffix.lower() != ".sds":
                 out_path = out_path.with_suffix(".sds")
-            write_sdis(parsed_rows, out_path, observation_id=obs_id)
-        else:
-            write_annolid_events_csv(parsed_rows, out_path)
 
+        fps_val = float(win.fps) if getattr(win, "fps", None) else None
+
+        def _write_export() -> Path:
+            if is_boris_project:
+                all_media = tuple(
+                    p for paths in by_player.values() for p in paths if p
+                ) or ((media_str,) if media_str else ())
+                obs = BorisObservation(
+                    observation_id=obs_id,
+                    events=tuple(parsed_rows),
+                    media_files=all_media,
+                    fps=fps_val,
+                    media_by_player=by_player,
+                    media_offsets=media_offsets,
+                    external_data=ext_specs,
+                )
+                write_boris_project(
+                    out_path, schema, observations=[obs], project_name=obs_id
+                )
+            elif (
+                str(out_path).lower().endswith(".tabular.csv")
+                or "Tabular" in selected_filter
+            ):
+                write_boris_tabular_csv(
+                    parsed_rows,
+                    out_path,
+                    observation_id=obs_id,
+                    media_file=media_str,
+                    schema=schema,
+                )
+            elif (
+                str(out_path).lower().endswith(".aggregated.csv")
+                or "Aggregated" in selected_filter
+            ):
+                write_boris_aggregated_csv(
+                    parsed_rows,
+                    out_path,
+                    observation_id=obs_id,
+                    media_file=media_str,
+                    schema=schema,
+                )
+            elif (
+                str(out_path).lower().endswith(".binary.csv")
+                or "Binary Table" in selected_filter
+            ):
+                write_boris_binary_table_csv(parsed_rows, out_path, time_bin_s=bin_s)
+            elif (
+                str(out_path).lower().endswith(".sequences.txt")
+                or "Behavioral Sequences" in selected_filter
+            ):
+                write_behavioral_sequences(parsed_rows, out_path, observation_id=obs_id)
+            elif (
+                out_path.suffix.lower() == ".textgrid"
+                or "Praat TextGrid" in selected_filter
+            ):
+                write_praat_textgrid(parsed_rows, out_path)
+            elif (
+                out_path.suffix.lower() == ".srt"
+                or "SubRip Subtitles" in selected_filter
+            ):
+                write_events_srt(parsed_rows, out_path)
+            elif out_path.suffix.lower() == ".sds" or "SDIS" in selected_filter:
+                write_sdis(parsed_rows, out_path, observation_id=obs_id)
+            else:
+                write_annolid_events_csv(parsed_rows, out_path)
+            return out_path
+
+        ensure_mgr = getattr(win, "ensure_background_task_manager", None)
+        if callable(ensure_mgr):
+            manager = ensure_mgr()
+            show_dock = getattr(win, "show_background_tasks_dock", None)
+            if callable(show_dock):
+                show_dock()
+
+            def _worker(cancel_event, report_progress) -> dict[str, Any]:
+                if cancel_event.is_set():
+                    return {"cancelled": True}
+                report_progress(25, f"Exporting {out_path.name}...")
+                written = _write_export()
+                report_progress(100, f"Saved {written.name}")
+                return {"output_path": str(written)}
+
+            manager.submit(
+                f"Behavior Export ({out_path.name})",
+                _worker,
+                category="export",
+                output_path=out_path,
+                on_result=lambda _res: self._show_status_message(
+                    f"Behavior events saved to {out_path}", 6000
+                ),
+                on_error=lambda err: self._show_status_message(
+                    f"Behavior export failed: {err}", 8000
+                ),
+            )
+            return
+
+        _write_export()
         QtWidgets.QMessageBox.information(
             self._parent_widget(),
             "Events Saved",

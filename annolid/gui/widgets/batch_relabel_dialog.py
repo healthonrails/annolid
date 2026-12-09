@@ -1,27 +1,42 @@
+"""Non-blocking GUI dialog for dual-storage batch renaming of shape labels."""
+
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
 
-from qtpy import QtWidgets
+from qtpy import QtCore, QtWidgets
 
-from annolid.gui.cursor_utils import set_widget_busy_cursor
 from annolid.annotation.batch_relabel import (
     BatchRelabelResult,
     collect_label_counts,
     run_batch_relabel,
 )
+from annolid.gui.background_tasks import BackgroundTaskManager
+from annolid.utils.logger import logger
+
+__all__ = ["BatchRelabelDialog"]
 
 
 class BatchRelabelDialog(QtWidgets.QDialog):
+    """Preview and apply dual-storage label renames asynchronously via BackgroundTaskManager."""
+
     def __init__(
         self,
         *,
         initial_root: str | Path | None = None,
+        task_manager: Optional[BackgroundTaskManager] = None,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Batch Rename Shape Labels")
-        self.resize(760, 420)
+        self.resize(760, 460)
+
+        self._owns_manager = task_manager is None
+        self._task_manager = task_manager or BackgroundTaskManager(self)
+        self._active_task_id: Optional[str] = None
+        self._last_result: Optional[BatchRelabelResult] = None
+        self._closed = False
 
         root_default = (
             str(Path(initial_root).expanduser().resolve())
@@ -34,10 +49,10 @@ class BatchRelabelDialog(QtWidgets.QDialog):
 
         root_row = QtWidgets.QHBoxLayout()
         self.root_edit = QtWidgets.QLineEdit(root_default, self)
-        browse_btn = QtWidgets.QPushButton("Browse...", self)
-        browse_btn.clicked.connect(self._browse_root)
+        self.browse_btn = QtWidgets.QPushButton("Browse...", self)
+        self.browse_btn.clicked.connect(self._browse_root)
         root_row.addWidget(self.root_edit, 1)
-        root_row.addWidget(browse_btn)
+        root_row.addWidget(self.browse_btn)
         form.addRow("Root Folder:", root_row)
 
         self.old_label_edit = QtWidgets.QLineEdit(self)
@@ -51,26 +66,42 @@ class BatchRelabelDialog(QtWidgets.QDialog):
             "Update AnnotationStore NDJSON files"
         )
         self.include_store_check.setChecked(True)
+        self.backup_check = QtWidgets.QCheckBox(
+            "Create timestamped .bak backup before modifying files"
+        )
+        self.backup_check.setChecked(True)
         form.addRow(self.include_json_check)
         form.addRow(self.include_store_check)
+        form.addRow(self.backup_check)
         layout.addLayout(form)
 
         btn_row = QtWidgets.QHBoxLayout()
         self.preview_btn = QtWidgets.QPushButton("Preview", self)
         self.apply_btn = QtWidgets.QPushButton("Apply Rename", self)
+        self.cancel_btn = QtWidgets.QPushButton("Cancel", self)
+        self.cancel_btn.setEnabled(False)
         close_btn = QtWidgets.QPushButton("Close", self)
         close_btn.clicked.connect(self.reject)
         self.preview_btn.clicked.connect(self._on_preview)
         self.apply_btn.clicked.connect(self._on_apply)
+        self.cancel_btn.clicked.connect(self._cancel_active)
         btn_row.addWidget(self.preview_btn)
         btn_row.addWidget(self.apply_btn)
+        btn_row.addWidget(self.cancel_btn)
         btn_row.addStretch(1)
         btn_row.addWidget(close_btn)
         layout.addLayout(btn_row)
 
+        self.status_label = QtWidgets.QLabel("Ready.", self)
+        layout.addWidget(self.status_label)
+
         self.results_box = QtWidgets.QPlainTextEdit(self)
         self.results_box.setReadOnly(True)
         layout.addWidget(self.results_box, 1)
+
+    @property
+    def last_result(self) -> Optional[BatchRelabelResult]:
+        return self._last_result
 
     def _browse_root(self) -> None:
         selected = QtWidgets.QFileDialog.getExistingDirectory(
@@ -127,6 +158,7 @@ class BatchRelabelDialog(QtWidgets.QDialog):
             f"JSON files scanned/updated: {summary.json_files_scanned}/{summary.json_files_updated}\n"
             f"Store files scanned/updated: {summary.store_files_scanned}/{summary.store_files_updated}\n"
             f"Store records updated: {summary.records_updated}\n"
+            f"Backups created: {summary.backups_created}\n"
         )
 
     @staticmethod
@@ -145,97 +177,195 @@ class BatchRelabelDialog(QtWidgets.QDialog):
             lines.append(f"  {label:20s} {value:6d}  {'#' * bar_len}")
         return "\n".join(lines) + "\n"
 
-    def _run(self, *, dry_run: bool) -> BatchRelabelResult | None:
+    def _set_running_state(self, running: bool) -> None:
+        try:
+            self.preview_btn.setEnabled(not running)
+            self.apply_btn.setEnabled(not running)
+            self.browse_btn.setEnabled(not running)
+            self.cancel_btn.setEnabled(running)
+        except RuntimeError:
+            logger.debug(
+                "Ignored BatchRelabelDialog state update after teardown.",
+                exc_info=True,
+            )
+
+    def _cancel_active(self) -> None:
+        if self._active_task_id:
+            self._task_manager.cancel(self._active_task_id)
+
+    def _format_report_text(
+        self,
+        summary: BatchRelabelResult,
+        before_counts: dict[str, int],
+        after_counts: dict[str, int],
+    ) -> str:
+        old = summary.old_label
+        new = summary.new_label
+        if summary.dry_run:
+            return (
+                self._format_summary(summary)
+                + "\n"
+                + "Focus labels (before -> after):\n"
+                + f"  {old}: {int(before_counts.get(old, 0))} -> {int(after_counts.get(old, 0))}\n"
+                + f"  {new}: {int(before_counts.get(new, 0))} -> {int(after_counts.get(new, 0))}\n\n"
+                + self._format_histogram(before_counts, title="Top Labels (Before)")
+                + "\n"
+                + self._format_histogram(
+                    after_counts, title="Top Labels (Projected After)"
+                )
+            )
+        return (
+            self._format_summary(summary)
+            + "\n"
+            + "Focus labels (after apply):\n"
+            + f"  {old}: {int(after_counts.get(old, 0))}\n"
+            + f"  {new}: {int(after_counts.get(new, 0))}\n\n"
+            + self._format_histogram(after_counts, title="Top Labels (After Apply)")
+        )
+
+    def start_relabel(
+        self, *, dry_run: bool, prompt_apply_after_preview: bool = False
+    ) -> Optional[str]:
+        """Run preview or apply asynchronously via BackgroundTaskManager."""
         validated = self._validate_inputs()
         if validated is None:
             return None
         root, old, new = validated
+        include_json = self.include_json_check.isChecked()
+        include_store = self.include_store_check.isChecked()
+        backup = self.backup_check.isChecked()
 
-        set_widget_busy_cursor(self, True)
-        try:
+        title = (
+            f"Preview Relabel ({old} -> {new})"
+            if dry_run
+            else f"Batch Relabel ({old} -> {new})"
+        )
+        self._set_running_state(True)
+        self.status_label.setText(f"Running {title}...")
+
+        def _worker(
+            cancel_event, report_progress
+        ) -> tuple[BatchRelabelResult, dict[str, int], dict[str, int]]:
+            report_progress(10, "Counting existing labels...")
             before_counts = collect_label_counts(
                 root=root,
-                include_json_files=self.include_json_check.isChecked(),
-                include_annotation_stores=self.include_store_check.isChecked(),
+                include_json_files=include_json,
+                include_annotation_stores=include_store,
             )
-            # keep UX responsive for medium datasets without building a full worker pipeline yet
             summary = run_batch_relabel(
                 root=root,
                 old_label=old,
                 new_label=new,
-                include_json_files=self.include_json_check.isChecked(),
-                include_annotation_stores=self.include_store_check.isChecked(),
+                include_json_files=include_json,
+                include_annotation_stores=include_store,
                 dry_run=dry_run,
+                backup=backup,
+                cancel_check=cancel_event.is_set,
+                progress_cb=report_progress,
             )
             if dry_run:
                 after_counts = dict(before_counts)
                 moved = int(after_counts.get(old, 0))
                 after_counts[new] = int(after_counts.get(new, 0)) + moved
                 after_counts[old] = 0
-                report = (
-                    self._format_summary(summary)
-                    + "\n"
-                    + "Focus labels (before -> after):\n"
-                    + f"  {old}: {int(before_counts.get(old, 0))} -> {int(after_counts.get(old, 0))}\n"
-                    + f"  {new}: {int(before_counts.get(new, 0))} -> {int(after_counts.get(new, 0))}\n\n"
-                    + self._format_histogram(before_counts, title="Top Labels (Before)")
-                    + "\n"
-                    + self._format_histogram(
-                        after_counts, title="Top Labels (Projected After)"
-                    )
-                )
             else:
                 after_counts = collect_label_counts(
                     root=root,
-                    include_json_files=self.include_json_check.isChecked(),
-                    include_annotation_stores=self.include_store_check.isChecked(),
+                    include_json_files=include_json,
+                    include_annotation_stores=include_store,
                 )
-                report = (
-                    self._format_summary(summary)
-                    + "\n"
-                    + "Focus labels (after apply):\n"
-                    + f"  {old}: {int(after_counts.get(old, 0))}\n"
-                    + f"  {new}: {int(after_counts.get(new, 0))}\n\n"
-                    + self._format_histogram(
-                        after_counts, title="Top Labels (After Apply)"
+            return summary, before_counts, after_counts
+
+        def _on_result(
+            payload: tuple[BatchRelabelResult, dict[str, int], dict[str, int]],
+        ) -> None:
+            if self._closed:
+                return
+            summary, before_counts, after_counts = payload
+            self._last_result = summary
+            report = self._format_report_text(summary, before_counts, after_counts)
+            try:
+                self.results_box.setPlainText(report)
+                self.status_label.setText(
+                    f"{'Preview' if summary.dry_run else 'Completed'}: "
+                    f"{summary.shapes_renamed} shape(s) matched/updated."
+                )
+            except RuntimeError:
+                logger.debug("Ignored BatchRelabelDialog result after teardown.")
+                return
+
+            if prompt_apply_after_preview and dry_run:
+                if summary.shapes_renamed <= 0:
+                    QtWidgets.QMessageBox.information(
+                        self, "No Changes", "No matching labels found."
                     )
+                    return
+                answer = QtWidgets.QMessageBox.question(
+                    self,
+                    "Confirm Batch Rename",
+                    (
+                        f"Rename {summary.shapes_renamed} shapes from "
+                        f"'{summary.old_label}' to '{summary.new_label}'?"
+                    ),
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                    QtWidgets.QMessageBox.No,
                 )
-            self.results_box.setPlainText(report)
-            return summary
-        except Exception as exc:
-            QtWidgets.QMessageBox.critical(self, "Batch Rename Failed", str(exc))
-            return None
-        finally:
-            set_widget_busy_cursor(self, False)
+                if answer == QtWidgets.QMessageBox.Yes:
+                    self.start_relabel(dry_run=False, prompt_apply_after_preview=False)
+            elif not dry_run:
+                QtWidgets.QMessageBox.information(
+                    self,
+                    "Batch Rename Complete",
+                    f"Updated {summary.shapes_renamed} shapes.",
+                )
+
+        def _on_error(err: str) -> None:
+            if self._closed:
+                return
+            try:
+                self.status_label.setText(f"Batch rename failed: {err}")
+                QtWidgets.QMessageBox.critical(self, "Batch Rename Failed", err)
+            except RuntimeError:
+                logger.debug("Ignored BatchRelabelDialog error after teardown.")
+
+        def _on_finished(_rec) -> None:
+            self._active_task_id = None
+            if not self._closed:
+                self._set_running_state(False)
+
+        self._active_task_id = self._task_manager.submit(
+            title,
+            _worker,
+            category="storage",
+            output_path=root if not dry_run else None,
+            on_result=_on_result,
+            on_error=_on_error,
+            on_finished=_on_finished,
+        )
+        return self._active_task_id
 
     def _on_preview(self) -> None:
-        self._run(dry_run=True)
+        self.start_relabel(dry_run=True, prompt_apply_after_preview=False)
 
     def _on_apply(self) -> None:
-        preview = self._run(dry_run=True)
-        if preview is None:
-            return
-        if preview.shapes_renamed <= 0:
-            QtWidgets.QMessageBox.information(
-                self, "No Changes", "No matching labels found."
-            )
-            return
-        answer = QtWidgets.QMessageBox.question(
-            self,
-            "Confirm Batch Rename",
-            (
-                f"Rename {preview.shapes_renamed} shapes from "
-                f"'{preview.old_label}' to '{preview.new_label}'?"
-            ),
-            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-            QtWidgets.QMessageBox.No,
-        )
-        if answer != QtWidgets.QMessageBox.Yes:
-            return
-        applied = self._run(dry_run=False)
-        if applied is not None:
-            QtWidgets.QMessageBox.information(
-                self,
-                "Batch Rename Complete",
-                f"Updated {applied.shapes_renamed} shapes.",
-            )
+        self.start_relabel(dry_run=True, prompt_apply_after_preview=True)
+
+    def showEvent(self, event: QtCore.QEvent) -> None:
+        self._closed = False
+        super().showEvent(event)
+
+    def _cleanup_on_close(self) -> None:
+        self._closed = True
+        if self._active_task_id:
+            self._task_manager.cancel(self._active_task_id)
+            self._active_task_id = None
+        if self._owns_manager:
+            self._task_manager.shutdown(wait_ms=1000)
+
+    def done(self, result: int) -> None:
+        self._cleanup_on_close()
+        super().done(result)
+
+    def closeEvent(self, event: QtCore.QEvent) -> None:
+        self._cleanup_on_close()
+        super().closeEvent(event)

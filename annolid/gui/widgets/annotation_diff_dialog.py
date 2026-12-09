@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from qtpy import QtCore, QtWidgets
+from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.gui.background_tasks import BackgroundTaskManager
 from annolid.infrastructure import atomic_write_json
@@ -13,6 +13,7 @@ from annolid.services.annotation_ops import (
     AnnotationDiffReport,
     diff_annotation_runs,
     load_run_frame_shapes,
+    write_diff_report_html,
     write_diff_review_csv,
 )
 from annolid.utils.logger import logger
@@ -32,6 +33,7 @@ class AnnotationDiffDialog(QtWidgets.QDialog):
     frame_jump_requested = QtCore.Signal(int)
     diff_ghost_requested = QtCore.Signal(int, list)
     diff_ghost_cleared = QtCore.Signal()
+    adopt_run_b_requested = QtCore.Signal(int, list, str)
 
     def __init__(
         self,
@@ -146,21 +148,71 @@ class AnnotationDiffDialog(QtWidgets.QDialog):
         self.jump_btn.clicked.connect(self._jump_to_selected_frame)
         actions_row.addWidget(self.jump_btn)
 
+        self.prev_divergent_btn = QtWidgets.QPushButton("◀ Prev", self)
+        self.prev_divergent_btn.setToolTip(
+            "Jump to previous divergent frame (Alt+Left)"
+        )
+        self.prev_divergent_btn.setEnabled(False)
+        self.prev_divergent_btn.clicked.connect(
+            lambda _checked=False: self.step_divergent_frame(-1)
+        )
+        actions_row.addWidget(self.prev_divergent_btn)
+
+        self.next_divergent_btn = QtWidgets.QPushButton("Next ▶", self)
+        self.next_divergent_btn.setToolTip("Jump to next divergent frame (Alt+Right)")
+        self.next_divergent_btn.setEnabled(False)
+        self.next_divergent_btn.clicked.connect(
+            lambda _checked=False: self.step_divergent_frame(1)
+        )
+        actions_row.addWidget(self.next_divergent_btn)
+
         self.clear_ghost_btn = QtWidgets.QPushButton("Clear Ghost Overlay", self)
         self.clear_ghost_btn.clicked.connect(self._clear_ghost_overlay)
         actions_row.addWidget(self.clear_ghost_btn)
+        actions_row.addStretch(1)
+        layout.addLayout(actions_row)
+
+        resolve_row = QtWidgets.QHBoxLayout()
+        resolve_row.addWidget(QtWidgets.QLabel("Adopt mode:", self))
+        self.adopt_mode_combo = QtWidgets.QComboBox(self)
+        self.adopt_mode_combo.addItem(
+            "Replace matching labels", "replace_matching_labels"
+        )
+        self.adopt_mode_combo.addItem("Replace all frame shapes", "replace_all")
+        resolve_row.addWidget(self.adopt_mode_combo)
+
+        self.adopt_btn = QtWidgets.QPushButton("Adopt Run B on Frame", self)
+        self.adopt_btn.setEnabled(False)
+        self.adopt_btn.setToolTip(
+            "Copy Run B shapes for the selected frame onto the main canvas (Undoable with Ctrl+Z)."
+        )
+        self.adopt_btn.clicked.connect(self._adopt_selected_frame_run_b)
+        resolve_row.addWidget(self.adopt_btn)
 
         self.export_csv_btn = QtWidgets.QPushButton("Export Review CSV…", self)
         self.export_csv_btn.setEnabled(False)
         self.export_csv_btn.clicked.connect(self._export_review_csv)
-        actions_row.addWidget(self.export_csv_btn)
+        resolve_row.addWidget(self.export_csv_btn)
+
+        self.export_html_btn = QtWidgets.QPushButton("Export HTML…", self)
+        self.export_html_btn.setEnabled(False)
+        self.export_html_btn.clicked.connect(self._export_html)
+        resolve_row.addWidget(self.export_html_btn)
 
         self.export_json_btn = QtWidgets.QPushButton("Export JSON…", self)
         self.export_json_btn.setEnabled(False)
         self.export_json_btn.clicked.connect(self._export_json)
-        actions_row.addWidget(self.export_json_btn)
-        actions_row.addStretch(1)
-        layout.addLayout(actions_row)
+        resolve_row.addWidget(self.export_json_btn)
+        resolve_row.addStretch(1)
+        layout.addLayout(resolve_row)
+
+        self._prev_shortcut = QtWidgets.QShortcut(QtGui.QKeySequence("Alt+Left"), self)
+        self._prev_shortcut.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
+        self._prev_shortcut.activated.connect(lambda: self.step_divergent_frame(-1))
+
+        self._next_shortcut = QtWidgets.QShortcut(QtGui.QKeySequence("Alt+Right"), self)
+        self._next_shortcut.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
+        self._next_shortcut.activated.connect(lambda: self.step_divergent_frame(1))
 
         self.summary_label = QtWidgets.QLabel("Ready to compare two runs.", self)
         self.summary_label.setWordWrap(True)
@@ -412,7 +464,10 @@ class AnnotationDiffDialog(QtWidgets.QDialog):
             )
 
         self.export_csv_btn.setEnabled(True)
+        self.export_html_btn.setEnabled(True)
         self.export_json_btn.setEnabled(True)
+        if self.frames_table.rowCount() > 0:
+            self.frames_table.selectRow(0)
         self._update_jump_button_state()
 
     def _selected_frame_number(self) -> Optional[int]:
@@ -429,7 +484,46 @@ class AnnotationDiffDialog(QtWidgets.QDialog):
             return None
 
     def _update_jump_button_state(self) -> None:
-        self.jump_btn.setEnabled(self._selected_frame_number() is not None)
+        has_selection = self._selected_frame_number() is not None
+        row_count = self.frames_table.rowCount()
+        self.jump_btn.setEnabled(has_selection)
+        self.adopt_btn.setEnabled(has_selection)
+        self.prev_divergent_btn.setEnabled(row_count > 0)
+        self.next_divergent_btn.setEnabled(row_count > 0)
+
+    def step_divergent_frame(self, delta: int) -> Optional[int]:
+        """Select and jump to the previous (-1) or next (+1) divergent frame."""
+        row_count = self.frames_table.rowCount()
+        if row_count <= 0:
+            return None
+        current = self.frames_table.currentRow()
+        if current < 0:
+            target_row = 0 if delta >= 0 else row_count - 1
+        else:
+            target_row = (current + int(delta)) % row_count
+        self.frames_table.selectRow(target_row)
+        frame = self._selected_frame_number()
+        if frame is not None:
+            self._emit_jump_with_optional_ghost(frame)
+        return frame
+
+    def _adopt_selected_frame_run_b(self) -> int:
+        """Emit Run B shapes for the selected frame so the host canvas adopts them undoably."""
+        frame = self._selected_frame_number()
+        if frame is None:
+            return 0
+        shapes = self._load_ghost_shapes_for_frame(frame)
+        mode = str(self.adopt_mode_combo.currentData() or "replace_matching_labels")
+        if not shapes and mode != "replace_all":
+            self.summary_label.setText(
+                f"Run B has no matching shapes to adopt on frame {frame}."
+            )
+            return 0
+        self.adopt_run_b_requested.emit(frame, shapes, mode)
+        self.summary_label.setText(
+            f"Requested adopting {len(shapes)} Run B shape(s) on frame {frame} ({mode})."
+        )
+        return len(shapes)
 
     def _load_ghost_shapes_for_frame(self, frame: int) -> list[dict]:
         run_b = self.run_b_edit.text().strip()
@@ -503,6 +597,23 @@ class AnnotationDiffDialog(QtWidgets.QDialog):
             self.summary_label.setText(f"Exported review CSV to {file_path}")
         except OSError as exc:
             self.summary_label.setText(f"Failed to export review CSV: {exc}")
+
+    def _export_html(self) -> None:
+        if self._last_report is None:
+            return
+        file_path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export Annotation Diff HTML Report",
+            "annotation_diff_report.html",
+            "HTML Files (*.html *.htm)",
+        )
+        if not file_path:
+            return
+        try:
+            write_diff_report_html(self._last_report, file_path)
+            self.summary_label.setText(f"Exported diff HTML report to {file_path}")
+        except OSError as exc:
+            self.summary_label.setText(f"Failed to export diff HTML report: {exc}")
 
     def _export_json(self) -> None:
         if self._last_report is None:

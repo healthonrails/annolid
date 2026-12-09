@@ -65,6 +65,12 @@ class ProjectDoctorDialog(QtWidgets.QDialog):
         self.check_images_checkbox = QtWidgets.QCheckBox("Verify imagePath files", self)
         self.check_images_checkbox.setChecked(True)
         opts_row.addWidget(self.check_images_checkbox)
+
+        self.training_ready_checkbox = QtWidgets.QCheckBox(
+            "Include training readiness", self
+        )
+        self.training_ready_checkbox.setChecked(False)
+        opts_row.addWidget(self.training_ready_checkbox)
         opts_row.addStretch(1)
         layout.addLayout(opts_row)
 
@@ -74,6 +80,14 @@ class ProjectDoctorDialog(QtWidgets.QDialog):
             lambda _checked=False: self.start_doctor(fix=False, compact=False)
         )
         actions_row.addWidget(self.audit_btn)
+
+        self.preview_fix_btn = QtWidgets.QPushButton("Preview Fixes (Dry Run)", self)
+        self.preview_fix_btn.clicked.connect(
+            lambda _checked=False: self.start_doctor(
+                fix=True, compact=True, dry_run=True
+            )
+        )
+        actions_row.addWidget(self.preview_fix_btn)
 
         self.fix_btn = QtWidgets.QPushButton("Run Safe Fix && Compact", self)
         self.fix_btn.clicked.connect(
@@ -121,6 +135,7 @@ class ProjectDoctorDialog(QtWidgets.QDialog):
     def _set_running_state(self, running: bool) -> None:
         try:
             self.audit_btn.setEnabled(not running)
+            self.preview_fix_btn.setEnabled(not running)
             self.fix_btn.setEnabled(not running)
             self.browse_btn.setEnabled(not running)
             self.cancel_btn.setEnabled(running)
@@ -135,7 +150,11 @@ class ProjectDoctorDialog(QtWidgets.QDialog):
             self._task_manager.cancel(self._active_task_id)
 
     def start_doctor(
-        self, *, fix: bool = False, compact: bool = False
+        self,
+        *,
+        fix: bool = False,
+        compact: bool = False,
+        dry_run: bool = False,
     ) -> Optional[str]:
         target = self.path_edit.text().strip()
         if not target:
@@ -145,7 +164,13 @@ class ProjectDoctorDialog(QtWidgets.QDialog):
         recursive = self.recursive_checkbox.isChecked()
         backup = self.backup_checkbox.isChecked()
         check_images = self.check_images_checkbox.isChecked()
-        title = "Project Doctor (Fix)" if (fix or compact) else "Project Doctor (Audit)"
+        training_ready = self.training_ready_checkbox.isChecked()
+        if (fix or compact) and dry_run:
+            title = "Project Doctor (Fix Dry-Run)"
+        elif fix or compact:
+            title = "Project Doctor (Fix)"
+        else:
+            title = "Project Doctor (Audit)"
 
         self._set_running_state(True)
         self.status_label.setText(f"Running {title}...")
@@ -155,9 +180,11 @@ class ProjectDoctorDialog(QtWidgets.QDialog):
                 target,
                 fix=fix,
                 compact=compact,
+                dry_run=dry_run,
                 backup=backup,
                 recursive=recursive,
                 check_images=check_images,
+                training_ready=training_ready,
                 cancel_check=cancel_event.is_set,
                 progress_cb=report_progress,
             )
@@ -169,12 +196,23 @@ class ProjectDoctorDialog(QtWidgets.QDialog):
             try:
                 self.output_view.setPlainText(report.format_text())
                 s = report.summary
+                tr = s.get("training_readiness")
+                tr_suffix = (
+                    f", training={'READY' if tr.get('ready') else 'NOT READY'}"
+                    if isinstance(tr, dict)
+                    else ""
+                )
+                fix_txt = (
+                    f"planned={s.get('fixes_planned', 0)}"
+                    if s.get("dry_run")
+                    else f"fixes={s.get('fixes_applied', 0)}"
+                )
                 self.status_label.setText(
                     f"Status: {report.status.upper()} | "
                     f"errors={s.get('error_count', 0)} "
                     f"(unresolved={s.get('unresolved_error_count', 0)}), "
                     f"warnings={s.get('warning_count', 0)}, "
-                    f"fixes={s.get('fixes_applied', 0)}"
+                    f"{fix_txt}{tr_suffix}"
                 )
                 self.export_btn.setEnabled(True)
             except RuntimeError:

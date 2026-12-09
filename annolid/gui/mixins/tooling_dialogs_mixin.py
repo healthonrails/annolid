@@ -170,6 +170,99 @@ class ToolingDialogsMixin:
                     exc_info=True,
                 )
 
+    def _adopt_diff_run_b_shapes(
+        self,
+        frame_number: int,
+        shape_dicts: list,
+        mode: str = "replace_matching_labels",
+    ) -> int:
+        """Adopt Run B shapes from AnnotationDiffDialog onto the canvas with Undo/Redo support."""
+        from annolid.annotation.shape_io import deserialize_shape_record
+
+        current_frame = getattr(self, "frame_number", None)
+        if current_frame is not None:
+            try:
+                if int(current_frame) != int(frame_number):
+                    set_frame = getattr(self, "set_frame_number", None)
+                    if callable(set_frame):
+                        set_frame(int(frame_number))
+            except (TypeError, ValueError):
+                pass
+
+        canvas = getattr(self, "canvas", None)
+        if canvas is None:
+            return 0
+        if not getattr(canvas, "shapesBackups", None) and callable(
+            getattr(canvas, "storeShapes", None)
+        ):
+            canvas.storeShapes()
+
+        incoming_dicts = [dict(s) for s in (shape_dicts or ()) if isinstance(s, dict)]
+        incoming_labels = {
+            str(s.get("label") or "").strip()
+            for s in incoming_dicts
+            if str(s.get("label") or "").strip()
+        }
+        existing_shapes = list(getattr(canvas, "shapes", ()) or ())
+        if str(mode or "").strip().lower() == "replace_all":
+            kept: list = []
+        else:
+            kept = [
+                sh
+                for sh in existing_shapes
+                if str(getattr(sh, "label", "") or "").strip() not in incoming_labels
+            ]
+
+        normalized = [deserialize_shape_record(item) for item in incoming_dicts]
+        materialize = getattr(self, "_materialize_label_shapes", None)
+        if callable(materialize):
+            new_shapes = list(materialize(normalized))
+        else:
+            from annolid.gui.shape import Shape
+
+            new_shapes = []
+            for rec in normalized:
+                shape = Shape(
+                    label=str(rec.get("label") or ""),
+                    shape_type=str(rec.get("shape_type") or "polygon"),
+                    flags=dict(rec.get("flags") or {}),
+                    group_id=rec.get("group_id"),
+                    description=rec.get("description") or "",
+                )
+                for pt in rec.get("points") or ():
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                        shape.addPoint(QtCore.QPointF(float(pt[0]), float(pt[1])))
+                shape.close()
+                new_shapes.append(shape)
+
+        merged = kept + new_shapes
+        load_shapes = getattr(self, "loadShapes", None)
+        if callable(load_shapes):
+            load_shapes(merged, replace=True)
+        elif callable(getattr(canvas, "loadShapes", None)):
+            canvas.loadShapes(merged, replace=True)
+
+        set_dirty = getattr(self, "setDirty", None)
+        if callable(set_dirty):
+            set_dirty()
+        self._clear_diff_ghost_overlay()
+
+        status_bar_fn = getattr(self, "statusBar", None)
+        if callable(status_bar_fn):
+            try:
+                sb = status_bar_fn()
+                if sb is not None:
+                    sb.showMessage(
+                        f"Adopted {len(new_shapes)} Run B shape(s) on frame {int(frame_number)} (Ctrl+Z to undo).",
+                        6000,
+                    )
+            except RuntimeError:
+                logger.debug(
+                    "Ignored statusBar update after adopting diff Run B shapes.",
+                    exc_info=True,
+                )
+        return len(new_shapes)
+
     def _setup_project_doctor_action(self) -> None:
         action = functools.partial(newAction, self)
         self.project_doctor_action = action(
@@ -247,6 +340,7 @@ class ToolingDialogsMixin:
         dlg.setModal(False)
         dlg.diff_ghost_requested.connect(self._apply_diff_ghost_overlay)
         dlg.diff_ghost_cleared.connect(self._clear_diff_ghost_overlay)
+        dlg.adopt_run_b_requested.connect(self._adopt_diff_run_b_shapes)
         set_frame = getattr(self, "set_frame_number", None)
         if callable(set_frame):
             dlg.frame_jump_requested.connect(set_frame)
@@ -354,9 +448,154 @@ class ToolingDialogsMixin:
             f"Compact NDJSON ({target.name})",
             _worker,
             category="storage",
+            output_path=target,
             on_result=_on_result,
             on_error=_on_error,
         )
+
+    def materialize_annotation_store_in_background(
+        self,
+        source_path: str | Path | None = None,
+        *,
+        direction: str = "to-json",
+        output_path: str | Path | None = None,
+        overwrite: bool = False,
+        backup: bool = True,
+    ) -> str | None:
+        """Sync NDJSON <-> per-frame LabelMe .json asynchronously via BackgroundTaskManager."""
+        if not source_path or isinstance(source_path, bool):
+            default_dir = str(
+                getattr(self, "video_results_folder", None)
+                or getattr(self, "lastOpenDir", None)
+                or Path.home()
+            )
+            parent_widget = self if isinstance(self, QtWidgets.QWidget) else None
+            selected = QtWidgets.QFileDialog.getExistingDirectory(
+                parent_widget,
+                self.tr("Select Annotation Folder to Sync"),
+                default_dir,
+            )
+            if not selected:
+                return None
+            src = Path(selected)
+        else:
+            src = Path(source_path)
+
+        from annolid.services.annotation_ops import materialize_annotation_store
+
+        manager = self.ensure_background_task_manager()
+        self.show_background_tasks_dock()
+        resolved_out = Path(output_path) if output_path is not None else src
+
+        def _worker(cancel_event, report_progress):
+            res = materialize_annotation_store(
+                src,
+                direction=direction,
+                output_path=output_path,
+                overwrite=overwrite,
+                dry_run=False,
+                backup=backup,
+                cancel_check=cancel_event.is_set,
+                progress_cb=report_progress,
+            )
+            return res.to_dict()
+
+        def _on_result(payload: dict) -> None:
+            msg = (
+                f"Materialized ({payload.get('direction', direction)}): "
+                f"written={payload.get('frames_written', 0)}, "
+                f"skipped={payload.get('frames_skipped', 0)}."
+            )
+            status_bar_fn = getattr(self, "statusBar", None)
+            if callable(status_bar_fn):
+                try:
+                    sb = status_bar_fn()
+                    if sb is not None:
+                        sb.showMessage(msg, 6000)
+                except RuntimeError:
+                    logger.debug(
+                        "Ignored statusBar update after materialize teardown.",
+                        exc_info=True,
+                    )
+
+        def _on_error(err: str) -> None:
+            status_bar_fn = getattr(self, "statusBar", None)
+            if callable(status_bar_fn):
+                try:
+                    sb = status_bar_fn()
+                    if sb is not None:
+                        sb.showMessage(f"Annotation sync failed: {err}", 8000)
+                except RuntimeError:
+                    logger.debug(
+                        "Ignored statusBar error update after materialize teardown.",
+                        exc_info=True,
+                    )
+
+        return manager.submit(
+            f"Sync Annotations ({direction}: {src.name})",
+            _worker,
+            category="storage",
+            output_path=resolved_out,
+            on_result=_on_result,
+            on_error=_on_error,
+        )
+
+    def _setup_annotation_storage_tools_action(self) -> None:
+        action = functools.partial(newAction, self)
+        self.annotation_storage_tools_action = action(
+            self.tr("Sync && Merge &Annotations..."),
+            self._open_annotation_storage_tools_dialog,
+            None,
+            "open",
+            self.tr(
+                "Losslessly sync NDJSON <-> per-frame .json annotations or merge two annotation runs."
+            ),
+            enabled=True,
+        )
+        file_menu = getattr(self.menus, "file", None)
+        if file_menu is not None:
+            file_menu.addAction(self.annotation_storage_tools_action)
+
+    def _open_annotation_storage_tools_dialog(self, *, initial_tab: int = 0) -> None:
+        from annolid.gui.widgets.annotation_storage_tools_dialog import (
+            AnnotationStorageToolsDialog,
+        )
+
+        existing = getattr(self, "_annotation_storage_tools_dialog", None)
+        if existing is not None:
+            try:
+                existing.tabs.setCurrentIndex(max(0, min(1, int(initial_tab))))
+                existing.show()
+                existing.raise_()
+                existing.activateWindow()
+                return
+            except RuntimeError:
+                self._annotation_storage_tools_dialog = None
+
+        initial = (
+            getattr(self, "video_results_folder", None)
+            or getattr(self, "lastOpenDir", None)
+            or None
+        )
+        manager = self.ensure_background_task_manager()
+        parent_widget = self if isinstance(self, QtWidgets.QWidget) else None
+        dlg = AnnotationStorageToolsDialog(
+            initial_path=initial,
+            initial_tab=initial_tab,
+            task_manager=manager,
+            parent=parent_widget,
+        )
+        dlg.setModal(False)
+
+        def _clear_ref(_result: int = 0, target=dlg) -> None:
+            if getattr(self, "_annotation_storage_tools_dialog", None) is target:
+                self._annotation_storage_tools_dialog = None
+
+        dlg.finished.connect(_clear_ref)
+        self._annotation_storage_tools_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     def _open_label_collection_dialog(self) -> None:
         from annolid.gui.widgets.label_collection_dialog import LabelCollectionDialog
@@ -1105,7 +1344,10 @@ class ToolingDialogsMixin:
             or getattr(self, "lastOpenDir", None)
             or str(Path.cwd())
         )
-        dlg = BatchRelabelDialog(initial_root=start_dir, parent=self)
+        manager = self.ensure_background_task_manager()
+        dlg = BatchRelabelDialog(
+            initial_root=start_dir, task_manager=manager, parent=self
+        )
         dlg.exec_()
 
         # If dashboard is open, refresh to reflect bulk relabel updates.

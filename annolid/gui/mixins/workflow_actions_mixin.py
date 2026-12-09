@@ -21,6 +21,7 @@ from annolid.gui.widgets.training_dashboard import TrainingDashboardDialog
 from annolid.gui.widgets.convert_coco_dialog import ConvertCOODialog
 from annolid.gui.widgets.convert_coco2labelme_dialog import ConvertCOCO2LabelMeDialog
 from annolid.gui.widgets.glitter2_dialog import Glitter2Dialog
+from annolid.gui.qt_threads import safe_single_shot
 from annolid.utils.logger import logger
 
 __all__ = [
@@ -239,6 +240,77 @@ class WorkflowActionsMixin:
             f"COCO Export ({export_dir.name})",
             _worker,
             category="export",
+            output_path=export_dir,
+            on_result=_on_result,
+            on_error=_on_error,
+        )
+
+    def _start_coco_to_labelme_background_task(self, cfg: Any) -> str:
+        """Convert COCO annotations into LabelMe dataset asynchronously via BackgroundTaskManager."""
+        manager = self.ensure_background_task_manager()
+        show_dock = getattr(self, "show_background_tasks_dock", None)
+        if callable(show_dock):
+            show_dock()
+
+        out_dir = Path(cfg.output_dir)
+
+        def _worker(cancel_event, report_progress) -> dict[str, Any]:
+            if cancel_event.is_set():
+                return {"cancelled": True, "output_path": str(out_dir)}
+            report_progress(15, f"Converting COCO annotations to {out_dir.name}...")
+            summary = coco2labelme.convert_coco_annotations_dir_to_labelme_dataset(
+                cfg.annotations_dir,
+                output_dir=cfg.output_dir,
+                images_dir=cfg.images_dir,
+                recursive=cfg.recursive,
+                link_mode=cfg.link_mode,
+                write_pose_schema=bool(getattr(cfg, "write_pose_schema", True)),
+            )
+            result = dict(summary) if isinstance(summary, dict) else {}
+            result["output_path"] = str(out_dir)
+            report_progress(
+                100,
+                f"Converted {result.get('converted_images', 0)} image(s), "
+                f"{result.get('shapes_total', 0)} shape(s).",
+            )
+            return result
+
+        def _on_result(summary: dict[str, Any]) -> None:
+            if summary.get("cancelled"):
+                return
+            sb_fn = getattr(self, "statusBar", None)
+            if callable(sb_fn):
+                try:
+                    sb = sb_fn()
+                    if sb is not None:
+                        sb.showMessage(
+                            f"COCO to LabelMe finished: {summary.get('converted_images', 0)} image(s) -> {out_dir}",
+                            6000,
+                        )
+                except RuntimeError:
+                    logger.debug(
+                        "Ignored statusBar update after COCO-to-LabelMe teardown.",
+                        exc_info=True,
+                    )
+
+        def _on_error(err: str) -> None:
+            sb_fn = getattr(self, "statusBar", None)
+            if callable(sb_fn):
+                try:
+                    sb = sb_fn()
+                    if sb is not None:
+                        sb.showMessage(f"COCO to LabelMe failed: {err}", 8000)
+                except RuntimeError:
+                    logger.debug(
+                        "Ignored statusBar error update after COCO-to-LabelMe teardown.",
+                        exc_info=True,
+                    )
+
+        return manager.submit(
+            f"COCO to LabelMe ({out_dir.name})",
+            _worker,
+            category="export",
+            output_path=out_dir,
             on_result=_on_result,
             on_error=_on_error,
         )
@@ -252,6 +324,11 @@ class WorkflowActionsMixin:
         if not dlg.exec_() or dlg.config is None:
             return
         cfg = dlg.config
+
+        ensure_mgr = getattr(self, "ensure_background_task_manager", None)
+        if callable(ensure_mgr):
+            self._start_coco_to_labelme_background_task(cfg)
+            return
 
         try:
             summary = coco2labelme.convert_coco_annotations_dir_to_labelme_dataset(
@@ -558,7 +635,7 @@ class WorkflowActionsMixin:
         dialog.raise_()
         dialog.activateWindow()
         if auto_preview:
-            QtCore.QTimer.singleShot(0, dialog._on_run_preview_clicked)
+            safe_single_shot(dialog, 0, dialog._on_run_preview_clicked)
         return dialog
 
     def apply_estimated_mouse_body_parts_to_canvas(

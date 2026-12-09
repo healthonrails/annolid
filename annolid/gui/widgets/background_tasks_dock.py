@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Optional
 
-from qtpy import QtCore, QtWidgets
+from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.gui.background_tasks import BackgroundTaskManager, BackgroundTaskRecord
 from annolid.utils.logger import logger
@@ -98,6 +99,27 @@ class BackgroundTasksWidget(QtWidgets.QWidget):
                 exc_info=True,
             )
 
+    def _open_output_path(self, raw_path: str) -> bool:
+        """Open a completed task's output folder in the system file manager."""
+        target = Path(str(raw_path or "")).expanduser()
+        if not target.exists():
+            return False
+        folder = target if target.is_dir() else target.parent
+        return bool(
+            QtGui.QDesktopServices.openUrl(
+                QtCore.QUrl.fromLocalFile(str(folder.resolve()))
+            )
+        )
+
+    def _on_row_action_clicked(self, task_id: str) -> None:
+        record = self._manager.get(task_id)
+        if record is None:
+            return
+        if not record.is_terminal and record.cancellable:
+            self._manager.cancel(task_id)
+        elif record.status == "completed" and record.output_path:
+            self._open_output_path(record.output_path)
+
     def _upsert_row(self, record: BackgroundTaskRecord) -> None:
         row = self._row_by_task_id.get(record.task_id)
         if row is None:
@@ -115,17 +137,29 @@ class BackgroundTasksWidget(QtWidgets.QWidget):
             detail = f"{detail} ({record.elapsed_seconds:.1f}s)"
         self.table.setItem(row, 4, QtWidgets.QTableWidgetItem(detail))
 
-        cancel_btn = self.table.cellWidget(row, 5)
-        if not isinstance(cancel_btn, QtWidgets.QPushButton):
-            cancel_btn = QtWidgets.QPushButton("Cancel", self.table)
+        action_btn = self.table.cellWidget(row, 5)
+        if not isinstance(action_btn, QtWidgets.QPushButton):
+            action_btn = QtWidgets.QPushButton("Cancel", self.table)
             tid = record.task_id
-            cancel_btn.clicked.connect(
-                lambda _checked=False, t=tid: self._manager.cancel(t)
+            action_btn.clicked.connect(
+                lambda _checked=False, t=tid: self._on_row_action_clicked(t)
             )
-            self.table.setCellWidget(row, 5, cancel_btn)
+            self.table.setCellWidget(row, 5, action_btn)
         can_cancel = (not record.is_terminal) and record.cancellable
-        cancel_btn.setEnabled(can_cancel)
-        cancel_btn.setText("Cancel" if can_cancel else "Done")
+        can_open = bool(
+            record.status == "completed"
+            and record.output_path
+            and Path(record.output_path).expanduser().exists()
+        )
+        if can_cancel:
+            action_btn.setEnabled(True)
+            action_btn.setText("Cancel")
+        elif can_open:
+            action_btn.setEnabled(True)
+            action_btn.setText("Open Folder")
+        else:
+            action_btn.setEnabled(False)
+            action_btn.setText("Done")
 
     def _refresh_summary(self) -> None:
         records = self._manager.records()

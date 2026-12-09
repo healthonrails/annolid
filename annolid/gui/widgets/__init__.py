@@ -100,6 +100,10 @@ _LAZY_EXPORTS = {
         "annolid.gui.widgets.annotation_diff_dialog",
         "AnnotationDiffDialog",
     ),
+    "AnnotationStorageToolsDialog": (
+        "annolid.gui.widgets.annotation_storage_tools_dialog",
+        "AnnotationStorageToolsDialog",
+    ),
     "ProjectDoctorDialog": (
         "annolid.gui.widgets.project_doctor_dialog",
         "ProjectDoctorDialog",
@@ -176,6 +180,7 @@ __all__ = [
     "AgentRunDialog",
     "AnnolidLabelDialog",
     "AnnotationDiffDialog",
+    "AnnotationStorageToolsDialog",
     "BackgroundTasksDock",
     "BackgroundTasksWidget",
     "BatchRelabelDialog",

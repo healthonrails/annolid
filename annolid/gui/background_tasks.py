@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 import threading
 import time
 from typing import Any, Literal, Optional
@@ -43,6 +44,7 @@ class BackgroundTaskRecord:
     started_at: Optional[float] = None
     finished_at: Optional[float] = None
     cancellable: bool = True
+    output_path: Optional[str] = None
 
     @property
     def is_terminal(self) -> bool:
@@ -138,6 +140,7 @@ class BackgroundTaskManager(QtCore.QObject):
         *,
         category: str = "general",
         cancellable: bool = True,
+        output_path: Optional[str | Path] = None,
         on_result: Optional[Callable[[Any], None]] = None,
         on_error: Optional[Callable[[str], None]] = None,
         on_finished: Optional[Callable[[BackgroundTaskRecord], None]] = None,
@@ -156,6 +159,7 @@ class BackgroundTaskManager(QtCore.QObject):
             progress=0,
             message="Queued...",
             cancellable=bool(cancellable),
+            output_path=str(output_path) if output_path is not None else None,
         )
         worker = _CallableTaskWorker(fn, cancel_event)
         thread, bridge = attach_worker_to_thread(
@@ -216,6 +220,7 @@ class BackgroundTaskManager(QtCore.QObject):
         *,
         category: str = "general",
         cancellable: bool = True,
+        output_path: Optional[str | Path] = None,
         on_result: Optional[Callable[[Any], None]] = None,
         on_error: Optional[Callable[[str], None]] = None,
         on_finished: Optional[Callable[[BackgroundTaskRecord], None]] = None,
@@ -239,6 +244,7 @@ class BackgroundTaskManager(QtCore.QObject):
             _drive_generator,
             category=category,
             cancellable=cancellable,
+            output_path=output_path,
             on_result=on_result,
             on_error=on_error,
             on_finished=on_finished,
@@ -321,6 +327,14 @@ class BackgroundTaskManager(QtCore.QObject):
         handle = self._handles.get(task_id)
         if handle is None:
             return
+        if not handle.record.output_path and isinstance(value, dict):
+            inferred = (
+                value.get("output_path")
+                or value.get("export_dir")
+                or value.get("output_dir")
+            )
+            if inferred:
+                handle.record.output_path = str(inferred)
         msg = handle.record.message
         if not msg or msg in {"Queued...", "Running..."}:
             msg = "Completed"

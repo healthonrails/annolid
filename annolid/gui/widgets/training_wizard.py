@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
+from annolid.gui.qt_threads import safe_single_shot
 from qtpy.QtCore import Qt, Signal
 
 from annolid.gui.theme import is_dark_theme, semantic_color
@@ -547,8 +548,22 @@ class SelectDatasetPage(QtWidgets.QWizardPage):
         if not p.exists():
             return 0
         if p.is_dir():
-            return sum(1 for f in p.rglob("*.json"))
+            from annolid.infrastructure import iter_dual_source_frame_records
+
+            count = 0
+            for _vpath, _fnum, payload, _stat in iter_dual_source_frame_records(
+                p, recursive=True
+            ):
+                if isinstance(payload, dict) and (
+                    "shapes" in payload or "imagePath" in payload
+                ):
+                    count += 1
+            return count
         if p.is_file():
+            if p.name.endswith("_annotations.ndjson") or p.suffix.lower() == ".ndjson":
+                from annolid.infrastructure import AnnotationStore
+
+                return len(AnnotationStore(p).iter_records())
             if p.suffix.lower() in {".txt", ".list", ".jsonl"}:
                 return sum(
                     1
@@ -1062,6 +1077,15 @@ class TrainingSummaryPage(QtWidgets.QWizardPage):
         self.copy_btn.clicked.connect(self._copy_summary_text)
         quick.addWidget(self.copy_btn)
 
+        self.preflight_btn = QtWidgets.QPushButton("Pre-Flight Dataset Check")
+        self.preflight_btn.setToolTip(
+            "Run dual-storage integrity, class balance, and split-leakage checks before training"
+        )
+        self.preflight_btn.clicked.connect(
+            lambda _checked=False: self.run_preflight_check()
+        )
+        quick.addWidget(self.preflight_btn)
+
         self.colab_btn = QtWidgets.QPushButton("Run on Google Colab…")
         self.colab_btn.setToolTip(
             "Open Google Colab Studio prefilled with this training configuration"
@@ -1071,6 +1095,16 @@ class TrainingSummaryPage(QtWidgets.QWizardPage):
 
         quick.addStretch()
         layout.addLayout(quick)
+
+        self.preflight_label = QtWidgets.QLabel("")
+        self.preflight_label.setWordWrap(True)
+        self.preflight_label.setVisible(False)
+        layout.addWidget(self.preflight_label)
+        self._preflight_task_manager = None
+        self._owns_preflight_manager = False
+        self._preflight_task_id: Optional[str] = None
+        self._last_preflight_report = None
+        self._preflight_closed = False
 
         options_group = QtWidgets.QGroupBox("Monitoring")
         options_layout = QtWidgets.QVBoxLayout(options_group)
@@ -1099,14 +1133,139 @@ class TrainingSummaryPage(QtWidgets.QWizardPage):
     def _copy_summary_text(self) -> None:
         QtWidgets.QApplication.clipboard().setText(self.summary_text.toPlainText())
         self.copy_btn.setText("Copied ✓")
-        QtCore.QTimer.singleShot(
-            1800, lambda: self.copy_btn.setText("Copy configuration")
+        safe_single_shot(
+            self, 1800, lambda: self.copy_btn.setText("Copy configuration")
         )
 
     def _open_in_colab(self) -> None:
         wizard = self.wizard()
         if isinstance(wizard, TrainingWizard):
             wizard.request_colab_launch()
+
+    @property
+    def last_preflight_report(self):
+        return self._last_preflight_report
+
+    def _ensure_preflight_manager(self):
+        if self._preflight_task_manager is not None:
+            return self._preflight_task_manager
+        wizard = self.wizard()
+        host = wizard.parent() if wizard is not None else None
+        ensure_fn = getattr(host, "ensure_background_task_manager", None)
+        if callable(ensure_fn):
+            self._preflight_task_manager = ensure_fn()
+            self._owns_preflight_manager = False
+        else:
+            from annolid.gui.background_tasks import BackgroundTaskManager
+
+            self._preflight_task_manager = BackgroundTaskManager(self)
+            self._owns_preflight_manager = True
+        return self._preflight_task_manager
+
+    def run_preflight_check(
+        self, dataset_path_override: Optional[str | Path] = None
+    ) -> Optional[str]:
+        """Run a non-blocking Project Doctor training-readiness audit on the selected dataset."""
+        wizard = self.wizard()
+        raw_path = (
+            str(dataset_path_override).strip()
+            if dataset_path_override is not None
+            else (
+                str(wizard.select_dataset_page.get_dataset_path() or "").strip()
+                if isinstance(wizard, TrainingWizard)
+                else ""
+            )
+        )
+        if not raw_path:
+            self.preflight_label.setText(
+                "Pre-flight check: select a dataset path first."
+            )
+            self.preflight_label.setVisible(True)
+            return None
+
+        target = Path(raw_path).expanduser()
+        if target.is_file():
+            target = target.parent
+
+        from annolid.services.project_doctor import run_project_doctor
+
+        manager = self._ensure_preflight_manager()
+        self._preflight_closed = False
+        self.preflight_btn.setEnabled(False)
+        self.preflight_label.setText(
+            f"Running pre-flight dataset check on {target.name}..."
+        )
+        self.preflight_label.setVisible(True)
+
+        def _worker(cancel_event, report_progress):
+            return run_project_doctor(
+                target,
+                fix=False,
+                compact=False,
+                training_ready=True,
+                cancel_check=cancel_event.is_set,
+                progress_cb=report_progress,
+            )
+
+        def _on_result(report) -> None:
+            if self._preflight_closed:
+                return
+            self._last_preflight_report = report
+            s = report.summary
+            tr = s.get("training_readiness") or {}
+            badge = "READY" if tr.get("ready") else "ATTENTION NEEDED"
+            ratio = tr.get("imbalance_ratio")
+            ratio_txt = f"{ratio:.1f}x" if ratio is not None else "n/a"
+            top_msg = ""
+            if report.issues:
+                top_msg = f" Top issue: [{report.issues[0].severity.upper()}] {report.issues[0].message}"
+            try:
+                self.preflight_label.setText(
+                    f"Pre-Flight [{badge}]: labeled={tr.get('total_labeled_frames', 0)}, "
+                    f"classes={tr.get('unique_labels', 0)}, "
+                    f"source_groups={tr.get('source_group_count', 0)}, "
+                    f"imbalance={ratio_txt}, errors={s.get('error_count', 0)}, "
+                    f"warnings={s.get('warning_count', 0)}.{top_msg}"
+                )
+                self.preflight_label.setVisible(True)
+            except RuntimeError:
+                pass
+
+        def _on_error(err: str) -> None:
+            if self._preflight_closed:
+                return
+            try:
+                self.preflight_label.setText(f"Pre-flight check failed: {err}")
+                self.preflight_label.setVisible(True)
+            except RuntimeError:
+                pass
+
+        def _on_finished(_rec) -> None:
+            self._preflight_task_id = None
+            if not self._preflight_closed:
+                try:
+                    self.preflight_btn.setEnabled(True)
+                except RuntimeError:
+                    pass
+
+        self._preflight_task_id = manager.submit(
+            f"Training Pre-Flight ({target.name})",
+            _worker,
+            category="doctor",
+            on_result=_on_result,
+            on_error=_on_error,
+            on_finished=_on_finished,
+        )
+        return self._preflight_task_id
+
+    def cleanup_preflight(self) -> None:
+        self._preflight_closed = True
+        if self._preflight_task_id and self._preflight_task_manager is not None:
+            self._preflight_task_manager.cancel(self._preflight_task_id)
+            self._preflight_task_id = None
+        if self._owns_preflight_manager and self._preflight_task_manager is not None:
+            self._preflight_task_manager.shutdown(wait_ms=1000)
+            self._preflight_task_manager = None
 
     def initializePage(self) -> None:
         wizard = self.wizard()
@@ -1463,3 +1622,11 @@ class TrainingWizard(QtWidgets.QWizard):
         config = self.get_training_config()
         self.colab_requested.emit(config)
         self.reject()
+
+    def done(self, result: int) -> None:
+        self.summary_page.cleanup_preflight()
+        super().done(result)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self.summary_page.cleanup_preflight()
+        super().closeEvent(event)
